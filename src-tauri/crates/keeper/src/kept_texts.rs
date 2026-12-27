@@ -93,6 +93,76 @@ pub struct ClaimedTextVm {
     pub text: KeptTextVm,
 }
 
+/// One unsaved text whose write to disk failed. Carries only its id, human-readable
+/// name, and OS error kind — never the typed text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailedWrite {
+    pub id: String,
+    pub name: String,
+    pub kind: std::io::ErrorKind,
+}
+
+/// Per-text outcome of flushing pending `unsaved-files/` writes and removals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WriteReport {
+    /// Ids of texts durably confirmed on disk during this flush (filtered to the caller's
+    /// active `(author, turn)`).
+    pub confirmed_ids: Vec<String>,
+    /// Texts belonging to the caller's active `(author, turn)` that could not be written
+    /// (kept in memory and retried).
+    pub failed_writes: Vec<FailedWrite>,
+    /// Error kinds of any failed removals of ended or moved texts.
+    pub failed_removals: Vec<std::io::ErrorKind>,
+    /// Whether any write or removal belonging to another author or an earlier turn failed
+    /// during this flush: invalidates confirmation (`confirmed = false`) without exposing
+    /// another author's or earlier turn's draft ids or titles.
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    pub any_other_failed: bool,
+}
+
+#[cfg(test)]
+impl WriteReport {
+    pub(crate) fn first_error(&self) -> Option<std::io::Error> {
+        if let Some(first) = self.failed_writes.first() {
+            return Some(std::io::Error::from(first.kind));
+        }
+        if let Some(kind) = self.failed_removals.first().copied() {
+            return Some(std::io::Error::from(kind));
+        }
+        self.any_other_failed
+            .then(|| std::io::Error::other("another turn's kept text could not be written"))
+    }
+}
+
+/// Internal per-key write result before filtering to one caller's `(author, id, writer)` or
+/// active `(author, turn)`.
+#[derive(Default)]
+struct RawWriteReport {
+    confirmed: Vec<Key>,
+    failed_writes: Vec<(Key, FailedWrite)>,
+    failed_removals: Vec<(Key, std::io::ErrorKind)>,
+    redirects: Vec<(Key, Key)>,
+}
+
+impl RawWriteReport {
+    fn first_error(&self) -> Option<std::io::Error> {
+        if let Some((_, first)) = self.failed_writes.first() {
+            return Some(std::io::Error::from(first.kind));
+        }
+        self.failed_removals
+            .first()
+            .map(|(_, kind)| std::io::Error::from(*kind))
+    }
+}
+
+/// Outcome of [`take`]: whether other windows' offered set changed plus per-text write
+/// confirmation and failure details.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TakeReport {
+    pub offered_changed: bool,
+    pub write: WriteReport,
+}
+
 /// A text on the disk.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,7 +296,7 @@ impl Kept {
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             std::os::unix::fs::OpenOptionsExt::custom_flags(
                 &mut options,
-                rustix::fs::OFlags::NOFOLLOW.bits() as i32,
+                rustix::fs::OFlags::NOFOLLOW.bits().cast_signed(),
             );
         }
         let file = options.open(&path)?;
@@ -463,7 +533,22 @@ impl Kept {
     }
 
     /// The same, for a text that this page writes itself. Where another one stands under
-    /// that id the page's own gets another: both have words that nobody may lose.
+    /// that id, or an unreadable/sealed file occupies that stem on disk, the page's own gets
+    /// another id so both the prior bytes and the new text are kept side by side.
+    fn own_key_for_write(&mut self, writer: Writer, author: Option<&Author>, id: &str) -> Key {
+        let mut key = self.key(writer, author, id);
+        let stands = self.texts.contains_key(&key) && self.writer.get(&key) != Some(&writer);
+        let stood = self.ended.get(&key).is_some_and(|(_, by)| *by != writer);
+        let unreadable = self.is_unread_stem(&stem(&key));
+        if stands || stood || unreadable {
+            let own = (key.0.clone(), id.to_owned());
+            key.1 = crate::ids::new_ulid();
+            self.renamed.insert((writer, own), key.1.clone());
+        }
+        key
+    }
+
+    /// The same, for ending a text that this page wrote.
     fn own_key(&mut self, writer: Writer, author: Option<&Author>, id: &str) -> Key {
         let mut key = self.key(writer, author, id);
         let stands = self.texts.contains_key(&key) && self.writer.get(&key) != Some(&writer);
@@ -474,6 +559,12 @@ impl Kept {
             self.renamed.insert((writer, own), key.1.clone());
         }
         key
+    }
+
+    fn is_unread_stem(&self, candidate: &str) -> bool {
+        self.unread
+            .iter()
+            .any(|stored| keeper_paths::names::same_entry_folded(stored, candidate))
     }
 
     fn held_elsewhere(&self, page: Page, key: &Key) -> bool {
@@ -492,10 +583,60 @@ impl Kept {
         self.claim_seq
     }
 
+    /// Redirect `old_key` to a fresh ULID beside an unreadable/damaged/sealed file on disk,
+    /// preserving the existing file byte-for-byte while migrating all in-memory ownership tables.
+    fn redirect_beside(&mut self, old_key: &Key) -> Key {
+        let new_id = crate::ids::new_ulid();
+        let new_key = (old_key.0.clone(), new_id.clone());
+        self.unread.insert(stem(old_key));
+        if let Some(mut text) = self.texts.remove(old_key) {
+            text.id.clone_from(&new_id);
+            self.texts.insert(new_key.clone(), text);
+        }
+        let writer = self.writer.remove(old_key);
+        if let Some(writer) = writer {
+            self.writer.insert(new_key.clone(), writer);
+        }
+        if let Some(held) = self.held.remove(old_key) {
+            self.held.insert(new_key.clone(), held);
+        }
+        if self.fresh.remove(old_key) {
+            self.fresh.insert(new_key.clone());
+        }
+        if old_key.0.is_none() {
+            if let Some(mark) = self.provisional.remove(&old_key.1) {
+                self.provisional.insert(new_id.clone(), mark);
+            }
+            if let Some(turn) = self.early.remove(&old_key.1) {
+                self.early.insert(new_id.clone(), turn);
+            }
+        }
+        let mut aliased = false;
+        for ((w, orig), alias) in &mut self.renamed {
+            if orig.0 == old_key.0 && *alias == old_key.1 {
+                alias.clone_from(&new_id);
+                if Some(*w) == writer {
+                    aliased = true;
+                }
+            }
+        }
+        if !aliased {
+            if let Some(writer) = writer {
+                self.renamed.insert((writer, old_key.clone()), new_id);
+            }
+        }
+        for dest in self.moved.values_mut() {
+            if dest == old_key {
+                *dest = new_key.clone();
+            }
+        }
+        new_key
+    }
+
     /// What `page` says of its texts of one turn, whose proof is `proof`; it holds them from
-    /// now on if it is there `still` and not listed in `loose`. `Ok` once the disk has it.
-    /// Where the folder is owned by another process, nothing is read, mutated or written.
-    /// Returns whether what other windows are offered changed.
+    /// now on if it is there `still` and not listed in `loose`. Reports per-text durable
+    /// confirmation and any failed writes strictly filtered to this caller's
+    /// `(author, id, writer)` — never leaking another author's, turn's, or page's retries.
     fn take(
         &mut self,
         dir: &Path,
@@ -504,26 +645,48 @@ impl Kept {
         texts: Vec<KeptTextVm>,
         ended: Vec<TextEndVm>,
         loose: &[String],
-    ) -> (bool, std::io::Result<()>) {
+    ) -> TakeReport {
         if let Err(error) = self.own(dir) {
-            return (false, Err(error));
+            let kind = error.kind();
+            let mut write = WriteReport::default();
+            for text in texts {
+                write.failed_writes.push(FailedWrite {
+                    id: text.id,
+                    name: text.name,
+                    kind,
+                });
+            }
+            if !ended.is_empty() {
+                write.failed_removals.push(kind);
+            }
+            return TakeReport {
+                offered_changed: false,
+                write,
+            };
         }
         // A failed read is the look's to say; what is typed now is kept without it.
         let _ = self.read(dir);
         let author = proof.author();
+        let writer = (page, turn);
         let loose_ids: BTreeSet<&str> = loose.iter().map(String::as_str).collect();
         let mut offered_changed = false;
+        let mut incoming_removals: BTreeSet<Key> = BTreeSet::new();
         for end in ended {
-            let key = self.own_key((page, turn), author, &end.id);
-            self.end((page, turn), key, end.version);
+            let key = self.own_key(writer, author, &end.id);
+            incoming_removals.insert(key.clone());
+            self.end(writer, key, end.version);
         }
+        let mut incoming_writes: BTreeMap<Key, String> = BTreeMap::new();
+        let mut already_confirmed: Vec<String> = Vec::new();
         for mut text in texts {
-            let is_loose = loose_ids.contains(text.id.as_str());
-            let key = self.own_key((page, turn), author, &text.id);
+            let orig_id = text.id.clone();
+            let is_loose = loose_ids.contains(orig_id.as_str());
+            let key = self.own_key_for_write(writer, author, &orig_id);
             if self.has_ended(&key, text.version) {
                 continue;
             }
-            self.writer.insert(key.clone(), (page, turn));
+            incoming_writes.insert(key.clone(), orig_id.clone());
+            self.writer.insert(key.clone(), writer);
             if still && turn == self.turn && !is_loose {
                 // Active editor hold: claim_token 0 so no obsolete claim token can release it.
                 self.held.insert(
@@ -544,6 +707,9 @@ impl Kept {
             }
             let has = self.texts.get(&key);
             if has.is_some_and(|has| has.version >= text.version) {
+                if !self.behind.contains(&key) {
+                    already_confirmed.push(orig_id);
+                }
                 continue;
             }
             text.id.clone_from(&key.1);
@@ -554,9 +720,49 @@ impl Kept {
                 offered_changed = true;
             }
         }
-        offered_changed |= self.loosen((page, turn), author, loose);
+        offered_changed |= self.loosen(writer, author, loose);
         offered_changed |= std::mem::take(&mut self.withdrawn);
-        (offered_changed, self.write(dir))
+
+        let raw = self.write_raw(dir);
+        for (old_key, new_key) in raw.redirects {
+            if let Some(orig_id) = incoming_writes.remove(&old_key) {
+                incoming_writes.insert(new_key, orig_id);
+            }
+        }
+        let mut write = WriteReport::default();
+        for key in raw.confirmed {
+            if key.0.as_ref() == author && self.writer.get(&key) == Some(&writer) {
+                if let Some(orig_id) = incoming_writes.get(&key) {
+                    if !write.confirmed_ids.contains(orig_id) {
+                        write.confirmed_ids.push(orig_id.clone());
+                    }
+                }
+            }
+        }
+        for (key, mut fw) in raw.failed_writes {
+            if key.0.as_ref() == author && self.writer.get(&key) == Some(&writer) {
+                if let Some(orig_id) = incoming_writes.get(&key) {
+                    fw.id.clone_from(orig_id);
+                    write.failed_writes.push(fw);
+                }
+            }
+        }
+        for (key, kind) in raw.failed_removals {
+            if key.0.as_ref() == author && incoming_removals.contains(&key) {
+                write.failed_removals.push(kind);
+            }
+        }
+        for id in already_confirmed {
+            if !write.confirmed_ids.contains(&id)
+                && !write.failed_writes.iter().any(|item| item.id == id)
+            {
+                write.confirmed_ids.push(id);
+            }
+        }
+        TakeReport {
+            offered_changed,
+            write,
+        }
     }
 
     fn has_ended(&self, key: &Key, version: u32) -> bool {
@@ -602,54 +808,166 @@ impl Kept {
     }
 
     /// Bring the disk to what is held here: only what changed, and each on its own, so
-    /// that one that fails holds up no other. What is written comes first: a text that
-    /// got another name is there twice for a moment, and never not at all.
-    /// What was saved or discarded goes whatever else the disk refuses.
-    fn write(&mut self, dir: &Path) -> std::io::Result<()> {
+    /// that one that fails holds up no other. Inspects each target live on disk before every
+    /// write or unlink so files damaged or sealed after startup are preserved byte-for-byte
+    /// and new text writes beside them under a fresh ULID.
+    fn write_raw(&mut self, dir: &Path) -> RawWriteReport {
         if self.behind.is_empty() {
-            return Ok(());
+            return RawWriteReport::default();
         }
-        self.own(dir)?;
-        let Some(ref lock) = self.lock else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ResourceBusy,
-                "another keeper process holds the unsaved-files folder",
-            ));
-        };
+        if let Err(error) = self.own(dir) {
+            return self.fail_all_behind_raw(error.kind());
+        }
+        if self.lock.is_none() {
+            return self.fail_all_behind_raw(std::io::ErrorKind::ResourceBusy);
+        }
         let folder = dir.join(FOLDER);
-        let mut why = None;
+        let mut report = RawWriteReport::default();
         let (written, removed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind)
             .into_iter()
             .partition(|key| self.texts.contains_key(key));
         for key in written.into_iter().chain(removed) {
-            let done = if self.unread.contains(&stem(&key)) {
-                Err(std::io::Error::other("its file could not be read before"))
-            } else if let Some(text) = self.texts.get(&key) {
-                let provisional = if key.0.is_none() {
-                    self.provisional.get(&key.1).map(String::as_str)
-                } else {
-                    None
+            let is_write = self.texts.contains_key(&key);
+            if is_write {
+                let mut active_key = key.clone();
+                let current_stem = stem(&active_key);
+                let live_protected = self.is_unread_stem(&current_stem)
+                    || file_of(&folder, &active_key).is_ok_and(|path| {
+                        matches!(
+                            inspect_target(&folder, &path, &current_stem),
+                            TargetState::PreserveAndSaveBeside
+                        )
+                    });
+                if live_protected {
+                    tracing::warn!(
+                        "preserving unreadable or sealed kept text untouched and writing beside it"
+                    );
+                    let redirected = self.redirect_beside(&active_key);
+                    report.redirects.push((active_key, redirected.clone()));
+                    active_key = redirected;
+                }
+                let done = match (self.texts.get(&active_key), self.lock.as_ref()) {
+                    (Some(text), Some(lock)) => {
+                        let provisional = if active_key.0.is_none() {
+                            self.provisional.get(&active_key.1).map(String::as_str)
+                        } else {
+                            None
+                        };
+                        write(&folder, &active_key, text, provisional, lock)
+                    }
+                    _ => Err(held_elsewhere_error()),
                 };
-                write(&folder, &key, text, provisional, lock)
-            } else if self
-                .moved
-                .get(&key)
-                .is_some_and(|to| self.behind.contains(to))
-            {
-                Err(std::io::Error::other(
-                    "it is not written under its new name yet",
-                ))
+                if let Err(error) = done {
+                    let kind = error.kind();
+                    if let Some(text) = self.texts.get(&active_key) {
+                        report.failed_writes.push((
+                            active_key.clone(),
+                            FailedWrite {
+                                id: text.id.clone(),
+                                name: text.name.clone(),
+                                kind,
+                            },
+                        ));
+                    }
+                    self.behind.insert(active_key);
+                } else {
+                    report.confirmed.push(active_key.clone());
+                    self.moved.remove(&active_key);
+                }
             } else {
-                remove(&folder, &key, lock)
-            };
-            if let Err(error) = done {
-                self.behind.insert(key);
-                why = why.or(Some(error));
-            } else {
-                self.moved.remove(&key);
+                let done = if self.is_unread_stem(&stem(&key)) {
+                    Err(std::io::Error::other("its file could not be read before"))
+                } else if self
+                    .moved
+                    .get(&key)
+                    .is_some_and(|to| self.behind.contains(to))
+                {
+                    Err(std::io::Error::other(
+                        "it is not written under its new name yet",
+                    ))
+                } else if let Some(ref lock) = self.lock {
+                    remove(&folder, &key, lock)
+                } else {
+                    Err(held_elsewhere_error())
+                };
+                if let Err(error) = done {
+                    report.failed_removals.push((key.clone(), error.kind()));
+                    self.behind.insert(key);
+                } else {
+                    self.moved.remove(&key);
+                }
             }
         }
-        why.map_or(Ok(()), Err)
+        report
+    }
+
+    /// Flush every pending write/removal and filter returned `confirmed_ids` and `failed_writes`
+    /// strictly to the active `(author, turn)`. Any failure belonging to another author or an
+    /// earlier turn sets `any_other_failed = true` without exposing its draft id or title.
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    fn write_detailed_for(
+        &mut self,
+        dir: &Path,
+        active_author: Option<&Author>,
+        active_turn: Turn,
+    ) -> WriteReport {
+        let raw = self.write_raw(dir);
+        let belongs_to_active = |key: &Key| -> bool {
+            if key.0.as_ref() != active_author {
+                return false;
+            }
+            if let Some((_, w_turn)) = self.writer.get(key) {
+                return *w_turn == active_turn;
+            }
+            if let Some((_, (_, w_turn))) = self.ended.get(key) {
+                return *w_turn == active_turn;
+            }
+            false
+        };
+        let mut report = WriteReport::default();
+        for key in raw.confirmed {
+            if belongs_to_active(&key) {
+                report.confirmed_ids.push(key.1);
+            }
+        }
+        for (key, failed) in raw.failed_writes {
+            if belongs_to_active(&key) {
+                report.failed_writes.push(failed);
+            } else {
+                report.any_other_failed = true;
+            }
+        }
+        for (key, kind) in raw.failed_removals {
+            if belongs_to_active(&key) {
+                report.failed_removals.push(kind);
+            } else {
+                report.any_other_failed = true;
+            }
+        }
+        report
+    }
+
+    fn fail_all_behind_raw(&self, kind: std::io::ErrorKind) -> RawWriteReport {
+        let mut report = RawWriteReport::default();
+        for key in &self.behind {
+            if let Some(text) = self.texts.get(key) {
+                report.failed_writes.push((
+                    key.clone(),
+                    FailedWrite {
+                        id: text.id.clone(),
+                        name: text.name.clone(),
+                        kind,
+                    },
+                ));
+            } else {
+                report.failed_removals.push((key.clone(), kind));
+            }
+        }
+        report
+    }
+
+    fn write(&mut self, dir: &Path) -> std::io::Result<()> {
+        self.write_raw(dir).first_error().map_or(Ok(()), Err)
     }
 
     /// What `page` may offer to `author`: what no other page has. One of its own that is
@@ -848,9 +1166,10 @@ fn with<T>(dir: &Path, body: impl FnOnce(&mut Kept, &Turns, &Path) -> T) -> T {
     done
 }
 
-/// [`Kept::take`] for `page`, while `still` says that it is there; and whether what other
-/// pages offer changed. `loose` are those it has in no editor any more: they only wait from
-/// now on, and a quit takes none of them.
+/// [`Kept::take`] for `page`, while `still` says that it is there; returns whether what
+/// other pages offer changed together with per-text confirmation and failure details.
+/// `loose` are those it has in no editor any more: they only wait from now on, and a quit
+/// takes none of them.
 pub(crate) fn take(
     dir: &Path,
     page: Page,
@@ -859,9 +1178,24 @@ pub(crate) fn take(
     texts: Vec<KeptTextVm>,
     ended: Vec<TextEndVm>,
     loose: &[String],
-) -> Result<(bool, std::io::Result<()>), NeverGiven> {
+) -> Result<TakeReport, NeverGiven> {
     if !process_may_own_folder() {
-        return Ok((false, Err(held_elsewhere_error())));
+        let kind = held_elsewhere_error().kind();
+        let mut write = WriteReport::default();
+        for text in texts {
+            write.failed_writes.push(FailedWrite {
+                id: text.id,
+                name: text.name,
+                kind,
+            });
+        }
+        if !ended.is_empty() {
+            write.failed_removals.push(kind);
+        }
+        return Ok(TakeReport {
+            offered_changed: false,
+            write,
+        });
     }
     with(dir, |kept, turns, dir| {
         let proof = turns.proof_of(turn)?;
@@ -1016,6 +1350,21 @@ pub(crate) fn discard(dir: &Path, asked: Vec<Asked>) -> std::io::Result<()> {
     })
 }
 
+/// Flush every pending kept text to disk and report per-text confirmation and failures
+/// strictly filtered to the active `(author, turn)` so another author's or earlier turn's
+/// draft ids/titles are never leaked (while still recording `any_other_failed`).
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn settle_detailed(dir: &Path) -> std::io::Result<(usize, WriteReport)> {
+    if !process_may_own_folder() {
+        return Err(held_elsewhere_error());
+    }
+    with(dir, |kept, turns, dir| {
+        kept.own(dir)?;
+        let report = kept.write_detailed_for(dir, turns.author(), turns.now());
+        Ok((kept.texts.len(), report))
+    })
+}
+
 /// keeper ends: what the disk did not take before is tried once more. How many stay.
 pub(crate) fn settle(dir: &Path) -> std::io::Result<usize> {
     if !process_may_own_folder() {
@@ -1026,6 +1375,60 @@ pub(crate) fn settle(dir: &Path) -> std::io::Result<usize> {
         kept.write(dir)?;
         Ok(kept.texts.len())
     })
+}
+
+fn strip_sealed_ending(name: &str) -> Option<&str> {
+    let (at, _) = name.rmatch_indices('.').next()?;
+    let (stem, end) = name.split_at(at);
+    keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING).then_some(stem)
+}
+
+fn sealed_json_stem(name: &str) -> Option<String> {
+    let plain_name = strip_sealed_ending(name)?;
+    let plain_path = Path::new(plain_name);
+    let is_json = plain_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| keeper_paths::names::same_entry_folded(ext, TEXT));
+    if !is_json {
+        return None;
+    }
+    plain_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_owned)
+}
+
+fn has_sealed_companion(folder: &Path, path: &Path) -> std::io::Result<bool> {
+    let Some(plain_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(false);
+    };
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(|name| {
+            strip_sealed_ending(name)
+                .is_some_and(|stem| keeper_paths::names::same_entry_folded(stem, plain_name))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags.bits().cast_signed());
+    }
+    options.open(path)
 }
 
 /// What an earlier run left in `dir`.
@@ -1051,8 +1454,23 @@ fn read(dir: &Path, _lock: &FolderLock) -> std::io::Result<Found> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
         Err(error) => return Err(error),
     };
+    let mut plain_json: Vec<(PathBuf, String)> = Vec::new();
     for entry in entries {
         let path = entry?.path();
+        if let Some(stem) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(sealed_json_stem)
+        {
+            found.unread.insert(stem);
+            found.why = found.why.or_else(|| {
+                Some(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "a sealed kept text stands here",
+                ))
+            });
+            continue;
+        }
         let end = path.extension().and_then(|end| end.to_str());
         if end == Some(CUT_OFF) {
             // Exclusive folder lock is held: this is what a write that was cut off left.
@@ -1061,14 +1479,34 @@ fn read(dir: &Path, _lock: &FolderLock) -> std::io::Result<Found> {
             }
             continue;
         }
-        let name = path.file_stem().and_then(|name| name.to_str());
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
         let (Some(TEXT), Some(name)) = (end, name) else {
             continue;
         };
-        match read_one(&folder, &path, name) {
+        plain_json.push((path, name));
+    }
+    for (path, name) in plain_json {
+        if found
+            .unread
+            .iter()
+            .any(|sealed| keeper_paths::names::same_entry_folded(sealed, &name))
+        {
+            found.unread.insert(name);
+            continue;
+        }
+        match read_one(&folder, &path, &name) {
             Ok(text) => found.texts.extend(text),
             Err(error) => {
-                found.unread.insert(name.to_owned());
+                // A directory obstacle at `<stem>.json` stays a blocked path (not a preserved
+                // damaged/sealed draft), so writes report failure instead of redirecting beside it.
+                let is_dir =
+                    std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir());
+                if !is_dir {
+                    found.unread.insert(name);
+                }
                 found.why = found.why.or(Some(error));
             }
         }
@@ -1083,7 +1521,34 @@ fn read_one(
     path: &Path,
     name: &str,
 ) -> std::io::Result<Option<(Key, Option<String>, KeptTextVm)>> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a kept text is not a regular file",
+        ));
+    }
+    let mut file = open_readonly_nofollow(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a kept text is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a kept text changed while opening",
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let (kind, line, column) = match serde_json::from_slice::<Stored>(&bytes) {
         Ok(Stored {
             owner,
@@ -1138,13 +1603,116 @@ fn file_of(folder: &Path, key: &Key) -> std::io::Result<PathBuf> {
     Ok(folder.join(format!("{}.json", stem(key))))
 }
 
+enum TargetState {
+    Absent,
+    Readable,
+    PreserveAndSaveBeside,
+    Blocked(std::io::ErrorKind),
+}
+
+/// Live on-disk check before every overwrite or unlink so a file damaged, replaced by a
+/// symlink, or accompanied by `.kseal`/`.KSEAL` after startup is never clobbered or deleted.
+fn inspect_target(folder: &Path, path: &Path, expected_stem: &str) -> TargetState {
+    use std::io::Read as _;
+
+    match check_real_dir(folder) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return TargetState::Absent,
+        Err(error) => return TargetState::Blocked(error.kind()),
+    }
+    match has_sealed_companion(folder, path) {
+        Ok(true) => return TargetState::PreserveAndSaveBeside,
+        Ok(false) => {}
+        Err(error) => return TargetState::Blocked(error.kind()),
+    }
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return TargetState::Absent,
+        Err(error) => return TargetState::Blocked(error.kind()),
+    };
+    if lmeta.file_type().is_symlink() {
+        return TargetState::PreserveAndSaveBeside;
+    }
+    if !lmeta.file_type().is_file() {
+        return TargetState::Blocked(std::io::ErrorKind::PermissionDenied);
+    }
+    let mut file = match open_readonly_nofollow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return TargetState::Absent,
+        Err(error) => return TargetState::Blocked(error.kind()),
+    };
+    let fmeta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return TargetState::Blocked(error.kind()),
+    };
+    if !fmeta.file_type().is_file() {
+        return TargetState::PreserveAndSaveBeside;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return TargetState::PreserveAndSaveBeside;
+        }
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        return TargetState::Blocked(error.kind());
+    }
+    match serde_json::from_slice::<Stored>(&bytes) {
+        Ok(Stored { owner, text, .. }) => {
+            if stem(&(owner, text.id)) == expected_stem {
+                TargetState::Readable
+            } else {
+                TargetState::PreserveAndSaveBeside
+            }
+        }
+        Err(_) => TargetState::PreserveAndSaveBeside,
+    }
+}
+
 fn remove(folder: &Path, key: &Key, _lock: &FolderLock) -> std::io::Result<()> {
     check_real_dir(folder)?;
-    match std::fs::remove_file(file_of(folder, key)?) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-        // Else a power cut brings back what the person discarded.
-        Ok(()) => sync_folder(folder),
+    let path = file_of(folder, key)?;
+    match inspect_target(folder, &path, &stem(key)) {
+        TargetState::Absent => return Ok(()),
+        TargetState::Readable => {}
+        TargetState::PreserveAndSaveBeside => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a damaged or sealed kept text is preserved untouched",
+            ));
+        }
+        TargetState::Blocked(kind) => return Err(std::io::Error::from(kind)),
+    }
+    #[cfg(unix)]
+    {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        use rustix::fs::{unlinkat, AtFlags};
+        use rustix::io::Errno;
+
+        let Some(name) = path.file_name() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "kept text path has no file name",
+            ));
+        };
+        let Some(dir_fd) = open_folder(folder, LinkedFolder::Refused)? else {
+            return Ok(());
+        };
+        match unlinkat(&dir_fd, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => std::fs::File::from(dir_fd).sync_all(),
+            Err(errno) => Err(std::io::Error::from(errno)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            // Else a power cut brings back what the person discarded.
+            Ok(()) => sync_folder(folder),
+        }
     }
 }
 
@@ -1155,24 +1723,25 @@ fn is_hex_digest(mark: &str) -> bool {
 
 /// Validate that `folder` is a real directory, never a symlink.
 fn check_real_dir(folder: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(folder)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the unsaved-files folder is not a real directory",
-        ));
-    }
     #[cfg(unix)]
     {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        std::os::unix::fs::OpenOptionsExt::custom_flags(
-            &mut options,
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY).bits() as i32,
-        );
-        let _ = options.open(folder)?;
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        if open_folder(folder, LinkedFolder::Refused)?.is_none() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(folder)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the unsaved-files folder is not a real directory",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Make the folder, for this user alone; reject symlinked or non-directory paths.
@@ -1182,15 +1751,20 @@ fn make(folder: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let mut made = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+    let made = {
+        let mut made = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+        made
+    };
+    #[cfg(not(unix))]
+    let made = std::fs::DirBuilder::new();
     match made.create(folder) {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => check_real_dir(folder),
         Err(error) => Err(error),
         Ok(()) => {
             check_real_dir(folder)?;
-            folder.parent().map_or(Ok(()), sync_folder)
+            folder.parent().map_or(Ok(()), sync_parent_folder)
         }
     }
 }
@@ -1205,6 +1779,16 @@ fn write(
     use std::io::Write as _;
     let path = file_of(folder, key)?;
     make(folder)?;
+    match inspect_target(folder, &path, &stem(key)) {
+        TargetState::Absent | TargetState::Readable => {}
+        TargetState::PreserveAndSaveBeside => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a damaged or sealed kept text stands here",
+            ));
+        }
+        TargetState::Blocked(kind) => return Err(std::io::Error::from(kind)),
+    }
     let bytes = serde_json::to_vec(&Stored {
         owner: key.0.clone(),
         provisional: provisional.map(str::to_owned),
@@ -1214,7 +1798,13 @@ fn write(
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            rustix::fs::OFlags::NOFOLLOW.bits().cast_signed(),
+        );
+    }
     let written = options
         .open(&temporary)
         .and_then(|mut file| {
@@ -1230,10 +1820,31 @@ fn write(
 }
 
 /// Windows commits a name with its file and opens no folder.
+#[cfg(unix)]
 fn sync_folder(dir: &Path) -> std::io::Result<()> {
-    if cfg!(unix) {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
+    use keeper_ports::sealed::{open_folder, LinkedFolder};
+    let Some(fd) = open_folder(dir, LinkedFolder::Refused)? else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    };
+    std::fs::File::from(fd).sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_folder(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_folder(dir: &Path) -> std::io::Result<()> {
+    use keeper_ports::sealed::{open_folder, LinkedFolder};
+    let Some(fd) = open_folder(dir, LinkedFolder::Followed)? else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    };
+    std::fs::File::from(fd).sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_folder(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

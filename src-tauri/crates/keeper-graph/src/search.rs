@@ -25,6 +25,7 @@
 //! are shown.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_graph_api::{
@@ -32,13 +33,18 @@ use keeper_graph_api::{
     GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex,
     SearchQuestion, SearchRanked, Until, NEAREST,
 };
-use keeper_ports::{LinkState, Source};
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
+    ReplicaError, ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase,
+    WindowState,
+};
 use keeper_runtime_api::OpError;
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 
 use crate::find::{self, Parsed, Scope};
 use crate::module::river_error;
-use crate::paths::{folders, rows_of, under};
+use crate::paths::{folders_until, rows_of_until, under};
 use crate::river::{self, Reader, RiverError, ACTIVE};
 use crate::ui::Graph;
 
@@ -61,6 +67,206 @@ const FURTHER: usize = 10;
 /// gone since it read them, and some are the graph's own definitions.
 const NEAREST_ASKED: usize = 2 * NEAREST;
 
+/// Wraps a [`Replica`] so every SQL query anywhere inside `graph.search`
+/// aborts immediately with zero inner queries once `until` expires.
+struct UntilReplica {
+    inner: Arc<dyn Replica>,
+    until: Until,
+}
+
+impl UntilReplica {
+    fn check(&self) -> Result<(), ReplicaError> {
+        if self.until.over() || keeper_private::deadline_over() {
+            return Err(ReplicaError::Client("search_too_long".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+impl Replica for UntilReplica {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.inner.mutate(ops)
+    }
+
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.check()?;
+        self.inner.query(sql, params)
+    }
+
+    fn query_at(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<(Vec<Map<String, Value>>, Option<String>), ReplicaError> {
+        self.check()?;
+        self.inner.query_at(sql, params)
+    }
+
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.check()?;
+        self.inner.query_covered(sql, params, base, units)
+    }
+
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+
+    fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner
+            .commit_with_blobs_superseding(blobs, ops, earlier)
+    }
+
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.row_unheard(table, row_id)
+    }
+
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.check()?;
+        self.inner.remote_query(operation_id, params)
+    }
+
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+
+    fn state(&self) -> ReplicaState {
+        self.inner.state()
+    }
+
+    fn watch(&self) -> watch::Receiver<ReplicaState> {
+        self.inner.watch()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+fn bounded_source(source: &Source, until: Option<&Until>) -> Source {
+    match until {
+        Some(until) => Source {
+            replica: Arc::new(UntilReplica {
+                inner: Arc::clone(&source.replica),
+                until: until.clone(),
+            }),
+            ..source.clone()
+        },
+        None => source.clone(),
+    }
+}
+
+fn deadline_over(until: Option<&Until>) -> bool {
+    until.is_some_and(Until::over) || keeper_private::deadline_over()
+}
+
+fn search_error(error: RiverError, until: Option<&Until>) -> OpError {
+    if deadline_over(until) {
+        return asked::too_long();
+    }
+    river_error(error)
+}
+
 /// One page of `input` over `source`.
 ///
 /// # Errors
@@ -68,6 +274,20 @@ const NEAREST_ASKED: usize = 2 * NEAREST;
 /// `/text`, `/limit`, `/after` or a filter out of its bounds; an unknown
 /// collection; rows not on this device; `until` came before the answer.
 pub fn search(
+    source: &Source,
+    input: &Search,
+    index: Option<&dyn SearchIndex>,
+    until: Option<&Until>,
+) -> Result<GraphSearchVm, OpError> {
+    match until {
+        Some(until) => keeper_private::with_deadline(until.at, Arc::clone(&until.off), || {
+            search_inner(source, input, index, Some(until))
+        }),
+        None => search_inner(source, input, index, None),
+    }
+}
+
+fn search_inner(
     source: &Source,
     input: &Search,
     index: Option<&dyn SearchIndex>,
@@ -99,6 +319,9 @@ pub fn search(
     ) {
         return Ok(answer);
     }
+    if deadline_over(until) {
+        return Err(asked::too_long());
+    }
     let mut question = SearchQuestion {
         text: text.to_owned(),
         mode: input.mode,
@@ -108,44 +331,68 @@ pub fn search(
         nearest: (!filters.of_nodes()).then_some(NEAREST_ASKED),
         until: until.cloned(),
     };
-    let graph = Graph::new(source.replica.as_ref(), &source.database);
+    let bounded = bounded_source(source, until);
+    let graph = Graph::new(bounded.replica.as_ref(), &bounded.database);
     let reader = Reader {
         graph: &graph,
-        domain: &source.database,
+        domain: &bounded.database,
     };
     let mut scope = None;
     let there = loop {
         let ranking =
             index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
         // An index stops then and answers nothing, which is no index missing.
-        if until.is_some_and(Until::over) {
+        if deadline_over(until) {
             return Err(asked::too_long());
         }
         let Some(ranking) = ranking else {
-            let mut answer = by_name(source, input, text)?;
+            let mut answer = by_name(&bounded, input, text, until)?;
             answer.index.problem =
                 index.and_then(|index| index.problem(&input.target.server, &source.database));
+            if deadline_over(until) {
+                return Err(asked::too_long());
+            }
             return Ok(answer);
         };
         if scope.is_none() {
-            scope = find::scope(&reader, &filters).map_err(river_error)?;
+            scope = find::scope(&reader, &filters).map_err(|e| search_error(e, until))?;
+            if deadline_over(until) {
+                return Err(asked::too_long());
+            }
         }
         let all = ranking.ranked.len() < question.most;
-        let there = There::of(
+        let Some(there) = There::of(
             &reader,
             &filters,
             scope.as_ref(),
             input.mode,
             ranking.ranked,
+            until,
         )
-        .map_err(river_error)?;
+        .map_err(|e| search_error(e, until))?
+        else {
+            return Err(asked::too_long());
+        };
         if all || there.hits.len() > MOST {
             answer.index = ranking.index;
             break there;
         }
+        if deadline_over(until) {
+            return Err(asked::too_long());
+        }
         question.most = question.most.saturating_mul(FURTHER);
     };
-    let page = Page::of(&reader, &filters, scope.as_ref(), there).map_err(river_error)?;
+    if deadline_over(until) {
+        return Err(asked::too_long());
+    }
+    let Some(page) = Page::of(&reader, &filters, scope.as_ref(), there, until)
+        .map_err(|e| search_error(e, until))?
+    else {
+        return Err(asked::too_long());
+    };
+    if deadline_over(until) {
+        return Err(asked::too_long());
+    }
     answer.hits = page.hits;
     answer.count = page.count;
     answer.next = page.next;
@@ -200,11 +447,17 @@ impl There {
         scope: Option<&Scope>,
         mode: GraphSearchMode,
         ranked: Vec<SearchRanked>,
-    ) -> Result<Self, RiverError> {
+        until: Option<&Until>,
+    ) -> Result<Option<Self>, RiverError> {
         let entries: Vec<String> = ranked.iter().filter_map(|r| r.entry.clone()).collect();
-        let files = files(reader, &entries)?;
-        let hits = nearest(there(reader, filters, scope, ranked, &files)?, mode);
-        Ok(Self { hits, files })
+        let Some(files) = files(reader, &entries, until)? else {
+            return Ok(None);
+        };
+        let Some(hits) = there(reader, filters, scope, ranked, &files, until)? else {
+            return Ok(None);
+        };
+        let hits = nearest(hits, mode);
+        Ok(Some(Self { hits, files }))
     }
 }
 
@@ -220,7 +473,11 @@ impl Page {
         filters: &Parsed,
         scope: Option<&Scope>,
         there: There,
-    ) -> Result<Self, RiverError> {
+        until: Option<&Until>,
+    ) -> Result<Option<Self>, RiverError> {
+        if deadline_over(until) {
+            return Ok(None);
+        }
         let There {
             mut hits,
             mut files,
@@ -241,8 +498,15 @@ impl Page {
                 Now::File(id) => entries.push(id.clone()),
             }
         }
-        let mut placed = find::placed(reader, filters, scope, &nodes)?;
-        let mut folders = folders(reader, &entries)?;
+        let Some(mut placed) = find::placed(reader, filters, scope, &nodes, until)? else {
+            return Ok(None);
+        };
+        let Some(mut folders) = folders_until(reader, &entries, until)? else {
+            return Ok(None);
+        };
+        if deadline_over(until) {
+            return Ok(None);
+        }
         // Read a moment after the ranked were: what went meanwhile is left
         // out here too.
         let hits = page
@@ -255,23 +519,24 @@ impl Page {
                 }
             })
             .collect();
-        Ok(Self {
+        Ok(Some(Self {
             hits,
             count,
             next: more.then(|| end.to_string()),
-        })
+        }))
     }
 }
 
 /// What of `ranked` the rows still show and the filters let through, once
-/// each, in its order.
+/// each, in its order. Returns `Ok(None)` when `until` has passed.
 fn there(
     reader: &Reader<'_>,
     filters: &Parsed,
     scope: Option<&Scope>,
     ranked: Vec<SearchRanked>,
     files: &HashMap<String, File>,
-) -> Result<Vec<(Now, SearchRanked)>, RiverError> {
+    until: Option<&Until>,
+) -> Result<Option<Vec<(Now, SearchRanked)>>, RiverError> {
     // The index may be a moment behind: a file it knows alone may have got a
     // node since.
     let nodes: HashSet<&String> = ranked
@@ -280,7 +545,9 @@ fn there(
         .chain(files.values().filter_map(|file| file.node.as_ref()))
         .collect();
     let nodes: Vec<String> = nodes.into_iter().cloned().collect();
-    let through = find::among(reader, filters, scope, &nodes)?;
+    let Some(through) = find::among(reader, filters, scope, &nodes, until)? else {
+        return Ok(None);
+    };
     let mut seen: HashSet<String> = HashSet::with_capacity(ranked.len());
     let mut there = Vec::with_capacity(ranked.len());
     for mut ranked in ranked {
@@ -312,7 +579,7 @@ fn there(
             there.push((now, ranked));
         }
     }
-    Ok(there)
+    Ok(Some(there))
 }
 
 /// `there` without what was ranked for its meaning alone and is not among the
@@ -328,8 +595,13 @@ fn nearest(mut there: Vec<(Now, SearchRanked)>, mode: GraphSearchMode) -> Vec<(N
     there
 }
 
-/// Those of `entries` that are live files.
-fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File>, RiverError> {
+/// Those of `entries` that are live files. Returns `Ok(None)` when `until` has
+/// passed.
+fn files(
+    reader: &Reader<'_>,
+    entries: &[String],
+    until: Option<&Until>,
+) -> Result<Option<HashMap<String, File>>, RiverError> {
     let sql = format!(
         "SELECT f.id AS id, f.name AS name, f.drive_key AS drive, \
            (SELECT n.id FROM kg_file_refs r JOIN kg_nodes n ON n.graph = r.graph \
@@ -338,7 +610,9 @@ fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File
          FROM files_entries f WHERE f.domain = ?1 AND f.kind = 'file' \
          AND f.lifecycle = 'live' AND f.id IN (SELECT value FROM json_each(?2))"
     );
-    let rows = rows_of(reader, &sql, entries)?;
+    let Some(rows) = rows_of_until(reader, &sql, entries, until)? else {
+        return Ok(None);
+    };
     let file = |row: &Map<String, Value>| {
         if is_reserved_drive_key(row.get("drive")?.as_str()?) {
             return None;
@@ -347,7 +621,7 @@ fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File
         let node = river::text(row, "node");
         Some((river::text(row, "id")?, File { name, node }))
     };
-    Ok(rows.iter().filter_map(file).collect())
+    Ok(Some(rows.iter().filter_map(file).collect()))
 }
 
 // ── Hits ──────────────────────────────────────────────────────────────────
@@ -414,10 +688,24 @@ fn of_file(
 
 /// One page of what `graph.find` finds: `text` as one piece in a title, a
 /// description or a property.
-fn by_name(source: &Source, input: &Search, text: &str) -> Result<GraphSearchVm, OpError> {
+fn by_name(
+    source: &Source,
+    input: &Search,
+    text: &str,
+    until: Option<&Until>,
+) -> Result<GraphSearchVm, OpError> {
+    if deadline_over(until) {
+        return Err(asked::too_long());
+    }
     let text: String = text.chars().take(find::MAX_TEXT).collect();
     let asked = find::parse(&narrowed(input, Some(text.clone())))?.no_definitions();
-    let page = find::find(source, &asked).map_err(river_error)?;
+    let Some(page) = find::find_until(source, &asked, until).map_err(|e| search_error(e, until))?
+    else {
+        return Err(asked::too_long());
+    };
+    if deadline_over(until) {
+        return Err(asked::too_long());
+    }
     let hits = page
         .groups
         .into_iter()

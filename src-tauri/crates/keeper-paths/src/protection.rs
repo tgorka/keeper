@@ -10,10 +10,64 @@ use std::path::{Path, PathBuf};
 pub const PROTECTION: &str = "protection";
 /// What the latch's folder adds to the data directory's name.
 pub const LATCH: &str = ".latch";
+/// Plain non-secret folder layout descriptor inside `protection/` (AD-5).
+/// Absent when no closed folder is configured.
+pub const FOLDER_CONFIG: &str = "folder.json";
+/// Single sentinel file inside the bare mount point (`~/keeper`) when closed
+/// (AD-5): prevents deleting an empty directory and proves the bare folder has
+/// not been replaced or written to while closed.
+pub const BARE_SENTINEL: &str = ".keeper-closed";
+/// Hidden subfolder inside the mounted closed folder (AD-5) holding keeper's
+/// own closed-folder state (excluded from every drive).
+pub const HIDDEN_DIR: &str = ".keeper-internal";
+/// File name of the closed folder's pair marker inside [`HIDDEN_DIR`] (AD-24).
+pub const PAIR_MARKER: &str = "pair";
+/// Logical file stem of the directory's pair half inside `protection/`
+/// (`pair.kseal`, purpose `pair`, AD-24).
+pub const PAIR_SEALED: &str = "pair";
+/// Authenticated migration journal inside `protection/` (AD-23).
+pub const MIGRATION_JOURNAL: &str = "migration.json";
+/// Staged replacement for [`MIGRATION_JOURNAL`] during atomic writes (AD-23).
+pub const MIGRATION_JOURNAL_NEW: &str = "migration.json.new";
+/// Pre-allocated disk headroom file inside `protection/` reserved for journal
+/// updates during switching and rollback (AD-23).
+pub const MIGRATION_RESERVE: &str = "migration.reserve";
+/// Exclusive run lock inside `protection/` preventing concurrent migrations.
+pub const MIGRATION_LOCK: &str = "migration.lock";
 
 /// `<data directory>/protection`.
 pub fn envelope_folder(data_dir: &Path) -> PathBuf {
     data_dir.join(PROTECTION)
+}
+
+/// `<data directory>/protection/folder.json`.
+pub fn folder_config(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(FOLDER_CONFIG)
+}
+
+/// `<data directory>/protection/migration.json`.
+pub fn migration_journal(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(MIGRATION_JOURNAL)
+}
+
+/// `<data directory>/protection/migration.reserve`.
+pub fn migration_reserve(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(MIGRATION_RESERVE)
+}
+
+/// `<data directory>/protection/migration.lock`.
+pub fn migration_lock(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(MIGRATION_LOCK)
+}
+
+/// `<mount point>/.keeper-closed`.
+pub fn bare_sentinel(mount_point: &Path) -> PathBuf {
+    mount_point.join(BARE_SENTINEL)
+}
+
+/// `<mount point>/.keeper-internal`.
+pub fn hidden_dir(mount_point: &Path) -> PathBuf {
+    mount_point.join(HIDDEN_DIR)
 }
 
 /// `<data directory>.latch`, beside the real data directory and never beside a

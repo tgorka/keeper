@@ -91,6 +91,8 @@ pub mod pair;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod ports;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod private_warm;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod proxy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod search;
@@ -125,7 +127,10 @@ pub use desktop::{
     domain_kinds, graph_parts, takes_programs, A2uiSlot, Composed, LiveDispatch, Shell, StateSlot,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use headless::{Headless, HeadlessError, ShellStarter, Stopped, STOP_WITHIN};
+pub use headless::{
+    Headless, HeadlessError, LockedHeadless, LockedOpenWindow, LockedState, ShellStarter, Stopped,
+    STOP_WITHIN,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use keeper_daemon_api::HostState;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -381,6 +386,10 @@ pub struct Core {
     /// The search index of the live binding's domains ([`search::Search`]).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     search: Arc<search::Search>,
+    /// Quiet background warmer for local `private.db` judgements
+    /// ([`private_warm::Warmer`]).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    private_warm: Arc<private_warm::Warmer>,
     /// Shared state for `window.show` (CV/AD-7): monotonic sequence counter,
     /// foreground-rate bucket shared with `open_window`, and delivery sink.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -453,6 +462,8 @@ impl Core {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             search: Arc::default(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
+            private_warm: Arc::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             show,
         })
     }
@@ -471,6 +482,13 @@ impl Core {
     #[must_use]
     pub fn state_ready(&self) -> bool {
         self.state.is_none_or(|slot| slot.get().is_some())
+    }
+
+    /// Local drive bindings or held folders changed: invalidate companion
+    /// neighbour work and notify listeners.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn notify_drives_changed(&self) {
+        self.companion.drives_changed();
     }
 
     /// The live runtime's local dispatcher: the person's door to its
@@ -545,6 +563,13 @@ impl Core {
         // A new live runtime may draw another registry (the bound `graph`'s
         // River view): whoever follows it reads it again.
         self.registry.send_modify(|generation| *generation += 1);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.private_warm.stop();
     }
 }
 

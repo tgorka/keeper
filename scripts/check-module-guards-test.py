@@ -287,6 +287,7 @@ with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
         "rmcp": "0.1.0",
         "webkit2gtk": "0.1.0",
         "keeper-vault": "0.1.0",
+        "keeper-migrate": "0.1.0",
     }
     (root / "Cargo.toml").write_text(
         '[workspace]\nresolver = "2"\nmembers = ' + json.dumps(list(member_roles)) +
@@ -383,6 +384,9 @@ with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
         ("vault-free", "keeper-nse", "dependencies", "keeper-vault", "../vendor/keeper-vault"),
         # A program of its own that no other rule names together with the vault.
         ("vault-free", "keeper-web-host", "dependencies", "keeper-vault", "../vendor/keeper-vault"),
+        ("vault-free", "keeper-cli", "dependencies", "keeper-migrate", "../vendor/keeper-migrate"),
+        ("vault-free", "keeper-nse", "dependencies", "keeper-migrate", "../vendor/keeper-migrate"),
+        ("vault-free", "keeper-web-host", "dependencies", "keeper-migrate", "../vendor/keeper-migrate"),
         ("cli-a2ui-free", "keeper-cli", "dependencies", "keeper-a2ui-api", "../keeper-a2ui-api"),
     ]
 

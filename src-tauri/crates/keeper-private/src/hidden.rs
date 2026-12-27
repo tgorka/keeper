@@ -11,12 +11,13 @@
 //! are left out, for they were made of its members' words.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use keeper_graph_protocol::private::{is_private, judge, Judged};
 use keeper_paths::names::name_fold;
 
 use crate::judged::{Judgements, MOST, PANEL_MAX_BYTES};
-use crate::rows::{Entry, Rows};
+use crate::rows::{Entry, Rows, RowsMeta};
 
 /// The ends of the names of plain-text/markup files that can hold a tag.
 pub(crate) const READ: [&str; 7] = [".md", ".markdown", ".txt", ".org", ".rst", ".html", ".htm"];
@@ -165,14 +166,10 @@ pub(crate) struct Hidden {
     pub(crate) paths: HashMap<String, HashMap<String, String>>,
     /// Live files left out for being unread and for nothing else.
     pub(crate) unread: Vec<Unread>,
-    /// Every node and entry there is, and the entries that can hold a tag.
-    pub(crate) known: HashSet<String>,
-    pub(crate) readable: HashSet<String>,
-    /// Current name, kind, revision and content of every known entry.
-    pub(crate) entry_meta: HashMap<String, EntryMeta>,
     /// The nodes of each unread file.
     pub(crate) of_entry: HashMap<String, Vec<String>>,
-    pub(crate) columns: HashMap<String, Vec<String>>,
+    /// Judgement-independent snapshot metadata shared from `Rows`.
+    pub(crate) meta: Arc<RowsMeta>,
 }
 
 /// What leads to what, by number.
@@ -335,36 +332,9 @@ impl Hidden {
                     })
                 })
                 .collect(),
-            known: rows
-                .nodes
-                .iter()
-                .map(|node| node.id.clone())
-                .chain(rows.entries.iter().map(|entry| entry.id.clone()))
-                .collect(),
-            readable: rows
-                .entries
-                .iter()
-                .filter(|entry| entry.file && can_hold_a_tag(&entry.name))
-                .map(|entry| entry.id.clone())
-                .collect(),
-            entry_meta: rows
-                .entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.id.clone(),
-                        EntryMeta {
-                            name: entry.name.clone(),
-                            file: entry.file,
-                            content: entry.content.clone(),
-                            size: entry.size,
-                        },
-                    )
-                })
-                .collect(),
             tags: marks.clone(),
             marks,
-            columns: rows.columns.clone(),
+            meta: Arc::clone(&rows.meta),
             ..Self::default()
         };
         let waiting: HashSet<&str> = hidden.unread.iter().map(|u| u.entry.as_str()).collect();
@@ -603,6 +573,34 @@ fn seeds<'a>(
         }
     }
     (marked, waits)
+}
+
+/// Live, taggable, size-bounded entries of `entries` whose content has not yet
+/// been judged in `judged`. Used by quiet background warming without running a
+/// full graph reachability pass.
+pub(crate) fn unread_entries(entries: &[Entry], judged: &Judgements) -> Vec<Unread> {
+    entries
+        .iter()
+        .filter(|entry| entry.file && entry.live && can_hold_a_tag(&entry.name))
+        .filter_map(|entry| {
+            let content = entry.content.as_deref()?;
+            let max_bytes = max_bytes_for(&entry.name);
+            if entry.size.is_some_and(|size| size > max_bytes) {
+                return None;
+            }
+            if judged.open_for(&entry.name, content, entry.size).is_some() {
+                return None;
+            }
+            Some(Unread {
+                entry: entry.id.clone(),
+                drive: entry.drive.clone(),
+                parent: entry.parent.clone(),
+                content: content.to_owned(),
+                size: entry.size,
+                max_bytes,
+            })
+        })
+        .collect()
 }
 
 /// A recording is one thing: a folder with a manifest and with sound, a picture

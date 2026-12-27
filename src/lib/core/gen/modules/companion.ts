@@ -2,6 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 import type { CompanionNeedsVm } from "@/lib/ipc/gen/CompanionNeedsVm";
+import type { CompanionNeighboursVm } from "@/lib/ipc/gen/CompanionNeighboursVm";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionSpeechStatusVm } from "@/lib/ipc/gen/CompanionSpeechStatusVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
@@ -9,6 +10,7 @@ import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm"
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { KeepInput } from "@/lib/ipc/gen/KeepInput";
 import type { NeedsInput } from "@/lib/ipc/gen/NeedsInput";
+import type { NeighboursInput } from "@/lib/ipc/gen/NeighboursInput";
 import type { NextInput } from "@/lib/ipc/gen/NextInput";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
 import type { OrganizedVm } from "@/lib/ipc/gen/OrganizedVm";
@@ -38,9 +40,10 @@ import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
 import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/modules/companion.json` these types were generated from. */
-export const MODULE_DIGEST = "ab236d0250dfdf97b1805149defa151eacdf3e518fce4ab9c81a97f6cdc93528";
+export const MODULE_DIGEST = "5208fafa28e1dfe55b862848a16c44244239e892272a217c22170e19d6e09b38";
 
 export type { CompanionNeedsVm };
+export type { CompanionNeighboursVm };
 export type { CompanionSettingsVm };
 export type { CompanionSpeechStatusVm };
 export type { CompanionStatusVm };
@@ -48,6 +51,7 @@ export type { CompanionTranscriptVm };
 export type { CompanionWorkflowsVm };
 export type { KeepInput };
 export type { NeedsInput };
+export type { NeighboursInput };
 export type { NextInput };
 export type { OrganizeInput };
 export type { OrganizedVm };
@@ -106,6 +110,12 @@ export interface CompanionOperations {
     effect: "secret";
     input: NeedsInput;
     output: CompanionNeedsVm;
+  };
+  "companion.neighbours": {
+    kind: "query";
+    effect: "secret";
+    input: NeighboursInput;
+    output: CompanionNeighboursVm;
   };
   "companion.next": {
     kind: "query";

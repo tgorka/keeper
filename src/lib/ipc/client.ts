@@ -947,6 +947,7 @@ import type { EmbeddingModelVm } from "./gen/EmbeddingModelVm";
 import type { EncryptionStatusBatch } from "./gen/EncryptionStatusBatch";
 import type { ExportProgressVm } from "./gen/ExportProgressVm";
 import type { ExportRequestVm } from "./gen/ExportRequestVm";
+import type { FailedDraftVm } from "./gen/FailedDraftVm";
 import type { HeldRestoreVm } from "./gen/HeldRestoreVm";
 import type { HomeChoice } from "./gen/HomeChoice";
 import type { HomeChoiceOutcomeVm } from "./gen/HomeChoiceOutcomeVm";
@@ -1032,6 +1033,7 @@ import type { RecordingStatusVm } from "./gen/RecordingStatusVm";
 import type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 import type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 import type { RemoteDraftVm } from "./gen/RemoteDraftVm";
+import type { ReportEditsVm } from "./gen/ReportEditsVm";
 import type { ResolveSupportVm } from "./gen/ResolveSupportVm";
 import type { RoomListBatch } from "./gen/RoomListBatch";
 import type { SearchFilterVm } from "./gen/SearchFilterVm";
@@ -3908,9 +3910,9 @@ export async function windowEditsLook(page: number): Promise<OpenedEditsVm> {
   return await invoke<OpenedEditsVm>("window_edits_look", { page });
 }
 
-/** Settles once the texts of `report` are on the disk; rejects with a sentence for the person where they are not. */
-export async function windowReportEdits(report: EditReport): Promise<void> {
-  await invoke<void>("window_report_edits", { report });
+/** Settles with per-text confirmation once the disk has answered. */
+export async function windowReportEdits(report: EditReport): Promise<ReportEditsVm> {
+  return await invoke<ReportEditsVm>("window_report_edits", { report });
 }
 
 /** Put an offered text into an editor of this window: nobody else goes on with it then. `null` where another window has it. */
@@ -3934,8 +3936,26 @@ export async function windowUnclaimText(
 }
 
 /** This page wrote what it had when it heard `token`; `all` where every write succeeded. */
-export async function windowEditsTold(page: number, token: number, all: boolean): Promise<void> {
-  await invoke<void>("window_edits_told", { page, token, all });
+export async function windowEditsTold(
+  page: number,
+  token: number,
+  all: boolean,
+  confirmedIds?: readonly string[],
+  failed?: readonly FailedDraftVm[],
+  turn?: number,
+): Promise<void> {
+  const payload: {
+    page: number;
+    token: number;
+    all: boolean;
+    confirmedIds?: readonly string[];
+    failed?: readonly FailedDraftVm[];
+    turn?: number;
+  } = { page, token, all };
+  if (confirmedIds !== undefined) payload.confirmedIds = confirmedIds;
+  if (failed !== undefined) payload.failed = failed;
+  if (turn !== undefined) payload.turn = turn;
+  await invoke<void>("window_edits_told", payload);
 }
 
 /** Start keeper anew, for an update that is installed: everything is written and put away first. */
@@ -5292,6 +5312,7 @@ export async function filesDriveOf(profileId: string): Promise<DriveOfVm | null>
 /** Choose an absolute folder on this device for a drive (119.1). */
 export async function filesSetFolder(domain: string, drive: string, folder: string): Promise<void> {
   await invoke<null>("files_set_folder", { domain, drive, folder });
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("keeper:drives-changed"));
 }
 
 /** A drive's roles on this device: role (`notes`, `recordings`, `voices`, `sessions`) → its folder in the drive, `""` for the root (119.4). */

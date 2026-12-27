@@ -579,12 +579,26 @@ describe("RecordingNoteStub", () => {
     ]);
     const rescuedId = untold()[0].texts[0].id;
 
-    // Retrying via writeAllNow succeeds and settles the rescued copy!
-    mockSave.mockResolvedValueOnce(undefined);
+    // Quit and lock flushes are rescue-only: never write unfinished notes into the recording file (Q2=A, E01-REQ-23).
+    mockSave.mockClear();
     await act(async () => {
-      await writeAllNow();
+      await writeAllNow("lock");
+      await writeAllNow("quit");
     });
-    expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: rescuedId }] }]);
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [expect.objectContaining({ id: rescuedId, text: `${BODY}Meeting action items.` })],
+      },
+    ]);
+
+    // Explicit blur save retries writing to disk and settles the rescued copy on success!
+    mockSave.mockResolvedValueOnce(undefined);
+    fireEvent.blur(field);
+    await waitFor(() =>
+      expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: rescuedId }] }]),
+    );
 
     // Type new words and unmount in the same turn: immediately persisted to Rust recovery storage!
     fireEvent.change(field, { target: { value: `${BODY}Typed before unmount.` } });

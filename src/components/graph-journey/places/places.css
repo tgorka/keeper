@@ -2069,6 +2069,11 @@
   gap: 0.4em;
 }
 
+.place-link .journey-title-text,
+.place-link-said {
+  unicode-bidi: isolate;
+}
+
 .place-link-said {
   min-width: 0;
   overflow: hidden;

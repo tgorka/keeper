@@ -153,6 +153,11 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
             EXIT_OK
         };
     }
+    match answer["reason"].as_str() {
+        Some(keeper_wire_api::STATE_LOCKED) => return crate::EXIT_LOCKED,
+        Some(keeper_wire_api::STATE_RECOVERY) => return crate::EXIT_RECOVERY,
+        _ => {}
+    }
     if answer["retryable"] == true {
         EXIT_FAILURE
     } else {
@@ -163,6 +168,16 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
 fn sentence(answer: &Value) -> String {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     if answer["ok"] != true {
+        if matches!(
+            answer["reason"].as_str(),
+            Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+        ) {
+            return format!(
+                "Failed: {} ({}).",
+                text(&answer["error"]),
+                text(&answer["detail"])
+            );
+        }
         return format!("{}: {}", text(&answer["code"]), text(&answer["error"]));
     }
     if let Some(connections) = answer["connections"].as_array() {
@@ -252,6 +267,12 @@ pub(crate) fn jobs_failure(error: &JobsError) -> Value {
 /// A verb of `files` as this module's answers tell a retry: by its exit code.
 pub(crate) fn files_answer(answer: Value) -> Value {
     let mut answer = answer;
+    if matches!(
+        answer["reason"].as_str(),
+        Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+    ) {
+        return answer;
+    }
     if files::exit_code(&answer) == EXIT_FAILURE {
         answer["retryable"] = json!(true);
     }
@@ -279,6 +300,9 @@ fn run(args: Args) -> Result<Value, Value> {
     let Some(state) = args.state else {
         return Err(never("usage", "connections needs --state"));
     };
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&state)) {
+        return Err(refusal.document());
+    }
     let Some(token_file) = args.token_file else {
         return Err(never(
             "config",

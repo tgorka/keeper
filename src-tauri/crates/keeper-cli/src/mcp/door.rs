@@ -92,6 +92,41 @@ impl Door {
         }
     }
 
+    /// Connect once and check whether the listener (or offline data directory)
+    /// stands locked or in recovery (I1). When the listener is open/launcher,
+    /// caches that single connection for all subsequent calls so `mcp` keeps
+    /// its one-connection invariant (AC-9).
+    pub async fn probe_closed(&self) -> Option<crate::modes::Refusal> {
+        let mut connection = self.connection.lock().await;
+        if let Some(client) = connection.as_ref().filter(|c| !c.is_closed()) {
+            return crate::modes::Refusal::protection_from_hello(
+                client.server_hello().state.as_deref(),
+            );
+        }
+        *connection = None;
+        match Client::connect(&self.data_dir, CLIENT_NAME).await {
+            Ok(client) => {
+                if let Some(refusal) = crate::modes::Refusal::protection_from_hello(
+                    client.server_hello().state.as_deref(),
+                ) {
+                    client.close().await;
+                    return Some(refusal);
+                }
+                *connection = Some(Arc::new(client));
+                None
+            }
+            Err(ClientError::Refused(error))
+                if matches!(
+                    error.reason.as_deref(),
+                    Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+                ) =>
+            {
+                Some(crate::modes::Refusal::from_wire(error))
+            }
+            Err(_) => crate::modes::Refusal::protection(crate::state::closed(&self.data_dir)),
+        }
+    }
+
     /// The live connection, made now when there is none or it ended.
     async fn client(&self) -> Result<Arc<Client>, ToolError> {
         let mut connection = self.connection.lock().await;

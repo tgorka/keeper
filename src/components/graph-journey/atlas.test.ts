@@ -247,11 +247,11 @@ describe("a folder of one name in several drives", () => {
     expect(titles(frame.path)).toEqual([ALL_DRIVES, "Agents"]);
     expect(frame.parent).toBe(frame.path[0].id);
     const drawn = frame.stones.filter((stone) => stone.role === "child");
-    expect(titles(drawn.map((stone) => stone.node))).toEqual(["Workflows", "Nixi", "Templates"]);
-    expect(domains(atlas, drawn[0].node.id)).toEqual(["tgdrive", "neuradrive"]);
-    expect(domains(atlas, drawn[1].node.id)).toEqual(["tgdrive"]);
+    expect(titles(drawn.map((stone) => stone.node))).toEqual(["Nixi", "Templates", "Workflows"]);
+    expect(domains(atlas, drawn[0].node.id)).toEqual(["tgdrive"]);
+    expect(domains(atlas, drawn[2].node.id)).toEqual(["tgdrive", "neuradrive"]);
     const contains = frame.edges.map((edge) => [edge.from_stone, edge.to_stone]);
-    expect(contains).toContainEqual([frame.focus, drawn[0].node.id]);
+    expect(contains).toContainEqual([frame.focus, drawn[2].node.id]);
     expect(contains).toContainEqual([frame.parent, frame.focus]);
   });
 
@@ -414,28 +414,139 @@ describe("the order of what a stone holds (D-54)", () => {
     };
   }
 
-  it("is each drive's own while none of its members there has a priority", async () => {
+  it("is by priority, lower first, then last updated DESC across drives, then by title", async () => {
     pile();
-    const folders = ["zulu", "a yankee", "b yankee"];
+    const all = [...run("a", 100, 229), "a yankee", ...run("b", 100, 229), "b yankee", "zulu"];
     expect(await piled()).toEqual({
-      list: [...folders, ...run("a", 229, 100), ...run("b", 229, 100)],
-      rows: folders.slice(0, 2),
-      bank: folders,
+      list: all,
+      rows: ["a 100", "a 101"],
+      bank: ["a yankee", "b yankee", "zulu"],
     });
   });
 
-  it("keeps the own order of a drive without one beside a drive that has one", async () => {
-    // The second drive's last file is numbered: it goes by that, and then by title.
-    pile(undefined, 40);
-    const folders = ["b yankee", "zulu", "a yankee"];
-    expect(await piled()).toEqual({
-      list: ["b 100", ...folders, ...run("a", 229, 100), ...run("b", 101, 229)],
-      rows: ["b 100", "b yankee"],
-      bank: folders,
+  it("keeps priority first in every drive and interleaves cross-drive items by updated_ms DESC", async () => {
+    growRiver.folder("a-rec", "Recordings", RIVER_IDS.root);
+    growRiver.folder("b-rec", "Recordings", TEAM_IDS.folder);
+    // Priority always leads, even with the oldest updated_ms.
+    growRiver.file("a-rec", "a-pin", "Pinned old", undefined, { priority: 10, updatedMs: 1_000 });
+    growRiver.file("b-rec", "b-pin", "Pinned none", undefined, { priority: 50 });
+    // Merged folder: takes max updated_ms across visible drives (b-sub: 5_000 > a-sub: 1_500).
+    growRiver.folder("a-sub", "Shared dir", "a-rec", { updatedMs: 1_500 });
+    growRiver.folder("b-sub", "Shared dir", "b-rec", { updatedMs: 5_000 });
+    // Unnumbered files across drives ordered by updated_ms DESC, exact ties by title ASC, missing last.
+    growRiver.file("b-rec", "b-newest", "Team newest", undefined, { updatedMs: 6_000 });
+    growRiver.file("a-rec", "a-tie-b", "Tie beta", undefined, { updatedMs: 4_000 });
+    growRiver.file("b-rec", "b-tie-a", "Tie alpha", undefined, { updatedMs: 4_000 });
+    growRiver.file("a-rec", "a-older", "Mine older", undefined, { updatedMs: 2_000 });
+    growRiver.file("b-rec", "b-none-z", "No time z");
+    growRiver.file("a-rec", "a-none-a", "No time a");
+
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const { focus, stones } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, "a-rec"),
     });
+    expect(stones[0].view.sort).toBe("updated");
+    expect(stones[0].view.sort_chosen).toBe(false);
+    const expected = [
+      "Pinned old",
+      "Pinned none",
+      "Team newest",
+      "Shared dir",
+      "Tie alpha",
+      "Tie beta",
+      "Mine older",
+      "No time a",
+      "No time z",
+    ];
+    expect((await everyHit(atlas, { collection: focus, direct: true, limit: 2 })).titles).toEqual(
+      expected,
+    );
+    expect(titles(stones[0].rows.map(({ node }) => node))).toEqual(expected.slice(0, 2));
+    // Default cross-drive search without explicit sort also orders by updated_ms DESC.
+    const found = await atlas.search({ text: "Tie", limit: 100 });
+    expect(titles(found.hits.map(({ node }) => node))).toEqual(["Tie alpha", "Tie beta"]);
+    const recFound = await atlas.search({ text: "Team newest", limit: 100 });
+    expect(recFound.hits[0]?.node.updated_ms).toBe(6_000);
   });
 
-  it("is by title over both drives once each has a priority, low as it may be", async () => {
+  it("harmonises drives when one drive saved another sort and hides hidden-drive timestamps", async () => {
+    // Drive A has unsaved default (`updated`), Drive B saved `title`: multi-drive listing uses
+    // Drive A's sort (`updated`) for every drive so multi-page merges stay ordered consistently.
+    growRiver.folder("a-mix", "Mix", RIVER_IDS.root);
+    growRiver.folder("b-mix", "Mix", TEAM_IDS.folder, { view: { sort: "title" } });
+    growRiver.file("a-mix", "a-old", "Alpha old", undefined, { updatedMs: 1_000 });
+    growRiver.file("b-mix", "b-new", "Zebra new", undefined, { updatedMs: 9_000 });
+    growRiver.file("b-mix", "b-mid", "Middle", undefined, { updatedMs: 5_000 });
+    // Shared subfolder where Drive A has `updatedMs` and Drive B has none: hiding Drive A must
+    // not leak Drive A's timestamp onto the stone.
+    growRiver.folder("a-leak", "Leak", "a-mix", { updatedMs: 8_000 });
+    growRiver.folder("b-leak", "Leak", "b-mix");
+
+    const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+    const { focus, stones } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, "a-mix"),
+    });
+    expect(stones[0].view.sort).toBe("updated");
+    expect((await everyHit(atlas, { collection: focus, direct: true, limit: 2 })).titles).toEqual([
+      "Zebra new",
+      "Leak",
+      "Middle",
+      "Alpha old",
+    ]);
+    // With Drive A hidden, only Drive B remains (which saved `sort: "title"`), and `Leak` drops
+    // Drive A's hidden `updated_ms` both in Drive B's saved sort and under explicit `updated`.
+    const hidden = [driveKey(RIVER_DOMAIN)];
+    const visibleOnly = await everyHit(atlas, {
+      collection: focus,
+      direct: true,
+      limit: 2,
+      hidden,
+    });
+    expect(visibleOnly.titles).toEqual(["Leak", "Middle", "Zebra new"]);
+    const visiblePage = await atlas.search({ collection: focus, direct: true, limit: 10, hidden });
+    expect(
+      visiblePage.hits.find(({ node }) => node.title === "Leak")?.node.updated_ms,
+    ).toBeUndefined();
+    const visibleUpdated = await everyHit(atlas, {
+      collection: focus,
+      direct: true,
+      limit: 2,
+      sort: "updated",
+      hidden,
+    });
+    expect(visibleUpdated.titles).toEqual(["Zebra new", "Middle", "Leak"]);
+    const visibleUpdatedPage = await atlas.search({
+      collection: focus,
+      direct: true,
+      limit: 10,
+      sort: "updated",
+      hidden,
+    });
+    expect(
+      visibleUpdatedPage.hits.find(({ node }) => node.title === "Leak")?.node.updated_ms,
+    ).toBeUndefined();
+
+    // `All drives` root defaults to `updated` across drives too.
+    growRiver.file(RIVER_IDS.root, "f-root-old", "Zeta root", undefined, { updatedMs: 1_000 });
+    growRiver.file(TEAM_IDS.folder, "tf-root-new", "Alpha team root", undefined, {
+      updatedMs: 9_500,
+    });
+    atlas.forget();
+    const rootFrame = await atlas.river(ASK);
+    expect(rootFrame.stones[0].view.sort).toBe("updated");
+    const rootList = await everyHit(atlas, {
+      collection: rootFrame.focus,
+      direct: true,
+      limit: 50,
+    });
+    expect(rootList.titles.indexOf("Alpha team root")).toBeLessThan(
+      rootList.titles.indexOf("Zeta root"),
+    );
+  });
+
+  it("puts numbered members first over both drives regardless of which drive holds them", async () => {
     pile(99, 40);
     const all = [...run("a", 101, 229), "a yankee", ...run("b", 101, 229), "b yankee", "zulu"];
     expect(await piled()).toEqual({
@@ -462,8 +573,8 @@ describe("the order of what a stone holds (D-54)", () => {
     resetRiverFixture();
     pile(undefined, undefined, { rows: 2 });
     const unnamed = await piled();
-    expect(unnamed.list.slice(0, 4)).toEqual(["zulu", "a yankee", "b yankee", "a 229"]);
-    expect(unnamed.rows).toEqual(["zulu", "a yankee"]);
+    expect(unnamed.list.slice(0, 3)).toEqual(["a 100", "a 101", "a 102"]);
+    expect(unnamed.rows).toEqual(["a 100", "a 101"]);
   });
 
   it("shows a stone's first rows by the sort saved on it, whichever drive has them", async () => {
@@ -484,8 +595,18 @@ describe("the order of what a stone holds (D-54)", () => {
   it("is that of the drives on the map alone", async () => {
     growRiver.folder("a-set", "Set", RIVER_IDS.root);
     growRiver.folder("b-set", "Set", TEAM_IDS.folder);
-    for (const title of ["one", "two", "three"]) growRiver.folder(`a-${title}`, title, "a-set");
-    for (const title of ["three", "two", "one"]) growRiver.folder(`b-${title}`, title, "b-set");
+    for (const [title, updatedMs] of [
+      ["one", 300],
+      ["two", 200],
+      ["three", 100],
+    ] as const)
+      growRiver.folder(`a-${title}`, title, "a-set", { updatedMs });
+    for (const [title, updatedMs] of [
+      ["three", 30],
+      ["two", 20],
+      ["one", 10],
+    ] as const)
+      growRiver.folder(`b-${title}`, title, "b-set", { updatedMs });
     const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
     const focus = (await atlas.river({ ...ASK, focus: atlas.idOf(RIVER_DOMAIN, "a-set") })).focus;
     const both = await children(atlas, { focus });
@@ -659,13 +780,13 @@ describe("a module of several drives (D-54)", () => {
       expect(titles(frame.path)).toEqual([ALL_DRIVES, "wiki"]);
       expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "neuradrive"]);
       const page = await atlas.search({ collection: frame.focus, direct: true, limit: 100 });
-      // Only the second drive has a number there, so the first keeps its own order.
+      // Priority first, then default `updated` (missing timestamps tie-break by title).
       expect(titles(page.hits.map((hit) => hit.node))).toEqual([
         "Start here",
-        "journal",
-        "study",
-        "product",
         "Harbor notes",
+        "journal",
+        "product",
+        "study",
       ]);
       expect(page.count).toBe(5);
     }
@@ -772,7 +893,7 @@ describe("a module of several drives (D-54)", () => {
       ...ASK,
       focus: atlas.idOf(RIVER_DOMAIN, MODULE_IDS.wiki),
     });
-    for (const sort of ["title", "date", "order"]) {
+    for (const sort of ["updated", "title", "date", "order"]) {
       const { ids } = await everyHit(atlas, { collection: focus, direct: true, sort });
       const papers = ids.filter((id) => /t-zine|t-book|n-print/.test(id));
       expect([sort, papers.sort()]).toEqual([sort, ["t-book+n-print", "t-zine"]]);
@@ -897,13 +1018,13 @@ describe("a topic of several drives (D-63)", () => {
     growRiver.folder("b-journal", "journal", "b-wiki");
     const { atlas } = open(TOPIC_DRIVES);
     const all = await children(atlas, { focus: atlas.idOf(ALPHA_DOMAIN, "a-wiki") });
-    // `beta` has no priority in its wiki, so it keeps its own order in the weave.
+    // Priority first (`Events`), then default `updated` (missing timestamps tie-break by title).
     expect(all.map((node) => [node.title, node.tag, domains(atlas, node.id)])).toEqual([
       ["Events", "events", ["alpha", "beta"]],
       ["Evenings", null, ["alpha"]],
-      ["Study", "courses", ["beta"]],
       ["Journal", "journal", ["alpha", "beta"]],
       ["Meetups", "talks", ["alpha", "beta"]],
+      ["Study", "courses", ["beta"]],
       ["Study", "study", ["alpha"]],
       ["guides", null, ["alpha"]],
     ]);
@@ -1022,10 +1143,10 @@ describe("a topic of several drives (D-63)", () => {
     const { focus } = await at(atlas, "a-journal");
     const page = await list(atlas, focus);
     expect(page.hits.map(({ node, module }) => [node.title, module?.node.title])).toEqual([
-      // Nothing has a priority: the folders, then each drive's files.
-      ["days", "handbook"],
+      // Nothing has a priority or updated_ms: default `updated` falls back to title.
       ["Review", "tasks"],
       ["Tuesday", "handbook"],
+      ["days", "handbook"],
     ]);
   });
 

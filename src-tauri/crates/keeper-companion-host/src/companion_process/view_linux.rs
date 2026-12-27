@@ -379,20 +379,30 @@ impl View {
         self.held.looks();
     }
 
+    /// Let the page write down what it holds, then call `then(true)` once the page
+    /// confirmed or `then(false)` if the page timed out or failed to evaluate `LEAVE`.
+    pub(super) fn leave_reporting(&self, then: impl FnOnce(bool) + 'static) {
+        let then = Rc::new(Cell::new(Some(then)));
+        let fire = move |confirmed: bool| {
+            if let Some(then) = then.take() {
+                then(confirmed);
+            }
+        };
+        let late = fire.clone();
+        glib::timeout_add_local_once(LEAVES_WITHIN, move || late(false));
+        self.held.evaluate(LEAVE, Some(clicks::WORLD), move |res| {
+            if res.is_ok() {
+                glib::timeout_add_local_once(WRITTEN_AFTER, move || fire(true));
+            } else {
+                fire(false);
+            }
+        });
+    }
+
     /// Let the page write down what it holds, then do `then`: once, and in a
     /// bounded time whatever the page does.
     pub(super) fn leave(&self, then: impl FnOnce() + 'static) {
-        let then = Rc::new(Cell::new(Some(then)));
-        let done = move || {
-            if let Some(then) = then.take() {
-                then();
-            }
-        };
-        let late = done.clone();
-        glib::timeout_add_local_once(LEAVES_WITHIN, late);
-        self.held.evaluate(LEAVE, Some(clicks::WORLD), move |_| {
-            glib::timeout_add_local_once(WRITTEN_AFTER, done);
-        });
+        self.leave_reporting(move |_| then());
     }
 
     /// Take the page to `url`, moving in place when the client is already loaded.

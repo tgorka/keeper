@@ -75,6 +75,7 @@ import {
   DraftsAtOnce,
   keepDraft,
   loadDraft,
+  markChatDraftQueued,
   saveDraft,
   writesWhenAsked,
 } from "@/lib/draft-writes";
@@ -245,6 +246,15 @@ interface ComposerProps {
    * Rust (New session) keeps it here; the composer never waits on it.
    */
   onDraftChange?: (draft: string) => void;
+  /**
+   * Human-readable room label shown if persisting this chat's draft fails (E01-REQ-24).
+   */
+  draftLabel?: string;
+  /**
+   * Called synchronously when a submission starts (before any async `/` command preview
+   * resolution) so a session host can capture the exact draft version being submitted.
+   */
+  onSubmitStart?: () => void;
 }
 
 /**
@@ -363,6 +373,8 @@ export function Composer({
   resolveInline,
   resolveMention,
   onDraftChange,
+  draftLabel,
+  onSubmitStart,
 }: ComposerProps) {
   const [draft, setDraft] = useState("");
   // Where the caret is, `null` while text is selected: the mid-text `/` menu is
@@ -512,6 +524,8 @@ export function Composer({
   accountIdRef.current = accountId;
   const roomIdRef = useRef(roomId);
   roomIdRef.current = roomId;
+  const draftLabelRef = useRef(draftLabel);
+  draftLabelRef.current = draftLabel;
   const matrixDrafts = useRef(keepsDraft);
   const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingDraft = useRef<string | null>(null);
@@ -601,16 +615,16 @@ export function Composer({
     if (stays) draftsStore.getState().mark(a, r, true);
   }, []);
 
-  /** Persist the queued draft now (trimmed-empty deletes the row). Fire-and-forget. */
-  const flushDraft = useCallback(() => {
-    if (!matrixDrafts.current) return;
+  /** Persist the queued draft now (trimmed-empty deletes the row). Returns a promise that settles when the write finishes. */
+  const flushDraft = useCallback((): Promise<void> => {
+    if (!matrixDrafts.current) return Promise.resolve();
     if (draftSaveTimer.current !== null) {
       clearTimeout(draftSaveTimer.current);
       draftSaveTimer.current = null;
     }
     const body = pendingDraft.current;
     if (body === null) {
-      return;
+      return Promise.resolve();
     }
     pendingDraft.current = null;
     const a = accountIdRef.current;
@@ -638,10 +652,12 @@ export function Composer({
         setUnsavedDraft((unsaved) => (unsaved === key ? null : unsaved));
       }
     };
+    let pending: Promise<void>;
     if (trimmed.length > 0) {
       const own = { text: trimmed };
       ownDrafts.current.push(own);
-      void saveDraft(a, r, trimmed).then(
+      const label = draftLabelRef.current;
+      pending = (label ? saveDraft(a, r, trimmed, label) : saveDraft(a, r, trimmed)).then(
         () => {
           // What was kept before it is not any more.
           ownDrafts.current.splice(0, ownDrafts.current.indexOf(own));
@@ -653,12 +669,13 @@ export function Composer({
         },
       );
     } else {
-      void clearOwnDraft(a, r).then(landed, failed("composer.clearDraft"));
+      pending = clearOwnDraft(a, r).then(landed, failed("composer.clearDraft"));
     }
     draftsStore.getState().mark(a, r, trimmed.length > 0);
+    return pending;
   }, [clearOwnDraft]);
 
-  useEffect(() => writesWhenAsked(flushDraft), [flushDraft]);
+  useEffect(() => writesWhenAsked(() => flushDraft()), [flushDraft]);
 
   /**
    * Delete the persisted draft + its marker after a successful send / composer clear
@@ -697,6 +714,7 @@ export function Composer({
     (body: string, kept = false) => {
       if (!matrixDrafts.current) return;
       pendingDraft.current = body;
+      markChatDraftQueued();
       const text = body.trim();
       written.current = text === "" ? null : { text, atMs: Date.now() };
       // The inbox marker reflects the live composer state at once (not after the debounce)
@@ -705,8 +723,8 @@ export function Composer({
       if (draftSaveTimer.current !== null) {
         clearTimeout(draftSaveTimer.current);
       }
-      if (atOnce && !kept) flushDraft();
-      else draftSaveTimer.current = setTimeout(flushDraft, DRAFT_SAVE_DEBOUNCE_MS);
+      if (atOnce && !kept) void flushDraft();
+      else draftSaveTimer.current = setTimeout(() => void flushDraft(), DRAFT_SAVE_DEBOUNCE_MS);
       // Also mirror cross-device (Story 7.2) on a looser, separate debounce off the
       // keystroke path — best-effort, never blocks typing or local persistence.
       scheduleMirror(body);
@@ -948,7 +966,7 @@ export function Composer({
   // best-effort — it never blocks the room switch.
   useEffect(
     () => () => {
-      flushDraft();
+      void flushDraft();
       flushMirror();
       // A message sent from another window deleted the draft both keep, and what was written
       // here went with it (D-53): it is kept again where none is. So is a message that is on its
@@ -959,7 +977,8 @@ export function Composer({
       const [a, r] = [accountIdRef.current, roomIdRef.current];
       ownDrafts.current.push({ text });
       draftsStore.getState().mark(a, r, true);
-      keepDraft(a, r, text).catch((raw: unknown) => {
+      const label = draftLabelRef.current;
+      (label ? keepDraft(a, r, text, label) : keepDraft(a, r, text)).catch((raw: unknown) => {
         logFailure("composer.keepWritten")(raw);
         draftsStore.getState().mark(a, r, false);
       });
@@ -1262,6 +1281,7 @@ export function Composer({
       return;
     }
     inFlight.current = true;
+    onSubmitStart?.();
     const release = () => {
       inFlight.current = false;
     };

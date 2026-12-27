@@ -574,7 +574,7 @@ fn debug_app_start_refuses_app_data_dir_and_locked_missing_root() {
     fs::create_dir(&gone_latch).expect("mkdir latch");
     fs::write(gone_latch.join("latch"), b"").expect("write latch");
 
-    for target in [&app_dir, &app_sub, &app_link, &gone] {
+    for target in [&app_dir, &app_sub, &app_link] {
         let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
         cmd.env("HOME", &fake_home)
             .env("XDG_DATA_HOME", &fake_xdg)
@@ -595,6 +595,33 @@ fn debug_app_start_refuses_app_data_dir_and_locked_missing_root() {
             stdout.contains(r#""error":"state_not_ours""#),
             "expected state_not_ours for {}, got: {stdout}",
             target.display()
+        );
+    }
+
+    // Story 2.3 (E02-REQ-17, INV-6, I1): a missing root with a surviving `.latch`
+    // refuses with dedicated recovery exit code 6 and `"reason":"recovery"`,
+    // without creating the missing directory.
+    {
+        let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
+        cmd.env("HOME", &fake_home)
+            .env("XDG_DATA_HOME", &fake_xdg)
+            .args(["--json", "debug", "app-start", "--data"])
+            .arg(&gone)
+            .args(["--database", "alpha", "--for-ms", "500"]);
+        let out = cmd.output().expect("run debug app-start");
+        assert_eq!(
+            out.status.code(),
+            Some(6),
+            "expected exit 6 for {}; stdout={:?} stderr={:?}",
+            gone.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(r#""reason":"recovery""#),
+            "expected recovery reason for {}, got: {stdout}",
+            gone.display()
         );
     }
 

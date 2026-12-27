@@ -370,19 +370,26 @@ BOUNDARY_RULES: dict[str, RuleSpec] = {
         ),
     ),
     # The keys of a device's local data stay with the programs that ask a person for them. Every
-    # other member, a new one too, knows the port alone (keeper-ports' `sealed`). A name is added
-    # here by a decision of its own: keeper-key, because it is the program that keeps the root key on
-    # Linux and gives it to nobody (D-118, AD-12). Only keeperd and the program that asks a person
-    # for the key link it, and both are here already.
+    # other member, a new one too, knows the port alone (keeper-ports' `sealed`). Names are added
+    # here by a decision of their own: keeper-key (holds the root key on Linux, D-118 AD-12) and
+    # keeper-migrate (copies, checks and switches stores during migration, D-118 AD-23). Only
+    # keeperd and the program that asks a person for the key link them, and both are here already.
     "vault-free": (
         BoundaryCheck(
             every_member_but=frozenset(
-                {"keeper-vault", "keeper-sealed", "keeper-key", "keeperd", "keeper"}
+                {
+                    "keeper-vault",
+                    "keeper-sealed",
+                    "keeper-key",
+                    "keeper-migrate",
+                    "keeperd",
+                    "keeper",
+                }
             ),
             edges="normal,build",
             all_features=True,
             targets=("all",),
-            forbidden=r"keeper-vault|keeper-sealed|keeper-key",
+            forbidden=r"keeper-vault|keeper-sealed|keeper-key|keeper-migrate",
             detail="links the vault",
         ),
     ),

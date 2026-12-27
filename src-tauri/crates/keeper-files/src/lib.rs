@@ -90,6 +90,7 @@ mod page_lines;
 mod put;
 pub mod queue;
 pub mod quiet;
+pub mod read_only;
 pub mod readers;
 pub mod readonly;
 pub mod recordings;
@@ -321,6 +322,77 @@ pub(crate) struct LayoutLocks {
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
 }
 
+/// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
+/// `current_departures` and may be recovered or sent.
+pub(crate) fn membership_matches(
+    membership: Option<i64>,
+    unverified: bool,
+    current_departures: i64,
+) -> bool {
+    if unverified {
+        return false;
+    }
+    match membership {
+        Some(generation) => generation == current_departures,
+        // A legacy persisted entry without a generation is valid only while this device has never
+        // left the domain. Once `departures > 0`, any unstamped entry may predate a departure.
+        None => current_departures == 0,
+    }
+}
+
+/// Whether a persisted entry stamped with `membership` is provably from an earlier (departed)
+/// generation than `current_departures` and should be purged from disk. Entries from a newer
+/// generation (`generation > current_departures`) are left alone by an older handle.
+pub(crate) fn membership_is_stale(membership: Option<i64>, current_departures: i64) -> bool {
+    match membership {
+        Some(generation) => generation < current_departures,
+        None => current_departures > 0,
+    }
+}
+
+/// The time a domain was held from one joining to the next leaving, as whoever began in it knows it.
+#[derive(Debug, Clone)]
+pub(crate) struct Membership {
+    local: Arc<LocalStore>,
+    departures: i64,
+}
+
+impl Membership {
+    pub(crate) fn now(local: &Arc<LocalStore>) -> Result<Self, FilesError> {
+        Ok(Self {
+            local: Arc::clone(local),
+            departures: local.departures()?,
+        })
+    }
+
+    pub(crate) fn departures(&self) -> i64 {
+        self.departures
+    }
+
+    pub(crate) fn domain(&self) -> &str {
+        self.local.domain()
+    }
+
+    pub(crate) fn local(&self) -> &Arc<LocalStore> {
+        &self.local
+    }
+
+    /// Whether this membership still holds the domain (neither marked left nor superseded by a
+    /// departure, here or in another process). Read-only; never held across disk I/O.
+    pub(crate) fn is_held(&self) -> Result<bool, FilesError> {
+        self.local.is_held(self.departures)
+    }
+
+    /// Nothing more is sent of a domain that was left.
+    pub(crate) fn still(&self) -> Result<(), FilesError> {
+        if self.is_held()? {
+            Ok(())
+        } else {
+            Err(FilesError::Storage("the domain was left".into()))
+        }
+    }
+}
+
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<LayoutLocks>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -360,7 +432,8 @@ pub struct Files {
     queue: Queue,
     receipt_wait: Duration,
     layout: Layout,
-    local: LocalStore,
+    local: Arc<LocalStore>,
+    membership: Membership,
     probes: Probes,
     locks: Arc<LayoutLocks>,
     /// The most bytes of fetched files that are not pinned this device keeps
@@ -395,9 +468,39 @@ impl Files {
         transfer: Option<Arc<dyn ScopedFileTransfer>>,
         layout: &Layout,
     ) -> Result<Self, FilesError> {
-        let local = LocalStore::open(&layout.local_db, server, &source.database)?;
-        if local.left()?.is_some() {
-            let _ = local.clear_left()?;
+        let too_long = || {
+            FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            ))
+        };
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        let local = Arc::new(LocalStore::open(
+            &layout.local_db,
+            server,
+            &source.database,
+        )?);
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        local::finish_rejoin(layout, &local)?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        let membership = Membership::now(&local)?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        let queue = Queue::new(layout.queue_file.clone()).of(membership.clone());
+        queue.purge_stale(&layout.live_drafts_dir())?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        #[cfg(feature = "module")]
+        live_draft::LiveDrafts::new(layout, &local, membership.clone()).purge_stale(&queue);
+        if keeper_private::deadline_over() {
+            return Err(too_long());
         }
         Ok(Self {
             at: DomainRef {
@@ -405,7 +508,8 @@ impl Files {
                 domain: source.database.clone(),
             },
             cache: Cache::open(&layout.cache_dir)?,
-            queue: Queue::new(layout.queue_file.clone()),
+            queue,
+            membership,
             local,
             layout: layout.clone(),
             source,
@@ -552,15 +656,32 @@ impl Files {
     /// subscription keeps a drive's rows when a later head no longer names
     /// it, as before.
     pub fn subscribe_drives(&self) -> Result<Vec<keeper_files_api::view::DriveVm>, FilesError> {
+        let too_long = || {
+            FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            ))
+        };
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         let drives = self.drives()?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         let keys: Vec<String> = drives
             .iter()
             .map(|drive| keeper_files_api::ids::drive_key(&self.at.domain, &drive.name))
             .collect();
         for key in &keys {
+            if keeper_private::deadline_over() {
+                return Err(too_long());
+            }
             self.source
                 .replica
                 .subscribe(Unit::of(DRIVE_VARIABLE, key))?;
+        }
+        if keeper_private::deadline_over() {
+            return Err(too_long());
         }
         self.source
             .replica

@@ -702,8 +702,52 @@ impl Files {
     /// does.
     #[cfg(feature = "module")]
     pub(crate) fn stands_at(&self, entry: &str) -> Option<PathBuf> {
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        if !self.local.has_any_folder().ok()? {
+            return None;
+        }
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let entry = self.entry(entry).ok()??;
+        if keeper_private::deadline_over() {
+            return None;
+        }
         self.in_folder(&entry).ok()?
+    }
+
+    /// Read the raw bytes of `entry` (expected content id `content`, at most
+    /// `most` bytes) strictly from this device's local cache or bound drive
+    /// folder — never contacts the server.
+    #[cfg(feature = "module")]
+    #[must_use]
+    pub fn read_here(&self, entry: &str, content: &str, most: u64) -> Option<Vec<u8>> {
+        use sha2::{Digest as _, Sha256};
+
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        let small = |at: &std::path::Path| -> Option<Vec<u8>> {
+            if keeper_private::deadline_over() {
+                return None;
+            }
+            let size = std::fs::metadata(at).ok()?.len();
+            (size <= most).then(|| std::fs::read(at).ok())?
+        };
+        let cached = self.cache().path(content).ok()?;
+        small(&cached).or_else(|| {
+            if keeper_private::deadline_over() {
+                return None;
+            }
+            let bytes = small(&self.stands_at(entry)?)?;
+            if keeper_private::deadline_over() {
+                return None;
+            }
+            let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+            (digest == content).then_some(bytes)
+        })
     }
 
     /// What waits in this device's own state, read once for many entries.
@@ -757,7 +801,25 @@ impl Files {
     /// Where `entry` lies in its drive's folder on this device; `None` for a
     /// drive with no folder here.
     fn in_folder(&self, entry: &Entry) -> Result<Option<PathBuf>, FilesError> {
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
+        if !self.local.has_any_folder()? {
+            return Ok(None);
+        }
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
         let (drive, path) = self.path_of(entry)?;
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
         Ok(self.local_path(&drive, &path).ok())
     }
 
@@ -1035,7 +1097,7 @@ impl Files {
 pub struct Waiting {
     puts: Vec<Pending>,
     #[cfg(feature = "module")]
-    drafts: (LiveDrafts, HashSet<std::ffi::OsString>),
+    drafts: crate::live_draft::DraftIndex,
 }
 
 impl Waiting {
@@ -1048,11 +1110,7 @@ impl Waiting {
         let mut puts = Queue::new(layout.queue_file.clone()).load()?;
         puts.retain(|put| !put.landed);
         #[cfg(feature = "module")]
-        let drafts = {
-            let drafts = LiveDrafts::of(layout);
-            let names = drafts.names()?;
-            (drafts, names)
-        };
+        let drafts = LiveDrafts::draft_names_in(layout)?;
         Ok(Self {
             puts,
             #[cfg(feature = "module")]
@@ -1070,7 +1128,7 @@ impl Waiting {
                     && keeper_files_api::names::fold(name) == entry.name_fold)
         });
         #[cfg(feature = "module")]
-        let put = put || self.drafts.0.is_among(&self.drafts.1, &entry.id);
+        let put = put || LiveDrafts::has_entry_in(&self.drafts, &entry.id);
         put
     }
 }

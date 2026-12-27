@@ -5057,11 +5057,14 @@ dependencies = [
 name = "keeper-key"
 version = "0.14.4"
 dependencies = [
+ "command-fds",
  "futures-core",
  "keeper-paths",
  "keeper-vault",
  "nix 0.31.3",
  "rustix",
+ "serde",
+ "serde_json",
  "static_assertions",
  "tempfile",
  "thiserror 2.0.21",
@@ -5079,6 +5082,7 @@ dependencies = [
  "keeper-paths",
  "keeper-vault",
  "rusqlite",
+ "rustix",
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",
@@ -5175,6 +5179,39 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-migrate"
+version = "0.14.4"
+dependencies = [
+ "fs4",
+ "hex",
+ "keeper-a2ui",
+ "keeper-a2ui-api",
+ "keeper-core",
+ "keeper-daemon",
+ "keeper-daemon-api",
+ "keeper-files",
+ "keeper-graph",
+ "keeper-keyed",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-recordings",
+ "keeper-replica",
+ "keeper-vault",
+ "keeper-wire-api",
+ "matrix-sdk",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -5726,6 +5763,7 @@ dependencies = [
  "keeper-logfile",
  "keeper-matrix",
  "keeper-notes",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
@@ -5733,6 +5771,7 @@ dependencies = [
  "keeper-search",
  "keeper-sessions",
  "keeper-testkit",
+ "keeper-vault",
  "keeper-wire",
  "keeper-wire-api",
  "matrix-sdk",

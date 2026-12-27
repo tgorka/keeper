@@ -91,6 +91,26 @@ pub struct OpenedEditsVm {
     pub unread: Option<String>,
 }
 
+/// One unsaved text that could not be written to disk during a report or flush.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FailedDraftVm {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+}
+
+/// Confirmation returned by `window_report_edits` once the disk has answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReportEditsVm {
+    pub confirmed_ids: Vec<String>,
+    pub failed: Vec<FailedDraftVm>,
+    pub removal_error: Option<String>,
+}
+
 /// What a page is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -103,11 +123,45 @@ pub enum EditsWordVm {
         page: u32,
         token: u32,
     },
+    // keeper is about to lock: rescue every unsaved draft to this device's draft
+    // store (without writing to drive files) and confirm with [`window_edits_told`].
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    Locking {
+        page: u32,
+        token: u32,
+    },
     // What waits for whoever works here is another now, or they are: look again. Whose turn
     // it is the page knows from this word alone, whatever becomes of its look.
     Look {
         turn: Turn,
     },
+}
+
+/// Why pages are asked to flush unsaved drafts.
+#[cfg(desktop)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushPurpose {
+    Quit,
+    #[allow(dead_code)] // Used by Story 2.6 via quitting::flush_for_lock.
+    Lock,
+}
+
+/// Outcome of flushing every open window and settling `unsaved-files/` before
+/// quitting or locking (E01-REQ-23, E01-REQ-24; reused by Story 2.6 lock).
+#[cfg(desktop)]
+#[allow(dead_code)] // Fields read by Story 2.6 before hiding windows on lock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlushReport {
+    /// `true` only when every writing window (including any opened mid-flush)
+    /// confirmed all drafts saved, no draft failed to write, companion flush completed,
+    /// and settling `unsaved-files/` succeeded with zero write failures.
+    pub confirmed: bool,
+    /// Deduplicated ids of drafts durably confirmed on disk during this flush.
+    pub confirmed_ids: Vec<String>,
+    /// Structured per-draft failures (distinguished by `id`, never collapsed by name).
+    pub failed: Vec<FailedDraftVm>,
+    /// Labels of writing windows that did not confirm in time or reported unknown edits.
+    pub unanswered_windows: Vec<String>,
 }
 
 type Hears = Box<dyn Fn(EditsWordVm) -> bool + Send>;
@@ -123,9 +177,19 @@ struct Page {
     number: u32,
     seq: u32,
     edits: Option<Edits>,
-    /// The last word that keeper ends it answered, and whether it wrote all it had then.
+    /// Last flush token sent to this page (so newly opened pages mid-flush receive it too).
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    sent: u32,
+    /// Last flush token this page answered, the turn its answer belonged to, whether every
+    /// draft succeeded, confirmed draft ids, and structured per-draft failures.
     told: u32,
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    told_turn: Turn,
     all: bool,
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    confirmed_ids: Vec<String>,
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    failed: Vec<FailedDraftVm>,
     hears: Hears,
 }
 
@@ -156,6 +220,8 @@ pub(crate) fn works_here(data_dir: &std::path::Path, who: Who) {
         if change == Change::Another {
             for page in pages.values_mut() {
                 page.edits = None;
+                page.confirmed_ids.clear();
+                page.failed.clear();
             }
         }
         change
@@ -197,12 +263,34 @@ fn let_go(gone: Vec<u32>) {
     });
 }
 
+/// Send `purpose` with `token` to every page that has not been sent `token` yet.
 #[cfg(desktop)]
-fn say_that_keeper_ends(token: u32) {
-    say(|page| EditsWordVm::Quitting {
-        page: page.number,
-        token,
+fn say_flush_pending(purpose: FlushPurpose, token: u32) {
+    let mut gone = Vec::new();
+    pages().retain(|_, page| {
+        if page.sent >= token {
+            return true;
+        }
+        page.sent = token;
+        let word = match purpose {
+            FlushPurpose::Quit => EditsWordVm::Quitting {
+                page: page.number,
+                token,
+            },
+            FlushPurpose::Lock => EditsWordVm::Locking {
+                page: page.number,
+                token,
+            },
+        };
+        let hears = (page.hears)(word);
+        if !hears {
+            gone.push(page.number);
+        }
+        hears
     });
+    if !gone.is_empty() {
+        let_go(gone);
+    }
 }
 
 /// The number of the new page, and that of the one before it in this window.
@@ -212,8 +300,12 @@ fn opened(label: &str, hears: Hears) -> (u32, Option<u32>) {
         number,
         seq: 0,
         edits: None,
+        sent: 0,
         told: 0,
+        told_turn: kept_texts::turn(),
         all: true,
+        confirmed_ids: Vec::new(),
+        failed: Vec::new(),
         hears,
     };
     let before = pages().insert(label.to_owned(), page);
@@ -272,8 +364,8 @@ async fn on_the_disk<T: Send + 'static>(
         })
 }
 
-fn why(error: &std::io::Error) -> &'static str {
-    match error.kind() {
+fn why_kind(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
         std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
             "this computer's disk is full"
         }
@@ -285,14 +377,22 @@ fn why(error: &std::io::Error) -> &'static str {
     }
 }
 
+fn why(error: &std::io::Error) -> &'static str {
+    why_kind(error.kind())
+}
+
 fn not_kept(error: &std::io::Error) -> String {
     let why = why(error);
     format!("keeper cannot keep your unsaved text on this computer: {why}. Save the file, or copy your text.")
 }
 
-fn not_deleted(error: &std::io::Error) -> String {
-    let why = why(error);
+fn not_deleted_kind(kind: std::io::ErrorKind) -> String {
+    let why = why_kind(kind);
     format!("keeper cannot delete the copy it kept of a text you saved or discarded: {why}. It may be offered to you again.")
+}
+
+fn not_deleted(error: &std::io::Error) -> String {
+    not_deleted_kind(error.kind())
 }
 
 fn not_opened(error: &std::io::Error) -> String {
@@ -359,14 +459,14 @@ pub async fn window_edits_look(
     Ok(waits_for(&state, page, None).await)
 }
 
-/// What the page of the window that asks holds. Answers once its texts are on the disk;
-/// rejects with a sentence for the person where the disk does not take them.
+/// What the page of the window that asks holds. Answers with per-text durable
+/// confirmation and any named failures once the disk has answered.
 #[tauri::command]
 pub async fn window_report_edits(
     webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
     report: EditReport,
-) -> Result<(), IpcError> {
+) -> Result<ReportEditsVm, IpcError> {
     let label = webview.label().to_owned();
     counted(&label, &report);
     let EditReport {
@@ -379,7 +479,11 @@ pub async fn window_report_edits(
         ..
     } = report;
     if texts.is_empty() && ended.is_empty() && refused.is_empty() && loose.is_empty() {
-        return Ok(());
+        return Ok(ReportEditsVm {
+            confirmed_ids: Vec::new(),
+            failed: Vec::new(),
+            removal_error: None,
+        });
     }
     let failed = if texts.is_empty() {
         not_deleted
@@ -389,16 +493,44 @@ pub async fn window_report_edits(
     let given = on_the_disk(&state, failed, move |dir| {
         let still = || is_current(&label, page);
         let took = kept_texts::take(&dir, page, still, turn, texts, ended, &loose);
-        let Ok((offered_changed, taken)) = took else {
+        let Ok(taken) = took else {
             return Ok(Err(NeverGiven));
         };
         let (too, refused) = kept_texts::refuse(&dir, page, turn, refused);
         // Broadcast only when what other windows are offered actually changed, never on a
         // repeated retry of the same failing report.
-        if offered_changed || too {
+        if taken.offered_changed || too {
             say_to_look();
         }
-        taken.and(refused).map(Ok)
+        let removal_kind = taken
+            .write
+            .failed_removals
+            .first()
+            .copied()
+            .or_else(|| refused.err().map(|error| error.kind()));
+        let removal_error = removal_kind.map(not_deleted_kind);
+        let failed: Vec<FailedDraftVm> = taken
+            .write
+            .failed_writes
+            .into_iter()
+            .map(|item| FailedDraftVm {
+                id: item.id,
+                name: item.name,
+                reason: why_kind(item.kind).to_owned(),
+            })
+            .collect();
+        if !failed.is_empty() || removal_error.is_some() {
+            tracing::error!(
+                failed_writes = failed.len(),
+                removal_failed = removal_error.is_some(),
+                "the disk did not take all of the kept texts"
+            );
+        }
+        Ok(Ok(ReportEditsVm {
+            confirmed_ids: taken.write.confirmed_ids,
+            failed,
+            removal_error,
+        }))
     })
     .await?;
     given.map_err(|NeverGiven| IpcError {
@@ -454,19 +586,81 @@ pub async fn window_unclaim_text(
     Ok(())
 }
 
-/// The page has written what waited when it was told `token`: `all` of it, or some of it
-/// was refused.
+/// The page has written what waited when it was told `token`: `all` of it, the confirmed
+/// draft ids, any structured per-draft failures (`failed`), and the `turn` those failure
+/// titles belonged to (rejecting late old-turn titles after a turn switch).
 #[tauri::command]
-pub fn window_edits_told(webview: tauri::Webview, page: u32, token: u32, all: bool) {
-    told(webview.label(), page, token, all);
+pub fn window_edits_told(
+    webview: tauri::Webview,
+    page: u32,
+    token: u32,
+    all: bool,
+    confirmed_ids: Option<Vec<String>>,
+    failed: Option<Vec<FailedDraftVm>>,
+    turn: Option<Turn>,
+) {
+    told(
+        webview.label(),
+        page,
+        token,
+        all,
+        confirmed_ids.unwrap_or_default(),
+        failed.unwrap_or_default(),
+        turn,
+    );
 }
 
-fn told(label: &str, number: u32, token: u32, all: bool) {
-    if let Some(page) = pages().get_mut(label).filter(|page| page.number == number) {
+fn told(
+    label: &str,
+    number: u32,
+    token: u32,
+    all: bool,
+    confirmed_ids: Vec<String>,
+    failed: Vec<FailedDraftVm>,
+    turn: Option<Turn>,
+) {
+    let mut pages = pages();
+    let current_turn = kept_texts::turn();
+    let report_turn = turn.unwrap_or(current_turn);
+    if let Some(page) = pages.get_mut(label).filter(|page| page.number == number) {
         if token >= page.told {
             page.told = token;
-            page.all = all;
+            page.told_turn = report_turn;
+            if report_turn == current_turn {
+                page.all = all && failed.is_empty();
+                page.confirmed_ids = confirmed_ids;
+                page.failed = failed;
+            } else {
+                // Late ACK from an earlier turn: never store the previous person's draft
+                // titles, and do not mark the flush confirmed.
+                page.all = false;
+                page.confirmed_ids.clear();
+                page.failed.clear();
+            }
         }
+    }
+}
+
+/// Tell every page to flush (`purpose`) and wait until each (including any page that opens
+/// mid-flush) has confirmed, up to `deadline`.
+#[cfg(desktop)]
+pub(crate) async fn wait_all_written_until(
+    purpose: FlushPurpose,
+    token: u32,
+    deadline: tokio::time::Instant,
+) {
+    say_flush_pending(purpose, token);
+    let written = async {
+        loop {
+            say_flush_pending(purpose, token);
+            if pages().values().all(|page| page.told >= token) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    if tokio::time::timeout_at(deadline, written).await.is_err() {
+        tracing::warn!("a window did not say in time that all it had is written");
     }
 }
 
@@ -474,14 +668,234 @@ fn told(label: &str, number: u32, token: u32, all: bool) {
 /// long at most. A page that is gone, or never opened itself, is waited for by nobody.
 #[cfg(desktop)]
 pub(crate) async fn all_written(token: u32, within: Duration) {
-    say_that_keeper_ends(token);
-    let written = async {
-        while pages().values().any(|page| page.told < token) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_all_written_until(
+        FlushPurpose::Quit,
+        token,
+        tokio::time::Instant::now() + within,
+    )
+    .await;
+}
+
+/// Human-readable names of drafts that open windows reported as failing to save for `token`
+/// in `turn`. Never returns failure titles from an earlier turn.
+#[cfg(desktop)]
+pub(crate) fn failed_drafts_for<'a>(
+    token: u32,
+    turn: Turn,
+    labels: impl Iterator<Item = &'a String>,
+) -> Vec<String> {
+    let pages = pages();
+    if kept_texts::turn() != turn {
+        return Vec::new();
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut names = Vec::new();
+    for label in labels {
+        if let Some(page) = pages
+            .get(label)
+            .filter(|page| page.told == token && page.told_turn == turn)
+        {
+            for item in &page.failed {
+                if seen_ids.insert(item.id.clone()) {
+                    names.push(item.name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+#[cfg(desktop)]
+#[allow(dead_code)] // Reused by Story 2.6 via quitting::flush_for_lock.
+fn collect_flush_report(
+    token: u32,
+    flush_turn: Turn,
+    labels: &BTreeSet<String>,
+    settled: std::io::Result<(usize, kept_texts::WriteReport)>,
+) -> FlushReport {
+    let mut confirmed_ids = Vec::new();
+    let mut failed: Vec<FailedDraftVm> = Vec::new();
+    let mut failed_ids = BTreeSet::new();
+    let mut unanswered_windows = Vec::new();
+    let mut turn_unchanged = true;
+    {
+        let pages = pages();
+        let current_turn = kept_texts::turn();
+        if current_turn != flush_turn {
+            turn_unchanged = false;
+        }
+        for label in labels {
+            match pages.get(label) {
+                Some(page) if page.told == token => {
+                    if page.told_turn == current_turn && turn_unchanged {
+                        for id in &page.confirmed_ids {
+                            if !confirmed_ids.contains(id) {
+                                confirmed_ids.push(id.clone());
+                            }
+                        }
+                        for item in &page.failed {
+                            if failed_ids.insert(item.id.clone()) {
+                                failed.push(item.clone());
+                            }
+                        }
+                        if (!page.all && page.failed.is_empty()) || page.edits.is_none() {
+                            unanswered_windows.push(label.clone());
+                        }
+                    } else {
+                        // A turn switch or stale-turn ACK invalidates confirmation without
+                        // carrying the earlier person's draft titles into `failed`.
+                        unanswered_windows.push(label.clone());
+                    }
+                }
+                _ if is_written_in(label) => {
+                    unanswered_windows.push(label.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let settled_ok = match settled {
+        Ok((_, report)) => {
+            if turn_unchanged {
+                for id in report.confirmed_ids {
+                    if !confirmed_ids.contains(&id) {
+                        confirmed_ids.push(id);
+                    }
+                }
+            }
+            let ok = report.failed_writes.is_empty()
+                && report.failed_removals.is_empty()
+                && !report.any_other_failed;
+            if turn_unchanged {
+                for item in report.failed_writes {
+                    if failed_ids.insert(item.id.clone()) {
+                        failed.push(FailedDraftVm {
+                            id: item.id,
+                            name: item.name,
+                            reason: why_kind(item.kind).to_owned(),
+                        });
+                    }
+                }
+            }
+            ok
+        }
+        Err(error) => {
+            tracing::error!(%error, "settling unsaved-files failed during flush");
+            false
         }
     };
-    if tokio::time::timeout(within, written).await.is_err() {
-        tracing::warn!("a window did not say in time that all it had is written");
+    confirmed_ids.retain(|id| !failed_ids.contains(id));
+    let confirmed =
+        turn_unchanged && failed.is_empty() && unanswered_windows.is_empty() && settled_ok;
+    FlushReport {
+        confirmed,
+        confirmed_ids,
+        failed,
+        unanswered_windows,
+    }
+}
+
+/// Broadcast `purpose` (`Quit` or `Lock`) to every open page (including any opened mid-flush),
+/// wait until `deadline`, settle `unsaved-files/` within the remaining time before `deadline`
+/// (failing closed when `data_dir` is unavailable or times out), and return the structured
+/// [`FlushReport`].
+#[cfg(desktop)]
+#[allow(dead_code)] // Reused by Story 2.6 via quitting::flush_for_lock.
+pub(crate) async fn flush_all(
+    purpose: FlushPurpose,
+    initial_labels: Vec<String>,
+    current_labels: impl Fn() -> Vec<String>,
+    token: u32,
+    deadline: tokio::time::Instant,
+    data_dir: Result<PathBuf, String>,
+) -> FlushReport {
+    let flush_turn = kept_texts::turn();
+    wait_all_written_until(purpose, token, deadline).await;
+    // Catch any writing window opened while we waited; if time remains, give it a pass too.
+    let mut all_labels: BTreeSet<String> = initial_labels.into_iter().collect();
+    all_labels.extend(current_labels());
+    {
+        let pages = pages();
+        all_labels.extend(pages.keys().cloned());
+    }
+    let has_new_unanswered = {
+        let pages = pages();
+        all_labels
+            .iter()
+            .any(|label| pages.get(label).is_some_and(|page| page.told < token))
+    };
+    if has_new_unanswered && tokio::time::Instant::now() < deadline {
+        wait_all_written_until(purpose, token, deadline).await;
+        all_labels.extend(current_labels());
+        all_labels.extend(pages().keys().cloned());
+    }
+    let settled = match data_dir {
+        Err(why) => Err(std::io::Error::other(why)),
+        Ok(dir) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "settling unsaved-files timed out",
+                ))
+            } else {
+                match tokio::time::timeout_at(
+                    deadline,
+                    tauri::async_runtime::spawn_blocking(move || kept_texts::settle_detailed(&dir)),
+                )
+                .await
+                {
+                    Ok(Ok(done)) => done,
+                    Ok(Err(error)) => Err(std::io::Error::other(error)),
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "settling unsaved-files timed out",
+                    )),
+                }
+            }
+        }
+    };
+    // Final re-scan of open windows AFTER `settle_detailed` so a window that opened while
+    // settling disk state never escapes confirmation.
+    all_labels.extend(current_labels());
+    all_labels.extend(pages().keys().cloned());
+    collect_flush_report(token, flush_turn, &all_labels, settled)
+}
+
+/// Final post-companion re-scan of currently open windows and active turn for `token`:
+/// if the turn changed while waiting for companion, clears already-collected `confirmed_ids`
+/// and `failed` titles and invalidates `confirmed`; also records any writing window that
+/// opened while companion or settle was still running and never answered `token` in `flush_turn`.
+#[cfg(desktop)]
+#[allow(dead_code)] // Reused by Story 2.6 via quitting::flush_for_lock.
+pub(crate) fn recheck_open_windows(
+    report: &mut FlushReport,
+    token: u32,
+    flush_turn: Turn,
+    open_labels: &[String],
+) {
+    let pages = pages();
+    if kept_texts::turn() != flush_turn {
+        report.confirmed = false;
+        report.confirmed_ids.clear();
+        report.failed.clear();
+    }
+    let mut labels: BTreeSet<String> = open_labels.iter().cloned().collect();
+    labels.extend(pages.keys().cloned());
+    for label in labels {
+        let unanswered = match pages.get(&label) {
+            Some(page) if page.told == token && page.told_turn == flush_turn => {
+                (!page.all && page.failed.is_empty()) || page.edits.is_none()
+            }
+            Some(_) => true,
+            None => is_written_in(&label),
+        };
+        if unanswered {
+            report.confirmed = false;
+            if !report.unanswered_windows.contains(&label) {
+                report.unanswered_windows.push(label);
+            }
+        }
     }
 }
 
@@ -564,13 +978,12 @@ pub(crate) fn totals<'a>(labels: impl Iterator<Item = &'a str>) -> Option<Totals
 #[cfg(all(test, desktop))]
 mod tests {
     use super::*;
-    use crate::authors::UNKNOWN;
 
     fn report(page: u32, seq: u32, files: u32, kinds: &[Kind]) -> EditReport {
         EditReport {
             page,
             seq,
-            turn: UNKNOWN,
+            turn: kept_texts::turn(),
             files,
             kinds: kinds.iter().copied().collect(),
             ..EditReport::default()
@@ -628,8 +1041,12 @@ mod tests {
                 number: 0,
                 seq: 0,
                 edits: None,
+                sent: 0,
                 told: 0,
+                told_turn: kept_texts::turn(),
                 all: true,
+                confirmed_ids: Vec::new(),
+                failed: Vec::new(),
                 hears: Box::new(|_| false),
             },
         );
@@ -637,13 +1054,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waits.is_finished());
         assert!(!pages().contains_key(gone), "its page is no more");
-        told(quick, page + 1, u32::MAX, true);
+        told(
+            quick,
+            page + 1,
+            u32::MAX,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !waits.is_finished(),
             "another page's word is not this one's"
         );
-        told(quick, page, u32::MAX, true);
+        told(quick, page, u32::MAX, true, Vec::new(), Vec::new(), None);
         tokio::time::timeout(Duration::from_secs(5), waits)
             .await
             .expect("all said so")
@@ -661,21 +1086,343 @@ mod tests {
     #[test]
     fn a_quit_asks_where_a_window_does_not_know_that_all_is_written() {
         let label = "journey-00000000000000a6".to_owned();
+        let current_turn = kept_texts::turn();
         let asks = || unsure(5, [&label].into_iter());
         assert!(asks(), "it never opened itself");
         let page = open(&label);
         counted(&label, &report(page, 1, 0, &[]));
         assert!(asks(), "it did not answer");
-        told(&label, page, 5, false);
+        told(&label, page, 5, false, Vec::new(), Vec::new(), None);
         assert!(asks(), "something was refused");
-        told(&label, page, 5, true);
-        assert!(!asks());
+        told(
+            &label,
+            page,
+            5,
+            true,
+            Vec::new(),
+            vec![FailedDraftVm {
+                id: "d-1".to_owned(),
+                name: "Broken.md".to_owned(),
+                reason: "this computer's disk is full".to_owned(),
+            }],
+            Some(current_turn),
+        );
+        assert!(asks(), "named failed drafts force unsure even if all=true");
+        assert_eq!(
+            failed_drafts_for(5, current_turn, [&label].into_iter()),
+            vec!["Broken.md".to_owned()]
+        );
+        // Late ACK carrying an earlier turn's failure title is rejected without leaking titles.
+        told(
+            &label,
+            page,
+            6,
+            false,
+            Vec::new(),
+            vec![FailedDraftVm {
+                id: "d-old".to_owned(),
+                name: "Previous Person Secret".to_owned(),
+                reason: "disk full".to_owned(),
+            }],
+            Some(current_turn.wrapping_add(1)),
+        );
+        assert!(
+            failed_drafts_for(6, current_turn, [&label].into_iter()).is_empty(),
+            "stale-turn ACK must never expose earlier turn titles"
+        );
+        assert!(
+            unsure(6, [&label].into_iter()),
+            "stale-turn ACK must still keep unsure=true"
+        );
+        told(&label, page, 7, true, Vec::new(), Vec::new(), None);
+        assert!(!unsure(7, [&label].into_iter()));
         let again = open(&label);
-        told(&label, again, 5, true);
-        assert!(asks(), "it did not say what it holds");
+        told(&label, again, 7, true, Vec::new(), Vec::new(), None);
+        assert!(
+            unsure(7, [&label].into_iter()),
+            "it did not say what it holds"
+        );
         pages().remove(&label);
         let other = "voice".to_owned();
         assert!(!unsure(5, [&other].into_iter()));
+    }
+
+    /// Story 1.7 + Story 2.6 contract (Bloker 8 + Important 1): `flush_all(FlushPurpose::Lock, ...)`
+    /// broadcasts `EditsWordVm::Locking`, carries structured `confirmed_ids` + `failed: Vec<FailedDraftVm>`
+    /// (preserving two distinct drafts with the same name), fails closed when `data_dir` is missing,
+    /// catches newly opened windows mid-flush, and shares one single deadline.
+    #[tokio::test]
+    async fn flush_for_lock_broadcasts_locking_and_reports_failures_and_timeouts() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("temp data dir");
+        kept_texts::begin(dir.path());
+        let ok_label = "journey-00000000000000b1".to_owned();
+        let seen = Arc::new(Mutex::new(Vec::<EditsWordVm>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let ok_page = opened(
+            &ok_label,
+            Box::new(move |word| {
+                seen_clone
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(word);
+                true
+            }),
+        )
+        .0;
+        counted(&ok_label, &report(ok_page, 1, 0, &[]));
+
+        // Case 1: Confirmed lock flush carries `confirmed_ids`.
+        let token_ok = 9001;
+        let label_for_task = ok_label.clone();
+        let dir_path = dir.path().to_path_buf();
+        let task = tokio::spawn(flush_all(
+            FlushPurpose::Lock,
+            vec![label_for_task.clone()],
+            move || vec![label_for_task.clone()],
+            token_ok,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Ok(dir_path),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        told(
+            &ok_label,
+            ok_page,
+            token_ok,
+            true,
+            vec!["draft-ok".to_owned()],
+            Vec::new(),
+            None,
+        );
+        let rep = task.await.expect("ran");
+        assert!(rep.confirmed, "expected confirmed lock flush, got {rep:?}");
+        assert_eq!(rep.confirmed_ids, vec!["draft-ok".to_owned()]);
+        assert!(rep.failed.is_empty());
+        assert!(rep.unanswered_windows.is_empty());
+        assert!(
+            seen.lock()
+                .expect("seen")
+                .iter()
+                .any(|w| matches!(w, EditsWordVm::Locking { page, token } if *page == ok_page && *token == token_ok)),
+            "lock flush must send EditsWordVm::Locking"
+        );
+
+        // Case 2: Two distinct failed drafts sharing the same name are BOTH preserved by id.
+        let token_fail = 9002;
+        let label_for_task = ok_label.clone();
+        let dir_path = dir.path().to_path_buf();
+        let task = tokio::spawn(flush_all(
+            FlushPurpose::Lock,
+            vec![label_for_task.clone()],
+            move || vec![label_for_task.clone()],
+            token_fail,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Ok(dir_path),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let f1 = FailedDraftVm {
+            id: "d-a".to_owned(),
+            name: "Untitled".to_owned(),
+            reason: "this computer's disk is full".to_owned(),
+        };
+        let f2 = FailedDraftVm {
+            id: "d-b".to_owned(),
+            name: "Untitled".to_owned(),
+            reason: "this computer's disk is full".to_owned(),
+        };
+        told(
+            &ok_label,
+            ok_page,
+            token_fail,
+            false,
+            vec!["draft-ok".to_owned()],
+            vec![f1.clone(), f2.clone()],
+            None,
+        );
+        let rep = task.await.expect("ran");
+        assert!(!rep.confirmed);
+        assert_eq!(rep.confirmed_ids, vec!["draft-ok".to_owned()]);
+        assert_eq!(rep.failed, vec![f1, f2]);
+        assert!(rep.unanswered_windows.is_empty());
+
+        // Case 3: Missing data_dir fails closed (`confirmed == false`) even when windows answer ok.
+        let token_nodir = 9003;
+        let label_for_task = ok_label.clone();
+        let task = tokio::spawn(flush_all(
+            FlushPurpose::Lock,
+            vec![label_for_task.clone()],
+            move || vec![label_for_task.clone()],
+            token_nodir,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Err("no data directory".to_owned()),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        told(
+            &ok_label,
+            ok_page,
+            token_nodir,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let rep = task.await.expect("ran");
+        assert!(
+            !rep.confirmed,
+            "missing data_dir must fail closed during lock flush"
+        );
+
+        // Case 4: Newly opened writing window mid-flush that never answers fails closed.
+        let silent_label = "journey-00000000000000b2".to_owned();
+        let silent_page = open(&silent_label);
+        counted(&silent_label, &report(silent_page, 1, 0, &[]));
+        let token_timeout = 9004;
+        let initial = vec![ok_label.clone()];
+        let both = vec![ok_label.clone(), silent_label.clone()];
+        let dir_path = dir.path().to_path_buf();
+        let task = tokio::spawn(flush_all(
+            FlushPurpose::Lock,
+            initial,
+            move || both.clone(),
+            token_timeout,
+            tokio::time::Instant::now() + Duration::from_millis(100),
+            Ok(dir_path),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        told(
+            &ok_label,
+            ok_page,
+            token_timeout,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let rep = task.await.expect("ran");
+        assert!(!rep.confirmed);
+        assert!(rep.unanswered_windows.contains(&silent_label));
+        // Unregister `silent_label` before Case 5 so Case 5 settles promptly instead of timing out.
+        pages().remove(&silent_label);
+
+        // Case 5: Window appearing AFTER initial wait / during settle fails closed via final re-scan.
+        let late_label = "journey-00000000000000b3".to_owned();
+        let token_late = 9005;
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_for_task = polls.clone();
+        let ok_for_task = ok_label.clone();
+        let late_for_task = late_label.clone();
+        let dir_path = dir.path().to_path_buf();
+        let task = tokio::spawn(flush_all(
+            FlushPurpose::Lock,
+            vec![ok_for_task.clone()],
+            move || {
+                // Only appear on the final post-settle re-scan (call #2+).
+                if polls_for_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                    vec![ok_for_task.clone(), late_for_task.clone()]
+                } else {
+                    vec![ok_for_task.clone()]
+                }
+            },
+            token_late,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Ok(dir_path),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        told(
+            &ok_label,
+            ok_page,
+            token_late,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let rep = task.await.expect("ran");
+        assert!(
+            !rep.confirmed,
+            "window opened during settle must fail closed on final re-scan"
+        );
+        assert!(rep.unanswered_windows.contains(&late_label));
+
+        // Case 6: `recheck_open_windows` catches a window opened after `flush_all` while companion
+        // was still waiting AND clears `failed` on a turn mismatch; `collect_flush_report` fails
+        // closed on non-empty `failed_removals` or `any_other_failed`.
+        let active_turn = kept_texts::turn();
+        let mut fake_ok = FlushReport {
+            confirmed: true,
+            confirmed_ids: Vec::new(),
+            failed: Vec::new(),
+            unanswered_windows: Vec::new(),
+        };
+        recheck_open_windows(
+            &mut fake_ok,
+            token_late,
+            active_turn,
+            &[ok_label.clone(), late_label.clone()],
+        );
+        assert!(!fake_ok.confirmed);
+        assert!(fake_ok.unanswered_windows.contains(&late_label));
+
+        let mut stale_turn_report = FlushReport {
+            confirmed: false,
+            confirmed_ids: vec!["prev-id".to_owned()],
+            failed: vec![FailedDraftVm {
+                id: "prev-fail".to_owned(),
+                name: "Previous Turn Title".to_owned(),
+                reason: "disk full".to_owned(),
+            }],
+            unanswered_windows: Vec::new(),
+        };
+        recheck_open_windows(
+            &mut stale_turn_report,
+            token_late,
+            active_turn.wrapping_add(1),
+            std::slice::from_ref(&ok_label),
+        );
+        assert!(!stale_turn_report.confirmed);
+        assert!(
+            stale_turn_report.failed.is_empty(),
+            "turn switch during companion wait must clear already-collected failed titles"
+        );
+        assert!(stale_turn_report.confirmed_ids.is_empty());
+
+        let removal_failed = kept_texts::WriteReport {
+            confirmed_ids: Vec::new(),
+            failed_writes: Vec::new(),
+            failed_removals: vec![std::io::ErrorKind::PermissionDenied],
+            any_other_failed: false,
+        };
+        let rep_removal = collect_flush_report(
+            token_late,
+            active_turn,
+            &BTreeSet::from([ok_label.clone()]),
+            Ok((0, removal_failed)),
+        );
+        assert!(
+            !rep_removal.confirmed,
+            "failed_removals during settle must invalidate FlushReport::confirmed"
+        );
+
+        let other_turn_failed = kept_texts::WriteReport {
+            confirmed_ids: Vec::new(),
+            failed_writes: Vec::new(),
+            failed_removals: Vec::new(),
+            any_other_failed: true,
+        };
+        let rep_other = collect_flush_report(
+            token_late,
+            active_turn,
+            &BTreeSet::from([ok_label.clone()]),
+            Ok((0, other_turn_failed)),
+        );
+        assert!(
+            !rep_other.confirmed,
+            "other author/turn settle failure must invalidate FlushReport::confirmed without leaking titles"
+        );
+        assert!(rep_other.failed.is_empty());
+
+        pages().remove(&ok_label);
     }
 
     #[test]

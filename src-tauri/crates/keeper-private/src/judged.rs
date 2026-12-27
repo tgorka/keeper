@@ -2,7 +2,7 @@
 //! own state. A content never changes, so it is judged once; the number of the
 //! rule stands beside the answer, and an answer of another rule is none.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -143,6 +143,69 @@ pub fn judge_bytes(name: &str, bytes: &[u8]) -> bool {
     }
 }
 
+/// Outcome of one [`Judgements::judge_batch`] call, separating in-memory
+/// verdicts from durable SQLite persistence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchOutcome {
+    /// Number of previously unknown content ids newly judged in memory.
+    pub(crate) judged: usize,
+    /// Number of those verdicts durably persisted (equals `judged` when no
+    /// backing file is configured or the SQLite transaction succeeded; `0` if
+    /// opening or writing the database failed).
+    pub(crate) persisted: usize,
+}
+
+/// Sanitized error category for SQLite failures so database paths never appear
+/// in logs.
+fn sqlite_error_kind(error: &rusqlite::Error) -> &'static str {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) => match code.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                "sqlite_busy"
+            }
+            rusqlite::ErrorCode::CannotOpen => "sqlite_cantopen",
+            rusqlite::ErrorCode::ReadOnly => "sqlite_readonly",
+            rusqlite::ErrorCode::DiskFull => "sqlite_full",
+            rusqlite::ErrorCode::SystemIoFailure => "sqlite_io",
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                "sqlite_corrupt"
+            }
+            rusqlite::ErrorCode::PermissionDenied => "sqlite_perm",
+            _ => "sqlite_error",
+        },
+        _ => "sqlite_error",
+    }
+}
+
+enum OpenError {
+    Io(std::io::ErrorKind),
+    Sqlite(rusqlite::Error),
+}
+
+impl OpenError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Io(std::io::ErrorKind::PermissionDenied) => "io_permission_denied",
+            Self::Io(std::io::ErrorKind::NotFound) => "io_not_found",
+            Self::Io(std::io::ErrorKind::AlreadyExists) => "io_already_exists",
+            Self::Io(_) => "io_error",
+            Self::Sqlite(error) => sqlite_error_kind(error),
+        }
+    }
+}
+
+impl From<std::io::Error> for OpenError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+impl From<rusqlite::Error> for OpenError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
 /// The answers, all in memory and each written to the file as it is made.
 /// The SQLite file is opened lazily on first write when absent, so read-only
 /// invocations that judge no text never create files in the state directory.
@@ -164,7 +227,10 @@ impl Judgements {
             .and_then(|path| match open(path) {
                 Ok(opened) => Some(opened),
                 Err(error) => {
-                    tracing::warn!(%error, "which texts are private is not kept on this device");
+                    tracing::warn!(
+                        kind = error.kind(),
+                        "which texts are private is not kept on this device"
+                    );
                     None
                 }
             });
@@ -182,6 +248,11 @@ impl Judgements {
 
     fn known(&self) -> MutexGuard<'_, HashMap<String, Verdict>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `content` is already judged (or is the empty content).
+    pub(crate) fn has(&self, content: &str) -> bool {
+        content == EMPTY || self.known().contains_key(content)
     }
 
     /// Whether `content` is open as plain text; `None` while no text of it was judged.
@@ -296,19 +367,34 @@ impl Judgements {
     /// Judge `bytes`, when they are those of `content`. A text the rule cannot
     /// read to the end of its tags is not open. Returns the plain-text verdict.
     pub(crate) fn judge(&self, content: &str, bytes: &[u8]) -> Option<bool> {
+        if crate::cancel::is_over() {
+            return None;
+        }
         if content != content_id(bytes) {
             return None;
         }
         let verdict = read_bytes(bytes);
-        self.known().insert(content.to_owned(), verdict);
-        self.moved.fetch_add(1, Ordering::AcqRel);
         if let Some(path) = &self.path {
             let mut slot = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            if crate::cancel::is_over() {
+                return None;
+            }
+            {
+                let mut known = self.known();
+                if crate::cancel::is_over() {
+                    return None;
+                }
+                known.insert(content.to_owned(), verdict);
+            }
+            self.moved.fetch_add(1, Ordering::AcqRel);
             if slot.is_none() {
                 match open(path) {
                     Ok((conn, _)) => *slot = Some(conn),
                     Err(error) => {
-                        tracing::warn!(%error, "which texts are private is not kept on this device");
+                        tracing::warn!(
+                            kind = error.kind(),
+                            "which texts are private is not kept on this device"
+                        );
                     }
                 }
             }
@@ -325,12 +411,156 @@ impl Judgements {
                     ],
                 );
                 if let Err(error) = kept {
-                    tracing::warn!(%error, "an answer about a text is not kept on this device");
+                    tracing::warn!(
+                        kind = sqlite_error_kind(&error),
+                        "an answer about a text is not kept on this device"
+                    );
                 }
             }
+        } else {
+            if crate::cancel::is_over() {
+                return None;
+            }
+            self.known().insert(content.to_owned(), verdict);
+            self.moved.fetch_add(1, Ordering::AcqRel);
         }
         Some(verdict.text)
     }
+
+    /// Judge a batch of `(content, bytes)` pairs, verifying each SHA-256 content
+    /// id and parsing its verdict outside the locks, then persisting all new
+    /// verdicts in one SQLite transaction. Reports both newly judged in-memory
+    /// contents and how many were durably persisted. Never opens or creates the
+    /// backing SQLite file when nothing new is judged or when an active thread
+    /// deadline has already expired.
+    pub(crate) fn judge_batch(&self, items: &[(String, Vec<u8>)]) -> BatchOutcome {
+        let mut evaluated: Vec<(String, Verdict)> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (content, bytes) in items {
+            if crate::cancel::is_over() {
+                return BatchOutcome::default();
+            }
+            if content == EMPTY || !seen.insert(content.as_str()) {
+                continue;
+            }
+            if content.as_str() != content_id(bytes) {
+                continue;
+            }
+            evaluated.push((content.clone(), read_bytes(bytes)));
+        }
+        if evaluated.is_empty() || crate::cancel::is_over() {
+            return BatchOutcome::default();
+        }
+        // Fast path: skip the file lock entirely when every item is already known.
+        {
+            let known = self.known();
+            if evaluated
+                .iter()
+                .all(|(content, _)| known.contains_key(content.as_str()))
+            {
+                return BatchOutcome::default();
+            }
+        }
+        if let Some(path) = &self.path {
+            // Acquire `self.file` before committing into `self.known` so a
+            // caller cancelled while waiting on the database mutex aborts
+            // cleanly without opening `private.db`, writing rows, or stranding
+            // unpersisted entries in memory.
+            let mut slot = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            if crate::cancel::is_over() {
+                return BatchOutcome::default();
+            }
+            let mut fresh: Vec<(String, Verdict)> = Vec::new();
+            {
+                let mut known = self.known();
+                if crate::cancel::is_over() {
+                    return BatchOutcome::default();
+                }
+                for (content, verdict) in evaluated {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = known.entry(content) {
+                        let key = entry.key().clone();
+                        entry.insert(verdict);
+                        fresh.push((key, verdict));
+                    }
+                }
+            }
+            if fresh.is_empty() {
+                return BatchOutcome::default();
+            }
+            let judged = fresh.len();
+            self.moved
+                .fetch_add(u64::try_from(judged).unwrap_or(u64::MAX), Ordering::AcqRel);
+            if slot.is_none() {
+                match open(path) {
+                    Ok((conn, _)) => *slot = Some(conn),
+                    Err(error) => {
+                        tracing::warn!(
+                            kind = error.kind(),
+                            "which texts are private is not kept on this device"
+                        );
+                    }
+                }
+            }
+            let persisted = if let Some(file) = slot.as_mut() {
+                match persist_batch(file, &fresh) {
+                    Ok(()) => judged,
+                    Err(error) => {
+                        tracing::warn!(
+                            kind = sqlite_error_kind(&error),
+                            "answers about texts are not kept on this device"
+                        );
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+            return BatchOutcome { judged, persisted };
+        }
+
+        if crate::cancel::is_over() {
+            return BatchOutcome::default();
+        }
+        let mut fresh = 0usize;
+        {
+            let mut known = self.known();
+            for (content, verdict) in evaluated {
+                if let std::collections::hash_map::Entry::Vacant(entry) = known.entry(content) {
+                    entry.insert(verdict);
+                    fresh += 1;
+                }
+            }
+        }
+        if fresh == 0 {
+            return BatchOutcome::default();
+        }
+        self.moved
+            .fetch_add(u64::try_from(fresh).unwrap_or(u64::MAX), Ordering::AcqRel);
+        BatchOutcome {
+            judged: fresh,
+            persisted: fresh,
+        }
+    }
+}
+
+fn persist_batch(file: &mut Connection, rows: &[(String, Verdict)]) -> rusqlite::Result<()> {
+    let tx = file.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO judged (content, rule, open, recording, panel) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (content, verdict) in rows {
+            stmt.execute(params![
+                content,
+                RULE,
+                verdict.text,
+                verdict.recording,
+                verdict.panel
+            ])?;
+        }
+    }
+    tx.commit()
 }
 
 /// `sha256:<hex>` of `bytes`.
@@ -338,13 +568,39 @@ pub(crate) fn content_id(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn open(path: &Path) -> Result<(Connection, HashMap<String, Verdict>), Box<dyn std::error::Error>> {
+fn install_busy_handler(file: &mut Connection) -> rusqlite::Result<()> {
+    let timeout = std::time::Duration::from_secs(2);
+    let step = std::time::Duration::from_millis(10);
+    let mut until: Option<std::time::Instant> = None;
+    file.busy_handler(Some(move |tries: i32| {
+        if crate::cancel::is_over() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let end = if tries == 0 {
+            let end = now + timeout;
+            until = Some(end);
+            end
+        } else {
+            until.unwrap_or(now)
+        };
+        if now >= end {
+            return false;
+        }
+        let sleep_for = end.saturating_duration_since(now).min(step);
+        std::thread::sleep(sleep_for);
+        !crate::cancel::is_over()
+    }))
+}
+
+fn open(path: &Path) -> Result<(Connection, HashMap<String, Verdict>), OpenError> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let file = Connection::open(path)?;
-    file.busy_timeout(std::time::Duration::from_secs(2))?;
+    let mut file = Connection::open(path)?;
+    install_busy_handler(&mut file)?;
     file.pragma_update(None, "journal_mode", "WAL")?;
+    file.pragma_update(None, "synchronous", "NORMAL")?;
     file.execute_batch(SCHEMA)?;
     // Upgrade v1/v2 tables created before per-role columns existed.
     let _ = file.execute(
@@ -611,6 +867,97 @@ mod tests {
     }
 
     #[test]
+    fn judge_batch_persists_valid_items_skips_bad_and_stays_lazy_when_empty() {
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("private.db");
+        let judged = Judgements::at(Some(&path));
+
+        // Empty or all-invalid/empty-content batches must not create private.db.
+        assert_eq!(judged.judge_batch(&[]), BatchOutcome::default());
+        assert_eq!(
+            judged.judge_batch(&[
+                (content_id(b""), Vec::new()),
+                (content_id(b"a"), b"wrong".to_vec()),
+            ]),
+            BatchOutcome::default()
+        );
+        assert!(!path.exists(), "no-op batch must not create private.db");
+        assert_eq!(judged.moved(), 0);
+
+        let open = b"Open words.\n".to_vec();
+        let secret = b"Secret #private\n".to_vec();
+        let panel =
+            br##"{"format":1,"panel_id":"p1","tags":["work"],"state":{"body":"#private"}}"##
+                .to_vec();
+        let (open_cid, secret_cid, panel_cid) =
+            (content_id(&open), content_id(&secret), content_id(&panel));
+        let added = judged.judge_batch(&[
+            (open_cid.clone(), open.clone()),
+            (open_cid.clone(), open),
+            (secret_cid.clone(), secret),
+            (panel_cid.clone(), panel.clone()),
+            (content_id(b"tampered"), b"other".to_vec()),
+        ]);
+        assert_eq!(
+            added,
+            BatchOutcome {
+                judged: 3,
+                persisted: 3,
+            },
+            "duplicates and mismatched hashes are skipped"
+        );
+        assert_eq!(judged.moved(), 3);
+        assert!(path.exists());
+        assert!(judged.has(&open_cid));
+        assert!(judged.has(&secret_cid));
+        assert!(judged.has(&panel_cid));
+        // Second batch with already-known contents adds nothing and does not bump moved.
+        assert_eq!(
+            judged.judge_batch(&[(panel_cid.clone(), panel.clone())]),
+            BatchOutcome::default()
+        );
+        assert_eq!(judged.moved(), 3);
+        drop(judged);
+
+        let reopened = Judgements::at(Some(&path));
+        assert_eq!(reopened.open(&open_cid), Some(true));
+        assert_eq!(reopened.open(&secret_cid), Some(false));
+        assert_eq!(
+            reopened.open_for("note.md", &panel_cid, Some(panel.len() as u64)),
+            Some(false)
+        );
+        assert_eq!(
+            reopened.open_for("board.panel.json", &panel_cid, Some(panel.len() as u64)),
+            Some(true)
+        );
+
+        // When the backing path cannot be opened (e.g. a directory), verdicts
+        // are recorded in memory with `persisted == 0` and sanitized error kind
+        // contains no path.
+        let blocked_dir = home.path().join("cannot_open_dir");
+        std::fs::create_dir(&blocked_dir).expect("dir");
+        let err = match super::open(&blocked_dir) {
+            Ok(_) => panic!("directory cannot open"),
+            Err(err) => err,
+        };
+        assert!(
+            !err.kind().contains("cannot_open_dir") && !err.kind().contains('/'),
+            "sanitized error kind must never embed paths: {}",
+            err.kind()
+        );
+        let unwritable = Judgements::at(Some(&blocked_dir));
+        let payload = b"In-memory only.\n".to_vec();
+        let outcome = unwritable.judge_batch(&[(content_id(&payload), payload)]);
+        assert_eq!(
+            outcome,
+            BatchOutcome {
+                judged: 1,
+                persisted: 0,
+            }
+        );
+    }
+
+    #[test]
     fn the_empty_file_is_open_and_without_a_file_nothing_is_lost_meanwhile() {
         let judged = Judgements::at(None);
         assert_eq!(judged.open(&content_id(b"")), Some(true));
@@ -621,5 +968,74 @@ mod tests {
         let mut both = vec![content_id(b""), content_id(b"a")];
         both.sort();
         assert_eq!(open, both);
+    }
+
+    #[test]
+    fn judge_batch_skips_db_open_and_persist_when_cancelled_while_waiting_on_file_lock() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("private.db");
+        let judged = Arc::new(Judgements::at(Some(&path)));
+        let bytes = b"Open words waiting behind file mutex.\n".to_vec();
+        let cid = content_id(&bytes);
+
+        let off = Arc::new(AtomicBool::new(false));
+        let entering = Arc::new(AtomicBool::new(false));
+
+        // Hold the database mutex while a foreground caller attempts `judge_batch`.
+        let guard = judged.file.lock().expect("file lock");
+        let worker_judged = Arc::clone(&judged);
+        let worker_off = Arc::clone(&off);
+        let worker_entering = Arc::clone(&entering);
+        let worker_cid = cid.clone();
+        let worker_bytes = bytes.clone();
+        let handle = std::thread::spawn(move || {
+            crate::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                worker_off,
+                move || {
+                    worker_entering.store(true, Ordering::Release);
+                    worker_judged.judge_batch(&[(worker_cid, worker_bytes)])
+                },
+            )
+        });
+        while !entering.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let the worker thread reach `self.file.lock()`, then cancel and release.
+        std::thread::sleep(Duration::from_millis(20));
+        off.store(true, Ordering::Release);
+        drop(guard);
+
+        let outcome = handle.join().expect("worker joined");
+        assert_eq!(
+            outcome,
+            BatchOutcome::default(),
+            "cancelled caller must not persist after acquiring file mutex"
+        );
+        assert!(
+            !path.exists(),
+            "cancelled caller must not create private.db after acquiring file mutex"
+        );
+        assert!(
+            !judged.has(&cid),
+            "cancelled caller must not strand unpersisted verdict in memory"
+        );
+        assert_eq!(judged.moved(), 0);
+
+        // A subsequent uncancelled call creates private.db and persists cleanly.
+        let persisted = judged.judge_batch(&[(cid.clone(), bytes)]);
+        assert_eq!(
+            persisted,
+            BatchOutcome {
+                judged: 1,
+                persisted: 1,
+            }
+        );
+        assert!(path.exists());
+        assert!(judged.has(&cid));
     }
 }

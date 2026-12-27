@@ -537,7 +537,7 @@
             "type": "string"
           },
           "catalogue_digest": {
-            "description": "Empty while the listener serves no catalogue (`state` `launcher`).",
+            "description": "Empty while the listener serves no catalogue (`state` `launcher`,\n`locked`, or `recovery`).",
             "type": "string"
           },
           "max_in_flight": {
@@ -551,7 +551,7 @@
             "type": "integer"
           },
           "state": {
-            "description": "`launcher` while keeper's background service answers only\n`open_window` (its wire is off, KD/AD-17); absent while it serves the\ncatalogue.",
+            "description": "`launcher` while keeper's background service answers only\n`open_window` (its wire is off, KD/AD-17), `locked` while its data is\nlocked (D-118), `recovery` while its data needs recovery (D-118);\nabsent while it serves the catalogue.",
             "type": [
               "string",
               "null"

@@ -2934,3 +2934,745 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         );
     }
 }
+
+#[test]
+fn warm_here_judges_local_files_in_batches_without_fetching_and_honors_stop() {
+    use std::sync::atomic::AtomicBool;
+
+    let home = tempfile::tempdir().expect("home");
+    let db = home.path().join("private.db");
+    let tables = Arc::new(Tables::new());
+    let shelf = Arc::new(Shelf::default());
+    let door = Door::new(Some(&db), shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables.clone(),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+
+    // Populate >128 local open/private files (spanning >1 batch) plus 2 remote-only files.
+    let mut open_ids = Vec::new();
+    let mut private_ids = Vec::new();
+    for i in 0..140usize {
+        let entry_id = format!("01W0000000000000000000{i:04}");
+        let is_priv = i % 10 == 0;
+        let text = if is_priv {
+            format!("note {i} #private\n")
+        } else {
+            format!("note {i} open\n")
+        };
+        let cid = content_id(text.as_bytes());
+        tables.put(
+            "files_entries",
+            json!({"id": entry_id, "parent_id": id("root"), "name": format!("n{i}.md"),
+                "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+                "lifecycle": "live", "content_id": cid, "size": text.len()}),
+        );
+        shelf
+            .here
+            .lock()
+            .expect("here")
+            .insert(cid, text.into_bytes());
+        if is_priv {
+            private_ids.push(entry_id);
+        } else {
+            open_ids.push(entry_id);
+        }
+    }
+    for i in 0..2usize {
+        let entry_id = format!("01R0000000000000000000{i:04}");
+        let text = format!("remote only {i}\n");
+        let cid = content_id(text.as_bytes());
+        tables.put(
+            "files_entries",
+            json!({"id": entry_id, "parent_id": id("root"), "name": format!("r{i}.md"),
+                "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+                "lifecycle": "live", "content_id": cid, "size": text.len()}),
+        );
+        shelf
+            .there
+            .lock()
+            .expect("there")
+            .insert(cid, text.into_bytes());
+    }
+
+    // Stop after the first persisted batch via `between_batches`.
+    let stop = AtomicBool::new(false);
+    let mut batches = 0usize;
+    let first = door
+        .warm_here(SERVER, &source, &stop, || {
+            batches += 1;
+            false
+        })
+        .expect("first warm pass");
+    assert!(first.stopped, "between_batches returning false stops early");
+    assert_eq!(batches, 1);
+    assert_eq!(first.judged, 128, "first batch persisted 128 files");
+    assert_eq!(first.remaining, 14, "12 local + 2 remote remain");
+    assert_eq!(
+        shelf.fetched.load(Ordering::SeqCst),
+        0,
+        "warm_here never fetches from the server"
+    );
+
+    // Second pass finishes the remaining 12 local files and leaves only the 2 remote ones.
+    let second = door
+        .warm_here(SERVER, &source, &stop, || true)
+        .expect("second warm pass");
+    assert!(!second.stopped);
+    assert_eq!(second.judged, 12);
+    assert_eq!(second.remaining, 2);
+    assert_eq!(shelf.fetched.load(Ordering::SeqCst), 0);
+
+    // Pre-stopped pass returns immediately without touching the replica.
+    stop.store(true, Ordering::SeqCst);
+    let aborted = door
+        .warm_here(SERVER, &source, &stop, || true)
+        .expect("stopped pass");
+    assert!(aborted.stopped);
+    assert_eq!(aborted.judged, 0);
+
+    // Reopening private.db on a fresh Door with NoTexts still knows every warmed verdict.
+    let cold_door = Door::new(Some(&db), Arc::new(Shelf::default()));
+    let lesser = cold_door.source(SERVER, &source);
+    let shown: Vec<String> = lesser
+        .replica
+        .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+        .expect("query")
+        .into_iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    for open_id in &open_ids {
+        assert!(
+            shown.contains(open_id),
+            "warmed open file {open_id} visible"
+        );
+    }
+    for priv_id in &private_ids {
+        assert!(
+            !shown.contains(priv_id),
+            "warmed private file {priv_id} hidden"
+        );
+    }
+    assert!(
+        !shown.contains(&"01R00000000000000000000000".to_owned()),
+        "uncached remote file stays fail-closed hidden"
+    );
+}
+
+#[test]
+fn foreground_hidden_does_not_double_scan_or_thrash_after_hitting_looks_budget() {
+    use std::time::Duration;
+
+    /// `Texts` whose `here()` takes 30ms per call and counts calls, simulating
+    /// a slow cold drive that hits `LOOKS` (250ms) during the first query.
+    struct SlowShelf {
+        files: HashMap<String, Vec<u8>>,
+        here_calls: AtomicUsize,
+    }
+    impl Texts for SlowShelf {
+        fn here(&self, _: At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            self.here_calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            self.files.get(content).cloned()
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let tables = Arc::new(Tables::new());
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    let mut files = HashMap::new();
+    for i in 0..30usize {
+        let text = format!("open note {i}\n");
+        let cid = content_id(text.as_bytes());
+        tables.put(
+            "files_entries",
+            json!({"id": format!("01S0000000000000000000{i:04}"), "parent_id": id("root"),
+                "name": format!("s{i}.md"), "kind": "file", "domain": DOMAIN,
+                "drive_key": "mine/notes", "lifecycle": "live", "content_id": cid,
+                "size": text.len()}),
+        );
+        files.insert(cid, text.into_bytes());
+    }
+    let shelf = Arc::new(SlowShelf {
+        files,
+        here_calls: AtomicUsize::new(0),
+    });
+    let door = Door::new(None, shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+
+    // First query hits LOOKS (250ms) once (~9 calls) and caches capped_at.
+    let _ = lesser
+        .replica
+        .query("SELECT id FROM files_entries", &[])
+        .expect("q1");
+    let after_q1 = shelf.here_calls.load(Ordering::SeqCst);
+    assert!(
+        after_q1 > 0 && after_q1 < 30,
+        "first query should stop at LOOKS once, got {after_q1}"
+    );
+
+    // Immediate follow-up queries on the same unchanged revision (as in chunked
+    // graph.search) must NOT run additional 250ms read_here scans.
+    for _ in 0..5 {
+        let _ = lesser
+            .replica
+            .query("SELECT id FROM files_entries", &[])
+            .expect("chunk");
+    }
+    assert_eq!(
+        shelf.here_calls.load(Ordering::SeqCst),
+        after_q1,
+        "chunked queries on unchanged revision must not thrash read_here during RELOOK"
+    );
+}
+
+#[test]
+fn concurrent_warming_during_foreground_read_here_does_not_leave_open_file_hidden() {
+    use std::sync::OnceLock;
+
+    /// Simulates a concurrent background warmer publishing the verdict for the
+    /// exact same content while foreground `read_here` is reading it, so
+    /// `judge_batch` in `read_here` observes zero fresh insertions.
+    struct RacingShelf {
+        text: String,
+        door: OnceLock<Door>,
+    }
+    impl Texts for RacingShelf {
+        fn here(&self, _: At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            if content == content_id(self.text.as_bytes()) {
+                if let Some(door) = self.door.get() {
+                    assert!(door.open_text(&self.text));
+                }
+                return Some(self.text.as_bytes().to_vec());
+            }
+            None
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let text = "Open note published concurrently.\n".to_owned();
+    let cid = content_id(text.as_bytes());
+    let tables = Arc::new(Tables::new());
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": id("race"), "parent_id": id("root"), "name": "race.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": cid, "size": text.len()}),
+    );
+    let shelf = Arc::new(RacingShelf {
+        text,
+        door: OnceLock::new(),
+    });
+    let door = Door::new(None, shelf.clone());
+    let _ = shelf.door.set(door.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+
+    // Must be visible on the very first query AND on immediate follow-up queries.
+    for round in 0..2 {
+        let rows = lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("query");
+        assert_eq!(
+            rows.len(),
+            1,
+            "round {round}: concurrently judged open file must not stay hidden"
+        );
+        assert_eq!(rows[0]["id"], id("race"));
+    }
+}
+
+#[test]
+fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failures() {
+    use std::sync::atomic::AtomicBool;
+
+    let home = tempfile::tempdir().expect("home");
+    let tables = Arc::new(Tables::new());
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    for i in 0..300usize {
+        let text = format!("missing file {i}\n");
+        tables.put(
+            "files_entries",
+            json!({"id": format!("01M0000000000000000000{i:04}"), "parent_id": id("root"),
+                "name": format!("m{i}.md"), "kind": "file", "domain": DOMAIN,
+                "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": content_id(text.as_bytes()), "size": text.len()}),
+        );
+    }
+    let shelf = Arc::new(Shelf::default());
+    let door = Door::new(None, shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables.clone(),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let stop = AtomicBool::new(false);
+    let mut yields = 0usize;
+    let out = door
+        .warm_here(SERVER, &source, &stop, || {
+            yields += 1;
+            true
+        })
+        .expect("warm uncached");
+    assert!(!out.stopped);
+    assert_eq!(out.judged, 0);
+    assert_eq!(out.persisted, 0);
+    assert_eq!(out.remaining, 300);
+    assert!(
+        yields >= 2,
+        "300 uncached probes must yield cooperatively at batch boundaries, got {yields}"
+    );
+
+    // Returning false on the first yield stops early.
+    let mut stopped_yields = 0usize;
+    let early = door
+        .warm_here(SERVER, &source, &stop, || {
+            stopped_yields += 1;
+            false
+        })
+        .expect("warm stop");
+    assert!(early.stopped);
+    assert_eq!(stopped_yields, 1);
+
+    // Unwritable backing database path distinguishes in-memory `judged` from `persisted == 0`.
+    let blocked_dir = home.path().join("blocked_db_dir");
+    std::fs::create_dir(&blocked_dir).expect("dir");
+    let local_text = "Readable open note\n";
+    let local_cid = content_id(local_text.as_bytes());
+    let tables2 = Arc::new(Tables::new());
+    tables2.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    tables2.put(
+        "files_entries",
+        json!({"id": id("local1"), "parent_id": id("root"), "name": "local.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": local_cid, "size": local_text.len()}),
+    );
+    let shelf2 = Arc::new(Shelf::default());
+    shelf2
+        .here
+        .lock()
+        .expect("here")
+        .insert(local_cid, local_text.as_bytes().to_vec());
+    let unwritable_door = Door::new(Some(&blocked_dir), shelf2);
+    let source2 = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables2,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let unwritable = unwritable_door
+        .warm_here(SERVER, &source2, &stop, || true)
+        .expect("warm with failed persist");
+    assert_eq!(unwritable.judged, 1);
+    assert_eq!(unwritable.persisted, 0);
+    assert_eq!(unwritable.remaining, 0);
+}
+
+#[test]
+fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use keeper_ports::{
+        BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+        ReplicaState, RowOp, RowWrites, RowsAt, Unit, UploadRefusal, WindowBase, WindowState,
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CancelOn {
+        Schema,
+        Snapshot,
+        OuterMovingRevision,
+    }
+
+    struct CountingCancelReplica {
+        inner: Arc<Tables>,
+        off: Arc<AtomicBool>,
+        mode: CancelOn,
+        cancel_on_trigger: bool,
+        matched: Arc<AtomicUsize>,
+        schema_queries: Arc<AtomicUsize>,
+        after_cancel: Arc<AtomicUsize>,
+    }
+
+    impl CountingCancelReplica {
+        fn record_and_maybe_cancel(&self, sql: &str, is_query_at: bool) -> bool {
+            if self.off.load(Ordering::SeqCst) {
+                self.after_cancel.fetch_add(1, Ordering::SeqCst);
+            }
+            if sql.contains("pragma_table_info") {
+                self.schema_queries.fetch_add(1, Ordering::SeqCst);
+            }
+            let hit = match self.mode {
+                CancelOn::Schema => sql.contains("pragma_table_info"),
+                CancelOn::Snapshot => is_query_at && sql.contains("AS entries"),
+                CancelOn::OuterMovingRevision => {
+                    is_query_at
+                        && !sql.contains("json_group_array")
+                        && sql.contains("files_entries")
+                }
+            };
+            if hit && self.matched.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.cancel_on_trigger {
+                    self.off.store(true, Ordering::SeqCst);
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    impl Replica for CountingCancelReplica {
+        fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, ReplicaError> {
+            self.record_and_maybe_cancel(sql, false);
+            self.inner.query(sql, params)
+        }
+        fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+            let triggered = self.record_and_maybe_cancel(sql, true);
+            let (rows, rev) = self.inner.query_at(sql, params)?;
+            if triggered && self.mode == CancelOn::OuterMovingRevision {
+                return Ok((rows, Some("999999".to_owned())));
+            }
+            Ok((rows, rev))
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &WindowBase,
+            units: &[String],
+        ) -> Result<Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<BlobBody>,
+            ops: Vec<RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Row>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    // 0. Control: a moving revision on the actual outer query (not the snapshot
+    // query) genuinely triggers a retry with a second schema discovery read.
+    {
+        let w = World::new();
+        w.file("open1", "root", OPEN, true);
+        let off = Arc::new(AtomicBool::new(false));
+        let matched = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica: Arc::new(CountingCancelReplica {
+                inner: Arc::clone(&w.tables),
+                off: Arc::clone(&off),
+                mode: CancelOn::OuterMovingRevision,
+                cancel_on_trigger: false,
+                matched: Arc::clone(&matched),
+                schema_queries: Arc::clone(&schema_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "device".to_owned(),
+        };
+        let lesser = w.door.source(SERVER, &source);
+        let rows = lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("retry control must succeed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(matched.load(Ordering::SeqCst), 2, "outer query ran twice");
+        assert_eq!(
+            schema_queries.load(Ordering::SeqCst),
+            2,
+            "moving revision must trigger a second schema discovery"
+        );
+    }
+
+    // 1. Cold schema discovery, cold snapshot query, and retry loop each abort
+    // with ZERO extra SQL queries and leave `Door` usable afterwards.
+    for (label, mode) in [
+        ("schema", CancelOn::Schema),
+        ("snapshot", CancelOn::Snapshot),
+        ("retry", CancelOn::OuterMovingRevision),
+    ] {
+        let w = World::new();
+        w.file("open1", "root", OPEN, true);
+        let off = Arc::new(AtomicBool::new(false));
+        let matched = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica: Arc::new(CountingCancelReplica {
+                inner: Arc::clone(&w.tables),
+                off: Arc::clone(&off),
+                mode,
+                cancel_on_trigger: true,
+                matched: Arc::clone(&matched),
+                schema_queries: Arc::clone(&schema_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "device".to_owned(),
+        };
+        let lesser = w.door.source(SERVER, &source);
+        let err = crate::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&off),
+            || {
+                lesser
+                    .replica
+                    .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            },
+        )
+        .expect_err("cancelled lesser query must fail");
+        assert_eq!(
+            err,
+            ReplicaError::Client("search_too_long".to_owned()),
+            "{label}"
+        );
+        assert_eq!(matched.load(Ordering::SeqCst), 1, "{label}: trigger ran");
+        assert_eq!(
+            schema_queries.load(Ordering::SeqCst),
+            1,
+            "{label}: only initial schema discovery ran"
+        );
+        assert_eq!(
+            after_cancel.load(Ordering::SeqCst),
+            0,
+            "{label}: zero SQL queries after cancellation"
+        );
+
+        // A follow-up non-cancelled query on the same Door::source succeeds.
+        let rows = lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("follow-up query must succeed");
+        assert_eq!(rows.len(), 1, "{label}: open row visible after retry");
+        assert_eq!(rows[0]["id"], id("open1"), "{label}");
+    }
+
+    // 2. Cancelling inside `read_here` stops further local probes immediately
+    // and does not poison the RELOOK cooldown for a subsequent uncancelled read.
+    struct CancellingShelf {
+        files: HashMap<String, Vec<u8>>,
+        off: Arc<AtomicBool>,
+        probes: Arc<AtomicUsize>,
+    }
+    impl Texts for CancellingShelf {
+        fn here(&self, _: At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            let n = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                self.off.store(true, Ordering::SeqCst);
+            }
+            self.files.get(content).cloned()
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let tables = Arc::new(Tables::new());
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    let mut file_map = HashMap::new();
+    for i in 0..10usize {
+        let body = format!("open note {i}\n");
+        let cid = content_id(body.as_bytes());
+        file_map.insert(cid.clone(), body.into_bytes());
+        tables.put(
+            "files_entries",
+            json!({"id": format!("01C0000000000000000000{i:04}"), "parent_id": id("root"),
+                "name": format!("f{i}.md"), "kind": "file", "domain": DOMAIN,
+                "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": cid, "size": 12}),
+        );
+    }
+    let off = Arc::new(AtomicBool::new(false));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let door = Door::new(
+        None,
+        Arc::new(CancellingShelf {
+            files: file_map,
+            off: Arc::clone(&off),
+            probes: Arc::clone(&probes),
+        }),
+    );
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+    let err = crate::with_deadline(
+        Instant::now() + Duration::from_secs(60),
+        Arc::clone(&off),
+        || {
+            lesser
+                .replica
+                .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+        },
+    )
+    .expect_err("read_here cancellation must fail");
+    assert_eq!(err, ReplicaError::Client("search_too_long".to_owned()));
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "must stop local probes immediately after cancellation"
+    );
+
+    // Next uncancelled query judges all 10 files right away (no RELOOK cooldown).
+    let rows = lesser
+        .replica
+        .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+        .expect("uncancelled follow-up must succeed");
+    assert_eq!(rows.len(), 10);
+
+    // 3. Panicking inside `with_deadline` still unwinds the thread-local guard.
+    let expired = Arc::new(AtomicBool::new(true));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::with_deadline(Instant::now(), expired, || -> () {
+            panic!("simulated panic inside deadline scope");
+        });
+    }));
+    assert!(panicked.is_err());
+    let rows = lesser
+        .replica
+        .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+        .expect("deadline guard must be popped on panic");
+    assert_eq!(rows.len(), 10);
+}

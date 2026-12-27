@@ -1917,16 +1917,23 @@ fn run_command(
     health_file: Option<&Path>,
     once: bool,
 ) -> Result<Value, (u8, Value)> {
+    // B3 / I1: check protection before reading config or creating `state`.
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(state)) {
+        return Err((refusal.exit, refusal.document()));
+    }
     let config = load_config(config_path)?;
     // Note: `keeper_t3::cli::Cli` always runs `t3` with `env_clear()` and a
     // strict 11-variable allowlist (`CHILD_ENV`), so neither configured
     // `token_env` variables nor `OP_SERVICE_ACCOUNT_TOKEN` ever reach `t3`.
 
-    std::fs::create_dir_all(state)
-        .map_err(|e| err_failure("storage", &format!("could not create state dir: {e}")))?;
     let holder = format!("keeper-cli rooms bridge, pid {}", std::process::id());
-    let _lock = crate::modes::hold(state, &holder)
-        .map_err(|refusal| (EXIT_FAILURE, files::busy(&refusal)))?;
+    let _lock = crate::modes::hold(state, &holder).map_err(|refusal| {
+        if refusal.is_protection() {
+            (refusal.exit, refusal.document())
+        } else {
+            (EXIT_FAILURE, files::busy(&refusal))
+        }
+    })?;
 
     let health_path = health_file
         .map(Path::to_path_buf)

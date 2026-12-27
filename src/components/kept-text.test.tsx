@@ -2,11 +2,12 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, it } from "vitest";
 import { editCounts } from "@/lib/close-edits";
 import { keepDraft, takeDraft } from "@/lib/kept-drafts";
-import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
+import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { companionInsideStore } from "@/lib/stores/companion-inside";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { KeptText } from "./kept-text";
+import { KeptTextView } from "./kept-text-view";
 
 beforeEach(resetKeptTextsForTest);
 
@@ -107,4 +108,30 @@ it("closes Person A's open recovery dialog immediately on turn change and hides 
   act(() => setOffers({ turn: 4, texts: [] }));
   expect(screen.queryByRole("button", { name: /Unsaved text/ })).toBeNull();
   expect(screen.queryByText("Before first response")).toBeNull();
+});
+
+it("renders a persistent failed-draft alert naming every draft not saved to disk (E01-REQ-24) and mounts standalone via KeptTextView (Q5=A)", () => {
+  act(() => {
+    setOffers({ turn: 3, texts: [] });
+    keptTextsStore.setState({
+      failure:
+        'keeper could not save your draft "Quarterly Note.md": this computer\'s disk is full.',
+      failedDrafts: [
+        {
+          id: "d1",
+          name: "Quarterly Note.md",
+          reason: "this computer's disk is full",
+        },
+      ],
+    });
+  });
+  render(<KeptTextView />);
+  const alert = screen.getByRole("alert", { name: "Unsaved drafts not written to disk" });
+  expect(alert).toHaveTextContent("Quarterly Note.md");
+  expect(alert).toHaveTextContent("this computer's disk is full");
+
+  act(() => {
+    keptTextsStore.setState({ failure: null, failedDrafts: [] });
+  });
+  expect(screen.queryByRole("alert", { name: "Unsaved drafts not written to disk" })).toBeNull();
 });

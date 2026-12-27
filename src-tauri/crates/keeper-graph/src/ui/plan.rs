@@ -980,7 +980,7 @@ fn view_update(
     }
     let sort = sort.map(str::trim);
     if sort.is_some_and(|sort| !crate::river::sort_ok(sort)) {
-        return Err("A view sorts by order, title, date or a property name.".to_owned());
+        return Err("A view sorts by updated, order, title, date or a property name.".to_owned());
     }
     let mut extra = match before {
         None => Map::new(),

@@ -21,6 +21,10 @@ export const OF_NOBODY_SENTENCE =
 export interface KeptOfferProps {
   domain: string;
   entryId: string;
+  /** The node's `keeper://` link, used to surface recovered comment drafts beside the reopened file. */
+  fileLink?: string;
+  /** Whether a text editor body offer may be shown for this viewer (defaults to `true`). */
+  showFileOffer?: boolean;
   /** The file as it is now. */
   current: string;
   /** Others may write in it live. */
@@ -31,12 +35,85 @@ export interface KeptOfferProps {
   onPutBack(text: KeptTextVm): boolean;
 }
 
-/** What an earlier run kept of the file, and is in no editor, if there is such a text. */
-export default function KeptOffer({ domain, entryId, ...rest }: KeptOfferProps) {
-  const offer = useStore(keptTextsStore, ({ offers }) =>
-    offers.find((one) => one.domain === domain && one.entryId === entryId),
+/** What an earlier run kept of the file and its comments, if any waits outside an editor. */
+export default function KeptOffer({
+  domain,
+  entryId,
+  fileLink,
+  showFileOffer = true,
+  ...rest
+}: KeptOfferProps) {
+  const offers = useStore(keptTextsStore, (state) => state.offers);
+  const fileOffer = showFileOffer
+    ? offers.find((one) => one.domain === domain && one.entryId === entryId)
+    : undefined;
+  const commentDomain = `comments:${domain}`;
+  const commentOffers = offers.filter(
+    (one) =>
+      (one.domain === commentDomain && one.entryId === entryId) ||
+      (fileLink !== undefined && one.domain === "comments:draft" && one.entryId === fileLink),
   );
-  return offer === undefined ? null : <Offer key={offer.id} offer={offer} {...rest} />;
+  if (fileOffer === undefined && commentOffers.length === 0) return null;
+  return (
+    <>
+      {fileOffer !== undefined && <Offer key={fileOffer.id} offer={fileOffer} {...rest} />}
+      {commentOffers.map((commentOffer) => (
+        <CommentOffer key={commentOffer.id} offer={commentOffer} />
+      ))}
+    </>
+  );
+}
+
+function CommentOffer({ offer }: { offer: KeptTextVm }) {
+  const [open, setOpen] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const ofNobody = useStore(keptTextsStore, (state) => state.ofNobody);
+  return (
+    <section
+      aria-label="Unsaved comments on this file"
+      className="flex max-h-1/2 shrink-0 flex-col border-b bg-muted/40 text-xs"
+    >
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+        <span role="status">
+          {ofNobody
+            ? OF_NOBODY_SENTENCE
+            : "keeper was closed before your comments on this file were sent. What you typed is kept."}{" "}
+          Typed {typedAt(offer)}.
+        </span>
+        <span className="ml-auto flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            className="journey-viewer-button"
+            aria-expanded={open}
+            onClick={() => setOpen((shown) => !shown)}
+          >
+            {open ? "Hide the unsaved comments" : "Show the unsaved comments"}
+          </button>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            onClick={() => (leaving ? letGo(offer) : setLeaving(true))}
+          >
+            {leaving ? "Discard for good" : "Discard the unsaved comments"}
+          </button>
+          {leaving && (
+            <button
+              type="button"
+              className="journey-viewer-button"
+              onClick={() => setLeaving(false)}
+            >
+              Keep them
+            </button>
+          )}
+        </span>
+      </div>
+      {open && (
+        <pre className="min-h-0 flex-1 select-text overflow-auto whitespace-pre-wrap break-words border-t p-3 font-mono">
+          {offer.text}
+        </pre>
+      )}
+    </section>
+  );
 }
 
 function Offer({
@@ -45,7 +122,9 @@ function Offer({
   live,
   busy,
   onPutBack,
-}: Omit<KeptOfferProps, "domain" | "entryId"> & { offer: KeptTextVm }) {
+}: Omit<KeptOfferProps, "domain" | "entryId" | "fileLink" | "showFileOffer"> & {
+  offer: KeptTextVm;
+}) {
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [claiming, setClaiming] = useState(false);

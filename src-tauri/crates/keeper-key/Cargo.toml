@@ -13,17 +13,25 @@ workspace = true
 # Linux alone: elsewhere the holder of `keeper.lock` keeps the key (AD-11), and
 # this crate is empty and links nothing.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Pass `_FUSE_COMMFD` to fusermount3 and `/dev/fd/N` to gocryptfs cleanly with
+# zero unsafe code (`preserved_fds`). Already in the lock. Apache-2.0.
+command-fds = { version = "0.3.4", features = ["tokio"] }
 # Stream trait for zbus's signal stream (already in the lock via zbus).
 futures-core = { workspace = true }
-# Where envelope and latch lie.
+# Where envelope, latch and closed-folder paths lie.
 keeper-paths = { path = "../keeper-paths" }
 # The key itself.
 keeper-vault = { path = "../keeper-vault" }
-# Which process is at the other end of the line, held so that its number cannot
-# go to another one (`SO_PEERPIDFD`). Already in the lock. MIT.
+# Peer pidfd (`SO_PEERPIDFD`) and `SCM_RIGHTS` fd passing from `fusermount3`.
+# Already in the lock. MIT.
 nix = { version = "=0.31.3", default-features = false, features = ["socket"] }
-# The clock that counts sleep, its timer, and a process that leaves no dumps.
-rustix = { workspace = true, features = ["event", "time"] }
+# The clock that counts sleep, its timer, bare-folder fd operations, SCM_RIGHTS
+# fd passing from fusermount3, and a process that leaves no dumps.
+rustix = { workspace = true, features = ["event", "net", "time"] }
+# Plain non-secret folder layout descriptor (`protection/folder.json`) and
+# gocryptfs `-ctlsock` JSON requests.
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

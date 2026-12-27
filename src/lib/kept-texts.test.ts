@@ -5,6 +5,7 @@ import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import {
   HeldWords,
   heard,
+  heardConfirmed,
   holdFile,
   isUntouched,
   keptTextsStore,
@@ -418,4 +419,21 @@ it("resets pre-answer passage comments and note edits when the first turn arrive
     }),
   ]);
   expect(of(BO).texts).toEqual([]);
+});
+
+it("confirms only confirmed text ids and keeps failed drafts in untold for retry (E01-REQ-24)", () => {
+  const first = note("n1");
+  const second = note("n2");
+  first.rescue("saved ok", 1, true);
+  second.rescue("disk full", 1, true);
+  const batch = of(ANA);
+  expect(batch.texts).toHaveLength(2);
+  const okId = batch.texts.find((t) => t.text === "saved ok")?.id as string;
+  const failId = batch.texts.find((t) => t.text === "disk full")?.id as string;
+
+  heardConfirmed(batch, new Set([okId]), true);
+  expect(of(ANA).texts).toEqual([expect.objectContaining({ id: failId, text: "disk full" })]);
+
+  heardConfirmed(of(ANA), new Set([failId]), true);
+  expect(untold()).toEqual([]);
 });
