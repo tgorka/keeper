@@ -51,7 +51,6 @@ import {
   type Untold,
   untold,
 } from "@/lib/kept-texts";
-import { followTypedFields } from "@/lib/typed-fields";
 
 export const WORDS_AFTER_MS = 400;
 export const WORDS_AT_LEAST_MS = 1_500;
@@ -141,7 +140,6 @@ export function startCloseReport(): CloseReport {
   };
 
   const unfollowChatFailures = followFailedChatDrafts(syncFailureBanner);
-  const unfollowFields = followTypedFields();
 
   /** This page's number with Rust; `null` until it is known. What waits on the disk is another question. */
   let page: number | null = null;
@@ -697,7 +695,6 @@ export function startCloseReport(): CloseReport {
       for (const timer of [pause, latest, retry, again]) clearTimeout(timer);
       unfollow();
       unfollowChatFailures();
-      unfollowFields();
     },
   };
 }
