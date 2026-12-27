@@ -254,6 +254,10 @@ pub enum FilesError {
     /// The name a new file was to get is taken. Nothing was written.
     #[error("a file or folder of that name is already there: {0}")]
     Exists(String),
+    /// The server does not send this credential the synced file list for the
+    /// drive, so paths and entries cannot be resolved from the local replica.
+    #[error("{0}")]
+    NoFileList(String),
 }
 
 impl FilesError {
@@ -317,6 +321,77 @@ pub(crate) struct LayoutLocks {
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
 }
 
+/// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
+/// `current_departures` and may be recovered or sent.
+pub(crate) fn membership_matches(
+    membership: Option<i64>,
+    unverified: bool,
+    current_departures: i64,
+) -> bool {
+    if unverified {
+        return false;
+    }
+    match membership {
+        Some(generation) => generation == current_departures,
+        // A legacy persisted entry without a generation is valid only while this device has never
+        // left the domain. Once `departures > 0`, any unstamped entry may predate a departure.
+        None => current_departures == 0,
+    }
+}
+
+/// Whether a persisted entry stamped with `membership` is provably from an earlier (departed)
+/// generation than `current_departures` and should be purged from disk. Entries from a newer
+/// generation (`generation > current_departures`) are left alone by an older handle.
+pub(crate) fn membership_is_stale(membership: Option<i64>, current_departures: i64) -> bool {
+    match membership {
+        Some(generation) => generation < current_departures,
+        None => current_departures > 0,
+    }
+}
+
+/// The time a domain was held from one joining to the next leaving, as whoever began in it knows it.
+#[derive(Debug, Clone)]
+pub(crate) struct Membership {
+    local: Arc<LocalStore>,
+    departures: i64,
+}
+
+impl Membership {
+    pub(crate) fn now(local: &Arc<LocalStore>) -> Result<Self, FilesError> {
+        Ok(Self {
+            local: Arc::clone(local),
+            departures: local.departures()?,
+        })
+    }
+
+    pub(crate) fn departures(&self) -> i64 {
+        self.departures
+    }
+
+    pub(crate) fn domain(&self) -> &str {
+        self.local.domain()
+    }
+
+    pub(crate) fn local(&self) -> &Arc<LocalStore> {
+        &self.local
+    }
+
+    /// Whether this membership still holds the domain (neither marked left nor superseded by a
+    /// departure, here or in another process). Read-only; never held across disk I/O.
+    pub(crate) fn is_held(&self) -> Result<bool, FilesError> {
+        self.local.is_held(self.departures)
+    }
+
+    /// Nothing more is sent of a domain that was left.
+    pub(crate) fn still(&self) -> Result<(), FilesError> {
+        if self.is_held()? {
+            Ok(())
+        } else {
+            Err(FilesError::Storage("the domain was left".into()))
+        }
+    }
+}
+
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<LayoutLocks>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -356,7 +431,8 @@ pub struct Files {
     queue: Queue,
     receipt_wait: Duration,
     layout: Layout,
-    local: LocalStore,
+    local: Arc<LocalStore>,
+    membership: Membership,
     probes: Probes,
     locks: Arc<LayoutLocks>,
     /// The most bytes of fetched files that are not pinned this device keeps
@@ -374,6 +450,8 @@ pub struct Files {
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
     /// Whether the devices' logs are not there ([`Files::without_logs`]).
     logs_hidden: bool,
+    /// This is for whoever is not the person ([`Files::behind`]).
+    lesser: bool,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -389,17 +467,25 @@ impl Files {
         transfer: Option<Arc<dyn ScopedFileTransfer>>,
         layout: &Layout,
     ) -> Result<Self, FilesError> {
-        let local = LocalStore::open(&layout.local_db, server, &source.database)?;
-        if local.left()?.is_some() {
-            let _ = local.clear_left()?;
-        }
+        let local = Arc::new(LocalStore::open(
+            &layout.local_db,
+            server,
+            &source.database,
+        )?);
+        local::finish_rejoin(layout, &local)?;
+        let membership = Membership::now(&local)?;
+        let queue = Queue::new(layout.queue_file.clone()).of(membership.clone());
+        queue.purge_stale(&layout.live_drafts_dir())?;
+        #[cfg(feature = "module")]
+        live_draft::LiveDrafts::new(layout, &local, membership.clone()).purge_stale(&queue);
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
                 domain: source.database.clone(),
             },
             cache: Cache::open(&layout.cache_dir)?,
-            queue: Queue::new(layout.queue_file.clone()),
+            queue,
+            membership,
             local,
             layout: layout.clone(),
             source,
@@ -412,6 +498,7 @@ impl Files {
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             logs_hidden: false,
+            lesser: false,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -478,6 +565,16 @@ impl Files {
         self
     }
 
+    /// For whoever calls over the socket: the drives without what is marked
+    /// private, by its path or by its id, and without a list, a count or a history
+    /// that says anything of it.
+    #[must_use]
+    pub fn behind(mut self, door: &keeper_private::Door) -> Self {
+        self.source = door.source(&self.at.server, &self.source);
+        self.lesser = true;
+        self
+    }
+
     /// How long a commit waits for its receipt to reach the replica before
     /// it is left in the queue as sent (default 10 s).
     #[must_use]
@@ -519,7 +616,14 @@ impl Files {
 
     /// The puts waiting for their commit, oldest first.
     pub fn pending(&self) -> Result<Vec<queue::Pending>, FilesError> {
-        self.queue.load()
+        let mut pending = self.queue.load()?;
+        if self.lesser {
+            pending.retain(|put| {
+                let place = serde_json::to_value(put).unwrap_or_default();
+                self.source.replica.lets_out(&place)
+            });
+        }
+        Ok(pending)
     }
 
     /// Subscribe each drive the head names (its `files_drive` value); the

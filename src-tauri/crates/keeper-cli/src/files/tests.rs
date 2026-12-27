@@ -1722,13 +1722,6 @@ impl Socket {
                 web: false,
             }
         };
-        let host = Arc::new(GraphWireHost::new(
-            policy,
-            vec![held],
-            |_: &DomainRef| Ok(()),
-            state.path().to_path_buf(),
-            Arc::new(keeper_runtime::system_now_ms),
-        ));
         let module_dir = TempDir::new().expect("module state");
         let opener = {
             let world = Arc::clone(&world);
@@ -1736,17 +1729,35 @@ impl Socket {
             let dir = module_dir.path().to_path_buf();
             Arc::new(move || Ok(files_over(&world, &replica, &dir))) as keeper_files::module::Opener
         };
+        let door = keeper_files::module::FilesModule::new(vec![FilesBinding {
+            server: SERVER_URL.to_owned(),
+            domain: DOMAIN.to_owned(),
+            open: Arc::clone(&opener),
+        }])
+        .door(None);
+        let host = Arc::new(
+            GraphWireHost::new(
+                policy,
+                vec![held],
+                |_: &DomainRef| Ok(()),
+                state.path().to_path_buf(),
+                Arc::new(keeper_runtime::system_now_ms),
+            )
+            .behind(door.clone()),
+        );
         let binding = FilesBinding {
             server: SERVER_URL.to_owned(),
             domain: DOMAIN.to_owned(),
             open: opener,
         };
-        let (runtime, local) = crate::compose::build(
+        let (runtime, local) = crate::compose::build_searching(
             crate::graph::serve_config(state.path()),
             Some(SERVER_URL),
             Vec::new(),
             Vec::new(),
             vec![binding],
+            None,
+            Some(&door),
         )
         .expect("keeper-cli's list starts");
         let dispatch = Arc::new(runtime.wire_dispatcher(Arc::clone(&host) as _));

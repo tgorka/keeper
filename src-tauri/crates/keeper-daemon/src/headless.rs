@@ -385,6 +385,36 @@ impl WireHost for DaemonHost {
         })
     }
 
+    fn names_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        input: &serde_json::Value,
+        changes: bool,
+    ) -> bool {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            // Plain local-only vaults (not backed by a synced drive) have no
+            // graph nodes or drive folders; the shell's OpenVaults enforces
+            // all property/text/tag rules on them. Synced drive vaults
+            // (`files-*`) always go through the live host and fail closed if
+            // unbound or unreadable.
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return false;
+            }
+        }
+        self.live().names_private(place, input, changes)
+    }
+    fn without_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return Some(answer);
+            }
+        }
+        self.live().without_private(place, answer)
+    }
     fn actor(&self, domain: &DomainRef) -> Option<String> {
         self.live().actor(domain)
     }

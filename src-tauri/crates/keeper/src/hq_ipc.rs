@@ -512,7 +512,7 @@ pub(crate) fn follow_who(data_dir: std::path::PathBuf) {
 
 fn who(status: &HqStatusVm) -> Who {
     match &status.holder {
-        None => Who::NotYet,
+        None | Some(HqHolderVm::Failed) => Who::NotYet,
         Some(HqHolderVm::Nobody) => Who::Nobody,
         Some(HqHolderVm::Person {
             server,
@@ -590,8 +590,12 @@ pub async fn hq_status_subscribe(
     channel: Channel<Relayed<HqStatusVm>>,
 ) -> Result<String, IpcError> {
     relayed_stream!("hq_status", serde_json::json!({}), channel);
-    let mut status = hq()?.status();
+    let service = hq()?;
+    let mut status = service.status();
     let current = status.borrow_and_update().clone();
+    if matches!(current.holder, Some(HqHolderVm::Failed)) {
+        service.retry_failed();
+    }
     if let Err(error) = channel.send(Relayed::Here(current)) {
         tracing::warn!(%error, "the agents server status subscription could not start");
     }

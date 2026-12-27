@@ -4,7 +4,7 @@
 import type { AccountsDomainTarget } from "./accounts";
 
 /** The SHA-256 of `catalogue/modules/jobs.json` these types were generated from. */
-export const MODULE_DIGEST = "6b78cefe8a539884973a4c59eee5ea210a95636c30ccb54b8491aa9d864bf24a";
+export const MODULE_DIGEST = "c5d939bd4a3bd3a50c2a00b313eac939338d49f0f75b1098d0c87293d90f1845";
 
 /**
  * A client of the domain's directory.

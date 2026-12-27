@@ -30,7 +30,7 @@ const BELOW: u64 = 1_000;
 
 fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
-        .map(|i| (i.wrapping_mul(31).wrapping_add(usize::from(seed)) & 0xff) as u8)
+        .map(|i| b'a' + ((i.wrapping_mul(31).wrapping_add(usize::from(seed))) % 26) as u8)
         .collect()
 }
 
@@ -347,12 +347,18 @@ fn keep_holds_exactly_the_rule_set_and_fetches_nothing_else() {
 
 /// 119.6-AC8: a labelled entry the rule selects is neither pinned nor
 /// fetched and is listed as left out, in the report and in one `anomaly:`
-/// line; the other selected files are pinned.
+/// line; the other selected files are pinned. A private note is left out
+/// silently and never written to the folder.
 #[test]
 fn a_labelled_entry_is_left_out_and_never_fetched() {
-    let labelled = pattern_bytes(2_000, 7);
+    let labelled = pattern_bytes(500, 7);
     let plain = pattern_bytes(2_500, 8);
-    let f = fixture(&[("graph.md", &labelled), ("plain.md", &plain)]);
+    let secret = b"Private note #private\n".to_vec();
+    let f = fixture(&[
+        ("graph.bin", &labelled),
+        ("plain.md", &plain),
+        ("secret.md", &secret),
+    ]);
     write_rows(
         &f.state,
         &f.store.server_url(),
@@ -365,7 +371,7 @@ fn a_labelled_entry_is_left_out_and_never_fetched() {
 
     let (answer, output) = once(&f.state, &f.store, &f.token, &f.folder);
     assert_eq!(output.status.code(), Some(0), "keep failed: {answer}");
-    assert_eq!(answer["left_out"], json!(["Docs/graph.md"]));
+    assert_eq!(answer["left_out"], json!(["Docs/graph.bin"]));
     assert_eq!(
         paths(&regular_files(&f.folder)),
         BTreeSet::from(["Docs/plain.md".to_owned()])
@@ -384,7 +390,7 @@ fn a_labelled_entry_is_left_out_and_never_fetched() {
         .filter(|line| line.contains("anomaly:") && line.contains("left out"))
         .collect();
     assert_eq!(lines.len(), 1, "{stderr}");
-    assert!(lines[0].contains("Docs/graph.md"), "{stderr}");
+    assert!(lines[0].contains("Docs/graph.bin"), "{stderr}");
 }
 
 /// 119.6-AC5: a file written into the folder is never queued or uploaded
@@ -511,7 +517,7 @@ fn a_folder_moved_to_another_root_is_adopted_without_a_fetch_and_back() {
 #[test]
 fn a_killed_first_materialisation_restarts_without_refetching_a_completed_file() {
     let bodies: Vec<Vec<u8>> = (0..6).map(|n| pattern_bytes(40_000, 30 + n)).collect();
-    let names: Vec<String> = (0..6).map(|n| format!("f{n}.md")).collect();
+    let names: Vec<String> = (0..6).map(|n| format!("f{n}.bin")).collect();
     let files: Vec<(&str, &[u8])> = names
         .iter()
         .zip(&bodies)
@@ -522,7 +528,7 @@ fn a_killed_first_materialisation_restarts_without_refetching_a_completed_file()
     f.store.throttle(Some((4_096, Duration::from_millis(20))));
     let mut child = Reaped(
         keep_cmd(&f.state, &f.store, &f.token, &f.folder)
-            .arg("--once")
+            .args(["--pin", "*.bin", "--once"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -551,7 +557,12 @@ fn a_killed_first_materialisation_restarts_without_refetching_a_completed_file()
         "everything completed before the kill"
     );
 
-    let (answer, output) = once(&f.state, &f.store, &f.token, &f.folder);
+    let output = keep_cmd(&f.state, &f.store, &f.token, &f.folder)
+        .args(["--pin", "*.bin", "--once"])
+        .output()
+        .expect("run keep");
+    let answer: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("keep JSON");
     assert_eq!(output.status.code(), Some(0), "{answer}");
     for (bytes, name) in bodies.iter().zip(&names) {
         let held = std::fs::read(f.folder.join("Docs").join(name)).expect("held");
@@ -637,7 +648,12 @@ fn a_readable_token_file_is_refused_and_no_token_is_shown() {
 fn get_prints_the_cached_path_and_reports_a_labelled_entry_left_out() {
     let body = pattern_bytes(50_000, 41);
     let labelled = pattern_bytes(5_000, 42);
-    let f = fixture(&[("big.bin", &body), ("graph.md", &labelled)]);
+    let secret = b"Private note #private\n";
+    let f = fixture(&[
+        ("big.bin", &body),
+        ("graph.bin", &labelled),
+        ("secret.md", secret),
+    ]);
     f.store.label(&content_id(&labelled));
 
     let mut get = files_cmd(&f.state, &f.store, &f.token);
@@ -662,15 +678,24 @@ fn get_prints_the_cached_path_and_reports_a_labelled_entry_left_out() {
     );
 
     let left = files_cmd(&f.state, &f.store, &f.token)
-        .args(["get", "--drive", "notes", "Docs/graph.md"])
+        .args(["get", "--drive", "notes", "Docs/graph.bin"])
         .output()
         .expect("run get of the labelled entry");
     assert_eq!(left.status.code(), Some(2), "{left:?}");
     let answer: Value =
         serde_json::from_str(String::from_utf8_lossy(&left.stdout).trim()).expect("json");
     assert_eq!(answer["code"], "left_out", "{answer}");
-    assert_eq!(answer["detail"]["path"], "Docs/graph.md", "{answer}");
+    assert_eq!(answer["detail"]["path"], "Docs/graph.bin", "{answer}");
     assert_eq!(f.store.gets_of(&content_id(&labelled)), 0);
+
+    let priv_out = files_cmd(&f.state, &f.store, &f.token)
+        .args(["get", "--drive", "notes", "Docs/secret.md"])
+        .output()
+        .expect("run get of the private note");
+    assert_ne!(priv_out.status.code(), Some(0), "{priv_out:?}");
+    let priv_answer: Value =
+        serde_json::from_str(String::from_utf8_lossy(&priv_out.stdout).trim()).expect("json");
+    assert_eq!(priv_answer["code"], "private", "{priv_answer}");
 }
 
 /// The labelled-entry source row for file `n`.

@@ -11,7 +11,8 @@
 //! the reads' shapes ([`wire`]), the reviewer's inbox and the list of what
 //! awaits a reviewer ([`inbox`]), the closed query profile `KG-Cypher/1`
 //! ([`profile`]) and the frames a native consumer exchanges with its
-//! separate graph worker ([`worker`]), a tag's canonical text ([`tag`]),
+//! separate graph worker ([`worker`]), a tag's canonical text ([`tag`]) and
+//! whether a note is marked `private` ([`private`]),
 //! and the `okf` profile's names, order keys and number rule ([`okf`]).
 //! `syncular/knowledge-graph.vectors.json` pins every rule here; keeper-hq's
 //! TypeScript validator reproduces the same vectors.
@@ -31,6 +32,7 @@ pub mod inbox;
 pub mod inverse;
 pub mod locator;
 pub mod okf;
+pub mod private;
 pub mod profile;
 pub mod proposal;
 pub mod request;

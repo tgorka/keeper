@@ -31,6 +31,7 @@ use keeper_hq_client::Hq;
 use keeper_jobs::{Jobs, PAGE_VARIABLE};
 use keeper_jobs_api::model::{Job, JobClaim, JobState};
 use keeper_ports::{LinkState, ReplicaError, Source, Unit};
+use keeper_private::Door;
 use keeper_runtime_api::Decide;
 use keeper_settings_api::connections::{self, Document, OpenRun, Runs, JOB_KIND};
 use serde_json::{json, Value};
@@ -59,21 +60,26 @@ pub(crate) fn module(
     server: &str,
     sources: &[Source],
     graph: &Arc<GraphFacade>,
+    door: &Door,
 ) -> CalendarModule {
-    let bindings = hq.into_iter().flat_map(|hq| {
-        sources.iter().map(|source| CalendarBinding {
-            server: server.to_owned(),
-            domain: source.database.clone(),
-            drive: Arc::new(Held {
-                shell: Arc::clone(shell),
-                hq: Arc::clone(hq),
+    let bindings = |door: Option<&Door>| -> Vec<CalendarBinding> {
+        let each = hq.into_iter().flat_map(|hq| {
+            sources.iter().map(|source| CalendarBinding {
                 server: server.to_owned(),
-                source: source.clone(),
-                graph: Arc::clone(graph),
-            }),
-        })
-    });
-    CalendarModule::new(bindings.collect())
+                domain: source.database.clone(),
+                drive: Arc::new(Held {
+                    shell: Arc::clone(shell),
+                    hq: Arc::clone(hq),
+                    server: server.to_owned(),
+                    source: door.map_or_else(|| source.clone(), |door| door.source(server, source)),
+                    graph: door.map_or_else(|| Arc::clone(graph), |_| graph.for_others()),
+                    door: door.cloned(),
+                }),
+            })
+        });
+        each.collect()
+    };
+    CalendarModule::new(bindings(None)).for_others(bindings(Some(door)))
 }
 
 /// One domain as this process holds it.
@@ -84,6 +90,9 @@ struct Held {
     server: String,
     source: Source,
     graph: Arc<GraphFacade>,
+    /// What stands between the domain and whoever it is read for; `None` for the
+    /// person.
+    door: Option<Door>,
 }
 
 /// Whether `error` says that this replica holds no graph.
@@ -147,12 +156,22 @@ pub(crate) fn files_of(shell: &dyn Shell, hq: &Arc<Hq>, source: &Source) -> Resu
 
 impl Held {
     fn files(&self) -> Result<Files, String> {
-        files_of(self.shell.as_ref(), &self.hq, &self.source)
+        files_of(self.shell.as_ref(), &self.hq, &self.source).map(|files| self.lesser(files))
+    }
+
+    fn lesser(&self, files: Files) -> Files {
+        match &self.door {
+            Some(door) => files.behind(door),
+            None => files,
+        }
     }
 
     /// Its files as they stand here, with nothing asked of the server.
     fn here(&self) -> Result<Files, String> {
-        self.shell.open_files_here(&self.hq, &self.source.database)
+        let files = self
+            .shell
+            .open_files_here(&self.hq, &self.source.database)?;
+        Ok(self.lesser(files))
     }
 
     /// The path this domain's own files stand beside.
@@ -456,7 +475,9 @@ impl Drive for Held {
 
     fn recordings(&self, look: bool) -> Result<Vec<Recording>, String> {
         let state = self.state()?;
-        if !look {
+        // Nobody but the person looks for new ones: what is found is written down, and
+        // what somebody else is not shown would be missing there.
+        if !look || self.door.is_some() {
             let known = known::Known::read(&state).recordings();
             return self.present(known);
         }

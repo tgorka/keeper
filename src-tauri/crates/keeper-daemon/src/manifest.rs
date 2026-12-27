@@ -169,6 +169,7 @@ pub(crate) const HQ_REPLICA: &str = "hq/servers/*/*/*.sqlite";
 #[rustfmt::skip] // Keep each path together with its policy on one line.
 pub static STORES: &[Store] = &[
     daemon(WIRE, crate::state::STATE_DB, Database, Unsent, SqliteRollback, Close::Database).opened_by(&["StateStore"]),
+    daemon(WIRE, crate::held::PRIVATE_DB, Database, Rebuildable, SqliteWal, Close::Database),
     daemon(WIRE, "wire/proposals.jsonl", Log, Local, Append, Folder).opened_by(&[
         "record_path",
         "read_record",
@@ -315,6 +316,8 @@ pub static STORES: &[Store] = &[
     // A queued put can refer to the only body in the cache.
     daemon("files", "hq/servers/*/*/*.files/files.sqlite", Database, Local, SqliteWal, Close::Database),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/files-queue.json.lock", Lock, Rebuildable, FileLock, Plain("coordinate access to the queue")),
+    daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.lock", Lock, Rebuildable, FileLock, Plain("coordinate staging and settlement per request")),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.handoff", State, Unsent, Replace, Sealed),
     daemon("files", "hq/servers/*/*/*.files/plans/", State, Unsent, Replace, Sealed),
     daemon("files", "hq/servers/*/*/*.files/live-drafts/*.json", State, Unsent, Replace, Sealed),

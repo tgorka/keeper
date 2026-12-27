@@ -26,6 +26,9 @@ import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
   DRAWN_FACE,
+  MULTI_STONE_FACE,
+  type MultiStoneSpec,
+  multiStoneRoom,
   OF_A_CONVERSATION,
   ofAView,
   roomAskWater,
@@ -39,7 +42,7 @@ import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
 import { edgeMiddle, edgePath, type Point, type Rect, uprightPath } from "../layout";
 import type { DrawnEdge } from "../river-edges";
-import type { WritingLayout } from "../writing-layout";
+import type { PlacedRoomStone, WritingLayout } from "../writing-layout";
 import { PlaceClothArt } from "./cloth";
 import type {
   DrawnFaceProps,
@@ -758,9 +761,11 @@ export function wide(
 }
 
 /**
- * The same rock for a view of keeper's own that asks for `width` (and optional `height` floor and
- * preferred face width `prefer`, D-123). The bank is folded away under it, so what stands there
- * keeps the room it had. The layout comes back as it was where the map has no such stone.
+ * The same rock for a view of keeper's own that asks for `width` (and optional `height` floor,
+ * preferred face width `prefer`, and multi-stone tiers `stones`, D-123). The bank is folded away
+ * under it, so what stands there keeps the room it had. When `stones` is given, the widest fitting
+ * multi-stone tier is tried first before falling back to a single rock. The layout comes back as
+ * it was where the map has no such stone.
  */
 export const forRoom = (
   layout: WritingLayout | null,
@@ -768,13 +773,123 @@ export const forRoom = (
   width: number,
   height?: number,
   prefer?: number,
-): WritingLayout | null => layout && widened(layout, size, ofAView(width, height, prefer));
+  stones?: MultiStoneSpec,
+): WritingLayout | null => {
+  if (layout === null) return null;
+  if (stones !== undefined) {
+    const multi = widenedMulti(layout, size, stones);
+    if (multi !== null) return multi;
+  }
+  return widened(layout, size, ofAView(width, height, prefer));
+};
+
+/**
+ * Decorative rocks rendered under a multi-stone room (`D-123`): reuses the landscape's rock cutout
+ * art with the same feathered face scrim as a single room stone, strictly `aria-hidden` and `inert`
+ * so the River's water gaps remain live between stones.
+ */
+export function RoomStones({
+  stones,
+  cutout,
+}: {
+  stones: readonly PlacedRoomStone[];
+  cutout: string;
+}) {
+  return (
+    <ul className="journey-stones room-multi-stones" aria-hidden="true" inert>
+      {stones.map((stone) => (
+        <li
+          key={stone.id}
+          className="journey-stone journey-stone-expanded room-multi-stone"
+          data-room-stone={stone.id}
+          data-placed=""
+          style={stone.rect}
+        >
+          <CutOut name={cutout} className="journey-expanded-boulder" sizes="33vw" />
+          <div className="room-multi-face" />
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /**
  * One for each layout and what needs the room: a layout is another one with each size, and the map asks at every drawing. What
  * needs it is a part of the key, or a view would have a conversation's rock.
  */
 const WIDE = new WeakMap<WritingLayout, Map<string, WritingLayout>>();
+const WIDE_MULTI = new WeakMap<WritingLayout, WeakMap<MultiStoneSpec, WritingLayout | null>>();
+
+function widenedMulti(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  spec: MultiStoneSpec,
+): WritingLayout | null {
+  let made = WIDE_MULTI.get(layout);
+  if (made === undefined) {
+    made = new WeakMap();
+    WIDE_MULTI.set(layout, made);
+  }
+  if (made.has(spec)) return made.get(spec) ?? null;
+  const next = widenMulti(layout, size, spec);
+  made.set(spec, next);
+  return next;
+}
+
+/** Minimum width of the unfolded Ask conversation (`talk-bounds.ts`), for face clearance. */
+const TALK_MIN_WIDTH = 300;
+const TALK_MIN_GAP_PX = 6;
+
+function widenMulti(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  spec: MultiStoneSpec,
+): WritingLayout | null {
+  const { river, side, ask, house } = layout;
+  if (river.height * MULTI_STONE_FACE.height < spec.height + STONE_BAR_PX) return null;
+  const multi = multiStoneRoom(size, house.left + LIGHT_PX, spec);
+  if (multi === null) return null;
+  const placed: PlacedRoomStone[] = multi.rocks.map(({ id, left, width }) => ({
+    id,
+    rect: { left, top: river.top, width, height: river.height },
+  }));
+  const minLeft = Math.min(...multi.rocks.map((rock) => rock.left));
+  const maxRight = Math.max(...multi.rocks.map((rock) => rock.left + rock.width));
+  const bounds: Rect = {
+    left: minLeft,
+    top: river.top,
+    width: maxRight - minLeft,
+    height: river.height,
+  };
+  const water = roomAskWater(size.width, {
+    left: minLeft,
+    width: maxRight - minLeft,
+    channel: multi.channel,
+  });
+  const last = multi.rocks[multi.rocks.length - 1];
+  const lastFaceRight = last.left + last.width * (MULTI_STONE_FACE.left + MULTI_STONE_FACE.width);
+  const talkClear =
+    water !== null &&
+    water.left + water.width - Math.max(TALK_MIN_WIDTH, water.width) - lastFaceRight >=
+      TALK_MIN_GAP_PX;
+  if (!talkClear || water === null) {
+    return { ...layout, river: bounds, stones: placed, askBeside: false };
+  }
+  const askWidth = Math.min(310, water.width * 0.9);
+  return {
+    ...layout,
+    river: bounds,
+    stones: placed,
+    side: { ...side, left: water.left, width: water.width },
+    ask: {
+      left: water.left + (water.width - askWidth) / 2,
+      top: river.top + river.height - 64,
+      width: askWidth,
+      height: ask.height,
+    },
+    askBeside: true,
+  };
+}
 
 function widened(
   layout: WritingLayout,

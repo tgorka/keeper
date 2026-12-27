@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/app.json` these types were generated from. */
-export const MODULE_DIGEST = "5a8e38772de61d09ed5aaae6899a07ecb8e9855f7b4f591508176bbd4e75feb8";
+export const MODULE_DIGEST = "f6efff76da149dc4806664728d6badb3646c87aa3698dd9107897c40e21902a9";
 
 export type AppCapabilitiesVm = {
   operations: Array<OperationAvailabilityVm>;

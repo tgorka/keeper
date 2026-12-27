@@ -20,6 +20,12 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Refused, "group_read_only") => {
             "a group's domain is only read through this device's wire, never changed"
         }
+        (Code::Refused, "private") => {
+            "this is marked private, or could not be read to tell: keeper gives it to no program"
+        }
+        (Code::Refused, "reads_private") => {
+            "this operation cannot leave out what is marked private, so no program runs it"
+        }
         (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
         // A result handed in (D-80). Every link that names nothing here is
         // refused alike, a node of another domain among them.

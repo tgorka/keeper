@@ -4,7 +4,7 @@
 import type { WirePair } from "./window";
 
 /** The SHA-256 of `catalogue/modules/wire.json` these types were generated from. */
-export const MODULE_DIGEST = "56169d5499503a984c1d05c91106ecd2ea862654fad90958dc1d52c1435793e3";
+export const MODULE_DIGEST = "77508efd33e42af061f76e750b03c7f44eb30f2ac00dbec9aac393bf9eab1664";
 
 /**
  * Which process hosts keeper's core on this device (`daemon.mode`,

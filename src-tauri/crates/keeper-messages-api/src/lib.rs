@@ -28,7 +28,7 @@
 //! the person did with one; the message itself goes through the messenger's one
 //! send gate (`keeper_matrix::send`), whose two triggers stay two.
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
+use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -304,6 +304,7 @@ const fn op(
         effect,
         summary,
         scope: Scope::App,
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -337,7 +338,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<MessagesDraftInput>,
         schema::<MessagesDraftedVm>,
         &["messages", "draft"],
-    )
+    ).treats(Private::CarriesNone)
     },
     op(
         DRAFTS,

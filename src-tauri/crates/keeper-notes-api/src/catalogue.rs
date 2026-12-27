@@ -4,7 +4,10 @@
 //! (MA/OQ-1: no proposal form). The handlers are keeper-core adapter's, over
 //! the `NotesVaults` port the shell implements (AD-56: vault IO is the shell's).
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Schema, Scope};
+use keeper_runtime_api::{
+    CliHint, Effect, Kind, OpError, OperationSpec, Private, ProposalForm, Schema, Scope,
+};
+use serde_json::Value;
 
 use crate::{
     CreateAnswer, CreateInput, HistoryAnswer, HistoryInput, ListInput, NoteRef, NotesPage,
@@ -42,6 +45,7 @@ const fn op(
         effect,
         summary,
         scope,
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -58,6 +62,17 @@ const fn op(
 }
 
 const VAULT: Scope = Scope::Vault("/vault");
+
+/// What no caller on the wire asks for: the notes flagged private.
+fn refuse_private(input: &Value) -> Result<(), OpError> {
+    match input.get("include_private") {
+        None | Some(Value::Bool(false)) => Ok(()),
+        Some(_) => Err(OpError::invalid_argument(
+            "/include_private",
+            "a note marked private is given to no program",
+        )),
+    }
+}
 
 fn search_input() -> Schema {
     schemars::schema_for!(SearchInput)
@@ -80,6 +95,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         effect: Effect::Read,
         summary: "a note's body and revision, from a vault ticked for the socket, paged by bytes",
         scope: Scope::Vault("/vault"),
+        private: Private::LeavesOut,
         proposal: ProposalForm::None,
         input: read_input,
         output: read_answer,
@@ -105,6 +121,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         summary: "the notes of a vault ticked for the socket that hold a text, with the line \
                   and a snippet of each hit (at most 200)",
         scope: Scope::Vault("/vault"),
+        private: Private::LeavesOut,
         proposal: ProposalForm::None,
         input: search_input,
         output: search_answer,
@@ -132,8 +149,10 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["notes", "vaults"],
             positional: &[],
         },
-    ),
-    op(
+    ).treats(Private::LeavesOut),
+    OperationSpec {
+        wire_refuse: Some(refuse_private),
+        ..op(
         "notes.list",
         READ,
         VAULT,
@@ -144,8 +163,11 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["notes", "list"],
             positional: &["/vault"],
         },
-    ),
-    op(
+    ).treats(Private::LeavesOut)
+    },
+    OperationSpec {
+        wire_refuse: Some(refuse_private),
+        ..op(
         "notes.query",
         READ,
         VAULT,
@@ -156,7 +178,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["notes", "query"],
             positional: &["/vault", "/query"],
         },
-    ),
+    ).treats(Private::LeavesOut)
+    },
     op(
         "notes.history",
         READ,
@@ -167,7 +190,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["notes", "history"],
             positional: &["/vault", "/note"],
         },
-    ),
+    ).treats(Private::LeavesOut),
     op(
         "notes.tags",
         READ,
@@ -178,7 +201,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["notes", "tags"],
             positional: &["/vault"],
         },
-    ),
+    ).treats(Private::LeavesOut),
     op(
         "notes.create",
         WRITE,

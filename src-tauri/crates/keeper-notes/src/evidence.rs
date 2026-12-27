@@ -34,6 +34,7 @@ use keeper_files_api::evidence::{
     is_digest, valid_memories, Citation, Exact, Item, Memory, Omission, Packet, Request,
     MAX_BUDGET, MAX_HITS,
 };
+use keeper_graph_protocol::private::{is_private, judge, Judged};
 use keeper_graph_protocol::{
     is_decimal, is_ulid,
     vocabulary::{
@@ -67,6 +68,58 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// Leave out what is marked private: a packet is for a program alone. A node with
+    /// the mark and all that lies in a collection that has it, a file of such a node,
+    /// a file whose text has the mark or cannot be read to tell, that file's node, and
+    /// what cites any of them.
+    fn leave_out_private(&mut self) {
+        let marked = self.graph.nodes.iter();
+        let marked = marked.filter(|node| node.tags.iter().any(|tag| is_private(tag)));
+        let mut nodes: BTreeSet<String> = marked.map(|node| node.id.clone()).collect();
+        let mut entries = BTreeSet::new();
+        for file in &self.files {
+            let text = file.source.get("excerpt").and_then(Value::as_str);
+            if text.is_none_or(|text| judge(text) != Judged::Open) {
+                entries.insert(file.entry_id.clone());
+                nodes.extend(file.node_id.clone());
+            }
+        }
+        let collections: BTreeSet<&str> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "Collection")
+            .map(|node| node.id.as_str())
+            .collect();
+        loop {
+            let had = nodes.len();
+            for edge in self.graph.edges.iter().filter(|e| e.r#type == "contains") {
+                if collections.contains(edge.from_id.as_str()) && nodes.contains(&edge.from_id) {
+                    nodes.insert(edge.to_id.clone());
+                }
+            }
+            if nodes.len() == had {
+                break;
+            }
+        }
+        for file in &self.files {
+            if file
+                .node_id
+                .as_ref()
+                .is_some_and(|node| nodes.contains(node))
+            {
+                entries.insert(file.entry_id.clone());
+            }
+        }
+        self.files.retain(|file| !entries.contains(&file.entry_id));
+        self.graph.nodes.retain(|node| !nodes.contains(&node.id));
+        self.graph
+            .edges
+            .retain(|edge| !nodes.contains(&edge.from_id) && !nodes.contains(&edge.to_id));
+        self.memories
+            .retain(|memory| !entries.contains(&memory.citation.entry_id));
+    }
+
     // Absence permits lexical retrieval. A malformed or misbound pair refuses
     // the snapshot, even if a lexical match would otherwise be available.
     fn checked_query(&self, request: &Request) -> Result<Option<Vec<f32>>, Error> {
@@ -334,6 +387,8 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
     {
         return None;
     }
+    let mut snapshot = snapshot;
+    snapshot.leave_out_private();
     let encoded = snapshot.checked_query(request).ok()?;
     let graph_revision = snapshot.graph.revision.clone();
     if graph_revision.len() != 36
@@ -848,5 +903,91 @@ mod tests {
         assert!(small.memories.is_empty() && small.omissions.contains(&Omission::MemoryBudget));
         assert!(small.fits() && !small.complete);
         assert!(recall("rail", 128, row).is_none());
+    }
+
+    #[test]
+    fn private_notes_and_nodes_are_left_out_of_evidence() {
+        let make_file = |entry: &str, node: &str, title: &str, body: &str| {
+            let content = format!("sha256:{:x}", Sha256::digest(body));
+            let input = embedding_text(title, &chunk_body(body)[0]);
+            json!({
+                "entry_id": entry,
+                "node_id": node,
+                "source": {"partition": "demo", "profile": V1, "excerpt": body, "citation": {
+                    "domain": "demo", "entry_id": entry, "revision": "1", "content_id": content,
+                    "byte_start": 0, "byte_end": body.len()
+                }},
+                "manifest": {"version": 1, "domain": "demo", "partition": "demo", "entry_id": entry,
+                    "revision": "1", "content_id": content, "title": title, "profile": V1,
+                    "can_publish": false, "bindings": [{"ordinal": 1, "byte_start": 0,
+                    "byte_end": body.len(), "input_digest": format!("{:x}", Sha256::digest(input)),
+                    "status": "missing", "vector_digest": null, "vector": null}]}
+            })
+        };
+        let n_open = "00000000000000000000000010";
+        let n_props = "00000000000000000000000011";
+        let n_text = "00000000000000000000000012";
+        let n_node = "00000000000000000000000013";
+        let e_open = "00000000000000000000000020";
+        let e_props = "00000000000000000000000021";
+        let e_text = "00000000000000000000000022";
+        let e_node = "00000000000000000000000023";
+        let props_body = "---\ntags: [private]\n---\nneedle secret-props";
+        let props_content = format!("sha256:{:x}", Sha256::digest(props_body));
+        let row = json!({
+            "version": 1, "domain": "demo", "revision": "1".repeat(64), "partition": "demo",
+            "profile": V1, "query_enabled": false, "max_tokens": MAX_BUDGET,
+            "graph": {
+                "domain": "demo",
+                "revision": "00000000-0000-4000-8000-000000000001",
+                "nodes": [
+                    {"id": n_open, "revision": "1", "kind": "Collection", "title": "Open", "description": null, "tags": []},
+                    {"id": n_props, "revision": "1", "kind": "Collection", "title": "Props", "description": null, "tags": []},
+                    {"id": n_text, "revision": "1", "kind": "Collection", "title": "Text", "description": null, "tags": []},
+                    {"id": n_node, "revision": "1", "kind": "Collection", "title": "Node", "description": null, "tags": ["private"]},
+                ],
+                "edges": [],
+                "vocabulary": []
+            },
+            "files": [
+                make_file(e_open, n_open, "Open", "needle open-note"),
+                make_file(e_props, n_props, "Props", props_body),
+                make_file(e_text, n_text, "Text", "needle secret-text #private/x"),
+                make_file(e_node, n_node, "Node", "needle secret-node"),
+            ],
+            "memories": [{
+                "id": "00000000-0000-4000-8000-000000000003",
+                "kind": "preference",
+                "topic": "needle.priv",
+                "statement": "secret-props memory",
+                "citation": {"entry_id": e_props, "revision": "1", "content_id": props_content,
+                             "byte_start": 0, "byte_end": props_body.len()}
+            }]
+        });
+        let packet = assemble(
+            "demo",
+            "run",
+            &Request::Assemble {
+                query: "needle".into(),
+                limit: 5,
+                budget: MAX_BUDGET,
+            },
+            row,
+        )
+        .expect("packet");
+        let wire = json!(packet).to_string();
+        assert_eq!(packet.items.len(), 1, "{wire}");
+        assert_eq!(packet.items[0].citation.entry_id, e_open);
+        assert!(packet.memories.is_empty(), "{wire}");
+        for omitted in [
+            "secret-props",
+            "secret-text",
+            "secret-node",
+            e_props,
+            e_text,
+            e_node,
+        ] {
+            assert!(!wire.contains(omitted), "evidence named {omitted}: {wire}");
+        }
     }
 }

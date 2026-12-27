@@ -6,34 +6,13 @@
  * fades and moves with nothing.
  */
 import { type RefObject, useEffect, useRef, useState } from "react";
-import { logFailure } from "@/lib/failure";
-import { type CompanionInsideRect, companionInsidePlace } from "@/lib/ipc/companion-inside";
+import type { CompanionInsideRect } from "@/lib/ipc/companion-inside";
+import { inTurn, onInsideHidden, placeInside } from "@/lib/stores/companion-inside";
 import { covered, floating, toasts } from "./covers";
 
-type Say = (place: CompanionInsideRect) => Promise<void>;
+export { inTurn };
 
-/** One answer at a time and the newest place last: a late "shown" would leave the view over the map. */
-export function inTurn(say: Say): (place: CompanionInsideRect) => void {
-  let next: CompanionInsideRect | null = null;
-  let saying = false;
-  const run = async () => {
-    saying = true;
-    while (next !== null) {
-      const place = next;
-      next = null;
-      try {
-        await say(place);
-      } catch (raw: unknown) {
-        logFailure("companion.inside.place")(raw);
-      }
-    }
-    saying = false;
-  };
-  return (place) => {
-    next = place;
-    if (!saying) void run();
-  };
-}
+const ZERO_RECT: CompanionInsideRect = { x: 0, y: 0, width: 0, height: 0, shown: false };
 
 /**
  * How long a toast must stand on the client before that gives way. A host makes room for a toast once it
@@ -82,6 +61,8 @@ export interface Least {
 export interface SlotFollower {
   /** Whether there is a page of T3's to show. */
   wants(shown: boolean): void;
+  /** Forget the cached placement after an out-of-band hide and re-measure on the next frame. */
+  reset(): void;
   /** The slot goes away: the view is hidden at once, not a frame later. */
   stop(): void;
 }
@@ -96,6 +77,7 @@ export function followSlot(
   const root = document.getElementById("root") ?? slot.closest("body > *");
   const around = aroundOf(slot);
   let wanted = false;
+  let everWanted = false;
   let last: CompanionInsideRect | null = null;
   let frame = 0;
   let toastSince: number | null = null;
@@ -145,6 +127,11 @@ export function followSlot(
   return {
     wants(shown) {
       wanted = shown;
+      if (shown) everWanted = true;
+      ask();
+    },
+    reset() {
+      last = ZERO_RECT;
       ask();
     },
     stop() {
@@ -153,12 +140,10 @@ export function followSlot(
       page.disconnect();
       window.removeEventListener("resize", ask);
       if (last?.shown) tell({ ...last, shown: false });
+      else if (last === null && everWanted) say(ZERO_RECT);
     },
   };
 }
-
-/** The one line to the shell, whichever slot speaks. */
-const sayPlace = inTurn(companionInsidePlace);
 
 const under = (place: Least, least: Least | undefined): boolean =>
   least !== undefined && (place.width < least.width || place.height < least.height);
@@ -178,9 +163,11 @@ export function useCompanionSlot(
       setShown(place.shown);
       setSmall(under(place, least));
     };
-    const following = followSlot(slot.current, sayPlace, onPlace, least);
+    const following = followSlot(slot.current, placeInside, onPlace, least);
+    const offHidden = onInsideHidden(() => following.reset());
     follower.current = following;
     return () => {
+      offHidden();
       follower.current = null;
       following.stop();
     };

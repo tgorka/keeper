@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/agents.json` these types were generated from. */
-export const MODULE_DIGEST = "f246b2f70eb56a2b3039d8cf210ffbc4d4a963528f8b9c728ea85986419670ab";
+export const MODULE_DIGEST = "133145997789d2a37919246866ed4f4943a671cba5eb378dc945456b017103ec";
 
 /**
  * One agent of the domain.

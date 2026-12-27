@@ -894,6 +894,7 @@ mod tests {
             effect: Effect::Read,
             summary: "a fixture operation",
             scope: Scope::App,
+            private: keeper_runtime_api::Private::CarriesNone,
             proposal: ProposalForm::None,
             input: note,
             output: note,

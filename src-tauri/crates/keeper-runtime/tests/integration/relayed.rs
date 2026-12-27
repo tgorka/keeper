@@ -26,6 +26,7 @@ const fn spec(id: &'static str, kind: Kind, effect: Effect) -> OperationSpec {
         effect,
         summary: "fixture",
         scope: Scope::App,
+        private: keeper_runtime_api::Private::CarriesNone,
         proposal: ProposalForm::None,
         input: schema,
         output: schema,

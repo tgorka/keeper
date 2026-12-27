@@ -2485,9 +2485,13 @@ impl Replica for SyncularReplica {
     }
 
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.query_at(sql, params).map(|(rows, _)| rows)
+    }
+
+    fn query_at(&self, sql: &str, params: &[Value]) -> Result<keeper_ports::RowsAt, ReplicaError> {
         self.reader
             .with_reader(|reader| reader.query_snapshot(sql, params, &[]))?
-            .map(|snapshot| snapshot.rows)
+            .map(|snapshot| (snapshot.rows, Some(snapshot.revision)))
             .map_err(|failure| ReplicaError::Client(failure.to_string()))
     }
 

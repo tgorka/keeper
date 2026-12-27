@@ -18,7 +18,8 @@ serde = { workspace = true }
 # these.
 keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 schemars = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [features]
 # The notes module's operations and their schemas (story 123.8).
-catalogue = ["dep:keeper-runtime-api", "dep:schemars"]
+catalogue = ["dep:keeper-runtime-api", "dep:schemars", "dep:serde_json"]

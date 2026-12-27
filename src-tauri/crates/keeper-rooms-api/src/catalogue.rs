@@ -4,7 +4,9 @@
 //! domain never show in another), with no proposal form and no wire rule of its
 //! own — reaching keeper's doors the same way `sessions.*` does.
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Schema, Scope};
+use keeper_runtime_api::{
+    CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Schema, Scope,
+};
 
 use crate::vm::{
     RoomArchiveInput, RoomChangedAnswer, RoomCreateAnswer, RoomCreateInput, RoomFollowEvent,
@@ -33,6 +35,7 @@ const fn domain_op(
         effect,
         summary,
         scope: Scope::Domain("/target"),
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -60,7 +63,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["rooms", "list"],
             positional: &[],
         },
-    ),
+    )
+    .treats(Private::LeavesOut),
     domain_op(
         "rooms.read",
         (Kind::Query, Effect::Read),
@@ -71,7 +75,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["rooms", "read"],
             positional: &["/room_id"],
         },
-    ),
+    )
+    .treats(Private::LeavesOut),
     domain_op(
         "rooms.page",
         (Kind::Query, Effect::Read),
@@ -81,7 +86,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["rooms", "page"],
             positional: &["/room_id"],
         },
-    ),
+    )
+    .treats(Private::LeavesOut),
     domain_op(
         "rooms.follow",
         (Kind::Stream, Effect::Read),
@@ -91,7 +97,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["rooms", "follow"],
             positional: &[],
         },
-    ),
+    )
+    .treats(Private::LeavesOut),
     domain_op(
         "rooms.preview_addressees",
         (Kind::Query, Effect::Read),
@@ -104,7 +111,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["rooms", "preview-addressees"],
             positional: &["/room_id"],
         },
-    ),
+    )
+    .treats(Private::CarriesNone),
     domain_op(
         "rooms.create",
         (Kind::Command, Effect::Write),
