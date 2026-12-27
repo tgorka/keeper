@@ -21,6 +21,11 @@ use crate::RATE;
 /// people was right in all thirteen, at 0.45 people were made one, at 0.65 seven
 /// had a person split.
 pub const SAME: f32 = 0.55;
+/// Second-pass merge between already-grouped speakers whose unit centroids are
+/// at least this alike. Rejoins one voice split across noisy recording shards
+/// (which shrink un-normalized mean dot products) while staying well above
+/// distinct-speaker centroids (at most 0.54 on AMI/MLS, 0.61 in the spread test).
+pub const CENTROID_SAME: f32 = 0.65;
 
 const WINDOW: usize = 10 * RATE;
 const STEP: usize = 5 * RATE / 4;
@@ -36,8 +41,11 @@ const MELS: usize = 80;
 /// group, and to be made at all.
 const FOUNDS: f32 = 1.5;
 const MAKES: f32 = 0.6;
-/// A group heard for less than this in all is a cough or a laugh.
+/// A group heard for less than this in all is a cough or a laugh. On longer
+/// recordings the floor scales with total heard speech up to [`MOST_LEAST`].
 const LEAST: f32 = 1.25;
+const LEAST_SHARE: f32 = 0.008;
+const MOST_LEAST: f32 = 8.0;
 /// The most people told apart in one recording.
 const MOST: usize = 64;
 /// A voice less like everybody than this is left without a name of its own.
@@ -154,6 +162,48 @@ fn joined(groups: &[Group], same: f32) -> Vec<Group> {
         .collect()
 }
 
+/// Joins groups whose duration-weighted unit centroids are at least `same`
+/// alike, merging the closest pair first and updating its centroid after each
+/// merge.
+fn consolidate(mut groups: Vec<Group>, same: f32) -> Vec<Group> {
+    if groups.len() <= 1 {
+        return groups;
+    }
+    let mut centroids: Vec<Option<Vec<f32>>> =
+        groups.iter().map(|g| unit(g.weighted.clone())).collect();
+    let mut alive: Vec<usize> = (0..groups.len()).collect();
+    loop {
+        let mut closest = (same, None);
+        for (nth, &a) in alive.iter().enumerate() {
+            let Some(ca) = centroids[a].as_deref() else {
+                continue;
+            };
+            for &b in &alive[nth + 1..] {
+                let Some(cb) = centroids[b].as_deref() else {
+                    continue;
+                };
+                let score = likeness(ca, cb);
+                if score >= closest.0 {
+                    closest = (score, Some((a, b)));
+                }
+            }
+        }
+        let Some((a, b)) = closest.1 else { break };
+        let part = groups[b].clone();
+        for (slot, value) in groups[a].sum.iter_mut().zip(&part.sum) {
+            *slot += value;
+        }
+        for (slot, value) in groups[a].weighted.iter_mut().zip(&part.weighted) {
+            *slot += value;
+        }
+        groups[a].voices += part.voices;
+        groups[a].heard += part.heard;
+        centroids[a] = unit(groups[a].weighted.clone());
+        alive.retain(|&c| c != b);
+    }
+    alive.into_iter().map(|a| groups[a].clone()).collect()
+}
+
 /// The people behind `vectors`, each with how long it was heard alone: one
 /// vector each, the longest heard first.
 fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
@@ -188,9 +238,14 @@ fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
         found.truncate(AT_ONCE);
         found = joined(&found, same);
     }
+    found = consolidate(found, CENTROID_SAME);
     found.sort_by(|a, b| b.heard.total_cmp(&a.heard));
     // Each moment lies in several windows.
-    let least = LEAST * (WINDOW / STEP) as f32;
+    let overlap = (WINDOW / STEP) as f32;
+    let total_heard: f32 = found.iter().map(|g| g.heard).sum();
+    let least = (LEAST * overlap)
+        .max(total_heard * LEAST_SHARE)
+        .min(MOST_LEAST * overlap);
     let kept = found.iter().filter(|g| g.heard >= least).count();
     found.truncate(kept.clamp(1, MOST));
     found.into_iter().filter_map(|g| unit(g.weighted)).collect()
@@ -308,6 +363,14 @@ fn turns(
     found
 }
 
+fn overlaps(range: std::ops::Range<usize>, regions: &[std::ops::Range<usize>]) -> bool {
+    if range.is_empty() {
+        return false;
+    }
+    let idx = regions.partition_point(|r| r.end <= range.start);
+    regions.get(idx).is_some_and(|r| r.start < range.end)
+}
+
 /// The segmentation's seven answers: nobody, one of three, or two of them.
 const ANSWERS: [[bool; LOCAL]; 7] = [
     [false, false, false],
@@ -357,11 +420,23 @@ impl Speakers {
         Ok(unit(vector))
     }
 
-    /// The voices of each window of `samples`, with their vectors.
-    fn windows(&mut self, samples: &[f32]) -> Result<Vec<(usize, Vec<Voice>)>, EngineError> {
+    /// The voices of each window of `samples`, with their vectors. When `regions`
+    /// is given, windows outside speech are skipped and non-speech frames are
+    /// masked before extracting voice vectors.
+    fn windows(
+        &mut self,
+        samples: &[f32],
+        regions: Option<&[std::ops::Range<usize>]>,
+    ) -> Result<Vec<(usize, Vec<Voice>)>, EngineError> {
         let last = samples.len().saturating_sub(WINDOW).div_ceil(STEP);
         // Starts on the frames' own grid, so that windows are laid over each other exactly.
-        let starts: Vec<usize> = (0..=last).map(|i| i * STEP / FRAME * FRAME).collect();
+        let mut starts: Vec<usize> = (0..=last).map(|i| i * STEP / FRAME * FRAME).collect();
+        if let Some(regions) = regions {
+            if regions.is_empty() {
+                return Ok(Vec::new());
+            }
+            starts.retain(|&s| overlaps(s..(s + WINDOW).min(samples.len()), regions));
+        }
         let mut found = Vec::with_capacity(starts.len());
         for batch in starts.chunks(BATCH) {
             let mut input = vec![0.0; batch.len() * WINDOW];
@@ -384,7 +459,7 @@ impl Speakers {
             };
             let frames = scores.len() / batch.len() / ANSWERS.len();
             for (scores, &start) in scores.chunks(frames * ANSWERS.len()).zip(batch) {
-                let answers: Vec<[bool; LOCAL]> = scores
+                let mut answers: Vec<[bool; LOCAL]> = scores
                     .chunks(ANSWERS.len())
                     .map(|frame| {
                         let best =
@@ -392,6 +467,15 @@ impl Speakers {
                         ANSWERS[best.unwrap_or(0)]
                     })
                     .collect();
+                if let Some(regions) = regions {
+                    for (at, answer) in answers.iter_mut().enumerate() {
+                        let from = (start + at * FRAME + LATER).min(samples.len());
+                        let to = (from + FRAME).min(samples.len());
+                        if !overlaps(from..to, regions) {
+                            *answer = [false; LOCAL];
+                        }
+                    }
+                }
                 let mut of_window = Vec::with_capacity(LOCAL);
                 for local in 0..LOCAL {
                     let active: Vec<bool> = answers.iter().map(|a| a[local]).collect();
@@ -430,7 +514,23 @@ impl Speakers {
     /// # Errors
     /// The models' own.
     pub fn hear(&mut self, samples: &[f32]) -> Result<DiarOutput, EngineError> {
-        let windows = self.windows(samples)?;
+        self.hear_in(samples, None)
+    }
+
+    /// Who spoke when inside `regions` of `samples`, or the whole track when
+    /// `regions` is `None`.
+    ///
+    /// # Errors
+    /// The models' own.
+    pub fn hear_in(
+        &mut self,
+        samples: &[f32],
+        regions: Option<&[std::ops::Range<usize>]>,
+    ) -> Result<DiarOutput, EngineError> {
+        if regions.is_some_and(<[std::ops::Range<usize>]>::is_empty) {
+            return Ok(DiarOutput::default());
+        }
+        let windows = self.windows(samples, regions)?;
         let of = |least: f32| -> Vec<(&[f32], f32)> {
             windows
                 .iter()
@@ -620,5 +720,48 @@ mod tests {
         spoken.active[130..200].fill(true);
         spoken.active[400..410].fill(true);
         assert_eq!(turns(&[(0, vec![spoken])], &people, 592), [(0, 200, 0)]);
+    }
+
+    #[test]
+    fn noisy_shards_of_one_person_are_rejoined_by_their_unit_centroids() {
+        // One person recorded under high acoustic variance: intra-shard pairwise
+        // likeness is 0.565 (>= SAME), cross-shard pairwise mean is 0.462 (< SAME),
+        // yet the unit centroids of the two shards are 0.79 alike (>= CENTROID_SAME).
+        let shard = |cluster: usize, i: usize| {
+            let mut v = vec![0.0; 48];
+            v[0] = 0.68;
+            v[1 + cluster] = 0.32;
+            v[4 + (i % 20) * 2 + cluster] = 0.66;
+            unit(v).expect("a length")
+        };
+        let vectors: Vec<Vec<f32>> = (0..120).map(|i| shard(i % 2, i / 2)).collect();
+        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        assert_eq!(people(&heard, SAME).len(), 1);
+    }
+
+    #[test]
+    fn brief_blips_are_dropped_on_long_recordings_while_short_speakers_stay_on_short_ones() {
+        // Long talk (~1000 window-s of person 0, ~15 window-s of a blip -> < 0.8% share)
+        let p0 = near(0, 0.0);
+        let p1 = near(1, 0.0);
+        let mut long_heard: Vec<(&[f32], f32)> = vec![(p0.as_slice(), 5.0); 400];
+        long_heard.extend(std::iter::repeat_n((p1.as_slice(), 3.0), 5)); // 15 < 0.008 * 2015
+        assert_eq!(people(&long_heard, SAME).len(), 1);
+
+        // Short talk: same 15 window-s speaker is well above 1.25 * 8 = 10 -> kept.
+        let mut short_heard: Vec<(&[f32], f32)> = vec![(p0.as_slice(), 5.0); 10];
+        short_heard.extend(std::iter::repeat_n((p1.as_slice(), 3.0), 5));
+        assert_eq!(people(&short_heard, SAME).len(), 2);
+    }
+
+    #[test]
+    fn overlaps_matches_sorted_half_open_regions() {
+        let regions = [100..200, 400..500];
+        assert!(!overlaps(0..100, &regions));
+        assert!(overlaps(50..101, &regions));
+        assert!(!overlaps(200..400, &regions));
+        assert!(overlaps(450..451, &regions));
+        assert!(!overlaps(500..600, &regions));
+        assert!(!overlaps(150..150, &regions));
     }
 }

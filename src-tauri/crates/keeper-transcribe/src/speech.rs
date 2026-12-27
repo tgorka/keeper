@@ -113,14 +113,39 @@ impl Speech {
     /// # Errors
     /// The model's own.
     pub fn hear(&mut self, samples: &[f32]) -> Result<AsrOutput, EngineError> {
+        if samples.is_empty() {
+            return self.hear_regions(samples, &[]);
+        }
+        let whole = 0..samples.len();
+        self.hear_regions(samples, std::slice::from_ref(&whole))
+    }
+
+    /// The words in `regions` of `samples`, keeping each word's time in the
+    /// whole track.
+    ///
+    /// # Errors
+    /// The model's own.
+    pub fn hear_regions(
+        &mut self,
+        samples: &[f32],
+        regions: &[std::ops::Range<usize>],
+    ) -> Result<AsrOutput, EngineError> {
         let mut tokens: Vec<AsrToken> = Vec::new();
-        for piece in cuts(samples) {
-            let offset = piece.start as f64 / RATE as f64;
-            let until = piece.end as f64 / RATE as f64;
-            for mut token in self.piece(&samples[piece])? {
-                token.start = (token.start + offset).min(until);
-                token.end = (token.end + offset).min(until);
-                tokens.push(token);
+        for region in regions {
+            let start = region.start.min(samples.len());
+            let end = region.end.min(samples.len());
+            if start >= end {
+                continue;
+            }
+            let slice = &samples[start..end];
+            for piece in cuts(slice) {
+                let offset = (start + piece.start) as f64 / RATE as f64;
+                let until = (start + piece.end) as f64 / RATE as f64;
+                for mut token in self.piece(&slice[piece])? {
+                    token.start = (token.start + offset).min(until);
+                    token.end = (token.end + offset).min(until);
+                    tokens.push(token);
+                }
             }
         }
         let confidence = if tokens.is_empty() {
