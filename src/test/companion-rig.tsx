@@ -17,6 +17,7 @@ import { SystemHints, TooltipProvider } from "@/components/ui/tooltip";
 import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import { resetConversationNeighboursForTest } from "@/lib/places/conversation-neighbours";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { resetCompanionForTest } from "@/lib/stores/companion";
 import { COMPANION_VIEW, resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
@@ -135,6 +136,7 @@ beforeEach(() => {
   width = 1416;
   resetCompanionForTest(true);
   resetCompanionInsideForTest();
+  resetConversationNeighboursForTest();
   resetListForTest();
   notice(null);
   // biome-ignore lint/suspicious/noDocumentCookie: the jar is a test's own.

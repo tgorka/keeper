@@ -123,6 +123,17 @@ pub(crate) async fn settle() {
     }
 }
 
+/// [`settle`] under a paused clock, and what the tasks have read beside the
+/// runtime's workers with it: [`Companion::until_off`] reads the switch there
+/// before and after every question, so turns alone may pass before a list or a
+/// catch-up is over. A paused clock moves on by itself only once no task can
+/// run and nothing runs beside them, so the shortest sleep ends then; it never
+/// does while a test holds such a read.
+pub(crate) async fn at_rest() {
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
 /// `what`, which a test says comes at once.
 pub(crate) async fn soon<T>(what: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), what)

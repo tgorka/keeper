@@ -17,11 +17,14 @@ export interface StoneOverviewProps {
   overviews: readonly Overview[];
   /** The stone is in several drives: each text says whose it is. */
   shared: boolean;
+  /** The owning stone node identity for keyboard Ask targeting. */
+  nodeId?: string;
+  title?: string;
   /** The first of them, folded. */
   children: ReactNode;
 }
 
-export function StoneOverview({ overviews, shared, children }: StoneOverviewProps) {
+export function StoneOverview({ overviews, shared, nodeId, title, children }: StoneOverviewProps) {
   const box = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [cut, setCut] = useState(false);
@@ -39,7 +42,13 @@ export function StoneOverview({ overviews, shared, children }: StoneOverviewProp
   // A text that got shorter while it was unfolded can still be folded.
   const foldable = open || cut || overviews.length > 1;
   return (
-    <div ref={box} className="journey-overview" data-open={open ? "" : undefined}>
+    <div
+      ref={box}
+      className="journey-overview"
+      data-open={open ? "" : undefined}
+      data-ask-node={nodeId}
+      data-ask-title={title}
+    >
       {open ? (
         <section
           className="journey-overview-whole"

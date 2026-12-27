@@ -7,6 +7,7 @@
  * answers (`canLeave` in `src/lib/viewers/file-frame.ts`).
  */
 import "./open-file.css";
+import { MessageCirclePlus } from "lucide-react";
 import {
   type ComponentProps,
   lazy,
@@ -21,22 +22,25 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { underDialog } from "@/lib/chord";
 import { coreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
 import { MayChange } from "@/lib/viewers/may-change";
+import { ASK_ABOUT_FILE } from "../ask-gate";
 import type { JourneyActionOutcome } from "../journey-action-dialog";
 import { journeyFocusOf, openFileWindow } from "../new-window";
+import { isAskAboutKey, isAskAboutRepeat } from "../places/keys";
 import type { LinkState } from "../places/links";
 import type { JourneyShell } from "../shell-port";
 import type { TalkState } from "../talk/talk-host";
 import type { RiverFocus } from "../use-river";
-import { FileBar } from "./file-bar";
+import { FileBar, type FrameFileControl } from "./file-bar";
 import { createFrameStore } from "./frame-store";
 import { openMade } from "./open-made";
-import type { FileDoor, OpenFileState, OpenLeaf } from "./use-open-file";
+import type { FileDoor, FileLeaveOptions, OpenFileState, OpenLeaf } from "./use-open-file";
 
 /** Where a shell brings no workspace of its own, as in a test. */
 const LazyFileWorkspace = lazy(() =>
@@ -56,6 +60,11 @@ const HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data
 const RIVER = "dark journey-file-river";
 
 const logFile = logFailure("journey.openFile");
+
+const isLeaveDialogTarget = (target: EventTarget | null): boolean =>
+  target instanceof Element &&
+  target.closest('[role="alertdialog"], [role="dialog"], [aria-modal="true"], dialog[open]') !==
+    null;
 
 export interface OpenFileProps {
   file: OpenFileState;
@@ -77,6 +86,10 @@ export interface OpenFileProps {
   onOpen(node: GraphRiverNodeVm, path: readonly GraphRiverNodeVm[], mode: "inside"): void;
   onMutated(outcome: JourneyActionOutcome): void;
   refuse(sentence: string | null): void;
+  /** Optional River frame action to start a new conversation about this open file. */
+  onAskAboutFile?(options?: { keyboard?: boolean }): void;
+  askHint?: string;
+  linuxAskShortcuts?: boolean;
 }
 
 /** Another file is another viewer: nothing of the one before goes into it. */
@@ -104,9 +117,17 @@ function Frame(props: OpenFileProps) {
    * The way pressed last, while the viewer is asked; `stays`: the file itself stays open. `not`: told when
    * nobody went that way.
    */
-  const way = useRef<{ go: () => void; stays: boolean; not?: () => void } | null>(null);
+  const way = useRef<{
+    go: () => void;
+    stays: boolean;
+    not?: () => void;
+    codeOnly: boolean;
+    onModalFocus?: (open: boolean) => void;
+  } | null>(null);
   const ask = useRef<(go: () => void) => void>((go) => go());
   const [asking, setAsking] = useState(false);
+  const editVersionRef = useRef(0);
+  const askTakenRef = useRef(false);
   /** The file goes, and nobody is asked any more. */
   const pass = useCallback((go: () => void) => {
     const { file } = latest.current;
@@ -168,15 +189,61 @@ function Frame(props: OpenFileProps) {
       requestRoom: (room) => latest.current.file.want(room),
       openFile: (at) => void openFile(at).catch(logFile),
       ask: (go) => ask.current(go),
+      markEdited: () => {
+        editVersionRef.current += 1;
+      },
       ...(props.detached && props.shell.closeWindow !== undefined
         ? { closeWindow: () => void latest.current.shell.closeWindow?.().catch(logFile) }
         : {}),
     });
   });
+  const modalWatch = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      modalWatch.current?.();
+      modalWatch.current = null;
+    },
+    [],
+  );
+  const attachModalWatch = useCallback(
+    (onModalFocus: ((open: boolean) => void) | undefined) => {
+      modalWatch.current?.();
+      modalWatch.current = null;
+      if (onModalFocus === undefined) return;
+      let notified = false;
+      const notifyOpen = () => {
+        if (notified) return;
+        notified = true;
+        onModalFocus(true);
+      };
+      if (store.said().leavePrompt === true || isLeaveDialogTarget(document.activeElement)) {
+        notifyOpen();
+      }
+      const offStore = store.subscribe(() => {
+        if (store.said().leavePrompt === true) notifyOpen();
+      });
+      const onFocusIn = (event: FocusEvent) => {
+        if (isLeaveDialogTarget(event.target)) notifyOpen();
+      };
+      document.addEventListener("focusin", onFocusIn, true);
+      modalWatch.current = () => {
+        offStore();
+        document.removeEventListener("focusin", onFocusIn, true);
+        if (notified) {
+          notified = false;
+          onModalFocus(false);
+        }
+      };
+    },
+    [store],
+  );
   const leave = useCallback(
-    (go: () => void, not?: () => void, stays = false) => {
+    (go: () => void, not?: () => void, stays = false, options?: FileLeaveOptions) => {
+      const codeOnly = options?.codeOnlyLog === true;
+      const onModalFocus = options?.onModalFocus;
       const before = way.current;
-      way.current = { go, stays, not };
+      way.current = { go, stays, not, codeOnly, onModalFocus };
+      attachModalWatch(onModalFocus);
       if (before !== null) {
         before.not?.();
         return;
@@ -185,11 +252,19 @@ function Frame(props: OpenFileProps) {
       store
         .mayLeave()
         .catch((error: unknown) => {
-          logFile(error);
+          if (codeOnly || way.current?.codeOnly === true) {
+            const err = new Error("file_leave_failed");
+            err.stack = undefined;
+            logFile(err);
+          } else {
+            logFile(error);
+          }
           latest.current.refuse("This file could not be left just now. Try again.");
           return false;
         })
         .then((may) => {
+          modalWatch.current?.();
+          modalWatch.current = null;
           clearTimeout(late);
           const taken = way.current;
           way.current = null;
@@ -202,7 +277,7 @@ function Frame(props: OpenFileProps) {
           else pass(taken.go);
         });
     },
-    [store, pass],
+    [store, pass, attachModalWatch],
   );
   ask.current = (go) => leave(go, undefined, true);
   const back = useCallback(() => {
@@ -229,11 +304,16 @@ function Frame(props: OpenFileProps) {
       target instanceof Node && box.current?.contains(target) === true;
     return {
       leave,
+      ask: (go, stays, options) => leave(go, stays, true, options),
+      closeApproved: pass,
+      editVersion: () => editVersionRef.current,
+      penDown: () => down.current || store.said().busy === true,
+      asking: () => way.current !== null,
       back,
       holds,
       owns: (event) => through.current === event || holds(event.target) || pointing.current,
     };
-  }, [leave, back]);
+  }, [leave, pass, back, store]);
   useLayoutEffect(() => {
     const held = latest.current.file.door;
     held.current = door;
@@ -244,6 +324,38 @@ function Frame(props: OpenFileProps) {
   const passThrough = (event: { nativeEvent: Event }) => {
     through.current = event.nativeEvent;
   };
+  useEffect(() => {
+    let lastState = store.said().state?.words;
+    return store.subscribe(() => {
+      const nextState = store.said().state?.words;
+      if (nextState !== lastState) {
+        lastState = nextState;
+        // Only mark dirty transitions as intervening edits; Discard / Save settling to clean
+        // after leave approval must not invalidate the approved transition.
+        if (nextState === "Unsaved" || nextState === "Not saved") {
+          editVersionRef.current += 1;
+        }
+      }
+    });
+  }, [store]);
+  const { onAskAboutFile, askHint, linuxAskShortcuts = false } = props;
+  useEffect(() => {
+    if (onAskAboutFile === undefined || !linuxAskShortcuts) return;
+    const release = (event: KeyboardEvent) => {
+      if (event.code === "KeyA" || event.code === "AltLeft" || event.code === "AltRight") {
+        askTakenRef.current = false;
+      }
+    };
+    const clear = () => {
+      askTakenRef.current = false;
+    };
+    window.addEventListener("keyup", release, true);
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("keyup", release, true);
+      window.removeEventListener("blur", clear);
+    };
+  }, [onAskAboutFile, linuxAskShortcuts]);
 
   // ── The box ──
 
@@ -295,6 +407,22 @@ function Frame(props: OpenFileProps) {
     [file.face, onlyFull],
   );
   const bar = onStone || speaks;
+  const frameControls = useMemo<readonly FrameFileControl[]>(() => {
+    if (onAskAboutFile === undefined) return [];
+    return [
+      {
+        id: "ask-about-file",
+        label: ASK_ABOUT_FILE,
+        icon: <MessageCirclePlus className="size-4" aria-hidden />,
+        hint: askHint,
+        keys: linuxAskShortcuts ? "Alt+A" : undefined,
+        spare: true,
+        group: "frame-ask",
+        run: () => onAskAboutFile({ keyboard: false }),
+        runWithMeta: (_button, meta) => onAskAboutFile(meta),
+      },
+    ];
+  }, [onAskAboutFile, askHint, linuxAskShortcuts]);
 
   // The map begins under whatever the view says above it.
   const [origin, setOrigin] = useState({ left: 0, top: 0 });
@@ -374,6 +502,9 @@ function Frame(props: OpenFileProps) {
           embedded
           frame={store.host}
           playsMedia={shell.playsMedia}
+          onAskAboutFile={onAskAboutFile}
+          askHint={askHint}
+          linuxAskShortcuts={linuxAskShortcuts}
           {...hooks}
           {...(onStone && talk?.open
             ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
@@ -436,6 +567,9 @@ function Frame(props: OpenFileProps) {
       onFocusCapture={(event) => {
         lastIn.current = event.target;
       }}
+      onInputCapture={() => {
+        editVersionRef.current += 1;
+      }}
       onKeyDownCapture={passThrough}
       onPasteCapture={passThrough}
       onPointerDownCapture={(event) => {
@@ -450,11 +584,41 @@ function Frame(props: OpenFileProps) {
         pointing.current = false;
       }}
       onKeyDown={(event) => {
-        if (event.defaultPrevented || event.key !== "Escape" || event.nativeEvent.isComposing)
+        if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          back();
           return;
-        event.preventDefault();
-        event.stopPropagation();
-        back();
+        }
+        if (
+          props.shown &&
+          !hidden &&
+          !modal &&
+          !asking &&
+          !down.current &&
+          !busy &&
+          onAskAboutFile !== undefined &&
+          door.owns(event.nativeEvent) &&
+          document.visibilityState === "visible" &&
+          document.hasFocus() &&
+          !underDialog() &&
+          document.querySelector("dialog[open]") === null &&
+          document.querySelector('[role="menu"]') === null &&
+          box.current?.closest('[inert], [data-covered], [aria-hidden="true"]') === null
+        ) {
+          if (askTakenRef.current && isAskAboutRepeat(event.nativeEvent, linuxAskShortcuts)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (isAskAboutKey(event.nativeEvent, linuxAskShortcuts)) {
+            askTakenRef.current = true;
+            event.preventDefault();
+            event.stopPropagation();
+            onAskAboutFile({ keyboard: true });
+          }
+        }
       }}
     >
       {bar && (onStone || !bare) && (
@@ -479,6 +643,7 @@ function Frame(props: OpenFileProps) {
           onBack={back}
           onRoom={want}
           onViews={setViews}
+          frameControls={frameControls}
           className={onStone ? RIVER : undefined}
         />
       )}

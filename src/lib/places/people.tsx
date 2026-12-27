@@ -18,6 +18,7 @@ import type {
   PlaceAct,
   PlaceIcon,
   PlaceLink,
+  PlaceNodeRef,
   PlaceRow,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
@@ -120,6 +121,11 @@ function driveShown({ drives, domain, chosen }: PeopleState): DrivePeople | unde
 /** How many addresses a row of the list says, of those it counts. */
 const SAID = 3;
 
+const personNodeRef = (person: Person, server: string | undefined): PlaceNodeRef | undefined =>
+  server === undefined || server === ""
+    ? undefined
+    : { server, domain: person.domain, nodeId: person.node, title: nameOf(person) };
+
 function listRows({ people, server }: DrivePeople, name: string, go: PeopleGo): PlaceRow[] {
   const words = bare(name).split(/\s+/).filter(Boolean);
   const found = people.filter((person) => {
@@ -137,6 +143,7 @@ function listRows({ people, server }: DrivePeople, name: string, go: PeopleGo): 
       detail: said || "No address",
       icon: "person",
       drive: { domain: person.domain, server },
+      nodeRef: personNodeRef(person, server),
       target: { to: "elsewhere", run: () => go.person(person) },
     };
   });
@@ -276,20 +283,29 @@ function headRow(
   return { id, title, detail, icon };
 }
 
-function sessionRows({ sessions: { value, failed } }: About): PlaceRow[] {
+function sessionRows(
+  { sessions: { value, failed } }: About,
+  domain: string,
+  server: string | undefined,
+): PlaceRow[] {
   const none = "No session lists them";
   return [
     headRow("sessions", "Sessions", "folder", { failed, count: value?.length ?? null, none }),
-    ...(value ?? []).map(
-      (session): PlaceRow => ({
+    ...(value ?? []).map((session): PlaceRow => {
+      const title = plain(session.title).trim() || "Untitled session";
+      return {
         id: `session:${session.domain}/${session.node}`,
-        title: plain(session.title).trim() || "Untitled session",
+        title,
         detail: session.active ? "Active session" : "Archived session",
         icon: "folder",
         inset: true,
+        nodeRef:
+          server !== undefined && server !== "" && session.domain === domain
+            ? { server, domain: session.domain, nodeId: session.node, title }
+            : undefined,
         target: { to: "node", link: nodeLink(session.domain, session.node) },
-      }),
-    ),
+      };
+    }),
   ];
 }
 
@@ -333,6 +349,7 @@ function personFace(person: Person, state: PeoplePlaceState) {
   const server = from?.server;
   const away = state.accounts.filter(({ up }) => !up).map(({ userId }) => userId);
   const drive = { domain: person.domain, server };
+  const nodeRef = personNodeRef(person, server);
   const target = { to: "node" as const, link: linkOf(person) };
   const failed = [about.rooms, about.sessions, about.conversations].some((one) => one?.failed);
   const acts: PlaceAct[] = [
@@ -360,9 +377,11 @@ function personFace(person: Person, state: PeoplePlaceState) {
     detail: addresses[0] ?? "No address",
     icon: "file",
     drive,
+    nodeRef,
     target,
   };
   return {
+    nodeRef,
     lead:
       addresses.length === 0
         ? `${name}, whose note has no address.`
@@ -375,10 +394,11 @@ function personFace(person: Person, state: PeoplePlaceState) {
         detail: about.path === null ? `In ${person.domain}` : plain(about.path),
         icon: "file" as const,
         drive,
+        nodeRef,
         target,
       },
       ...handleRows(person, about, state),
-      ...sessionRows(about),
+      ...sessionRows(about, person.domain, server),
       ...conversationRows(about, go),
     ],
     note: note.filter((part) => part !== null).join(" "),

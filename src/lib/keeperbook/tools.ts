@@ -97,6 +97,8 @@ export interface SurfaceEvents {
   onTouch?(elementId: string | null): void;
   /** A short sentence for the person, to be shown as the page shows its hints. Without a listener keeper's own toast has it. */
   onSay?(words: string): void;
+  /** A copy whose pictures are on their way to the page; settles with whether all of it came. */
+  onComing?(all: Promise<boolean>): void;
   /** Tap of the text tool on free paper, in page units; the text layer puts a box there. */
   onPlaceText?(at: { readonly x: number; readonly y: number }): void;
 }
@@ -115,6 +117,8 @@ export interface SurfaceHandle {
   recolourSelection(ink: InkName): void;
   /** Puts rows in at the top of the view, or takes empty ones out there (below 0); answers how many. */
   changeRows(rows: number): number;
+  /** Ends a gesture as when the page is hidden: what was written counts. */
+  finishGesture(): void;
   /** Ends a gesture as if it had not begun; `false` when there was none. For Escape, and for Back but under a pen. */
   cancelGesture(): boolean;
   /** Whether a pen lies on the paper with something under way: Android's Back waits for it to lift. */
