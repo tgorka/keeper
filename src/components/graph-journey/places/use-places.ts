@@ -185,7 +185,7 @@ export function usePlaces(ask: PlacesAsk): Places {
 
   const folderOf = useCallback(
     async (place: PlaceVm) => {
-      const found = (await Promise.all(place.folders.map(links.read))).filter(
+      const found = (await Promise.all(place.folders.map((link) => links.read(link)))).filter(
         (state): state is Located => typeof state !== "string",
       );
       const paths = found.map(({ hit }) => [...hit.path.slice(1), hit.node]);

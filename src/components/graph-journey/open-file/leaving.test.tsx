@@ -253,4 +253,74 @@ describe("whether a text may be left", () => {
     act(() => void store.mayLeave());
     await waitFor(() => expect(question()).not.toBeNull());
   });
+
+  it("shows Ask about this file once in unbarred non-standalone LeafViewer footer and hides it when barred or standalone", async () => {
+    core(false);
+    const { node } = riverViewNode({
+      target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },
+      node: "f-2026-0",
+    });
+    const onAskAboutFile = vi.fn();
+
+    // 1. Unbarred, non-standalone -> Ask button shown once beside Back to river.
+    const unbarred = createFrameStore({ requestRoom() {}, openFile() {}, ask: (go) => go() });
+    unbarred.put({ room: "full", rooms: ["full"], bar: false });
+    const view1 = render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={node}
+        path={[]}
+        embedded
+        frame={unbarred.host}
+        onAskAboutFile={onAskAboutFile}
+        askHint="Begins a new conversation about this."
+        linuxAskShortcuts
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    const askBtn = await screen.findByTestId("leaf-ask-about");
+    expect(askBtn).toHaveTextContent("Ask about this file");
+    expect(askBtn).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    expect(screen.getAllByRole("button", { name: /Ask about this file/ })).toHaveLength(1);
+    fireEvent.click(askBtn);
+    expect(onAskAboutFile).toHaveBeenCalledTimes(1);
+    view1.unmount();
+
+    // 2. Barred (FileBar or bare chrome-owning viewer) -> footer Ask is omitted.
+    const barred = createFrameStore({ requestRoom() {}, openFile() {}, ask: (go) => go() });
+    barred.put({ room: "stone", rooms: ["stone", "full"], bar: true });
+    const view2 = render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={node}
+        path={[]}
+        embedded
+        frame={barred.host}
+        onAskAboutFile={onAskAboutFile}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull(), SLOW);
+    expect(screen.queryByTestId("leaf-ask-about")).toBeNull();
+    view2.unmount();
+
+    // 3. Standalone detached window -> footer Ask is omitted.
+    const view3 = render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={node}
+        path={[]}
+        embedded
+        standalone
+        onAskAboutFile={onAskAboutFile}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull(), SLOW);
+    expect(screen.queryByTestId("leaf-ask-about")).toBeNull();
+    view3.unmount();
+  });
 });

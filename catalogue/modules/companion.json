@@ -7,6 +7,197 @@
         "positional": [],
         "words": [
           "companion",
+          "about-node"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.about_node",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.about_node`'s input (Story 3.4): names one graph node by server,\ndomain and local node id alone. Never takes a thread, title, project, path,\nURL, query or limit.",
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "nodeId": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "server",
+          "domain",
+          "nodeId"
+        ],
+        "title": "AboutNodeInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AboutLiveVm": {
+            "description": "Live companion state for a verified row of [`AboutNodeVm`] (Story 3.4).",
+            "properties": {
+              "needs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadNeeds"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/ThreadState"
+              },
+              "updatedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "state",
+              "updatedAtMs"
+            ],
+            "type": "object"
+          },
+          "AboutRelation": {
+            "description": "How a conversation relates to the inspected node (Story 3.4).",
+            "oneOf": [
+              {
+                "const": "about",
+                "description": "Explicit verified subject of a completed local person message or saved\n`t3_about` frontmatter.",
+                "type": "string"
+              },
+              {
+                "const": "links_here",
+                "description": "Same-drive saved Chat Log with an active outgoing `okf:links_to` edge.",
+                "type": "string"
+              }
+            ]
+          },
+          "AboutRowVm": {
+            "description": "One conversation row returned by `companion.about_node` (Story 3.4).\nEvery text has passed the redactor; `title` never prints in `Debug`.",
+            "properties": {
+              "environmentId": {
+                "type": "string"
+              },
+              "live": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AboutLiveVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "projectId": {
+                "type": "string"
+              },
+              "relation": {
+                "$ref": "#/$defs/AboutRelation"
+              },
+              "savedNodeId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "environmentId",
+              "projectId",
+              "threadId",
+              "title",
+              "relation"
+            ],
+            "type": "object"
+          },
+          "ThreadNeeds": {
+            "description": "What a conversation waiting for the person asks for.",
+            "enum": [
+              "question",
+              "approval"
+            ],
+            "type": "string"
+          },
+          "ThreadState": {
+            "description": "The state a conversation is shown in: the first that holds, in this\norder (CO/AD-7).",
+            "enum": [
+              "archived",
+              "needs_you",
+              "working",
+              "snoozed",
+              "settled",
+              "failed",
+              "idle"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.about_node`'s answer (Story 3.4): bounded join of saved node\nreferences and checked local conversations for keeper's main window alone.",
+        "properties": {
+          "drivesRevision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/AboutRowVm"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rows",
+          "partial",
+          "revision",
+          "drivesRevision"
+        ],
+        "title": "AboutNodeVm",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "saved and checked local conversations about or linking to one graph node, resolved in memory for keeper's main window alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
           "connect"
         ]
       },

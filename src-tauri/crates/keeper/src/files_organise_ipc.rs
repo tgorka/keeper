@@ -138,7 +138,7 @@ pub async fn files_upload_run(
     let ran = with_domain(domain, move |files, writes| {
         let _runs = runs;
         let plan = files.upload_plan(writes, &drive, &folder, &sources)?;
-        files.upload_run(
+        let ran = files.upload_run(
             plan,
             collide,
             &mut |step| {
@@ -146,7 +146,9 @@ pub async fn files_upload_run(
                 let _ = on_progress.send(Relayed::Here(step));
             },
             &|| cancelled().contains(&run_id),
-        )
+        )?;
+        crate::picked_ipc::uploaded(files, &sources, &ran);
+        Ok(ran)
     })
     .await;
     cancelled().remove(&id);

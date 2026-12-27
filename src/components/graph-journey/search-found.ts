@@ -38,30 +38,6 @@ export interface FoundIn {
   count: number;
 }
 
-/**
- * Where most of `hits` are, for the bank: the collections that hold them, fullest first. Nothing
- * when they are all in one, or in none. The stone the person is on stands on the other bank already
- * (`here`), and the root holds everything: neither is offered.
- */
-export function foundIn(
-  hits: readonly SearchHit[],
-  here: string,
-  isRoot: (id: string) => boolean,
-): FoundIn[] {
-  const held = new Map<string, FoundIn>();
-  for (const { placed } of hits) {
-    const node = placed?.collection;
-    if (node == null) continue;
-    const one = held.get(node.id) ?? { node, count: 0 };
-    one.count += 1;
-    held.set(node.id, one);
-  }
-  if (held.size < 2) return [];
-  return [...held.values()]
-    .filter(({ node }) => node.id !== here && !isRoot(node.id))
-    .sort((a, b) => b.count - a.count);
-}
-
 export const hitTitle = (hit: SearchHit) => hit.title.map((part) => part.text).join("");
 
 /** The words that name an answer: quoted, or what a query asks. */

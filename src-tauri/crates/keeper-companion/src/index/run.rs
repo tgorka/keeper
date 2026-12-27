@@ -168,15 +168,34 @@ impl Follow {
             Err(then) => return then,
         };
         let now_ms = companion.now_ms();
-        let switched_env = companion.listing(|listing| {
+        let (switched_env, listed_env, live_freshness) = companion.listing(|listing| {
             let switched = !listing.environment().is_empty()
                 && listing.environment() != snapshot.environment_id;
             listing.replace(snapshot, now_ms);
             companion.index().renew();
-            switched
+            let env = listing.environment().to_owned();
+            let freshness = if switched {
+                std::collections::HashMap::new()
+            } else {
+                listing
+                    .threads()
+                    .filter(|row| row.subagent_of.is_none())
+                    .map(|row| {
+                        (
+                            row.id.clone(),
+                            crate::neighbours::SubjectThreadFreshness::from_record(row, false),
+                        )
+                    })
+                    .collect()
+            };
+            (switched, env, freshness)
         });
         if switched_env {
             companion.bump_connection_generation();
+        } else {
+            companion
+                .neighbours()
+                .reconcile_listing(&listed_env, &live_freshness);
         }
         if !self.stop.told() && companion.switched_on() {
             if asks {
@@ -497,6 +516,7 @@ async fn archived_now(companion: &Companion, id: &str) -> Option<ThreadRecord> {
             };
             tracing::info!(?reason, "companion: the archive could not be read");
             companion.index().archive_behind();
+            companion.neighbours().invalidate_archived();
             None
         }
     }

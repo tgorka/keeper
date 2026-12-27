@@ -11,7 +11,7 @@
  * machine's conversation uses only its project's sessions and people.
  */
 import { useEffect, useMemo, useState } from "react";
-import type { PlaceLink, PlaceVm } from "@/components/graph-journey/places/contract";
+import type { PlaceLink, PlaceNodeRef, PlaceVm } from "@/components/graph-journey/places/contract";
 import { asOf, titleOf } from "@/lib/companion-rows";
 import { logFailure } from "@/lib/failure";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
@@ -34,11 +34,15 @@ import {
   type CompanionNeighboursVm,
   canonicalGitHubPullUrl,
   isNeighboursEligible,
+  matchConversationRow,
   pullLinkId,
   requestPullConfirm,
   useConversationNeighbours,
   useNeighboursEnvVersion,
 } from "./conversation-neighbours";
+
+export { matchConversationRow };
+
 import { publishPlace } from "./published";
 import { CONVERSATION_PLACE_ID } from "./requested-place";
 import { sessionLink } from "./session-link";
@@ -98,6 +102,16 @@ function parseNodeTarget(link: string): { domain: string; nodeId: string } | nul
   return { domain: parsed.domain, nodeId: parsed.node };
 }
 
+function buildNodeRef(
+  server: string | undefined,
+  domain: string,
+  nodeId: string,
+  title: string,
+): PlaceNodeRef | undefined {
+  if (server === undefined || domain.trim() === "" || nodeId.trim() === "") return undefined;
+  return { server, domain, nodeId, title };
+}
+
 /**
  * Derive an order-independent, collision-safe link ID from `(baseId, server)`. When only one
  * distinct target uses `baseId`, it keeps the bare `baseId`; when multiple targets share `baseId`
@@ -123,36 +137,6 @@ function remoteFreshnessNote(
     return `Last heard from this machine (${formatted}); links may be out of date.`;
   }
   return REMOTE_STALE_NOTE;
-}
-
-/**
- * Find the unambiguous conversation row matching `(threadId, environmentId)` across `active` and
- * `other`. When `environmentId` is `null`, accepts only a proven local row (`machine.here === true`),
- * never a remote row of the same id. Returns `null` when multiple distinct rows match.
- */
-export function matchConversationRow(
-  threadId: string | null,
-  environmentId: string | null,
-  activeRows: readonly ThreadRowVm[] | undefined,
-  otherRows: readonly ThreadRowVm[] | undefined,
-): ThreadRowVm | null {
-  if (threadId === null || threadId === "") return null;
-  if (environmentId !== null && environmentId === "") return null;
-  const matches = new Map<string, ThreadRowVm>();
-  for (const rows of [activeRows, otherRows]) {
-    if (rows === undefined) continue;
-    for (const one of rows) {
-      if (one.id !== threadId) continue;
-      const ok =
-        environmentId !== null
-          ? one.machine.environmentId === environmentId
-          : one.machine.here === true;
-      if (!ok) continue;
-      const key = `${one.machine.environmentId}\0${one.id}`;
-      if (!matches.has(key)) matches.set(key, one);
-    }
-  }
-  return matches.size === 1 ? (matches.values().next().value ?? null) : null;
 }
 
 /**
@@ -187,6 +171,8 @@ export function neighboursOf(
 
     if (saved?.kind === "node") {
       const server = normServer(saved.server);
+      const title = safeTitle(saved.title.trim() || titleOf(row));
+      const nodeRef = buildNodeRef(server, saved.domain, saved.nodeId, title);
       addEntry({
         key: `saved\0${server ?? ""}\0${saved.domain}\0${saved.nodeId}`,
         baseId: "saved",
@@ -194,31 +180,41 @@ export function neighboursOf(
         link: {
           id: "saved",
           verb: "Saved in",
-          title: safeTitle(saved.title.trim() || titleOf(row)),
+          title,
           icon: "file",
           drive: server !== undefined ? { domain: saved.domain, server } : { domain: saved.domain },
           target: { to: "node", link: saved.link },
+          ...(nodeRef !== undefined ? { nodeRef } : {}),
         },
       });
     }
     for (const one of session?.sessions ?? []) {
       const link = sessionLink(one);
       const server = normServer(one.server);
+      const title = safeTitle(link.title);
+      const parsed = parseNodeTarget(one.stone);
+      const nodeRef =
+        parsed !== null ? buildNodeRef(server, parsed.domain, parsed.nodeId, title) : undefined;
       addEntry({
         key: `session\0${server ?? ""}\0${one.domain}\0${one.node}\0${link.id}`,
         baseId: link.id,
         server,
         link: {
           ...link,
-          title: safeTitle(link.title),
+          title,
           detail: link.detail && plain(link.detail),
           drive: server !== undefined ? { domain: one.domain, server } : link.drive,
+          ...(nodeRef !== undefined ? { nodeRef } : {}),
         },
       });
     }
     for (const person of session?.people ?? []) {
       if (person.state !== "here" || person.link === null) continue;
       const server = normServer(person.session.server);
+      const title = safeTitle(person.name);
+      const parsed = parseNodeTarget(person.link);
+      const nodeRef =
+        parsed !== null ? buildNodeRef(server, parsed.domain, parsed.nodeId, title) : undefined;
       const baseId = `person:${person.link}`;
       addEntry({
         key: `person\0${server ?? ""}\0${person.session.domain}\0${person.link}`,
@@ -227,13 +223,14 @@ export function neighboursOf(
         link: {
           id: baseId,
           verb: "Person",
-          title: safeTitle(person.name),
+          title,
           icon: "person",
           drive:
             server !== undefined
               ? { domain: person.session.domain, server }
               : { domain: person.session.domain },
           target: { to: "node", link: person.link },
+          ...(nodeRef !== undefined ? { nodeRef } : {}),
         },
       });
     }
@@ -492,14 +489,17 @@ export function neighboursOf(
       node.server !== undefined
         ? { domain: node.domain, server: node.server }
         : { domain: node.domain };
+    const title = safeTitle(node.title);
+    const nodeRef = buildNodeRef(node.server, node.domain, node.nodeId, title);
     return {
       id: deterministicId(node.baseId, node.server, baseIdCounts),
       verb: node.verb,
-      title: safeTitle(node.title),
+      title,
       ...(detail !== null ? { detail } : {}),
       icon: node.icon,
       drive,
       target: { to: "node", link: node.link },
+      ...(nodeRef !== undefined ? { nodeRef } : {}),
     };
   };
 
@@ -683,8 +683,18 @@ export function ConversationPlace() {
   const { found } = useSessionsRead(read, access);
   const session = project === null ? undefined : found?.of[project];
 
-  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row });
-  const neighbours = useConversationNeighbours({ row, seen, vm, opening, on, status });
+  const listingLive =
+    active?.live === true && (row === null || active.rows.includes(row) || other?.live === true);
+  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row, listingLive });
+  const neighbours = useConversationNeighbours({
+    row,
+    seen,
+    vm,
+    opening,
+    on,
+    status,
+    listingLive,
+  });
 
   const links = useMemo(
     () =>

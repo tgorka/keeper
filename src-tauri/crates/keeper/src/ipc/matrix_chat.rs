@@ -966,7 +966,10 @@ pub async fn send_attachment_path(
             ),
         )
         .await
-        .map_err(to_ipc_error)
+        .map_err(to_ipc_error)?;
+    // The send queue has its bytes, or the held copy an Undo gives back.
+    crate::picked_ipc::let_go(path);
+    Ok(())
 }
 
 /// Send a path-less pasted clipboard image through the single dispatch gate (FR-13,
