@@ -496,12 +496,18 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), FilesError> {
     Ok(())
 }
 
-/// Fsync `dir` when it exists; `Ok(())` if `dir` does not exist.
-fn sync_dir_if_exists(dir: &Path) -> Result<(), FilesError> {
-    if !dir.is_dir() {
-        return Ok(());
+/// Fsync `dir` when it exists; `Ok(())` only if `dir` does not exist (`NotFound`).
+/// Propagates permission or other metadata I/O errors instead of treating them as absence.
+pub(crate) fn sync_dir_if_exists(dir: &Path) -> Result<(), FilesError> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => sync_dir(dir),
+        Ok(_) => Err(FilesError::Storage(format!(
+            "sync dir: {} is not a directory",
+            dir.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(FilesError::storage("sync dir", &error)),
     }
-    sync_dir(dir)
 }
 
 /// Delete leftover staging/handoff files beside `layout.queue_file` for a confirmed single-domain
@@ -3231,5 +3237,39 @@ mod reach_tests {
         assert!(Reach::of(&["*.md".to_owned()], None).everywhere);
         assert!(Reach::of(&["**/*.md".to_owned()], None).everywhere);
         assert!(!Reach::of(&["**/a.md".to_owned()], None).everywhere);
+    }
+
+    /// Soon #1 (re-check #7): `sync_dir_if_exists` returns `Ok(())` only for `NotFound`, and
+    /// propagates permission/non-directory metadata errors instead of silently treating them as
+    /// absence.
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_if_exists_propagates_non_not_found_metadata_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let missing = dir.path().join("does-not-exist");
+        assert!(sync_dir_if_exists(&missing).is_ok());
+
+        let regular = dir.path().join("not-a-dir");
+        std::fs::write(&regular, b"file").expect("write file");
+        assert!(
+            sync_dir_if_exists(&regular).is_err(),
+            "regular file must fail sync_dir_if_exists"
+        );
+
+        let restricted = dir.path().join("restricted");
+        let child = restricted.join("live-drafts");
+        std::fs::create_dir_all(&child).expect("mkdir child");
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let denied = sync_dir_if_exists(&child);
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        assert!(
+            denied.is_err(),
+            "PermissionDenied from metadata(dir) must propagate instead of returning Ok(())"
+        );
+        assert!(sync_dir_if_exists(&child).is_ok());
     }
 }

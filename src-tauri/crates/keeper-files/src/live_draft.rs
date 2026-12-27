@@ -680,50 +680,49 @@ impl LiveDrafts {
         };
         let domain = membership.domain();
         let current = membership.departures();
-        let mut found: Vec<(OwnedDraft, LiveDraft)> = self
-            .candidates(entry_id, actor)
+        let candidates = self.candidates(entry_id, actor);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        // Acquire `files-queue.json.lock` ONCE up front whenever any candidate is unstamped so
+        // lock order stays strictly `files-queue.json.lock -> per-draft .json.lock` across ALL
+        // candidates (never acquiring `files-queue.json.lock` while holding an earlier draft lock).
+        let has_unstamped = candidates
+            .iter()
+            .any(|path| read(path).is_some_and(|d| d.domain.is_none() && !d.ambiguous_owner));
+        let _queue_lock = if has_unstamped {
+            let Ok(lock) = crate::queue::lock_queue_file(&self.queue_file()) else {
+                return Vec::new();
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        let mut shared: Option<bool> = None;
+        let mut found: Vec<(OwnedDraft, LiveDraft)> = candidates
             .into_iter()
             .filter_map(|path| {
-                let peek = read(&path)?;
-                if peek.ambiguous_owner {
+                let owned = self.try_claim(&path)?;
+                let draft = read(owned.path())?;
+                if draft.domain.is_none() && _queue_lock.is_none() {
+                    // Never acquire `files-queue.json.lock` while earlier `OwnedDraft` locks may
+                    // already be held.
                     return None;
                 }
-                if peek.domain.is_none() {
-                    // Lock order: `files-queue.json.lock` -> per-draft `.json.lock`.
-                    let _queue_lock = crate::queue::lock_queue_file(&self.queue_file()).ok()?;
-                    let owned = self.try_claim(&path)?;
-                    let fresh = read(owned.path())?;
-                    let is_shared = fresh.domain.is_none() && self.is_shared();
-                    if !self.draft_owned_by_us(&fresh, domain, is_shared) {
-                        return None;
-                    }
-                    if fresh.is_stale(current) {
-                        owned.remove();
-                        return None;
-                    }
-                    (fresh.entry_id == entry_id
-                        && fresh.actor == actor
-                        && fresh.belongs_to(current))
-                    .then_some((owned, fresh))
+                let is_shared = if draft.domain.is_none() {
+                    *shared.get_or_insert_with(|| self.is_shared())
                 } else {
-                    let owned = self.try_claim(&path)?;
-                    let draft = read(owned.path())?;
-                    if draft.domain.is_none() {
-                        drop(owned);
-                        return None;
-                    }
-                    if !self.draft_owned_by_us(&draft, domain, false) {
-                        return None;
-                    }
-                    if draft.is_stale(current) {
-                        owned.remove();
-                        return None;
-                    }
-                    (draft.entry_id == entry_id
-                        && draft.actor == actor
-                        && draft.belongs_to(current))
-                    .then_some((owned, draft))
+                    false
+                };
+                if !self.draft_owned_by_us(&draft, domain, is_shared) {
+                    return None;
                 }
+                if draft.is_stale(current) {
+                    owned.remove();
+                    return None;
+                }
+                (draft.entry_id == entry_id && draft.actor == actor && draft.belongs_to(current))
+                    .then_some((owned, draft))
             })
             .collect();
         if found.len() > 1 {
@@ -1210,6 +1209,14 @@ fn first_request(copy: &str) -> String {
     ulid::Ulid::from_parts(id.timestamp_ms(), !id.random()).to_string()
 }
 
+struct StagedCopy {
+    path: PathBuf,
+    copy: Pending,
+    original_entry_id: String,
+    words_path: PathBuf,
+    created_words: bool,
+}
+
 impl Files {
     /// Put the words that were set aside beside their files, as the conflict copies of this person:
     /// each once, however often this is begun. The words lie under the copy's own id, and go only
@@ -1217,6 +1224,14 @@ impl Files {
     /// many wait outside the queue, for a file this device does not know yet, a folder whose files
     /// stay here, or a disk. Takes the queue's lock.
     pub(crate) fn place_copies(&self) -> Result<usize, FilesError> {
+        self.place_copies_with_hooks(|_| {}, || {})
+    }
+
+    fn place_copies_with_hooks(
+        &self,
+        mut before_phase1_remove: impl FnMut(&Path),
+        before_phase2: impl FnOnce(),
+    ) -> Result<usize, FilesError> {
         let drafts = LiveDrafts::of(self);
         let domain = self.membership.domain();
         let current = self.membership.departures();
@@ -1229,12 +1244,38 @@ impl Files {
             let Some(draft) = read(&path) else {
                 continue;
             };
+            let stem = path.file_stem().and_then(|stem| stem.to_str());
+            let needs_rename = stem.is_none_or(|stem| ulid::Ulid::from_string(stem).is_err());
+            if needs_rename && draft.domain.is_none() {
+                // Keep classification + rename atomic under `files-queue.json.lock` so a
+                // concurrently quarantined unstamped `.copy` is never renamed.
+                let Ok(_lock) = crate::queue::lock_queue_file(&drafts.queue_file()) else {
+                    continue;
+                };
+                let Some(fresh) = read(&path) else {
+                    continue;
+                };
+                let is_shared = fresh.domain.is_none() && drafts.is_shared();
+                if !drafts.draft_owned_by_us(&fresh, domain, is_shared) {
+                    continue;
+                }
+                if fresh.is_stale(current) {
+                    LiveDrafts::remove(&path.with_extension(WORDS));
+                    LiveDrafts::remove(&path);
+                    continue;
+                }
+                if !fresh.belongs_to(current) {
+                    continue;
+                }
+                path = drafts.set_aside_path(&path, &fresh)?;
+                aside.push(path);
+                continue;
+            }
             let Some(draft) = drafts.inspect_and_prune_stale(&path, domain, current, true, draft)
             else {
                 continue;
             };
-            let stem = path.file_stem().and_then(|stem| stem.to_str());
-            if stem.is_none_or(|stem| ulid::Ulid::from_string(stem).is_err()) {
+            if needs_rename {
                 // Under a name that is no copy's: it gets its own.
                 path = drafts.set_aside_path(&path, &draft)?;
             }
@@ -1247,7 +1288,7 @@ impl Files {
         // Phase 1 (outside `files-queue.json.lock`): prepare copies and write `.words` files so
         // the cross-process lifecycle lock is never held across SQLite reads or `sync_all`.
         let mut seen_queue = self.queue.load()?;
-        let mut staged: Vec<(PathBuf, Pending)> = Vec::new();
+        let mut staged: Vec<StagedCopy> = Vec::new();
         let mut waiting = 0;
         for path in &aside {
             let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -1257,15 +1298,27 @@ impl Files {
                 continue;
             }
             if self.entry(id)?.is_some() {
-                // The draft last: killed between the two, it is found here once more.
-                LiveDrafts::remove(&path.with_extension(WORDS));
-                LiveDrafts::remove(path);
+                // Revalidate ownership, quarantine, and membership under `files-queue.json.lock`
+                // before destructively removing the `.copy` and its `.words`.
+                before_phase1_remove(path);
+                let _lock = crate::queue::lock_queue_file(&drafts.queue_file())?;
+                if matches!(self.membership.is_held(), Ok(true))
+                    && read(path).is_some_and(|fresh| {
+                        let is_shared = fresh.domain.is_none() && drafts.is_shared();
+                        drafts.draft_owned_by_us(&fresh, domain, is_shared)
+                            && fresh.actor == self.source.actor
+                            && fresh.belongs_to(current)
+                    })
+                {
+                    LiveDrafts::remove(&path.with_extension(WORDS));
+                    LiveDrafts::remove(path);
+                }
                 continue;
             }
             match self.copy_of(&drafts, path, id, &seen_queue, false) {
-                Ok(Some(copy)) => {
-                    seen_queue.push(copy.clone());
-                    staged.push((path.clone(), copy));
+                Ok(Some(item)) => {
+                    seen_queue.push(item.copy.clone());
+                    staged.push(item);
                 }
                 Ok(None) => waiting += 1,
                 Err(error) => {
@@ -1277,30 +1330,63 @@ impl Files {
         if staged.is_empty() {
             return Ok(waiting);
         }
-        // Phase 2 (inside `files-queue.json.lock`): re-read the queue, deduplicate by entry id,
-        // resolve any rare name collision from a concurrent process, and publish once.
+        before_phase2();
+        // Phase 2 (inside `files-queue.json.lock`): re-read the queue, revalidate EVERY staged
+        // `.copy` under the lock (membership, ownership, quarantine, content identity), resolve
+        // any name collision from a concurrent process, and publish once.
         self.queue.mutate(|queue| {
+            let raw_queue = self.queue.load_raw().unwrap_or_default();
+            let cleanup_unused_words = |words_path: &Path, created_words: bool, queue: &[Pending]| {
+                if !created_words {
+                    return;
+                }
+                let referenced_in_mine = queue.iter().any(|one| {
+                    matches!(&one.body, Some(PendingBody::Source(p)) if p == words_path)
+                });
+                let referenced_in_raw = raw_queue.iter().any(|one| {
+                    matches!(&one.body, Some(PendingBody::Source(p)) if p == words_path)
+                });
+                if !referenced_in_mine && !referenced_in_raw {
+                    LiveDrafts::remove(words_path);
+                }
+            };
             let before = queue.len();
-            for (path, mut copy) in staged {
-                if queue.iter().any(|one| one.entry_id() == copy.entry_id()) {
+            for mut item in staged {
+                if queue.iter().any(|one| one.entry_id() == item.copy.entry_id()) {
                     continue;
                 }
-                if name_taken_in(&copy, queue) {
-                    let id = copy.entry_id().to_owned();
-                    match self.copy_of(&drafts, &path, &id, queue, true) {
-                        Ok(Some(renamed)) => copy = renamed,
+                let valid = read(&item.path).is_some_and(|fresh| {
+                    let is_shared = fresh.domain.is_none() && drafts.is_shared();
+                    drafts.draft_owned_by_us(&fresh, domain, is_shared)
+                        && fresh.actor == self.source.actor
+                        && fresh.belongs_to(current)
+                        && fresh.entry_id == item.original_entry_id
+                        && fresh.text.len() as u64 == item.copy.size
+                        && crate::live_editor::sha256_content_id(&fresh.text)
+                            == item.copy.content_id
+                });
+                if !valid {
+                    cleanup_unused_words(&item.words_path, item.created_words, queue);
+                    continue;
+                }
+                if name_taken_in(&item.copy, queue) {
+                    let id = item.copy.entry_id().to_owned();
+                    match self.copy_of(&drafts, &item.path, &id, queue, true) {
+                        Ok(Some(renamed)) => item = renamed,
                         Ok(None) => {
+                            cleanup_unused_words(&item.words_path, item.created_words, queue);
                             waiting += 1;
                             continue;
                         }
                         Err(error) => {
                             tracing::warn!(%error, "files: the words of a live draft were not put beside its file");
+                            cleanup_unused_words(&item.words_path, item.created_words, queue);
                             waiting += 1;
                             continue;
                         }
                     }
                 }
-                queue.push(copy);
+                queue.push(item.copy);
             }
             // Once, however many there are.
             Ok((queue.len() > before, waiting))
@@ -1315,7 +1401,7 @@ impl Files {
         id: &str,
         queue: &[Pending],
         queue_locked: bool,
-    ) -> Result<Option<Pending>, FilesError> {
+    ) -> Result<Option<StagedCopy>, FilesError> {
         let domain = self.membership.domain();
         let current = self.membership.departures();
         let Some(draft) = read(path).and_then(|draft| {
@@ -1382,9 +1468,16 @@ impl Files {
             return Ok(None);
         }
         let words = path.with_extension(WORDS);
+        let created_words = !words.exists();
         drafts.write_words(&words, draft.text.as_bytes())?;
-        copy.body = Some(PendingBody::Source(words));
-        Ok(Some(copy))
+        copy.body = Some(PendingBody::Source(words.clone()));
+        Ok(Some(StagedCopy {
+            path: path.to_path_buf(),
+            copy,
+            original_entry_id: draft.entry_id,
+            words_path: words,
+            created_words,
+        }))
     }
 }
 
@@ -2964,5 +3057,242 @@ mod tests {
             assert!(json_path.exists());
             assert!(read(&json_path).expect("read json").ambiguous_owner);
         }
+    }
+
+    /// Blocker 2 (re-check #7): If Beta gains evidence for an unstamped `.copy` and completes
+    /// `fence_left()` between Phase 1 staging and Phase 2 `Queue::mutate` publication (or right
+    /// before destructive removal when `self.entry(id)?.is_some()`), Alpha MUST revalidate under
+    /// `files-queue.json.lock`, preserve the quarantined `.copy`, clean up unused staged `.words`,
+    /// and NEVER publish a put into `files-queue.json`.
+    #[test]
+    fn concurrent_fence_left_prevents_conflict_copy_publication_and_destructive_removal() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        // Interleaving A: Phase 1 stages `.copy` + `.words`, pauses before Phase 2 `Queue::mutate`
+        // while Beta gains evidence and runs `fence_left()` (quarantining `.copy`).
+        {
+            let dir = tempfile::tempdir().expect("dir a");
+            let state = dir.path().join("state");
+            let layout = Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let orig_id = server.create_file(
+                "owner",
+                &root,
+                "page.md",
+                &format!("sha256:{}", "1".repeat(64)),
+                4,
+            );
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let alpha_store =
+                Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+            let beta_store =
+                Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+            alpha_store.pin("notes", &orig_id, 1).expect("alpha pin");
+
+            let drafts_dir = layout.live_drafts_dir();
+            std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+            let mut copy_draft = draft(&orig_id);
+            copy_draft.domain = None;
+            copy_draft.membership = None;
+            let ulid_name = copy_id(&copy_draft);
+            let copy_path = drafts_dir.join(format!("{ulid_name}.{ASIDE}"));
+            let words_path = copy_path.with_extension(WORDS);
+            std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
+                .expect("write copy");
+            assert!(!words_path.exists());
+
+            let waiting = files
+                .place_copies_with_hooks(
+                    |_| {},
+                    || {
+                        // Phase 1 just staged `.words` and released `files-queue.json.lock`.
+                        assert!(words_path.is_file(), "phase 1 staged .words");
+                        beta_store
+                            .pin("notes", &orig_id, 1)
+                            .expect("beta gains evidence");
+                        crate::local::fence_left(&layout, at, "beta").expect("beta fence");
+                    },
+                )
+                .expect("place_copies completes cleanly");
+            assert_eq!(waiting, 0);
+            assert!(
+                copy_path.is_file(),
+                "quarantined .copy must remain preserved on disk"
+            );
+            assert!(
+                read(&copy_path).expect("read copy").ambiguous_owner,
+                ".copy must remain marked ambiguous_owner = true"
+            );
+            assert!(
+                !words_path.exists(),
+                "unused staged .words must be cleaned up when Phase 2 skips publication"
+            );
+            let raw_queue = crate::queue::Queue::new(layout.queue_file.clone())
+                .load_raw()
+                .expect("raw queue");
+            assert!(
+                raw_queue.is_empty(),
+                "no put may be published into files-queue.json for a quarantined .copy"
+            );
+        }
+
+        // Interleaving B: `self.entry(id)?.is_some()` branch in Phase 1 pauses before destructive
+        // removal while Beta gains evidence and runs `fence_left()`, quarantining the `.copy`.
+        {
+            let dir = tempfile::tempdir().expect("dir b");
+            let state = dir.path().join("state");
+            let layout = Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let landed_copy_id = server.create_file(
+                "owner",
+                &root,
+                "page (conflict).md",
+                &format!("sha256:{}", "2".repeat(64)),
+                4,
+            );
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let alpha_store =
+                Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+            let beta_store =
+                Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+            alpha_store
+                .pin("notes", "e-orig-landed", 1)
+                .expect("alpha pin");
+
+            let drafts_dir = layout.live_drafts_dir();
+            std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+            let mut copy_draft = draft("e-orig-landed");
+            copy_draft.domain = None;
+            copy_draft.membership = None;
+            // Name the `.copy` with the already-landed ULID entry id so Phase 1 hits the
+            // `self.entry(id)?.is_some()` destructive-removal branch!
+            let copy_path = drafts_dir.join(format!("{landed_copy_id}.{ASIDE}"));
+            let words_path = copy_path.with_extension(WORDS);
+            std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
+                .expect("write copy");
+            std::fs::write(&words_path, b"existing words").expect("write words");
+
+            let mut hooked = false;
+            files
+                .place_copies_with_hooks(
+                    |_| {
+                        hooked = true;
+                        beta_store
+                            .pin("notes", "e-orig-landed", 1)
+                            .expect("beta gains evidence");
+                        crate::local::fence_left(&layout, at, "beta").expect("beta fence");
+                    },
+                    || {},
+                )
+                .expect("place_copies completes");
+            assert!(hooked, "must enter phase 1 destructive-removal guard");
+            assert!(
+                copy_path.is_file(),
+                "quarantined .copy must NOT be deleted by phase 1 cleanup"
+            );
+            assert!(read(&copy_path).expect("read copy").ambiguous_owner);
+            assert!(
+                words_path.is_file(),
+                "quarantined .copy's .words must stay intact when removal is aborted"
+            );
+        }
+    }
+
+    /// Soon #2 (re-check #7): `of_actor_claimed()` with mixed stamped + unstamped candidates
+    /// acquires `files-queue.json.lock` ONCE up front before claiming any per-draft `.json.lock`,
+    /// preserving strict `files-queue.json.lock -> draft.lock` order without deadlock.
+    #[test]
+    fn of_actor_claimed_mixed_stamped_and_unstamped_preserves_lock_order() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+        let alpha_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+        let beta_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+        alpha_store.pin("main", "e-mixed", 1).expect("alpha pin");
+
+        let alpha_drafts = LiveDrafts::new(
+            &layout,
+            &alpha_store,
+            Membership::now(&alpha_store).expect("alpha m"),
+        );
+        // Candidate 1: stamped modern draft under session ULID filename.
+        let stamped_place = alpha_drafts.claim_new_place("e-mixed").expect("claim");
+        alpha_drafts
+            .save(&stamped_place, &draft("e-mixed"))
+            .expect("save stamped");
+        drop(stamped_place);
+        // Candidate 2: legacy unstamped draft under hash-only filename.
+        let legacy_path = layout
+            .live_drafts_dir()
+            .join(format!("{:x}.json", Sha256::digest(b"e-mixed")));
+        let mut unstamped = draft("e-mixed");
+        unstamped.domain = None;
+        unstamped.membership = None;
+        std::fs::write(&legacy_path, serde_json::to_vec(&unstamped).expect("json"))
+            .expect("write legacy");
+
+        // Concurrently run `fence_left("beta")` while claiming both candidates.
+        beta_store.pin("main", "e-mixed", 1).expect("beta pin");
+        std::thread::scope(|scope| {
+            let fencer = scope.spawn(|| {
+                crate::local::fence_left(&layout, at, "beta").expect("beta fence");
+            });
+            let claimed = alpha_drafts.of_actor_claimed("e-mixed", "ana");
+            fencer.join().expect("fencer");
+            // Stamped draft belongs strictly to Alpha; legacy unstamped is either claimed before
+            // Beta's fence or skipped as ambiguous afterwards — never deadlocked!
+            assert!(
+                claimed
+                    .iter()
+                    .any(|(_, d)| d.domain.as_deref() == Some("alpha")),
+                "stamped draft must be claimed cleanly"
+            );
+            drop(claimed);
+        });
+        assert!(read(&legacy_path).expect("read legacy").ambiguous_owner);
     }
 }

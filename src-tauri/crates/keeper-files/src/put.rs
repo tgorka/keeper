@@ -1016,6 +1016,33 @@ impl Files {
         }
     }
 
+    /// Verify `self.membership` is still held at its original generation. If the domain departed
+    /// (`Ok(false)`), clean up both `handoff` and `req_lock` and fail closed; if the membership
+    /// check itself fails transiently (`Err`), fail closed without deleting `handoff`.
+    fn ensure_still_held(
+        &self,
+        handoff: &Path,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<crate::queue::RequestLock, FilesError> {
+        match self.membership.is_held() {
+            Ok(true) => Ok(req_lock),
+            Ok(false) => {
+                let _ = crate::queue::Queue::release_handoff(handoff);
+                req_lock.remove();
+                Err(FilesError::Storage("the domain was left".into()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Clean up both `handoff` and `req_lock` when the domain has confirmed departure.
+    fn cleanup_if_departed(&self, handoff: &Path, req_lock: crate::queue::RequestLock) {
+        if matches!(self.membership.is_held(), Ok(false)) {
+            let _ = crate::queue::Queue::release_handoff(handoff);
+            req_lock.remove();
+        }
+    }
+
     /// Upload what `pending` still owes the store, send its command and
     /// read its receipt; settle the queue by the answer. `unmarked`: its
     /// file's mark was seen to be off just now. A conflict with what it `relies`
@@ -1044,7 +1071,7 @@ impl Files {
         for _ in 0..COPY_ATTEMPTS {
             // Serialize staging, handoff recovery, and destructive settlement per request across
             // processes, and revalidate the live queue entry before touching its handoff or state.
-            let req_lock = self.queue.lock_request(&pending.request_id)?;
+            let mut req_lock = self.queue.lock_request(&pending.request_id)?;
             match self.queue.find_current(&pending.request_id)? {
                 None => {
                     req_lock.remove();
@@ -1068,27 +1095,27 @@ impl Files {
             if matches!(pending.body, Some(PendingBody::Source(_))) {
                 if self.transfer.is_some() {
                     match self.recover_staged(&mut pending) {
-                        Ok(Recovered::Done) => {}
-                        Ok(Recovered::Unreached) => return Ok(report),
+                        Ok(Recovered::Done) => {
+                            req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                        }
+                        Ok(Recovered::Unreached) => {
+                            let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                            return Ok(report);
+                        }
                         Ok(Recovered::Held) => {
-                            if matches!(self.membership.is_held(), Ok(false)) {
-                                let _ = crate::queue::Queue::release_handoff(&handoff);
-                                req_lock.remove();
-                            }
+                            self.cleanup_if_departed(&handoff, req_lock);
                             report.held = true;
                             return Ok(report);
                         }
                         Err(error) => {
-                            if matches!(self.membership.is_held(), Ok(false)) {
-                                let _ = crate::queue::Queue::release_handoff(&handoff);
-                                req_lock.remove();
-                            }
+                            self.cleanup_if_departed(&handoff, req_lock);
                             return Err(error);
                         }
                     }
                 } else if !matches!(handoff.try_exists(), Ok(false)) {
                     // Offline while a handoff file exists (or cannot be confirmed absent): wait
                     // for online recovery rather than converting or dropping staged bytes.
+                    let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
                     return Ok(report);
                 }
             }
@@ -1199,6 +1226,7 @@ impl Files {
                     }
                     Err(error) => return Err(FilesError::storage("put", &error)),
                 }
+                req_lock = self.ensure_still_held(&handoff, req_lock)?;
                 match transfer.stage_put(
                     body,
                     Some(keeper_files_api::names::media_type(pending.place().1)),
@@ -1215,17 +1243,11 @@ impl Files {
                                     report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                                 }
                                 Ok(false) => {
-                                    if matches!(self.membership.is_held(), Ok(false)) {
-                                        let _ = crate::queue::Queue::release_handoff(&handoff);
-                                        req_lock.remove();
-                                    }
+                                    self.cleanup_if_departed(&handoff, req_lock);
                                     report.held = true;
                                 }
                                 Err(error) => {
-                                    if matches!(self.membership.is_held(), Ok(false)) {
-                                        let _ = crate::queue::Queue::release_handoff(&handoff);
-                                        req_lock.remove();
-                                    }
+                                    self.cleanup_if_departed(&handoff, req_lock);
                                     return Err(error);
                                 }
                             }
@@ -1240,29 +1262,19 @@ impl Files {
                             Ok(true) => {}
                             Ok(false) => {
                                 // If the domain departed while `stage_put` was in flight, clean up
-                                // the newly written handoff instead of leaving it orphaned.
-                                if matches!(self.membership.is_held(), Ok(false)) {
-                                    let _ = crate::queue::Queue::release_handoff(&handoff);
-                                    req_lock.remove();
-                                }
+                                // the newly written handoff and lock instead of leaving orphans.
+                                self.cleanup_if_departed(&handoff, req_lock);
                                 report.held = true;
                                 return Ok(report);
                             }
                             Err(error) => {
-                                if matches!(self.membership.is_held(), Ok(false)) {
-                                    let _ = crate::queue::Queue::release_handoff(&handoff);
-                                    req_lock.remove();
-                                }
+                                self.cleanup_if_departed(&handoff, req_lock);
                                 return Err(error);
                             }
                         }
                     }
                     Err(error) => {
-                        if matches!(self.membership.is_held(), Ok(false)) {
-                            let _ = crate::queue::Queue::release_handoff(&handoff);
-                            req_lock.remove();
-                            return Err(FilesError::Storage("the domain was left".into()));
-                        }
+                        let req_lock = self.ensure_still_held(&handoff, req_lock)?;
                         match StoreSays::of(error) {
                             StoreSays::Nothing => return Ok(report),
                             StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
@@ -1295,6 +1307,7 @@ impl Files {
                 let Some(transfer) = &self.transfer else {
                     return Ok(report);
                 };
+                req_lock = self.ensure_still_held(&handoff, req_lock)?;
                 let target = pending.op.upload_target();
                 let content_id = pending.content_id.clone();
                 let size = pending.size;
@@ -1311,15 +1324,24 @@ impl Files {
                 match result {
                     Ok(()) => {
                         pending.body = None;
-                        if !self.queue.settle(&before, Some(&pending))? {
-                            report.held = true;
-                            return Ok(report);
+                        match self.queue.settle(&before, Some(&pending)) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                report.held = true;
+                                return Ok(report);
+                            }
+                            Err(error) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                return Err(error);
+                            }
                         }
                     }
                     Err(error) => {
                         if probe_changed {
-                            let _ = self.queue.settle(&before, Some(&pending))?;
+                            let _ = self.queue.settle(&before, Some(&pending));
                         }
+                        let req_lock = self.ensure_still_held(&handoff, req_lock)?;
                         return match StoreSays::of(error) {
                             StoreSays::Nothing => Ok(report),
                             StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
@@ -1339,7 +1361,12 @@ impl Files {
                 }
             }
             // The upload took its time.
-            self.membership.still()?;
+            req_lock = self.ensure_still_held(&handoff, req_lock)?;
+            if pending.domain.is_none() && self.queue.find_current(&pending.request_id)?.is_none() {
+                req_lock.remove();
+                report.held = true;
+                return Ok(report);
+            }
             match self.send(&pending)? {
                 Sent::Unreached => return Ok(report),
                 Sent::Unseen => {

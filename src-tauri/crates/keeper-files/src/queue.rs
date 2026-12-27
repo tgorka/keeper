@@ -195,6 +195,53 @@ pub(crate) fn try_remove_unused_lock(lock_path: &std::path::Path, guard_path: &s
 /// departure/rejoin purges. The lock file itself is never unlinked so its inode stays stable.
 pub(crate) struct QueueLock(#[allow(dead_code)] Option<std::fs::File>);
 
+#[cfg(test)]
+type FindCurrentHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static FIND_CURRENT_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, FindCurrentHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Test-only one-shot guard firing inside `Queue::find_current()` after the initial unlocked
+/// `load_raw()` observes an unstamped entry and before acquiring `files-queue.json.lock`.
+#[cfg(test)]
+pub(crate) struct FindCurrentHookGuard(PathBuf);
+
+#[cfg(test)]
+impl FindCurrentHookGuard {
+    pub(crate) fn on(queue_file: &std::path::Path, hook: impl FnOnce() + Send + 'static) -> Self {
+        let key = std::fs::canonicalize(queue_file).unwrap_or_else(|_| queue_file.to_path_buf());
+        FIND_CURRENT_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        Self(key)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FindCurrentHookGuard {
+    fn drop(&mut self) {
+        FIND_CURRENT_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn fire_find_current_hook(queue_file: &std::path::Path) {
+    let key = std::fs::canonicalize(queue_file).unwrap_or_else(|_| queue_file.to_path_buf());
+    let hook = FIND_CURRENT_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Exclusive cross-process file lock for serializing staging, handoff recovery, and destructive
 /// settlement of one queued `request_id`. Always acquired OUTSIDE [`QueueLock`].
 pub(crate) struct RequestLock {
@@ -353,10 +400,27 @@ impl Queue {
 
     /// Re-read the live queue entry for `request_id` (filtered by this queue's domain and
     /// membership generation). Used under [`RequestLock`] to revalidate state before staging or
-    /// settlement.
+    /// settlement. Whenever unstamped entries are present, acquires `files-queue.json.lock`,
+    /// rereads from disk, and classifies ownership under that lock.
     pub(crate) fn find_current(&self, request_id: &str) -> Result<Option<Pending>, FilesError> {
+        let list = self.load_with_hook(|| {
+            #[cfg(test)]
+            fire_find_current_hook(&self.file);
+        })?;
+        Ok(list
+            .into_iter()
+            .find(|pending| pending.request_id == request_id))
+    }
+
+    /// Like [`Self::find_current`], when the caller already holds [`QueueLock`]
+    /// (`files-queue.json.lock`).
+    #[allow(dead_code)]
+    pub(crate) fn find_current_locked(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<Pending>, FilesError> {
         Ok(self
-            .load()?
+            .load_locked()?
             .into_iter()
             .find(|pending| pending.request_id == request_id))
     }
@@ -425,25 +489,56 @@ impl Queue {
         }
     }
 
-    /// Every waiting put of this domain and membership generation, oldest first.
-    /// In shared layouts, unstamped (`domain: None`) entries without positive ownership evidence
-    /// for this domain are skipped untouched.
-    pub fn load(&self) -> Result<Vec<Pending>, FilesError> {
-        let all = self.load_raw()?;
+    fn filter_loaded(&self, all: Vec<Pending>) -> Vec<Pending> {
         let Some(membership) = &self.membership else {
-            return Ok(all);
+            return all;
         };
         let current = membership.departures();
-        let has_unstamped = all.iter().any(|pending| pending.domain.is_none());
+        let has_unstamped = all
+            .iter()
+            .any(|pending| pending.domain.is_none() && !pending.ambiguous_owner);
         let is_shared = has_unstamped
             && crate::local::is_shared_layout(&self.layout_for_check(), membership.local());
-        Ok(all
-            .into_iter()
+        all.into_iter()
             .filter(|pending| {
                 self.entry_owned_by(pending, membership.local(), is_shared)
                     && crate::membership_matches(pending.membership, false, current)
             })
-            .collect())
+            .collect()
+    }
+
+    /// Every waiting put of this domain and membership generation, oldest first.
+    /// In shared layouts, unstamped (`domain: None`) entries without positive ownership evidence
+    /// for this domain are skipped untouched. Whenever any unstamped entry requires ownership
+    /// classification, acquires `files-queue.json.lock`, rereads from disk, and classifies
+    /// atomically against concurrent departure fencing.
+    pub fn load(&self) -> Result<Vec<Pending>, FilesError> {
+        self.load_with_hook(|| {})
+    }
+
+    /// Like [`Self::load`], when the caller already holds [`QueueLock`] (`files-queue.json.lock`).
+    pub(crate) fn load_locked(&self) -> Result<Vec<Pending>, FilesError> {
+        let all = self.load_raw()?;
+        Ok(self.filter_loaded(all))
+    }
+
+    fn load_with_hook(
+        &self,
+        before_unstamped_lock: impl FnOnce(),
+    ) -> Result<Vec<Pending>, FilesError> {
+        let all = self.load_raw()?;
+        if self.membership.is_none() {
+            return Ok(all);
+        }
+        let has_unclassified_unstamped = all
+            .iter()
+            .any(|pending| pending.domain.is_none() && !pending.ambiguous_owner);
+        if has_unclassified_unstamped {
+            before_unstamped_lock();
+            let _lock = lock_queue_file(&self.file)?;
+            return self.load_locked();
+        }
+        Ok(self.filter_loaded(all))
     }
 
     /// Purge entries owned by `store.domain()` while the caller already holds [`QueueLock`].
@@ -1119,6 +1214,177 @@ mod tests {
         assert!(
             !queue.request_lock_path(req_id).exists(),
             "settled lock file cleaned up"
+        );
+    }
+
+    /// Blocker 1 (re-check #7): If Alpha begins flushing an unstamped legacy put, reads the queue
+    /// in `find_current()` without holding `files-queue.json.lock`, and Beta gains ownership
+    /// evidence and completes `fence_left()` or `leave()` before Alpha classifies the snapshot,
+    /// Alpha MUST acquire `files-queue.json.lock`, reread from disk, observe
+    /// `ambiguous_owner = true`, and NEVER submit the put to the server.
+    #[test]
+    fn quarantined_legacy_put_cannot_bypass_find_current_or_reach_server() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        for use_full_leave in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let state = dir.path().join("state");
+            let layout = crate::Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = crate::Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            // Initially ONLY Alpha has ownership evidence for `e-race-put`.
+            let alpha_store = Arc::new(
+                crate::local::LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"),
+            );
+            let beta_store = Arc::new(
+                crate::local::LocalStore::open(&layout.local_db, at, "beta").expect("beta store"),
+            );
+            alpha_store
+                .pin("notes", "e-race-put", 1)
+                .expect("alpha pin");
+
+            // Seed an unstamped (`domain: None, membership: None`) body-less put ready to submit.
+            let content_id = format!("sha256:{}", "a".repeat(64));
+            server.add_object(&content_id);
+            let unstamped = Pending {
+                request_id: "req-race-legacy".to_owned(),
+                drive: "notes".to_owned(),
+                op: PendingOp::Create {
+                    entry_id: "e-race-put".to_owned(),
+                    parent_id: root.clone(),
+                    name: "raced.txt".to_owned(),
+                },
+                content_id,
+                size: 4,
+                mtime_ms: None,
+                body: None,
+                conflict_of: None,
+                recreates: false,
+                refused: None,
+                written: false,
+                landed: false,
+                domain: None,
+                membership: None,
+                ambiguous_owner: false,
+            };
+            Queue::new(layout.queue_file.clone())
+                .save(std::slice::from_ref(&unstamped))
+                .expect("seed queue");
+
+            // Pause inside `find_current()` after initial `load_raw()` sees the unstamped entry
+            // and before acquiring `files-queue.json.lock`: Beta gains evidence and departs!
+            let hook_layout = layout.clone();
+            let hook_beta = Arc::clone(&beta_store);
+            let _hook = FindCurrentHookGuard::on(&layout.queue_file, move || {
+                hook_beta
+                    .pin("notes", "e-race-put", 1)
+                    .expect("beta gains evidence");
+                if use_full_leave {
+                    crate::local::leave(&hook_layout, at, "beta").expect("beta leave");
+                } else {
+                    crate::local::fence_left(&hook_layout, at, "beta").expect("beta fence");
+                }
+            });
+
+            let reports = files.flush().expect("flush completes held without sending");
+            assert_eq!(reports.len(), 1);
+            assert!(
+                reports[0].held,
+                "put quarantined during find_current must be held (full_leave={use_full_leave})"
+            );
+            assert!(
+                server
+                    .entries()
+                    .into_iter()
+                    .all(|entry| entry.id != "e-race-put"),
+                "quarantined legacy put must NEVER reach the server (full_leave={use_full_leave})"
+            );
+
+            // Persisted queue entry stays quarantined and Beta's ownership rows are gone.
+            let raw = Queue::new(layout.queue_file.clone())
+                .load_raw()
+                .expect("load_raw");
+            assert_eq!(raw.len(), 1);
+            assert!(raw[0].ambiguous_owner, "queue entry stays quarantined");
+            assert!(beta_store.pins("notes").expect("beta pins").is_empty());
+
+            // Request lock cleaned up; `load_with_hook` and `find_current_locked` under held lock
+            // also observe the quarantine without deadlocking.
+            let alpha_q = Queue::new(layout.queue_file.clone())
+                .of(crate::Membership::now(&alpha_store).expect("alpha m"));
+            assert!(
+                !alpha_q.request_lock_path("req-race-legacy").exists(),
+                "held request lock must be cleaned up"
+            );
+            let _held = lock_queue_file(&layout.queue_file).expect("hold queue lock");
+            assert!(
+                alpha_q
+                    .find_current_locked("req-race-legacy")
+                    .expect("find_current_locked")
+                    .is_none(),
+                "find_current_locked under held queue lock skips quarantined entry"
+            );
+            drop(_held);
+        }
+
+        // Also verify `load_with_hook` itself re-reads under `files-queue.json.lock` when a
+        // concurrent `fence_left()` quarantines an unstamped entry mid-load.
+        let dir = tempfile::tempdir().expect("dir load");
+        let state = dir.path().join("state");
+        let layout = crate::Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+        let alpha_store = Arc::new(
+            crate::local::LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"),
+        );
+        let beta_store = Arc::new(
+            crate::local::LocalStore::open(&layout.local_db, at, "beta").expect("beta store"),
+        );
+        alpha_store
+            .pin("notes", "e-load-race", 1)
+            .expect("alpha pin");
+        let unstamped = pending("req-load-race", "load.txt");
+        let mut unstamped = unstamped;
+        if let PendingOp::Create { entry_id, .. } = &mut unstamped.op {
+            *entry_id = "e-load-race".to_owned();
+        }
+        unstamped.drive = "notes".to_owned();
+        Queue::new(layout.queue_file.clone())
+            .save(std::slice::from_ref(&unstamped))
+            .expect("seed");
+        let alpha_q = Queue::new(layout.queue_file.clone())
+            .of(crate::Membership::now(&alpha_store).expect("alpha m"));
+        let loaded = alpha_q
+            .load_with_hook(|| {
+                beta_store.pin("notes", "e-load-race", 1).expect("beta pin");
+                crate::local::fence_left(&layout, at, "beta").expect("beta fence");
+            })
+            .expect("load_with_hook");
+        assert!(
+            loaded.is_empty(),
+            "load() must reread under queue lock and reject newly quarantined unstamped put"
         );
     }
 }
