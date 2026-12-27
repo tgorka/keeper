@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MenuSectionVm } from "@/lib/ipc/client";
+import type { DesktopVm, MenuSectionVm } from "@/lib/ipc/client";
 
 // Mock the typed IPC client so the overlay never touches Tauri. `cheatSheetSections`
 // is the only backend call the overlay makes; the rest of the client is kept real via
@@ -16,9 +16,12 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 
 import { CheatSheetOverlay } from "@/components/cheat-sheet/cheat-sheet-overlay";
 import { AppShell } from "@/components/layout/app-shell";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { cheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { homeStore } from "@/lib/stores/home";
+import { platformStore } from "@/lib/stores/platform";
+import { RIVER_VIEW } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 
 /** All seven capabilities present = the desktop tier (cheat sheet mounts). */
@@ -89,6 +92,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cheatSheetStore.setState({ isOpen: false });
+  platformStore.setState({ desktop: null });
+  riverFailureStore.getState().setFailed(false);
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
   vi.clearAllMocks();
 });
@@ -147,6 +152,64 @@ describe("CheatSheetOverlay", () => {
     });
     expect(screen.getByText("Open Archive")).toBeInTheDocument();
     expect(screen.getByText("Archive / Unarchive Chat")).toBeInTheDocument();
+  });
+
+  it("withholds Alt+1..5 chips on Linux while Ground is mounted and River is active, keeping other chords (AR/AD-9)", async () => {
+    platformStore.setState({ desktop: { chord: "linux" } as DesktopVm });
+    riverGroundStore.getState().setMounted(true);
+    cheatSheetSections.mockResolvedValue([
+      {
+        category: "Navigation",
+        items: [
+          {
+            id: "open-inbox",
+            title: "Open Inbox",
+            shortcut: "Alt+1",
+            toggleGroup: null,
+            requiresOpenChat: false,
+          },
+          {
+            id: "open-bridges",
+            title: "Open Bridges",
+            shortcut: "Alt+4",
+            toggleGroup: null,
+            requiresOpenChat: false,
+          },
+          {
+            id: "open-notes",
+            title: "Open Notes",
+            shortcut: "Alt+6",
+            toggleGroup: null,
+            requiresOpenChat: false,
+          },
+          {
+            id: "new-chat",
+            title: "New Chat",
+            shortcut: "Alt+N",
+            toggleGroup: null,
+            requiresOpenChat: false,
+          },
+        ],
+      },
+    ]);
+    await openOverlay();
+    await screen.findByText("Open Inbox");
+    expect(screen.queryByText("Alt+1")).not.toBeInTheDocument();
+    expect(screen.queryByText("Alt+4")).not.toBeInTheDocument();
+    expect(screen.getByText("Alt+6")).toBeInTheDocument();
+    expect(screen.getByText("Alt+N")).toBeInTheDocument();
+
+    // Unmounting Ground (Settings/Keeperbook/Companion) restores Alt+1 and Alt+4.
+    act(() => riverGroundStore.getState().setMounted(false));
+    expect(screen.getByText("Alt+1")).toBeInTheDocument();
+    expect(screen.getByText("Alt+4")).toBeInTheDocument();
+
+    // Mounting Ground again hides them; hiding River restores them again.
+    act(() => riverGroundStore.getState().setMounted(true));
+    expect(screen.queryByText("Alt+1")).not.toBeInTheDocument();
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] })));
+    expect(screen.getByText("Alt+1")).toBeInTheDocument();
+    expect(screen.getByText("Alt+4")).toBeInTheDocument();
   });
 });
 

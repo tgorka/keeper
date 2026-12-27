@@ -57,8 +57,16 @@ remains, **Options → Ask** leaves the view first and opens the conversation on
 (**Command Shift Enter** on a Mac) gives a view the whole map, and `Back to the stone` or the same keys bring it back, with its scroll and
 what you wrote in it. keeper remembers for each view which you chose, on this device. **Escape** leaves a text field first, then any open
 panel or composer step inside the view, then full screen, then the view; `Back to river` closes it at once, and the map is as you left it,
-with an open file on its stone. **Alt 1** to **Alt 5** are the flags in a view as well. On a map too small for the stone a view has full
-screen from the start.
+with an open file on its stone. **Alt 1** to **Alt 5** are the flags everywhere while the River stands — on the map, inside rooms, on
+surrounding shell chrome such as the sidebar and banners, and on non-editing open files in stone or full screen (routing through the
+file's save guard). On Linux they belong to the flags whenever the River ground is mounted (non-room views such as Settings,
+Keeperbook, and Companion keep view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
+room, the River itself, and Settings can be opened by name from the command palette (**⌘K** on a Mac, **Alt+K** on Linux; Notes keeps
+**⌘6** / **Alt+6**) and the macOS menu bar, gated by this device's capabilities and home. Raising keeper with its global summon
+hotkey leaves the window on the River or whichever room you were in; links (`keeper://`), notifications, tray note actions, start
+views, and an agent's `window.show` (whose **Back** restores the room that was open) all land over the River without losing drafts
+or mutating state when a room refuses to leave, and a room hidden by this device's home closes back to the River. On a map too small
+for the stone a view has full screen from the start.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.

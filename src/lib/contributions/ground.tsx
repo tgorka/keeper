@@ -42,7 +42,7 @@ import {
   setWindowRoom,
   setWindowRoomPlace,
 } from "@/lib/room/place-of-window";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import type { Rect, RoomSize } from "@/lib/room/room";
 import {
   isRoomView,
@@ -191,6 +191,12 @@ function Standing({
   const id = view?.id ?? null;
   const roomIdRef = useRef<RoomView | null>(id);
   roomIdRef.current = id;
+  // Mirror `<Ground>`'s live mount state so Linux `Alt+1..5` yield to River flags only
+  // while `river-view.tsx` is actually mounted to handle them (never in Settings/Keeperbook/Companion).
+  useLayoutEffect(() => {
+    riverGroundStore.getState().setMounted(true);
+    return () => riverGroundStore.getState().setMounted(false);
+  }, []);
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
@@ -326,8 +332,10 @@ function Standing({
   );
   useEffect(() => {
     if (id === null) return;
-    return holdViewDoor((go, view) => {
-      // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
+    return holdViewDoor((go, view, hasCommit) => {
+      // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more —
+      // unless the newer call carries its own `onCommit` (e.g. a superseding `window.show`, `goBack`, or `openOnRiver`), which
+      // supersedes any pending `toMap` step instead of being dropped as plain.
       const toMap = view === RIVER_VIEW;
       const trigger =
         toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -335,7 +343,7 @@ function Standing({
         go();
         if (toMap) queueMicrotask(() => focusOpener(trigger));
       };
-      pass(out, { toMap, plain: toMap });
+      pass(out, { toMap, plain: toMap && !hasCommit });
     });
   }, [id, pass, focusOpener]);
 

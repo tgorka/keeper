@@ -2,7 +2,7 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NotifyTarget } from "@/lib/ipc/client";
 import { bridgeRelinkStore } from "@/lib/stores/bridge-relink";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 
 // Capture the registered event handler so the test can fire the navigate event without a
 // live Tauri backend. `listen<T>` delivers `{ payload }`, matching the real Tauri shape.
@@ -119,5 +119,67 @@ describe("useNotifyNavigate", () => {
     expect(vi.mocked(toast).mock.calls.map(([said]) => said)).toEqual([hiddenViewSentence(view)]);
     expect(primaryViewStore.getState().view).toBe("settings");
     expect(bridgeRelinkStore.getState().target).toBeNull();
+  });
+
+  it("lands cleanly over the River and routes through holdViewDoor when a room stands (E01-REQ-09)", async () => {
+    const doorTargets: string[] = [];
+    const release = holdViewDoor((go, view) => {
+      doorTargets.push(view);
+      go();
+    });
+    try {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      renderHook(() => useNotifyNavigate());
+      await waitFor(() => expect(registered).toBeTypeOf("function"));
+
+      fire({ kind: "none" });
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(doorTargets).toEqual([]);
+
+      fire({
+        kind: "message",
+        accountId: "acct-1",
+        roomId: "!room:example.org",
+        eventId: "$ev:example.org",
+      });
+      expect(primaryViewStore.getState().view).toBe("inbox");
+      expect(doorTargets).toEqual(["inbox"]);
+
+      fire({ kind: "bridge", accountId: "acct-2", networkId: "signal" });
+      expect(primaryViewStore.getState().view).toBe("bridges");
+      expect(doorTargets).toEqual(["inbox", "bridges"]);
+      expect(bridgeRelinkStore.getState().target).toEqual({
+        accountId: "acct-2",
+        networkId: "signal",
+      });
+    } finally {
+      release();
+    }
+  });
+
+  it("does not record bridgeRelinkStore when holdViewDoor vetoes leaving a standing room (R4)", async () => {
+    let pendingCommit: (() => void) | null = null;
+    const release = holdViewDoor((go) => {
+      pendingCommit = go;
+    });
+    try {
+      primaryViewStore.setState({ view: "notes" });
+      renderHook(() => useNotifyNavigate());
+      await waitFor(() => expect(registered).toBeTypeOf("function"));
+
+      fire({ kind: "bridge", accountId: "acct-3", networkId: "whatsapp" });
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(bridgeRelinkStore.getState().target).toBeNull();
+
+      // Once approved, switches to bridges and records the relink target.
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe("bridges");
+      expect(bridgeRelinkStore.getState().target).toEqual({
+        accountId: "acct-3",
+        networkId: "whatsapp",
+      });
+    } finally {
+      release();
+    }
   });
 });

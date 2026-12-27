@@ -535,3 +535,36 @@ fn settings_file_sync_writes_file_first_and_refuses_unpublished_diff() {
     );
     assert_eq!(*file.text.borrow(), unpublished);
 }
+
+/// S1: a corrupt waiting document in `settings_waiting` is never silently
+/// treated as absent by `home::read` / `doc_status` — it reports a fault and
+/// blocks editing without overwriting or deleting the file.
+#[test]
+fn corrupt_waiting_document_surfaces_fault_and_blocks_home_edit() {
+    let org_hub = Hub::new();
+    let org = org_hub.replica("org.1");
+    let alpha_hub = Hub::new();
+    let one = Peer::new(&alpha_hub, "ana.1", &[CHANNELS_KEY, FEATURES_KEY]);
+
+    let waiting_file = one.waiting.path().join("keeper-features.toml.json");
+    let corrupt = b"{not valid json";
+    std::fs::write(&waiting_file, corrupt).expect("write corrupt waiting");
+
+    let vm = one.read_home(org.as_ref(), &laptop());
+    assert!(
+        !vm.choices.features.allowed,
+        "corrupt waiting document must block edits rather than pretending absent"
+    );
+    assert_eq!(
+        vm.choices.features.status.as_ref().map(|s| s.state),
+        Some(HomeChoiceStatusKind::Refused)
+    );
+    assert!(
+        !vm.faults.is_empty(),
+        "corrupt waiting document must report a home fault"
+    );
+    assert_eq!(
+        std::fs::read(&waiting_file).expect("file untouched"),
+        corrupt
+    );
+}

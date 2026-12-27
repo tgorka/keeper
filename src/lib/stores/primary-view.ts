@@ -70,8 +70,12 @@ export const COMPANION_VIEW = "companion" as PrimaryView;
 export interface PrimaryViewState {
   /** The active primary view; initial fallback before the launch rule lands on the River. */
   view: PrimaryView;
-  /** Switch the active primary view. */
-  setView: (view: PrimaryView) => void;
+  /**
+   * Switch the active primary view. When `onCommit` is given, it runs only once the
+   * switch commits (after any standing room's `holdViewDoor` approves, or immediately
+   * when no door is held or `view` is already active).
+   */
+  setView: (view: PrimaryView, onCommit?: () => void) => void;
 }
 
 let legacySessionsRedirect: (() => void) | null = null;
@@ -83,9 +87,11 @@ export function registerLegacySessionsRedirect(handler: () => void): void {
 
 /**
  * What stands between a press and another view: the room the view stands in (D-123) asks the view first, and then lets `go`. While
- * nobody has to be asked it goes at once. `view` is where `go` leads. Every way to a view leads through {@link PrimaryViewState.setView}, so none passes it by.
+ * nobody has to be asked it goes at once. `view` is where `go` leads, and `hasCommit` is true when the caller attached an `onCommit`
+ * payload (e.g. a superseding `window.show` or `openOnRiver`) so a pending `toMap` leave is replaced instead of treated as a plain return.
+ * Every way to a view leads through {@link PrimaryViewState.setView}, so none passes it by.
  */
-type ViewDoor = (go: () => void, view: PrimaryView) => void;
+type ViewDoor = (go: () => void, view: PrimaryView, hasCommit: boolean) => void;
 let viewDoor: ViewDoor | null = null;
 
 /** Holds the way to another view until the answer is called. */
@@ -96,10 +102,15 @@ export function holdViewDoor(door: ViewDoor): () => void {
   };
 }
 
+/** Whether a standing room currently holds the view door (`beforeLeave` + `leaveKeepingDrafts`). */
+export function hasViewDoor(): boolean {
+  return viewDoor !== null;
+}
+
 /** The vanilla store instance, created once at module load and shared app-wide. */
 export const primaryViewStore = createStore<PrimaryViewState>()((set, get) => ({
   view: "inbox",
-  setView: (view) => {
+  setView: (view, onCommit) => {
     if ((view as string) === "sessions") {
       if (legacySessionsRedirect !== null) {
         legacySessionsRedirect();
@@ -108,9 +119,12 @@ export const primaryViewStore = createStore<PrimaryViewState>()((set, get) => ({
       }
       return;
     }
-    const go = () => set({ view });
+    const go = () => {
+      set({ view });
+      if (get().view === view) onCommit?.();
+    };
     if (viewDoor === null || get().view === view) go();
-    else viewDoor(go, view);
+    else viewDoor(go, view, onCommit !== undefined);
   },
 }));
 

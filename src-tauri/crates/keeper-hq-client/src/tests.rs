@@ -16,6 +16,8 @@ struct FakeRoutes {
     /// The next discovery waits until this is notified.
     discovery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     redeemed: Mutex<Vec<String>>,
+    /// Custom discovery returned by `redeem` (defaults to `found(&["alpha", "beta"])`).
+    redeem_discovery: Mutex<Option<Discovery>>,
     /// The next redeem waits until this is notified.
     redeem_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Every push target request: the server, the token and the body (`None`
@@ -57,13 +59,14 @@ impl Routes for FakeRoutes {
     ) -> Answer<'a, Redeemed> {
         lock(&self.redeemed).push(server.as_str().to_owned());
         let gate = lock(&self.redeem_gate).take();
+        let custom = lock(&self.redeem_discovery).clone();
         Box::pin(async move {
             if let Some(gate) = gate {
                 gate.notified().await;
             }
             Ok(Redeemed {
                 token: "0123456789abcdef".to_owned(),
-                discovery: found(&["alpha", "beta"]),
+                discovery: custom.unwrap_or_else(|| found(&["alpha", "beta"])),
             })
         })
     }
@@ -426,6 +429,11 @@ async fn a_removed_device_stays_removed_across_a_restart_and_asks_nothing() {
     again.start().await.expect("restarts");
     let status = again.status().borrow().clone();
     assert_eq!(status.phase, HqPhase::Removed);
+    assert_eq!(
+        status.databases.len(),
+        2,
+        "114.5-AC4: a removed device keeps its held replicas readable across restart"
+    );
     assert!(status
         .databases
         .iter()

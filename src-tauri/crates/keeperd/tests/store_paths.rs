@@ -284,6 +284,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         | "choices.json"
         | "focus-withheld.json" => format!("hq/{name}"),
         "authorization.json" | "domains.json" => format!("hq/servers/*/{name}"),
+        "servers/*.waiting-stale.json" if file == "keeper-hq-client/src/databases.rs" => {
+            "hq/servers/*.waiting-stale.json".into()
+        }
         "*.graph-queue" if file == "keeper-graph/src/ui/mod.rs" => {
             "hq/servers/*/*.graph-queue".into()
         }
@@ -338,6 +341,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
             format!("{actor}.recordings.tmp")
         }
         "*.json" if file == "keeper-settings/src/publish.rs" => format!("{actor}.settings/"),
+        "copy.db" if file == "keeper-settings/src/preview.rs" => {
+            ".settings-preview-staging/".into()
+        }
         "*.part" if file == "keeper-files/src/cache.rs" => return,
         ".*.part"
             if matches!(
@@ -422,7 +428,8 @@ fn computed(found: &mut Patterns) {
     }
     for path in [
         "hq/last-server.json", "hq/drive-settings.json", "hq/drive-ticks-seen.json",
-        "hq/servers/*/authorization.json", "hq/servers/*/domains.json", "companion/told",
+        "hq/servers/*/authorization.json", "hq/servers/*/domains.json",
+        "hq/servers/*.waiting-stale.json", "companion/told",
     ] {
         found.insert(format!("{path}.new"));
     }

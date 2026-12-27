@@ -14,13 +14,22 @@
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
 import { goToView } from "@/lib/go-to-view";
+import { riverFlagsOwnNumberChords } from "@/lib/room/river-state";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 
 export function useRecordingShortcut(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) {
+        return;
+      }
       const { mod, option } = readChord(event);
       if (!mod || option || event.key !== "5") {
+        return;
+      }
+      // On Linux with the River active, Alt+1..5 belong to the River's flags everywhere
+      // (AR/AD-9, E01-REQ-07).
+      if (riverFlagsOwnNumberChords()) {
         return;
       }
       // No dead ⌘5 where recording is unavailable — read the capability mirror.
