@@ -16,6 +16,7 @@ import type { OpenFileState } from "@/components/graph-journey/open-file/use-ope
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { behindRoom } from "@/components/graph-journey/use-room";
 import { AppShell } from "@/components/layout/app-shell";
+import { PANEL_STRIP_LABEL } from "@/components/layout/panel-strip";
 import { useKeptDraft } from "@/lib/kept-drafts";
 import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import {
@@ -26,7 +27,9 @@ import {
   useRequestedPlace,
 } from "@/lib/places/requested-place";
 import { isQuiet } from "@/lib/quiet";
-import type { RoomOnRiver } from "@/lib/room/ground";
+import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
+import { clearWindowPlace, readWindowPlace } from "@/lib/room/place-of-window";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -36,6 +39,7 @@ import {
   stoneAnew,
 } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 import { insideFake } from "../../../dev/companion-inside-fixture";
@@ -45,6 +49,8 @@ const FACE = { left: 260, top: 160, width: 720, height: 540 };
 const map = vi.hoisted(() => ({
   mounts: 0,
   room: null as RoomOnRiver | null,
+  rooms: null as RoomGround | null,
+  seenWidths: [] as Array<{ view: string; width: number }>,
   throws: false,
   failed: undefined as ((failed: boolean) => void) | undefined,
 }));
@@ -53,15 +59,21 @@ const map = vi.hoisted(() => ({
 vi.mock("@/lib/contributions/journey-shell", () => ({
   DesktopJourneyView: ({
     room,
+    rooms,
     onFailed,
   }: {
     room: RoomOnRiver | null;
+    rooms?: RoomGround | null;
     onFailed(failed: boolean): void;
   }) => {
     map.room = room;
+    map.rooms = rooms ?? null;
+    if (room !== null) map.seenWidths.push({ view: room.view, width: room.width });
     map.failed = onFailed;
+    // biome-ignore lint/correctness/useExhaustiveDependencies: report ready once per mock mount, matching JourneyView's RiverReady
     useEffect(() => {
       map.mounts += 1;
+      onFailed(false);
     }, []);
     useLayoutEffect(() => room?.door.place(FACE), [room]);
     return (
@@ -119,7 +131,7 @@ const opened = async () => {
 };
 
 beforeEach(() => {
-  Object.assign(map, { mounts: 0, room: null });
+  Object.assign(map, { mounts: 0, room: null, rooms: null, seenWidths: [] });
   Object.assign(pane, { View: Queue, mounts: 0 });
   kept = [];
   went.mockClear();
@@ -131,7 +143,10 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearMocks();
+  riverFailureStore.getState().setFailed(false);
+  clearWindowPlace();
   homeStore.getState().reset();
+  resetPanelsStoreForTest();
   primaryViewStore.setState({ view: "inbox" });
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
   resetRequestedPlaceForTest();
@@ -207,12 +222,24 @@ describe("a view over the map", () => {
     expect([map.mounts, pane.mounts]).toEqual([1, 1]);
   });
 
-  it("asks for a wider stone while the view needs one", async () => {
+  it("asks for a wider stone while the view needs one and clears stale need when leaving", async () => {
     await opened();
     act(() => room.need(840));
     expect(map.room?.width).toBe(840);
     act(() => room.need(300));
     expect(map.room?.width).toBe(640);
+
+    // Leave while widened, then re-open the same view: it must never flash the stale 840 px width.
+    act(() => room.need(840));
+    expect(map.room?.width).toBe(840);
+    go("journey");
+    map.seenWidths = [];
+    go("sync");
+    await inRoom();
+    expect(map.seenWidths.length).toBeGreaterThan(0);
+    expect(map.seenWidths.every((entry) => entry.view === "sync" && entry.width === 640)).toBe(
+      true,
+    );
   });
 
   it("looks as beside the map while it stands on the stone, and as ever in full screen", async () => {
@@ -221,6 +248,49 @@ describe("a view over the map", () => {
     expect(menu).toHaveAttribute("data-river-menu");
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     expect(menu).not.toHaveAttribute("data-river-menu");
+  });
+
+  it("mounts PanelStrip beside Files in Ground and widens the room when 2+ panels open", async () => {
+    render(<AppShell />);
+    go("journey");
+    go("files");
+    expect(await screen.findByRole("region", { name: "Files" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: PANEL_STRIP_LABEL })).toBeInTheDocument();
+    expect(map.room).toMatchObject({ view: "files", width: 648, height: 320 });
+
+    act(() => {
+      panelsStore.getState().setActiveTarget({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "a.md",
+      });
+      panelsStore.getState().openPanel({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "b.md",
+      });
+    });
+    await waitFor(() => expect(map.room?.width).toBe(780));
+    expect(map.mounts).toBe(1);
+  });
+
+  it("hides Graph where graphView is off and opens Graph in a 768x420 room where it is on", async () => {
+    render(<AppShell />);
+    go("journey");
+    expect(screen.queryByRole("button", { name: "Graph" })).toBeNull();
+
+    act(() =>
+      capabilitiesStore.getState().applySnapshot({
+        ...DEFAULT_CAPABILITIES,
+        trayIcon: true,
+        graphView: true,
+      }),
+    );
+    const graphButton = screen.getByRole("button", { name: "Graph" });
+    fireEvent.click(graphButton);
+    expect(await screen.findByRole("region", { name: "Graph" })).toBeInTheDocument();
+    expect(map.room).toMatchObject({ view: "graph", width: 768, prefer: 900, height: 420 });
+    expect(map.mounts).toBe(1);
   });
 });
 
@@ -325,12 +395,12 @@ describe("leaving", () => {
 
   it("keeps what was typed at every way out, and leaves the focus of the menu alone", async () => {
     await opened();
-    const chats = screen.getByRole("button", { name: "Chats" });
-    chats.focus();
-    fireEvent.click(chats);
-    expect(view()).toBe("inbox");
+    const settings = screen.getByRole("button", { name: "Settings" });
+    settings.focus();
+    fireEvent.click(settings);
+    expect(view()).toBe("settings");
     expect(kept).toEqual(["the words"]);
-    expect(chats).toHaveFocus();
+    expect(settings).toHaveFocus();
   });
 
   it("takes the last way that was pressed while the view thinks", async () => {
@@ -349,6 +419,58 @@ describe("leaving", () => {
     fireEvent.click(screen.getByRole("button", { name: "Chats" }));
     await act(async () => answer(true));
     expect(view()).toBe("inbox");
+  });
+
+  it("lets a superseding setView(RIVER_VIEW, onCommit) replace an earlier pending toMap step while keeping bare setView(RIVER_VIEW) plain (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const commits: string[] = [];
+    // 1. First onCommit targeting the map (e.g. window.show #1).
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("first")),
+    );
+    // 2. Superseding onCommit targeting the map (e.g. window.show #2 or goBack) replaces #1.
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("second")),
+    );
+    // 3. A bare setView(RIVER_VIEW) without onCommit stays plain and does NOT displace #2.
+    act(() => primaryViewStore.getState().setView("journey" as PrimaryView));
+    expect(commits).toEqual([]);
+
+    await act(async () => answer(true));
+    expect(view()).toBe("journey");
+    expect(commits).toEqual(["second"]);
+  });
+
+  it("skips onCommit if leaveHiddenView synchronously reverts a target view hidden while holdViewDoor was pending (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const committed = vi.fn();
+    act(() => primaryViewStore.getState().setView("inbox", committed));
+    // Home hides "inbox" before the standing room approves leaving.
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox"] })));
+    await act(async () => answer(true));
+    // `leaveHiddenView` synchronously reverted the switch back to "sync", so `onCommit` never ran.
+    expect(view()).toBe("sync");
+    expect(committed).not.toHaveBeenCalled();
   });
 
   it("defers opener focus until held Escape or Enter is released, and respects intervening focus", async () => {
@@ -581,13 +703,25 @@ describe("leaving", () => {
 describe("without a map", () => {
   it("draws the view as ever once the map failed, and tries the map again from the River", async () => {
     await opened();
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "there",
+    );
     await act(async () => map.failed?.(true));
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
     expect(roomBox()).toBeNull();
     expect(screen.queryByRole("region", { name: "River" })).toBeNull();
     expect(screen.getByRole("region", { name: "Queue" })).toBeInTheDocument();
     expect(kept).toEqual(["the words"]);
     go("journey");
     expect(screen.getByRole("region", { name: "River" })).toBeInTheDocument();
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "there",
+    );
     go("sync");
     await inRoom();
   });
@@ -595,6 +729,10 @@ describe("without a map", () => {
   it("draws every view as ever where this device's home hides the River", () => {
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] })));
     render(<AppShell />);
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
     go("sync");
     expect(screen.getByRole("region", { name: "Queue" })).toBeInTheDocument();
     expect(document.querySelector('[data-slot="ground"]')).toBeNull();
@@ -618,4 +756,220 @@ it("can take the map away under full screen, and bring it back with the stone", 
   fireEvent.click(screen.getByRole("button", { name: "Back to the stone" }));
   expect(screen.getByRole("region", { name: "River" })).toBeInTheDocument();
   expect([map.mounts, pane.mounts]).toEqual([2, 1]);
+});
+
+describe("RoomGround bridge for Back and Forward", () => {
+  it("checks room availability against ROOMS, capabilities, and home hiddenViews", async () => {
+    await opened();
+    expect(map.rooms?.isHere("sync")).toBe(true);
+    expect(map.rooms?.isHere("files")).toBe(true);
+    expect(map.rooms?.isHere("settings")).toBe(false);
+    expect(map.rooms?.isHere("graph")).toBe(false);
+
+    act(() =>
+      capabilitiesStore.getState().applySnapshot({
+        ...DEFAULT_CAPABILITIES,
+        trayIcon: true,
+        graphView: true,
+      }),
+    );
+    expect(map.rooms?.isHere("graph")).toBe(true);
+
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] })));
+    expect(map.rooms?.isHere("files")).toBe(false);
+  });
+
+  it("gates mayLeave and door.open on beforeLeave, keeping view untouched on veto and running leaveKeepingDrafts on approval", async () => {
+    await opened();
+    let allow = false;
+    const guard = vi.fn(async () => allow);
+    act(() => void room.beforeLeave(guard));
+
+    const commit = vi.fn();
+    const stays = vi.fn();
+    await act(async () => map.rooms?.mayLeave(commit, stays));
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(commit).not.toHaveBeenCalled();
+    expect(stays).toHaveBeenCalledTimes(1);
+    expect(view()).toBe("sync");
+
+    const openStays = vi.fn();
+    await act(async () => map.room?.door.open?.("files", openStays));
+    expect(openStays).toHaveBeenCalledTimes(1);
+    expect(view()).toBe("sync");
+
+    allow = true;
+    await act(async () => map.room?.door.open?.("files"));
+    expect(view()).toBe("files");
+    expect(kept).toEqual(["the words"]);
+  });
+
+  it("connects Room Alt+Left/Right and mouse 3/4 to walk handlers after room.within, falling back to onLeave when history is empty", async () => {
+    await opened();
+    let hasBack = true;
+    const backStep = vi.fn(() => hasBack);
+    const forwardStep = vi.fn();
+    act(() => map.rooms?.connect({ back: backStep, forward: forwardStep }));
+
+    let inner = 1;
+    act(() => {
+      room.within(() => {
+        if (inner <= 0) return false;
+        inner -= 1;
+        return true;
+      });
+    });
+
+    const heading = screen.getByRole("heading", { name: "Sync" });
+    fireEvent.keyDown(heading, { key: "ArrowLeft", altKey: true });
+    expect(backStep).not.toHaveBeenCalled();
+    expect(view()).toBe("sync");
+
+    fireEvent.keyDown(heading, { key: "ArrowLeft", altKey: true });
+    fireEvent.mouseUp(heading, { button: 3 });
+    expect(backStep).toHaveBeenCalledTimes(2);
+    expect(view()).toBe("sync");
+
+    fireEvent.keyDown(heading, { key: "ArrowRight", altKey: true });
+    fireEvent.mouseUp(heading, { button: 4 });
+    expect(forwardStep).toHaveBeenCalledTimes(2);
+
+    // When history reports empty (returns false), Back falls back to leaving the room to River.
+    hasBack = false;
+    fireEvent.keyDown(heading, { key: "ArrowLeft", altKey: true });
+    expect(backStep).toHaveBeenCalledTimes(3);
+    expect(view()).toBe("journey");
+  });
+
+  it("wires room.place(ids) and reportMapPlace into in-memory windowPlaceStore, stripping titles and resetting on view switch", async () => {
+    await opened();
+    act(() =>
+      map.rooms?.reportMapPlace?.({
+        focus: "node-work",
+        stand: { at: "map" },
+        openFile: { domain: "harbor", node: "leaf-9" },
+        tops: { entries: 48, matches: 0 },
+        bankOffset: 1,
+      }),
+    );
+    act(() =>
+      room.place({
+        section: "drives",
+        scrollTop: 64,
+        title: "Private title must be stripped",
+        draft: "Private draft must be stripped",
+      }),
+    );
+
+    expect(map.rooms?.placeOf("sync")).toEqual({ section: "drives", scrollTop: 64 });
+    expect(readWindowPlace()).toEqual({
+      version: 1,
+      focus: "node-work",
+      stand: { at: "map" },
+      openFile: { domain: "harbor", node: "leaf-9" },
+      tops: { entries: 48, matches: 0 },
+      bankOffset: 1,
+      room: { view: "sync", place: { section: "drives", scrollTop: 64 } },
+    });
+
+    // Switching to Files clears Sync's inner place; leaving to River sets room to null.
+    go("files");
+    expect(await screen.findByRole("region", { name: "Files" })).toBeInTheDocument();
+    expect(map.rooms?.placeOf("sync")).toBeUndefined();
+    expect(readWindowPlace().room).toEqual({ view: "files" });
+
+    go("journey");
+    expect(readWindowPlace().room).toBeNull();
+  });
+
+  it("ignores an unmounting Room A calling room.place(null) during Room A -> Room B switch", async () => {
+    let syncRoomApi: Room | null = null;
+    function SyncWithUnmountReset() {
+      const api = useRoom();
+      syncRoomApi = api;
+      useEffect(() => {
+        api.place({ section: "drives" });
+        return () => api.place(null);
+      }, [api]);
+      return <section aria-label="Queue" />;
+    }
+    pane.View = SyncWithUnmountReset;
+    await opened();
+    expect(readWindowPlace().room).toEqual({ view: "sync", place: { section: "drives" } });
+
+    // Switch Sync -> Files, and also fire a late stale callback from Sync after unmount.
+    go("files");
+    expect(await screen.findByRole("region", { name: "Files" })).toBeInTheDocument();
+    act(() => {
+      syncRoomApi?.place({ section: "stale-sync" });
+      syncRoomApi?.place(null);
+    });
+    expect(readWindowPlace().room).toEqual({ view: "files" });
+    expect(map.rooms?.placeOf("sync")).toBeUndefined();
+  });
+
+  it("wraps rooms.show in leaveKeepingDrafts outside pass flush and merges live readTops on readWindowPlace()", async () => {
+    await opened();
+    let liveScroll = { entries: 96, matches: 14 };
+    act(() =>
+      map.rooms?.connect({
+        back: () => false,
+        forward: () => {},
+        readTops: () => liveScroll,
+      }),
+    );
+    expect(readWindowPlace().tops).toEqual({ entries: 96, matches: 14 });
+    liveScroll = { entries: 404, matches: 22 };
+    expect(readWindowPlace().tops).toEqual({ entries: 404, matches: 22 });
+
+    // Direct rooms.show (as after an async OpenFile prompt) still keeps the room's drafts via leaveKeepingDrafts.
+    expect(kept).toEqual([]);
+    act(() => map.rooms?.show("journey"));
+    expect(view()).toBe("journey");
+    expect(kept).toEqual(["the words"]);
+
+    // Inside mayLeave (already inside pass's flushSync), rooms.show does not trigger nested flushSync.
+    go("sync");
+    await inRoom();
+    kept = [];
+    act(() => map.rooms?.mayLeave(() => map.rooms?.show("files")));
+    expect(view()).toBe("files");
+    expect(kept).toEqual(["the words"]);
+  });
+
+  it("ref-counts door.makeWay so overlapping Search and file-leave holds never un-hide the room early", async () => {
+    await opened();
+    const box = () => roomBox() as HTMLElement;
+    expect(box()).not.toHaveAttribute("data-hidden");
+
+    // Hold #1 (e.g. Search unfolded) and Hold #2 (e.g. OpenFile canLeave prompt).
+    act(() => map.room?.door.makeWay(true));
+    expect(box()).toHaveAttribute("data-hidden");
+    act(() => map.room?.door.makeWay(true));
+    expect(box()).toHaveAttribute("data-hidden");
+
+    // Releasing Hold #1 keeps the room hidden while Hold #2 is still active.
+    act(() => map.room?.door.makeWay(false));
+    expect(box()).toHaveAttribute("data-hidden");
+
+    // Releasing Hold #2 restores the room; extra false calls clamp safely at 0.
+    act(() => map.room?.door.makeWay(false));
+    expect(box()).not.toHaveAttribute("data-hidden");
+    act(() => map.room?.door.makeWay(false));
+    expect(box()).not.toHaveAttribute("data-hidden");
+  });
+
+  it("mirrors Ground's mount lifecycle into riverGroundStore so non-room views keep Linux Alt+1..5 live (B2)", async () => {
+    expect(riverGroundStore.getState().mounted).toBe(false);
+    await opened();
+    expect(riverGroundStore.getState().mounted).toBe(true);
+
+    // Leaving Ground for a non-room view (Settings) unmounts Ground and clears mounted.
+    go("settings");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(false));
+
+    // Returning to a room over the River mounts Ground again.
+    go("sync");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(true));
+  });
 });

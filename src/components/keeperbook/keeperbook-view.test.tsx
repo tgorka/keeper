@@ -33,7 +33,14 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesDriveOf: async () => ({ domain: "alpha", drive: "main" }),
     notesWidget: async () => [{ path: "Diary.md" }],
     hqStatusSubscribe: async (told: (vm: unknown) => void) => {
-      told({ phase: shell.phase, databases: [] });
+      told({
+        phase: shell.phase,
+        databases: [],
+        holder:
+          shell.phase === "paired"
+            ? { kind: "person", server: TARGET.server, actorId: "me", clientId: "c1" }
+            : { kind: "nobody" },
+      });
       return "s1";
     },
     hqStatusUnsubscribe: async () => {},
@@ -86,6 +93,18 @@ async function show() {
   KeeperbookView = (await import("./keeperbook-view")).default;
   const stores = await import("@/lib/stores/keeperbook");
   const views = await import("@/lib/stores/primary-view");
+  const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+  const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+  accountStore
+    .getState()
+    .setSubscribedVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: 1 });
+  hqHolderStore
+    .getState()
+    .setHolder(
+      shell.phase === "paired"
+        ? { kind: "person", server: TARGET.server, actorId: "me", clientId: "c1" }
+        : { kind: "nobody" },
+    );
   act(() => stores.keeperbookStore.getState().closePage());
   const { ThemeProvider } = await import("next-themes");
   render(
@@ -322,10 +341,16 @@ async function offered(entryId: string, more: object = {}) {
   const onOpen = vi.fn();
   render(<PageView location={{ ...TARGET, entryId, title: "One" }} onOpen={onOpen} {...more} />);
   await screen.findByText(/^Words on it/);
-  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
   fireEvent.click(screen.getByRole("button", { name: "More" }));
   await screen.findByRole("button", { name: "Page contents" });
-  return { onOpen, newPage: screen.queryByRole("button", { name: "New page" }) };
+  return { onOpen };
+}
+/** It comes once the notebook is known, however long that takes. */
+const newPage = () => screen.findByRole("button", { name: "New page" });
+/** Long enough for the notebook to be known here: then the button would be there. */
+async function noNewPage() {
+  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
 }
 const LOOSE = "wiki/One.page.html";
 const loose = () =>
@@ -333,9 +358,9 @@ const loose = () =>
 
 it("offers New page beside a page that may only be read, in the same notebook", async () => {
   // As Files opens it, with a reason of its own not to write in this file.
-  const { onOpen, newPage } = await offered("p1", { readOnly: true });
+  const { onOpen } = await offered("p1", { readOnly: true });
   expect(screen.getByRole("button", { name: "Eraser" })).toBeDisabled();
-  fireEvent.click(newPage as HTMLElement);
+  fireEvent.click(await newPage());
   await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
   await waitFor(() =>
     expect(paths().some((one) => /^wiki\/notebooks\/Work\/Untitled/.test(one))).toBe(true),
@@ -348,13 +373,14 @@ it.each([
 ])("offers none beside a page %s, and makes none in another notebook", async (_, entryId) => {
   shell.writable = false;
   loose();
-  expect((await offered(entryId)).newPage).toBeNull();
+  await offered(entryId);
+  await noNewPage();
 });
 
 it("makes a page beside one in no notebook where the shelf chooses, and says in which", async () => {
   loose();
-  const { onOpen, newPage } = await offered("loose");
-  fireEvent.click(newPage as HTMLElement);
+  const { onOpen } = await offered("loose");
+  fireEvent.click(await newPage());
   await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
   await waitFor(() =>
     expect(paths().filter((one) => one.includes("Untitled"))).toEqual([
@@ -368,17 +394,19 @@ it("makes a page beside one in no notebook where the shelf chooses, and says in 
 });
 
 it("makes none when the right went after it was offered", async () => {
-  const { onOpen, newPage } = await offered("p1");
+  const { onOpen } = await offered("p1");
   const before = paths();
+  const button = await newPage();
   shell.writable = false;
-  fireEvent.click(newPage as HTMLElement);
+  fireEvent.click(button);
   expect(await screen.findByText(/^That did not work/)).toBeInTheDocument();
   expect(onOpen).not.toHaveBeenCalled();
   expect(paths()).toEqual(before);
 });
 
 it("makes nothing of a page that is only shown", async () => {
-  expect((await offered("p1", { shown: true })).newPage).toBeNull();
+  await offered("p1", { shown: true });
+  await noNewPage();
   expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
 });
 

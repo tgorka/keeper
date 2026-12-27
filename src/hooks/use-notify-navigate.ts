@@ -43,15 +43,16 @@ export function useNotifyNavigate(): void {
             goToView("inbox");
             break;
           case "bridge":
-            // Coarse landing: switch to the Bridges view and record the target so the
+            // Coarse landing: switch to the Bridges view and record the target only once
+            // the switch commits (after any standing room's `holdViewDoor` approves) so the
             // Bridges surface can route the user toward re-link (Story 6.5 does the exact
             // routing). Exact re-login deep-landing is deferred to Epic 11.
-            if (goToView("bridges")) {
+            goToView("bridges", () => {
               bridgeRelinkStore.getState().requestRelink({
                 accountId: target.accountId,
                 networkId: target.networkId,
               });
-            }
+            });
             break;
           case "none":
             // Nothing to land on — the window is already summoned+focused by the shell.

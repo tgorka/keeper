@@ -32,6 +32,8 @@ import {
 } from "@/lib/ipc/client";
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import { MayChange } from "@/lib/viewers/may-change";
@@ -159,6 +161,24 @@ const crumbs = () =>
 let fetchSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  accountStore.getState().setSubscribedVm({
+    ...NO_ACCOUNT,
+    configured: false,
+    state: "none",
+    revision: 1,
+  });
+  hqHolderStore.getState().setHolder({
+    kind: "person",
+    server: RIVER_DOMAIN.server,
+    actorId: "me",
+    clientId: "c1",
+  });
   fakeClient();
   vi.mocked(connectionKeep).mockReset().mockResolvedValue(null);
   vi.mocked(connectionOrigin).mockReset().mockResolvedValue(null);
@@ -177,6 +197,13 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   resetCoreClientForTest();
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
 });
 
 describe("which viewer (E02-REQ-33)", () => {
@@ -454,7 +481,7 @@ describe("which viewer (E02-REQ-33)", () => {
       view?.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
     });
     await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledTimes(1));
-    // it is handed over when keeper ends (`last-words.ts`).
+    // keeper hears of the text (`kept-texts.ts`): it keeps it when the system ends it.
     const [kept] = leafDraftsStore.getState().listDrafts();
     expect(kept.draft).toBe(`# unsaved\n${kept.baseText}`);
     // The person closes the window: the page asks, and the window is still there.

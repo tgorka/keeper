@@ -29,5 +29,5 @@ schemars = { workspace = true, optional = true }
 jsonschema = { version = "0.33", default-features = false }
 
 [features]
-# The a2ui module's eight operations and their schemas (A2UI/AD-9).
+# The a2ui module's operations and their schemas (A2UI/AD-9, D-125).
 catalogue = ["dep:keeper-runtime-api", "dep:schemars"]

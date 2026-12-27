@@ -4,7 +4,12 @@ import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
-import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  holdViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import {
@@ -58,6 +63,43 @@ describe("openCompanionConversations (C2-REQ-16)", () => {
     homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] }));
     expect(openCompanionConversations()).toBe(false);
     expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(requestedPlaceStore.getState().placeId).toBeNull();
+  });
+
+  it("defers mutating requestedPlaceStore and avoids premature blur until holdViewDoor approves leaving (R4)", () => {
+    let approve: (() => void) | null = null;
+    let doorHasCommit: boolean | null = null;
+    const releaseDoor = holdViewDoor((go, _view, hasCommit) => {
+      approve = go;
+      doorHasCommit = hasCommit;
+    });
+    const button = document.createElement("button");
+    let blurs = 0;
+    button.addEventListener("blur", () => {
+      blurs += 1;
+    });
+    document.body.append(button);
+    button.focus();
+
+    try {
+      primaryViewStore.setState({ view: "notes" });
+
+      // While a standing room holds the view door (pending / vetoed), requestedPlaceStore stays untouched.
+      expect(openCompanionConversations()).toBe(true);
+      expect(doorHasCommit).toBe(true);
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(requestedPlaceStore.getState().placeId).toBeNull();
+      expect(blurs).toBe(0);
+      expect(document.activeElement).toBe(button);
+
+      // Approving the leave commits both RIVER_VIEW and the requested place.
+      (approve as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
+    } finally {
+      button.remove();
+      releaseDoor();
+    }
   });
 
   it("redirects restored navigation naming 'sessions' to the river and Companion place", () => {

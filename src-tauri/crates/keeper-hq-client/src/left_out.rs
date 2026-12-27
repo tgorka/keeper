@@ -134,6 +134,13 @@ impl Hq {
         let refused = if held.is_here() || held.removed {
             let general = self.general_beside(&held);
             let _one = lock(&self.publishing);
+            if !self.waiting_write_allowed(
+                &held.source.database,
+                &held.source.actor,
+                &held.source.replica,
+            ) {
+                return None;
+            }
             held.with(|target| change(target, general.as_deref(), one, sessions::now_ms()))
                 .unwrap_or_else(|error| {
                     tracing::warn!(domain, %error, "what a drive leaves out was not written");

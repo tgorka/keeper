@@ -52,11 +52,11 @@ impl<'a> Device<'a> {
 
     fn call(&self, args: &[&str], status: i32, offline: bool) -> Value {
         let mut cmd = if offline {
-            let mut cmd = Command::new("unshare");
+            let mut cmd = crate::own_home::alone(Command::new("unshare"));
             cmd.args(["-Urn", "--", BIN]);
             cmd
         } else {
-            Command::new(BIN)
+            crate::own_home::alone(Command::new(BIN))
         };
         let out = cmd
             .args(["files", "--json", "--state"])

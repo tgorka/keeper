@@ -18,10 +18,12 @@ export function standRoom(
   stage: HTMLElement | null,
   room: RoomOnRiver | null,
   rock: Rect | null,
+  askBeside = false,
 ): void {
   if (stage === null) return;
   const on = room !== null && rock !== null;
   stage.toggleAttribute("data-roomed", on);
+  stage.toggleAttribute("data-room-ask", on && askBeside);
   for (const stone of stage.querySelectorAll<HTMLElement>(`[data-place="river"], [${UNDER}]`)) {
     if (on) {
       if (!stone.hasAttribute("inert")) stone.setAttribute("inert", "");

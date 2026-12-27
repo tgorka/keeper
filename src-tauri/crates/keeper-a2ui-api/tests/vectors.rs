@@ -1,7 +1,7 @@
 //! E01-REQ-14: `syncular/a2ui.vectors.json` is well formed. Every group the
 //! review named holds an accepted and a refused case; every refusal names a
 //! code and an `a2ui_` reason this crate declares, with that reason's code;
-//! every step names one of the eight operations; every generated value
+//! every step names one of the module's operations; every generated value
 //! expands over [`LIMITS`]; and the C4 cases sit at their bound and one past
 //! it. Every component of every definition is put to the catalog's closed
 //! schema with `jsonschema` 0.33, the validator `keeper-a2ui` uses: an
@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 const VECTORS: &str = include_str!("../../../../syncular/a2ui.vectors.json");
 
-/// The operations of A2UI/AD-9.
+/// The operations of A2UI/AD-9 and D-125.
 const OPERATIONS: &[&str] = &[
     "a2ui.surface_upsert",
     "a2ui.surface_delete",
@@ -26,6 +26,11 @@ const OPERATIONS: &[&str] = &[
     "a2ui.action_poll",
     "a2ui.state_watch",
     "a2ui.action_emit",
+    "a2ui.state_export",
+    "a2ui.state_check",
+    "a2ui.surface_restore",
+    "a2ui.kept_list",
+    "a2ui.kept_remove",
 ];
 
 /// The groups every implementation reproduces.

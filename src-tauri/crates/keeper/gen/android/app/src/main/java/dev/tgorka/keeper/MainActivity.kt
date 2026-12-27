@@ -20,6 +20,7 @@ class MainActivity : TauriActivity() {
   var wetInk: WetInkLayer? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    current = this
     // keeper's Rust half starts inside super.onCreate (WryActivity's lifecycle
     // observer calls Rust.create, which runs `run()` and `AppState::new`) —
     // before it has an app handle or a plugin to ask. So the four facts it
@@ -121,6 +122,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    if (current === this) current = null
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       wetInk?.release()
     }
@@ -134,11 +136,16 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private companion object {
-    const val KEEPERBOOK_ICON = "dev.tgorka.keeper.KeeperbookLauncher"
-    const val SHELF = "keeper://view/keeperbook"
-    const val PAIRING = "keeper://agents/pair"
+  companion object {
+    /** The live activity, updated across recreation so plugins never touch a destroyed window. */
+    @Volatile
+    var current: MainActivity? = null
+      private set
+
+    private const val KEEPERBOOK_ICON = "dev.tgorka.keeper.KeeperbookLauncher"
+    private const val SHELF = "keeper://view/keeperbook"
+    private const val PAIRING = "keeper://agents/pair"
     /** `Intent.ACTION_CREATE_NOTE`, public since Android 14. */
-    const val ACTION_CREATE_NOTE = "android.intent.action.CREATE_NOTE"
+    private const val ACTION_CREATE_NOTE = "android.intent.action.CREATE_NOTE"
   }
 }

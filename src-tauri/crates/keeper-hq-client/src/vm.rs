@@ -65,6 +65,23 @@ pub struct HqThisDeviceVm {
     pub name: String,
 }
 
+/// Whose domains are held here, as this device's own disk says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[ts(export)]
+pub enum HqHolderVm {
+    Nobody,
+    // `clientId` is this device's credential for them: another one after each sign-in.
+    #[serde(rename_all = "camelCase")]
+    Person {
+        server: String,
+        actor_id: String,
+        client_id: String,
+    },
+    /// Local startup failed before this device's holder could be read from disk or keychain.
+    Failed,
+}
+
 /// The agents server as Settings shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +104,11 @@ pub struct HqStatusVm {
     pub offer: Option<String>,
     /// Whether this device gets its credential by signing in (109.6).
     pub sign_in: HqSignInVm,
+    // Whose domains this device holds, also while no address is set; absent until that
+    // was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub holder: Option<HqHolderVm>,
 }
 
 /// Where this device stands with signing in to the agents server (109.6,

@@ -92,4 +92,24 @@ describe("visitEntries", () => {
     expect(items()).toHaveLength(1);
     expect(screen.queryByRole("separator")).toBeNull();
   });
+
+  it("renders a room visit as View with no drive marks, taking priority over any file field", () => {
+    const drive = { server: "https://hq.example.org", domain: "harbor", drive: "main" };
+    const { items } = listing([
+      on("Files", { stand: { at: "room", view: "files" }, file: null }),
+      on("Chats", {
+        stand: { at: "room", view: "inbox" },
+        file: {
+          node: { id: "f1", title: "Secret draft" },
+          place: { drive, id: "f1" },
+          path: [],
+          over: null,
+          row: null,
+        } as never,
+      }),
+    ]);
+    expect(items().map((item) => item.textContent)).toEqual(["Files, View", "Chats, View"]);
+    expect(screen.getAllByTitle("View")).toHaveLength(2);
+    expect(document.querySelector(".journey-drive-marks")).toBeNull();
+  });
 });

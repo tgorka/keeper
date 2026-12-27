@@ -1,5 +1,6 @@
 /* A view of keeper's stands on the stone (D-123): the rock, its flag, the house with its light, the flags and the top bar stay. What
- * the stones say goes, with the bank, the stone they came from and the edges. All of it stays mounted, as it was left. */
+ * the stones say goes, with the bank, the stone they came from and the edges. The Ask bar and conversation stay where free water fits
+ * (`data-room-ask`); otherwise they hide too. All of it stays mounted, as it was left. */
 .journey-plane[data-roomed]
 :is(
   [data-place="river"] > .journey-face,
@@ -7,14 +8,13 @@
   [data-place="right"],
   [data-place="source"],
   [data-preview],
-  .journey-ask,
-  .journey-talk,
   .journey-edge-layer,
   .journey-edges,
   .journey-edge-name,
   .journey-bank-track,
   .journey-bank-pager
-) {
+),
+.journey-plane[data-roomed]:not([data-room-ask]) :is(.journey-ask, .journey-talk) {
   visibility: hidden;
 }
 

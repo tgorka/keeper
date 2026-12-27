@@ -279,7 +279,7 @@ pub fn compute_egress(
         endpoints.push(EgressEndpointVm {
             url: host,
             kind: EgressKind::ModelProvider,
-            label: "Notes search provider".to_owned(),
+            label: "Model provider".to_owned(),
         });
     }
 
@@ -912,7 +912,7 @@ mod tests {
 
     /// An `openai` provider adds no destination the person did not configure
     /// (NFR-121): its stored base URL — port and all, as the grammar keeps it —
-    /// discloses exactly one "Notes search provider" row for its host, and the rest of
+    /// discloses exactly one "Model provider" row for its host, and the rest of
     /// the disclosure does not move.
     #[test]
     fn an_openai_provider_discloses_exactly_its_host_once() {
@@ -934,10 +934,7 @@ mod tests {
             .filter(|e| e.kind == EgressKind::ModelProvider)
             .map(|e| (e.url.as_str(), e.label.as_str()))
             .collect();
-        assert_eq!(
-            providers,
-            vec![("provider.example", "Notes search provider")]
-        );
+        assert_eq!(providers, vec![("provider.example", "Model provider")]);
         let rest: Vec<_> = with
             .iter()
             .filter(|e| e.kind != EgressKind::ModelProvider)

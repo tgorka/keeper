@@ -363,6 +363,9 @@ impl Hq {
 
         let outcome = {
             let _one = lock(&self.publishing);
+            if !self.waiting_write_allowed(&source.database, &source.actor, &source.replica) {
+                return refused("This drive is no longer on this device.");
+            }
             choose(
                 &target,
                 general.as_deref(),

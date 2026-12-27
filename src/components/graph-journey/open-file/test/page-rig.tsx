@@ -11,6 +11,8 @@ import { FakeDrive, FakeServer } from "@/lib/keeperbook/session/fake-drive";
 import { journalStore } from "@/lib/keeperbook/session/journal-store";
 import type { MemoryDisk } from "@/lib/keeperbook/session/memory-store";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { pageViewerLoaded } from "@/test/page-viewer-loaded";
@@ -39,6 +41,24 @@ const client = {
 beforeAll(pageViewerLoaded, 60_000);
 
 beforeEach(() => {
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  accountStore.getState().setSubscribedVm({
+    ...NO_ACCOUNT,
+    configured: false,
+    state: "none",
+    revision: 1,
+  });
+  hqHolderStore.getState().setHolder({
+    kind: "person",
+    server: "https://hq.example",
+    actorId: "me",
+    clientId: "c1",
+  });
   at.writable = true;
   vi.stubGlobal("localStorage", undefined);
   vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
@@ -58,6 +78,13 @@ afterEach(async () => {
   await settle(400);
   for (const all of [kept.headsKept, kept.texts, kept.acts, kept.picturesKept]) all.clear();
   resetLeafDraftsForTest();
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });

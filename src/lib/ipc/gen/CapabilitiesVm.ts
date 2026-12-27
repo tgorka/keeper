@@ -93,4 +93,10 @@ transcription: boolean,
  * D-120): `true` only on desktop Linux, where the shell made room for it
  * when the window was made. Elsewhere it has the separate window.
  */
-companionInside: boolean, };
+companionInside: boolean, 
+/**
+ * The Graph view's commands are linked on this build (`graph_ipc.rs`):
+ * `true` only on desktop macOS, `false` elsewhere so Graph is hidden from
+ * the menu, Places and palette where its commands would only refuse.
+ */
+graphView: boolean, };

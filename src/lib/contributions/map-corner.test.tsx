@@ -76,8 +76,9 @@ it("gives the new page to a tablet's bar where that stands, and no second way to
   document.body.append(bar);
   setMapBarSlot(bar);
   const { container } = draw();
-  const button = await within(bar).findByRole("button", { name: "New page" });
+  const button = within(bar).getByRole("button", NEW);
   expect(within(container).queryByRole("button")).toBeNull();
+  await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   expect(seen.make.mock.calls[0][0]).toBe(AT);
   await act(async () => {});
@@ -101,7 +102,8 @@ it("makes one page for two presses, from where the person stands", async () => {
   let made = () => {};
   seen.make.mockImplementation(() => new Promise<void>((done) => (made = done)));
   draw();
-  const button = await screen.findByRole("button", NEW);
+  const button = screen.getByRole("button", NEW);
+  await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   fireEvent.click(button);
   expect(button).toHaveAttribute("aria-busy", "true");
@@ -113,7 +115,9 @@ it("makes one page for two presses, from where the person stands", async () => {
 
 it("tells the act when the person has left the map", async () => {
   const { unmount } = draw();
-  fireEvent.click(await screen.findByRole("button", NEW));
+  const button = screen.getByRole("button", NEW);
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
   const still = seen.make.mock.calls[0][2] as () => boolean;
   expect(still()).toBe(true);
   // The map stands a moment longer than the person does.
@@ -128,19 +132,92 @@ it("tells the act when the person has left the map", async () => {
 it("says why there is no page, in the shelf's own words", async () => {
   seen.make.mockRejectedValue(new ShelfFailure("no_drive", "Choose a drive to start writing."));
   draw();
-  fireEvent.click(await screen.findByRole("button", NEW));
+  const button = screen.getByRole("button", NEW);
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
   await waitFor(() => expect(refuse).toHaveBeenCalledWith("Choose a drive to start writing."));
 });
 
-it("offers no page where no drive can be written", async () => {
-  seen.drives.mockResolvedValue([]);
-  draw();
-  await act(async () => {});
-  expect(screen.queryByRole("button", NEW)).toBeNull();
-  // One that comes later is heard of, and so is the last one leaving.
-  seen.drives.mockResolvedValue([{ server: "s", domain: "alpha", drive: "main" }]);
-  act(() => {
-    for (const tell of seen.told) tell();
-  });
-  expect(await screen.findByRole("button", NEW)).toBeInTheDocument();
+it.each([
+  ["in the wide map's corner", true],
+  ["in a tablet's bar", false],
+])("shows New page at once %s while drives load, and enables it once one is ready", async (_, wide) => {
+  seen.wide = wide;
+  let answerDrives: (list: { server: string; domain: string; drive: string }[]) => void = () => {};
+  seen.drives.mockImplementationOnce(
+    () =>
+      new Promise<{ server: string; domain: string; drive: string }[]>((resolve) => {
+        answerDrives = resolve;
+      }),
+  );
+  const bar = wide ? null : document.createElement("div");
+  if (bar !== null) {
+    document.body.append(bar);
+    setMapBarSlot(bar);
+  }
+  try {
+    const { rerender } = render(<MapCorner drives={[]} at={AT} onRefuse={refuse} />);
+    const scope = bar === null ? screen : within(bar);
+    // Present immediately before shelf.drives() resolves — never pops in later beside a finger.
+    const button = scope.getByRole("button", NEW);
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", "Waiting for your drives.");
+    expect(button).toHaveAttribute("aria-description", "Waiting for your drives.");
+    fireEvent.click(button);
+    expect(seen.make).not.toHaveBeenCalled();
+
+    // First read finishes with no drives yet: stays visible and disabled with a clear reason.
+    await act(async () => answerDrives([]));
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", "No drive is ready to write to yet.");
+    expect(button).toHaveAttribute("aria-description", "No drive is ready to write to yet.");
+
+    // As soon as drives arrive on the map, re-checks and enables cleanly in place.
+    seen.drives.mockResolvedValue([{ server: "s", domain: "alpha", drive: "main" }]);
+    rerender(<MapCorner drives={["alpha"]} at={AT} onRefuse={refuse} />);
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(button).not.toHaveAttribute("title");
+    expect(button).not.toHaveAttribute("aria-description");
+
+    // And if the last writable drive leaves, stays in place and disables again, then enables on shelf news.
+    seen.drives.mockResolvedValue([]);
+    act(() => {
+      for (const tell of seen.told) tell();
+    });
+    await waitFor(() => expect(button).toBeDisabled());
+    expect(button).toHaveAttribute("title", "No drive is ready to write to yet.");
+    seen.drives.mockResolvedValue([{ server: "s", domain: "alpha", drive: "main" }]);
+    act(() => {
+      for (const tell of seen.told) tell();
+    });
+    await waitFor(() => expect(button).toBeEnabled());
+  } finally {
+    if (bar !== null) {
+      act(() => setMapBarSlot(null));
+      bar.remove();
+    }
+  }
+});
+
+it("ignores an older slower shelf.drives() answer after a newer one already enabled New page", async () => {
+  type DriveList = { server: string; domain: string; drive: string }[];
+  let finishFirst: (list: DriveList) => void = () => {};
+  let finishSecond: (list: DriveList) => void = () => {};
+  seen.drives
+    .mockImplementationOnce(() => new Promise<DriveList>((resolve) => (finishFirst = resolve)))
+    .mockImplementationOnce(() => new Promise<DriveList>((resolve) => (finishSecond = resolve)));
+
+  const { rerender } = render(<MapCorner drives={[]} at={AT} onRefuse={refuse} />);
+  const button = screen.getByRole("button", NEW);
+  expect(button).toBeDisabled();
+
+  // Newer read starts when drives arrive and resolves first with a writable drive.
+  rerender(<MapCorner drives={["alpha"]} at={AT} onRefuse={refuse} />);
+  await act(async () => finishSecond([{ server: "s", domain: "alpha", drive: "main" }]));
+  expect(button).toBeEnabled();
+
+  // Stale first read finally finishes empty — must not revert New page back to disabled.
+  await act(async () => finishFirst([]));
+  expect(button).toBeEnabled();
+  expect(button).not.toHaveAttribute("title");
 });

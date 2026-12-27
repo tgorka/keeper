@@ -66,6 +66,19 @@ describe("what the map holds of it", () => {
     expect(result.current).toMatchObject({ open: true, dictate: 0 });
   });
 
+  it("quiets dictation and asked focus without changing open state or storage", () => {
+    const { result } = renderHook(() => useTalk(true, null));
+    act(() => {
+      result.current.ask();
+      result.current.speak();
+    });
+    expect(result.current).toMatchObject({ open: true, dictate: 1, asked: 1 });
+    expect(window.localStorage.getItem("keeper:river-talk-open")).toBe("1");
+    act(() => result.current.quiet());
+    expect(result.current).toMatchObject({ open: true, dictate: 0, asked: 0 });
+    expect(window.localStorage.getItem("keeper:river-talk-open")).toBe("1");
+  });
+
   it("leaves out a subject taken off until something else is before the person", () => {
     const { result, rerender } = renderHook(({ about }) => useTalk(true, about), {
       initialProps: { about: WALK },

@@ -33,6 +33,10 @@ export type Known = "there" | "not" | "unsure";
 
 /** A page's journal that no window has in hand any more. */
 export interface Orphan extends KeptJournal {
+  /** Ancestor journal ids still awaiting deletion from disk when an in-memory handoff replaced them. */
+  readonly gone?: readonly string[];
+  /** Pending picture-owner move inherited across an in-memory handoff while the disk could not be written. */
+  readonly move?: { readonly from: string; readonly to: string } | null;
   release(): void;
 }
 
@@ -113,9 +117,26 @@ export class Journal {
     return this.last;
   }
 
-  /** Whether everything the drive may lack is on this device's disk. */
+  /** Whether everything the drive may lack is on this device's disk and all superseded journals are removed. */
   get kept(): boolean {
-    return !this.holdsWork || (!this.broken && this.durable >= this.last);
+    return (
+      this.owed.gone.length === 0 &&
+      this.owed.move === null &&
+      (!this.holdsWork || (!this.broken && this.durable >= this.last))
+    );
+  }
+
+  /** Cleanup still owed to disk (superseded journals, picture moves, and lock releases) for in-memory handoff. */
+  get pendingCleanup(): {
+    readonly gone: readonly string[];
+    readonly move: { readonly from: string; readonly to: string } | null;
+    readonly written: readonly (() => void)[];
+  } {
+    return {
+      gone: [...this.owed.gone],
+      move: this.owed.move,
+      written: [...this.owed.written],
+    };
   }
 
   get failed(): boolean {
@@ -310,7 +331,7 @@ export class Journal {
 
   /** Whether the disk has to be written once more: it lacks something, or has something too much. */
   get owes(): boolean {
-    return this.broken || this.littered;
+    return this.broken || this.littered || this.owed.gone.length > 0 || this.owed.move !== null;
   }
 
   /** Writes down once more what the disk did not take. */
@@ -543,10 +564,16 @@ export class Journal {
       };
     }
     this.changed();
-    // Until it is kept here, theirs is the only one on the disk, and stays there.
+    // Until it is kept here, theirs (and any ancestor journals they inherited) are the only ones on disk, and stay there.
+    const inheritedMove = orphans.find((one) => one.move != null)?.move ?? null;
     this.owed = {
-      ...this.owed,
-      gone: [...this.owed.gone, ...orphans.map(({ head }) => head.id)],
+      move: this.owed.move ?? inheritedMove,
+      gone: [
+        ...new Set([
+          ...this.owed.gone,
+          ...orphans.flatMap(({ head, gone }) => [head.id, ...(gone ?? [])]),
+        ]),
+      ],
       written: [...this.owed.written, ...orphans.map(({ release }) => release)],
     };
     await this.keepText(stand);

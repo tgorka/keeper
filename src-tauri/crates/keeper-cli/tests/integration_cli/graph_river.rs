@@ -133,11 +133,11 @@ fn run(state: &Path, verb: &[&str], wrap: Option<&[&str]>) -> (Value, Option<i32
     let bin = env!("CARGO_BIN_EXE_keeper-cli");
     let mut command = match wrap {
         Some(wrapper) => {
-            let mut c = Command::new(wrapper[0]);
+            let mut c = crate::own_home::alone(Command::new(wrapper[0]));
             c.args(&wrapper[1..]).arg(bin);
             c
         }
-        None => Command::new(bin),
+        None => crate::own_home::alone(Command::new(bin)),
     };
     command
         .args(["--json", "graph", "--state"])

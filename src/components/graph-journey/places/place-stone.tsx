@@ -28,6 +28,7 @@ import {
   DRAWN_FACE,
   OF_A_CONVERSATION,
   ofAView,
+  roomAskWater,
   STONE_BAR_PX,
   type StoneNeeds,
   stoneRoom,
@@ -758,14 +759,17 @@ export function wide(
 }
 
 /**
- * The same rock for a view of keeper's own that asks for `width` (D-123). The bank is folded away under it, so what stands there
+ * The same rock for a view of keeper's own that asks for `width` (and optional `height` floor and
+ * preferred face width `prefer`, D-123). The bank is folded away under it, so what stands there
  * keeps the room it had. The layout comes back as it was where the map has no such stone.
  */
 export const forRoom = (
   layout: WritingLayout | null,
   size: { width: number; height: number },
   width: number,
-): WritingLayout | null => layout && widened(layout, size, ofAView(width));
+  height?: number,
+  prefer?: number,
+): WritingLayout | null => layout && widened(layout, size, ofAView(width, height, prefer));
 
 /**
  * One for each layout and what needs the room: a layout is another one with each size, and the map asks at every drawing. What
@@ -780,7 +784,7 @@ function widened(
 ): WritingLayout {
   const made = WIDE.get(layout) ?? new Map<string, WritingLayout>();
   WIDE.set(layout, made);
-  const key = [needs.width, needs.height, needs.map, needs.bank].join();
+  const key = [needs.width, needs.prefer ?? "", needs.height, needs.map, needs.bank].join();
   const known = made.get(key) ?? widen(layout, size, needs);
   made.set(key, known);
   return known;
@@ -791,13 +795,31 @@ function widen(
   size: { width: number; height: number },
   needs: StoneNeeds,
 ): WritingLayout {
-  const { river, side, parent, house } = layout;
+  const { river, side, ask, parent, house } = layout;
   const room = stoneRoom(size, house.left + LIGHT_PX, needs);
   // An Inspector takes of the height too.
   const low = river.height * DRAWN_FACE.height < needs.height + STONE_BAR_PX;
   if (room === null || low) return layout;
   const { left, width, channel, bank } = room;
-  if (needs.bank === 0) return { ...layout, river: { ...river, left, width } };
+  if (needs.bank === 0) {
+    const water = roomAskWater(size.width, room);
+    if (water === null) {
+      return { ...layout, river: { ...river, left, width }, askBeside: false };
+    }
+    const askWidth = Math.min(310, water.width * 0.9);
+    return {
+      ...layout,
+      river: { ...river, left, width },
+      side: { ...side, left: water.left, width: water.width },
+      ask: {
+        left: water.left + (water.width - askWidth) / 2,
+        top: river.top + river.height - 64,
+        width: askWidth,
+        height: ask.height,
+      },
+      askBeside: true,
+    };
+  }
   const back = Math.min(255, left - 12);
   return {
     ...layout,

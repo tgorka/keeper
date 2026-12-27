@@ -171,35 +171,50 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
     }
   }
 
+  /** The first start by somebody who has set the largest display and a large text: every step whole, both ways. */
+  @Test
+  fun theWayFromTheFirstStartWithALargeDisplay() {
+    val faults = mutableListOf<String>()
+    larger(400, "1.3")
+    try {
+      theWay { faults += faultsBothWays("large-$it") }
+    } finally {
+      asItWas()
+    }
+    assertEquals("nothing cut or covered", "", faults.joinToString("\n"))
+  }
+
   private fun steeredBy(mode: String) {
     shell("cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.$mode")
     SystemClock.sleep(3_000)
   }
 
-  private fun theWay(pictures: String) {
+  private fun theWay(pictures: String): Unit = theWay { offTheBars("$pictures-$it") }
+
+  private fun theWay(look: (String) -> Unit) {
     tap(KEEPER)
     page()
     until("the first start's question") { says("Encrypt your Matrix stores at rest") }
-    offTheBars("$pictures-1-encryption")
+    look("1-encryption")
     press("Continue")
     until("the welcome") { says("Welcome to keeper") }
-    offTheBars("$pictures-2-welcome")
+    look("2-welcome")
     press("Sign in with an organisation account")
     until("the setup link's field") { says("Paste a setup link") }
     assertTrue("a code can be scanned", says("Scan a QR code"))
-    offTheBars("$pictures-3-setup-link")
+    look("3-setup-link")
     press("Skip setup")
     until("the question before leaving") { js("!!document.querySelector('[role=alertdialog]')") == "true" }
-    offTheBars("$pictures-4-skip")
+    look("4-skip")
     js("[...document.querySelectorAll('[role=alertdialog] button')].at(-1).click()")
     until("keeper itself") { !says("Paste a setup link") }
     tap(KEEPERBOOK)
     // It never was told of a server, so there is no drive to choose.
     until("the shelf") { says("No server is set on this device.") }
-    offTheBars("$pictures-5-shelf")
+    look("5-shelf")
     press("Set the server")
     until("the place where it is set") { says("Server address") }
-    offTheBars("$pictures-6-server")
+    look("6-server")
   }
 
   /** A picture, and no button of the page reaches under the system's bar at the foot. */

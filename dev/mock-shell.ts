@@ -1516,6 +1516,7 @@ const ANSWERS: Record<string, unknown> = {
         notes: true,
         overlayTitleBar: !MOCK_LINUX,
         companionInside: MOCK_LINUX && MOCK_INSIDE !== null,
+        graphView: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
   /**
    * No agent drafts wait for approval. Without it the Approvals view's
@@ -3804,7 +3805,7 @@ const NO_ACCOUNT_VM: OrgAccountVm = {
   faults: [],
   offers: { providers: [], matrix: [] },
   restore: { sentence: null, pending: [], listeningOff: false },
-  revision: 0,
+  revision: 1,
 };
 
 const ACCOUNT_THIS_DEVICE: AccountDeviceVm = {
@@ -3916,7 +3917,7 @@ function signedInAccount(state: AccountStateVm, device = ACCOUNT_THIS_DEVICE): O
     // `syncing` carry them, and `offline`, `blocked` and the rest do not.
     offers: offersIn(state),
     restore: accountRestore,
-    revision: 0,
+    revision: 1,
   };
 }
 
@@ -4027,8 +4028,8 @@ if (accountVm.configured && new URLSearchParams(window.location.search).has("mov
 let accountWatcher: MockChannel<OrgAccountVm> | null = null;
 /** Per-drive and per-endpoint credential sources (`keychain` unless chosen). */
 const credentialSources = new Map<string, string>();
-/** Rust's per-process counter: every snapshot it emits is newer than the last. */
-let accountRevision = 0;
+/** Rust's per-process counter: every snapshot it emits is newer than the last (starts at 1). */
+let accountRevision = 1;
 /** Rust's throttle: an unforced sync inside this window answers the VM unchanged. */
 const ACCOUNT_SYNC_THROTTLE_MS = 15 * 60 * 1000;
 /** Boot is the last attempt, as the shell's boot-time background sync makes it. */
@@ -4778,6 +4779,7 @@ const hqNone: HqStatusVm = {
   devices: [],
   offer: null,
   signIn: HQ_SIGN_IN_UNAVAILABLE,
+  holder: { kind: "nobody" },
 };
 function hqPairedStatus(
   beta: HqStatusVm["databases"][number]["state"],
@@ -4788,6 +4790,12 @@ function hqPairedStatus(
     phase: "paired",
     sentence: `Paired with ${HQ_HOST}.`,
     device: HQ_DEVICE,
+    holder: {
+      kind: "person",
+      server: HQ_SERVER,
+      actorId: "mock-actor",
+      clientId: HQ_DEVICE.clientId,
+    },
     databases: [hqDb("alpha", "connected"), hqDb("beta", beta)],
     waitingHere: 0,
     devices: hqDevices,
@@ -4836,6 +4844,12 @@ function hqFixture(): HqStatusVm {
         phase: "removed",
         sentence: `This device was removed from ${HQ_HOST}. It no longer syncs, and what it holds stays readable here until you remove it.`,
         device: HQ_DEVICE,
+        holder: {
+          kind: "person",
+          server: HQ_SERVER,
+          actorId: "mock-actor",
+          clientId: HQ_DEVICE.clientId,
+        },
         databases: [hqDb("alpha", "removed"), hqDb("beta", "removed")],
         waitingHere: 0,
         devices: [],
@@ -4894,6 +4908,12 @@ function hqCleared(waiting: Record<string, number>): HqStatusVm {
         : ` ${n} changes wait on this device.`;
   return {
     ...hqNone,
+    holder: {
+      kind: "person",
+      server: HQ_SERVER,
+      actorId: "mock-actor",
+      clientId: HQ_DEVICE.clientId,
+    },
     sentence: `No server is set. What you write to your agents waits on this device.${clause(all)}`,
     databases: Object.entries(waiting).map(([name, n]) => {
       const db = hqDb(name, "noServer");
@@ -10079,7 +10099,13 @@ const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> 
   },
   hq_server_set: (payload) => {
     const typed = String(payload.url ?? "").trim();
-    if (typed === "") return hqPublish({ ...hqNone, waitingHere: 0 });
+    if (typed === "") {
+      return hqPublish({
+        ...hqNone,
+        holder: hqStatus.holder?.kind === "person" ? hqStatus.holder : { kind: "nobody" },
+        waitingHere: 0,
+      });
+    }
     if (!typed.includes("://")) {
       hqRefuse(
         "A server address starts with https:// or http://, as in https://agents.example.org.",
@@ -12327,6 +12353,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   // No native layer in a browser: a Keeperbook page draws its own wet stroke.
   wet_ink: () => ({ on: false, seq: 0 }),
+  // A browser keeps its cookies by itself.
+  choices_keep: () => null,
+  system_bars: () => null,
   // --- Voice (Epic 62, Story 62.5) ----------------------------------------
   voice_availability: () => voiceUnavailable(),
   voice_watch: (payload) => {

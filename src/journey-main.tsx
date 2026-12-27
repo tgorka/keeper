@@ -19,7 +19,10 @@ import { Database } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { SystemTheme } from "@/components/system-theme";
-import { useLastWords } from "@/hooks/use-last-words";
+import { Toaster } from "@/components/ui/sonner";
+import { useCloseReport } from "@/hooks/use-close-report";
+import { usePrincipalMirrors } from "@/hooks/use-hq-holder-mirror";
+import { useEditorsKey } from "@/hooks/use-turn";
 import { DesktopJourneyFileWindow, DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
@@ -102,7 +105,9 @@ export function Crumb({ text }: { text: string }) {
 }
 
 export function JourneyWindow({ search }: { search: string }) {
-  useLastWords();
+  usePrincipalMirrors();
+  useCloseReport();
+  const editors = useEditorsKey();
   const [resolved, setResolved] = useState<Resolved>({ kind: "resolving" });
 
   useEffect(() => {
@@ -137,12 +142,14 @@ export function JourneyWindow({ search }: { search: string }) {
       {resolved.kind === "ready" ? (
         fileMode ? (
           <DesktopJourneyFileWindow
+            key={editors}
             focus={resolved.focus}
             onTitle={onFocusTitle}
             crumb={<Crumb text={resolved.focus.domain} />}
           />
         ) : (
           <DesktopJourneyView
+            key={editors}
             focus={resolved.focus}
             detached
             onFocusTitle={onFocusTitle}
@@ -159,6 +166,8 @@ export function JourneyWindow({ search }: { search: string }) {
           )}
         </>
       )}
+      {/* A file or a node is written in here: what the disk does not take is said here too. */}
+      <Toaster />
     </main>
   );
 }
