@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use keeper_a2ui_api::{
     ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PeerId, PortError, RemoteCallback,
-    SnapshotRow, StateBackend, StoredSurface, SurfaceRow,
+    SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -136,6 +136,32 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     INSERT INTO meta (key, value) VALUES ('kept_wipe_owed', 2);
     ALTER TABLE surface ADD COLUMN unread_restore INTEGER NOT NULL DEFAULT 0;",
+    // v8 (Story 1.4, AD-18): unsent typed text on this device alone, isolated
+    // by authoritative owner `(owner_server, owner_person)`, carried with kept
+    // states on cascade, and never read by any replicating backend.
+    "CREATE TABLE IF NOT EXISTS typed (
+        surface_id TEXT NOT NULL REFERENCES surface ON DELETE CASCADE,
+        owner_server TEXT NOT NULL,
+        owner_person TEXT NOT NULL,
+        typed TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (surface_id, owner_server, owner_person)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS kept_typed (
+        kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
+        owner_server TEXT NOT NULL,
+        owner_person TEXT NOT NULL,
+        typed TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        PRIMARY KEY (kept_seq, owner_server, owner_person)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS kept_typed_dropped (
+        owner_server TEXT NOT NULL,
+        owner_person TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        PRIMARY KEY (owner_server, owner_person)
+    ) STRICT;",
 ];
 
 /// How long a statement waits for another connection.
@@ -420,12 +446,15 @@ fn removes(change: &Change) -> bool {
         | Change::RemoveKept { .. }
         | Change::RemoveKeptOf { .. }
         | Change::RemoveLeft { .. }
-        | Change::ExpireKept { .. } => true,
+        | Change::ExpireKept { .. }
+        | Change::DeleteTyped { .. }
+        | Change::ClearSurfaceTyped { .. } => true,
         Change::PutSurface(_)
         | Change::ReplaceState { .. }
         | Change::AppendDelta { .. }
         | Change::AppendAction { .. }
-        | Change::DropActions { .. } => false,
+        | Change::DropActions { .. }
+        | Change::PutTyped { .. } => false,
     }
 }
 
@@ -501,8 +530,10 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
             MIGRATIONS.len()
         )));
     }
-    if applied == MIGRATIONS.len() {
+    if applied >= 7 {
         ensure_v7_kept_content_columns(&tx)?;
+    }
+    if applied == MIGRATIONS.len() {
         return tx.commit().map_err(storage);
     }
     for step in &MIGRATIONS[applied..] {
@@ -871,6 +902,34 @@ fn apply(
             kept::left_is_removed(tx)?;
         }
         Change::ExpireKept { now_ms } => kept::expire(tx, *now_ms)?,
+        Change::PutTyped {
+            surface_id,
+            owner,
+            typed,
+            bytes,
+            updated_at_ms,
+        } => {
+            tx.prepare_cached(
+                "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, \
+                 updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (surface_id, owner_server, owner_person) DO UPDATE SET \
+                 typed = excluded.typed, bytes = excluded.bytes, \
+                 updated_at_ms = excluded.updated_at_ms",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    surface_id,
+                    owner.server,
+                    owner.person,
+                    typed,
+                    to_sql(*bytes),
+                    to_sql(*updated_at_ms),
+                ])
+            })
+            .map_err(storage)?;
+        }
+        Change::DeleteTyped { surface_id, owner } => kept::delete_typed(tx, surface_id, owner)?,
+        Change::ClearSurfaceTyped { surface_id } => kept::clear_surface_typed(tx, surface_id)?,
     }
     Ok(())
 }
@@ -915,14 +974,29 @@ impl StateBackend for LocalSqliteBackend {
             .collect()
     }
 
-    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
+    fn kept(&self, now_ms: u64, owner: &TypedOwner) -> Result<Vec<KeptRow>, PortError> {
         let conn = self.conn()?;
-        kept::all(&conn, now_ms)
+        kept::all(&conn, now_ms, owner)
     }
 
-    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
+    fn kept_whole(
+        &self,
+        kept_id: &str,
+        now_ms: u64,
+        owner: &TypedOwner,
+    ) -> Result<Option<KeptWhole>, PortError> {
         let conn = self.conn()?;
-        kept::whole(&conn, kept_id, now_ms)
+        kept::whole(&conn, kept_id, now_ms, owner)
+    }
+
+    fn typed_get(&self, surface_id: &str, owner: &TypedOwner) -> Result<Option<String>, PortError> {
+        let conn = self.conn()?;
+        kept::typed_get(&conn, surface_id, owner)
+    }
+
+    fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
+        let conn = self.conn()?;
+        kept::typed_dropped(&conn, owner)
     }
 
     fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
@@ -1032,8 +1106,8 @@ impl StateBackend for LocalSqliteBackend {
     fn on_remote(&self, _callback: RemoteCallback) {}
 }
 
-/// Take a store's file back to schema `version` (5 or 6), with everything in it:
-/// what a keeper of before left. Its columns are held against those that
+/// Take a store's file back to schema `version` (5, 6 or 7), with everything in
+/// it: what a keeper of before left. Its columns are held against those that
 /// version's own steps make.
 #[cfg(test)]
 pub(crate) fn back_to(version: usize, data_dir: &Path) {
@@ -1051,12 +1125,16 @@ pub(crate) fn back_to(version: usize, data_dir: &Path) {
         before.execute_batch(step).expect("a step");
     }
     let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
-    conn.execute_batch(
-        "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
-         ALTER TABLE surface DROP COLUMN unread_restore; \
-         DELETE FROM meta WHERE key LIKE 'kept_%';",
-    )
-    .expect("back to v6");
+    conn.execute_batch("DROP TABLE kept_typed_dropped; DROP TABLE kept_typed; DROP TABLE typed;")
+        .expect("back to v7");
+    if version < 7 {
+        conn.execute_batch(
+            "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
+             ALTER TABLE surface DROP COLUMN unread_restore; \
+             DELETE FROM meta WHERE key LIKE 'kept_%';",
+        )
+        .expect("back to v6");
+    }
     if version < 6 {
         conn.execute_batch(
             "ALTER TABLE surface DROP COLUMN restored; \
@@ -1622,7 +1700,7 @@ mod tests {
         }
 
         let json_whole = backend
-            .kept_whole("json-1", 1_766_016_000_000)
+            .kept_whole("json-1", 1_766_016_000_000, &TypedOwner::local_unpaired())
             .expect("read json")
             .expect("present");
         assert!(!json_whole.state_lost);
@@ -1630,7 +1708,7 @@ mod tests {
         assert_eq!(json_whole.undo_target, None);
 
         let raw_whole = backend
-            .kept_whole("raw-1", 1_766_016_000_000)
+            .kept_whole("raw-1", 1_766_016_000_000, &TypedOwner::local_unpaired())
             .expect("read raw")
             .expect("present");
         assert!(

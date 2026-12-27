@@ -546,6 +546,10 @@ fn modules(
             })
             .collect()
     });
+    let a2ui_owner = crate::desktop::typed_owner_provider({
+        let hq = hq.clone();
+        move || hq.clone()
+    });
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module_with_domains(domains, crate::desktop::home(hq)),
         Arc::new(
@@ -557,7 +561,7 @@ fn modules(
             )
             .with_view(view),
         ),
-        crate::desktop::a2ui_module(a2ui),
+        crate::desktop::a2ui_module(a2ui, Some(a2ui_owner)),
         // Story E05 S2 (D-1): the window's Hq-backed features, the person's
         // over the pair alone (every operation `decide` or `secret`).
         Arc::new(window),
@@ -745,15 +749,24 @@ fn open_a2ui(
     owned: &Arc<A2uiOwned>,
 ) -> Result<(), HeadlessError> {
     let settings = keeper_a2ui::SyncSettings::parse(store.a2ui_sync().0.as_deref(), None);
+    let hq = hq.map(DaemonHq::hq);
+    let owner = crate::desktop::typed_owner_provider({
+        let hq = hq.clone();
+        move || hq.clone()
+    });
     if settings.target.is_none() {
         store::opened(A2UI_DB);
-        let composed = keeper_a2ui::compose(data_dir, Arc::new(keeper_a2ui::SystemClock), None)
-            .map_err(|error| HeadlessError::A2ui(error.to_string()))?;
+        let composed = keeper_a2ui::compose_with_owner(
+            data_dir,
+            Arc::new(keeper_a2ui::SystemClock),
+            None,
+            owner,
+        )
+        .map_err(|error| HeadlessError::A2ui(error.to_string()))?;
         let _ = owned.slot.store.set(composed.store);
         return Ok(());
     }
     let (dir, state, running) = (data_dir.to_path_buf(), Arc::clone(store), Arc::clone(owned));
-    let hq = hq.map(DaemonHq::hq);
     let task = tokio::spawn(async move {
         let mut stop = running.stopping.subscribe();
         // The server through the settings layers keeperd installed: never a
@@ -786,13 +799,20 @@ fn open_a2ui(
             }
             store::opened(A2UI_DB);
             let clock: Arc<dyn keeper_a2ui::Clock> = Arc::new(keeper_a2ui::SystemClock);
-            Some(match keeper_a2ui::compose(&dir, Arc::clone(&clock), link) {
-                Err(error) if linked => {
-                    tracing::warn!(target: "keeper::daemon", %error, "a2ui: the sync target's replica did not take the store; surfaces stay on this device until the next start");
-                    keeper_a2ui::compose(&dir, clock, None)
-                }
-                composed => composed,
-            })
+            Some(
+                match keeper_a2ui::compose_with_owner(
+                    &dir,
+                    Arc::clone(&clock),
+                    link,
+                    Arc::clone(&owner),
+                ) {
+                    Err(error) if linked => {
+                        tracing::warn!(target: "keeper::daemon", %error, "a2ui: the sync target's replica did not take the store; surfaces stay on this device until the next start");
+                        keeper_a2ui::compose_with_owner(&dir, clock, None, owner)
+                    }
+                    composed => composed,
+                },
+            )
         })
         .await;
         let composed = match opened {

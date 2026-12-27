@@ -28,13 +28,20 @@ import {
 } from "@/lib/stores/a2ui-pointer";
 import {
   A2UI_KNOWN_CATALOG_IDS,
+  A2UI_LOCKED_REASON,
+  A2UI_TYPED_OWNER_CHANGED_REASON,
+  A2UI_UNKNOWN_SURFACE_REASON,
   type A2uiStateGetOutput,
   type A2uiTransport,
+  isA2uiCallError,
 } from "@/lib/stores/a2ui-transport";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 
 /** The surface id grammar every layer enforces (A2UI/AD-6). */
 export const A2UI_SURFACE_ID_PATTERN = /^[a-z][a-z0-9_]{2,55}$/;
+
+/** Debounce interval after the last key before sending `a2ui.typed_keep` (A2UI/AD-18). */
+export const A2UI_TYPED_DEBOUNCE_MS = 2_000;
 
 /** How many recorded errors the mirror keeps, newest last. */
 const ERRORS_KEPT = 100;
@@ -143,6 +150,8 @@ export interface A2uiMirrorOptions {
   now?: () => number;
 }
 
+export type A2uiDraftHydratedListener = (draft: unknown) => void;
+
 export interface A2uiMirror {
   readonly store: StoreApi<A2uiMirrorState>;
   /**
@@ -160,10 +169,17 @@ export interface A2uiMirror {
   /** The messages that draw the surface as it stands; `[]` when unknown or not drawable. */
   replay(surfaceId: string): A2uiMessage[];
   listen(surfaceId: string, listener: A2uiListener): () => void;
+  /** Called when `a2ui.typed_get` hydrates `/draft` for `surfaceId` without overwriting newer typing. */
+  onDraftHydrated(surfaceId: string, listener: A2uiDraftHydratedListener): () => void;
   /** Emits a click; `false` when the surface is gone or an action is still pending. */
   emitAction(surfaceId: string, request: A2uiActionRequest): boolean;
   rememberDraft(surfaceId: string, value: unknown): void;
   draft(surfaceId: string): unknown;
+  /**
+   * Cancels pending debounce timers and immediately sends & awaits durable `a2ui.typed_keep`
+   * confirmation for `surfaceId` (or every live surface with pending typing when omitted).
+   */
+  flushTyped(surfaceId?: string): Promise<void>;
   recordError(surfaceId: string | null, code: A2uiMirrorErrorCode, message: string): void;
   reportPaint(painted: { surfaceId: string; revision: number; receivedAt: number }): void;
   dispose(): void;
@@ -186,6 +202,294 @@ function jsonClone(value: unknown): unknown {
     return undefined;
   }
   return JSON.parse(JSON.stringify(value));
+}
+
+const SECRET_TYPES: ReadonlySet<string> = new Set(["password", "secret", "obscured"]);
+
+/**
+ * Canonical secret-field predicate matching Rust's `validate::is_secret_component`:
+ * - explicit `secret: true`, OR
+ * - `inputType`, `type`, or `variant` equal (case-insensitively) to `"password"`, `"secret"`, or
+ *   `"obscured"`, OR
+ * - component name containing `"password"` or `"secret"` (case-insensitively).
+ */
+export function isSecretA2uiComponent(component: Record<string, unknown>): boolean {
+  if (component.secret === true) {
+    return true;
+  }
+  for (const key of ["inputType", "type", "variant"] as const) {
+    const value = component[key];
+    if (typeof value === "string" && SECRET_TYPES.has(value.toLowerCase())) {
+      return true;
+    }
+  }
+  const name = component.component;
+  if (typeof name === "string") {
+    const lower = name.toLowerCase();
+    if (lower.includes("password") || lower.includes("secret")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canonicalDraftPointer(pointer: unknown): string | null {
+  if (typeof pointer !== "string" || !pointer.startsWith("/draft/")) {
+    return null;
+  }
+  const segments = parsePointer(pointer);
+  if (segments === null || segments.length < 2 || segments[0] !== "draft") {
+    return null;
+  }
+  if (hasForbiddenSegment(segments)) {
+    return null;
+  }
+  return formatPointer(segments);
+}
+
+/** Every canonical `/draft/...` pointer bound by a secret-marked component in `components`. */
+export function secretDraftPathsOf(
+  components: readonly Record<string, unknown>[],
+): ReadonlySet<string> {
+  const paths = new Set<string>();
+  for (const component of components) {
+    if (!isSecretA2uiComponent(component)) {
+      continue;
+    }
+    for (const value of Object.values(component)) {
+      if (!isRecord(value)) {
+        continue;
+      }
+      const pointer = canonicalDraftPointer(value["@path"]);
+      if (pointer !== null) {
+        paths.add(pointer);
+      }
+    }
+  }
+  return paths;
+}
+
+function containsDraftPath(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i += 1) {
+        stack.push(item[i]);
+      }
+    } else if (isRecord(item)) {
+      if (canonicalDraftPointer(item["@path"]) !== null) {
+        return true;
+      }
+      for (const child of Object.values(item)) {
+        stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+/** Whether any component in `components` binds a path under `/draft/`. */
+function hasDraftBinding(components: readonly Record<string, unknown>[]): boolean {
+  return components.some((component) => containsDraftPath(component));
+}
+
+/** Collect every `/draft/...` pointer referenced inside the action of `sourceComponentId`. */
+function actionDraftPaths(
+  components: readonly Record<string, unknown>[],
+  sourceComponentId: string,
+): string[] {
+  const component = components.find((item) => item.id === sourceComponentId);
+  if (component === undefined || !isRecord(component.action)) {
+    return [];
+  }
+  const found = new Set<string>();
+  const stack: unknown[] = [component.action];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i += 1) {
+        stack.push(item[i]);
+      }
+    } else if (isRecord(item)) {
+      const pointer = canonicalDraftPointer(item["@path"]);
+      if (pointer !== null) {
+        found.add(pointer);
+      }
+      for (const child of Object.values(item)) {
+        stack.push(child);
+      }
+    }
+  }
+  return [...found];
+}
+
+function isSecretPointer(
+  segments: readonly string[],
+  secretSegments: readonly (readonly string[])[],
+): boolean {
+  return secretSegments.some(
+    (secret) =>
+      segments.length >= secret.length && secret.every((token, index) => segments[index] === token),
+  );
+}
+
+/**
+ * Flatten a `/draft` subtree into a canonical `/draft/...` pointer map for `a2ui.typed_keep`,
+ * stripping secret-marked paths and omitting cleared/empty fields (`""`, `null`, `undefined`,
+ * empty arrays, empty objects) so clearing all fields produces `{}`.
+ */
+export function draftToTyped(
+  draft: unknown,
+  secretPaths: ReadonlySet<string>,
+  sentValues?: ReadonlyMap<string, string>,
+): Record<string, unknown> {
+  if (!isRecord(draft)) {
+    return {};
+  }
+  const secretSegments: string[][] = [];
+  for (const path of secretPaths) {
+    const parsed = parsePointer(path);
+    if (parsed !== null && parsed.length >= 2 && parsed[0] === "draft") {
+      secretSegments.push(parsed);
+    }
+  }
+  const out: Record<string, unknown> = {};
+  const walk = (node: Record<string, unknown>, prefix: readonly string[]) => {
+    for (const [key, value] of Object.entries(node)) {
+      if (value === undefined || value === null || value === "") {
+        continue;
+      }
+      const next = [...prefix, key];
+      if (hasForbiddenSegment(next) || isSecretPointer(next, secretSegments)) {
+        continue;
+      }
+      if (isRecord(value)) {
+        walk(value, next);
+        continue;
+      }
+      if (Array.isArray(value) && value.length === 0) {
+        continue;
+      }
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        continue;
+      }
+      const pointer = formatPointer(next);
+      const cloned = jsonClone(value);
+      if (sentValues !== undefined && sentValues.get(pointer) === JSON.stringify(cloned)) {
+        continue;
+      }
+      out[pointer] = cloned;
+    }
+  };
+  walk(draft, ["draft"]);
+  return out;
+}
+
+function stripNestedSecret(
+  node: unknown,
+  rest: readonly string[],
+): { value: unknown; emptied: boolean } {
+  if (rest.length === 0) {
+    return { value: undefined, emptied: true };
+  }
+  if (!isRecord(node)) {
+    return { value: node, emptied: false };
+  }
+  const [head, ...tail] = rest as [string, ...string[]];
+  if (Object.getOwnPropertyDescriptor(node, head) === undefined) {
+    return { value: node, emptied: false };
+  }
+  const copy: Record<string, unknown> = { ...node };
+  if (tail.length === 0) {
+    delete copy[head];
+    return { value: copy, emptied: Object.keys(copy).length === 0 };
+  }
+  const nested = stripNestedSecret(copy[head], tail);
+  if (nested.emptied) {
+    delete copy[head];
+    return { value: copy, emptied: Object.keys(copy).length === 0 };
+  }
+  copy[head] = nested.value;
+  return { value: copy, emptied: false };
+}
+
+/**
+ * Reconstruct a `/draft` subtree from Rust's `/draft/...` pointer map (`a2ui.typed_get`),
+ * stripping any secret-marked paths (exact, descendant, or nested under an ancestor pointer).
+ */
+export function typedToDraft(
+  typed: Record<string, unknown>,
+  secretPaths: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  const secretSegments: string[][] = [];
+  for (const path of secretPaths) {
+    const parsed = parsePointer(path);
+    if (parsed !== null && parsed.length >= 2 && parsed[0] === "draft") {
+      secretSegments.push(parsed);
+    }
+  }
+  let draft: unknown = {};
+  let any = false;
+  for (const [pointer, rawValue] of Object.entries(typed)) {
+    const segments = parsePointer(pointer);
+    if (
+      segments === null ||
+      segments.length < 2 ||
+      segments[0] !== "draft" ||
+      hasForbiddenSegment(segments) ||
+      isSecretPointer(segments, secretSegments)
+    ) {
+      continue;
+    }
+    let value = jsonClone(rawValue);
+    let dropped = false;
+    for (const secret of secretSegments) {
+      if (
+        segments.length < secret.length &&
+        segments.every((token, index) => secret[index] === token)
+      ) {
+        const stripped = stripNestedSecret(value, secret.slice(segments.length));
+        if (stripped.emptied) {
+          dropped = true;
+          break;
+        }
+        value = stripped.value;
+      }
+    }
+    if (dropped || value === undefined || value === null) {
+      continue;
+    }
+    try {
+      draft = setAt(draft, segments.slice(1), value);
+      any = true;
+    } catch {
+      // Ignore malformed conflicting paths without logging typed content.
+    }
+  }
+  return any && isRecord(draft) && Object.keys(draft).length > 0 ? draft : undefined;
+}
+
+function isLockedError(error: unknown): boolean {
+  return (
+    isA2uiCallError(error) && error.code === "UNAVAILABLE" && error.reason === A2UI_LOCKED_REASON
+  );
+}
+
+function isOwnerChangedError(error: unknown): boolean {
+  return (
+    isA2uiCallError(error) &&
+    error.code === "CONFLICT" &&
+    error.reason === A2UI_TYPED_OWNER_CHANGED_REASON
+  );
+}
+
+function isUnknownSurfaceError(error: unknown): boolean {
+  return (
+    isA2uiCallError(error) &&
+    error.code === "NOT_FOUND" &&
+    error.reason === A2UI_UNKNOWN_SURFACE_REASON
+  );
 }
 
 const utf8 = new TextEncoder();
@@ -354,9 +658,238 @@ export function createA2uiMirror(
   }));
   const drafts = new Map<string, unknown>();
   const listeners = new Map<string, Set<A2uiListener>>();
+  const draftHydrationListeners = new Map<string, Set<A2uiDraftHydratedListener>>();
   const buffers = new Map<string, A2uiBatchVm[]>();
+  interface TypedState {
+    version: number;
+    turn: number | undefined;
+    dirty: boolean;
+    persistedNonEmpty: boolean;
+    hydratedOnce: boolean;
+    ownerStale: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+    hydrating: Promise<void> | null;
+    writing: Promise<void> | null;
+    /** `/draft/...` pointers whose current value was already sent by an action. */
+    sentValues: Map<string, string>;
+  }
+  const typedStates = new Map<string, TypedState>();
   let stop: (() => void) | null = null;
   let disposed = false;
+
+  const getTypedState = (surfaceId: string): TypedState => {
+    let state = typedStates.get(surfaceId);
+    if (state === undefined) {
+      state = {
+        version: 0,
+        turn: undefined,
+        dirty: false,
+        persistedNonEmpty: false,
+        hydratedOnce: false,
+        ownerStale: false,
+        timer: null,
+        hydrating: null,
+        writing: null,
+        sentValues: new Map(),
+      };
+      typedStates.set(surfaceId, state);
+    }
+    return state;
+  };
+
+  const clearTypedState = (surfaceId: string) => {
+    const state = typedStates.get(surfaceId);
+    if (state?.timer !== null && state?.timer !== undefined) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    typedStates.delete(surfaceId);
+  };
+
+  const notifyDraftHydrated = (surfaceId: string, draft: unknown) => {
+    for (const listener of [...(draftHydrationListeners.get(surfaceId) ?? [])]) {
+      try {
+        listener(jsonClone(draft));
+      } catch (error) {
+        report("a2ui.listener_failed", error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+  };
+
+  const hydrateTyped = (surfaceId: string, replaceExisting: boolean) => {
+    const state = getTypedState(surfaceId);
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.hydratedOnce = true;
+    state.ownerStale = false;
+    const startVersion = state.version;
+    let call: Promise<{ surface_id: string; typed: Record<string, unknown>; turn: number }>;
+    try {
+      call = transport.call("a2ui.typed_get", { surface_id: surfaceId });
+    } catch {
+      return;
+    }
+    const run = call
+      .then(
+        (answer) => {
+          if (disposed || store.getState().surfaces[surfaceId] === undefined) {
+            return;
+          }
+          if (typedStates.get(surfaceId) !== state) {
+            return;
+          }
+          state.turn = answer.turn;
+          state.ownerStale = false;
+          const entry = store.getState().surfaces[surfaceId];
+          if (entry === undefined) {
+            return;
+          }
+          const secretPaths = secretDraftPathsOf(entry.components);
+          const hydrated = isRecord(answer.typed)
+            ? typedToDraft(answer.typed, secretPaths)
+            : undefined;
+          state.persistedNonEmpty = hydrated !== undefined;
+          // Race guard: never overwrite newer in-memory typing that arrived while typed_get was in flight.
+          if (state.version !== startVersion) {
+            return;
+          }
+          state.sentValues.clear();
+          if (hydrated !== undefined) {
+            drafts.set(surfaceId, hydrated);
+            notifyDraftHydrated(surfaceId, hydrated);
+          } else if (replaceExisting && drafts.has(surfaceId)) {
+            drafts.delete(surfaceId);
+            notifyDraftHydrated(surfaceId, {});
+          }
+        },
+        (error: unknown) => {
+          if (disposed || isLockedError(error) || isUnknownSurfaceError(error)) {
+            // Locked or gone: preserve in-memory `/draft` text intact and log no typed text.
+            return;
+          }
+          report("a2ui.typed_get_failed", new Error("a2ui.typed_get failed"));
+        },
+      )
+      .finally(() => {
+        if (state.hydrating === run) {
+          state.hydrating = null;
+        }
+      });
+    state.hydrating = run;
+  };
+
+  const sendTyped = (surfaceId: string): Promise<void> => {
+    const state = typedStates.get(surfaceId);
+    if (state === undefined) {
+      return Promise.resolve();
+    }
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    const prev = state.writing ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(async () => {
+        if (state.hydrating !== null) {
+          await state.hydrating.catch(() => undefined);
+        }
+        if (disposed || state.ownerStale || !state.dirty) {
+          return;
+        }
+        if (typedStates.get(surfaceId) !== state) {
+          return;
+        }
+        const entry = store.getState().surfaces[surfaceId];
+        if (entry === undefined) {
+          state.dirty = false;
+          return;
+        }
+        const writeVersion = state.version;
+        const secretPaths = secretDraftPathsOf(entry.components);
+        const typed = draftToTyped(drafts.get(surfaceId), secretPaths, state.sentValues);
+        const isNonEmpty = Object.keys(typed).length > 0;
+        if (!isNonEmpty && !state.persistedNonEmpty) {
+          if (state.version === writeVersion) {
+            state.dirty = false;
+          }
+          return;
+        }
+        const input =
+          state.turn === undefined
+            ? { surface_id: surfaceId, typed }
+            : { surface_id: surfaceId, typed, turn: state.turn };
+        try {
+          const answer = await transport.call("a2ui.typed_keep", input);
+          if (disposed || typedStates.get(surfaceId) !== state) {
+            return;
+          }
+          state.turn = answer.turn;
+          state.persistedNonEmpty = isNonEmpty;
+          if (state.version === writeVersion) {
+            state.dirty = false;
+          }
+        } catch (error: unknown) {
+          if (disposed || typedStates.get(surfaceId) !== state) {
+            return;
+          }
+          if (isLockedError(error)) {
+            // Preserve in-memory `/draft` text intact while locked; keep dirty so unlock/next edit persists it.
+            return;
+          }
+          if (isOwnerChangedError(error)) {
+            // Account changed: refuse stale debounce and never write under the new account.
+            state.ownerStale = true;
+            state.turn = undefined;
+            state.dirty = false;
+            if (state.timer !== null) {
+              clearTimeout(state.timer);
+              state.timer = null;
+            }
+            return;
+          }
+          if (isUnknownSurfaceError(error)) {
+            state.dirty = false;
+            return;
+          }
+          // AD-18: never include typed text or raw error payloads in logs.
+          report("a2ui.typed_keep_failed", new Error("a2ui.typed_keep failed"));
+        }
+      })
+      .finally(() => {
+        if (state.writing === run) {
+          state.writing = null;
+        }
+      });
+    state.writing = run;
+    return run;
+  };
+
+  const flushTyped = async (surfaceId?: string): Promise<void> => {
+    if (disposed) {
+      return;
+    }
+    const targets = surfaceId !== undefined ? [surfaceId] : [...typedStates.keys()];
+    const waits: Promise<void>[] = [];
+    for (const id of targets) {
+      const state = typedStates.get(id);
+      if (state === undefined) {
+        continue;
+      }
+      if (state.timer !== null) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      if (state.dirty) {
+        waits.push(sendTyped(id));
+      } else if (state.writing !== null) {
+        waits.push(state.writing);
+      }
+    }
+    await Promise.allSettled(waits);
+  };
 
   const recordError = (surfaceId: string | null, code: A2uiMirrorErrorCode, message: string) => {
     store.setState((state) => ({
@@ -535,7 +1068,11 @@ export function createA2uiMirror(
       return;
     }
     const revision = definitionsOnly ? (current?.revision ?? batch.revision) : batch.revision;
+    const hasCreate = (batch.messages as unknown[]).some(
+      (message) => isRecord(message) && "createSurface" in message,
+    );
     if (result.entry === null) {
+      clearTypedState(batch.surfaceId);
       drafts.delete(batch.surfaceId);
       buffers.delete(batch.surfaceId);
       setEntry(batch.surfaceId, null);
@@ -547,6 +1084,14 @@ export function createA2uiMirror(
     }
     if (result.applied.length > 0) {
       notify(batch.surfaceId, result.applied, { revision, receivedAt });
+    }
+    if (result.entry?.catalogKnown && hasDraftBinding(result.entry.components)) {
+      const existingTyped = typedStates.get(batch.surfaceId);
+      if (hasCreate) {
+        hydrateTyped(batch.surfaceId, current !== null);
+      } else if (existingTyped === undefined || !existingTyped.hydratedOnce) {
+        hydrateTyped(batch.surfaceId, false);
+      }
     }
   };
 
@@ -637,6 +1182,7 @@ export function createA2uiMirror(
     const receivedAt = now();
     const meta = { revision: covered, receivedAt };
     if (next === null) {
+      clearTypedState(surfaceId);
       drafts.delete(surfaceId);
       setEntry(surfaceId, null);
       notify(surfaceId, [{ version: "1.0", deleteSurface: { surfaceId } }], meta);
@@ -838,6 +1384,7 @@ export function createA2uiMirror(
       if (disposed || entry === undefined) {
         return;
       }
+      clearTypedState(surfaceId);
       drafts.delete(surfaceId);
       buffers.delete(surfaceId);
       setEntry(surfaceId, null);
@@ -881,6 +1428,21 @@ export function createA2uiMirror(
         }
       };
     },
+    onDraftHydrated(surfaceId, listener) {
+      let set = draftHydrationListeners.get(surfaceId);
+      if (set === undefined) {
+        set = new Set();
+        draftHydrationListeners.set(surfaceId, set);
+      }
+      set.add(listener);
+      return () => {
+        const current = draftHydrationListeners.get(surfaceId);
+        current?.delete(listener);
+        if (current?.size === 0) {
+          draftHydrationListeners.delete(surfaceId);
+        }
+      };
+    },
     emitAction(surfaceId, request) {
       const entry = store.getState().surfaces[surfaceId];
       if (disposed || entry === undefined || entry.pendingActionId !== null) {
@@ -899,11 +1461,41 @@ export function createA2uiMirror(
         return false;
       }
       const actionId = newActionId();
+      const sentDraftPaths = actionDraftPaths(entry.components, request.sourceComponentId);
+      const snapshotDraft = drafts.get(surfaceId);
+      const sentSnapshot = new Map<string, string>();
+      if (sentDraftPaths.length > 0 && isRecord(snapshotDraft)) {
+        const fullTyped = draftToTyped(snapshotDraft, secretDraftPathsOf(entry.components));
+        for (const path of sentDraftPaths) {
+          if (Object.getOwnPropertyDescriptor(fullTyped, path) !== undefined) {
+            sentSnapshot.set(path, JSON.stringify(fullTyped[path]));
+          }
+        }
+      }
       setEntry(surfaceId, { ...entry, pendingActionId: actionId });
       const release = () => {
         const latest = store.getState().surfaces[surfaceId];
         if (!disposed && latest !== undefined && latest.pendingActionId === actionId) {
           setEntry(surfaceId, { ...latest, pendingActionId: null });
+        }
+      };
+      const succeeded = () => {
+        release();
+        if (disposed || sentSnapshot.size === 0) {
+          return;
+        }
+        const latest = store.getState().surfaces[surfaceId];
+        if (latest === undefined) {
+          return;
+        }
+        const state = getTypedState(surfaceId);
+        for (const [path, serialized] of sentSnapshot) {
+          state.sentValues.set(path, serialized);
+        }
+        if (state.persistedNonEmpty || state.dirty) {
+          state.version += 1;
+          state.dirty = true;
+          void sendTyped(surfaceId);
         }
       };
       const failed = (error: unknown) => {
@@ -926,17 +1518,49 @@ export function createA2uiMirror(
         failed(error);
         return false;
       }
-      call.then(release, failed);
+      call.then(succeeded, failed);
       return true;
     },
     rememberDraft(surfaceId, value) {
-      if (store.getState().surfaces[surfaceId] !== undefined) {
-        drafts.set(surfaceId, jsonClone(value));
+      const entry = store.getState().surfaces[surfaceId];
+      if (disposed || entry === undefined) {
+        return;
       }
+      const cloned = jsonClone(value);
+      drafts.set(surfaceId, cloned);
+      const state = getTypedState(surfaceId);
+      const secretPaths = secretDraftPathsOf(entry.components);
+      // Re-enable persistence for any previously sent field once the person edits it again.
+      if (state.sentValues.size > 0) {
+        const currentFlat = draftToTyped(cloned, secretPaths);
+        for (const [path, sentSerialized] of [...state.sentValues]) {
+          const nowVal = currentFlat[path];
+          if (nowVal === undefined || JSON.stringify(nowVal) !== sentSerialized) {
+            state.sentValues.delete(path);
+          }
+        }
+      }
+      const typed = draftToTyped(cloned, secretPaths, state.sentValues);
+      const isNonEmpty = Object.keys(typed).length > 0;
+      state.version += 1;
+      if (state.timer !== null) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      if (!isNonEmpty && !state.persistedNonEmpty) {
+        state.dirty = false;
+        return;
+      }
+      state.dirty = true;
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        void sendTyped(surfaceId);
+      }, A2UI_TYPED_DEBOUNCE_MS);
     },
     draft(surfaceId) {
       return jsonClone(drafts.get(surfaceId));
     },
+    flushTyped,
     recordError,
     reportPaint({ surfaceId, revision, receivedAt }) {
       onPaint({ surfaceId, revision, ms: now() - receivedAt, paintedAtMs: Date.now() });
@@ -945,7 +1569,15 @@ export function createA2uiMirror(
       disposed = true;
       stop?.();
       stop = null;
+      for (const state of typedStates.values()) {
+        if (state.timer !== null) {
+          clearTimeout(state.timer);
+          state.timer = null;
+        }
+      }
+      typedStates.clear();
       listeners.clear();
+      draftHydrationListeners.clear();
       drafts.clear();
       buffers.clear();
     },

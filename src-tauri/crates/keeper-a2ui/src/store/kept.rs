@@ -15,10 +15,10 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::{KeptWhy, SavedPanel, FORMAT};
 use keeper_a2ui_api::{
     reason, Change, Floors, KeptContent, KeptRow, KeptState, KeptWhole, StateBackend, StateCodec,
-    StoredSurface, SurfaceRow, LIMITS,
+    StoredSurface, SurfaceRow, TypedOwner, LIMITS,
 };
 use loro::LoroDoc;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::saved::{
     keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, Reading,
@@ -137,6 +137,18 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
     let whole = parts
         .as_ref()
         .is_none_or(|parts| parts.lost == [SavedPart::Title]);
+    let typed = kept
+        .typed
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
+        .map(|mut map| {
+            if let Some(def) = &definition {
+                let secrets = validate::secret_draft_paths(&def.components);
+                validate::strip_secret_typed(&mut map, &secrets);
+            }
+            keys_in_order(map)
+        })
+        .filter(|map| !map.is_empty() && validate::typed_map(map).is_ok());
     let saved = definition
         .zip(state)
         .filter(|_| whole)
@@ -152,7 +164,7 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
             components: definition.components,
             state,
             origin: None,
-            typed: None,
+            typed,
             digest: None,
         });
     (saved, parts)
@@ -201,12 +213,14 @@ pub(super) fn whole_of(state: &KeptState) -> KeptWhole {
             wire_authored: state.wire_authored,
             bytes: state.bytes(),
             raw,
+            has_typed: false,
         },
         title_lost: false,
         state_lost,
         definition,
         state: json,
         blobs,
+        typed: None,
         undo_target: state.undo_target,
     }
 }
@@ -455,7 +469,8 @@ pub(super) fn let_go_of_refused(
 /// pending disk rewrite could not finish yet. No failure of these tables keeps
 /// the panels from opening: it is said, and they count as empty.
 pub(super) fn kept_at_opening(backend: &dyn StateBackend, now: u64) -> (Vec<KeptRow>, bool) {
-    let kept = backend.kept(now).unwrap_or_else(|error| {
+    let owner = TypedOwner::local_unpaired();
+    let kept = backend.kept(now, &owner).unwrap_or_else(|error| {
         tracing::warn!(%error, "a2ui: the kept states cannot be read");
         Vec::new()
     });
@@ -499,10 +514,12 @@ impl Store {
         Ok(())
     }
 
-    /// One kept state whole, unless it is too old.
+    /// One kept state whole, unless it is too old, exposing only the current
+    /// owner's unsent typed text.
     pub(super) fn kept_state(&self, kept_id: &str) -> Result<KeptWhole, A2uiError> {
+        let (owner, _) = self.current_owner()?;
         self.backend
-            .kept_whole(kept_id, self.clock.now_ms())?
+            .kept_whole(kept_id, self.clock.now_ms(), &owner)?
             .filter(|kept| !expired(&kept.row))
             .ok_or_else(unknown_kept)
     }
@@ -514,6 +531,7 @@ impl Store {
         &self,
         inner: &Inner,
         row: &KeptRow,
+        owner: &TypedOwner,
         declared: &[&str],
         now_ms: u64,
     ) -> Vec<String> {
@@ -524,7 +542,7 @@ impl Store {
         {
             return Vec::new();
         }
-        let whole = match self.backend.kept_whole(&row.kept_id, now_ms) {
+        let whole = match self.backend.kept_whole(&row.kept_id, now_ms, owner) {
             Ok(Some(whole)) if !expired(&whole.row) => whole,
             Ok(_) => return Vec::new(),
             Err(error) => {
@@ -565,7 +583,9 @@ impl Store {
     ) -> Result<KeptListOutput, A2uiError> {
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
-        let rows = self.backend.kept(now_ms)?;
+        let (owner, _) = self.current_owner()?;
+        let rows = self.backend.kept(now_ms, &owner)?;
+        let typed_dropped = self.backend.typed_dropped(&owner)?;
         let_go_of_old(self.backend.as_ref(), now_ms);
         let seen = self.erasure_pending.load(Ordering::Acquire);
         match self.backend.wipe(now_ms) {
@@ -582,7 +602,7 @@ impl Store {
             .filter(|row| !expired(row))
             .filter(|row| input.panel_id.as_ref().is_none_or(|id| *id == row.panel_id))
             .map(|row| KeptPanel {
-                here: self.kept_here(&inner, &row, declared, now_ms),
+                here: self.kept_here(&inner, &row, &owner, declared, now_ms),
                 kept_id: row.kept_id,
                 panel_id: row.panel_id,
                 surface_id: row.surface_id,
@@ -591,6 +611,7 @@ impl Store {
                 kept_at_ms: row.kept_at_ms,
                 bytes: row.bytes,
                 raw: row.raw,
+                has_typed: row.has_typed,
             })
             .collect();
         let left = inner
@@ -607,7 +628,11 @@ impl Store {
                 why: left.why,
             })
             .collect();
-        Ok(KeptListOutput { kept, left })
+        Ok(KeptListOutput {
+            kept,
+            left,
+            typed_dropped,
+        })
     }
 
     /// `a2ui.kept_remove`: remove one kept state, every one of a panel, or a panel

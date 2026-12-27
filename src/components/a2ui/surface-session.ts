@@ -79,6 +79,7 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
     let collecting: string[] | null = null;
     let refused: SurfaceRefusal | null = null;
     let draftSubscription: { unsubscribe: () => void } | null = null;
+    let applyingHydratedDraft = false;
 
     const refuse = (message: string) => {
       refused = { code: "CATALOG_REFUSED", message };
@@ -155,7 +156,7 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const surface = processor.getSurface(surfaceId);
       if (surface !== undefined) {
         draftSubscription = surface.dataModel.subscribe("/draft", (value) => {
-          if (!disposed) {
+          if (!disposed && !applyingHydratedDraft) {
             mirror.rememberDraft(surfaceId, value);
           }
         });
@@ -239,9 +240,28 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       publish(meta);
     });
 
+    const unlistenHydrated = mirror.onDraftHydrated(surfaceId, (hydrated) => {
+      if (disposed || stale() || processor.getSurface(surfaceId) === undefined) {
+        return;
+      }
+      applyingHydratedDraft = true;
+      try {
+        process([
+          {
+            version: "1.0",
+            updateDataModel: { surfaceId, path: "/draft", value: hydrated ?? {} },
+          },
+        ]);
+      } finally {
+        applyingHydratedDraft = false;
+      }
+      publish(null);
+    });
+
     return () => {
       disposed = true;
       unlisten();
+      unlistenHydrated();
       detachDraft();
       processor.dispose();
     };

@@ -15,7 +15,17 @@ import GRAPH_CATALOG from "../../../syncular/a2ui-catalog-graph-v1.json";
 import CATALOG from "../../../syncular/a2ui-catalog-v1.json";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 import { createMemoryA2uiTransport } from "./a2ui-memory-transport";
-import { type A2uiListener, type A2uiMirror, createA2uiMirror, newActionId } from "./a2ui-mirror";
+import {
+  A2UI_TYPED_DEBOUNCE_MS,
+  type A2uiListener,
+  type A2uiMirror,
+  createA2uiMirror,
+  draftToTyped,
+  isSecretA2uiComponent,
+  newActionId,
+  secretDraftPathsOf,
+  typedToDraft,
+} from "./a2ui-mirror";
 import {
   formatPointer,
   getAt,
@@ -1148,5 +1158,310 @@ describe("the graph catalog and slots (RJ/AD-6, RJ/AD-7)", () => {
     expect(entryOf(mirror)?.slot).toBeNull();
     mirror.receive({ ...create("plain", 1), slot: undefined });
     expect(entryOf(mirror, "plain")?.slot).toBeNull();
+  });
+});
+
+describe("typed text persistence (Story 1.4, AD-18)", () => {
+  const FORM_COMPONENTS: Record<string, unknown>[] = [
+    { id: "root", component: "Column", children: ["note_in", "other_in", "send_btn"] },
+    { id: "note_in", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+    { id: "other_in", component: "TextField", label: "Other", value: { "@path": "/draft/other" } },
+    {
+      id: "send_btn",
+      component: "Button",
+      label: "Send",
+      action: { event: { name: "send", context: { note: { "@path": "/draft/note" } } } },
+    },
+  ];
+
+  const formBatch = (
+    surfaceId: string,
+    revision: number,
+    components: Record<string, unknown>[] = FORM_COMPONENTS,
+  ): A2uiBatchVm => ({
+    surfaceId,
+    revision,
+    messages: [
+      { version: "1.0", createSurface: { surfaceId, catalogId: A2UI_CATALOG_ID } },
+      { version: "1.0", updateComponents: { surfaceId, components } },
+      { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: {} } },
+    ],
+  });
+
+  it("debounces a2ui.typed_keep 2s after the last key, sends turn, and clears with {}", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createMemoryA2uiTransport();
+      const report = vi.fn();
+      const mirror = createA2uiMirror(fake.transport, { report, onPaint: vi.fn() });
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      mirror.start();
+      await vi.advanceTimersByTimeAsync(0);
+
+      mirror.rememberDraft(ID, { note: "H" });
+      await vi.advanceTimersByTimeAsync(1_500);
+      mirror.rememberDraft(ID, { note: "Hello" });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(fake.calls.filter((c) => c.operation === "a2ui.typed_keep")).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const keeps = fake.calls.filter((c) => c.operation === "a2ui.typed_keep");
+      expect(keeps).toEqual([
+        {
+          operation: "a2ui.typed_keep",
+          input: { surface_id: ID, typed: { "/draft/note": "Hello" }, turn: 1 },
+        },
+      ]);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "Hello" });
+
+      // Clearing all fields sends `{}` so Rust erases the row off disk.
+      mirror.rememberDraft(ID, { note: "" });
+      await vi.advanceTimersByTimeAsync(A2UI_TYPED_DEBOUNCE_MS);
+      const keepsAfterClear = fake.calls.filter((c) => c.operation === "a2ui.typed_keep");
+      expect(keepsAfterClear).toHaveLength(2);
+      expect(keepsAfterClear[1]?.input).toEqual({
+        surface_id: ID,
+        typed: {},
+        turn: 1,
+      });
+      expect(fake.peekTyped(ID)).toBeNull();
+      mirror.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hydrates /draft from a2ui.typed_get without overwriting newer in-memory typing", async () => {
+    let resolveTypedGet!: (answer: {
+      surface_id: string;
+      typed: Record<string, unknown>;
+      turn: number;
+    }) => void;
+    const typedCalls: { operation: keyof A2uiCalls; input: unknown }[] = [];
+    const custom: A2uiTransport = {
+      call(operation, input) {
+        typedCalls.push({ operation, input });
+        if (operation === "a2ui.typed_get") {
+          return new Promise((resolve) => {
+            resolveTypedGet = resolve as typeof resolveTypedGet;
+          }) as ReturnType<A2uiTransport["call"]>;
+        }
+        return Promise.resolve({ surface_id: ID, turn: 7 }) as ReturnType<A2uiTransport["call"]>;
+      },
+      subscribe: () => () => undefined,
+    };
+
+    const mirror = createA2uiMirror(custom, { report: vi.fn(), onPaint: vi.fn() });
+    const hydrated = vi.fn();
+    mirror.onDraftHydrated(ID, hydrated);
+    mirror.receive(formBatch(ID, 1));
+    expect(typedCalls).toEqual([{ operation: "a2ui.typed_get", input: { surface_id: ID } }]);
+
+    // User types while `typed_get` is still in flight -> must NOT be overwritten!
+    mirror.rememberDraft(ID, { note: "Newer local typing" });
+    resolveTypedGet({ surface_id: ID, typed: { "/draft/note": "Older disk text" }, turn: 7 });
+    await flush();
+
+    expect(mirror.draft(ID)).toEqual({ note: "Newer local typing" });
+    expect(hydrated).not.toHaveBeenCalled();
+
+    // Flush uses the `turn: 7` received from `typed_get` with the newer local text.
+    await mirror.flushTyped(ID);
+    expect(typedCalls[1]).toEqual({
+      operation: "a2ui.typed_keep",
+      input: { surface_id: ID, typed: { "/draft/note": "Newer local typing" }, turn: 7 },
+    });
+    mirror.dispose();
+  });
+
+  it("preserves in-memory /draft intact and logs zero typed text when locked (UNAVAILABLE locked)", async () => {
+    const SENTINEL = "LOCKED-IN-MEMORY-DRAFT-8812";
+    const fake = createMemoryA2uiTransport();
+    const report = vi.fn();
+    const mirror = createA2uiMirror(fake.transport, { report, onPaint: vi.fn() });
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    mirror.start();
+    await flush();
+
+    fake.setLocked(true);
+    mirror.rememberDraft(ID, { note: SENTINEL });
+    await mirror.flushTyped(ID);
+
+    // Draft MUST stay in memory, nothing on disk yet, and zero log leakage.
+    expect(mirror.draft(ID)).toEqual({ note: SENTINEL });
+    expect(fake.peekTyped(ID)).toBeNull();
+    expect(report).not.toHaveBeenCalled();
+
+    // Once unlocked, flushing persists the preserved in-memory draft!
+    fake.setLocked(false);
+    await mirror.flushTyped(ID);
+    expect(fake.peekTyped(ID)).toEqual({ "/draft/note": SENTINEL });
+    mirror.dispose();
+  });
+
+  it("stops stale writes on CONFLICT a2ui_typed_owner_changed without overwriting the new account", async () => {
+    const fake = createMemoryA2uiTransport();
+    const report = vi.fn();
+    const mirror = createA2uiMirror(fake.transport, { report, onPaint: vi.fn() });
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    mirror.start();
+    await flush();
+
+    // Switch authoritative owner on the daemon side before the stale debounce flushes.
+    fake.setOwner("account-b");
+    mirror.rememberDraft(ID, { note: "Account A stale text" });
+    await mirror.flushTyped(ID);
+
+    expect(fake.peekTyped(ID, "account-b")).toBeNull();
+    expect(report).not.toHaveBeenCalled();
+
+    // A subsequent flush does not retry under the stale owner turn.
+    const countBefore = fake.calls.filter((c) => c.operation === "a2ui.typed_keep").length;
+    await mirror.flushTyped(ID);
+    expect(fake.calls.filter((c) => c.operation === "a2ui.typed_keep")).toHaveLength(countBefore);
+    mirror.dispose();
+  });
+
+  it("removes sent /draft fields from persisted typing when an action succeeds while keeping unsent fields", async () => {
+    const fake = createMemoryA2uiTransport();
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    mirror.start();
+    await flush();
+
+    mirror.rememberDraft(ID, { note: "Will be sent", other: "Still unsent" });
+    await mirror.flushTyped(ID);
+    expect(fake.peekTyped(ID)).toEqual({
+      "/draft/note": "Will be sent",
+      "/draft/other": "Still unsent",
+    });
+
+    // Click send_btn (binds /draft/note only): /draft/note leaves persisted typing, /draft/other stays.
+    expect(
+      mirror.emitAction(ID, {
+        sourceComponentId: "send_btn",
+        event: "send",
+        context: { note: "Will be sent" },
+      }),
+    ).toBe(true);
+    await flush();
+    await mirror.flushTyped(ID);
+    expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "Still unsent" });
+
+    // Editing `/draft/note` again marks it unsent and persists the new text.
+    mirror.rememberDraft(ID, { note: "Second note", other: "Still unsent" });
+    await mirror.flushTyped(ID);
+    expect(fake.peekTyped(ID)).toEqual({
+      "/draft/note": "Second note",
+      "/draft/other": "Still unsent",
+    });
+    mirror.dispose();
+  });
+
+  it("strips secret-marked fields in draftToTyped, typedToDraft, and a2ui.typed_keep, and never logs typed text", async () => {
+    const SECRET_VAL = "SUPER-SECRET-TOKEN-NEVER-SENT-7733";
+    const components: Record<string, unknown>[] = [
+      { id: "root", component: "Column", children: ["pub", "s1", "s2", "s3", "s4"] },
+      { id: "pub", component: "TextField", label: "Public", value: { "@path": "/draft/public" } },
+      {
+        id: "s1",
+        component: "TextField",
+        label: "API Key",
+        secret: true,
+        value: { "@path": "/draft/api_key" },
+      },
+      {
+        id: "s2",
+        component: "TextField",
+        label: "PIN",
+        variant: "obscured",
+        value: { "@path": "/draft/auth/pin" },
+      },
+      {
+        id: "s3",
+        component: "TextField",
+        label: "Pass",
+        inputType: "password",
+        value: { "@path": "/draft/pass" },
+      },
+      {
+        id: "s4",
+        component: "PasswordField",
+        label: "Secret",
+        value: { "@path": "/draft/pw" },
+      },
+    ];
+    expect(isSecretA2uiComponent(components[1] as Record<string, unknown>)).toBe(false);
+    expect(isSecretA2uiComponent(components[2] as Record<string, unknown>)).toBe(true);
+    expect(isSecretA2uiComponent(components[3] as Record<string, unknown>)).toBe(true);
+    expect(isSecretA2uiComponent(components[4] as Record<string, unknown>)).toBe(true);
+    expect(isSecretA2uiComponent(components[5] as Record<string, unknown>)).toBe(true);
+
+    const secrets = secretDraftPathsOf(components);
+    expect([...secrets].sort()).toEqual([
+      "/draft/api_key",
+      "/draft/auth/pin",
+      "/draft/pass",
+      "/draft/pw",
+    ]);
+
+    expect(
+      draftToTyped(
+        {
+          public: "ok",
+          api_key: SECRET_VAL,
+          auth: { pin: SECRET_VAL, user: "ana" },
+          pass: SECRET_VAL,
+          pw: SECRET_VAL,
+        },
+        secrets,
+      ),
+    ).toEqual({
+      "/draft/public": "ok",
+      "/draft/auth/user": "ana",
+    });
+
+    expect(
+      typedToDraft(
+        {
+          "/draft/public": "ok",
+          "/draft/api_key": SECRET_VAL,
+          "/draft/auth": { pin: SECRET_VAL, user: "ana" },
+        },
+        secrets,
+      ),
+    ).toEqual({
+      public: "ok",
+      auth: { user: "ana" },
+    });
+
+    // End-to-end mirror check: secret fields never reach `a2ui.typed_keep`, and failing transport
+    // errors never leak typed text into `report`.
+    const report = vi.fn();
+    const sent: unknown[] = [];
+    const failingTransport: A2uiTransport = {
+      call(operation, input) {
+        sent.push({ operation, input });
+        if (operation === "a2ui.typed_get") {
+          return Promise.resolve({ surface_id: ID, typed: {}, turn: 1 }) as ReturnType<
+            A2uiTransport["call"]
+          >;
+        }
+        return Promise.reject(new Error(`storage failed near ${SECRET_VAL}`));
+      },
+      subscribe: () => () => undefined,
+    };
+    const mirror = createA2uiMirror(failingTransport, { report, onPaint: vi.fn() });
+    mirror.receive(formBatch(ID, 1, components));
+    await flush();
+    mirror.rememberDraft(ID, { public: "hello", api_key: SECRET_VAL });
+    await mirror.flushTyped(ID);
+
+    expect(JSON.stringify(sent)).not.toContain(SECRET_VAL);
+    expect(report).toHaveBeenCalledTimes(1);
+    const loggedError = report.mock.calls[0]?.[1] as Error;
+    expect(loggedError.message).not.toContain(SECRET_VAL);
+    expect(loggedError.message).not.toContain("hello");
+    mirror.dispose();
   });
 });

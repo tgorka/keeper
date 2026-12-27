@@ -17,6 +17,7 @@
  *
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import type { PanelTargetVm } from "@/lib/ipc/client";
@@ -63,6 +64,8 @@ export function boundedPaintLog(
 let transport: A2uiTransport | null = null;
 let mirror: A2uiMirror | null = null;
 let started = false;
+let unregisterFlush: (() => void) | null = null;
+let removeUnloadListeners: (() => void) | null = null;
 
 /** The document's transport: the Core API's, unless a test installed another. */
 function appTransport(): A2uiTransport {
@@ -91,6 +94,19 @@ export function startA2uiSurfaces(): void {
     (target) => panelsStore.getState().presentPanel(target),
     (target) => panelsStore.getState().closeTarget(target),
   );
+  // Flush pending debounced A2UI typing immediately before window close / lock (`last-words.ts`).
+  unregisterFlush = writesWhenAsked(() => app.flushTyped());
+  if (typeof window !== "undefined") {
+    const onHide = () => {
+      void app.flushTyped();
+    };
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onHide);
+    removeUnloadListeners = () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onHide);
+    };
+  }
   app.start();
 }
 
@@ -185,6 +201,10 @@ export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
 
 /** Test-only: forget the document's mirror and opener; the next use builds them over `next`. */
 export function resetA2uiAppForTest(next?: A2uiTransport): void {
+  unregisterFlush?.();
+  unregisterFlush = null;
+  removeUnloadListeners?.();
+  removeUnloadListeners = null;
   mirror?.dispose();
   mirror = null;
   transport = next ?? null;

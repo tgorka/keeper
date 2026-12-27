@@ -23,8 +23,8 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
     reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Catalog, Change, Floor, Floors,
-    PeerId, PortError, Receipt, Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow,
-    CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
+    OwnerProvider, PeerId, PortError, Receipt, Remote, SnapshotRow, StateBackend, StateCodec,
+    SurfaceRow, TypedOwner, CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,7 @@ use crate::validate::{self, Validators};
 
 mod kept;
 mod saved;
+mod typed;
 
 use kept::{last_state, noted};
 use saved::new_panel_id;
@@ -436,6 +437,44 @@ pub(crate) struct StateExport {
     pub(crate) version: Vec<u8>,
 }
 
+/// Tracks the daemon's authoritative [`TypedOwner`] and increments a monotonic
+/// `turn` counter every time the active owner changes, so stale debounces from
+/// an earlier account are refused with `CONFLICT`.
+struct OwnerTracker {
+    provider: OwnerProvider,
+    last: Option<TypedOwner>,
+    turn: u64,
+}
+
+impl OwnerTracker {
+    fn new(provider: OwnerProvider) -> Self {
+        Self {
+            provider,
+            last: None,
+            turn: 0,
+        }
+    }
+
+    fn set_provider(&mut self, provider: OwnerProvider) {
+        self.provider = provider;
+    }
+
+    fn current(&mut self) -> (TypedOwner, u64) {
+        let now = (self.provider)();
+        if self.last.as_ref() != Some(&now) {
+            self.turn = self.turn.saturating_add(1);
+            self.last = Some(now.clone());
+        }
+        (now, self.turn)
+    }
+}
+
+/// Default owner provider used when no account provider is injected: always the
+/// distinct local-unpaired identity.
+pub(crate) fn default_owner_provider() -> OwnerProvider {
+    Arc::new(TypedOwner::local_unpaired)
+}
+
 /// A device's A2UI surfaces.
 pub struct Store {
     backend: Box<dyn StateBackend>,
@@ -444,6 +483,9 @@ pub struct Store {
     catalogs: &'static Validators,
     clock: Arc<dyn Clock>,
     peer: PeerId,
+    /// Authoritative current owner `(server, person)` and monotonic turn token
+    /// for unsent typed text isolation.
+    owner: Mutex<OwnerTracker>,
     /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
     keeps_at_most: AtomicU64,
     /// Packed `(generation << 1) | pending_bit`: bit 0 is set while a prior
@@ -818,11 +860,25 @@ fn traced<T>(
 
 impl Store {
     /// The store over `backend`: every surface it holds, loaded with the
-    /// database's one peer id (A2UI/AD-4).
+    /// database's one peer id (A2UI/AD-4), using the local-unpaired owner
+    /// identity for unsent typed text.
     ///
     /// # Errors
     /// `INTERNAL`: the backend or the codec failed.
     pub fn open(backend: Box<dyn StateBackend>, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
+        Self::open_with_owner(backend, clock, default_owner_provider())
+    }
+
+    /// The store over `backend` with an authoritative [`OwnerProvider`] for
+    /// per-account isolation of unsent typed text.
+    ///
+    /// # Errors
+    /// `INTERNAL`: the backend or the codec failed.
+    pub fn open_with_owner(
+        backend: Box<dyn StateBackend>,
+        clock: Arc<dyn Clock>,
+        owner: OwnerProvider,
+    ) -> Result<Self, A2uiError> {
         let codec = LoroCodec;
         let catalogs = validate::validators()?;
         let peer = backend.peer_id()?;
@@ -897,6 +953,7 @@ impl Store {
             catalogs,
             clock,
             peer,
+            owner: Mutex::new(OwnerTracker::new(owner)),
             keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
             erasure_pending: AtomicU64::new(if erasure_pending { (1 << 1) | 1 } else { 0 }),
             inner: RwLock::new(inner),
@@ -909,7 +966,35 @@ impl Store {
     /// # Errors
     /// `INTERNAL`: the database cannot be opened or read.
     pub fn open_local(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
-        Self::open(Box::new(LocalSqliteBackend::open(data_dir)?), clock)
+        Self::open_local_with_owner(data_dir, clock, default_owner_provider())
+    }
+
+    /// The store over `<data_dir>/a2ui/a2ui.db` with an authoritative
+    /// [`OwnerProvider`] for unsent typed text isolation.
+    ///
+    /// # Errors
+    /// `INTERNAL`: the database cannot be opened or read.
+    pub fn open_local_with_owner(
+        data_dir: &Path,
+        clock: Arc<dyn Clock>,
+        owner: OwnerProvider,
+    ) -> Result<Self, A2uiError> {
+        Self::open_with_owner(Box::new(LocalSqliteBackend::open(data_dir)?), clock, owner)
+    }
+
+    /// Replace the authoritative [`OwnerProvider`]; the monotonic turn token
+    /// advances on the next observation whenever the resolved owner differs
+    /// from the last observed owner.
+    pub fn set_owner_provider(&self, provider: OwnerProvider) {
+        if let Ok(mut tracker) = self.owner.lock() {
+            tracker.set_provider(provider);
+        }
+    }
+
+    /// The current authoritative owner and monotonic turn token.
+    pub(super) fn current_owner(&self) -> Result<(TypedOwner, u64), A2uiError> {
+        let mut tracker = self.owner.lock().map_err(|_| poisoned())?;
+        Ok(tracker.current())
     }
 
     /// Whether a previously deferred physical disk rewrite is still pending.
@@ -1365,6 +1450,11 @@ impl Store {
                 }),
                 covered: held,
             });
+            if previous.is_some() {
+                changes.push(Change::ClearSurfaceTyped {
+                    surface_id: id.to_owned(),
+                });
+            }
             deltas_held = 0;
         } else if input.state.is_some() {
             let (state_changes, now_held) = self.state_changes(id, &doc, &since, held, None)?;
@@ -1640,6 +1730,9 @@ impl Store {
                         surface_id: id.to_owned(),
                         snapshot: None,
                         covered: live.deltas_held,
+                    },
+                    Change::ClearSurfaceTyped {
+                        surface_id: id.to_owned(),
                     },
                     Change::AppendAction {
                         surface_id: id.to_owned(),
@@ -2386,6 +2479,9 @@ impl Store {
                 snapshot: None,
                 covered: live.deltas_held,
             });
+            changes.push(Change::ClearSurfaceTyped {
+                surface_id: id.to_owned(),
+            });
         }
         changes.extend(told);
         self.backend.commit_arrival(&changes)?;
@@ -2492,6 +2588,9 @@ impl Store {
             surface_id: id.to_owned(),
             snapshot: None,
             covered: live.deltas_held,
+        });
+        changes.push(Change::ClearSurfaceTyped {
+            surface_id: id.to_owned(),
         });
         let doc = self.codec.empty(self.peer)?;
         self.backend.commit_arrival(&changes)?;

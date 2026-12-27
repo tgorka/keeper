@@ -17,7 +17,7 @@
 //! - the `a2ui_` refusal reasons ([`reason`]) and the operations' input and
 //!   output types ([`op`]);
 //! - the file of a saved state of a panel ([`saved`], D-125);
-//! - behind the `catalogue` feature, the thirteen `a2ui.*` operations
+//! - behind the `catalogue` feature, the fifteen `a2ui.*` operations
 //!   (A2UI/AD-9, D-125).
 //!
 //! Every number lives in `limits.json` and every component name in the
@@ -43,8 +43,9 @@ pub use batch::{
 pub use catalog::{Catalog, CATALOG_JSON, GRAPH_CATALOG_JSON};
 pub use ports::{
     strip_header, ActionRecord, Arrival, Change, Floor, Floors, KeptContent, KeptRow, KeptState,
-    KeptWhole, PeerId, PortError, Receipt, Remote, RemoteCallback, SnapshotRow, StateBackend,
-    StateCodec, StoredSurface, SurfaceRow, UndoTarget, CODEC, CODEC_HEADER, CODEC_VERSION,
+    KeptWhole, OwnerProvider, PeerId, PortError, Receipt, Remote, RemoteCallback, SnapshotRow,
+    StateBackend, StateCodec, StoredSurface, SurfaceRow, TypedOwner, UndoTarget, CODEC,
+    CODEC_HEADER, CODEC_VERSION,
 };
 
 /// The module's id.
@@ -145,12 +146,15 @@ pub struct Limits {
     /// `a2uiKeptReplacedEveryMs`: how often, at most, one panel's state is
     /// kept when its agent or another device only changes the panel.
     pub kept_replaced_every_ms: u64,
+    /// `a2uiTypedMaxBytes`: the most bytes of one panel's unsent typed text as
+    /// JSON.
+    pub typed_max_bytes: u64,
 }
 
 impl Limits {
     /// Every bound with its `limits.json` key.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, u64); 21] {
+    pub fn entries(&self) -> [(&'static str, u64); 22] {
         [
             ("a2uiMaxSurfaces", self.max_surfaces),
             ("a2uiBatchMaxBytes", self.batch_max_bytes),
@@ -173,6 +177,7 @@ impl Limits {
             ("a2uiKeptMaxBytes", self.kept_max_bytes),
             ("a2uiKeptTtlMs", self.kept_ttl_ms),
             ("a2uiKeptReplacedEveryMs", self.kept_replaced_every_ms),
+            ("a2uiTypedMaxBytes", self.typed_max_bytes),
         ]
     }
 
@@ -209,6 +214,7 @@ pub const LIMITS: Limits = Limits {
     kept_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiKeptMaxBytes\""),
     kept_ttl_ms: contract_number(LIMITS_JSON, b"\"a2uiKeptTtlMs\""),
     kept_replaced_every_ms: contract_number(LIMITS_JSON, b"\"a2uiKeptReplacedEveryMs\""),
+    typed_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiTypedMaxBytes\""),
 };
 
 /// The whole number `key` (with its quotes) names in the JSON `text`.

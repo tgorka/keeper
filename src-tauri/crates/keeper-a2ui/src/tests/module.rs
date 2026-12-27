@@ -260,6 +260,25 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
             assert_eq!(refused.reason, "/tags");
         }
     }
+    for (call, include) in [
+        ("it1", json!(true)),
+        ("it2", json!(false)),
+        ("it3", json!(null)),
+    ] {
+        let with_typed = json!({
+            "surface_id": "orders",
+            "owner_token": token,
+            "include_typed": include,
+        });
+        for door in [Door::Mcp, Door::Cli] {
+            let refused = wire
+                .call(door, call, "a2ui.state_export", with_typed.clone())
+                .await
+                .expect_err("unsent typing is not an agent's to ask for");
+            assert_eq!(refused.code, ErrorCode::InvalidArgument);
+            assert_eq!(refused.reason, "/include_typed");
+        }
+    }
     let tagged = json!({"surface_id": "orders", "tags": ["private"]});
     let tagged = local.call("a2ui.state_export", tagged).await;
     let tagged = tagged.expect("the person says it")["text"].clone();
@@ -275,6 +294,8 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
             "a2ui.surface_restore",
             "a2ui.kept_list",
             "a2ui.kept_remove",
+            "a2ui.typed_keep",
+            "a2ui.typed_get",
         ] {
             for input in [text.clone(), json!({}), json!({"kept_id": "0"})] {
                 let refused = wire

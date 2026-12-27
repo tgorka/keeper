@@ -39,9 +39,9 @@ use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
     StateExportInput, StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput,
-    SurfaceRestoreInput, SurfaceUpsertInput,
+    SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
-use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind};
+use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind, OwnerProvider};
 use keeper_runtime_api::{
     stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
     ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply, StartContext,
@@ -81,6 +81,9 @@ pub const FAILED_REASON: &str = "a2ui_store_failed";
 /// The a2ui module, over the one store the composition root opened.
 pub struct A2uiModule {
     source: Source,
+    /// Optional authoritative owner provider installed on the store when
+    /// resolved through this module.
+    owner: Option<OwnerProvider>,
     /// The slots the composition's modules declare, set at start.
     slots: Slots,
 }
@@ -106,8 +109,8 @@ enum Source {
 }
 
 impl Source {
-    fn get(&self) -> Result<Arc<Store>, OpError> {
-        match self {
+    fn get(&self, owner: Option<&OwnerProvider>) -> Result<Arc<Store>, OpError> {
+        let store = match self {
             Self::Open(store) => Ok(Arc::clone(store)),
             Self::Later(slot, failed) => slot.get().cloned().ok_or_else(|| {
                 if failed.is_some_and(|failed| failed.load(Ordering::Acquire)) {
@@ -125,7 +128,11 @@ impl Source {
                     )
                 }
             }),
+        }?;
+        if let Some(provider) = owner {
+            store.set_owner_provider(Arc::clone(provider));
         }
+        Ok(store)
     }
 }
 
@@ -136,6 +143,7 @@ impl A2uiModule {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             source: Source::Open(store),
+            owner: None,
             slots: Slots::default(),
         }
     }
@@ -152,6 +160,7 @@ impl A2uiModule {
     pub fn opening(slot: &'static OnceLock<Arc<Store>>) -> Self {
         Self {
             source: Source::Later(slot, None),
+            owner: None,
             slots: Slots::default(),
         }
     }
@@ -166,16 +175,28 @@ impl A2uiModule {
         match self.source {
             Source::Later(slot, _) => Self {
                 source: Source::Later(slot, Some(failed)),
+                owner: self.owner,
                 slots: self.slots,
             },
             Source::Open(_) => self,
         }
     }
 
+    /// Wire an authoritative [`OwnerProvider`] onto the store resolved by this
+    /// module so unsent typed text is isolated by the active signed-in account.
+    #[must_use]
+    pub fn with_owner(mut self, owner: OwnerProvider) -> Self {
+        if let Source::Open(store) = &self.source {
+            store.set_owner_provider(Arc::clone(&owner));
+        }
+        self.owner = Some(owner);
+        self
+    }
+
     /// The store the module serves, once it is open.
     #[must_use]
     pub fn store(&self) -> Option<Arc<Store>> {
-        self.source.get().ok()
+        self.source.get(self.owner.as_ref()).ok()
     }
 }
 
@@ -293,6 +314,22 @@ fn kept_remove(
     input: &KeptRemoveInput,
 ) -> Result<keeper_a2ui_api::op::KeptRemoveOutput, A2uiError> {
     store.kept_remove(input)
+}
+
+fn typed_keep(
+    store: &Store,
+    _: &Decide,
+    input: TypedKeepInput,
+) -> Result<keeper_a2ui_api::op::TypedKeepOutput, A2uiError> {
+    store.typed_keep(input)
+}
+
+fn typed_get(
+    store: &Store,
+    _: &Decide,
+    input: TypedGetInput,
+) -> Result<keeper_a2ui_api::op::TypedGetOutput, A2uiError> {
+    store.typed_get(input)
 }
 
 /// The reason a follower the store cut off for falling behind ends with:
@@ -415,11 +452,12 @@ impl Module for A2uiModule {
 
     fn bind(&self, bindings: &mut Bindings) {
         let source = self.source.clone();
+        let owner = self.owner.clone();
         let slots = Arc::clone(&self.slots);
         bindings.present(
             "a2ui.surface_upsert",
             move |context: CallContext<Present>, input: SurfaceUpsertInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let declared = declared(&slots);
                 async move {
                     let store = store?;
@@ -432,10 +470,11 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.present(
             "a2ui.surface_delete",
             move |context: CallContext<Present>, input: SurfaceInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 async move {
                     let store = store?;
                     blocking(move || {
@@ -447,10 +486,11 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.present(
             "a2ui.state_patch",
             move |context: CallContext<Present>, input: StatePatchInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 async move {
                     let store = store?;
                     blocking(move || {
@@ -462,10 +502,11 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.read(
             "a2ui.state_get",
             move |context: CallContext<Read>, input: StateGetInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let who = caller(context.caller());
                 async move {
                     let store = store?;
@@ -474,10 +515,11 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.read(
             "a2ui.state_snapshot",
             move |context: CallContext<Read>, input: SurfaceInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let who = caller(context.caller());
                 async move {
                     let store = store?;
@@ -486,10 +528,11 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.read(
             "a2ui.action_poll",
             move |context: CallContext<Read>, input: ActionPollInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let who = caller(context.caller());
                 async move {
                     let store = store?;
@@ -498,6 +541,7 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.stream(
             "a2ui.state_watch",
             move |context: CallContext<Read>,
@@ -505,7 +549,7 @@ impl Module for A2uiModule {
                   -> BoxStream<'static, Reply> {
                 // Memory only, under the store's read lock: the full batches
                 // are queued before any later change commits (A2UI/AD-12).
-                let store = match source.get() {
+                let store = match source.get(owner.as_ref()) {
                     Ok(store) => store,
                     Err(error) => return stream_error(error),
                 };
@@ -522,10 +566,11 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.decide(
             "a2ui.action_emit",
             move |context: CallContext<Decide>, input: ActionEmitInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 async move {
                     let store = store?;
                     blocking(move || action_emit(&store, context.witness(), input)).await
@@ -533,10 +578,11 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.read(
             "a2ui.state_export",
             move |context: CallContext<Read>, input: StateExportInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let who = caller(context.caller());
                 async move {
                     let store = store?;
@@ -545,11 +591,12 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         let slots = Arc::clone(&self.slots);
         bindings.decide(
             "a2ui.state_check",
             move |context: CallContext<Decide>, input: StateCheckInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let declared = declared(&slots);
                 async move {
                     let store = store?;
@@ -559,11 +606,12 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         let slots = Arc::clone(&self.slots);
         bindings.decide(
             "a2ui.surface_restore",
             move |context: CallContext<Decide>, input: SurfaceRestoreInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let declared = declared(&slots);
                 async move {
                     let store = store?;
@@ -573,11 +621,12 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         let slots = Arc::clone(&self.slots);
         bindings.decide(
             "a2ui.kept_list",
             move |context: CallContext<Decide>, input: KeptListInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 let declared = declared(&slots);
                 async move {
                     let store = store?;
@@ -586,13 +635,38 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let owner = self.owner.clone();
         bindings.decide(
             "a2ui.kept_remove",
             move |context: CallContext<Decide>, input: KeptRemoveInput| {
-                let store = source.get();
+                let store = source.get(owner.as_ref());
                 async move {
                     let store = store?;
                     blocking(move || kept_remove(&store, context.witness(), &input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let owner = self.owner.clone();
+        bindings.decide(
+            "a2ui.typed_keep",
+            move |context: CallContext<Decide>, input: TypedKeepInput| {
+                let store = source.get(owner.as_ref());
+                async move {
+                    let store = store?;
+                    blocking(move || typed_keep(&store, context.witness(), input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let owner = self.owner.clone();
+        bindings.decide(
+            "a2ui.typed_get",
+            move |context: CallContext<Decide>, input: TypedGetInput| {
+                let store = source.get(owner.as_ref());
+                async move {
+                    let store = store?;
+                    blocking(move || typed_get(&store, context.witness(), input)).await
                 }
             },
         );

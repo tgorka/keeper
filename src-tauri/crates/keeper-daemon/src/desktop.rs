@@ -112,10 +112,38 @@ impl StateSlot {
     }
 }
 
+/// The authoritative [`keeper_a2ui::TypedOwner`] for `hq`: paired
+/// `(server, actor_id)` when paired and not removed, else the distinct
+/// local-unpaired identity.
+#[must_use]
+pub fn typed_owner_of(hq: Option<&Hq>) -> keeper_a2ui::TypedOwner {
+    hq.and_then(Hq::paired_owner).map_or_else(
+        keeper_a2ui::TypedOwner::local_unpaired,
+        |(server, person)| keeper_a2ui::TypedOwner::paired(server, person),
+    )
+}
+
+/// An authoritative [`keeper_a2ui::OwnerProvider`] reading the live `Hq` from
+/// `read_hq` on every call.
+#[must_use]
+pub fn typed_owner_provider(
+    read_hq: impl Fn() -> Option<Arc<Hq>> + Send + Sync + 'static,
+) -> keeper_a2ui::OwnerProvider {
+    Arc::new(move || typed_owner_of(read_hq().as_deref()))
+}
+
 /// The `a2ui` module over `slot`: `UNAVAILABLE` until the store is open,
 /// not retryable once its opening has failed.
-pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
-    Arc::new(keeper_a2ui::A2uiModule::opening(slot.store).with_failure(slot.failed))
+pub(crate) fn a2ui_module(
+    slot: A2uiSlot,
+    owner: Option<keeper_a2ui::OwnerProvider>,
+) -> Arc<dyn Module> {
+    let module = keeper_a2ui::A2uiModule::opening(slot.store).with_failure(slot.failed);
+    let module = match owner {
+        Some(owner) => module.with_owner(owner),
+        None => module,
+    };
+    Arc::new(module)
 }
 
 /// The `a2ui` module over `a2ui`, the companion module over `companion`'s one
@@ -123,13 +151,14 @@ pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
 /// composition's dispatcher is handed.
 pub(crate) fn extra_modules(
     a2ui: Option<A2uiSlot>,
+    a2ui_owner: Option<keeper_a2ui::OwnerProvider>,
     state: Option<StateSlot>,
     companion: &CompanionHost,
     messages: &MessagesHost,
     show: &Arc<crate::window::ShowHost>,
 ) -> (Vec<Arc<dyn Module>>, Wired) {
     let mut extra: Vec<Arc<dyn Module>> = Vec::new();
-    extra.extend(a2ui.map(a2ui_module));
+    extra.extend(a2ui.map(|slot| a2ui_module(slot, a2ui_owner)));
     extra.push(companion.module());
     extra.push(messages.module());
     let Some(state) = state else {
@@ -592,8 +621,13 @@ impl Core {
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
         let graph_edits = domains.graph.sender();
+        let a2ui_owner = Some(typed_owner_provider({
+            let shell = Arc::clone(shell);
+            move || shell.hq()
+        }));
         let (extra, wired) = extra_modules(
             self.a2ui,
+            a2ui_owner,
             self.state,
             &self.companion,
             &self.messages,
@@ -817,5 +851,20 @@ impl Dispatch for LiveDispatch {
 
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
         Dispatch::describe(&self.0.call_dispatcher(), door, detail)
+    }
+}
+
+#[cfg(test)]
+mod typed_owner_tests {
+    use super::*;
+
+    #[test]
+    fn absent_hq_resolves_to_local_unpaired_owner() {
+        assert_eq!(
+            typed_owner_of(None),
+            keeper_a2ui::TypedOwner::local_unpaired()
+        );
+        let provider = typed_owner_provider(|| None);
+        assert_eq!(provider(), keeper_a2ui::TypedOwner::local_unpaired());
     }
 }

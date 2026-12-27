@@ -8,6 +8,7 @@ vi.mock("@/lib/failure", () => ({
   },
 }));
 
+import { writeAllNow } from "@/lib/draft-writes";
 import type { PanelTargetVm } from "@/lib/ipc/client";
 import {
   a2uiApp,
@@ -294,5 +295,50 @@ describe("the paint log (E03-REQ-23)", () => {
     time = 60_000;
     bounded(record);
     expect(log).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("window-end typed flush (Story 1.4, AD-18)", () => {
+  const FORM = [
+    { id: "root", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+  ];
+
+  it("flushes pending debounced typing on writeAllNow and awaits durable confirmation", async () => {
+    let confirmKeep!: (value: { surface_id: string; turn: number }) => void;
+    let keepCalled = false;
+    const base = createMemoryA2uiTransport();
+    const wrapped: A2uiTransport = {
+      subscribe: base.transport.subscribe,
+      call(operation, input) {
+        if (operation === "a2ui.typed_keep") {
+          keepCalled = true;
+          return new Promise((resolve) => {
+            confirmKeep = resolve;
+          }) as ReturnType<A2uiTransport["call"]>;
+        }
+        return base.transport.call(operation, input);
+      },
+    };
+    resetA2uiAppForTest(wrapped);
+    startA2uiSurfaces();
+    base.agent.upsert("surface_x", { components: FORM });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    a2uiApp().rememberDraft("surface_x", { note: "Half typed before quit" });
+    expect(keepCalled).toBe(false);
+
+    let finished = false;
+    const flushing = writeAllNow().then(() => {
+      finished = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(keepCalled).toBe(true);
+    expect(finished).toBe(false);
+
+    confirmKeep({ surface_id: "surface_x", turn: 1 });
+    await flushing;
+    expect(finished).toBe(true);
   });
 });

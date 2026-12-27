@@ -35,6 +35,8 @@ export const A2UI_CHROME_SOURCE = "$keeper_chrome";
 export const A2UI_PANEL_KIND: A2uiPanelKind = "a2ui";
 
 export {
+  A2UI_LOCKED_REASON,
+  A2UI_TYPED_OWNER_CHANGED_REASON,
   A2UI_UNKNOWN_SURFACE_REASON,
   type A2uiCallError,
   isA2uiCallError,
@@ -84,11 +86,39 @@ export interface A2uiSurfaceDeleteOutput {
   surface_id: string;
 }
 
+/** `a2ui.typed_keep`'s input: durably persist unsent `/draft/...` text on this device alone. */
+export interface A2uiTypedKeepInput {
+  surface_id: string;
+  typed: Record<string, unknown>;
+  turn?: number;
+}
+
+/** `a2ui.typed_keep`'s answer, returned only after durable disk commit. */
+export interface A2uiTypedKeepOutput {
+  surface_id: string;
+  turn: number;
+  erasure_pending?: boolean;
+}
+
+/** `a2ui.typed_get`'s input: read this account's unsent `/draft/...` text for a live panel. */
+export interface A2uiTypedGetInput {
+  surface_id: string;
+}
+
+/** `a2ui.typed_get`'s answer. */
+export interface A2uiTypedGetOutput {
+  surface_id: string;
+  typed: Record<string, unknown>;
+  turn: number;
+}
+
 /** The operations the webview calls, with their inputs and outputs. */
 export interface A2uiCalls {
   "a2ui.action_emit": { input: A2uiActionEmitInput; output: A2uiActionEmitOutput };
   "a2ui.state_get": { input: A2uiStateGetInput; output: A2uiStateGetOutput };
   "a2ui.surface_delete": { input: A2uiSurfaceInput; output: A2uiSurfaceDeleteOutput };
+  "a2ui.typed_keep": { input: A2uiTypedKeepInput; output: A2uiTypedKeepOutput };
+  "a2ui.typed_get": { input: A2uiTypedGetInput; output: A2uiTypedGetOutput };
 }
 
 /** What the mirror needs from the store: one call, and one stream of batches. */

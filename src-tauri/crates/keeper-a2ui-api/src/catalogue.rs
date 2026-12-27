@@ -1,6 +1,6 @@
-//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): thirteen
+//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): fifteen
 //! device-scoped operations, none with a proposal form, and one wire rule: a door
-//! may not name the tags of a saved state's file.
+//! may not name the tags or unsent typed text of a saved state's file.
 //!
 //! - `surface_upsert`, `surface_delete` and `state_patch` are `present`:
 //!   they change only what an agent-authored surface shows on this device
@@ -11,8 +11,10 @@
 //!   exposes no stream).
 //! - `action_emit` is `decide`: a person's click, never on the wire. So are
 //!   `state_check` and `surface_restore`: only the person looks into a saved
-//!   state and draws it again; and `kept_list` and `kept_remove`: what keeper
-//!   kept by itself is theirs alone (D-125).
+//!   state and draws it again; `kept_list` and `kept_remove`: what keeper
+//!   kept by itself is theirs alone; and `typed_keep` and `typed_get`: what
+//!   the person typed and has not sent stays on this device and under their
+//!   account alone (D-125).
 //!
 //! Behind the `catalogue` feature, off by default. `keeper-a2ui`'s `module`
 //! feature binds it (`A2uiModule`), which only the shell composes; keeper-cli
@@ -29,6 +31,7 @@ use crate::op::{
     StateExportInput, StateExportOutput, StateGetInput, StateGetOutput, StatePatchInput,
     StatePatchOutput, StateSnapshotOutput, StateWatchInput, SurfaceDeleteOutput, SurfaceInput,
     SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput, SurfaceUpsertOutput,
+    TypedGetInput, TypedGetOutput, TypedKeepInput, TypedKeepOutput,
 };
 use crate::A2uiBatchVm;
 
@@ -158,13 +161,14 @@ pub static OPERATIONS: &[OperationSpec] = &[
         SURFACE,
     ),
     OperationSpec {
-        // Tags say who may read the file: no agent says that.
-        wire_forbid: &["/tags"],
+        // Tags say who may read the file, and unsent typing is the person's
+        // alone: no agent says either.
+        wire_forbid: &["/tags", "/include_typed"],
         ..op(
             "a2ui.state_export",
             (Kind::Query, Effect::Read),
             "a panel as the text of one *.panel.json file, with the tags the person gives it; \
-             writes none, leaves out unsent typing",
+             writes none, leaves out unsent typing unless the person asks to include it",
             (schema::<StateExportInput>, schema::<StateExportOutput>),
             None,
             &["a2ui", "export"],
@@ -187,7 +191,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "for the person alone: draw the text of a *.panel.json file, or a state keeper kept by \
          itself, as a new panel beside the others, which no agent listens to, or here, in the \
          place of the same panel, whose present state is kept first; a kept state drawn here \
-         then leaves the list; it cannot yet give back what was typed",
+         then leaves the list, and brings back this account's unsent typed text with the panel",
         (
             schema::<SurfaceRestoreInput>,
             schema::<SurfaceRestoreOutput>,
@@ -219,6 +223,26 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["a2ui", "forget"],
         &["/kept_id"],
     ),
+    op(
+        "a2ui.typed_keep",
+        (Kind::Command, Effect::Decide),
+        "for the person alone: durably keep what the person has typed on a panel under the \
+         current account on this device alone, or erase it from disk when cleared",
+        (schema::<TypedKeepInput>, schema::<TypedKeepOutput>),
+        None,
+        &["a2ui", "typed-keep"],
+        SURFACE,
+    ),
+    op(
+        "a2ui.typed_get",
+        (Kind::Query, Effect::Decide),
+        "for the person alone: read what the current account has typed on a live panel on this \
+         device alone, with the account turn token",
+        (schema::<TypedGetInput>, schema::<TypedGetOutput>),
+        None,
+        &["a2ui", "typed-get"],
+        SURFACE,
+    ),
 ];
 
 #[cfg(test)]
@@ -249,11 +273,13 @@ mod tests {
                 ("a2ui.surface_restore", Kind::Command, Effect::Decide),
                 ("a2ui.kept_list", Kind::Query, Effect::Decide),
                 ("a2ui.kept_remove", Kind::Command, Effect::Decide),
+                ("a2ui.typed_keep", Kind::Command, Effect::Decide),
+                ("a2ui.typed_get", Kind::Query, Effect::Decide),
             ]
         );
         for spec in OPERATIONS {
             let forbidden: &[&str] = match spec.id {
-                "a2ui.state_export" => &["/tags"],
+                "a2ui.state_export" => &["/tags", "/include_typed"],
                 _ => &[],
             };
             assert_eq!(spec.wire_forbid, forbidden, "{}", spec.id);
@@ -348,8 +374,8 @@ mod tests {
         }
     }
 
-    /// D-125: what saving and restoring cannot do yet is said where a caller
-    /// reads what the operation does.
+    /// D-125: what saving and restoring do with unsent typed text is said
+    /// where a caller reads what the operation does.
     #[test]
     fn what_is_not_there_yet_is_said() {
         let summary = |id: &str| {
@@ -360,7 +386,7 @@ mod tests {
                 .expect("an operation")
         };
         assert!(summary("a2ui.state_export").contains("leaves out unsent typing"));
-        assert!(summary("a2ui.surface_restore").contains("cannot yet"));
+        assert!(summary("a2ui.surface_restore").contains("unsent typed text"));
         assert!(summary("a2ui.surface_restore").contains("then leaves the list"));
     }
 }

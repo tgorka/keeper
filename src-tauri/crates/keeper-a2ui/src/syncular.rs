@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use keeper_a2ui_api::{
     reason, Arrival, Change, Floors, KeptRow, KeptWhole, PeerId, PortError, Receipt, Remote,
-    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
+    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner, LIMITS,
 };
 use keeper_ports::{LinkState, RefusedCommit, ReplicaError, RowOp, Source, Unit};
 use serde_json::{json, Map, Value};
@@ -991,13 +991,17 @@ impl SyncularBackend {
                     // write of it that fails is not given back.
                     state.forget(surface_id);
                 }
-                // Kept states are this device's alone (D-125): nothing of one
-                // is a row of the replica, whatever the policy says.
+                // Kept states and unsent typed text are this device's alone
+                // (D-125, AD-18): nothing of them is ever a row of the replica,
+                // whatever the policy says.
                 Change::KeepState(_)
                 | Change::TakeKept { .. }
                 | Change::RemoveKept { .. }
                 | Change::RemoveKeptOf { .. }
-                | Change::ExpireKept { .. } => {}
+                | Change::ExpireKept { .. }
+                | Change::PutTyped { .. }
+                | Change::DeleteTyped { .. }
+                | Change::ClearSurfaceTyped { .. } => {}
                 Change::RemoveLeft { surface_id } => state.forget(surface_id),
             }
         }
@@ -2091,12 +2095,25 @@ impl StateBackend for SyncularBackend {
         self.inner.local.floors()
     }
 
-    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
-        self.inner.local.kept(now_ms)
+    fn kept(&self, now_ms: u64, owner: &TypedOwner) -> Result<Vec<KeptRow>, PortError> {
+        self.inner.local.kept(now_ms, owner)
     }
 
-    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
-        self.inner.local.kept_whole(kept_id, now_ms)
+    fn kept_whole(
+        &self,
+        kept_id: &str,
+        now_ms: u64,
+        owner: &TypedOwner,
+    ) -> Result<Option<KeptWhole>, PortError> {
+        self.inner.local.kept_whole(kept_id, now_ms, owner)
+    }
+
+    fn typed_get(&self, surface_id: &str, owner: &TypedOwner) -> Result<Option<String>, PortError> {
+        self.inner.local.typed_get(surface_id, owner)
+    }
+
+    fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.inner.local.typed_dropped(owner)
     }
 
     fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {

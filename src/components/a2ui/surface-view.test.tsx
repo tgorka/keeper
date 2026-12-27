@@ -442,4 +442,24 @@ describe("a rendered A2UI surface over the mirror", () => {
       paintedAtMs: expect.any(Number),
     });
   });
+
+  it("Story 1.4 hydrates persisted typed text into the input on reopen and persists new typing", async () => {
+    const { fake, mirror } = harness();
+    fake.agent.upsert(TRIAGE_SURFACE_ID, {
+      components: TRIAGE_COMPONENTS,
+      state: TRIAGE_STATE,
+    });
+    fake.seedTyped(TRIAGE_SURFACE_ID, { "/draft/note": "Restored after restart" });
+    mirror.start();
+
+    await act(async () => {
+      render(view(mirror));
+    });
+    const input = (await screen.findByLabelText("Triage note")) as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe("Restored after restart"));
+
+    await type("Triage note", "Updated note text");
+    await mirror.flushTyped(TRIAGE_SURFACE_ID);
+    expect(fake.peekTyped(TRIAGE_SURFACE_ID)).toEqual({ "/draft/note": "Updated note text" });
+  });
 });

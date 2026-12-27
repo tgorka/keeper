@@ -340,9 +340,11 @@ impl Reading {
             .into_iter()
             .filter(|(key, _)| MEMBERS.contains(&key.as_str()))
             .collect();
-        // `tags`, whenever present, must be a JSON array (`null` is not a list).
+        // `tags`, whenever present, must be a JSON array (`null` is not a list);
+        // `typed`, whenever present, must be a JSON object (`null` is not a map).
         let tags_ok = known.get("tags").is_none_or(Value::is_array);
-        let panel = tags_ok
+        let typed_ok = known.get("typed").is_none_or(Value::is_object);
+        let panel = (tags_ok && typed_ok)
             .then(|| serde_json::from_value::<SavedPanel>(Value::Object(known)).ok())
             .flatten()
             .filter(|panel| is_a_panel_id(&panel.panel_id))
@@ -497,6 +499,9 @@ fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<(Definition, St
     validate::scan_map(&panel.state, false)?;
     lossless_saved_map(&panel.state)?;
     validate::post_state(&panel.state, &panel.components)?;
+    if let Some(typed) = &panel.typed {
+        validate::typed_map(typed)?;
+    }
     Ok((definition, text))
 }
 
@@ -656,6 +661,12 @@ impl Store {
                 "only the person names a saved state's tags",
             ));
         }
+        if caller == Caller::Agent && input.include_typed.is_some() {
+            return Err(A2uiError::refuse(
+                reason::TYPED,
+                "only the person chooses whether a saved state includes unsent typing",
+            ));
+        }
         let tags = match &input.tags {
             Some(tags) => tags_of(tags).ok_or_else(|| {
                 A2uiError::refuse(
@@ -673,6 +684,13 @@ impl Store {
                 .definition
                 .as_ref()
                 .ok_or_else(A2uiError::unknown_surface)?;
+            let typed = if caller == Caller::Person && input.include_typed == Some(true) {
+                let (owner, _) = self.current_owner()?;
+                let map = self.live_typed_for(&input.surface_id, &owner, &definition.components)?;
+                (!map.is_empty()).then_some(map)
+            } else {
+                None
+            };
             // The digest it was drawn at is always said, a baseline's too.
             let digest = definition.catalog_digest.clone().or_else(|| {
                 self.catalogs
@@ -691,7 +709,7 @@ impl Store {
                 components: definition.components.clone(),
                 state: LoroCodec::state(&live.doc),
                 origin: None,
-                typed: None,
+                typed,
                 digest: None,
             };
             (panel, live.row.revision)
@@ -963,11 +981,21 @@ impl Store {
                 (now, here)
             }
         };
+        let mut saved = reading.panel;
+        if let Some(panel) = &mut saved {
+            let secrets = validate::secret_draft_paths(&panel.components);
+            if !secrets.is_empty() {
+                if let Some(mut typed) = panel.typed.take() {
+                    validate::strip_secret_typed(&mut typed, &secrets);
+                    panel.typed = (!typed.is_empty()).then_some(typed);
+                }
+            }
+        }
         Ok(StateCheckOutput {
             drawable: refused.is_none(),
             reason: refused.and_then(|error| error.reason().map(str::to_owned)),
             changed: reading.changed,
-            saved: reading.panel,
+            saved,
             parts: reading.parts,
             now,
             here,
@@ -1105,6 +1133,16 @@ impl Store {
         if live.row.owner_token_sha256.is_some() {
             told = Self::tell_restored(live, &mut row, &mut actions, now)?;
         }
+        let restored_typed = panel
+            .typed
+            .clone()
+            .map(|mut map| {
+                let secrets = validate::secret_draft_paths(&drawn.definition.components);
+                validate::strip_secret_typed(&mut map, &secrets);
+                keys_in_order(map)
+            })
+            .filter(|map| !map.is_empty());
+        let (owner, _) = self.current_owner()?;
         let mut changes: Vec<Change> = taken.into_iter().collect();
         changes.extend(plan.kept.map(Change::KeepState));
         changes.push(Change::PutSurface(row.clone()));
@@ -1113,6 +1151,23 @@ impl Store {
             snapshot: Some(drawn.snapshot),
             covered: live.deltas_held,
         });
+        if let Some(typed) = restored_typed {
+            let json =
+                serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
+            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+            changes.push(Change::PutTyped {
+                surface_id: id.to_owned(),
+                owner,
+                typed: json,
+                bytes,
+                updated_at_ms: now,
+            });
+        } else {
+            changes.push(Change::DeleteTyped {
+                surface_id: id.to_owned(),
+                owner,
+            });
+        }
         changes.extend(told);
 
         self.backend.commit(&changes)?;
@@ -1159,6 +1214,15 @@ impl Store {
             restored: true,
             unread_restore: 0,
         };
+        let restored_typed = panel
+            .typed
+            .clone()
+            .map(|mut map| {
+                let secrets = validate::secret_draft_paths(&drawn.definition.components);
+                validate::strip_secret_typed(&mut map, &secrets);
+                keys_in_order(map)
+            })
+            .filter(|map| !map.is_empty());
         let mut changes: Vec<Change> = given_up
             .iter()
             .map(|victim| Change::EvictSurface {
@@ -1171,6 +1235,19 @@ impl Store {
             snapshot: Some(drawn.snapshot),
             covered: 0,
         });
+        if let Some(typed) = restored_typed {
+            let (owner, _) = self.current_owner()?;
+            let json =
+                serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
+            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+            changes.push(Change::PutTyped {
+                surface_id: id.to_owned(),
+                owner,
+                typed: json,
+                bytes,
+                updated_at_ms: row.last_active_ms,
+            });
+        }
 
         self.backend.commit(&changes)?;
 

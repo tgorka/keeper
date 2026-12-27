@@ -256,6 +256,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "has_typed": {
+                "default": false,
+                "description": "True when this kept state holds unsent typed text for the current\nsigned-in account.",
+                "type": "boolean"
+              },
               "here": {
                 "description": "The surfaces of its `panel_id` it can be put in the place of, a dismissed\none that still has its row among them.",
                 "items": {
@@ -423,6 +428,12 @@
               "$ref": "#/$defs/LeftPanel"
             },
             "type": "array"
+          },
+          "typed_dropped": {
+            "description": "How many kept states holding unsent typed text for the signed-in\naccount were dropped under a storage bound, so nothing typed vanishes\nwithout notice.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -683,7 +694,7 @@
               },
               "typed": {
                 "additionalProperties": true,
-                "description": "What the person had typed and not sent. keeper writes none yet.",
+                "description": "What the person had typed and not sent, keyed by `/draft/...` pointers;\nwritten only when the person chooses to include it, never including\nsecret fields.",
                 "type": [
                   "object",
                   "null"
@@ -905,6 +916,13 @@
         "additionalProperties": false,
         "description": "`a2ui.state_export`'s input.",
         "properties": {
+          "include_typed": {
+            "description": "Include what the person had typed on this panel and not sent, the\nperson's alone to choose; off by default. Secret fields are never\nwritten.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "owner_token": {
             "type": [
               "string",
@@ -962,12 +980,13 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing",
+      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing unless the person asks to include it",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
       "wire_forbid": [
-        "/tags"
+        "/tags",
+        "/include_typed"
       ],
       "wire_gate": false,
       "wire_refuse": false
@@ -1607,7 +1626,7 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "for the person alone: draw the text of a *.panel.json file, or a state keeper kept by itself, as a new panel beside the others, which no agent listens to, or here, in the place of the same panel, whose present state is kept first; a kept state drawn here then leaves the list; it cannot yet give back what was typed",
+      "summary": "for the person alone: draw the text of a *.panel.json file, or a state keeper kept by itself, as a new panel beside the others, which no agent listens to, or here, in the place of the same panel, whose present state is kept first; a kept state drawn here then leaves the list, and brings back this account's unsent typed text with the panel",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -1739,6 +1758,157 @@
       "proposal": "none",
       "scope": "app",
       "summary": "draw an agent surface on this device from keeper:a2ui/v1 components, or replace its components; a create answers the surface's owner token once",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/surface_id"
+        ],
+        "words": [
+          "a2ui",
+          "typed-get"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.typed_get",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.typed_get`'s input: read the current signed-in account's unsent typed\ntext for a live panel on this device alone.",
+        "properties": {
+          "surface_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id"
+        ],
+        "title": "TypedGetInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.typed_get`'s answer.",
+        "properties": {
+          "surface_id": {
+            "type": "string"
+          },
+          "turn": {
+            "description": "The current monotonic account turn to pass back to `a2ui.typed_keep`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "typed": {
+            "additionalProperties": true,
+            "description": "The current signed-in account's unsent typed values keyed by\n`/draft/...` pointers; empty when none is kept.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "surface_id",
+          "typed",
+          "turn"
+        ],
+        "title": "TypedGetOutput",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: read what the current account has typed on a live panel on this device alone, with the account turn token",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/surface_id"
+        ],
+        "words": [
+          "a2ui",
+          "typed-keep"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.typed_keep",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.typed_keep`'s input: persist what the person has typed on a panel\n(keyed by `/draft/...` pointers) on this device alone, under the current\nsigned-in account. An empty map clears this account's typed text for the\npanel and erases it from disk.",
+        "properties": {
+          "surface_id": {
+            "type": "string"
+          },
+          "turn": {
+            "description": "The monotonic account turn returned by `a2ui.typed_get` or an earlier\n`a2ui.typed_keep`. When provided and stale after an account change, the\nwrite is refused with `CONFLICT` (`a2ui_typed_owner_changed`) and\nnothing is written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "typed": {
+            "additionalProperties": true,
+            "description": "Unsent typed values keyed by RFC 6901 `/draft/...` pointers. Secret\nfields are stripped and never stored.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "surface_id",
+          "typed"
+        ],
+        "title": "TypedKeepInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.typed_keep`'s answer, returned only after the write is committed\ndurably to disk.",
+        "properties": {
+          "erasure_pending": {
+            "description": "True when clearing typed text could not rewrite freed pages off disk\nyet because another reader held the database open; the rewrite stays\nowed and runs once readers release it. Omitted once disk erasure\nfinishes.",
+            "type": "boolean"
+          },
+          "surface_id": {
+            "type": "string"
+          },
+          "turn": {
+            "description": "The current account turn after the commit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "surface_id",
+          "turn"
+        ],
+        "title": "TypedKeepOutput",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: durably keep what the person has typed on a panel under the current account on this device alone, or erase it from disk when cleared",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],

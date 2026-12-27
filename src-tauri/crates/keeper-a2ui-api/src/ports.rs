@@ -38,6 +38,43 @@ pub fn strip_header(blob: &[u8]) -> Result<&[u8], PortError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub u64);
 
+/// The authoritative local account identity that owns unsent typed text in
+/// `a2ui.db`. Determined on the daemon side and never supplied by the
+/// frontend.
+///
+/// Paired accounts hold `(server, person)`; a signed-out or unpaired device
+/// uses [`TypedOwner::local_unpaired`] (empty strings, disjoint from every
+/// paired identity) so signed-out typing never leaks into a signed-in account
+/// and vice versa.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TypedOwner {
+    pub server: String,
+    pub person: String,
+}
+
+impl TypedOwner {
+    /// The distinct owner identity used when no account is signed in or paired.
+    #[must_use]
+    pub const fn local_unpaired() -> Self {
+        Self {
+            server: String::new(),
+            person: String::new(),
+        }
+    }
+
+    /// A paired account's owner identity.
+    #[must_use]
+    pub fn paired(server: impl Into<String>, person: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            person: person.into(),
+        }
+    }
+}
+
+/// Provides the current authoritative [`TypedOwner`] for the local process.
+pub type OwnerProvider = Arc<dyn Fn() -> TypedOwner + Send + Sync>;
+
 /// What a port could not do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortError {
@@ -248,6 +285,9 @@ pub struct KeptRow {
     pub bytes: u64,
     /// Its `/state` is not JSON.
     pub raw: bool,
+    /// True when this kept state holds unsent typed text belonging to the
+    /// queried [`TypedOwner`].
+    pub has_typed: bool,
 }
 
 /// A kept state with its content.
@@ -266,6 +306,9 @@ pub struct KeptWhole {
     pub state: Option<String>,
     /// A snapshot and the deltas after it, in order.
     pub blobs: Vec<Vec<u8>>,
+    /// The queried [`TypedOwner`]'s unsent typed text as JSON, if any was kept
+    /// with this state; always `None` for any other owner.
+    pub typed: Option<String>,
     /// The originating post-restore surface version for a
     /// [`KeptWhy::RestoredOver`] backup, if recorded.
     pub undo_target: Option<UndoTarget>,
@@ -326,6 +369,25 @@ pub enum Change {
     RemoveLeft { surface_id: String },
     /// Remove every kept state that is `a2uiKeptTtlMs` old at `now_ms`.
     ExpireKept { now_ms: u64 },
+    /// Upsert one account's unsent typed text for a live surface on this device
+    /// alone. Never replicated.
+    PutTyped {
+        surface_id: String,
+        owner: TypedOwner,
+        typed: String,
+        bytes: u64,
+        updated_at_ms: u64,
+    },
+    /// Delete one account's unsent typed text for a surface on this device
+    /// alone, leaving any other account's rows untouched. Never replicated.
+    DeleteTyped {
+        surface_id: String,
+        owner: TypedOwner,
+    },
+    /// Clear all accounts' live unsent typed text for a surface that has been
+    /// dismissed or replaced (after `KeepState` has carried it into
+    /// `kept_typed`). Never replicated.
+    ClearSurfaceTyped { surface_id: String },
 }
 
 /// What one surface id's removed documents leave behind: the highest epoch
@@ -446,17 +508,37 @@ pub trait StateBackend: Send + Sync {
     fn floors(&self) -> Result<Floors, PortError>;
 
     /// Every kept state without its content, oldest first, with its age at
-    /// `now_ms`. One whose row cannot be read is passed over.
+    /// `now_ms` and whether it holds unsent typed text for `owner`. One whose
+    /// row cannot be read is passed over.
     ///
     /// # Errors
     /// [`PortError::Storage`].
-    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError>;
+    fn kept(&self, now_ms: u64, owner: &TypedOwner) -> Result<Vec<KeptRow>, PortError>;
 
-    /// One kept state whole, if it is there and its row can be read.
+    /// One kept state whole, if it is there and its row can be read, including
+    /// only the unsent typed text belonging to `owner`.
     ///
     /// # Errors
     /// [`PortError::Storage`].
-    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError>;
+    fn kept_whole(
+        &self,
+        kept_id: &str,
+        now_ms: u64,
+        owner: &TypedOwner,
+    ) -> Result<Option<KeptWhole>, PortError>;
+
+    /// One surface's live unsent typed text JSON for `owner`, if any.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn typed_get(&self, surface_id: &str, owner: &TypedOwner) -> Result<Option<String>, PortError>;
+
+    /// How many kept states holding unsent typed text for `owner` have been
+    /// dropped under a storage bound on this device.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError>;
 
     /// Remove one kept state by `kept_id`, regardless of whether its metadata
     /// columns are readable. Returns the exact number of rows deleted in the
@@ -617,11 +699,22 @@ mod tests {
             fn floors(&self) -> Result<Floors, PortError> {
                 Ok(Floors::default())
             }
-            fn kept(&self, _: u64) -> Result<Vec<KeptRow>, PortError> {
+            fn kept(&self, _: u64, _: &TypedOwner) -> Result<Vec<KeptRow>, PortError> {
                 Ok(Vec::new())
             }
-            fn kept_whole(&self, _: &str, _: u64) -> Result<Option<KeptWhole>, PortError> {
+            fn kept_whole(
+                &self,
+                _: &str,
+                _: u64,
+                _: &TypedOwner,
+            ) -> Result<Option<KeptWhole>, PortError> {
                 Ok(None)
+            }
+            fn typed_get(&self, _: &str, _: &TypedOwner) -> Result<Option<String>, PortError> {
+                Ok(None)
+            }
+            fn typed_dropped(&self, _: &TypedOwner) -> Result<u64, PortError> {
+                Ok(0)
             }
             fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
                 self.commit(&[Change::RemoveKept {

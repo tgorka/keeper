@@ -480,6 +480,211 @@ fn draft_binding(name: &str, property: &str, path: &Value) -> Result<(), A2uiErr
     })
 }
 
+/// Encode decoded RFC 6901 segments back into their canonical pointer form.
+fn encode_pointer(segs: &[String]) -> String {
+    let mut out = String::new();
+    for seg in segs {
+        out.push('/');
+        out.push_str(&seg.replace('~', "~0").replace('/', "~1"));
+    }
+    out
+}
+
+/// Whether `component` is marked as a secret input whose bound `/draft/...`
+/// text must never be persisted to `a2ui.db`, `kept_typed`, or `*.panel.json`.
+///
+/// Canonical predicate shared with the frontend:
+/// - explicit `secret: true` boolean property, OR
+/// - `inputType`, `type`, or `variant` equal (case-insensitively) to
+///   `"password"`, `"secret"`, or `"obscured"`, OR
+/// - component name containing `"password"` or `"secret"` (case-insensitively).
+pub(crate) fn is_secret_component(component: &Map<String, Value>) -> bool {
+    if component.get("secret").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["inputType", "type", "variant"] {
+        if let Some(val) = component.get(key).and_then(Value::as_str) {
+            if val.eq_ignore_ascii_case("password")
+                || val.eq_ignore_ascii_case("secret")
+                || val.eq_ignore_ascii_case("obscured")
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = component.get("component").and_then(Value::as_str) {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("password") || lower.contains("secret") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every canonical `/draft/...` pointer bound by a secret-marked component in
+/// `components`.
+pub(crate) fn secret_draft_paths(components: &[Map<String, Value>]) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for component in components {
+        if !is_secret_component(component) {
+            continue;
+        }
+        for value in component.values() {
+            let Some(obj) = value.as_object() else {
+                continue;
+            };
+            let Some(pointer) = obj.get("@path").and_then(Value::as_str) else {
+                continue;
+            };
+            if !pointer.starts_with(DRAFT_PREFIX) {
+                continue;
+            }
+            if let Ok(decoded) = segments(pointer) {
+                if decoded.len() >= 2 && decoded[0] == "draft" {
+                    paths.insert(encode_pointer(&decoded));
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Remove the nested key addressed by `rest` from `value`, returning `true`
+/// when a secret descendant was removed and left an empty object behind.
+fn remove_nested_path(value: &mut Value, rest: &[String]) -> bool {
+    let Some((head, tail)) = rest.split_first() else {
+        return true;
+    };
+    let Value::Object(map) = value else {
+        return false;
+    };
+    if tail.is_empty() {
+        let removed = map.remove(head).is_some();
+        return removed && map.is_empty();
+    }
+    let prune = match map.get_mut(head) {
+        Some(child) => remove_nested_path(child, tail),
+        None => false,
+    };
+    if prune {
+        map.remove(head);
+        map.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Strip every entry (exact path, descendant path, or nested property under an
+/// ancestor pointer) matching `secret_paths` from `typed`.
+pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &BTreeSet<String>) {
+    if secret_paths.is_empty() || typed.is_empty() {
+        return;
+    }
+    let secrets: Vec<Vec<String>> = secret_paths
+        .iter()
+        .filter_map(|p| segments(p).ok())
+        .filter(|s| s.len() >= 2 && s[0] == "draft")
+        .collect();
+    if secrets.is_empty() {
+        return;
+    }
+    typed.retain(|key, value| {
+        let Ok(key_segs) = segments(key) else {
+            return false;
+        };
+        for sec in &secrets {
+            if key_segs.len() >= sec.len() && key_segs[..sec.len()] == sec[..] {
+                return false;
+            }
+            if key_segs.len() < sec.len()
+                && sec[..key_segs.len()] == key_segs[..]
+                && remove_nested_path(value, &sec[key_segs.len()..])
+            {
+                return false;
+            }
+        }
+        true
+    });
+}
+
+/// A pointer key in a panel's unsent typed map: `/draft/` and at least one
+/// valid RFC 6901 segment, no forbidden segment, within `a2uiStringMaxBytes`.
+pub(crate) fn draft_pointer(pointer: &str) -> Result<Vec<String>, A2uiError> {
+    if !pointer.starts_with(DRAFT_PREFIX) {
+        return Err(refuse(
+            reason::TYPED,
+            "a typed value key is a pointer under /draft/",
+        ));
+    }
+    string_length(pointer)?;
+    let decoded = segments(pointer)
+        .map_err(|_| refuse(reason::TYPED, "a typed value key is not a valid pointer"))?;
+    if decoded.len() < 2 || decoded[0] != "draft" {
+        return Err(refuse(
+            reason::TYPED,
+            "a typed value key is a pointer under /draft/",
+        ));
+    }
+    if decoded.iter().any(|segment| forbidden(segment)) {
+        return Err(refuse(
+            reason::FORBIDDEN_SEGMENT,
+            "a pointer with a forbidden segment",
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Lossless, non-null validation for values inside a panel's unsent typed map.
+fn typed_value(value: &Value, top_level: bool) -> Result<(), A2uiError> {
+    match value {
+        Value::Null if top_level => Err(refuse(reason::TYPED, "a typed value cannot be null")),
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+        Value::Number(n) => {
+            if n.is_i64() || (!n.is_u64() && n.as_f64().is_some_and(f64::is_finite)) {
+                Ok(())
+            } else {
+                Err(refuse(
+                    reason::TYPED,
+                    "a typed value holds a number that cannot be kept unchanged",
+                ))
+            }
+        }
+        Value::Array(items) => items.iter().try_for_each(|item| typed_value(item, false)),
+        Value::Object(map) => {
+            for val in map.values() {
+                if val.is_null() {
+                    return Err(refuse(
+                        reason::TYPED,
+                        "a typed object member cannot be null",
+                    ));
+                }
+                typed_value(val, false)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validate a panel's unsent typed map against `/draft/` pointers, forbidden
+/// segments, string length, nesting depth, lossless non-null values, and
+/// `a2uiTypedMaxBytes`. Never quotes typed text in error messages (AD-18).
+pub(crate) fn typed_map(typed: &Map<String, Value>) -> Result<(), A2uiError> {
+    json_depth(typed, 0)?;
+    scan_map(typed, false)?;
+    for (key, value) in typed {
+        draft_pointer(key)?;
+        typed_value(value, true)?;
+    }
+    let bytes = serde_json::to_vec(typed).map_err(|e| A2uiError::internal(e.to_string()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMITS.typed_max_bytes {
+        return Err(refuse(
+            reason::TYPED_BYTES,
+            "unsent typed text is larger than a2uiTypedMaxBytes",
+        ));
+    }
+    Ok(())
+}
+
 impl Validator {
     fn new(catalog: Catalog, references: BTreeSet<String>) -> Self {
         Self {

@@ -1,0 +1,153 @@
+//! Unsent typed text on a live panel (Story 1.4, AD-18): `a2ui.typed_keep` and
+//! `a2ui.typed_get`.
+//!
+//! Typed text lives exclusively in `a2ui.db` on this device (never replicated
+//! by `SyncularBackend`, never read by agents), strictly partitioned by the
+//! daemon's authoritative [`TypedOwner`] `(server, person)`. A monotonic
+//! `turn` counter increments whenever the active owner changes so a stale
+//! frontend debounce after an account switch is refused with `CONFLICT`
+//! (`a2ui_typed_owner_changed`) and writes nothing. Secret-marked fields are
+//! stripped before touching disk, and typed values are never logged or quoted
+//! in errors.
+
+use std::sync::atomic::Ordering;
+
+use keeper_a2ui_api::op::{TypedGetInput, TypedGetOutput, TypedKeepInput, TypedKeepOutput};
+use keeper_a2ui_api::{reason, Change, TypedOwner};
+use serde_json::{Map, Value};
+
+use super::saved::keys_in_order;
+use super::{components_of, traced, Key, Store};
+use crate::error::A2uiError;
+use crate::validate;
+
+impl Store {
+    /// Read and sanitize `owner`'s live unsent typed map for `surface_id`,
+    /// stripping any secret-marked paths bound in `components`. Corrupt or
+    /// unreadable rows fail closed to an empty map without logging payload
+    /// text.
+    pub(super) fn live_typed_for(
+        &self,
+        surface_id: &str,
+        owner: &TypedOwner,
+        components: &[Map<String, Value>],
+    ) -> Result<Map<String, Value>, A2uiError> {
+        let Some(raw) = self.backend.typed_get(surface_id, owner)? else {
+            return Ok(Map::new());
+        };
+        let Ok(mut map) = serde_json::from_str::<Map<String, Value>>(&raw) else {
+            tracing::warn!("a2ui: unreadable typed row was ignored");
+            return Ok(Map::new());
+        };
+        let secrets = validate::secret_draft_paths(components);
+        validate::strip_secret_typed(&mut map, &secrets);
+        if validate::typed_map(&map).is_err() {
+            tracing::warn!("a2ui: invalid typed row was ignored");
+            return Ok(Map::new());
+        }
+        Ok(keys_in_order(map))
+    }
+
+    /// `a2ui.typed_keep`: durably persist the current authoritative owner's
+    /// unsent typed text for a live surface, or delete and physically erase it
+    /// when empty (including when secret stripping empties the map).
+    ///
+    /// Commits durably to SQLite BEFORE returning `Ok`. Refuses with
+    /// `CONFLICT` (`a2ui_typed_owner_changed`) when `input.turn` does not match
+    /// the current owner's turn, writing nothing.
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
+    pub(crate) fn typed_keep(&self, input: TypedKeepInput) -> Result<TypedKeepOutput, A2uiError> {
+        self.retry_erasure();
+        let surface_id = input.surface_id.clone();
+        traced(&surface_id, 0, || {
+            validate::surface_id(&input.surface_id)?;
+            validate::typed_map(&input.typed)?;
+            let now = self.clock.now_ms();
+            let (turn, revision, erased) = {
+                let inner = self.write()?;
+                let (owner, turn) = self.current_owner()?;
+                if input.turn.is_some_and(|expected| expected != turn) {
+                    return Err(A2uiError::refuse(
+                        reason::TYPED_OWNER_CHANGED,
+                        "the signed-in account changed; read typed text again before writing",
+                    ));
+                }
+                let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
+                let secrets = validate::secret_draft_paths(components_of(live));
+                let mut typed = input.typed;
+                validate::strip_secret_typed(&mut typed, &secrets);
+                let revision = live.row.revision;
+                if typed.is_empty() {
+                    self.backend.commit(&[Change::DeleteTyped {
+                        surface_id: input.surface_id.clone(),
+                        owner,
+                    }])?;
+                    (turn, revision, true)
+                } else {
+                    let ordered = keys_in_order(typed);
+                    let json = serde_json::to_string(&ordered)
+                        .map_err(|e| A2uiError::internal(e.to_string()))?;
+                    let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+                    self.backend.commit(&[Change::PutTyped {
+                        surface_id: input.surface_id.clone(),
+                        owner,
+                        typed: json,
+                        bytes,
+                        updated_at_ms: now,
+                    }])?;
+                    (turn, revision, false)
+                }
+            };
+            let erasure_pending = if erased {
+                let seen = self.erasure_pending.load(Ordering::Acquire);
+                match self.backend.wipe(now) {
+                    Ok(()) => {
+                        self.clear_erasure_pending(seen);
+                        false
+                    }
+                    Err(error) => {
+                        self.mark_erasure_pending();
+                        tracing::warn!(
+                            %error,
+                            "a2ui: the file is rewritten later, typed text was cleared"
+                        );
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            Ok((
+                TypedKeepOutput {
+                    surface_id: input.surface_id,
+                    turn,
+                    erasure_pending,
+                },
+                revision,
+            ))
+        })
+    }
+
+    /// `a2ui.typed_get`: read the current authoritative owner's unsent typed
+    /// text for a live surface, along with the current monotonic owner turn.
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
+    pub(crate) fn typed_get(&self, input: TypedGetInput) -> Result<TypedGetOutput, A2uiError> {
+        self.retry_erasure();
+        validate::surface_id(&input.surface_id)?;
+        let inner = self.read()?;
+        let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
+        let (owner, turn) = self.current_owner()?;
+        let typed = self.live_typed_for(&input.surface_id, &owner, components_of(live))?;
+        Ok(TypedGetOutput {
+            surface_id: input.surface_id,
+            typed,
+            turn,
+        })
+    }
+}

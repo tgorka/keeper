@@ -41,8 +41,11 @@ mod tests;
 
 pub use clock::{Clock, SystemClock};
 pub use codec::LoroCodec;
-pub use compose::{compose, Composed, PolicyInputs, SyncLink, SyncSettings, SyncTarget};
+pub use compose::{
+    compose, compose_with_owner, Composed, PolicyInputs, SyncLink, SyncSettings, SyncTarget,
+};
 pub use error::{A2uiError, Code};
+pub use keeper_a2ui_api::{OwnerProvider, TypedOwner};
 #[cfg(feature = "module")]
 pub use module::{A2uiModule, FAILED_REASON, NOT_OPEN_REASON};
 pub use sqlite::LocalSqliteBackend;

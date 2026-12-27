@@ -1243,6 +1243,8 @@ mod daemon_mode {
             ("a2ui.surface_restore", false),
             ("a2ui.kept_list", false),
             ("a2ui.kept_remove", false),
+            ("a2ui.typed_keep", false),
+            ("a2ui.typed_get", false),
             ("graph.annotate", false),
             // The person's own work on the drive's files there, and where a
             // file is; none of the files module's other reads or writes.
@@ -1321,6 +1323,8 @@ mod daemon_mode {
         assert_eq!(effect_of("a2ui.surface_restore"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.kept_list"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.kept_remove"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.typed_keep"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.typed_get"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.status"), Some(Effect::Read));
         assert_eq!(effect_of("companion.threads"), Some(Effect::Secret));
         assert_eq!(effect_of("companion.save"), Some(Effect::Decide));

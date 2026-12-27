@@ -742,6 +742,22 @@ impl Hq {
         Some((server.as_str().to_owned(), state_dir))
     }
 
+    /// The authoritative signed-in / paired `(server_url, actor_id)` of this
+    /// device, or `None` when unpaired, signed out, or removed by the server.
+    #[must_use]
+    pub fn paired_owner(&self) -> Option<(String, String)> {
+        let inner = lock(&self.inner);
+        if inner.authorization.removed {
+            return None;
+        }
+        let server = inner.server.as_ref()?.as_str().to_owned();
+        let actor_id = inner.pairing.as_ref()?.actor_id.clone();
+        if server.is_empty() || actor_id.is_empty() {
+            return None;
+        }
+        Some((server, actor_id))
+    }
+
     /// A domain this device holds, linked, as `keeper-files` opens it
     /// (118.4): who this device is in it, its mount, its credential, the
     /// store the server announced for it, and where its files state (the

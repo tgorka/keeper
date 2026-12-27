@@ -109,6 +109,15 @@ pub const KEPT_BYTES: &str = "a2ui_kept_bytes";
 /// `CONFLICT`: under this id lies a panel that could neither be read nor kept
 /// elsewhere. It stays until it can be.
 pub const RESERVED: &str = "a2ui_reserved";
+/// `CONFLICT`: the signed-in account changed since the panel's typed text was
+/// last read, so a stale write is refused and nothing is written.
+pub const TYPED_OWNER_CHANGED: &str = "a2ui_typed_owner_changed";
+/// `RESOURCE_EXHAUSTED`: the unsent typed text on a panel is over
+/// `a2uiTypedMaxBytes`.
+pub const TYPED_BYTES: &str = "a2ui_typed_bytes";
+/// `INVALID_ARGUMENT`: an unsent typed map has a key outside `/draft/`, a null
+/// or non-lossless value, or an agent asked to include typed text in an export.
+pub const TYPED: &str = "a2ui_typed";
 
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
@@ -156,6 +165,9 @@ pub const ALL: &[(&str, &str)] = &[
     (TAGS, INVALID_ARGUMENT),
     (KEPT_BYTES, RESOURCE_EXHAUSTED),
     (RESERVED, CONFLICT),
+    (TYPED_OWNER_CHANGED, CONFLICT),
+    (TYPED_BYTES, RESOURCE_EXHAUSTED),
+    (TYPED, INVALID_ARGUMENT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

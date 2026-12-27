@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "d23b9aed6926590a860a3c1acc5b619594dac311a10c83cd50f934f958f29af1";
+export const MODULE_DIGEST = "60ab764d9b4047f315ce19baee27ee22a83985b8d989a17fbc4b59f28a1eb5d0";
 
 export type { A2uiBatchVm };
 
@@ -107,6 +107,12 @@ export type KeptListOutput = {
    * person removes it.
    */
   left: Array<LeftPanel>;
+  /**
+   * How many kept states holding unsent typed text for the signed-in
+   * account were dropped under a storage bound, so nothing typed vanishes
+   * without notice.
+   */
+  typed_dropped?: number;
 };
 
 /**
@@ -114,6 +120,11 @@ export type KeptListOutput = {
  */
 export type KeptPanel = {
   bytes: number;
+  /**
+   * True when this kept state holds unsent typed text for the current
+   * signed-in account.
+   */
+  has_typed?: boolean;
   /**
    * The surfaces of its `panel_id` it can be put in the place of, a dismissed
    * one that still has its row among them.
@@ -271,7 +282,9 @@ export type SavedPanel = {
   tags?: Array<string> | null;
   title?: string | null;
   /**
-   * What the person had typed and not sent. keeper writes none yet.
+   * What the person had typed and not sent, keyed by `/draft/...` pointers;
+   * written only when the person chooses to include it, never including
+   * secret fields.
    */
   typed?: Record<string, unknown> | null;
 };
@@ -349,6 +362,12 @@ export type StateCheckOutput = {
  * `a2ui.state_export`'s input.
  */
 export type StateExportInput = {
+  /**
+   * Include what the person had typed on this panel and not sent, the
+   * person's alone to choose; off by default. Secret fields are never
+   * written.
+   */
+  include_typed?: boolean | null;
   owner_token?: string | null;
   surface_id: string;
   /**
@@ -569,6 +588,71 @@ export type SurfaceUpsertOutput = {
 };
 
 /**
+ * `a2ui.typed_get`'s input: read the current signed-in account's unsent typed
+ * text for a live panel on this device alone.
+ */
+export type TypedGetInput = {
+  surface_id: string;
+};
+
+/**
+ * `a2ui.typed_get`'s answer.
+ */
+export type TypedGetOutput = {
+  surface_id: string;
+  /**
+   * The current monotonic account turn to pass back to `a2ui.typed_keep`.
+   */
+  turn: number;
+  /**
+   * The current signed-in account's unsent typed values keyed by
+   * `/draft/...` pointers; empty when none is kept.
+   */
+  typed: Record<string, unknown>;
+};
+
+/**
+ * `a2ui.typed_keep`'s input: persist what the person has typed on a panel
+ * (keyed by `/draft/...` pointers) on this device alone, under the current
+ * signed-in account. An empty map clears this account's typed text for the
+ * panel and erases it from disk.
+ */
+export type TypedKeepInput = {
+  surface_id: string;
+  /**
+   * The monotonic account turn returned by `a2ui.typed_get` or an earlier
+   * `a2ui.typed_keep`. When provided and stale after an account change, the
+   * write is refused with `CONFLICT` (`a2ui_typed_owner_changed`) and
+   * nothing is written.
+   */
+  turn?: number | null;
+  /**
+   * Unsent typed values keyed by RFC 6901 `/draft/...` pointers. Secret
+   * fields are stripped and never stored.
+   */
+  typed: Record<string, unknown>;
+};
+
+/**
+ * `a2ui.typed_keep`'s answer, returned only after the write is committed
+ * durably to disk.
+ */
+export type TypedKeepOutput = {
+  /**
+   * True when clearing typed text could not rewrite freed pages off disk
+   * yet because another reader held the database open; the rewrite stays
+   * owed and runs once readers release it. Omitted once disk erasure
+   * finishes.
+   */
+  erasure_pending?: boolean;
+  surface_id: string;
+  /**
+   * The current account turn after the commit.
+   */
+  turn: number;
+};
+
+/**
  * What became of a saved value since.
  */
 export type ValueChange = "added" | "removed" | "changed";
@@ -663,5 +747,17 @@ export interface A2uiOperations {
     effect: "present";
     input: SurfaceUpsertInput;
     output: SurfaceUpsertOutput;
+  };
+  "a2ui.typed_get": {
+    kind: "query";
+    effect: "decide";
+    input: TypedGetInput;
+    output: TypedGetOutput;
+  };
+  "a2ui.typed_keep": {
+    kind: "command";
+    effect: "decide";
+    input: TypedKeepInput;
+    output: TypedKeepOutput;
   };
 }

@@ -5,7 +5,11 @@
  * without Rust.
  */
 import { logFailure } from "@/lib/failure";
-import { A2UI_UNKNOWN_SURFACE_REASON } from "@/lib/ipc/a2ui-call-error";
+import {
+  A2UI_LOCKED_REASON,
+  A2UI_TYPED_OWNER_CHANGED_REASON,
+  A2UI_UNKNOWN_SURFACE_REASON,
+} from "@/lib/ipc/a2ui-call-error";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import { newActionId } from "@/lib/stores/a2ui-mirror";
@@ -81,6 +85,14 @@ export interface MemoryA2uiTransport {
   deliver(batch: A2uiBatchVm): void;
   /** In `startAsync` mode, the next subscription's start fails with `reason`. */
   failNextStart(reason: string): void;
+  /** Switch the simulated authoritative account owner, advancing the monotonic turn token. */
+  setOwner(ownerKey: string): void;
+  /** Simulate a locked daemon (`UNAVAILABLE`, reason `"locked"`) for `typed_*` calls. */
+  setLocked(locked: boolean): void;
+  /** Inspect stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
+  peekTyped(surfaceId: string, ownerKey?: string): Record<string, unknown> | null;
+  /** Seed stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
+  seedTyped(surfaceId: string, typed: Record<string, unknown>, ownerKey?: string): void;
 }
 
 /**
@@ -92,6 +104,22 @@ function notFound(): Error {
   return Object.assign(new Error("NOT_FOUND"), {
     code: "NOT_FOUND",
     reason: A2UI_UNKNOWN_SURFACE_REASON,
+    retryable: false,
+  });
+}
+
+function lockedError(): Error {
+  return Object.assign(new Error("UNAVAILABLE"), {
+    code: "UNAVAILABLE",
+    reason: A2UI_LOCKED_REASON,
+    retryable: true,
+  });
+}
+
+function ownerChangedError(): Error {
+  return Object.assign(new Error("CONFLICT"), {
+    code: "CONFLICT",
+    reason: A2UI_TYPED_OWNER_CHANGED_REASON,
     retryable: false,
   });
 }
@@ -121,6 +149,19 @@ export function createMemoryA2uiTransport(
   let holdActions = options.holdActions ?? false;
   let dropNext = false;
   let failStart: string | null = null;
+  let currentOwner = "local";
+  let ownerTurn = 1;
+  let locked = false;
+  const typedByOwner = new Map<string, Map<string, Record<string, unknown>>>();
+
+  const ownerTyped = (ownerKey: string): Map<string, Record<string, unknown>> => {
+    let map = typedByOwner.get(ownerKey);
+    if (map === undefined) {
+      map = new Map();
+      typedByOwner.set(ownerKey, map);
+    }
+    return map;
+  };
 
   const deliver = (batch: A2uiBatchVm) => {
     for (const subscriber of [...subscribers]) {
@@ -211,6 +252,9 @@ export function createMemoryA2uiTransport(
         return;
       }
       surfaces.delete(surfaceId);
+      for (const map of typedByOwner.values()) {
+        map.delete(surfaceId);
+      }
       produce({
         surfaceId,
         revision: surface.revision + 1,
@@ -269,6 +313,44 @@ export function createMemoryA2uiTransport(
         at_ms: Date.now(),
       });
       return { surface_id: input.surface_id };
+    },
+    "a2ui.typed_keep": async (input) => {
+      if (locked) {
+        throw lockedError();
+      }
+      if (input.turn !== undefined && input.turn !== ownerTurn) {
+        throw ownerChangedError();
+      }
+      if (!surfaces.has(input.surface_id)) {
+        throw notFound();
+      }
+      const map = ownerTyped(currentOwner);
+      if (Object.keys(input.typed).length === 0) {
+        map.delete(input.surface_id);
+      } else {
+        map.set(
+          input.surface_id,
+          JSON.parse(JSON.stringify(input.typed)) as Record<string, unknown>,
+        );
+      }
+      return { surface_id: input.surface_id, turn: ownerTurn };
+    },
+    "a2ui.typed_get": async (input) => {
+      if (locked) {
+        throw lockedError();
+      }
+      if (!surfaces.has(input.surface_id)) {
+        throw notFound();
+      }
+      const heldTyped = ownerTyped(currentOwner).get(input.surface_id);
+      return {
+        surface_id: input.surface_id,
+        typed:
+          heldTyped === undefined
+            ? {}
+            : (JSON.parse(JSON.stringify(heldTyped)) as Record<string, unknown>),
+        turn: ownerTurn,
+      };
     },
   };
 
@@ -355,6 +437,27 @@ export function createMemoryA2uiTransport(
     deliver,
     failNextStart(reason) {
       failStart = reason;
+    },
+    setOwner(ownerKey) {
+      if (ownerKey !== currentOwner) {
+        currentOwner = ownerKey;
+        ownerTurn += 1;
+      }
+    },
+    setLocked(next) {
+      locked = next;
+    },
+    peekTyped(surfaceId, ownerKey = currentOwner) {
+      const heldTyped = typedByOwner.get(ownerKey)?.get(surfaceId);
+      return heldTyped === undefined
+        ? null
+        : (JSON.parse(JSON.stringify(heldTyped)) as Record<string, unknown>);
+    },
+    seedTyped(surfaceId, typed, ownerKey = currentOwner) {
+      ownerTyped(ownerKey).set(
+        surfaceId,
+        JSON.parse(JSON.stringify(typed)) as Record<string, unknown>,
+      );
     },
   };
 }
