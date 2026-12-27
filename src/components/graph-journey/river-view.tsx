@@ -2689,6 +2689,8 @@ export default function RiverView({
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
     const there = isStone(atlasRef.current, liveFrame.focus, to);
+    // The stone's own name, where `to` is folded into it: the walk and the selection know it by that.
+    const at = there ? liveFrame.focus : to;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
     const onIt =
       !selection?.connections &&
@@ -2699,9 +2701,9 @@ export default function RiverView({
     if (!onIt) walk.leave(through);
     leaveFilter();
     keepIncomingOf(null);
-    setSelection(folder ? null : { id: hit.node.id, holder: to, node: hit.node, path: hit.path });
+    setSelection(folder ? null : { id: hit.node.id, holder: at, node: hit.node, path: hit.path });
     if (!folder) setReveal(hit.node.id);
-    walk.toMap(to);
+    walk.toMap(at);
     if (there) {
       if (searching) search.end();
       if (folder) focusAfter.current = stoneButton(liveFrame.focus);
