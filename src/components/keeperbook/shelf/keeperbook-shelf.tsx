@@ -40,6 +40,7 @@ import {
   NO_SERVER,
   refusal,
   SET_SERVER,
+  SHELF_IDENTITY_FAILED,
   SHELF_NOT_HERE,
   SHELF_OFFLINE,
   SHELF_UNREAD,
@@ -106,7 +107,7 @@ function KeeperbookShelfInner({
   const themeOfWindow = useWindowTheme();
   const theme = givenTheme ?? themeOfWindow;
   const view = useShelf(shelf);
-  const { drives, place, contents, notebook, memory, epoch, refresh } = view;
+  const { drives, place, contents, notebook, memory, epoch, refresh, mirrorStatus } = view;
   const offline = useOffline(shelf, place);
   const [asking, setAsking] = useState<Asking | null>(null);
   const [reading, setReading] = useState<OrdinaryNote | null>(null);
@@ -135,7 +136,9 @@ function KeeperbookShelfInner({
     return [shown.map(({ file }) => file), lying.length - shown.length];
   }, [contents, notebook]);
   const stop = pages?.some((page) => page.id === tabStop) ? tabStop : pages?.[0]?.id;
-  const noDrive = drives !== null && drives.length === 0;
+  const mirrorFailed = mirrorStatus === "failed";
+  const mirrorPending = mirrorStatus === "pending";
+  const noDrive = !mirrorFailed && !mirrorPending && drives !== null && drives.length === 0;
 
   // Back where the person was, when a page or a note is closed.
   const shown = contents !== null && reading === null;
@@ -340,7 +343,7 @@ function KeeperbookShelfInner({
         </Button>
       </ShelfBar>
       <div className="flex min-h-0 flex-1 flex-col @min-[700px]:flex-row">
-        {!noDrive && (
+        {!noDrive && !mirrorFailed && (
           <ShelfNav
             drives={drives ?? []}
             place={place}
@@ -354,7 +357,10 @@ function KeeperbookShelfInner({
         )}
         <main
           ref={main}
-          aria-busy={contents === null && view.problem === null && !noDrive}
+          aria-busy={
+            mirrorPending ||
+            (!mirrorFailed && contents === null && view.problem === null && !noDrive)
+          }
           className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5 pr-[calc(20px+var(--safe-right))] pb-[calc(20px+var(--safe-bottom))] @min-[960px]:px-8 @min-[960px]:py-6 @min-[960px]:pb-[calc(24px+var(--safe-bottom))]"
           onScroll={(event) => {
             memory.scrollTop = event.currentTarget.scrollTop;
@@ -447,7 +453,27 @@ function KeeperbookShelfInner({
           <div role="alert" className="mb-3 text-destructive text-sm empty:hidden">
             {error}
           </div>
-          {noDrive ? (
+          {mirrorFailed ? (
+            <div className="flex flex-col items-start gap-3 text-sm">
+              <h1 className="text-display">Keeperbook</h1>
+              <div role="status" className="flex flex-wrap items-center gap-3 text-sm">
+                <span className="flex items-center gap-2 text-muted-foreground">
+                  <Lamp state="fault" label={null} />
+                  {SHELF_IDENTITY_FAILED}
+                </span>
+                <Button
+                  variant="secondary"
+                  className="h-11 rounded-sm border-0"
+                  onClick={() => {
+                    shelf.retryMirrors?.();
+                    void refresh();
+                  }}
+                >
+                  Try again
+                </Button>
+              </div>
+            </div>
+          ) : noDrive ? (
             <div className="flex flex-col items-start gap-3 text-sm">
               <h1 className="text-display">Keeperbook</h1>
               <p>{onSetServer === null ? NO_DRIVE : NO_SERVER}</p>

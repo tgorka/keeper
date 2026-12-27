@@ -58,7 +58,7 @@ export interface AccountState {
   vm: OrgAccountVm;
   /** Whether the account subscription mirror is waiting, authoritative, or failed. */
   mirrorStatus: "pending" | "ready" | "failed";
-  /** True after a subscription failure or explicit retry until `setSubscribedVm` establishes a live stream. */
+  /** True until `setSubscribedVm` establishes a live `account_subscribe` stream (including on boot and after failure/retry). */
   awaitingSubscription: boolean;
   /** Bumped by `retryMirror()` so mirror hooks re-open a failed subscription. */
   mirrorRetryNonce: number;
@@ -66,7 +66,7 @@ export interface AccountState {
   setupLink: string | null;
   /** Whether the keeper-account entry dialog is open. */
   entryOpen: boolean;
-  /** Record a snapshot from a command's answer, unless a newer one is held (does not clear a failed subscription). */
+  /** Record a snapshot from a command's answer, unless a newer one is held (never establishes subscription readiness). */
   setVm: (vm: OrgAccountVm) => void;
   /** Record a snapshot delivered over `account_subscribe` and mark the subscription ready. */
   setSubscribedVm: (vm: OrgAccountVm) => void;
@@ -90,24 +90,11 @@ export interface AccountState {
 export const accountStore = createStore<AccountState>()((set) => ({
   vm: NO_ACCOUNT,
   mirrorStatus: "pending",
-  awaitingSubscription: false,
+  awaitingSubscription: true,
   mirrorRetryNonce: 0,
   setupLink: null,
   entryOpen: false,
-  setVm: (vm) =>
-    set((state) =>
-      vm.revision < state.vm.revision
-        ? state
-        : {
-            vm,
-            mirrorStatus:
-              state.mirrorStatus === "failed" || state.awaitingSubscription
-                ? state.mirrorStatus
-                : vm.revision > 0
-                  ? "ready"
-                  : state.mirrorStatus,
-          },
-    ),
+  setVm: (vm) => set((state) => (vm.revision < state.vm.revision ? state : { vm })),
   setSubscribedVm: (vm) =>
     set((state) => ({
       vm: vm.revision < state.vm.revision ? state.vm : vm,
@@ -117,7 +104,7 @@ export const accountStore = createStore<AccountState>()((set) => ({
   markMirrorFailed: () => set({ mirrorStatus: "failed", awaitingSubscription: true }),
   retryMirror: () =>
     set((state) =>
-      state.vm.revision > 0 && state.mirrorStatus !== "failed" && !state.awaitingSubscription
+      state.vm.revision > 0 && state.mirrorStatus === "ready" && !state.awaitingSubscription
         ? state
         : {
             mirrorStatus: "pending",

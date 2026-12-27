@@ -95,7 +95,9 @@ async function show() {
   const views = await import("@/lib/stores/primary-view");
   const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
   const { hqHolderStore } = await import("@/lib/stores/hq-holder");
-  accountStore.setState({ vm: { ...NO_ACCOUNT, configured: false, state: "none", revision: 1 } });
+  accountStore
+    .getState()
+    .setSubscribedVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: 1 });
   hqHolderStore
     .getState()
     .setHolder(

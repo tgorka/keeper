@@ -57,7 +57,14 @@ import {
 } from "./page-files";
 import { newLocalId, type OpenedPage, orNull } from "./page-session";
 import { pictureFile } from "./pictures";
-import { type Owner, onPrincipal, ownerNow } from "./principal";
+import {
+  type Owner,
+  onPrincipal,
+  onPrincipalMirror,
+  ownerNow,
+  principalMirrorStatus,
+  retryPrincipalMirrors,
+} from "./principal";
 import { type FileText, recovered } from "./recover";
 
 export const FIRST_NOTEBOOK = "My notebook";
@@ -812,6 +819,12 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       }),
     adoptLegacy: (owner) => adoptLegacyWork(store, locks, owner, options.principal),
     discardLegacy: (owner) => discardLegacyWork(store, locks, owner, options.principal),
+    ...(options.principal === undefined
+      ? {
+          mirrorStatus: principalMirrorStatus,
+          retryMirrors: retryPrincipalMirrors,
+        }
+      : {}),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;
@@ -823,11 +836,13 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const stopDomains = onDomainsMoved(listener);
       // Another account has another shelf.
       const stopPrincipal = onPrincipal(listener);
+      const stopMirror = options.principal === undefined ? onPrincipalMirror(listener) : () => {};
       document.addEventListener("visibilitychange", look);
       return () => {
         clearInterval(timer);
         stop();
         stopPrincipal();
+        stopMirror();
         stopDomains();
         document.removeEventListener("visibilitychange", look);
       };

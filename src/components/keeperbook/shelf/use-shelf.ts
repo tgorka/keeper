@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
 import { driveUsedLast, placeKey, rememberDrive } from "@/lib/keeperbook/last-drive";
-import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
+import {
+  onPrincipal,
+  onPrincipalMirror,
+  type PrincipalMirrorStatus,
+  principalNow,
+} from "@/lib/keeperbook/session/principal";
 import {
   type LegacyWork,
   type Notebook,
@@ -78,6 +83,8 @@ export interface ShelfView {
   readonly legacy: readonly LegacyWork[];
   /** Why the last reading failed. What was read before stays. */
   readonly problem: ShelfProblem | null;
+  /** Live Rust identity mirror state (`"ready"` for shelves without live mirrors). */
+  readonly mirrorStatus: PrincipalMirrorStatus;
   /** `null` is Recent. */
   readonly notebook: Notebook | null;
   /** Counts the readings: something may have reached this device since the last. */
@@ -101,6 +108,10 @@ interface ShownState {
 
 export function useShelf(shelf: Shelf): ShelfView {
   const principal = useSyncExternalStore(onPrincipal, principalNow);
+  const mirrorStatus = useSyncExternalStore(
+    onPrincipalMirror,
+    () => shelf.mirrorStatus?.() ?? "ready",
+  );
   const memory = memoryOf(shelf, principal);
   const [shown, setShown] = useState<ShownState>(() => ({
     principal,
@@ -170,6 +181,9 @@ export function useShelf(shelf: Shelf): ShelfView {
       reading.current += 1;
       const own = reading.current;
       const readPrincipal = principal;
+      if ((shelf.mirrorStatus?.() ?? "ready") !== "ready") {
+        return;
+      }
       try {
         const [all, legacyFound] = await Promise.all([
           shelf.drives(),
@@ -237,18 +251,20 @@ export function useShelf(shelf: Shelf): ShelfView {
 
   const refresh = useCallback(() => read(memory.place), [read, memory]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `principal` clears any in-flight notes walk and refreshes the new principal's shelf.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `principal` and `mirrorStatus` clear any in-flight notes walk and refresh once identity mirrors settle.
   useEffect(() => {
     foundNotes.current = [];
     notesOnTheWay.current = null;
-    void refresh();
+    if (mirrorStatus === "ready") {
+      void refresh();
+    }
     const stop = shelf.subscribe(() => void refresh());
     return () => {
       reading.current += 1;
       notesOnTheWay.current = null;
       stop();
     };
-  }, [shelf, refresh, principal]);
+  }, [shelf, refresh, principal, mirrorStatus]);
 
   const chooseNotebook = useCallback(
     (id: string | null) => {
@@ -290,6 +306,7 @@ export function useShelf(shelf: Shelf): ShelfView {
     contents,
     legacy,
     problem,
+    mirrorStatus,
     notebook,
     epoch,
     memory,

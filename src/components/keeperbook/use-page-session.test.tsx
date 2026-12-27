@@ -17,6 +17,7 @@ import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 const ipcMocks = vi.hoisted(() => ({
   drive: null as unknown as FakeDrive,
   accountFail: false,
+  accountHold: null as (() => Promise<void>) | null,
   hqFail: false,
   hqHolder: undefined as HqHolderVm | undefined,
   accountCalls: 0,
@@ -38,6 +39,11 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     listenAccountSetup: async () => () => {},
     accountSubscribe: async (onVm: (vm: unknown) => void) => {
       ipcMocks.accountCalls += 1;
+      if (ipcMocks.accountHold !== null) {
+        const hold = ipcMocks.accountHold;
+        ipcMocks.accountHold = null;
+        await hold();
+      }
       if (ipcMocks.accountFail) throw new Error("account subscribe failed");
       const { NO_ACCOUNT } = await import("@/lib/stores/account");
       onVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: ipcMocks.accountCalls });
@@ -85,6 +91,7 @@ beforeEach(async () => {
   vi.resetModules();
   ipcMocks.drive = new FakeDrive();
   ipcMocks.accountFail = false;
+  ipcMocks.accountHold = null;
   ipcMocks.hqFail = false;
   ipcMocks.hqHolder = ALICE_1;
   ipcMocks.accountCalls = 0;
@@ -286,5 +293,150 @@ describe("usePageSession identity mirror failures & rotation", () => {
     } finally {
       subSpy.mockRestore();
     }
+  });
+
+  it("never opens a page or sends queued work on a one-shot setVm while initial accountSubscribe is still pending", async () => {
+    let settleAccount: (() => void) | null = null;
+    ipcMocks.accountFail = true;
+    ipcMocks.accountHold = () =>
+      new Promise<void>((resolve) => {
+        settleAccount = resolve;
+      });
+
+    // Seed an unsent offline journal for Alice before mounting mirrors.
+    const { journalStore, ownerOf } = await import("@/lib/keeperbook/session/journal-store");
+    const { createSender } = await import("@/lib/keeperbook/session/send-waiting");
+    const { coreClient } = await import("@/lib/core");
+    const { pid } = await import("@/lib/keeperbook/session/page-fixture");
+    const alicePrincipal = `hq:${encodeURIComponent(TARGET.server)}:alice`;
+    const owner = ownerOf(alicePrincipal, TARGET.server, TARGET.domain, "p1");
+    await journalStore().write({
+      heads: [
+        {
+          id: `${owner}\nw-pre`,
+          owner,
+          principal: alicePrincipal,
+          server: TARGET.server,
+          domain: TARGET.domain,
+          entryId: "p1",
+          writer: "w-pre",
+          title: "One",
+          place: { drive: "main", path: `${WORK}/One.page.html` },
+          unborn: false,
+          gone: false,
+          mark: pid("b1"),
+          handed: [],
+          live: 0,
+          within: 0,
+          erased: {},
+          strays: [],
+          changedMs: 200,
+        },
+      ],
+      acts: [
+        {
+          journal: `${owner}\nw-pre`,
+          g: 1,
+          by: "w-pre",
+          act: {
+            elements: [
+              {
+                id: pid("t-pre"),
+                before: null,
+                after: { band: pid("b1"), line: words("t-pre", "UNSENT_BEFORE_SUBSCRIBE") },
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    await mountHost();
+    const sender = createSender(coreClient(), { reads: ipcMocks.drive.reads });
+    try {
+      await waitFor(() => expect(settleAccount).not.toBeNull());
+      const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+      const { principalMirrorStatus, principalNow } = await import(
+        "@/lib/keeperbook/session/principal"
+      );
+
+      // Deliver a positive-revision one-shot setVm while initial accountSubscribe is still pending.
+      act(() => {
+        accountStore.getState().setVm({
+          ...NO_ACCOUNT,
+          configured: false,
+          state: "none",
+          revision: 2,
+        });
+      });
+      sender.now();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      // Neither the page nor the background sender may proceed before subscription settles.
+      expect(principalMirrorStatus()).toBe("pending");
+      expect(principalNow()).toBeNull();
+      expect(screen.queryByText("Words on it")).toBeNull();
+      expect(screen.queryByText("UNSENT_BEFORE_SUBSCRIBE")).toBeNull();
+      expect(ipcMocks.drive.count("files.get")).toBe(0);
+      expect(ipcMocks.drive.count("files.put")).toBe(0);
+
+      // Now let the pending subscription reject -> Try again appears, still zero drive calls.
+      act(() => settleAccount?.());
+      const retryButton = await screen.findByRole("button", { name: "Try again" });
+      sender.now();
+      expect(principalMirrorStatus()).toBe("failed");
+      expect(ipcMocks.drive.count("files.put")).toBe(0);
+
+      // Retrying succeeds via setSubscribedVm -> page opens cleanly with the queued act recovered.
+      ipcMocks.accountFail = false;
+      fireEvent.click(retryButton);
+      await screen.findByText("UNSENT_BEFORE_SUBSCRIBE");
+      expect(screen.getByText("Words on it")).toBeInTheDocument();
+    } finally {
+      sender.stop();
+    }
+  });
+
+  it("shows mirror failure and Try again on KeeperbookShelf instead of Choose a drive when a subscription fails", async () => {
+    URL.createObjectURL = vi.fn(() => "blob:thumbnail");
+    URL.revokeObjectURL = vi.fn();
+    ipcMocks.accountFail = true;
+
+    const { coreClient } = await import("@/lib/core");
+    const { createShelf } = await import("@/lib/keeperbook/session/shelf-data");
+    const { KeeperbookShelf } = await import("./shelf");
+    const { useAccountMirror: accountMirror } = await import("@/hooks/use-account-mirror");
+    const { useHqHolderMirror: holderMirror } = await import("@/hooks/use-hq-holder-mirror");
+
+    const shelf = createShelf(coreClient(), {
+      reads: ipcMocks.drive.reads,
+      memory: null,
+    });
+    function ShelfHost() {
+      accountMirror();
+      holderMirror();
+      return (
+        <KeeperbookShelf
+          shelf={shelf}
+          onOpenPage={vi.fn()}
+          onLeave={null}
+          draw={async () => null}
+        />
+      );
+    }
+
+    render(<ShelfHost />);
+
+    // Must expose the mirror failure + Try again, never the misleading "Choose a drive" empty state.
+    expect(await screen.findByText("Couldn’t check your account.")).toBeInTheDocument();
+    const retryButton = screen.getByRole("button", { name: "Try again" });
+    expect(screen.queryByText(/Choose a drive/)).toBeNull();
+
+    // Clicking Try again retries accountSubscribe and loads the writable drive's page.
+    ipcMocks.accountFail = false;
+    fireEvent.click(retryButton);
+    expect(await screen.findByRole("button", { name: /^One/ })).toBeInTheDocument();
   });
 });

@@ -59,8 +59,8 @@ function holderKey(holder: HqHolderVm | undefined): string {
 export function principalMirrorStatus(): PrincipalMirrorStatus {
   const { vm, mirrorStatus: accountStatus, awaitingSubscription } = accountStore.getState();
   const { holder, status: holderStatus } = hqHolderStore.getState();
-  const accountReady = vm.revision > 0 && accountStatus !== "failed" && !awaitingSubscription;
-  const holderReady = holder !== undefined && holder.kind !== "failed" && holderStatus !== "failed";
+  const accountReady = vm.revision > 0 && accountStatus === "ready" && !awaitingSubscription;
+  const holderReady = holder !== undefined && holder.kind !== "failed" && holderStatus === "ready";
   if (accountReady && holderReady) return "ready";
   if (accountStatus === "failed" || holderStatus === "failed" || holder?.kind === "failed") {
     return "failed";
@@ -78,13 +78,13 @@ export function retryPrincipalMirrors(): void {
   const account = accountStore.getState();
   if (
     account.vm.revision === 0 ||
-    account.mirrorStatus === "failed" ||
+    account.mirrorStatus !== "ready" ||
     account.awaitingSubscription
   ) {
     account.retryMirror();
   }
   const hq = hqHolderStore.getState();
-  if (hq.holder === undefined || hq.holder.kind === "failed" || hq.status === "failed") {
+  if (hq.holder === undefined || hq.holder.kind === "failed" || hq.status !== "ready") {
     hq.retry();
   }
 }

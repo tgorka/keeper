@@ -22,6 +22,7 @@ export const SHELF_OFFLINE = "Offline · Showing what is on this device";
 /** Before anything of the drive was read, whether its server is silent or the reading goes on. */
 export const SHELF_NOT_HERE = "This drive isn’t on this device yet.";
 export const SHELF_UNREAD = "Couldn’t read this drive.";
+export const SHELF_IDENTITY_FAILED = "Couldn’t check your account.";
 /** Below a page that keeper kept because two versions of it clashed. */
 export const CONFLICT_COPY = "Second version. This page was changed in two places at once.";
 /** Pre-upgrade unsent pages whose writer could not be tied to an HQ actor. */

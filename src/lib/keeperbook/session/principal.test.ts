@@ -60,7 +60,7 @@ beforeEach(() => {
   accountStore.setState({
     vm: NO_ACCOUNT,
     mirrorStatus: "pending",
-    awaitingSubscription: false,
+    awaitingSubscription: true,
     mirrorRetryNonce: 0,
   });
   hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
@@ -321,6 +321,35 @@ describe("principalNow & principalSettled", () => {
       revision: 3,
     });
     expect(principalMirrorStatus()).toBe("ready");
+    expect(principalNow()).toContain("hq:");
+  });
+
+  it("never lets a positive-revision one-shot setVm settle readiness before the first accountSubscribe arrives", () => {
+    hqHolderStore.getState().setHolder(ALICE);
+    expect(principalMirrorStatus()).toBe("pending");
+    expect(principalNow()).toBeNull();
+
+    // A one-shot command answer arriving while initial accountSubscribe is still pending
+    // must keep the mirror pending and principal null.
+    accountStore.getState().setVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: 2 });
+    expect(principalMirrorStatus()).toBe("pending");
+    expect(principalSettled()).toBe(false);
+    expect(principalNow()).toBeNull();
+
+    // When the pending initial subscription rejects, status transitions cleanly to failed.
+    accountStore.getState().markMirrorFailed();
+    expect(principalMirrorStatus()).toBe("failed");
+    expect(principalNow()).toBeNull();
+
+    // Only `setSubscribedVm` settles the account mirror to ready.
+    accountStore.getState().setSubscribedVm({
+      ...NO_ACCOUNT,
+      configured: false,
+      state: "none",
+      revision: 2,
+    });
+    expect(principalMirrorStatus()).toBe("ready");
+    expect(principalSettled()).toBe(true);
     expect(principalNow()).toContain("hq:");
   });
 });

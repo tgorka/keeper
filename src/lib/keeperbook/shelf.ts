@@ -125,6 +125,10 @@ export interface Shelf {
   adoptLegacy?(owner: string): Promise<boolean>;
   /** Permanently discard one preserved pre-upgrade item on explicit user confirmation. */
   discardLegacy?(owner: string): Promise<boolean>;
+  /** Live Rust identity mirror state when backed by app mirrors; omitted on custom/fake shelves. */
+  mirrorStatus?(): "pending" | "ready" | "failed";
+  /** Restart failed or pending Rust identity mirrors. */
+  retryMirrors?(): void;
 }
 
 /** Thrown by the shelf's acts. */

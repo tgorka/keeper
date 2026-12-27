@@ -788,7 +788,7 @@ describe("pre-upgrade legacy work recovery", () => {
       accountStore.setState({
         vm: NO_ACCOUNT,
         mirrorStatus: "pending",
-        awaitingSubscription: false,
+        awaitingSubscription: true,
         mirrorRetryNonce: 0,
       });
       hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
@@ -879,7 +879,7 @@ describe("pre-upgrade legacy work recovery", () => {
       accountStore.setState({
         vm: NO_ACCOUNT,
         mirrorStatus: "pending",
-        awaitingSubscription: false,
+        awaitingSubscription: true,
         mirrorRetryNonce: 0,
       });
       hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });

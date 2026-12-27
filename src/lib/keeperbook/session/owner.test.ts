@@ -55,7 +55,7 @@ beforeEach(async () => {
           ? { kind: "nobody" }
           : { kind: "person", server: TARGET.server, actorId: login, clientId: `client-${login}` },
       );
-    accountStore.getState().setVm(vm as OrgAccountVm);
+    accountStore.getState().setSubscribedVm(vm as OrgAccountVm);
   };
   signedIn("ana");
 });
@@ -228,8 +228,11 @@ describe("without an organisation account, another HQ actor pairs to the same se
     const { hqHolderStore } = await import("@/lib/stores/hq-holder");
 
     // Person A has no org account and is paired to TARGET.server as actor "alice".
-    accountStore.setState({
-      vm: { ...NO_ACCOUNT, configured: false, state: "none", revision: 10 },
+    accountStore.getState().setSubscribedVm({
+      ...NO_ACCOUNT,
+      configured: false,
+      state: "none",
+      revision: 10,
     });
     hqHolderStore.getState().setHolder({
       kind: "person",
@@ -252,7 +255,9 @@ describe("without an organisation account, another HQ actor pairs to the same se
       "@/lib/stores/account"
     );
     const { hqHolderStore: nextHolder } = await import("@/lib/stores/hq-holder");
-    nextAccount.setState({ vm: { ...NEXT_NONE, configured: false, state: "none", revision: 1 } });
+    nextAccount
+      .getState()
+      .setSubscribedVm({ ...NEXT_NONE, configured: false, state: "none", revision: 1 });
     nextHolder.getState().setHolder({
       kind: "person",
       server: TARGET.server,
@@ -607,7 +612,7 @@ describe("upgrade recovery for pre-upgrade legacy journals and pictures", () => 
     window = await device.window();
     const { accountStore: nextAcc, NO_ACCOUNT: NEXT_NONE } = await import("@/lib/stores/account");
     const { hqHolderStore: nextHq } = await import("@/lib/stores/hq-holder");
-    nextAcc.getState().setVm({
+    nextAcc.getState().setSubscribedVm({
       ...NEXT_NONE,
       id: "org",
       configured: true,
