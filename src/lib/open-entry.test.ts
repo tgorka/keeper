@@ -74,7 +74,7 @@ describe("openEntry", () => {
     const { unmount } = river(goNode);
     await act(async () => openEntry(AT));
     expect(view()).toBe(RIVER_VIEW);
-    expect(goNode).toHaveBeenCalledExactlyOnceWith(LINK, expect.objectContaining({ open: true }));
+    expect(goNode).toHaveBeenCalledExactlyOnceWith(LINK, expect.any(Function), true);
     expect(ipc.list).toHaveBeenCalledExactlyOnceWith("alpha", "notes", "docs");
     expect(ipc.nodeOfEntry).not.toHaveBeenCalled();
     expect(target()).toBeNull();
@@ -111,8 +111,8 @@ describe("openEntry", () => {
 
   it("goes to Files when the map does not know the node, and not once another was asked for", async () => {
     let miss = () => {};
-    const goNode: Parameters<typeof useRequestedNode>[0] = (_, how) => {
-      miss = how?.onMissing ?? miss;
+    const goNode: Parameters<typeof useRequestedNode>[0] = (_, onMissing) => {
+      miss = onMissing ?? miss;
       return new Promise(() => {});
     };
     const { unmount } = river(goNode);
@@ -146,7 +146,7 @@ describe("openEntry", () => {
     await act(async () => openEntry(AT));
     answer(listing(null));
     await act(async () => slow);
-    expect(goNode).toHaveBeenCalledExactlyOnceWith(LINK, expect.anything());
+    expect(goNode).toHaveBeenCalledExactlyOnceWith(LINK, expect.any(Function), true);
 
     primaryViewStore.setState({ view: "sync" });
     const left = openEntry(AT);

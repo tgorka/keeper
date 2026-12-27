@@ -79,7 +79,6 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { openSetting } from "@/lib/open-setting";
 import {
   type LocatedRiverNode,
-  type RequestRiverNodeOptions,
   useRequestedNode,
   useRequestedPlace,
 } from "@/lib/places/requested-place";
@@ -282,10 +281,13 @@ function Landscape({ id }: { id: LandscapeId }) {
   );
 }
 
-/** Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. */
-function isStone(map: Atlas | null, focus: string, to: string): boolean {
+/**
+ * Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. Not of
+ * a drive in `hidden`, whose folder has to come back to the map first.
+ */
+function isStone(map: Atlas | null, hidden: readonly string[], focus: string, to: string): boolean {
   if (sameFocus(focus, to) || map === null) return sameFocus(focus, to);
-  const folders = map.foldersOf(focus);
+  const folders = map.foldersOf(focus).filter(({ drive }) => !hidden.includes(driveKey(drive)));
   return map
     .placesOf(to)
     .some((one) =>
@@ -2688,7 +2690,7 @@ export default function RiverView({
     if (liveFrame === null) return;
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-    const there = isStone(atlasRef.current, liveFrame.focus, to);
+    const there = isStone(atlasRef.current, shownHiddenRef.current, liveFrame.focus, to);
     // The stone's own name, where `to` is folded into it: the walk and the selection know it by that.
     const at = there ? liveFrame.focus : to;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
@@ -2738,7 +2740,7 @@ export default function RiverView({
       return;
     }
     if (frame === null) return;
-    const here = isStone(atlasRef.current, frame.focus, waiting.targetId);
+    const here = isStone(atlasRef.current, shown.hidden, frame.focus, waiting.targetId);
     const visible = !shown.hidden.includes(waiting.driveKey);
     if (here && visible && onPlace === null && !standing) {
       awaitingNodeArrival.current = null;
@@ -2762,10 +2764,10 @@ export default function RiverView({
     },
     [],
   );
-  type HowToNode = Pick<RequestRiverNodeOptions, "open" | "onMissing">;
   const followNodeLink = async (
     link: string,
-    { open, onMissing }: HowToNode,
+    onMissing?: () => void,
+    open?: boolean,
   ): Promise<LocatedRiverNode | null> => {
     const previous = awaitingNodeArrival.current;
     if (previous !== null) {
@@ -2801,7 +2803,7 @@ export default function RiverView({
           if (hiddenBefore) river.toggleDrive(drive);
           const folder = hit.node.kind === "Collection";
           const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-          const there = isStone(atlasRef.current, liveFrame.focus, to);
+          const there = isStone(atlasRef.current, shownHiddenRef.current, liveFrame.focus, to);
           const rawPlace = atlasRef.current
             ?.placesOf(hit.node.id)
             .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
@@ -2828,11 +2830,8 @@ export default function RiverView({
       );
     });
   };
-  const goNodeLink = async (
-    link: string,
-    how: HowToNode = {},
-  ): Promise<LocatedRiverNode | null> => {
-    const located = await followNodeLink(link, how);
+  const goNodeLink = async (link: string, onMissing?: () => void, open?: boolean) => {
+    const located = await followNodeLink(link, onMissing, open);
     // A room that was left for it gave the focus to nobody, for where it led would have it.
     if (located === null && document.activeElement === document.body) {
       viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });

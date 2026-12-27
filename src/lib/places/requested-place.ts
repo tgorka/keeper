@@ -332,7 +332,8 @@ export function useRequestedPlace(
 export function useRequestedNode(
   goNodeLink: (
     link: string,
-    how?: Pick<RequestRiverNodeOptions, "open" | "onMissing">,
+    onMissing?: () => void,
+    open?: boolean,
   ) => Promise<LocatedRiverNode | null>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
@@ -351,11 +352,18 @@ export function useRequestedNode(
       inFlightNodeSeq = seq;
       requestedNodeStore.setState({ link: null, seq });
       const missing = meta?.onMissing;
-      const how = (meta?.open === true || missing !== undefined) && {
-        open: meta?.open,
-        onMissing: missing && (() => requestedNodeStore.getState().seq === seq && missing()),
-      };
-      void (how ? goNodeRef.current(link, how) : goNodeRef.current(link)).then(
+      // Whoever asked for something else meanwhile is not sent to where this one would have led.
+      const onMissing =
+        missing &&
+        (() => {
+          if (requestedNodeStore.getState().seq === seq) missing();
+        });
+      const going = meta?.open
+        ? goNodeRef.current(link, onMissing, true)
+        : onMissing === undefined
+          ? goNodeRef.current(link)
+          : goNodeRef.current(link, onMissing);
+      void going.then(
         (located) => {
           if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
           if (located !== null) {

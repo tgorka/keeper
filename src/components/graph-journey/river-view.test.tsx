@@ -27,7 +27,7 @@ import type {
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { openProposedTexts } from "@/lib/open-setting";
-import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { keepQuiet } from "@/lib/quiet";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
@@ -338,7 +338,7 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
   });
 
   it("focuses Back to folder and closes on Escape when the lazy FolderTextsPanel chunk fails to load", async () => {
-    fakeClient();
+    const fake = fakeClient();
     const shell: JourneyShell = {
       ...desktopJourneyShell,
       folderTexts: async () => {
@@ -349,22 +349,27 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
       {
         server: RIVER_DOMAIN.server,
         domain: RIVER_DOMAIN.domain,
-        id: RIVER_IDS.root,
-        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.root}`,
-        title: "Root",
+        id: RIVER_IDS.notes,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.notes}`,
+        title: "Notes",
         count: 2,
         newest: "j1",
         newestAtMs: 1_000,
       },
     ]);
     try {
-      render(<RiverView shell={shell} />);
+      await opened(fake, shell);
+      // A folder with one above it, which an arrow on the map leads to.
+      await travel(RIVER_IDS.notes);
       fireEvent.click(await screen.findByRole("button", { name: "2 texts wait for you" }));
       expect(await screen.findByText("This could not be loaded.")).toBeInTheDocument();
       const backBtn = screen.getByRole("button", { name: "Back to folder" });
       await waitFor(() => expect(backBtn).toHaveFocus());
       // An arrow here is not for the map, which would leave the folder by it.
+      const asked = fake.rivers.length;
       fireEvent.keyDown(backBtn, { key: "ArrowLeft" });
+      await act(async () => {});
+      expect(fake.rivers).toHaveLength(asked);
       expect(screen.getByText("This could not be loaded.")).toBeInTheDocument();
       fireEvent.keyDown(backBtn, { key: "Escape" });
       expect(screen.queryByText("This could not be loaded.")).toBeNull();
@@ -549,6 +554,49 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
     }
   });
 
+  it("lets a journey go on that began while a decision was on its way", async () => {
+    resetRequestedPlaceForTest();
+    const fake = fakeClient();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      await opened(fake, texts);
+      lead(RIVER_DOMAIN, RIVER_IDS.root);
+      const approve = await screen.findByRole("button", { name: "Approve" });
+      const { promise, open } = gate();
+      fake.riverGate = promise;
+      fireEvent.click(button(RIVER_IDS.notes));
+      fireEvent.click(approve);
+      fake.riverGate = null;
+      open();
+      await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("brings a hidden drive back for a lead to its own folder", async () => {
+    resetRequestedPlaceForTest();
+    fakeClient([RIVER_DOMAIN, HOME_DOMAIN]);
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={texts} />);
+      await screen.findByRole("list", { name: "All drives entries" });
+      const pill = () =>
+        within(screen.getByRole("group", { name: "Drives" })).getByRole("button", {
+          name: HOME_DOMAIN.domain,
+        });
+      fireEvent.click(pill());
+      await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "false"));
+      act(() => {
+        landOnRiverNodeNow(`keeper://d/${HOME_DOMAIN.domain}/node/${HOME_IDS.folder}`);
+      });
+      await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "true"));
+    } finally {
+      resetRequestedPlaceForTest();
+    }
+  });
+
   it("gives the stone the focus when a lead finds nothing and nobody has it", async () => {
     resetRequestedPlaceForTest();
     fakeClient();
@@ -557,7 +605,9 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
       render(<RiverView shell={texts} />);
       await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
       (document.activeElement as HTMLElement | null)?.blur();
-      lead(HOME_DOMAIN, HOME_IDS.folder);
+      act(() => {
+        landOnRiverNodeNow(`keeper://d/${HOME_DOMAIN.domain}/node/${HOME_IDS.folder}`);
+      });
       expect(await screen.findByRole("alert")).toBeInTheDocument();
       await waitFor(() => expect(button(RIVER_IDS.root)).toHaveFocus());
       expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
