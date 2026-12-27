@@ -1265,6 +1265,13 @@ impl HistoryReplay {
             prev_rev.saturating_add(1)
         };
 
+        let explicit_before_drive_key = explicit_ops.first().and_then(|exp| {
+            exp.get("before_value")
+                .and_then(Value::as_object)
+                .and_then(|bv| bv.get("drive_key"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
         let explicit_after_drive_key = explicit_ops.first().and_then(|exp| {
             exp.get("after_value")
                 .and_then(Value::as_object)
@@ -1272,6 +1279,14 @@ impl HistoryReplay {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         });
+        let explicit_ord = explicit_ops
+            .first()
+            .and_then(|exp| exp.get("ordinal"))
+            .and_then(Value::as_u64);
+        let first_carried_ord = carried_ops
+            .first()
+            .and_then(|op| op.get("ordinal"))
+            .and_then(Value::as_u64);
 
         // Validate every carried cross-drive descendant op against the event's
         // complete `(before -> after)` transition (`commit.rs:423-460`).
@@ -1352,6 +1367,43 @@ impl HistoryReplay {
             }
             if carried.get("before_content_id").and_then(Value::as_str) != want_carried_before_cid
                 || carried.get("after_content_id").and_then(Value::as_str) != want_carried_after_cid
+            {
+                self.mark_incomplete();
+                return;
+            }
+        }
+
+        // Verify explicit `move` drive_key consistency against `event_before_drive_key`
+        // and any carried ops in the same event (`commit.rs:372-382`, `509-512`):
+        // - If the explicit `move` ran before any carry (or with no carry), its `before`
+        //   is `m.entries[id]` (`event_before_drive_key`) and its `after` is the final
+        //   staged drive (`carried_final_drive_key` or `explicit_after_drive_key`).
+        // - If a single carry ran before the explicit `move` and returned to
+        //   `event_before_drive_key` (`carry-back`), the explicit `move` must record
+        //   its `drive_key` transition back to `carried_final_drive_key`.
+        if explicit_op_kind == Some("move") {
+            let explicit_first = first_carried_ord.is_none_or(|co| explicit_ord < Some(co));
+            if explicit_first {
+                let final_dk = carried_final_drive_key
+                    .as_deref()
+                    .or(explicit_after_drive_key.as_deref())
+                    .or(event_before_drive_key.as_deref());
+                if event_before_drive_key.as_deref() != final_dk {
+                    if explicit_before_drive_key.as_deref() != event_before_drive_key.as_deref()
+                        || explicit_after_drive_key.as_deref() != final_dk
+                    {
+                        self.mark_incomplete();
+                        return;
+                    }
+                } else if explicit_before_drive_key.is_some() || explicit_after_drive_key.is_some()
+                {
+                    self.mark_incomplete();
+                    return;
+                }
+            } else if carried_ops.len() == 1
+                && event_before_drive_key.as_deref() == carried_final_drive_key.as_deref()
+                && (explicit_before_drive_key.is_none()
+                    || explicit_after_drive_key.as_deref() != carried_final_drive_key.as_deref())
             {
                 self.mark_incomplete();
                 return;
@@ -1478,7 +1530,7 @@ pub(crate) fn filter_files_history(
     };
 
     let mut kept_events = Vec::with_capacity(events.len());
-    for event_val in events {
+    'events: for event_val in events {
         let Value::Object(mut item) = event_val else {
             continue;
         };
@@ -1488,10 +1540,59 @@ pub(crate) fn filter_files_history(
         if local_sight.tells(ev) {
             continue;
         }
+        let Some(ev_id) = ev
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let event_op_count: Option<u32> = match ev.get("op_count") {
+            None | Some(Value::Null) => None,
+            Some(val) => {
+                let Some(n) = val
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n >= 1)
+                else {
+                    continue;
+                };
+                Some(n)
+            }
+        };
         let Some(Value::Array(ops)) = item.remove("ops") else {
             continue;
         };
         let had = ops.len();
+        if had == 0 || event_op_count.is_some_and(|n| had > n as usize) {
+            continue;
+        }
+        // Verify event-level op framing (`event_id`, strictly ascending zero-based
+        // `ordinal < op_count`) before admitting any op from this event (including
+        // review-only events that bypass entry replay).
+        let mut prev_ordinal: Option<u32> = None;
+        for op_val in &ops {
+            let Some(op_map) = op_val.as_object() else {
+                continue 'events;
+            };
+            if op_map.get("event_id").and_then(Value::as_str) != Some(ev_id.as_str()) {
+                continue 'events;
+            }
+            let Some(ord) = op_map
+                .get("ordinal")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                continue 'events;
+            };
+            if prev_ordinal.is_some_and(|prev| ord <= prev)
+                || event_op_count.is_some_and(|n| ord >= n)
+            {
+                continue 'events;
+            }
+            prev_ordinal = Some(ord);
+        }
         let mut kept_ops = Vec::with_capacity(had);
         for op_val in ops {
             if validate_history_op(&op_val, None).is_none() {

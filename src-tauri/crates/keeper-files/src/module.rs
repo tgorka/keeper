@@ -3782,6 +3782,7 @@ mod tests {
             "create-carry",
             "carry",
             "carry-rename",
+            "rename-carry",
             "carry-back",
             "double-carry",
             "replace",
@@ -3849,6 +3850,7 @@ mod tests {
                 "rename" => json!([rename]),
                 "replace" => json!([replace]),
                 "carry-rename" => json!([carry, rename]),
+                "rename-carry" => json!([rename, carry]),
                 "carry-back" => json!([
                     carry,
                     {"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
@@ -4228,6 +4230,103 @@ mod tests {
             mt_dir["events"][1]["ops"][0]["before_value"]["media_type"] = json!("text/plain");
             mt_dir["events"][1]["ops"][0]["after_value"]["media_type"] = json!("image/png");
             assert_eq!(filter_page(mt_dir, sub_params, false), json!([]));
+        }
+
+        // Round-13 invariants: review event framing, ordinal < op_count, and explicit
+        // rename-carry drive_key consistency.
+        {
+            // Review event with wrong parent event_id, duplicate ordinal, or descending ordinals.
+            let mut wrong_ev = base_review.clone();
+            wrong_ev["events"][0]["event"]["id"] = json!(ulid_of("other"));
+            let mut dupe_ord = base_review.clone();
+            let op0 = dupe_ord["events"][0]["ops"][0].clone();
+            dupe_ord["events"][0]["ops"]
+                .as_array_mut()
+                .expect("ops")
+                .push(op0);
+            dupe_ord["events"][0]["event"]["op_count"] = json!(2);
+            let mut desc_ord = dupe_ord.clone();
+            desc_ord["events"][0]["ops"][0]["ordinal"] = json!(1);
+            desc_ord["events"][0]["ops"][0]["id"] = json!(format!("{}/1", ulid_of("ev8")));
+            for bad in [wrong_ev, dupe_ord, desc_ord] {
+                assert_eq!(filter_page(bad, rev_params.clone(), false), json!([]));
+            }
+
+            // Ordinal == op_count (out of zero-based range) and explicit rename-carry drive errors.
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.insert(old.clone());
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("dest"), "name": "dest"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("sub"), "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            run(
+                &mut m,
+                "2",
+                json!([
+                    {"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("sub"), "name": "new.bin", "expected_revision": "1"},
+                    {"op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("dest"), "name": "sub", "expected_revision": "1"}
+                ]),
+            );
+            let params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let mut wrong_before = page.clone();
+            wrong_before["events"][1]["ops"][0]["before_value"]["drive_key"] = json!("mine/other");
+            let mut missing_dk = page.clone();
+            for v in ["before_value", "after_value"] {
+                missing_dk["events"][1]["ops"][0][v]
+                    .as_object_mut()
+                    .expect("obj")
+                    .remove("drive_key");
+            }
+            let mut wrong_after = page.clone();
+            wrong_after["events"][1]["ops"][0]["after_value"]["drive_key"] = json!("mine/other");
+            let mut wrong_carried = page.clone();
+            wrong_carried["events"][1]["ops"][1]["before_value"]["drive_key"] = json!("mine/other");
+            let mut oob_ord = page;
+            let op_count = oob_ord["events"][1]["event"]["op_count"]
+                .as_u64()
+                .expect("op_count");
+            oob_ord["events"][1]["ops"][1]["ordinal"] = json!(op_count);
+            oob_ord["events"][1]["ops"][1]["id"] = json!(format!("{}/{op_count}", ulid_of("ev2")));
+            for bad in [
+                wrong_before,
+                missing_dk,
+                wrong_after,
+                wrong_carried,
+                oob_ord,
+            ] {
+                assert_eq!(filter_page(bad, params.clone(), false), json!([]));
+            }
         }
     }
 }

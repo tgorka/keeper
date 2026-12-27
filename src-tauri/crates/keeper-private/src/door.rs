@@ -146,21 +146,22 @@ fn validate_history_page<'a>(
         if ops.is_empty() {
             return None;
         }
+        let mut event_op_count: Option<u32> = None;
         if let Some(op_count_val) = item.get("event").and_then(|e| e.get("op_count")) {
             if !op_count_val.is_null() {
                 let op_count = op_count_val
                     .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())?;
-                if op_count == 0 {
-                    return None;
-                }
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n >= 1)?;
+                let op_count_usize = usize::try_from(op_count).ok()?;
                 if expected_entity.is_none() {
-                    if ops.len() != op_count {
+                    if ops.len() != op_count_usize {
                         return None;
                     }
-                } else if ops.len() > op_count {
+                } else if ops.len() > op_count_usize {
                     return None;
                 }
+                event_op_count = Some(op_count);
             }
         }
         let mut prev_ordinal: Option<u32> = None;
@@ -174,7 +175,9 @@ fn validate_history_page<'a>(
                 .get("ordinal")
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())?;
-            if prev_ordinal.is_some_and(|prev| ord <= prev) {
+            if prev_ordinal.is_some_and(|prev| ord <= prev)
+                || event_op_count.is_some_and(|n| ord >= n)
+            {
                 return None;
             }
             prev_ordinal = Some(ord);
