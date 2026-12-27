@@ -4978,4 +4978,223 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       mirror.dispose();
     }
   });
+
+  it("round 10a regressions: ambiguous UNAVAILABLE revalidation, same-session surfaceGen bumps, lock-sweep peer recheck, and equal-revision recreation", async () => {
+    const ID = "review_form";
+    const sendA = (a: string) => ({
+      sourceComponentId: "send_btn",
+      event: "submit",
+      context: { a },
+    });
+    const deferred = () => {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { release, wait };
+    };
+    const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const twoFieldForm = [
+      { id: "root", component: "Column", children: ["f1", "f2", "send_btn"] },
+      { id: "f1", component: "TextField", label: "A", value: { "@path": "/draft/a" } },
+      { id: "f2", component: "TextField", label: "B", value: { "@path": "/draft/b" } },
+      {
+        id: "send_btn",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "submit", context: { a: { "@path": "/draft/a" } } } },
+      },
+    ];
+    const secretForm = [
+      { id: "root", component: "Column", children: ["f1"] },
+      {
+        id: "f1",
+        component: "TextField",
+        label: "Secret",
+        secret: true,
+        value: { "@path": "/draft/a" },
+      },
+    ];
+
+    // 1. R1001 / R1002b / R1003: ambiguous UNAVAILABLE ordering after a newer confirmed watch
+    //    patch triggers non-replacing revalidation so a real lock hides A's draft instead of
+    //    leaving it visible.
+    for (const kind of ["preflight", "hydrate", "action_emit"] as const) {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "A-secret" });
+      const gate = deferred();
+      let reads = 0;
+      let emits = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (kind === "preflight" && op === "a2ui.typed_get" && ++reads === 2) {
+              await gate.wait;
+            }
+            if (kind === "hydrate" && op === "a2ui.typed_get" && ++reads === 2) {
+              await gate.wait;
+            }
+            if (kind === "action_emit" && op === "a2ui.action_emit" && ++emits === 1) {
+              await gate.wait;
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "A-secret" });
+      if (kind === "preflight" || kind === "action_emit") {
+        expect(mirror.emitAction(ID, sendA("A-secret"))).toBe(true);
+      } else {
+        fake.agent.upsert(ID, { components: twoFieldForm });
+      }
+      await flush();
+      // Same-turn watch patch confirms while the earlier RPC is still in flight.
+      fake.agent.patch(ID, [{ path: "/state/tick", value: 1 }]);
+      await flush();
+      fake.setOwner("B");
+      fake.setLocked(true);
+      gate.release();
+      await flush();
+      expect(mirror.draft(ID)).toBeUndefined();
+      mirror.dispose();
+    }
+
+    // 2. R1004 / R1005 / R1006: same-turn `invalidateAccount()` bumping `surfaceGen` while
+    //    keeping `(turn, turnSessionId)` does not drop held preflight or `action_emit`
+    //    owner-change / lock signals.
+    for (const mode of ["preflight_owner", "preflight_lock", "action_owner"] as const) {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "A-secret" });
+      const gate = deferred();
+      let reads = 0;
+      let emits = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (
+              (mode === "preflight_owner" || mode === "preflight_lock") &&
+              op === "a2ui.typed_get" &&
+              ++reads === 2
+            ) {
+              await gate.wait;
+            }
+            if (mode === "action_owner" && op === "a2ui.action_emit" && ++emits === 1) {
+              await gate.wait;
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      expect(mirror.emitAction(ID, sendA("A-secret"))).toBe(true);
+      await flush();
+      // Same-turn revalidation bumps `surfaceGen` while preserving `(turn, turnSessionId)`.
+      mirror.invalidateAccount();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "A-secret" });
+      fake.setOwner("B");
+      if (mode === "preflight_lock") {
+        fake.setLocked(true);
+      } else {
+        fake.seedTyped(ID, { "/draft/a": "B-clean" });
+      }
+      gate.release();
+      await flush();
+      if (mode === "preflight_lock") {
+        expect(mirror.draft(ID)).toBeUndefined();
+      } else {
+        expect(mirror.draft(ID)).toEqual({ a: "B-clean" });
+      }
+      mirror.dispose();
+    }
+
+    // 3. R1008: lock-sweep peer read racing a brief unlock sets `recheckAfterResolve` and re-reads
+    //    fresh instead of painting stale B text under locked C.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.agent.upsert("panel_2", { components: twoFieldForm });
+      fake.agent.upsert("panel_3", { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "A1" });
+      fake.seedTyped("panel_2", { "/draft/a": "A2" });
+      fake.seedTyped("panel_3", { "/draft/a": "A3" });
+      const p2Reply = deferred();
+      const p1Exec = deferred();
+      let p2Reads = 0;
+      let p1Reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const sid = (input as { surface_id?: string }).surface_id;
+            if (op === "a2ui.typed_get" && sid === "panel_2" && ++p2Reads === 2) {
+              fake.setLocked(false);
+              const res = await fake.transport.call(op, input);
+              fake.setOwner("C");
+              fake.setLocked(true);
+              await p2Reply.wait;
+              return res;
+            }
+            if (op === "a2ui.typed_get" && sid === ID && ++p1Reads === 2) {
+              await p1Exec.wait;
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      fake.setOwner("B");
+      fake.seedTyped("panel_2", { "/draft/a": "B-secret" });
+      fake.setLocked(true);
+      fake.agent.patch("panel_3", [{ path: "/state/x", value: 1 }]);
+      await flush();
+      p1Exec.release();
+      await flush();
+      p2Reply.release();
+      await flush();
+      expect(mirror.draft("panel_2")).toBeUndefined();
+      expect(mirror.draft(ID)).toBeUndefined();
+      expect(mirror.draft("panel_3")).toBeUndefined();
+      mirror.dispose();
+    }
+
+    // 4. R1018: equal-revision recreated watch opening for a different owner replaces components
+    //    (including `secret: true`) and `/state` cleanly instead of leaving stale A state.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      expect(mirror.store.getState().surfaces[ID]?.revision).toBe(2);
+      mirror.start()();
+      fake.agent.remove(ID);
+      fake.setOwner("B");
+      fake.agent.upsert(ID, { components: secretForm });
+      fake.agent.patch(ID, [{ path: "/state/recreated", value: true }]);
+      mirror.start();
+      await flush();
+      expect(mirror.store.getState().surfaces[ID]?.state).toEqual({ recreated: true });
+      mirror.rememberDraft(ID, { a: "top-secret-password" });
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toBeNull();
+      mirror.dispose();
+    }
+  });
 });

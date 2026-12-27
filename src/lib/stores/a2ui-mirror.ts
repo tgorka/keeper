@@ -3277,6 +3277,15 @@ export function createA2uiMirror(
                   sweptBatchTurn: tracker.sweptBatchTurn,
                   fromLockSweep: tracker.fromLockSweep,
                 });
+              } else if (
+                state.activeHydration === null ||
+                state.activeHydration.requestSeq <= state.lastConfirmedObservationSeq
+              ) {
+                // Ordering is ambiguous (e.g. an automatic debounced save or watch patch confirmed
+                // while this read was in flight before a real lock, R1002): keep the draft visible
+                // without synchronous blanking, and revalidate with a fresh read whose requestSeq
+                // exceeds `lastConfirmedObservationSeq`.
+                hydrateTyped(surfaceId, false);
               }
               return;
             }
@@ -3485,6 +3494,7 @@ export function createA2uiMirror(
           activeRead.fromLockSweep &&
           activeRead.sweepId === sourceSweepId
         ) {
+          activeRead.recheckAfterResolve = true;
           continue;
         }
         cancelHydration(otherState);
@@ -5028,6 +5038,26 @@ export function createA2uiMirror(
     if (batch.revision === entry.revision) {
       if (isWatchOpening) {
         const batchTurn = extractBatchTurn(batch);
+        const hasCreate = (batch.messages as unknown[]).some(
+          (raw) => isRecord(raw) && "createSurface" in raw,
+        );
+        const prevState = typedStates.get(surfaceId);
+        const prevTurn =
+          prevState?.turn ?? prevState?.observedBatchTurn ?? prevState?.lastObservedTurn;
+        if (
+          hasCreate &&
+          prevTurn !== undefined &&
+          batchTurn !== undefined &&
+          batchTurn !== prevTurn
+        ) {
+          // Equal-revision recreated watch opening for a different owner (R1018): detach the old
+          // surface and commit the replacement snapshot so updated components (including new
+          // `secret: true` fields) and `/state` apply cleanly.
+          invalidateOmittedSurface(surfaceId);
+          commit(batch, receivedAt, false, true);
+          revalidateSiblings(surfaceId);
+          return;
+        }
         const turnReconciled = reconcileBatchTurn(
           surfaceId,
           entry,
@@ -5528,17 +5558,26 @@ export function createA2uiMirror(
         }
         if (isOwnerChangedError(error)) {
           // Rust atomically rejected the action because the owner or document changed before
-          // commit. Retire the stale draft and hydrate the new owner's view.
+          // commit. Retire the stale draft and hydrate the new owner's view — including when a
+          // same-turn `invalidateAccount()` or lock/unlock bumped `surfaceGen` while preserving
+          // the active `(turn, turnSessionId)` session (R1006).
+          const currentGen = surfaceGens.get(surfaceId) ?? 0;
+          const sameGen = currentGen === actionSurfaceGen;
+          const sameSession =
+            expectedTurn !== undefined &&
+            actionTypedState !== undefined &&
+            actionTypedState.turn === expectedTurn &&
+            actionTypedState.turnSessionId === actionTurnSessionId;
           if (
             actionTypedState !== undefined &&
             typedStates.get(surfaceId) === actionTypedState &&
-            (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen
+            (sameGen || sameSession)
           ) {
             if (actionTypedState.dirty) {
               recordDiscardedDirtyVersion(
                 surfaceId,
                 actionTypedState,
-                actionSurfaceGen,
+                currentGen,
                 actionTurnSessionId,
                 actionTypedState.version,
               );
@@ -5576,13 +5615,29 @@ export function createA2uiMirror(
           if (
             needsTurnCheck &&
             actionTypedState !== undefined &&
-            typedStates.get(surfaceId) === actionTypedState &&
-            (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen &&
-            actionTypedState.lastConfirmedObservationSeq <= dispatchedObservationSeq
+            typedStates.get(surfaceId) === actionTypedState
           ) {
-            cancelHydration(actionTypedState);
-            quarantineDraft(surfaceId, actionTypedState);
-            revalidateSiblings(surfaceId, true);
+            const sameGen = (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen;
+            const sameSession =
+              expectedTurn !== undefined &&
+              actionTypedState.turn === expectedTurn &&
+              actionTypedState.turnSessionId === actionTurnSessionId;
+            if (
+              sameGen &&
+              actionTypedState.lastConfirmedObservationSeq <= dispatchedObservationSeq
+            ) {
+              cancelHydration(actionTypedState);
+              quarantineDraft(surfaceId, actionTypedState);
+              revalidateSiblings(surfaceId, true);
+            } else if (
+              (sameGen || sameSession) &&
+              actionTypedState.turn !== undefined &&
+              (actionTypedState.activeHydration === null ||
+                actionTypedState.activeHydration.requestSeq <=
+                  actionTypedState.lastConfirmedObservationSeq)
+            ) {
+              hydrateTyped(surfaceId, false);
+            }
           }
           if (isLockedError(error)) {
             return;
@@ -5646,12 +5701,17 @@ export function createA2uiMirror(
           }
           const sameGen = (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen;
           if (!sameGen) {
-            // If this preflight is still newer than any confirmed observation and reports a
-            // different turn from the panel's current confirmed turn, quarantine and revalidate.
+            // If this preflight is still newer than any confirmed observation — or belongs to the
+            // same active `(turn, turnSessionId)` session after a same-turn revalidation bumped
+            // `surfaceGen` (R1004) — and reports a different turn from the panel's current
+            // confirmed turn, quarantine and revalidate.
+            const sameSession =
+              actionTypedState.turn === expectedTurn &&
+              actionTypedState.turnSessionId === actionTurnSessionId;
             if (
-              preflightSeq >= actionTypedState.lastConfirmedObservationSeq &&
               actionTypedState.turn !== undefined &&
-              answer.turn !== actionTypedState.turn
+              answer.turn !== actionTypedState.turn &&
+              (preflightSeq >= actionTypedState.lastConfirmedObservationSeq || sameSession)
             ) {
               release();
               actionTypedState.lastConfirmedObservationSeq = Math.max(
@@ -5762,16 +5822,27 @@ export function createA2uiMirror(
             return;
           }
           // Ignore stale lock/unavailable rejections ONLY when demonstrably newer confirmed
-          // evidence arrived AFTER this preflight was dispatched (R807, R914).
-          if (
-            isUnavailableError(error) &&
-            typedStates.get(surfaceId) === actionTypedState &&
-            (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen &&
-            actionTypedState.lastConfirmedObservationSeq <= preflightSeq
-          ) {
-            cancelHydration(actionTypedState);
-            quarantineDraft(surfaceId, actionTypedState);
-            revalidateSiblings(surfaceId, true);
+          // evidence arrived AFTER this preflight was dispatched (R807, R914). When ordering is
+          // ambiguous or `surfaceGen` bumped on the same active session (R1001, R1005), revalidate
+          // with a fresh non-replacing read so a real lock cannot leave A's draft visible.
+          if (isUnavailableError(error) && typedStates.get(surfaceId) === actionTypedState) {
+            const sameGen = (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen;
+            const sameSession =
+              actionTypedState.turn === expectedTurn &&
+              actionTypedState.turnSessionId === actionTurnSessionId;
+            if (sameGen && actionTypedState.lastConfirmedObservationSeq <= preflightSeq) {
+              cancelHydration(actionTypedState);
+              quarantineDraft(surfaceId, actionTypedState);
+              revalidateSiblings(surfaceId, true);
+            } else if (
+              (sameGen || sameSession) &&
+              actionTypedState.turn !== undefined &&
+              (actionTypedState.activeHydration === null ||
+                actionTypedState.activeHydration.requestSeq <=
+                  actionTypedState.lastConfirmedObservationSeq)
+            ) {
+              hydrateTyped(surfaceId, false);
+            }
           }
           if (!isLockedError(error) && !isUnknownSurfaceError(error)) {
             recordError(surfaceId, "ACTION_FAILED", "a2ui.typed_get failed before action");
