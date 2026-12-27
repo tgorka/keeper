@@ -77,6 +77,8 @@ const RELOOK: Duration = Duration::from_secs(2);
 const JUDGE_BATCH: usize = 128;
 /// Maximum raw file bytes buffered in memory before flushing one batch.
 const JUDGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// The node's property that carries what a note's own properties say besides.
+const NOTES_OWN: &str = "okf:extra";
 /// How many files one call has brought, how large they may be and how long it
 /// goes on starting another one.
 const FETCHES: usize = 4;
@@ -86,6 +88,8 @@ const FETCHES: usize = 4;
 const REMOTE_QUERY_FETCHES: usize = 32;
 const FETCH_MOST: u64 = 1024 * 1024;
 const FETCH_LOOKS: Duration = Duration::from_secs(2);
+/// How long the earlier texts of a file are read for one preview, where the caller set no end.
+const HISTORY_LOOKS: Duration = Duration::from_secs(20);
 /// How long nothing is asked for after the server gave nothing.
 const RESTS: Duration = Duration::from_secs(1);
 /// How long a text that was not on this device is not looked for again.
@@ -1185,6 +1189,45 @@ impl Inner {
         self.bring_for(server, domain, unread, most, count, FETCH_LOOKS)
     }
 
+    /// Judge every one of `texts`, each brought from the server where it is not here, for as long
+    /// as the caller waits. Whether all of them are judged: one the server no longer has never is.
+    fn bring_all(&self, server: &str, domain: &str, texts: &[Unread]) -> bool {
+        let started = Instant::now();
+        // Two in a row that do not come say that the server is away.
+        let mut missed = 0;
+        for unread in texts {
+            if self.judged.has(&unread.content) {
+                continue;
+            }
+            if missed > 1 || cancel::is_over() || started.elapsed() > HISTORY_LOOKS {
+                return false;
+            }
+            let bound = MOST.min(unread.max_bytes);
+            let at = At {
+                server,
+                domain,
+                entry: &unread.entry,
+            };
+            let size = unread.size.unwrap_or(bound);
+            let bytes = self
+                .texts
+                .here(at, &unread.content, bound)
+                .filter(|bytes| crate::judged::content_id(bytes) == unread.content)
+                .or_else(|| {
+                    let fits = size <= bound;
+                    fits.then(|| self.texts.fetch(at, &unread.content, size, bound))?
+                });
+            match bytes {
+                Some(bytes) => {
+                    missed = 0;
+                    self.judged.judge(&unread.content, &bytes);
+                }
+                None => missed += 1,
+            }
+        }
+        texts.iter().all(|unread| self.judged.has(&unread.content))
+    }
+
     /// Like [`Inner::bring`], bounding fetch starts to `budget.min(FETCH_LOOKS)`.
     fn bring_for(
         &self,
@@ -1673,6 +1716,7 @@ impl Lesser {
         &self,
         entity_id: &str,
         base: Option<CachedHistory>,
+        failed: &mut Option<ReplicaError>,
     ) -> (HistoryReplay, Option<(String, String)>) {
         let mut attempt = base;
         for _ in 0..2 {
@@ -1701,9 +1745,13 @@ impl Lesser {
                     "limit": HISTORY_LIMIT,
                     "filter": { "entity_id": entity_id },
                 });
-                let Ok(pages) = self.inner.remote_query("files.history", params) else {
-                    replay.mark_incomplete();
-                    return (replay, None);
+                let pages = match self.inner.remote_query("files.history", params) {
+                    Ok(pages) => pages,
+                    Err(error) => {
+                        *failed = Some(error);
+                        replay.mark_incomplete();
+                        return (replay, None);
+                    }
                 };
                 if pages.len() != 1 {
                     // Empty or multi-row collection is a malformed response (matches
@@ -1977,7 +2025,8 @@ impl Lesser {
                 let cached = lock(&self.door.history_roles)
                     .get(&(self.server.clone(), self.domain.clone(), eid.clone()))
                     .cloned();
-                let (replay, last_event) = self.fetch_entry_history(eid, cached);
+                // Whatever the reason, a history that is not there is left out of the answer.
+                let (replay, last_event) = self.fetch_entry_history(eid, cached, &mut None);
                 cancel::check()?;
                 // Verify that every event touching `eid` in the caller's `rows`
                 // belongs to the exact same timeline (identical `(seq, id)` and
@@ -2163,11 +2212,13 @@ impl Lesser {
             entry_id.to_owned(),
         );
         let cached = lock(&self.door.history_roles).get(&key).cloned();
-        let (replay, last_event) = self.fetch_entry_history(entry_id, cached);
+        let mut failed = None;
+        let (replay, last_event) = self.fetch_entry_history(entry_id, cached, &mut failed);
         cancel::check()?;
         let Some(last_event) = last_event.filter(|_| !replay.is_incomplete()) else {
             self.evict_history(entry_id);
-            return Ok(None);
+            // A server that did not answer said nothing of the file.
+            return failed.map_or(Ok(None), Err);
         };
         let history = Arc::new(replay.snapshot(None));
         self.cache_history(entry_id, CachedHistory { replay, last_event });
@@ -2236,7 +2287,11 @@ impl Lesser {
                     .into_iter()
                     .flatten()
                     .all(|content| hist.content_roles.contains_key(content));
-                if !is_whole || !is_its_own {
+                // The row here may still have it where it lay before.
+                let is_in_open = hist.parent.as_ref().is_some_and(|parent| {
+                    hidden.meta.entry_meta.contains_key(parent) && !hidden.entries.contains(parent)
+                });
+                if !is_whole || !is_its_own || !is_in_open {
                     return Err(private());
                 }
                 let mut now = Roles::NONE;
@@ -2275,7 +2330,18 @@ impl Lesser {
                     });
                 }
             }
-            if self.warm_unread_batch(&hidden, &to_warm)? {
+            if !to_warm.is_empty() {
+                let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
+                to_warm.retain(|unread| !labelled.contains(&unread.entry));
+                if !self.door.bring_all(&self.server, &self.domain, &to_warm) {
+                    // Nobody said that it is private: what it was could not be read, or not in time.
+                    cancel::check()?;
+                    return Err(ReplicaError::Remote {
+                        code: "history_unread".to_owned(),
+                        message: "not every earlier text of the file could be read yet".to_owned(),
+                        retryable: true,
+                    });
+                }
                 hidden = self
                     .door
                     .current(&self.server, &self.domain, self.inner.as_ref())?;
@@ -2645,9 +2711,13 @@ fn graph_preview_is_open(
     let nodes = ops.iter().filter(|op| op.entity_type == EntityType::Node);
     quoted.extend(nodes.filter_map(|op| op.entity_id.clone()));
 
-    let mut named = HashSet::new();
-    all_ids(value, &mut named);
+    let (mut named, mut own) = (HashSet::new(), HashSet::new());
+    ids_apart(value, &mut named, &mut own);
     named.retain(|id| is_ulid(id) && id != event && !placed.contains(id.as_str()));
+    // What a person wrote into a note's properties may hold ids of anything, a recording's session
+    // among them. They need not be known here, but none of what is left out may be told by them.
+    own.retain(|id| hidden.meta.known.contains(id) || hidden.meta.known_tags.contains(id));
+    named.extend(own);
     let meta = &hidden.meta;
     let mut elsewhere: HashSet<String> = named
         .iter()
@@ -2700,6 +2770,21 @@ fn graph_preview_is_open(
     }
     named.extend(quoted);
     Ok(!once_marked(hidden, &named, replica)?)
+}
+
+/// Every id in `value`: `own` are those in the properties a note's own text gave its node.
+fn ids_apart(value: &Value, named: &mut HashSet<String>, own: &mut HashSet<String>) {
+    match value {
+        Value::Object(fields) => fields.iter().for_each(|(key, value)| {
+            if key == NOTES_OWN {
+                all_ids(value, own);
+            } else {
+                ids_apart(value, named, own);
+            }
+        }),
+        Value::Array(all) => all.iter().for_each(|value| ids_apart(value, named, own)),
+        _ => all_ids(value, named),
+    }
 }
 
 /// Whether one of `nodes` ever had the mark, as the events here tell.

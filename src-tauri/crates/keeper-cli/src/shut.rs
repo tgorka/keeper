@@ -409,7 +409,13 @@ fn preview_error(verb_id: &str, preview_op: &str, error: &keeper_ports::ReplicaE
             code,
             message,
             retryable: false,
-        } => OpError::new(ErrorCode::Refused, code.clone(), message.clone()),
+        } if verb_id == "files.reverse" => {
+            OpError::new(ErrorCode::Refused, code.clone(), message.clone())
+        }
+        // As the verb itself says it.
+        keeper_ports::ReplicaError::Rejected { .. } | keeper_ports::ReplicaError::Remote { .. } => {
+            OpError::new(ErrorCode::Refused, "refused", error.to_string())
+        }
         other => unknown(other),
     }
 }
@@ -836,6 +842,17 @@ mod tests {
         );
         assert_eq!(forbidden.code, ErrorCode::Refused);
         assert_eq!(forbidden.reason, "forbidden");
+        // `graph.reverse` says any refusal of the server by the one word it always did.
+        let graph_refused = preview_error(
+            "graph.reverse",
+            "graph.preview_reversal",
+            &keeper_ports::ReplicaError::Rejected {
+                code: "invalid_change".to_owned(),
+                message: "no such event".to_owned(),
+            },
+        );
+        assert_eq!(graph_refused.code, ErrorCode::Refused);
+        assert_eq!(graph_refused.reason, "refused");
 
         let priv_err = preview_error(
             "files.reverse",

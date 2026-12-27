@@ -4807,3 +4807,216 @@ fn a_file_preview_asks_for_every_text_the_file_ever_held() {
     ];
     assert_eq!(ask(events, "ready", renamed).expect("open").len(), 1);
 }
+
+/// One drive with its history at the server, for the previews of its reversals.
+struct Drive {
+    tables: Arc<Tables>,
+    shelf: Arc<Shelf>,
+    door: Door,
+}
+
+impl Drive {
+    fn new() -> Self {
+        let (tables, shelf) = (Arc::new(Tables::new()), Arc::new(Shelf::default()));
+        let door = Door::new(None, shelf.clone());
+        let drive = Self {
+            tables,
+            shelf,
+            door,
+        };
+        drive.entry("root", "notes", "root", None);
+        drive
+    }
+    /// An entry as the rows here have it: a file with a text, a folder without.
+    fn entry(&self, name: &str, called: &str, parent: &str, text: Option<&(String, usize)>) {
+        let kind = if text.is_some() { "file" } else { "dir" };
+        let mut row = json!({"id": id(name), "parent_id": id(parent), "name": called,
+            "kind": kind, "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"});
+        if let Some((content, size)) = text {
+            row["content_id"] = json!(content);
+            row["size"] = json!(size);
+        }
+        self.tables.put("files_entries", row);
+    }
+    /// `many` open texts, at the server and not yet here.
+    fn texts(&self, of: &str, many: usize) -> Vec<(String, usize)> {
+        let text = |n: usize| {
+            let text = format!("an open text {n} of {of}\n").into_bytes();
+            let content = content_id(&text);
+            let size = text.len();
+            let mut there = self.shelf.there.lock().expect("there");
+            there.insert(content.clone(), text);
+            (content, size)
+        };
+        (0..many).map(text).collect()
+    }
+    /// What the server answers to a preview with the steps `plan`, when it has `steps` for a history.
+    fn preview(
+        &self,
+        steps: Vec<Value>,
+        plan: Value,
+    ) -> Result<Vec<serde_json::Map<String, Value>>, keeper_ports::ReplicaError> {
+        let events: Vec<Value> = (1..)
+            .zip(steps)
+            .map(|(seq, step)| history_ev(seq, &id(&format!("ev{seq:04}")), json!([step])))
+            .collect();
+        let seq = events.len() as u128;
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica: Arc::new(ScriptedHistoryReplica {
+                tables: self.tables.clone(),
+                events: Mutex::new(events),
+                head_seq: Mutex::new(seq),
+                empty_refresh: Mutex::new(false),
+                trace: Mutex::new(Vec::new()),
+                restore_on_second_page: Mutex::new(None),
+                malformed_limit_49: Mutex::new(false),
+            }),
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let event = id("evasked");
+        let row = json!({"target_event_id": event, "status": "ready", "plan": plan,
+            "code": null, "detail": null});
+        *self.tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+        let asked = json!({"version": 1, "event_id": event});
+        let lesser = self.door.source(SERVER, &source);
+        lesser.replica.remote_query("files.preview_reversal", asked)
+    }
+}
+
+/// The steps that gave the file `name` each of `texts`, one after the other.
+fn given(name: &str, texts: &[(String, usize)]) -> Vec<Value> {
+    let (first, size) = &texts[0];
+    let called = format!("{name}.md");
+    let made = op_create_file(&id(name), &id("root"), &called, first, *size);
+    let next = (1..).zip(texts.windows(2)).map(|(revision, pair)| {
+        let [from, to] = pair else { unreachable!() };
+        op_replace_file(
+            &id(name),
+            revision,
+            revision + 1,
+            &from.0,
+            from.1,
+            &to.0,
+            to.1,
+        )
+    });
+    std::iter::once(made).chain(next).collect()
+}
+
+/// The step back from the last of `texts` to the one before it.
+fn back(name: &str, texts: &[(String, usize)]) -> Value {
+    let (content, size) = &texts[texts.len() - 2];
+    json!({"op": "replace", "id": id(name), "expected_revision": texts.len().to_string(),
+        "content_id": content, "size": size})
+}
+
+#[test]
+fn an_open_file_is_previewed_at_once_however_many_texts_it_had() {
+    let drive = Drive::new();
+    let texts = drive.texts("many", 40);
+    drive.entry("many", "many.md", "root", texts.last());
+    let answer = drive.preview(given("many", &texts), json!([back("many", &texts)]));
+    assert_eq!(answer.expect("the first call answers").len(), 1);
+
+    // Nine files that were changed together.
+    let drive = Drive::new();
+    let (mut steps, mut plan) = (Vec::new(), Vec::new());
+    for name in ["fa", "fb", "fc", "fd", "fe", "ff", "fg", "fh", "fj"] {
+        let texts = drive.texts(name, 2);
+        drive.entry(name, &format!("{name}.md"), "root", texts.last());
+        steps.extend(given(name, &texts));
+        plan.push(back(name, &texts));
+    }
+    let answer = drive.preview(steps, json!(plan));
+    assert_eq!(answer.expect("the first call answers").len(), 1);
+}
+
+#[test]
+fn an_earlier_text_that_cannot_be_read_is_said_to_be_that_and_not_private() {
+    let drive = Drive::new();
+    let texts = drive.texts("many", 3);
+    drive.shelf.there.lock().expect("there").remove(&texts[0].0);
+    drive.entry("many", "many.md", "root", texts.last());
+    let error = drive
+        .preview(given("many", &texts), json!([back("many", &texts)]))
+        .expect_err("nobody knows what it said");
+    assert!(
+        matches!(&error, keeper_ports::ReplicaError::Remote { code, retryable: true, .. } if code == "history_unread"),
+        "{error:?}"
+    );
+}
+
+/// The rows here still have the file where it lay; at the server it was moved among what is private.
+#[test]
+fn a_file_that_lies_in_a_private_folder_by_now_is_not_previewed() {
+    for (folder, is_open) in [("open", true), ("shut", false), ("new", false)] {
+        let drive = Drive::new();
+        let texts = drive.texts("many", 2);
+        drive.entry("many", "many.md", "root", texts.last());
+        drive.entry("open", "Open", "root", None);
+        drive.entry("shut", "Shut", "root", None);
+        for (table, row) in [
+            (
+                "kg_nodes",
+                json!({"id": id("nshut"), "kind": "Collection", "title": "Shut",
+                "properties": {}, "lifecycle": "active"}),
+            ),
+            (
+                "kg_file_refs",
+                json!({"entry_id": id("shut"), "graph": DOMAIN,
+                "node_id": id("nshut"), "node_kind": "Collection"}),
+            ),
+            (
+                "kg_tags",
+                json!({"id": id("tmark"), "graph": DOMAIN, "text": "private"}),
+            ),
+            (
+                "kg_node_tags",
+                json!({"id": "nt", "graph": DOMAIN, "node_id": id("nshut"),
+                "tag_id": id("tmark")}),
+            ),
+        ] {
+            drive.tables.put(table, row);
+        }
+        let mut steps = given("many", &texts);
+        let mut moved = op_move_file(
+            &id("many"),
+            &id("root"),
+            2,
+            3,
+            "many.md",
+            "many.md",
+            &texts[1].0,
+        );
+        moved["after_value"]["parent_id"] = json!(id(folder));
+        steps.push(moved);
+        let answer = drive.preview(steps, json!([back("many", &texts)]));
+        assert_eq!(answer.is_ok(), is_open, "{folder}: {answer:?}");
+    }
+}
+
+/// A recording's note names its session, and a person may write any id into a note's properties.
+#[test]
+fn an_id_in_a_notes_own_properties_shuts_its_node_only_when_it_is_left_out() {
+    let world = World::five();
+    let ask = |of: &str| {
+        let event = id("evown");
+        let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+            "detail": null, "expected": [], "plan": {"target_event_id": event,
+                "target_delta_digest": "d", "target_graph_seq": "1", "retained": [],
+                "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update",
+                    "after_value": {"id": id("nopen"), "title": "Standup",
+                        "properties": {"okf:extra": {"session": of}}}}]}});
+        *world.tables.remote.lock().expect("remote") =
+            vec![row.as_object().expect("a row").clone()];
+        let asked = json!({"version": 1, "context_id": null, "event_id": event});
+        let lesser = world.lesser();
+        lesser.replica.remote_query("graph.preview_reversal", asked)
+    };
+    let session = format!("{}-{}", id("device"), id("sessin"));
+    assert_eq!(ask(&session).expect("a session is no secret").len(), 1);
+    assert!(ask(&id("nprops")).is_err());
+    assert!(ask(&format!("{}-{}", id("device"), id("nprops"))).is_err());
+}

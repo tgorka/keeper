@@ -368,6 +368,8 @@ pub(crate) struct EntryHistory {
     /// Every revision of this entry -> active `content_id` at that revision
     /// (covering moves and mode changes whose ops omit `content_id`).
     pub(crate) rev_content: HashMap<String, String>,
+    /// The folder it lies in at the end of the history.
+    pub(crate) parent: Option<String>,
     /// True if full history could not be read completely (fail closed).
     pub(crate) incomplete: bool,
 }
@@ -1471,6 +1473,11 @@ pub(crate) struct HistoryReplay {
     history: EntryHistory,
 }
 
+/// The folder an image of an entry names.
+fn parent_of(image: &Map<String, Value>) -> Option<String> {
+    image.get("parent_id")?.as_str().map(str::to_owned)
+}
+
 impl HistoryReplay {
     fn record_content(
         content_roles: &mut HashMap<String, (Roles, Option<u64>)>,
@@ -1574,6 +1581,7 @@ impl HistoryReplay {
                     return None;
                 };
                 self.current_name = Some(name.to_owned());
+                self.history.parent = parent_of(av);
                 self.current_drive_key = Some(drive_key.to_owned());
                 self.current_deleted = false;
                 Some("1".to_owned())
@@ -1695,6 +1703,7 @@ impl HistoryReplay {
                     return None;
                 }
                 self.current_name = Some(aname.to_owned());
+                self.history.parent = parent_of(av);
                 if let Some(cid) = self.current_content.as_deref() {
                     Self::record_content(
                         &mut self.history.content_roles,
