@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -20,10 +20,11 @@ use keeper_a2ui_api::op::{
     StateGetInput, StateGetOutput, StatePatchInput, StatePatchOutput, StateSnapshotOutput,
     StateWatchInput, SurfaceDeleteOutput, SurfaceInput, SurfaceUpsertInput, SurfaceUpsertOutput,
 };
+use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
     reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Catalog, Change, Floor, Floors,
     PeerId, PortError, Receipt, Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow,
-    CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS,
+    CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,13 @@ use crate::codec::{lookup, LoroCodec, STATE_ROOT};
 use crate::error::{A2uiError, Code};
 use crate::sqlite::LocalSqliteBackend;
 use crate::validate::{self, Validators};
+
+mod kept;
+mod saved;
+
+use kept::{last_state, noted};
+use saved::new_panel_id;
+pub(crate) use saved::{parse_kept_definition, parse_kept_json_state};
 
 /// Who calls: the person, through keeper's shell, or an agent, through
 /// keeper's socket (`Caller::Local` and `Caller::Wire` of the runtime).
@@ -65,13 +73,13 @@ pub enum Caller {
 /// when it has none, so an unslotted row stays readable by earlier keepers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Definition {
-    catalog_id: String,
-    components: Vec<Map<String, Value>>,
+pub(crate) struct Definition {
+    pub(crate) catalog_id: String,
+    pub(crate) components: Vec<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    catalog_digest: Option<String>,
+    pub(crate) catalog_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    slot: Option<String>,
+    pub(crate) slot: Option<String>,
 }
 
 /// The digest a definition validated under `catalog` records: the
@@ -83,6 +91,16 @@ fn recorded_digest(catalog: &Catalog) -> Option<String> {
 }
 
 impl Definition {
+    /// Its text as a row keeps it, within `a2uiBatchMaxBytes`: the next start
+    /// reads it under that bound ([`stored_definition`]) and evicts a surface
+    /// past it, so nothing larger is accepted. It may be larger than the input
+    /// it came with, by the digest it records.
+    fn stored(&self) -> Result<String, A2uiError> {
+        let text = serde_json::to_string(self).map_err(|e| A2uiError::internal(e.to_string()))?;
+        batch_bytes(text.len())?;
+        Ok(text)
+    }
+
     /// The digest of the catalog it was validated at: its own, or the
     /// baseline.
     fn digest<'a>(&'a self, catalog: &'a Catalog) -> &'a str {
@@ -118,9 +136,36 @@ struct Live {
     deltas_held: usize,
     /// The retained action log, oldest first.
     actions: Vec<ActionRecord>,
+    /// The highest sequence number its agent has been shown the log up to, since
+    /// this store opened. A poll moves it, under the read lock, and writes
+    /// nothing: whoever holds the token polls again after a restart.
+    told: AtomicU64,
 }
 
 impl Live {
+    /// Refuse an agent that has not read yet that the person restored an earlier
+    /// state of the panel: what it sends was thought for the other one (D-125).
+    /// The person is never refused.
+    fn heard(&self, caller: Caller) -> Result<(), A2uiError> {
+        if caller == Caller::Agent && self.row.unread_restore > self.told.load(Ordering::SeqCst) {
+            return Err(A2uiError::refuse(
+                reason::RESTORED_SINCE,
+                "the person restored an earlier state of this panel: read surface_restored with \
+                 a2ui.action_poll and look at the panel before changing it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// What is left of the mark once `caller`, who was not refused, changed the
+    /// panel.
+    fn unread_restore(&self, caller: Caller) -> u64 {
+        match caller {
+            Caller::Agent => 0,
+            Caller::Person => self.row.unread_restore,
+        }
+    }
+
     fn is_live(&self) -> bool {
         self.definition.is_some()
     }
@@ -138,6 +183,11 @@ impl Live {
             .as_ref()
             .and_then(|definition| definition.slot.clone())
     }
+
+    /// The mark a batch with its definition carries (D-125).
+    fn restored(&self) -> Option<bool> {
+        self.row.restored.then_some(true)
+    }
 }
 
 struct Inner {
@@ -145,6 +195,13 @@ struct Inner {
     /// Per surface id, what its removed documents left ([`Floor`]): the
     /// backend's, kept equal to it. No surface's row raises another's.
     floors: Floors,
+    /// When a panel's state was last kept because it was only changed, by
+    /// `panel_id` ([`Inner::keep_changed`]).
+    kept_changed: BTreeMap<String, u64>,
+    /// The ids of stored rows that could neither be drawn nor kept elsewhere
+    /// ([`kept::let_go_of_refused`]): they are not among `surfaces`, and nothing
+    /// is written over them.
+    left: BTreeMap<String, kept::Left>,
 }
 
 impl Inner {
@@ -168,6 +225,7 @@ impl Inner {
     fn removed(&mut self, row: &SurfaceRow, deleted: bool) {
         let raised = self.floor(&row.surface_id).raised(row, deleted);
         self.floors.insert(row.surface_id.clone(), raised);
+        self.drop_kept_changed(&row.panel_id);
     }
 
     /// The key of the tombstone `id` was deleted under, if it was.
@@ -386,6 +444,13 @@ pub struct Store {
     catalogs: &'static Validators,
     clock: Arc<dyn Clock>,
     peer: PeerId,
+    /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
+    keeps_at_most: AtomicU64,
+    /// Packed `(generation << 1) | pending_bit`: bit 0 is set while a prior
+    /// disk rewrite failed (e.g. a concurrent reader held the database open);
+    /// the upper 63-bit generation strictly advances on every failure and never
+    /// resets on clear, preventing ABA races between concurrent retries.
+    erasure_pending: AtomicU64,
     inner: RwLock<Inner>,
     /// Locked only while `inner` is (lock order: `inner`, then this).
     subscribers: Mutex<Vec<Subscriber>>,
@@ -429,6 +494,14 @@ pub(crate) const REMOTE_MAX: u64 = MAX_SAFE >> 1;
 /// How many low bits of an epoch are random.
 const EPOCH_RANDOM_BITS: u32 = 20;
 
+/// Whether `last` has room for `steps` sequential epoch transitions within
+/// [`MAX_SAFE`].
+pub(crate) fn has_epoch_headroom(last: u64, steps: u64) -> bool {
+    (last >> EPOCH_RANDOM_BITS)
+        .checked_add(steps)
+        .is_some_and(|counter| counter <= MAX_SAFE >> EPOCH_RANDOM_BITS)
+}
+
 /// The epoch of a new document after `last`: a counter in the high bits,
 /// one above `last`'s, and 20 random low bits, so two devices that start a
 /// document of one surface from the same `last` (both offline) write two
@@ -463,6 +536,19 @@ fn new_ulid(now_ms: u64) -> Result<String, A2uiError> {
             char::from(ALPHABET[usize::try_from(index).unwrap_or(0)])
         })
         .collect())
+}
+
+/// The next entry of the action log of `live` that is keeper's own: `event`, with
+/// no context.
+fn chrome_action(live: &Live, event: &str, now: u64) -> Result<ActionRecord, A2uiError> {
+    Ok(ActionRecord {
+        seq: live.row.action_seq + 1,
+        action_id: new_ulid(now)?,
+        source_component_id: CHROME_SOURCE.to_owned(),
+        event: event.to_owned(),
+        context: Map::new(),
+        at_ms: now,
+    })
 }
 
 /// An input's bytes as compact JSON: what `a2uiBatchMaxBytes` bounds.
@@ -631,6 +717,7 @@ fn full_batch(live: &Live, state: Map<String, Value>, catalogs: &Validators) -> 
         messages,
         newer_catalog: newer.then_some(true),
         slot: live.slot(),
+        restored: live.restored(),
     }
 }
 
@@ -642,6 +729,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         messages: vec![A2uiMessage::delete_surface(surface_id)],
         newer_catalog: None,
         slot: None,
+        restored: None,
     }
 }
 
@@ -741,30 +829,40 @@ impl Store {
         let mut floors = backend.floors()?;
         let mut surfaces = BTreeMap::new();
         // A row whose definition does not parse (a field a later keeper
-        // added, corrupt JSON) or passes `a2uiBatchMaxBytes` is evicted with
-        // the others `revalidate` refuses; it never keeps the store from
-        // opening (review of E03.2, important 1).
+        // added, corrupt JSON) or passes `a2uiBatchMaxBytes`, or whose
+        // snapshot or deltas the codec cannot read, is kept raw and evicted
+        // with the others `let_go_of_refused` refuses; it never keeps the
+        // store from opening (review of E03.2, important 1; D-125).
         let mut unreadable = Vec::new();
         for stored in backend.load()? {
-            let definition = match stored.row.definition.as_deref().map(stored_definition) {
-                None => None,
-                Some(Ok(definition)) => Some(definition),
-                Some(Err(error)) => {
+            let read = if stored.unreadable {
+                Err(A2uiError::refuse(
+                    reason::DEFINITION,
+                    "a stored text that is not UTF-8",
+                ))
+            } else {
+                let definition = stored.row.definition.as_deref().map(stored_definition);
+                definition.transpose()
+            };
+            let mut doc = codec.empty(peer)?;
+            let read = read.and_then(|definition| {
+                let snapshot = stored.snapshot.iter().map(|snapshot| &snapshot.bytes);
+                for blob in snapshot.chain(&stored.deltas) {
+                    codec.import(&mut doc, blob).map_err(codec_error)?;
+                }
+                Ok(definition)
+            });
+            let definition = match read {
+                Ok(definition) => definition,
+                Err(error) => {
                     tracing::warn!(
                         reason = error.reason().unwrap_or_default(),
-                        "a2ui: a stored definition its catalog refuses was evicted"
+                        "a2ui: a stored panel cannot be read"
                     );
-                    unreadable.push(stored.row);
+                    unreadable.push(kept::Unreadable::of(stored));
                     continue;
                 }
             };
-            let mut doc = codec.empty(peer)?;
-            if let Some(snapshot) = &stored.snapshot {
-                codec.import(&mut doc, &snapshot.bytes)?;
-            }
-            for delta in &stored.deltas {
-                codec.import(&mut doc, delta)?;
-            }
             surfaces.insert(
                 stored.row.surface_id.clone(),
                 Live {
@@ -773,78 +871,37 @@ impl Store {
                     definition,
                     doc,
                     actions: stored.actions,
+                    told: AtomicU64::new(0),
                 },
             );
         }
-        Self::revalidate(backend.as_ref(), unreadable, &mut surfaces, &mut floors)?;
+        let now = clock.now_ms();
+        let left = kept::let_go_of_refused(
+            backend.as_ref(),
+            unreadable,
+            &mut surfaces,
+            &mut floors,
+            now,
+        )?;
+        let (kept, erasure_pending) = kept::kept_at_opening(backend.as_ref(), now);
+        let mut inner = Inner {
+            surfaces,
+            floors,
+            kept_changed: kept::last_changed(&kept),
+            left,
+        };
+        inner.prune_kept_changed(now);
         Ok(Self {
             backend,
             codec,
             catalogs,
             clock,
             peer,
-            inner: RwLock::new(Inner { surfaces, floors }),
+            keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
+            erasure_pending: AtomicU64::new(if erasure_pending { (1 << 1) | 1 } else { 0 }),
+            inner: RwLock::new(inner),
             subscribers: Mutex::new(Vec::new()),
         })
-    }
-
-    /// Check each stored live definition as an arrival's is, and evict from
-    /// this device each one refused (E03-REQ-37), with the `unreadable`
-    /// rows `open` could not read (past `a2uiBatchMaxBytes`, or not a
-    /// definition), in one commit: a drawn one against the
-    /// catalog, an undrawn (newer) one against its bounds and grammar, any
-    /// other catalog id outright. A row written by an older or broken build,
-    /// or edited on disk, is never drawn or streamed. Its floor rises as an
-    /// eviction's does; a replica keeps the surface.
-    ///
-    /// # Errors
-    /// `INTERNAL`: the catalog does not load, or the eviction's commit
-    /// failed.
-    fn revalidate(
-        backend: &dyn StateBackend,
-        unreadable: Vec<SurfaceRow>,
-        surfaces: &mut BTreeMap<String, Live>,
-        floors: &mut Floors,
-    ) -> Result<(), A2uiError> {
-        let mut refused = Vec::new();
-        for (id, live) in surfaces.iter() {
-            let Some(definition) = live.definition.as_ref() else {
-                continue;
-            };
-            match check_definition(definition, live.row.title.as_deref()) {
-                Ok(()) => {}
-                Err(error) if error.code() == Code::Internal => return Err(error),
-                Err(error) => {
-                    tracing::warn!(
-                        reason = error.reason().unwrap_or_default(),
-                        "a2ui: a stored definition its catalog refuses was evicted"
-                    );
-                    refused.push(id.clone());
-                }
-            }
-        }
-        let mut gone: Vec<SurfaceRow> = unreadable;
-        gone.extend(
-            refused
-                .iter()
-                .filter_map(|id| surfaces.remove(id).map(|live| live.row)),
-        );
-        if gone.is_empty() {
-            return Ok(());
-        }
-        // One transaction: every refused row goes, or none does.
-        let changes: Vec<Change> = gone
-            .iter()
-            .map(|row| Change::EvictSurface {
-                surface_id: row.surface_id.clone(),
-            })
-            .collect();
-        backend.commit(&changes)?;
-        for row in gone {
-            let floor = floors.get(&row.surface_id).copied().unwrap_or_default();
-            floors.insert(row.surface_id.clone(), floor.raised(&row, false));
-        }
-        Ok(())
     }
 
     /// The store over `<data_dir>/a2ui/a2ui.db`.
@@ -853,6 +910,58 @@ impl Store {
     /// `INTERNAL`: the database cannot be opened or read.
     pub fn open_local(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
         Self::open(Box::new(LocalSqliteBackend::open(data_dir)?), clock)
+    }
+
+    /// Whether a previously deferred physical disk rewrite is still pending.
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "used by module.rs under the `module` feature")
+    )]
+    pub(crate) fn has_erasure_pending(&self) -> bool {
+        (self.erasure_pending.load(Ordering::Acquire) & 1) != 0
+    }
+
+    /// Record that physical erasure is pending, strictly advancing the packed
+    /// 63-bit generation and setting bit 0 so no in-flight retry that observed
+    /// an earlier generation can clear this failure.
+    pub(super) fn mark_erasure_pending(&self) {
+        let _ = self
+            .erasure_pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | 1)
+            });
+    }
+
+    /// Clear only the pending bit if the packed `(generation << 1) | 1` state
+    /// is still `observed`; keeping the generation intact ensures no future
+    /// failure can ever reuse `observed` (preventing ABA races).
+    pub(super) fn clear_erasure_pending(&self, observed: u64) {
+        if (observed & 1) != 0 {
+            let _ = self.erasure_pending.compare_exchange(
+                observed,
+                observed & !1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Retry a previously deferred physical disk rewrite once readers release
+    /// the database; cheap no-op (one atomic load, zero DB locks) when none is
+    /// pending.
+    pub(crate) fn retry_erasure(&self) {
+        let observed = self.erasure_pending.load(Ordering::Acquire);
+        if (observed & 1) == 0 {
+            return;
+        }
+        match self.backend.wipe(self.clock.now_ms()) {
+            Ok(()) => self.clear_erasure_pending(observed),
+            Err(error) => {
+                self.mark_erasure_pending();
+                tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
+            }
+        }
     }
 
     /// The store's peer id.
@@ -1079,12 +1188,12 @@ impl Store {
         input: SurfaceUpsertInput,
         declared: &[&str],
     ) -> Result<SurfaceUpsertOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
-            self.upsert(caller, &input, bytes, declared).map(|out| {
-                let revision = out.revision;
-                (out, revision)
-            })
+            let out = self.upsert(caller, &input, bytes, declared)?;
+            let revision = out.revision;
+            Ok((out, revision))
         })
     }
 
@@ -1136,11 +1245,27 @@ impl Store {
             validate::scan(&Value::String(title.clone()), false)?;
         }
         validator.definition(&input.catalog_id, &input.components)?;
+        // The digest of the catalog that validated it; none at v1's
+        // baseline (E03-REQ-30, E03-REQ-31), always for a graph one.
+        let definition = Definition {
+            catalog_id: input.catalog_id.clone(),
+            components: input.components.clone(),
+            catalog_digest: recorded_digest(validator.catalog()),
+            slot: input.slot.clone(),
+        };
+        let definition_text = definition.stored()?;
 
         let key = Key::of(caller, input.owner_token.as_deref());
         let mut inner = self.write()?;
         let previous = if inner.surfaces.contains_key(id) {
-            Some(Self::reach(&inner, key, id, true)?)
+            let live = Self::reach(&inner, key, id, true)?;
+            live.heard(caller)?;
+            Some(live)
+        } else if inner.left.contains_key(id) {
+            return Err(A2uiError::refuse(
+                reason::RESERVED,
+                "a panel that cannot be read lies under this id",
+            ));
         } else {
             None
         };
@@ -1165,10 +1290,29 @@ impl Store {
             None => Self::evictable(&inner, now)?,
             Some(_) => Vec::new(),
         };
-        // From this device only: a replica keeps the surface.
-        changes.extend(evicted.iter().map(|victim| Change::EvictSurface {
-            surface_id: victim.clone(),
-        }));
+        // From this device only: a replica keeps the surface. What stood in
+        // each is kept first.
+        for victim in &evicted {
+            if let Some(live) = inner.surfaces.get(victim) {
+                changes.extend(last_state(live, KeptWhy::Evicted, now)?.map(Change::KeepState));
+            }
+            changes.push(Change::EvictSurface {
+                surface_id: victim.clone(),
+            });
+        }
+        // Another definition, or another `/state` in place of the whole one:
+        // what it was is kept too.
+        let replaced = previous.filter(|live| {
+            live.row.definition.as_ref() != Some(&definition_text)
+                || live.row.title != input.title
+                || LoroCodec::state(&live.doc) != state
+        });
+        let replaced = match replaced {
+            Some(live) => inner.keep_replaced(live, caller, now)?,
+            None => None,
+        };
+        let kept = noted(replaced.as_ref());
+        changes.extend(replaced.map(Change::KeepState));
         // A new document (a create or a redraw) takes a new epoch above
         // every one this store had; a replaced definition keeps its
         // document's.
@@ -1184,16 +1328,6 @@ impl Store {
             None => Some(new_token()?),
             Some(_) => None,
         };
-        // The digest of the catalog that validated it; none at v1's
-        // baseline (E03-REQ-30, E03-REQ-31), always for a graph one.
-        let definition = Definition {
-            catalog_id: input.catalog_id.clone(),
-            components: input.components.clone(),
-            catalog_digest: recorded_digest(validator.catalog()),
-            slot: input.slot.clone(),
-        };
-        let definition_text =
-            serde_json::to_string(&definition).map_err(|e| A2uiError::internal(e.to_string()))?;
         let row = SurfaceRow {
             surface_id: id.to_owned(),
             title: input.title.clone(),
@@ -1212,6 +1346,12 @@ impl Store {
             epoch,
             wire_authored: caller == Caller::Agent
                 || previous.is_some_and(|live| live.row.wire_authored),
+            panel_id: match previous {
+                Some(live) => live.row.panel_id.clone(),
+                None => new_panel_id()?,
+            },
+            restored: previous.is_some_and(|live| live.row.restored),
+            unread_restore: previous.map_or(0, |live| live.unread_restore(caller)),
         };
         changes.push(Change::PutSurface(row.clone()));
         let held = previous.map_or(0, |live| live.deltas_held);
@@ -1247,9 +1387,11 @@ impl Store {
         let actions = previous
             .map(|live| live.actions.clone())
             .unwrap_or_default();
+        let told = previous.map_or(0, |live| live.told.load(Ordering::SeqCst));
 
         self.backend.commit(&changes)?;
 
+        inner.note_changed(kept, now);
         for victim in evicted {
             self.evicted(&mut inner, &victim);
         }
@@ -1259,6 +1401,7 @@ impl Store {
             doc,
             deltas_held,
             actions,
+            told: AtomicU64::new(told),
         };
         let batch = if redraw || was_undrawn {
             full_batch(&live, state, self.catalogs)
@@ -1278,6 +1421,7 @@ impl Store {
                 messages,
                 newer_catalog: None,
                 slot: live.slot(),
+                restored: live.restored(),
             }
         };
         let output = SurfaceUpsertOutput {
@@ -1303,12 +1447,12 @@ impl Store {
         caller: Caller,
         input: StatePatchInput,
     ) -> Result<StatePatchOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
-            self.patch(caller, &input, bytes).map(|out| {
-                let revision = out.revision;
-                (out, revision)
-            })
+            let out = self.patch(caller, &input, bytes)?;
+            let revision = out.revision;
+            Ok((out, revision))
         })
     }
 
@@ -1336,6 +1480,7 @@ impl Store {
         let key = Key::of(caller, input.owner_token.as_deref());
         let mut inner = self.write()?;
         let live = Self::reach(&inner, key, id, false)?;
+        live.heard(caller)?;
         // What the batch carries: the whole `/state` when a patch replaces
         // it, else each top-level key touched, in first-touch order.
         let mut whole = false;
@@ -1363,15 +1508,25 @@ impl Store {
         let state = LoroCodec::state(&doc);
         validate::post_state(&state, components_of(live))?;
 
+        let now = self.clock.now_ms();
+        let replaced = if whole {
+            inner.keep_replaced(live, caller, now)?
+        } else {
+            None
+        };
+        let kept = noted(replaced.as_ref());
         let mut row = live.row.clone();
         row.revision += 1;
-        row.last_active_ms = self.clock.now_ms();
+        row.last_active_ms = now;
         row.wire_authored |= caller == Caller::Agent;
-        let mut changes = vec![Change::PutSurface(row.clone())];
+        row.unread_restore = live.unread_restore(caller);
+        let mut changes: Vec<Change> = replaced.into_iter().map(Change::KeepState).collect();
+        changes.push(Change::PutSurface(row.clone()));
         let (state_changes, held) = self.state_changes(id, &doc, &since, live.deltas_held, None)?;
         changes.extend(state_changes);
 
         self.backend.commit(&changes)?;
+        inner.note_changed(kept, now);
 
         // Resolved values, never the raw pointers: `-`, a list's shifting
         // null and a codec-dropped null would make a renderer's model
@@ -1398,6 +1553,7 @@ impl Store {
             messages,
             newer_catalog: None,
             slot: None,
+            restored: None,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -1415,7 +1571,10 @@ impl Store {
     /// `a2ui.surface_delete`. The person dismisses: the definition and the
     /// state go, the token hash and the action log stay (until eviction),
     /// and the log gains one `surface_dismissed` action from keeper's
-    /// chrome. An agent deletes: row, state, token hash and actions.
+    /// chrome; a surface no agent here holds a token of goes whole. An agent
+    /// deletes: row, state, token hash and actions. Either way the panel's last
+    /// state is kept on this device for a while ([`kept`]), and the agent is not
+    /// told.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -1425,6 +1584,7 @@ impl Store {
         caller: Caller,
         input: SurfaceInput,
     ) -> Result<SurfaceDeleteOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
             let revision = self.delete(caller, &input, bytes)?;
@@ -1445,45 +1605,19 @@ impl Store {
         let mut inner = self.write()?;
         match caller {
             Caller::Agent => {
-                let live = Self::reach(&inner, key, id, true)?;
-                let was_live = live.is_live();
-                let revision = live.row.revision + 1;
-                // The last row is a tombstone over a new document (as a
-                // dismissal is): every device orders it above whatever any
-                // of them wrote of the old one, offline or not, and the
-                // floor it leaves outlives the surface (Review 2 (Neon),
-                // finding 9).
-                let tombstone = SurfaceRow {
-                    title: None,
-                    definition: None,
-                    definition_rev: next_definition_rev(live.row.definition_rev)?,
-                    epoch: inner.next_epoch(id)?,
-                    ..live.row.clone()
-                };
-                self.backend.commit(&[
-                    Change::PutSurface(tombstone.clone()),
-                    Change::DeleteSurface {
-                        surface_id: id.to_owned(),
-                    },
-                ])?;
-                inner.surfaces.remove(id);
-                inner.removed(&tombstone, true);
-                if was_live {
-                    self.emit(&delete_batch(id, revision), true);
-                }
-                Ok(revision)
+                Self::reach(&inner, key, id, true)?.heard(caller)?;
+                self.remove(&mut inner, id, KeptWhy::Deleted)
             }
             Caller::Person => {
                 let live = Self::reach(&inner, key, id, false)?;
+                if live.row.owner_token_sha256.is_none() {
+                    // Restored here or adopted from another device: nobody here
+                    // could poll what a dismissed row keeps, and it would hold a
+                    // place for nothing.
+                    return self.remove(&mut inner, id, KeptWhy::Dismissed);
+                }
                 let now = self.clock.now_ms();
-                let action = ActionRecord {
-                    seq: live.row.action_seq + 1,
-                    action_id: new_ulid(now)?,
-                    source_component_id: CHROME_SOURCE.to_owned(),
-                    event: DISMISSED_EVENT.to_owned(),
-                    context: Map::new(),
-                    at_ms: now,
-                };
+                let action = chrome_action(live, DISMISSED_EVENT, now)?;
                 // The emptied document is a new one (A2UI/AD-4): its epoch
                 // is a new one, so no replica merges it with the old.
                 let epoch = inner.next_epoch(id)?;
@@ -1496,7 +1630,11 @@ impl Store {
                     epoch,
                     ..live.row.clone()
                 };
-                let mut changes = vec![
+                let mut changes: Vec<Change> = last_state(live, KeptWhy::Dismissed, now)?
+                    .into_iter()
+                    .map(Change::KeepState)
+                    .collect();
+                changes.extend([
                     Change::PutSurface(row.clone()),
                     Change::ReplaceState {
                         surface_id: id.to_owned(),
@@ -1507,7 +1645,7 @@ impl Store {
                         surface_id: id.to_owned(),
                         action: action.clone(),
                     },
-                ];
+                ]);
                 let mut actions = live.actions.clone();
                 actions.push(action);
                 changes.extend(Self::trim_actions(id, &mut actions));
@@ -1527,6 +1665,64 @@ impl Store {
                 Ok(revision)
             }
         }
+    }
+
+    /// Remove the held surface `id` whole, its row, state, token and actions. The
+    /// last row is a tombstone over a new document (as a dismissal is): every
+    /// device orders it above whatever any of them wrote of the old one, offline
+    /// or not, and the floor it leaves outlives the surface (Review 2 (Neon),
+    /// finding 9). The revision its removal is told at.
+    fn remove(&self, inner: &mut Inner, id: &str, why: KeptWhy) -> Result<u64, A2uiError> {
+        let live = inner
+            .surfaces
+            .get(id)
+            .ok_or_else(A2uiError::unknown_surface)?;
+        let was_live = live.is_live();
+        let revision = live.row.revision + 1;
+        let now = self.clock.now_ms();
+        let tombstone = SurfaceRow {
+            title: None,
+            definition: None,
+            definition_rev: next_definition_rev(live.row.definition_rev)?,
+            epoch: inner.next_epoch(id)?,
+            ..live.row.clone()
+        };
+        let mut changes: Vec<Change> = last_state(live, why, now)?
+            .into_iter()
+            .map(Change::KeepState)
+            .collect();
+        changes.push(Change::PutSurface(tombstone.clone()));
+        changes.push(Change::DeleteSurface {
+            surface_id: id.to_owned(),
+        });
+        self.backend.commit(&changes)?;
+        inner.surfaces.remove(id);
+        inner.removed(&tombstone, true);
+        if was_live {
+            self.emit(&delete_batch(id, revision), true);
+        }
+        Ok(revision)
+    }
+
+    /// Write `surface_restored` into the log of `live`, whose document goes: `row`
+    /// is what it becomes, `actions` its log in memory. The changes that store it.
+    fn tell_restored(
+        live: &Live,
+        row: &mut SurfaceRow,
+        actions: &mut Vec<ActionRecord>,
+        now: u64,
+    ) -> Result<Vec<Change>, A2uiError> {
+        let surface_id = live.row.surface_id.as_str();
+        let action = chrome_action(live, RESTORED_EVENT, now)?;
+        row.action_seq = action.seq;
+        row.unread_restore = action.seq;
+        actions.push(action.clone());
+        let mut changes = vec![Change::AppendAction {
+            surface_id: surface_id.to_owned(),
+            action,
+        }];
+        changes.extend(Self::trim_actions(surface_id, actions));
+        Ok(changes)
     }
 
     /// Drop the oldest actions past `a2uiMaxRetainedActions`.
@@ -1551,6 +1747,7 @@ impl Store {
         &self,
         input: ActionEmitInput,
     ) -> Result<ActionEmitOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || self.emit_action(&input, bytes))
     }
@@ -1565,6 +1762,14 @@ impl Store {
         batch_bytes(bytes)?;
         let mut inner = self.write()?;
         let live = Self::reach(&inner, Key::Person, id, false)?;
+        if live.row.restored {
+            // No agent holds a token of it: a click would be kept and never
+            // read (D-125).
+            return Err(A2uiError::refuse(
+                reason::RESTORED,
+                "no agent is listening to a restored panel",
+            ));
+        }
         validate::action_id(&input.action_id)?;
         if let Some(seen) = live
             .actions
@@ -1656,6 +1861,7 @@ impl Store {
         caller: Caller,
         input: StateGetInput,
     ) -> Result<StateGetOutput, A2uiError> {
+        self.retry_erasure();
         validate::surface_id(&input.surface_id)?;
         let key = Key::of(caller, input.owner_token.as_deref());
         let inner = self.read()?;
@@ -1686,6 +1892,7 @@ impl Store {
         caller: Caller,
         input: SurfaceInput,
     ) -> Result<StateSnapshotOutput, A2uiError> {
+        self.retry_erasure();
         validate::surface_id(&input.surface_id)?;
         let key = Key::of(caller, input.owner_token.as_deref());
         let inner = self.read()?;
@@ -1712,6 +1919,10 @@ impl Store {
     /// keeper's other listings clamp a zero page up, never to none, so a
     /// pager always moves its cursor.
     ///
+    /// It is a read: it writes no row and no revision. How far an agent has read
+    /// is remembered in memory, for the panel the person restored an earlier
+    /// state of ([`Live::heard`]); the agent's next change writes that down.
+    ///
     /// # Errors
     /// As [`Store::state_get`]; `INVALID_ARGUMENT` `a2ui_cursor`.
     pub fn action_poll(
@@ -1719,6 +1930,7 @@ impl Store {
         caller: Caller,
         input: ActionPollInput,
     ) -> Result<ActionPollOutput, A2uiError> {
+        self.retry_erasure();
         validate::surface_id(&input.surface_id)?;
         let key = Key::of(caller, input.owner_token.as_deref());
         let inner = self.read()?;
@@ -1735,6 +1947,15 @@ impl Store {
             .filter(|action| after.is_none_or(|after| action.seq > after));
         let page: Vec<&ActionRecord> = remaining.by_ref().take(limit).collect();
         let more = remaining.next().is_some();
+        if caller == Caller::Agent {
+            // The page that holds `surface_restored` tells the agent of it, and
+            // so does the end of the log: the event was trimmed, or the cursor
+            // stands past it, and only a page that held it gives such a one.
+            let restored = live.row.unread_restore;
+            if !more || page.iter().any(|action| action.seq == restored) {
+                live.told.fetch_max(restored, Ordering::SeqCst);
+            }
+        }
         Ok(ActionPollOutput {
             surface_id: input.surface_id,
             next: more
@@ -1764,6 +1985,19 @@ impl Store {
     /// As [`Store::state_get`]; `INVALID_ARGUMENT` `a2ui_surface_id` for an
     /// agent naming none.
     pub fn watch(&self, caller: Caller, input: StateWatchInput) -> Result<Watch, A2uiError> {
+        self.retry_erasure();
+        self.watch_memory(caller, input)
+    }
+
+    /// Memory-only watch registration under the store's read lock, used by
+    /// `module.rs` so opening a stream on the async runtime never blocks on
+    /// disk I/O (deferred erasure, when pending, is offloaded via
+    /// `spawn_blocking`).
+    pub(crate) fn watch_memory(
+        &self,
+        caller: Caller,
+        input: StateWatchInput,
+    ) -> Result<Watch, A2uiError> {
         if caller == Caller::Agent && input.surface_id.is_none() {
             return Err(A2uiError::refuse(
                 reason::SURFACE_ID,
@@ -1854,6 +2088,7 @@ impl Store {
         surface_id: &str,
         blob: &[u8],
     ) -> Result<Imported, A2uiError> {
+        self.retry_erasure();
         traced(surface_id, blob.len(), || {
             validate::surface_id(surface_id)?;
             blob_bytes(blob.len())?;
@@ -1898,10 +2133,21 @@ impl Store {
         validate::scan_map(&state, false)?;
         validate::post_state(&state, components_of(live))?;
 
+        let now = self.clock.now_ms();
+        // A panel that arrives comes in parts, its state after its definition:
+        // the empty state in between is nothing to keep, and must not take the
+        // hour of the one that follows.
+        let changed = if LoroCodec::state(&live.doc).is_empty() {
+            None
+        } else {
+            inner.keep_changed(live, KeptWhy::ChangedElsewhere, now)?
+        };
+        let kept = noted(changed.as_ref());
         let mut row = live.row.clone();
         row.revision += 1;
-        row.last_active_ms = self.clock.now_ms();
-        let mut changes = vec![Change::PutSurface(row.clone())];
+        row.last_active_ms = now;
+        let mut changes: Vec<Change> = changed.into_iter().map(Change::KeepState).collect();
+        changes.push(Change::PutSurface(row.clone()));
         let (state_changes, held) = self.state_changes(
             surface_id,
             &doc,
@@ -1912,6 +2158,7 @@ impl Store {
         changes.extend(state_changes);
 
         self.backend.commit_arrival(&changes)?;
+        inner.note_changed(kept, now);
 
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(surface_id) {
@@ -1931,6 +2178,7 @@ impl Store {
                 )],
                 newer_catalog: None,
                 slot: None,
+                restored: None,
             },
             false,
         );
@@ -1943,6 +2191,7 @@ impl Store {
     /// a refused arrival changes, and none is retried until its row changes.
     #[must_use]
     pub fn arrive(&self, arrival: Arrival) -> Receipt {
+        self.retry_erasure();
         let id = arrival.surface_id;
         if validate::surface_id(&id).is_err() {
             tracing::warn!(
@@ -2018,6 +2267,11 @@ impl Store {
         );
 
         let mut inner = self.write()?;
+        if inner.left.contains_key(id) {
+            // What lies under this id could not be read, nor kept elsewhere: it
+            // is not written over, and the row waits.
+            return Ok(Receipt::Deferred);
+        }
         let now = self.clock.now_ms();
         let local = inner.surfaces.get(id);
         if local.is_some_and(|live| remote <= definition_key(&live.row)) {
@@ -2073,7 +2327,26 @@ impl Store {
             action_seq: local.map_or(0, |live| live.row.action_seq),
             epoch,
             wire_authored: local.is_some_and(|live| live.row.wire_authored),
+            // This device's own: no replica says what it is elsewhere.
+            panel_id: match local {
+                Some(live) => live.row.panel_id.clone(),
+                None => new_panel_id()?,
+            },
+            restored: local.is_some_and(|live| live.row.restored),
+            unread_restore: local.map_or(0, |live| live.row.unread_restore),
         };
+        // Another document in the place of the one an agent here has a token of,
+        // or where its panel was until it was dismissed:
+        // the person restored or drew it anew on another device. The agent finds
+        // that in its log and changes nothing before it has read it (D-125). Its
+        // own redraw is no arrival.
+        let mut row = row;
+        let mut actions = local.map(|live| live.actions.clone()).unwrap_or_default();
+        let mut told = Vec::new();
+        if let Some(live) = local.filter(|live| !same_doc && live.row.owner_token_sha256.is_some())
+        {
+            told = Self::tell_restored(live, &mut row, &mut actions, now)?;
+        }
         let was_live = local.is_some_and(Live::is_live);
         // Only a definition change between two drawn ones of one catalog
         // updates the components alone; a change into, out of or within a
@@ -2092,6 +2365,20 @@ impl Store {
                 surface_id: victim.clone(),
             })
             .collect();
+        // The document that goes is kept always, one that stays and is drawn
+        // otherwise at most once an hour. The dismissed panel that gives way
+        // has nothing to keep.
+        let mut kept = None;
+        if let Some(live) = local {
+            let state = if same_doc {
+                let changed = inner.keep_changed(live, KeptWhy::ChangedElsewhere, now)?;
+                kept = noted(changed.as_ref());
+                changed
+            } else {
+                last_state(live, KeptWhy::ReplacedElsewhere, now)?
+            };
+            changes.extend(state.map(Change::KeepState));
+        }
         changes.push(Change::PutSurface(row.clone()));
         if let (Some(live), Some(_)) = (local, &doc) {
             changes.push(Change::ReplaceState {
@@ -2100,14 +2387,17 @@ impl Store {
                 covered: live.deltas_held,
             });
         }
+        changes.extend(told);
         self.backend.commit_arrival(&changes)?;
 
+        inner.note_changed(kept, now);
         if let Some(victim) = evict {
             self.evicted(&mut inner, &victim);
         }
         let live = match inner.surfaces.remove(id) {
             Some(mut live) => {
                 live.row = row;
+                live.actions = actions;
                 live.definition = Some(parsed);
                 if let Some(doc) = doc {
                     live.doc = doc;
@@ -2124,6 +2414,7 @@ impl Store {
                 },
                 deltas_held: 0,
                 actions: Vec::new(),
+                told: AtomicU64::new(0),
             },
         };
         let batch = if was_live && same_doc && drawn_both {
@@ -2137,6 +2428,7 @@ impl Store {
                 )],
                 newer_catalog: None,
                 slot: live.slot(),
+                restored: live.restored(),
             }
         } else {
             full_batch(&live, state, self.catalogs)
@@ -2165,6 +2457,10 @@ impl Store {
         };
         let was_live = live.is_live();
         let revision = live.row.revision + 1;
+        let mut changes: Vec<Change> = last_state(live, KeptWhy::RemovedElsewhere, now)?
+            .into_iter()
+            .map(Change::KeepState)
+            .collect();
         let row = SurfaceRow {
             title: None,
             definition: None,
@@ -2179,12 +2475,11 @@ impl Store {
                 revision: live.row.revision,
                 ..row
             };
-            self.backend.commit_arrival(&[
-                Change::PutSurface(tombstone.clone()),
-                Change::DeleteSurface {
-                    surface_id: id.to_owned(),
-                },
-            ])?;
+            changes.push(Change::PutSurface(tombstone.clone()));
+            changes.push(Change::DeleteSurface {
+                surface_id: id.to_owned(),
+            });
+            self.backend.commit_arrival(&changes)?;
             inner.surfaces.remove(id);
             inner.removed(&tombstone, true);
             if was_live {
@@ -2192,14 +2487,12 @@ impl Store {
             }
             return Ok(Receipt::Applied);
         }
-        let changes = [
-            Change::PutSurface(row.clone()),
-            Change::ReplaceState {
-                surface_id: id.to_owned(),
-                snapshot: None,
-                covered: live.deltas_held,
-            },
-        ];
+        changes.push(Change::PutSurface(row.clone()));
+        changes.push(Change::ReplaceState {
+            surface_id: id.to_owned(),
+            snapshot: None,
+            covered: live.deltas_held,
+        });
         let doc = self.codec.empty(self.peer)?;
         self.backend.commit_arrival(&changes)?;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -2239,6 +2532,12 @@ impl Store {
         self.subscribers
             .lock()
             .map_or(0, |subscribers| subscribers.len())
+    }
+
+    /// How many panels currently hold a replacement-throttle timestamp.
+    #[cfg(test)]
+    pub(crate) fn kept_changed_len(&self) -> usize {
+        self.read().map_or(0, |inner| inner.kept_changed.len())
     }
 
     /// The peer id of the surface's in-memory document (one peer per
@@ -2466,5 +2765,59 @@ mod tests {
         assert_eq!(token.len(), 64);
         assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(sha256_hex(&token), token);
+    }
+
+    /// MEDIUM 2 (R4): packed `(generation << 1) | pending_bit` state never
+    /// resets its generation on clear, defeating the 5-step ABA race where a
+    /// stale retry tries to clear a newer failure, and wraps cleanly at
+    /// `u64::MAX`.
+    #[test]
+    fn erasure_pending_packed_generation_prevents_aba_and_wraps_cleanly() {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = Arc::new(crate::clock::SystemClock);
+        let store = Store::open_local(dir.path(), clock).expect("open");
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 0);
+
+        // Initial failure marks gen 1 (value = (1 << 1) | 1 = 3).
+        store.mark_erasure_pending();
+        let retry_a_observed = store.erasure_pending.load(Ordering::Acquire);
+        assert_eq!(retry_a_observed, (1 << 1) | 1);
+        assert!(store.has_erasure_pending());
+
+        // Retry B observes gen 1 and clears ONLY the pending bit -> (1 << 1) = 2.
+        let retry_b_observed = store.erasure_pending.load(Ordering::Acquire);
+        store.clear_erasure_pending(retry_b_observed);
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 1 << 1);
+
+        // New failure advances to gen 2 -> (2 << 1) | 1 = 5 (never reuses 3).
+        store.mark_erasure_pending();
+        let gen2 = store.erasure_pending.load(Ordering::Acquire);
+        assert_eq!(gen2, (2 << 1) | 1);
+        assert!(store.has_erasure_pending());
+
+        // Stale Retry A wakes up and attempts to clear gen 1 -> CAS fails!
+        store.clear_erasure_pending(retry_a_observed);
+        assert!(
+            store.has_erasure_pending(),
+            "stale retry from gen 1 must not clear gen 2 failure"
+        );
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), gen2);
+
+        // Subsequent retry clears gen 2 -> (2 << 1) = 4.
+        store.clear_erasure_pending(gen2);
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 2 << 1);
+
+        // Generation wraps cleanly at u64::MAX without losing the pending bit.
+        store.erasure_pending.store(u64::MAX, Ordering::Release);
+        store.mark_erasure_pending();
+        let wrapped = store.erasure_pending.load(Ordering::Acquire);
+        assert_eq!(wrapped, 1);
+        assert!(store.has_erasure_pending());
+        store.clear_erasure_pending(wrapped);
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 0);
     }
 }

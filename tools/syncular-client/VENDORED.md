@@ -1,7 +1,7 @@
 # syncular-client — keeper's vendored copy
 
 This directory is `syncular-client` **0.97.0**, the Rust client of the Syncular
-sync engine, exactly as crates.io serves it, plus one line. keeper uses it
+sync engine, exactly as crates.io serves it, plus two changes. keeper uses it
 through `[patch.crates-io]` in `src-tauri/Cargo.toml` (story 115.6).
 
 - upstream: <https://github.com/syncular/syncular> (`rust/crates/client`)
@@ -10,7 +10,7 @@ through `[patch.crates-io]` in `src-tauri/Cargo.toml` (story 115.6).
 - licence: Apache-2.0 (the package's `license` field; the package ships no
   LICENSE or NOTICE file); its text is the repository's root `LICENSE`
 
-## The change
+## The first change
 
 ```diff
 --- syncular-client-0.97.0/src/client.rs
@@ -32,8 +32,29 @@ its own has one candidate and compiles. keeper's dependency graph adds
 then fails with E0282/E0283 at that line. The annotation states what the code
 already means.
 
+## The second change: bootstrap images stay in memory unconditionally (D-118)
+
+In `src/client.rs`, each part marked `keeper:`; in `Cargo.toml`, rusqlite's feature `serialize`.
+
+- `diagnostics_storage` reads `PRAGMA page_size` also as text, as SQLCipher answers it for a closed
+  database. Without that the whole report was "unreadable" there, and keeper could not say how much
+  room its cached files take.
+- `apply_sqlite_segment` unconditionally reads the already-in-memory segment bytes through
+  `image_in_memory` (`sqlite3_deserialize`) instead of staging a `.syncular-image-*.tmp` file on
+  disk. Keeping it unconditional eliminates any fail-open path if `PRAGMA cipher_status` errors or
+  SQLCipher returns `'0'` in a codec error state, and avoids writing plaintext copies to free disk
+  space for plain replicas too.
+
+Why: a server's image is a plain SQLite database with a person's rows, already held in memory as
+`&[u8]`. Upstream writes it to disk and removes it, which leaves its bytes in the free space of a
+disk that is not encrypted.
+
+Test: `keeperd/tests/closed_stores/image.rs`, which proves a read-only directory blocks file
+creation while both closed and plain replicas apply bootstrap images cleanly in memory.
+
 ## Removal
 
 Delete this directory and its `[patch.crates-io]` entry, then run
 `cargo update -p syncular-client`, as soon as a Syncular release names the
-closure's error type (or otherwise compiles in keeper's graph).
+closure's error type (or otherwise compiles in keeper's graph) and lets a host keep the image
+off the disk.

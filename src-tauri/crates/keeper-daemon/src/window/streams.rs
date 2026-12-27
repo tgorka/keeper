@@ -458,6 +458,12 @@ pub fn subscribe(
         "hq_status" => {
             read_args::<NoArgs>(args)?;
             hq.and_then(|hq| {
+                if matches!(
+                    hq.status().borrow().holder,
+                    Some(keeper_hq_client::vm::HqHolderVm::Failed)
+                ) {
+                    hq.retry_failed();
+                }
                 let mut status = hq.status();
                 subscriptions.start(Mode::Latest, None, move |sink| {
                     tokio::spawn(async move {
@@ -526,6 +532,7 @@ pub fn subscribe(
             hq.and_then(|hq| {
                 let mut domains = hq.domains();
                 let mut moved = host.held_moved.subscribe();
+                let inner = Arc::clone(&host.inner);
                 subscriptions.start(Mode::Latest, None, move |sink| {
                     tokio::spawn(async move {
                         let mut last = None;
@@ -534,6 +541,9 @@ pub fn subscribe(
                             moved.mark_unchanged();
                             let current = super::drives::held_now(Arc::clone(&hq)).await;
                             if last.as_ref() != Some(&current) {
+                                if last.is_some() {
+                                    inner.notify_drives_changed();
+                                }
                                 if !sink.send(&current) {
                                     return;
                                 }

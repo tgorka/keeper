@@ -20,7 +20,7 @@ use keeper_runtime_api::Module;
 use rusqlite::types::Type;
 use rusqlite::{params, Row};
 
-use crate::StateSlot;
+use crate::desktop::StateHandle;
 
 /// The module's table, made when the store opens. What was being sent when keeper
 /// stopped may have gone: every opening is a start, so it says so before anybody
@@ -45,7 +45,7 @@ pub(crate) struct MessagesHost {
 impl MessagesHost {
     /// The module over `state`'s store. A process with no store of its own
     /// (keeper's window attached to `keeperd`) keeps no draft: `keeperd` does.
-    pub(crate) fn new(state: Option<StateSlot>) -> Self {
+    pub(crate) fn new(state: Option<StateHandle>) -> Self {
         Self {
             messages: Messages::new(Lent {
                 store: Arc::new(StateDrafts(state)),
@@ -79,14 +79,18 @@ impl Redactor for KeeperRedactor {
 }
 
 /// The drafts in `wire/state.db`.
-struct StateDrafts(Option<StateSlot>);
+struct StateDrafts(Option<StateHandle>);
 
 impl StateDrafts {
     fn sql<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let store = self.0.and_then(StateSlot::get).ok_or(StoreError::Closed)?;
+        let store = self
+            .0
+            .as_ref()
+            .and_then(StateHandle::get)
+            .ok_or(StoreError::Closed)?;
         store
             .sql(f)
             .map_err(|error| StoreError::Failed(error.to_string()))

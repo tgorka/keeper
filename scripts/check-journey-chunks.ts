@@ -105,6 +105,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "what Keeperbook's own view keeps, reads and sends pages with; the map's parts share it",
   },
+  {
+    name: "Settings stone body",
+    module: /\/src\/components\/settings\/settings-stone-body\.tsx$/,
+    reason:
+      "shared Settings section components rendered on the Settings stone, loaded only when a category opens (all-in-river E02-REQ-02)",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */
@@ -114,12 +120,14 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Pinned conversation", module: /\/src\/lib\/places\/pinned-companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Rooms", module: /\/src\/lib\/places\/rooms\.tsx$/ },
+  { name: "Settings", module: /\/src\/lib\/places\/settings\.tsx$/ },
   { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },
   { name: "Notifications", module: /\/src\/lib\/places\/notifications\.tsx$/ },
   { name: "Activity", module: /\/src\/lib\/places\/activity\.tsx$/ },
   { name: "Sync", module: /\/src\/lib\/places\/sync\.tsx$/ },
   { name: "Jobs", module: /\/src\/lib\/places\/jobs\.tsx$/ },
   { name: "Workflows", module: /\/src\/lib\/places\/workflows\.tsx$/ },
+  { name: "Windows", module: /\/src\/lib\/places\/windows\.tsx$/ },
   { name: "Devices", module: /\/src\/lib\/places\/devices\.tsx$/ },
   { name: "Tokens", module: /\/src\/lib\/places\/tokens\.tsx$/ },
   { name: "Logs", module: /\/src\/lib\/places\/logs\.tsx$/ },
@@ -143,6 +151,8 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/places\/(recordings|logs|sync|old-versions|rooms)-open\.tsx$/,
   // The frame a module opens its own in (`node/open/v1`), which that press brings too.
   /\/src\/lib\/contributions\/node-open\.tsx$/,
+  // T3 Code's client on the river's stone, under keeper's bar (D-122).
+  /\/src\/components\/agents-inside\/stone-face\.tsx$/,
   // What opens a node that stands for something outside keeper, and its address in that frame.
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
   // In-app file workspace with docked conversation and rooms slots (stories 1.5 & 6.7, CV/AD-8, CV/AD-10).

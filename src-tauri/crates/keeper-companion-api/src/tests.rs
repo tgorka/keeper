@@ -28,9 +28,12 @@ fn every_operation_has_its_effect() {
         (WORKFLOW_ANSWER, Effect::Decide),
         (WORKFLOW_CANCEL, Effect::Decide),
         (WORKFLOW_START, Effect::Decide),
+        (OTHER_MACHINES, Effect::Decide),
         (SETTINGS, Effect::Secret),
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
+        (NEEDS, Effect::Secret),
+        (NEIGHBOURS, Effect::Secret),
     ];
     assert_eq!(OPERATIONS.len(), expected.len());
     for (id, effect) in expected {
@@ -75,9 +78,20 @@ fn the_atlas_list_is_the_five_marked_operations() {
             WORKFLOW_START,
         ]
     );
-    for id in [WINDOW, WINDOW_SIGN_IN, SETTINGS, CONNECT, DISCONNECT, KEEP] {
+    for id in [
+        WINDOW,
+        WINDOW_SIGN_IN,
+        NEEDS,
+        NEIGHBOURS,
+        SETTINGS,
+        OTHER_MACHINES,
+        CONNECT,
+        DISCONNECT,
+        KEEP,
+    ] {
         assert!(!DETACHED_ATLAS.contains(&id), "{id}");
     }
+    assert!(!NATIVE_ONLY.contains(&NEIGHBOURS));
     for id in DETACHED_ATLAS.iter().chain(NATIVE_ONLY) {
         assert!(OPERATIONS.iter().any(|spec| spec.id == *id), "{id}");
     }
@@ -96,6 +110,61 @@ fn a_projects_key_leaves_through_no_door() {
         }
     }
     assert_eq!(told, [THREADS, NEXT, SETTINGS]);
+}
+
+/// AA/AD-11: what the person's other machines are called is told to their windows
+/// alone: no operation a door reaches answers it.
+#[test]
+fn a_machines_name_leaves_through_no_door() {
+    let mut told = Vec::new();
+    for spec in OPERATIONS {
+        let answer = (spec.output)().to_value().to_string();
+        if answer.contains("LinkedMachineVm") || answer.contains("ThreadMachineVm") {
+            assert_eq!(spec.effect, Effect::Secret, "{}", spec.id);
+            told.push(spec.id);
+        }
+    }
+    assert_eq!(told, [THREADS, NEXT]);
+}
+
+/// Each way a machine gives no list has a sentence of its own that names it and
+/// guesses nothing.
+#[test]
+fn a_machine_that_gives_no_list_says_why() {
+    assert_eq!(machine_sentence(MachineState::Answers, "birch"), None);
+    let mut said = BTreeSet::new();
+    for state in [
+        MachineState::Silent,
+        MachineState::Expired,
+        MachineState::Refused,
+        MachineState::TooOld,
+    ] {
+        let sentence = machine_sentence(state, "birch").expect("a sentence");
+        assert!(sentence.contains("birch"), "{sentence}");
+        assert!(sentence.ends_with('.'), "{sentence}");
+        // The server cannot tell it from switched off, or moved.
+        assert!(!sentence.contains("asleep"), "{sentence}");
+        let nameless = machine_sentence(state, " ").expect("a sentence");
+        assert!(nameless.contains("inked machine"), "{nameless}");
+        assert!(said.insert(sentence));
+    }
+}
+
+/// That machines are left out is said where there are any, whatever the reason.
+#[test]
+fn a_list_without_the_other_machines_says_so() {
+    use OtherMachinesAccess::{Off, On, TakenBack, Unknown};
+    assert_eq!(others_sentence(Off, false, 0), None);
+    assert_eq!(others_sentence(On, false, 0), None);
+    let one = others_sentence(Off, false, 1).expect("one");
+    assert!(one.contains("1 other machine are"), "{one}");
+    let two = others_sentence(Off, false, 2).expect("two");
+    assert!(two.contains("2 other machines"), "{two}");
+    assert!(others_sentence(TakenBack, false, 0).is_some());
+    assert!(others_sentence(On, true, 0).is_some());
+    // Not "off": it may hold, and can be given back.
+    let unsure = others_sentence(Unknown, false, 0).expect("a sentence");
+    assert!(unsure.contains("could not check"), "{unsure}");
 }
 
 /// Every reason has its own wire spelling and one sentence, and serializes
@@ -146,6 +215,10 @@ fn a_status_without_a_provider_says_unavailable() {
 fn inputs_refuse_unknown_fields() {
     assert!(serde_json::from_value::<CompanionNoInput>(json!({"x": 1})).is_err());
     assert!(serde_json::from_value::<WindowInput>(json!({"url": "x"})).is_err());
+    assert!(serde_json::from_value::<NeighboursInput>(
+        json!({"environmentId": "e", "threadId": "t", "root": "/tmp"})
+    )
+    .is_err());
     let organize: OrganizeInput =
         serde_json::from_value(json!({"threadId": "t", "change": "snooze", "snoozedUntilMs": 5}))
             .expect("organize");
@@ -165,7 +238,33 @@ fn every_window_operation_is_native_only() {
         })
         .map(|spec| spec.id)
         .collect();
-    assert_eq!(addressed, NATIVE_ONLY);
+    assert_eq!(addressed, [WINDOW, WINDOW_SIGN_IN]);
+    assert!(addressed.iter().all(|id| NATIVE_ONLY.contains(id)));
+}
+
+/// A4-REQ-02: what keeper's notices are made of says who waits, not what is
+/// asked, and holds nothing an answer could be sent with; and it prints no title.
+#[test]
+fn a_need_says_that_something_is_asked_and_not_what() {
+    let need = CompanionNeedVm {
+        key: "k".to_owned(),
+        environment_id: "e".to_owned(),
+        thread_id: "t".to_owned(),
+        title: "SENTINEL".to_owned(),
+        needs: ThreadNeeds::Approval,
+    };
+    assert!(!format!("{need:?}").contains("SENTINEL"));
+    let value = serde_json::to_value(&need).expect("json");
+    let fields: BTreeSet<&str> = value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fields,
+        BTreeSet::from(["environmentId", "key", "needs", "threadId", "title"])
+    );
 }
 
 /// The window's answers print no code and nothing the person wrote.
@@ -184,6 +283,7 @@ fn a_windows_answers_print_nothing() {
     }
     let send = SendInput {
         thread_id: "t1".to_owned(),
+        environment_id: None,
         text: "SENTINEL-MESSAGE-BODY".to_owned(),
         command_id: "cmd-1".to_owned(),
         message_id: None,
@@ -211,4 +311,22 @@ fn a_windows_answers_print_nothing() {
         !transcript_printed.contains("SENTINEL-DICTATED-TEXT"),
         "{transcript_printed}"
     );
+    let node = NeighbourNodeVm {
+        server: "https://sync.example".to_owned(),
+        domain: "work".to_owned(),
+        node_id: "n1".to_owned(),
+        title: "SENTINEL-TITLE".to_owned(),
+        kind: NeighbourNodeKind::Changed,
+    };
+    let neighbours = CompanionNeighboursVm {
+        nodes: vec![node.clone()],
+        pulls: vec![NeighbourPullVm {
+            repository: "owner/repo".to_owned(),
+            number: 42,
+        }],
+        partial: false,
+    };
+    for printed in [format!("{node:?}"), format!("{neighbours:?}")] {
+        assert!(!printed.contains("SENTINEL-TITLE"), "{printed}");
+    }
 }

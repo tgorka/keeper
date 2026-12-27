@@ -90,28 +90,75 @@ pub(crate) fn check_start(note: &LinkedNote) -> Result<(), IpcError> {
         .map_err(|_| refused("This note is not on this Mac any more, so it cannot record."))
 }
 
-/// Session `session_id`, linked to `note`, has started: hold it, and tag the
-/// note. Best-effort — the recording is already running, and a note that
-/// could not be tagged is a log line.
-pub(crate) fn started(note: LinkedNote, session_id: String) {
+/// Session `session_id`, linked to `note`, starts: it is the one that records from here
+/// on, for every block that asks ([`recording_linked_note`]). Waits for nothing.
+pub(crate) fn hold(note: LinkedNote, session_id: String) {
+    *active() = Some(Active { note, session_id });
+}
+
+/// Tag the note of the held session `session_id` as recording; whether it is. Waits for a
+/// lock and for a disk. Best-effort — a note that could not be tagged is a log line, and
+/// the recording is unaffected. However late this comes, no tag outlives the session: one
+/// that is no longer held is untagged again.
+pub(crate) fn tag(note: &LinkedNote, session_id: &str) -> bool {
+    let vault = notes_vault::vault(&note.profile_id);
+    vault.is_some_and(|vault| tag_in(&vault, note, session_id, &device(), || {}))
+}
+
+/// [`tag`] once the vault is found. `slowly` runs while the note is written.
+fn tag_in(
+    vault: &Vault,
+    note: &LinkedNote,
+    session_id: &str,
+    device: &str,
+    slowly: impl FnOnce(),
+) -> bool {
     let _tagging = tagging();
-    if let Some(vault) = notes_vault::vault(&note.profile_id) {
-        let device = device();
-        match crate::notes_ipc::amend_block(&vault, &note.path, |text| {
-            Some(note_recording::with_recording_tags(text, &device))
-        }) {
-            Ok(_) => tracing::info!(
-                profile = %note.profile_id,
-                "note recording: the note is tagged as recording"
-            ),
-            Err(error) => tracing::warn!(
+    let is_held = || {
+        active()
+            .as_ref()
+            .is_some_and(|held| held.session_id == session_id)
+    };
+    if !is_held() {
+        return false;
+    }
+    let tagged = crate::notes_ipc::amend_block(vault, &note.path, |text| {
+        Some(note_recording::with_recording_tags(text, device))
+    });
+    slowly();
+    match tagged {
+        Ok(_) => tracing::info!(
+            profile = %note.profile_id,
+            "note recording: the note is tagged as recording"
+        ),
+        Err(error) => {
+            tracing::warn!(
                 %error,
                 profile = %note.profile_id,
                 "note recording: the note could not be tagged; the recording is unaffected"
-            ),
+            );
+            return false;
         }
     }
-    *active() = Some(Active { note, session_id });
+    let kept = is_held();
+    if !kept {
+        untag(vault, note, device);
+    }
+    kept
+}
+
+/// Take the tags of a recording away from `note`, under [`TAGGING`].
+fn untag(vault: &Vault, note: &LinkedNote, device: &str) {
+    match crate::notes_ipc::amend_block(vault, &note.path, |text| {
+        Some(note_recording::without_recording_tags(text, device))
+    }) {
+        Ok(_) | Err(NotesError::NotFound(_)) => {}
+        Err(error) => tracing::warn!(
+            %error,
+            profile = %note.profile_id,
+            "note recording: the note's recording tags could not be removed; the sweep will try again"
+        ),
+    }
 }
 
 /// What finishing a session did about its note.
@@ -192,16 +239,7 @@ fn finish_in(vault: &Vault, note: &LinkedNote, session_id: &str, device: &str) -
         let _tagging = tagging();
         let recording_here = active().as_ref().is_some_and(|held| held.note == *note);
         if !recording_here {
-            match crate::notes_ipc::amend_block(vault, &note.path, |text| {
-                Some(note_recording::without_recording_tags(text, device))
-            }) {
-                Ok(_) | Err(NotesError::NotFound(_)) => {}
-                Err(error) => tracing::warn!(
-                    %error,
-                    profile = %note.profile_id,
-                    "note recording: the note's recording tags could not be removed; the sweep will try again"
-                ),
-            }
+            untag(vault, note, device);
         }
     }
     let disk = notes_vault::read_note(vault, &note.path).ok();
@@ -560,6 +598,39 @@ mod tests {
             notes_vault::read_note(&vault, NOTE).expect("note"),
             "---\ntitle: Standup\n---\nOnly words.\n"
         );
+    }
+
+    /// A block that asks knows its session from the start on, however slow its note is; and
+    /// no tag outlives the session, whichever of the two comes later.
+    #[test]
+    fn a_note_is_linked_before_it_is_tagged_and_untagged_whatever_comes_last() {
+        let vault = vault("slow");
+        let body = "---\ntitle: Standup\n---\nAgenda.\n";
+        std::fs::write(vault.root.join(NOTE), body).expect("note");
+        let text = || notes_vault::read_note(&vault, NOTE).expect("note");
+        let tag = |slowly: &dyn Fn()| tag_in(&vault, &link(&vault), ID, DEVICE, slowly);
+        assert!(!tag(&|| {}), "nothing records");
+        assert_eq!(text(), body);
+
+        hold(link(&vault), ID.to_owned());
+        let asked = || recording_linked_note().map(|note| note.session_id);
+        assert_eq!(asked().as_deref(), Some(ID), "before the note is touched");
+        assert!(tag(&|| {}));
+        assert_eq!(text(), recording_note("Agenda.\n"));
+
+        // The session ends while its note is still written: its end waits for that no
+        // longer than for the word that it is over.
+        assert!(!tag(&|| release(ID)));
+        assert_eq!(text(), body);
+        assert_eq!(asked(), None);
+
+        // A note that cannot be written says so, and nothing else happens.
+        hold(link(&vault), ID.to_owned());
+        std::fs::remove_file(vault.root.join(NOTE)).expect("gone");
+        assert!(!tag(&|| {}));
+        assert!(!vault.root.join(NOTE).exists());
+        assert_eq!(asked().as_deref(), Some(ID));
+        release(ID);
     }
 
     #[test]

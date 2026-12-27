@@ -364,6 +364,21 @@ describe("AccountSection's settings line (Epic 84, UX-DR118)", () => {
     }
   });
 
+  it("claims no sync on a device that knows no agents server, where nothing can come", () => {
+    accountStore.getState().setVm(accountVm({ needsServer: true, sentence: "Signed in. …" }));
+    render(<AccountSection open />);
+    expect(screen.getByText("Signed in. …")).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(SYNCED))).not.toBeInTheDocument();
+    expect(
+      accountSyncLine(
+        accountVm({
+          needsServer: true,
+          offers: { providers: [], matrix: [matrixOffer({ key: "m" })] },
+        }),
+      ),
+    ).toBe("On your other devices: 1 Matrix account.");
+  });
+
   it("counts what the other devices use, leaving out zeros and saying one as one", () => {
     const offers = (providers: number, matrix: number) =>
       accountVm({

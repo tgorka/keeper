@@ -328,7 +328,10 @@ impl crate::Core {
             _ = self.bound(crate::bound::BIND_WAIT) => {}
             _ = quit.wait_for(|quit| *quit) => return,
         }
-        let store = self.state.and_then(crate::StateSlot::get);
+        let store = self
+            .state
+            .as_ref()
+            .and_then(crate::desktop::StateHandle::get);
         let (Some(store), Some(hq)) = (store, shell.hq()) else {
             return;
         };

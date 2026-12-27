@@ -123,6 +123,7 @@ fn report(server_url: Option<&str>) -> AttachReport {
         }],
         vaults: vec!["main".to_owned()],
         server_url: server_url.map(str::to_owned),
+        ..AttachReport::default()
     }
 }
 
@@ -224,6 +225,10 @@ async fn decide_on_the_pair_is_local_and_not_found_on_the_wire() {
             "wire.proposals",
             "wire.proposal_decide",
             "a2ui.action_emit",
+            "a2ui.state_check",
+            "a2ui.surface_restore",
+            "a2ui.kept_list",
+            "a2ui.kept_remove",
         ] {
             let refused = wire.call(op, json!({}), door(d)).await.unwrap_err();
             assert_eq!(refused, unknown, "{op} over {d:?}");

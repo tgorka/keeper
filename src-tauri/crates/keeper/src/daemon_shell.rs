@@ -10,21 +10,19 @@ use keeper_core_adapter::notes::NotesVaults;
 use keeper_files::Files;
 use keeper_hq_client::Hq;
 
+/// What closing this window would cut or lose, for keeperd's close check and this process's own.
+/// Asked off the windows' thread; it waits for nothing that works.
 pub(crate) fn window_facts(app: &tauri::AppHandle) -> keeper_daemon::shell::WindowFacts {
     use tauri::Manager as _;
-    close_facts(app.webview_windows().keys().map(String::as_str))
-}
-
-pub(crate) fn close_facts<'a>(
-    labels: impl Iterator<Item = &'a str>,
-) -> keeper_daemon::shell::WindowFacts {
-    let edits = crate::close_work::totals(labels);
+    let state = app.try_state::<crate::ipc::AppState>();
+    let windows = app.webview_windows();
+    let unsaved = crate::close_work::totals(windows.keys().map(String::as_str));
     keeper_daemon::shell::WindowFacts {
-        recording: Some(crate::close_work::RECORDINGS.count() != 0),
+        recording: state.and_then(|state| crate::ipc::recording_under_way(&state.recording_run)),
+        unsaved_files: unsaved.map(|held| held.files),
+        unsaved_drafts: unsaved.map(|held| held.drafts),
         transcription: Some(crate::transcribe_ipc::requested()),
-        unsaved_files: edits.map(|(files, _)| files),
-        unsaved_drafts: edits.map(|(_, drafts)| drafts),
-        waiting_uploads: u32::try_from(crate::close_work::UPLOADS.count()).ok(),
+        uploads: Some(crate::files_organise_ipc::uploads_here()),
     }
 }
 

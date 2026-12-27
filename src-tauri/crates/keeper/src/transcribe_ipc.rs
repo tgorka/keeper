@@ -2479,15 +2479,14 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn safe_to_close_only_blocks_on_requested_transcription() {
-        let facts = || crate::daemon_shell::close_facts(std::iter::empty()).transcription;
         let mut job = replace_job(Path::new("call.mov"), false);
         lock(&JOBS.cancels).insert(job.id.clone(), job.queued());
-        assert_eq!(facts(), Some(false));
+        assert!(!requested());
         job.channel = Some(Channel::new(|_| Ok(())));
         lock(&JOBS.cancels).insert(job.id.clone(), job.queued());
-        assert_eq!(facts(), Some(true));
+        assert!(requested());
         lock(&JOBS.cancels).remove(&job.id);
-        assert_eq!(facts(), Some(false));
+        assert!(!requested());
     }
 
     fn replace_job(target: &Path, cancelled: bool) -> Job {

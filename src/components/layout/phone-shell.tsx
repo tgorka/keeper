@@ -115,8 +115,10 @@ import { accountStatusStore, useShellOffline } from "@/lib/stores/account-status
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { detailStore, useDetailStore } from "@/lib/stores/detail-ui";
 import { useHiddenViews } from "@/lib/stores/home";
-import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
+import { pageOverMap as isOverMap, keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
+import { setMapBarSlot } from "@/lib/stores/map-bar";
+import { usePlatformStore } from "@/lib/stores/platform";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import { searchSurfaceStore, useSearchSurfaceStore } from "@/lib/stores/search-surface";
@@ -292,14 +294,25 @@ function StackLevel({
 /** What the split tablet's room pane says before a room is chosen (UX-DR146). */
 export const TABLET_NO_ROOM_SENTENCE = "Choose a conversation from the list.";
 
+/** What stands under a header ends where the system's own begins: a home indicator, a taskbar, a notch at the side. */
+const OFF_THE_BARS = "pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]";
+
 /** The room levels' box on a split tablet: right of the Inbox column. */
 const ROOM_PANE_SPLIT = "absolute inset-y-0 right-0 left-[var(--tablet-list)] z-10";
+
+const buttonsOf = (map: Element) => [
+  ...map.querySelectorAll<HTMLElement>("button:not([disabled])"),
+];
+
+/** The page takes the focus once it is read; until then the keys are heard here, not by nobody. */
+const focused = (box: HTMLElement | null) => box?.focus({ preventScroll: true });
 
 export function PhoneShell() {
   const selectedRoom = useRoomsStore((s) => s.selected);
   const detailOpen = useDetailStore((s) => s.open);
   const toggleDetail = useDetailStore((s) => s.toggleDetail);
   const reducedMotion = useReducedMotion();
+  const tablet = usePlatformStore((s) => s.tablet);
 
   // Keyboard avoidance (Story 13.5, UX-DR25): only the phone tier drives the
   // `--kb-inset` var — the visualViewport listener never runs on desktop/tablet,
@@ -340,14 +353,19 @@ export function PhoneShell() {
     setPushedSurface(null);
   }
   const surfaceOpen = selected === null && surface !== null;
-  const pushedLevelOpen = surfaceOpen && pushedSurface !== null && pushedSurface === surface;
+  // A page opened from a tablet's map lies over it, and the map stays as it was left.
+  const overMap = useKeeperbook(isOverMap);
+  const pageOverMap = overMap && surface === "river";
+  const pushed: PhoneSurface | null = pageOverMap ? "keeperbook" : pushedSurface;
+  const pushedLevelOpen =
+    surfaceOpen && (pageOverMap || (pushedSurface !== null && pushedSurface === surface));
   // What level 2 draws, held across its exit for the same reason level 1
   // holds `shownSurface` below.
-  const lastPushedRef = useRef(pushedSurface);
-  if (pushedSurface !== null) {
-    lastPushedRef.current = pushedSurface;
+  const lastPushedRef = useRef(pushed);
+  if (pushed !== null) {
+    lastPushedRef.current = pushed;
   }
-  const shownPushed = pushedSurface ?? lastPushedRef.current;
+  const shownPushed = pushed ?? lastPushedRef.current;
   // What the view level draws, held across its exit: `surface` goes null the
   // moment the view leaves, but the level stays mounted until its slide ends
   // (presence), and it must keep drawing the surface that is leaving — not
@@ -379,6 +397,12 @@ export function PhoneShell() {
   // back pops it first. It has the whole level: a swipe zone at its edge would take the pen's strokes
   // there (KB/AD-8). Keeperbook draws its own bar, over the shelf too.
   const keeperbookPageOpen = useKeeperbook((s) => s.page !== null) && surface === "keeperbook";
+
+  // Whoever leaves the map leaves the page that lies over it: it is not there when they come back another way.
+  const leftOverMap = overMap && (surface !== "river" || selected !== null);
+  useEffect(() => {
+    if (leftOverMap) keeperbookStore.getState().closePage();
+  }, [leftOverMap]);
 
   // One visible level, derived purely from existing state:
   //   selected -> Room (1) or, with Detail open, Detail (2);
@@ -423,6 +447,10 @@ export function PhoneShell() {
       roomsStore.getState().selectRoom(null);
       return;
     }
+    if (pageOverMap) {
+      keeperbookStore.getState().back();
+      return;
+    }
     if (pushedLevelOpen) {
       setPushedSurface(null);
       return;
@@ -460,6 +488,8 @@ export function PhoneShell() {
   const lastFocusedRef = useRef(new Map<number, HTMLElement>());
   // The element that pushed each level, restored on the matching pop.
   const pushersRef = useRef(new Map<number, HTMLElement | null>());
+  // Where on the map the pusher stood: under a page its row can be renamed or deleted meanwhile.
+  const onMapRef = useRef<{ map: Element; at: number } | null>(null);
   const prevLevelRef = useRef(level);
 
   useEffect(() => {
@@ -472,7 +502,11 @@ export function PhoneShell() {
       // Push: remember the pusher (the element focused on the level we left)
       // and move focus to the new level's back button — the room levels' or
       // the view levels', whichever occupies it this render.
-      pushersRef.current.set(level, lastFocusedRef.current.get(prev) ?? null);
+      const from = lastFocusedRef.current.get(prev) ?? null;
+      pushersRef.current.set(level, from);
+      const map = from?.closest(".journey-view") ?? null;
+      onMapRef.current =
+        from === null || map === null ? null : { map, at: buttonsOf(map).indexOf(from) };
       const backRef =
         level === 2
           ? roomLevels
@@ -501,7 +535,12 @@ export function PhoneShell() {
     if (pusher?.isConnected) {
       pusher.focus({ preventScroll: true });
     } else if (level === 1) {
-      (roomLevels ? back1Ref : surfaceBack1Ref).current?.focus({ preventScroll: true });
+      const stood = onMapRef.current;
+      const near = stood?.map.isConnected ? buttonsOf(stood.map) : [];
+      (
+        near[Math.min(Math.max(stood?.at ?? 0, 0), near.length - 1)] ??
+        (roomLevels ? back1Ref : surfaceBack1Ref).current
+      )?.focus({ preventScroll: true });
     }
     // `roomLevels` is a fact about the same render as `level`; a selection
     // change at an unchanged level returns at the guard above.
@@ -966,7 +1005,7 @@ export function PhoneShell() {
     <div
       ref={containerRef}
       onKeyDown={onKeyDown}
-      className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden [--tablet-list:min(24rem,42%)]"
+      className="relative flex min-h-0 min-w-0 flex-1 overflow-clip [--tablet-list:min(24rem,42%)]"
     >
       {/* Level 0 — always mounted so the Inbox scroll position survives pushes.
           On a split tablet it is the left column, beside the room levels. */}
@@ -999,7 +1038,7 @@ export function PhoneShell() {
         {/* Under the header, which already clears the status bar; the shell
             above the stack has no safe-area padding of its own. */}
         <VerifyBanner />
-        <div className="flex min-h-0 min-w-0 flex-1">
+        <div className={cn("flex min-h-0 min-w-0 flex-1", OFF_THE_BARS)}>
           {homeIsRoot ? <VIEWS.home /> : <ChatListPane />}
         </div>
       </StackLevel>
@@ -1043,7 +1082,7 @@ export function PhoneShell() {
       >
         {level === 2 && edgeSwipeZone}
         <PhoneHeader level={2} onBack={onBack} backRef={back2Ref} />
-        <div className="flex min-h-0 min-w-0 flex-1">
+        <div className={cn("flex min-h-0 min-w-0 flex-1", OFF_THE_BARS)}>
           <DetailPanel />
         </div>
       </StackLevel>
@@ -1059,7 +1098,7 @@ export function PhoneShell() {
       <StackLevel
         levelIndex={1}
         open={surfaceOpen}
-        covered={level > 1}
+        covered={level > 1 && !pageOverMap}
         inert={level !== 1}
         reducedMotion={reducedMotion}
         dragX={dragXFor(1)}
@@ -1080,9 +1119,19 @@ export function PhoneShell() {
                 backTitle={settingsCategoryOpen ? SETTINGS_BACK_LABEL : rootTitle}
                 onBack={onBack}
                 backRef={surfaceBack1Ref}
-              />
+              >
+                {tablet && shownSurface === "river" && (
+                  <div ref={setMapBarSlot} className="ml-auto flex shrink-0" />
+                )}
+              </PhoneBackBar>
             )}
-            <div className="flex min-h-0 min-w-0 flex-1">
+            <div
+              className={cn(
+                "flex min-h-0 min-w-0 flex-1",
+                // Keeperbook's paper goes on under them; it keeps its own things off.
+                shownSurface !== "keeperbook" && OFF_THE_BARS,
+              )}
+            >
               {shownSurface === "settings" ? (
                 <SettingsPane
                   owner={{
@@ -1102,11 +1151,12 @@ export function PhoneShell() {
               ) : shownSurface === "keeperbook" ? (
                 <VIEWS.keeperbook />
               ) : shownSurface === "river" ? (
-                // Its stones and the Inspector end at its foot, where the home indicator lies.
                 <div
                   className={cn(
-                    "flex min-h-0 min-w-0 flex-1 pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]",
+                    "flex min-h-0 min-w-0 flex-1",
                     wideMap && "pt-[var(--safe-top)]",
+                    // Under a page nothing of it is drawn: the frames are the ink's.
+                    pageOverMap && "invisible",
                   )}
                 >
                   <VIEWS.journey />
@@ -1125,17 +1175,22 @@ export function PhoneShell() {
         open={pushedLevelOpen}
         covered={false}
         inert={level !== 2}
-        reducedMotion={reducedMotion}
+        // No slide for paper: Android draws the wet ink where the paper is on the screen, which has to be so at once.
+        reducedMotion={reducedMotion || shownPushed === "keeperbook"}
         dragX={dragXFor(2)}
         coveredProgress={null}
         onFocusCapture={captureFocusFor(2)}
         className="absolute inset-0 z-20"
       >
-        {level === 2 && edgeSwipeZone}
+        {level === 2 && !pageOverMap && edgeSwipeZone}
         {/* Held across the exit exactly as level 1 holds `shownSurface`: the
             level keeps drawing the pane that is leaving. */}
         {shownPushed === "notes" ? (
           <NotesPhoneNote onBack={onBack} backRef={surfaceBack2Ref} />
+        ) : shownPushed === "keeperbook" ? (
+          <div ref={focused} tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 outline-none">
+            <VIEWS.keeperbook />
+          </div>
         ) : null}
       </StackLevel>
       {/* The always-mounted leading nav drawer (Story 13.3); a portalled Sheet,

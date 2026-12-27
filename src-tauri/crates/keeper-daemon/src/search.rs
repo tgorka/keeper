@@ -219,7 +219,13 @@ impl Search {
         if domains.is_empty() {
             return (logs, removed);
         }
-        let indexes = Arc::new(Indexes::open(domains));
+        // Where the data is protected a refusal may mean another key: nothing is
+        // made anew then unless a person says so.
+        let unreadable = match keeper_keyed::is_protected() {
+            true => keeper_search::Unreadable::Stays,
+            false => keeper_search::Unreadable::default(),
+        };
+        let indexes = Arc::new(Indexes::open_as(domains, unreadable));
         let mut held = lock(&self.held);
         // Stopped, or bound again, while it opened: it never begins.
         if held.wants(binding) {
@@ -351,6 +357,11 @@ impl SearchIndex for Search {
     fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking> {
         let indexes = lock(&self.held).indexes.clone()?;
         indexes.rank(server, domain, question)
+    }
+
+    fn problem(&self, server: &str, domain: &str) -> Option<String> {
+        let indexes = lock(&self.held).indexes.clone()?;
+        indexes.problem(server, domain)
     }
 }
 

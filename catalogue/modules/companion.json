@@ -172,6 +172,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "take keeper's credential from the companion server on this device",
@@ -352,6 +353,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "give keeper's and the companion window's credentials back",
@@ -585,9 +587,249 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "which projects' conversations are kept, and in which drive",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "needs"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.needs",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.needs`' input: answer once what waits is not what `seen` names.",
+        "properties": {
+          "seen": {
+            "default": null,
+            "description": "The last answer's `seen`; without it the answer comes at once.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "NeedsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "CompanionNeedVm": {
+            "description": "One request of an agent's that waits for the person, in keeper's own\nprocess only. It says that something is asked, never what: the companion\nis where the person reads and answers it.",
+            "properties": {
+              "environmentId": {
+                "description": "The environment that holds the conversation: this device's own.",
+                "type": "string"
+              },
+              "key": {
+                "description": "This request of this conversation in this environment, and no other:\na digest, from which none of the three can be read.",
+                "type": "string"
+              },
+              "needs": {
+                "$ref": "#/$defs/ThreadNeeds"
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "title": {
+                "description": "The conversation's title. It has passed the redactor.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "environmentId",
+              "threadId",
+              "title",
+              "needs"
+            ],
+            "type": "object"
+          },
+          "ThreadNeeds": {
+            "description": "What a conversation waiting for the person asks for.",
+            "enum": [
+              "question",
+              "approval"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.needs`' answer.",
+        "properties": {
+          "live": {
+            "description": "Whether keeper follows the server now. Without it `needs` is what\nwaited when it was last heard, and may have been answered since.",
+            "type": "boolean"
+          },
+          "needs": {
+            "items": {
+              "$ref": "#/$defs/CompanionNeedVm"
+            },
+            "type": "array"
+          },
+          "seen": {
+            "description": "Names this answer: `companion.needs` waits until another one is due.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seen",
+          "live",
+          "needs"
+        ],
+        "title": "CompanionNeedsVm",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "which conversations wait for the person now, or a long poll for a change, for the notices keeper's own native code shows; never what is asked",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "neighbours"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.neighbours",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.neighbours`'s input (Story 3.3): names one local conversation by\nenvironment and thread id alone. Never takes a path, URL, query or prose.",
+        "properties": {
+          "environmentId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "environmentId",
+          "threadId"
+        ],
+        "title": "NeighboursInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "NeighbourNodeKind": {
+            "description": "Which kind of neighbour node [`NeighbourNodeVm`] represents.",
+            "enum": [
+              "changed",
+              "note",
+              "person"
+            ],
+            "type": "string"
+          },
+          "NeighbourNodeVm": {
+            "description": "One existing, readable graph node linked to a conversation on this device.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/NeighbourNodeKind"
+              },
+              "nodeId": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain",
+              "nodeId",
+              "title",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "NeighbourPullVm": {
+            "description": "One validated GitHub pull request explicitly associated with a conversation.",
+            "properties": {
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "repository": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository",
+              "number"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.neighbours`'s answer (Story 3.3): resolved in memory for the main\nkeeper window alone; never persisted to any graph or synced table.",
+        "properties": {
+          "nodes": {
+            "items": {
+              "$ref": "#/$defs/NeighbourNodeVm"
+            },
+            "type": "array"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "pulls": {
+            "items": {
+              "$ref": "#/$defs/NeighbourPullVm"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "nodes",
+          "pulls",
+          "partial"
+        ],
+        "title": "CompanionNeighboursVm",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "files, pull requests, notes and people linked to one conversation on this device, resolved in memory for keeper's main window alone",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -631,6 +873,14 @@
               "null"
             ]
           },
+          "machines": {
+            "default": null,
+            "description": "As [`ThreadsInput::machines`].",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "revision": {
             "format": "uint64",
             "minimum": 0,
@@ -657,6 +907,119 @@
       "kind": "query",
       "output": {
         "$defs": {
+          "LinkedMachineVm": {
+            "description": "A machine the person linked in the companion.",
+            "properties": {
+              "complete": {
+                "description": "Whether its rows are all it has: keeper stops at a limit.",
+                "type": "boolean"
+              },
+              "environmentId": {
+                "type": "string"
+              },
+              "heardAtMs": {
+                "description": "When it gave its list last; `null` before the first.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "label": {
+                "type": "string"
+              },
+              "sentence": {
+                "description": "Why it gives no list, and what to do; `null` while it answers.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/MachineState"
+              }
+            },
+            "required": [
+              "environmentId",
+              "label",
+              "state",
+              "complete"
+            ],
+            "type": "object"
+          },
+          "MachineState": {
+            "description": "How a linked machine stands.",
+            "oneOf": [
+              {
+                "enum": [
+                  "answers"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "silent",
+                "description": "It does not answer: nobody can tell asleep from switched off.",
+                "type": "string"
+              },
+              {
+                "const": "expired",
+                "description": "The link to it has run out.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "It does not take the link any more.",
+                "type": "string"
+              },
+              {
+                "const": "too_old",
+                "description": "It answers, and gives no list.",
+                "type": "string"
+              }
+            ]
+          },
+          "OtherMachinesAccess": {
+            "description": "Whether the conversations of the other machines are shown.",
+            "oneOf": [
+              {
+                "enum": [
+                  "off",
+                  "on"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "taken_back",
+                "description": "The person took keeper's access to them back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
+                "type": "string"
+              }
+            ]
+          },
+          "OtherMachinesVm": {
+            "description": "The list of the other machines as a whole: what the person switched, and\nwhat is left out.",
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/OtherMachinesAccess"
+              },
+              "sentence": {
+                "description": "That other machines are left out, and why; `null` where none is.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "access"
+            ],
+            "type": "object"
+          },
           "ShelfCountsVm": {
             "description": "How many conversations each shelf holds.",
             "properties": {
@@ -696,6 +1059,38 @@
             "required": [
               "id",
               "name"
+            ],
+            "type": "object"
+          },
+          "ThreadMachineVm": {
+            "description": "Which machine a conversation is on.",
+            "properties": {
+              "environmentId": {
+                "description": "Its companion server's environment id. Two machines may hold a conversation\nof the same id: compare both.",
+                "type": "string"
+              },
+              "here": {
+                "description": "This device: only its conversations may be changed.",
+                "type": "boolean"
+              },
+              "label": {
+                "description": "What the companion calls it; empty for this device.",
+                "type": "string"
+              },
+              "oldMs": {
+                "description": "When this row is from, once its machine does not answer for it; `null`\nwhile it does. A row with a time says how it was, not how it is.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "environmentId",
+              "label",
+              "here"
             ],
             "type": "object"
           },
@@ -768,6 +1163,9 @@
               "id": {
                 "type": "string"
               },
+              "machine": {
+                "$ref": "#/$defs/ThreadMachineVm"
+              },
               "model": {
                 "description": "The model the conversation runs on, as the server names it.",
                 "type": [
@@ -784,7 +1182,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "What a conversation waiting for the person asks for; `null` otherwise."
+                "description": "What a conversation waiting for the person asks for; `null` otherwise, and\nwhere the server says only that it waits."
               },
               "pinOrderKey": {
                 "description": "The companion's own sort key among pinned conversations; `null` when\nunpinned or omitted by the companion.",
@@ -845,6 +1243,7 @@
             },
             "required": [
               "id",
+              "machine",
               "title",
               "project",
               "state",
@@ -879,7 +1278,15 @@
             "type": "integer"
           },
           "counts": {
-            "$ref": "#/$defs/ShelfCountsVm"
+            "$ref": "#/$defs/ShelfCountsVm",
+            "description": "`active` counts the rows of linked machines where they were asked for;\nthe other two are this device's alone."
+          },
+          "drivesRevision": {
+            "default": 0,
+            "description": "Monotonic revision of local drive bindings, held domains, and file\nvisibility observed by this daemon. Rises only on drive/domain/file\nvisibility changes, never on ordinary conversation churn.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "environmentId": {
             "description": "The companion server's environment id: lets keeper tell a saved\nconversation of this machine's T3 from another machine's even when this\nshelf is empty.",
@@ -892,12 +1299,22 @@
             "description": "Whether the index follows the server live, or shows what it last saw.",
             "type": "boolean"
           },
+          "machines": {
+            "description": "The linked machines whose rows were asked for, by name.",
+            "items": {
+              "$ref": "#/$defs/LinkedMachineVm"
+            },
+            "type": "array"
+          },
           "nextCursor": {
             "description": "The cursor of the next page; `null` on the last.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "others": {
+            "$ref": "#/$defs/OtherMachinesVm"
           },
           "revision": {
             "description": "The index's revision this page was read at.",
@@ -916,6 +1333,8 @@
           "revision",
           "counts",
           "rows",
+          "machines",
+          "others",
           "asOfMs",
           "live"
         ],
@@ -923,6 +1342,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "a shelf's first page once the index's revision passes the one given",
@@ -976,6 +1396,14 @@
           "change": {
             "$ref": "#/$defs/OrganizeChange"
           },
+          "environmentId": {
+            "default": null,
+            "description": "The environment that holds the conversation: another than this device's\nown is refused ([`OTHER_MACHINE`]); without it this device's is meant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "snoozedUntilMs": {
             "default": null,
             "description": "Until when a snooze lasts; only with `snooze`.",
@@ -1027,9 +1455,95 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "settle, unsettle, archive, unarchive, pin, unpin, snooze or unsnooze one conversation",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "other-machines"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.other_machines",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.other_machines`' input: what the person switched.",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "title": "OtherMachinesInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "OtherMachinesAccess": {
+            "description": "Whether the conversations of the other machines are shown.",
+            "oneOf": [
+              {
+                "enum": [
+                  "off",
+                  "on"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "taken_back",
+                "description": "The person took keeper's access to them back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "The list of the other machines as a whole: what the person switched, and\nwhat is left out.",
+        "properties": {
+          "access": {
+            "$ref": "#/$defs/OtherMachinesAccess"
+          },
+          "sentence": {
+            "description": "That other machines are left out, and why; `null` where none is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "access"
+        ],
+        "title": "OtherMachinesVm",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "show the conversations of the machines linked in the companion, or show them no more: takes a second credential of the companion server on this device, for reading alone, or gives it back",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -1053,6 +1567,14 @@
         "additionalProperties": false,
         "description": "`companion.save`'s input.",
         "properties": {
+          "environmentId": {
+            "default": null,
+            "description": "The environment that holds the conversation: another than this device's\nown is refused ([`OTHER_MACHINE`]); without it this device's is meant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "threadId": {
             "type": "string"
           }
@@ -1081,6 +1603,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "write one conversation to its session now",
@@ -1110,6 +1633,14 @@
           "commandId": {
             "description": "Idempotency id for this send (UUID); retries reuse the same value.",
             "type": "string"
+          },
+          "environmentId": {
+            "default": null,
+            "description": "The environment that holds the conversation: another than this device's\nown is refused ([`OTHER_MACHINE`]); without it this device's is meant.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "messageId": {
             "default": null,
@@ -1161,6 +1692,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "send one user message to a conversation with an idempotent command id, for keeper's own windows alone",
@@ -1492,6 +2024,47 @@
               }
             ]
           },
+          "OtherMachinesAccess": {
+            "description": "Whether the conversations of the other machines are shown.",
+            "oneOf": [
+              {
+                "enum": [
+                  "off",
+                  "on"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "taken_back",
+                "description": "The person took keeper's access to them back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
+                "type": "string"
+              }
+            ]
+          },
+          "OtherMachinesVm": {
+            "description": "The list of the other machines as a whole: what the person switched, and\nwhat is left out.",
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/OtherMachinesAccess"
+              },
+              "sentence": {
+                "description": "That other machines are left out, and why; `null` where none is.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "access"
+            ],
+            "type": "object"
+          },
           "ThreadProjectVm": {
             "description": "The project a conversation belongs to.",
             "properties": {
@@ -1547,6 +2120,10 @@
             },
             "type": "array"
           },
+          "otherMachines": {
+            "$ref": "#/$defs/OtherMachinesVm",
+            "description": "Whether the other machines' conversations are shown."
+          },
           "projects": {
             "description": "The projects the server lists, by title.",
             "items": {
@@ -1571,6 +2148,7 @@
         },
         "required": [
           "status",
+          "otherMachines",
           "projects",
           "choices",
           "drives"
@@ -1579,6 +2157,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "what Settings shows of the companion: the server found, its projects, what is kept and where, and the drives with their readers",
@@ -1655,6 +2234,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "whether the companion server's local speech transcriber on this device is ready, for keeper's own windows alone",
@@ -1835,6 +2415,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "whether the companion is on, found, its version, connected, and history's state, with a reason in words; never a title, a count or a project",
@@ -1869,6 +2450,14 @@
               "null"
             ]
           },
+          "environmentId": {
+            "default": null,
+            "description": "The environment that holds the conversation: another than this device's\nown is refused ([`OTHER_MACHINE`]); without it this device's is meant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "threadId": {
             "type": "string"
           }
@@ -1898,6 +2487,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "stop the active run of one conversation, for keeper's own windows alone",
@@ -1953,6 +2543,14 @@
               "null"
             ]
           },
+          "machines": {
+            "default": null,
+            "description": "Also the active conversations of linked machines, among this device's.\nWho does not ask for them gets this device's alone.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "shelf": {
             "$ref": "#/$defs/Shelf"
           }
@@ -1973,6 +2571,119 @@
       "kind": "query",
       "output": {
         "$defs": {
+          "LinkedMachineVm": {
+            "description": "A machine the person linked in the companion.",
+            "properties": {
+              "complete": {
+                "description": "Whether its rows are all it has: keeper stops at a limit.",
+                "type": "boolean"
+              },
+              "environmentId": {
+                "type": "string"
+              },
+              "heardAtMs": {
+                "description": "When it gave its list last; `null` before the first.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "label": {
+                "type": "string"
+              },
+              "sentence": {
+                "description": "Why it gives no list, and what to do; `null` while it answers.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/MachineState"
+              }
+            },
+            "required": [
+              "environmentId",
+              "label",
+              "state",
+              "complete"
+            ],
+            "type": "object"
+          },
+          "MachineState": {
+            "description": "How a linked machine stands.",
+            "oneOf": [
+              {
+                "enum": [
+                  "answers"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "silent",
+                "description": "It does not answer: nobody can tell asleep from switched off.",
+                "type": "string"
+              },
+              {
+                "const": "expired",
+                "description": "The link to it has run out.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "It does not take the link any more.",
+                "type": "string"
+              },
+              {
+                "const": "too_old",
+                "description": "It answers, and gives no list.",
+                "type": "string"
+              }
+            ]
+          },
+          "OtherMachinesAccess": {
+            "description": "Whether the conversations of the other machines are shown.",
+            "oneOf": [
+              {
+                "enum": [
+                  "off",
+                  "on"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "taken_back",
+                "description": "The person took keeper's access to them back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
+                "type": "string"
+              }
+            ]
+          },
+          "OtherMachinesVm": {
+            "description": "The list of the other machines as a whole: what the person switched, and\nwhat is left out.",
+            "properties": {
+              "access": {
+                "$ref": "#/$defs/OtherMachinesAccess"
+              },
+              "sentence": {
+                "description": "That other machines are left out, and why; `null` where none is.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "access"
+            ],
+            "type": "object"
+          },
           "ShelfCountsVm": {
             "description": "How many conversations each shelf holds.",
             "properties": {
@@ -2012,6 +2723,38 @@
             "required": [
               "id",
               "name"
+            ],
+            "type": "object"
+          },
+          "ThreadMachineVm": {
+            "description": "Which machine a conversation is on.",
+            "properties": {
+              "environmentId": {
+                "description": "Its companion server's environment id. Two machines may hold a conversation\nof the same id: compare both.",
+                "type": "string"
+              },
+              "here": {
+                "description": "This device: only its conversations may be changed.",
+                "type": "boolean"
+              },
+              "label": {
+                "description": "What the companion calls it; empty for this device.",
+                "type": "string"
+              },
+              "oldMs": {
+                "description": "When this row is from, once its machine does not answer for it; `null`\nwhile it does. A row with a time says how it was, not how it is.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "environmentId",
+              "label",
+              "here"
             ],
             "type": "object"
           },
@@ -2084,6 +2827,9 @@
               "id": {
                 "type": "string"
               },
+              "machine": {
+                "$ref": "#/$defs/ThreadMachineVm"
+              },
               "model": {
                 "description": "The model the conversation runs on, as the server names it.",
                 "type": [
@@ -2100,7 +2846,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "What a conversation waiting for the person asks for; `null` otherwise."
+                "description": "What a conversation waiting for the person asks for; `null` otherwise, and\nwhere the server says only that it waits."
               },
               "pinOrderKey": {
                 "description": "The companion's own sort key among pinned conversations; `null` when\nunpinned or omitted by the companion.",
@@ -2161,6 +2907,7 @@
             },
             "required": [
               "id",
+              "machine",
               "title",
               "project",
               "state",
@@ -2195,7 +2942,15 @@
             "type": "integer"
           },
           "counts": {
-            "$ref": "#/$defs/ShelfCountsVm"
+            "$ref": "#/$defs/ShelfCountsVm",
+            "description": "`active` counts the rows of linked machines where they were asked for;\nthe other two are this device's alone."
+          },
+          "drivesRevision": {
+            "default": 0,
+            "description": "Monotonic revision of local drive bindings, held domains, and file\nvisibility observed by this daemon. Rises only on drive/domain/file\nvisibility changes, never on ordinary conversation churn.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "environmentId": {
             "description": "The companion server's environment id: lets keeper tell a saved\nconversation of this machine's T3 from another machine's even when this\nshelf is empty.",
@@ -2208,12 +2963,22 @@
             "description": "Whether the index follows the server live, or shows what it last saw.",
             "type": "boolean"
           },
+          "machines": {
+            "description": "The linked machines whose rows were asked for, by name.",
+            "items": {
+              "$ref": "#/$defs/LinkedMachineVm"
+            },
+            "type": "array"
+          },
           "nextCursor": {
             "description": "The cursor of the next page; `null` on the last.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "others": {
+            "$ref": "#/$defs/OtherMachinesVm"
           },
           "revision": {
             "description": "The index's revision this page was read at.",
@@ -2232,6 +2997,8 @@
           "revision",
           "counts",
           "rows",
+          "machines",
+          "others",
           "asOfMs",
           "live"
         ],
@@ -2239,6 +3006,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "one shelf's conversations (active, settled or archived), paged by an opaque cursor",
@@ -2299,6 +3067,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "transcribe bounded local dictation audio through the companion server's local route alone, for keeper's own windows alone",
@@ -2332,6 +3101,14 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "environmentId": {
+            "default": null,
+            "description": "The environment that holds the conversation: another than this device's\nown is refused ([`OTHER_MACHINE`]); without it this device's is meant.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -2784,6 +3561,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "one conversation's transcript snapshot or incremental live updates, for keeper's own windows alone",
@@ -2880,6 +3658,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "where the companion window goes, for keeper's own native opener; it issues no code",
@@ -2936,6 +3715,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "a one-time code that signs the companion window in, for keeper's own native opener",
@@ -3013,6 +3793,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "answer an open question of a local companion workflow run once per answer id, for keeper's own windows alone",
@@ -3073,6 +3854,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "cancel a local companion workflow run, for keeper's own windows alone",
@@ -3139,6 +3921,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "start a local companion workflow run with an idempotency key and JSON object input, for keeper's own windows alone",
@@ -3539,6 +4322,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "local companion workflows, recent runs and open questions, or a long poll for changes, for keeper's own windows alone",

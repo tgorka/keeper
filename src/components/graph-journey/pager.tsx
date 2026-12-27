@@ -3,6 +3,7 @@
  * of the bank is drawn, previous and next, and Reveal for what priority hides.
  */
 import { ChevronDown, ChevronUp } from "lucide-react";
+import type { CSSProperties } from "react";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { pagerCopy } from "./layout";
 
@@ -16,6 +17,26 @@ export interface PagerProps {
   previewIndex?: number;
   onTurn(delta: 1 | -1): void;
   onReveal(): void;
+}
+
+/**
+ * Under the bank's last stone, in the middle of it. How wide and high the strip is, its words and the
+ * device's text size decide: what is left of the map beside and below it goes to `river.css`, which
+ * keeps it whole on the map.
+ */
+export function pagerPlace(
+  bank: { left: number; right: number; bottom: number },
+  map: { width: number; height: number },
+  reserved: number,
+): CSSProperties {
+  const left = (bank.left + bank.right) / 2;
+  const top = Math.min(map.height - reserved - 36, bank.bottom + 8);
+  return {
+    left,
+    top,
+    ["--pager-beside" as string]: `${map.width - 8 - left}px`,
+    ["--pager-below" as string]: `${map.height - reserved - 2 - top}px`,
+  };
 }
 
 /** "1–4 of 11 collections" / "7 hidden by priority", previous and next, and Reveal. */

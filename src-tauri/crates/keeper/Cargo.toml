@@ -63,6 +63,9 @@ keeper-link-api = { path = "../keeper-link-api" }
 # dispatch to what its `Core` holds. On every target: a phone embeds it with
 # no wire and no A2UI crate.
 keeper-daemon = { path = "../keeper-daemon" }
+# SQLCipher in place of plain SQLite, on every target, and how this device's
+# data stands (D-118).
+keeper-keyed = { path = "../keeper-keyed" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 # What keeper already holds, by name (story 123.8): the adapter over the
 # frozen keeper-core. Its modules are composed only on macOS and Linux,
@@ -165,6 +168,9 @@ chacha20poly1305 = { workspace = true }
 # defect. Already in the tree through keeper-files; only the edge is new.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 keeper-folder = { path = "../keeper-folder" }
+# A sound played in a real web view (`src/playback_tests.rs`), registered as Tauri registers
+# keeper's addresses. In the tree through Tauri; only the edge is new.
+wry = { version = "0.55.1", default-features = false, features = ["os-webview", "protocol"] }
 
 # Desktop-only surfaces (Story 12.2, compile seam): these crates are
 # `#![cfg(not(target_os = "ios"))]`-style desktop plugins, so iOS must never link
@@ -223,6 +229,13 @@ libc = "0.2"
 # `gtk::gio::AppInfo` for opening a source URI in the person's default handler
 # (`src/source_ipc.rs`). In the tree through Tauri; only the edge is new.
 gtk = { version = "0.18", features = ["v3_24"] }
+# The leave a notice's press brings to bring a window up under Wayland
+# (`src/activation.rs`'s audited function). In the tree through Tauri; only the
+# edge is new.
+gdkwayland-sys = "0.18"
+# Linux key holder client (`Handing`, `WindowKeysBundle`, unlock control) for
+# Story 2.5 (`unlock_mode.rs` and `Mode::Shell` key adoption). Linux only.
+keeper-key = { path = "../keeper-key" }
 
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
 # opened once per process by the holder of the data directory's lock and
@@ -241,7 +254,7 @@ gtk = { version = "0.18", features = ["v3_24"] }
 # keeper's window adopts the pair end keeperd hands it (story E02 S3,
 # `src/shell_fd.rs`): `fstat`, `getsockname`, `SO_TYPE`, close-on-exec and
 # (Linux) `PR_SET_DUMPABLE`. Already in the tree; only `net` is new here.
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "event"] }
 # The companion window's host and child process (CO/AD-8): one window and one
 # web view without Tauri, plus keeper's side of its lifecycle, private web data
 # and pairing. Never on a phone (`check:ios-graph`, `check:android-graph`).
@@ -258,6 +271,11 @@ keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-companion-api = { path = "../keeper-companion-api" }
 # The messages operations' names (D-53): the window gate's rules. Never on a phone.
 keeper-messages-api = { path = "../keeper-messages-api" }
+# Local data protection: envelope read-only unwrap (`unlock_mode.rs`) and
+# sealed small-file port (`SealedPort::unlock_keys`). Desktop macOS/Linux only.
+keeper-vault = { path = "../keeper-vault" }
+keeper-sealed = { path = "../keeper-sealed" }
+zeroize = "1.8"
 
 # iOS-only keychain fallback (Story 12.3, AD-29). Spike verdict: keyring's `apple-native`
 # iOS backend calls `set_generic_password` with no options and exposes no accessibility
@@ -385,9 +403,11 @@ dispatch2 = { workspace = true }
 
 # Android encrypted secret file (`src/secret_file/`): XChaCha20-Poly1305 AEAD
 # keyed by the Android Keystore plugin.
-[target.'cfg(target_os = "android")'.dependencies]
-# The process's last act (`android::end_process`). Already in the tree.
+# Unix-wide safe filesystem flags (`O_NOFOLLOW | O_DIRECTORY` in `kept_texts.rs` and `authors.rs`).
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
 # The start of `reqwest`'s certificate verifier, which asks Android over JNI
 # (`src/tls_android.rs`). Both are in the tree through it, at these versions;
 # MIT OR Apache-2.0.

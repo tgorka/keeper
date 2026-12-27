@@ -1,0 +1,115 @@
+---
+id: D-123
+title: "A view of keeper's stands in a room over the River, on its stone or in full screen"
+date: "2026-12-26"
+status: decided
+story: "all-in-river epic-ground 2"
+amends: []
+---
+
+# D-123: A view of keeper's stands in a room over the River, on its stone or in full screen
+
+A view took the map's place, and the map was built again on the way back. The owner wants everything of keeper's on the River. Now the
+River is the ground, and a view opens on its enlarged stone with the river, the top bar and the flags around it, or in full screen.
+
+- **The view's id stays the primary view.** The shell draws the River and the view beside it. Whatever sets a view, a link, a shortcut, a
+  notice, opens its room, and setting the River closes it. Refused: a layer inside the map with the River as the view. A dozen places ask
+  which view is there and would have been told the wrong one.
+- **The room is a sibling of the map in the page**, for a child's keys and presses would be heard by the map. It is a region, no dialog:
+  that role silences the companion's keys and hides T3 Code's view.
+- **One mount, two sizes,** as an open file has (D-115). The choice is kept for each view on this device, by its id. What a small map
+  forces is never kept, and Escape out of full screen says nothing of what is preferred.
+- **One rock, or several stones in one room.** `stoneRoom` takes what has to have room as a parameter. A conversation keeps its numbers (D-122). A view folds the bank
+  away and needs at least 640 × 320 under the bar for one column (640 × 320 preferring 721 px for Settings, 648 × 320 for Files and Notes, widened dynamically for split panels or
+  the Notes assistant dock) and 720–768 × 420 for two columns (Agents, Chats, Archive, Graph; Chats, Archive and Graph prefer 900 px
+  where the map fits it and fall back to 768 px), on a map of 700 px at least. Views with distinct panes can also declare ordered
+  multi-stone tiers (`RoomAsked.stones`, `multiStoneRoom`, `Room.faces`) inside the same single room and React mount: Notes stands on
+  three stones (`rail`, `list`, `editor`) at 1368–1920+ px, drops to two stones (`list` carrying the 48 px folded rail strip, `editor`)
+  at 1200 px without mutating the saved fold cookie, and falls back cleanly to a single stone or full screen when narrower, under 420 px
+  of editor height (including under the Inspector), or while split panels (`840 px`) or the assistant dock (`1136 px`) are open — never
+  remounting `PanelStrip` or the note editor. Living water channels between stones pass pointer events through to the River underneath,
+  the room bar sits strictly over the primary/editor stone, decorative rocks reuse existing landscape cutouts (`aria-hidden` and `inert`)
+  inside the lazy `FEATURE_STONE` chunk, and `roomAskWater` measures free water from the rightmost rock's right edge.
+- **One way out.** The view is asked first (`beforeLeave`), then it is unmounted inside `leaveKeepingDrafts`, whoever asked for another
+  view. `setView` waits for that answer only while a view has something to ask.
+  A view that does not answer shuts nobody in: after 3 s the next press goes, with what can be kept kept, unless a question of the
+  view's stands before the person.
+- **A closed room is unmounted.** No view lives unseen, marks a chat read or takes a dropped file.
+- **Full screen covers the map:** it stays mounted, hidden, `inert` and quiet. One constant says so (`UNDER_FULL_SCREEN`); to unmount it
+  works too. Measured in WebKitGTK with software drawing, covered against unmounted: at rest 2.5 % of a core against 2.0; a letter 12.6 ms
+  against 11.1 at 5 changes a second and 11.5 against 12.1 at 20; coming back 155 ms against 254. Memory and the real graphics card are
+  not measured yet.
+- **Alt 1 to 5 are the flags in a view too (AR/AD-9, E01-REQ-07).** On Linux, while `<Ground>` is mounted and the River is active
+  (`riverGroundStore.mounted && riverState === "there"`), `riverFlagsOwnNumberChords()` yields `Alt+1..5` in `useViewShortcuts`,
+  `useApprovalShortcut`, `useBridgesShortcut`, and `useRecordingShortcut`, and `river-view.tsx`'s capture listener owns `Alt+1..5`
+  everywhere while `<Ground>` stands — on the map, inside rooms, on surrounding shell chrome (sidebar/banners), and on non-editing
+  open files (stone and full screen, through `file.leave`), while blocking under dialogs, typing fields, map modals, or a covered
+  shell. Non-room views (`Keeperbook`, `Companion`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
+  states unmount `<Ground>` and keep `Alt+1..5` live as view chords (macOS always keeps `⌘1..5` for views and `Alt+1..5` for flags;
+  `Alt+7` for Companion and `⌘6`/`Alt+6` for Notes stay active everywhere). The command palette and cheat sheet withhold `Alt+1..5`
+  shortcut badges only while River flags own them.
+- **Every way in lands over the River (E01-REQ-08, E01-REQ-09, E01-REQ-10).** Raising keeper with the OS global summon hotkey leaves the
+  window on the River or whichever room was open when `riverState === "there"` (retaining the legacy Inbox raise without a River). When
+  this device's home hides a standing desktop room while the River is present and healthy, `leaveHiddenView` forcibly evicts it
+  synchronously inside `leaveKeepingDrafts` back to `RIVER_VIEW` (bypassing async `holdViewDoor` so React never unmounts `<Ground>`)
+  before falling back to `present[0]` (leaving phone stack roots and requests from non-hidden views untouched). Links
+  (`keeper://view/<id>`, `keeper://d/...`), `window.show` (restoring the exact open room and underlying River snapshot on Back),
+  notifications, tray note triggers, and start views all route through `primaryViewStore.setView(view, onCommit)` / `holdViewDoor` so
+  view-target state mutates and `activeElement` blurs only after any async `beforeLeave` guard approves. Every view, the River, and
+  Settings has a capability-gated Navigation action in the palette via module `ActionContribution`s (`open-river` from `keeper-graph`;
+  `open-home`, `open-agents`, `open-sync`, `open-files`, `open-notes` [`⌘6`/`Alt+6`], `open-keeperbook`, `open-graph`, `open-settings`
+  from `keeper-app-api`), filtered by `ACTION_VIEW` against hidden views and dispatched through `actions.ts`; on macOS the native menu
+  bar filters hidden views (omitting `Open Home` for personal users) and refreshes from both `core.registry_changes()` and the live
+  `HomeVm` stream (`hq_ipc::follow_home` in embedded mode, `relay::run("home")` in daemon mode) so `Open River`, organisation `Open Home`,
+  and feature visibility changes (`keeper/features.toml` or personal Home toggles) stay live.
+- **Ask stays beside the stone where free water fits.** When `roomAskWater` finds at least `OF_A_CONVERSATION.bank` (210 px) of free water
+  between channels to the right of a room's rock (capped at 418 px), the folded Ask bar and unfolded conversation stand there
+  (`data-room-ask`), clearing the room's drawn face by at least 6 px (`about` is `null` while a room stands so hidden map nodes never
+  leak into it, and Escape inside the conversation folds only the conversation back to the Ask bar). When less than 210 px remains (e.g.
+  narrow windows or wide 900 px rooms) or in full screen, the Ask bar and panel unmount without clearing the stored open preference
+  (quieting any active dictation so returning never auto-restarts the microphone), `Alt+\` / `⌘\` is silenced, and **Options → Ask**
+  leaves the room through its leave guard and unfolds the conversation on the map. When focus is inside a `FileWorkspace` with a docked
+  aside (`[data-has-aside]`), `Alt+\` / `⌘\` yields to that file's aside while still folding the map conversation when focused outside it.
+- **A room is one step of Back and Forward.** Opening or switching a room over the River records one visit (`{ at: "room", view, place? }`
+  with static view title only for the in-memory arrow tooltip and list, `file: null`, and no underlying map file title or draft), keeping any
+  open file and unsaved draft on the stone mounted untouched underneath. `Map → Files → Chats → Back → Back` returns to Files and then the
+  Map as it stood (stone, scroll, filter, row, open file), and `Forward → Forward` returns to Files and Chats. `Back to river` and unused
+  Escape on the stone still lead directly to the map (pushing the room onto Back); resizing between stone and full screen never alters
+  visits; cancelling a room's `beforeLeave` guard changes neither visits nor view; unavailable rooms are skipped cleanly via `passOver`;
+  `Alt+Left`/`Alt+Right` and mouse buttons 3/4 ask `room.within` first and execute strictly one step whether inside the room, on the river
+  beside the stone, or in full screen; and on-disk kept history (`journey_history`) records zero room titles or user content.
+- **Window place for D-118 lock.** `src/lib/room/place-of-window.ts` holds one small pure `WindowPlace` value of ids and numeric scroll
+  positions alone (map focus id, stand ids, open file `{ domain, node }`, list scroll tops, `bankOffset`, active room view id and sanitized
+  id-only `room.place(ids)`), kept strictly in memory (`windowPlaceStore`, never `localStorage`/`sessionStorage`, never logged), cleared on
+  lock (`clearWindowPlace`), and checked on unlock (`planWindowPlaceRestore`, falling back to the map's start when a room or node is gone).
+- **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
+  healthy), `"not-yet"` (shell registry not yet answered), and `"not-here"` (absent, hidden by the home, capability-gated, or failed). In
+  `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>` and the side menu stays visible (the override hook Epic 4
+  reads). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
+  & about › Debug mode), **Update** (Settings › Updates & about), and — on desktop only — **Quit** (through `@tauri-apps/plugin-process`
+  `exit(0)` and Rust's save checks) beside **Retry**; `FeedsBoundary` isolates failing feature feeds so neither the map nor a standing room
+  goes down; and a scanned pairing QR (`keeper://agents/pair`) opens a standalone lazy modal (`HqPairOfferDialog`) at the app root over
+  whatever screen is up, without switching `primaryView` to Settings.
+- **Against the design's text:** below 780 px of height the design had the ordinary writing face, else full screen. The enlarged rock is as
+  high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
+  where its stone is, the view waits 0.7 s for it and then has full screen until it does.
+- **Settings on the ordinary stone and in a room over the River (all-in-river Epic 2, Story 2.1).** One authoritative surface table
+  (`src/lib/settings-surface.ts`) partitions all 29 registered `SettingsSectionId`s between the ordinary Settings stone (11 short
+  sections plus read-only version and update status in `Updates & about`) and the Settings room over the River (18 wide or sensitive
+  sections; `settings` joins `ROOMS` at `width: 640, prefer: 721, height: 320`). On the Settings stone, live category rows replace the
+  old `Open Settings` action; drilling into a category uses a dedicated lazy `PlaceFace.body` slot inside the ordinary `Stone` (never
+  `PlaceFace.draw`, which stays reserved for D-122 conversations), preserving constant stone width (578 px at 1416×910), Pin (`P`),
+  `Ask` beside, and visit history, while hiding top-level Light/Motion and pinned rows while drilled in. Rendered sections reuse the
+  real `SETTINGS_SECTIONS` bindings wrapped in `.dark` + `.room-river` dark surface tokens for Light and Dark theme legibility; `Escape`
+  inside typing fields blurs the field before returning to **All settings** (which restores exact category row focus and scroll offset).
+  Multi-section room-only categories (`Sync & drives`) list `"Open …"` rows on the stone; single-section room-only categories
+  (`Shortcuts`, `Advanced`) open the Settings room directly on that section and return focus to the category row on close. Inside the
+  Settings room, `SettingsPane` adapts between `drill` (`< 768 px`) and `rail` (`>= 768 px`) in a single mounted `SettingsBody`, wires
+  `room.within` only for in-room category drill-ins (so direct `revealSection` arrivals close on one `Escape`), and still opens directly
+  without `<Ground>` whenever `riverState !== "there"` (Story 1.6 failure recovery untouched).
+- **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
+  Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
+  Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
+  rooms in Back/Forward, Settings categories and short sections on the ordinary stone, and the pure `WindowPlace` contract ready for
+  D-118. Open: external `revealSection` routing (Story 2.2), D-118 device encryption stone component (Story 2.3), Home controls migration
+  (Story 2.4), Keeperbook/Companion migrations, the room's bar with a view's own search.

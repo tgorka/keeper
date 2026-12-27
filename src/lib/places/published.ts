@@ -18,6 +18,7 @@ export const PLACE_ORDER = [
   "inbox",
   "messages",
   "companion",
+  "conversation",
   "pinned-companion",
   "people",
   "settings",

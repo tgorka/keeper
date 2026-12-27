@@ -112,6 +112,11 @@ stdenv.mkDerivation {
     cp -r lib $out/
     substituteInPlace $out/lib/systemd/user/keeperd.service \
       --replace-fail "ExecStart=/usr/bin/keeperd" "ExecStart=$out/bin/keeperd"
+    # The keeper of the key (D-118). A tarball made before it has none.
+    if [ -f $out/lib/systemd/user/keeper-key.service ]; then
+      substituteInPlace $out/lib/systemd/user/keeper-key.service \
+        --replace-fail "/usr/bin/keeperd" "$out/bin/keeperd"
+    fi
     runHook postInstall
   '';
 

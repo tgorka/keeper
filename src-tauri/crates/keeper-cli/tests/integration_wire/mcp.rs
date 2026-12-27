@@ -1109,12 +1109,12 @@ async fn ac6_holds_no_credential() {
         let opened = fs::read_to_string(&trace).unwrap();
         assert!(opened.contains("openat("), "strace recorded the program");
         let state = serve.path().display().to_string();
-        let home = std::env::var("HOME").unwrap_or_default();
-        let app = format!("{home}/.local/share/dev.tgorka.keeper");
+        // Wherever it looks for the app's data directory.
+        let app = "/dev.tgorka.keeper/";
         for line in opened.lines() {
             assert!(!line.contains(&state), "opened under the state: {line}");
             assert!(
-                !line.contains(&app),
+                !line.contains(app),
                 "opened under the data directory: {line}"
             );
         }
@@ -1247,7 +1247,7 @@ async fn ac7_keeper_not_running() {
 async fn ac7_keeper_not_running_without_a_state_is_still_the_door() {
     let home = private_dir();
     let exe = env!("CARGO_BIN_EXE_keeper-cli");
-    let mut cmd = Command::new(exe);
+    let mut cmd = crate::own_home::alone(Command::new(exe));
     cmd.arg("mcp")
         .env("HOME", home.path())
         .env("XDG_DATA_HOME", home.path().join("data"))

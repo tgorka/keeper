@@ -4,12 +4,12 @@
  * River view mounts at the node it focuses with the breadcrumb from the domain's root, and the
  * document's title follows the focus. A link that opens no node says so, under a crumb.
  */
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverInput } from "@/lib/core/gen/operations";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
-import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../dev/river-fixture";
 import {
   JourneyWindow,
@@ -62,6 +62,12 @@ afterEach(() => {
 });
 
 describe("the journey window's entry", () => {
+  it("shows what keeper has to say of the text that is written in it", async () => {
+    render(<JourneyWindow search="" />);
+    act(() => void toast.error("The disk is full. Save the file."));
+    expect(await screen.findByText("The disk is full. Save the file.")).toBeVisible();
+  });
+
   it("reads its link from the URL and titles a focus", () => {
     expect(linkOf(`?link=${encodeURIComponent(VIEW_LINK)}`)).toBe(VIEW_LINK);
     expect(linkOf("?link=")).toBeNull();
@@ -111,43 +117,6 @@ describe("the journey window's entry", () => {
     render(<JourneyWindow search={`?link=${encodeURIComponent("keeper://d/x")}`} />);
     expect(await screen.findByText(NOT_A_NODE_SENTENCE)).toBeInTheDocument();
     quiet.mockRestore();
-  });
-
-  it.each([
-    "",
-    "?mode=file",
-  ])("reports only this window's edit counts in mode %s", async (search) => {
-    const invoke = vi.fn(async () => {});
-    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
-    try {
-      const { unmount } = render(<JourneyWindow search={search} />);
-      await waitFor(() =>
-        expect(invoke).toHaveBeenCalledWith(
-          "window_report_edits",
-          { files: 0, drafts: 0, kinds: [] },
-          undefined,
-        ),
-      );
-      leafDraftsStore.getState().setDraft({
-        domain: "private",
-        entryId: "entry",
-        nodeId: "node",
-        name: "file",
-        draft: "secret",
-        baseText: "",
-      });
-      await waitFor(() =>
-        expect(invoke).toHaveBeenLastCalledWith(
-          "window_report_edits",
-          { files: 1, drafts: 0, kinds: [] },
-          undefined,
-        ),
-      );
-      unmount();
-    } finally {
-      resetLeafDraftsForTest();
-      vi.unstubAllGlobals();
-    }
   });
 
   it("asks nothing without a link", async () => {

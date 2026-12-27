@@ -689,7 +689,10 @@ async fn a_stop_during_a_build_is_short_and_the_next_start_goes_on() {
     let began = Instant::now();
     let World { dir, hq, keeperd } = w;
     let stopped = keeperd.stop_reporting().await;
-    println!("keeperd stopped in {} ms", began.elapsed().as_millis());
+    let took = began.elapsed();
+    println!("keeperd stopped in {} ms", took.as_millis());
+    // Every task that keeperd runs hears the stop: none is waited for until its bound.
+    assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(!stopped.lock_kept);
     drop((stopped, hq));
     let counted = {
@@ -1090,6 +1093,161 @@ async fn a_domain_of_logs_alone_has_no_index_until_it_has_a_drive() {
     hq.sources()[0].replica.mutate(vec![op]).expect("the drive");
     assert!(eventually(|| core.search.is_open()).await, "it has one now");
     core.stop_search();
+}
+
+/// Quiet background warming of `private.db`: a live binding reads local files
+/// via `open_files_here` (never calling `open_files` with a transfer), persists
+/// both open and private verdicts under `RULE`, keeps private text/filenames
+/// out of `private.db`, does not run on transient `Core::compose`, and stops
+/// cleanly on `Core::stop_search`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_warmer_populates_private_db_without_transfers_and_stops_cleanly() {
+    let secret = ("file_priv", "root1", "diary.md", "Secret note #private\n");
+    let dir = private_dir();
+    let hq = holding(dir.path(), |replica| {
+        a_drive(
+            replica,
+            &[entry(secret.0, secret.1, secret.2, Some(secret.3))],
+        );
+    })
+    .await;
+    // Place LEASE and secret in the local blob cache, and LOOSE in a bound
+    // drive folder, proving background warming covers both local sources.
+    let files = crate::ports::open_files_here(&hq, DB).expect("files here");
+    for text in [LEASE.3, secret.3] {
+        let cached = files
+            .cache()
+            .path(&blob_id(text.as_bytes()))
+            .expect("cache path");
+        std::fs::create_dir_all(cached.parent().expect("cache dir")).expect("create cache dir");
+        std::fs::write(&cached, text).expect("write cached blob");
+    }
+    let folder = dir.path().join("tg");
+    std::fs::create_dir_all(&folder).expect("create drive folder");
+    files.set_folder("tg", &folder).expect("bind drive folder");
+    std::fs::write(folder.join(LOOSE.2), LOOSE.3).expect("write folder file");
+
+    let private_db = dir.path().join(crate::held::PRIVATE_DB);
+    let ports = Ports::over(Some(Arc::clone(&hq)));
+    let shell = Arc::clone(&ports) as Arc<dyn Shell>;
+    let core = core();
+
+    // Transient composition must not start background warming or create private.db.
+    let _transient = core.compose(dir.path(), &shell).expect("composes");
+    assert!(!private_db.exists(), "compose must not warm private.db");
+
+    // Live binding starts quiet warming using `open_files_here` only (Ports::open_files panics).
+    assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+    let warmer = Arc::clone(&core.private_warm);
+    let completed =
+        tokio::task::spawn_blocking(move || warmer.wait_passes(1, Duration::from_secs(10)))
+            .await
+            .expect("join");
+    assert!(completed, "background warmer must finish initial pass");
+    assert!(private_db.exists(), "background warmer creates private.db");
+
+    // Verify verdicts persisted in private.db and zero filenames or text leaked.
+    let conn = rusqlite::Connection::open(&private_db).expect("open private.db");
+    let verdict = |text: &str| -> Option<(i64, i64)> {
+        let cid = blob_id(text.as_bytes());
+        conn.query_row(
+            "SELECT rule, open FROM judged WHERE content = ?1",
+            [cid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+    };
+    assert_eq!(verdict(LEASE.3), Some((keeper_private::RULE, 1)));
+    assert_eq!(verdict(LOOSE.3), Some((keeper_private::RULE, 1)));
+    assert_eq!(verdict(secret.3), Some((keeper_private::RULE, 0)));
+    drop(conn);
+    let raw = std::fs::read(&private_db).expect("read private.db bytes");
+    let as_text = String::from_utf8_lossy(&raw);
+    assert!(
+        !as_text.contains("diary.md") && !as_text.contains("Secret note"),
+        "private.db must never store filenames or note text"
+    );
+
+    // Stopping stops both search and private warmer cleanly and joins the
+    // managed worker thread so no replica or Hq handle outlives stop_search.
+    let stop_core = Arc::new(core);
+    let stop_ref = Arc::clone(&stop_core);
+    tokio::task::spawn_blocking(move || stop_ref.stop_search())
+        .await
+        .expect("stop");
+    // Stress rapid bind + concurrent dual-caller stop cycles on a fresh warmer
+    // to verify shutdown serialization and deterministic release of every
+    // Arc<Hq> and Arc<dyn Replica> handle before ANY caller of `stop()` returns.
+    let sources = hq.sources();
+    let baseline_hq = Arc::strong_count(&hq);
+    let baseline_replica = Arc::strong_count(&sources[0].replica);
+    for _ in 0..8 {
+        let warmer = Arc::new(crate::private_warm::Warmer::default());
+        for _ in 0..4 {
+            warmer.bind(
+                crate::private_warm::WarmPlan {
+                    door: keeper_private::Door::unread(),
+                    server: TEST_SERVER.to_owned(),
+                    hq: Some(Arc::clone(&hq)),
+                    sources: sources.clone(),
+                },
+                Arc::clone(&shell),
+            );
+        }
+        let w1 = Arc::clone(&warmer);
+        let w2 = Arc::clone(&warmer);
+        let hq1 = Arc::clone(&hq);
+        let hq2 = Arc::clone(&hq);
+        let r1 = Arc::clone(&sources[0].replica);
+        let r2 = Arc::clone(&sources[0].replica);
+        let ((), ()) = tokio::join!(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    w1.stop();
+                    assert!(
+                        Arc::strong_count(&hq1) <= baseline_hq + 2,
+                        "caller 1 saw unreleased Hq handles after stop"
+                    );
+                    assert!(
+                        Arc::strong_count(&r1) <= baseline_replica + 2,
+                        "caller 1 saw unreleased replica handles after stop"
+                    );
+                })
+                .await
+                .expect("join stop 1");
+            },
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    w2.stop();
+                    assert!(
+                        Arc::strong_count(&hq2) <= baseline_hq + 2,
+                        "caller 2 saw unreleased Hq handles after stop"
+                    );
+                    assert!(
+                        Arc::strong_count(&r2) <= baseline_replica + 2,
+                        "caller 2 saw unreleased replica handles after stop"
+                    );
+                })
+                .await
+                .expect("join stop 2");
+            },
+        );
+        assert_eq!(
+            Arc::strong_count(&hq),
+            baseline_hq,
+            "Warmer::stop must release every Arc<Hq> handle before returning"
+        );
+        assert_eq!(
+            Arc::strong_count(&sources[0].replica),
+            baseline_replica,
+            "Warmer::stop must release every Arc<dyn Replica> handle before returning"
+        );
+    }
+    drop(sources);
+    drop(ports);
+    drop(shell);
+    drop(stop_core);
+    hq.shutdown().await;
 }
 
 /// A binding, and a stop, that come while another opens: the last word counts,

@@ -162,13 +162,12 @@ pub async fn recording_audio_start(
     telemetry: State<'_, Arc<Telemetry>>,
     start: RecordingAudioStartVm,
 ) -> Result<RecordingStatusVm, IpcError> {
-    let busy = crate::close_work::RECORDINGS.enter();
     let profile_id = start.profile_id.clone();
     let destination = ipc::off_async_runtime(move || drive_destination(&profile_id))
         .await?
+        .or_else(test_destination)
         .ok_or_else(|| refused("That drive is not on this device now. Choose another one."))?;
     let session = SessionStart {
-        busy,
         target: Some(RecordingTargetVm::AudioOnly),
         system_audio: Some(start.system_audio),
         microphone_enabled: Some(true),
@@ -184,6 +183,8 @@ pub async fn recording_audio_start(
         destination: Some(destination),
         audio_extension: "m4a",
         pause: None,
+        writers: None,
+        warning: None,
     };
     let status = begin(app, &state, telemetry.inner(), session).await?;
     remember_destination(&state, start.profile_id).await;
@@ -287,6 +288,18 @@ async fn sidecar_hearable(state: &AppState) -> Result<Hearable, String> {
     })
 }
 
+/// The start every recorder shares. No note's block waits for this one's identity.
+async fn started<R: keeper_recordings::recording::Recorder + Send + Sync + 'static>(
+    app: tauri::AppHandle,
+    state: &AppState,
+    telemetry: &Arc<Telemetry>,
+    session: SessionStart,
+    recorder: impl FnOnce(Option<Arc<keeper_recordings::session_lock::SessionLock>>) -> Arc<R> + Send,
+) -> Result<RecordingStatusVm, IpcError> {
+    let started = ipc::start_recording_session(app, state, telemetry, session, recorder).await?;
+    Ok(started.status)
+}
+
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 const NOT_HERE: &str = "keeper records audio on Linux and on a Mac with macOS 13 or later.";
 
@@ -297,12 +310,19 @@ async fn begin(
     telemetry: &Arc<Telemetry>,
     mut session: SessionStart,
 ) -> Result<RecordingStatusVm, IpcError> {
+    #[cfg(debug_assertions)]
+    if test_destination().is_some() {
+        let tone = Arc::new(keeper_recorder::recorder_linux::Tone);
+        let recorder = linux_recorder(tone, &mut session).await?;
+        return started(app, state, telemetry, session, |_| Arc::new(recorder)).await;
+    }
     let recorder = linux_recorder(
         Arc::new(keeper_recorder::recorder_linux::Pulse),
         &mut session,
     )
     .await?;
-    ipc::start_recording_session(Some(app), state, telemetry, session, Arc::new(recorder))
+    // Its threads are this process's own: nothing of it outlives keeper.
+    started(app, state, telemetry, session, |_| Arc::new(recorder)).await
 }
 
 /// The recorder of one session, or why nothing can be recorded now: said before a session
@@ -323,6 +343,7 @@ async fn linux_recorder(
     let (pause, requests) = PauseControl::new();
     session.audio_extension = format.extension();
     let recorder = LinuxAudioRecorder::new(server, format, requests, pause.loudness());
+    session.writers = Some(recorder.writers());
     session.pause = Some(pause);
     Ok(recorder)
 }
@@ -337,16 +358,17 @@ async fn begin(
     sidecar_begin(app, state, telemetry, session).await
 }
 
+/// Said where the system lets keeper hear no microphone.
+pub(crate) const NO_MICROPHONE: &str = "keeper may not use the microphone. Allow it in System \
+     Settings, Privacy & Security, Microphone.";
+
 /// Why a Mac would record nothing of what was asked for, by what the OS answered: the
 /// sidecar hears what the computer plays through ScreenCaptureKit, which is Screen
 /// Recording's to allow (`screen` is `None` where that was not asked for).
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn sidecar_refusal(microphone: TccPermission, screen: Option<bool>) -> Option<&'static str> {
     if microphone != TccPermission::Granted {
-        return Some(
-            "keeper may not use the microphone. Allow it in System Settings, Privacy & Security, \
-             Microphone.",
-        );
+        return Some(NO_MICROPHONE);
     }
     (screen == Some(false)).then_some(
         "keeper may not hear what the computer plays. Allow it in System Settings, Privacy & \
@@ -392,13 +414,9 @@ async fn sidecar_begin(
     if let Some(why) = sidecar_refusal(microphone, screen) {
         return Err(refused(why));
     }
-    ipc::start_recording_session(
-        Some(app),
-        state,
-        telemetry,
-        session,
-        Arc::clone(&state.recorder),
-    )
+    let recorder = Arc::clone(&state.recorder);
+    let recorder = move |lock| Arc::new(recorder.for_session(lock));
+    started(app, state, telemetry, session, recorder).await
 }
 
 /// The drives whose recordings folder can be written now, in the order keeper lists them.
@@ -418,6 +436,25 @@ fn destinations() -> Vec<RecordingAudioDestinationVm> {
             })
         })
         .collect()
+}
+
+/// A debug build's seam (`keeperd/tests/shell_e2e/stop.rs`): the folder
+/// `KEEPER_TEST_RECORD_FOLDER` names takes the place of a drive, and a tone that of the
+/// microphone, so the end-to-end test records with no sound and no data of a person's. A
+/// release build has no such seam.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn test_destination() -> Option<RecordingDestination> {
+    Some(RecordingDestination {
+        root: std::env::var_os("KEEPER_TEST_RECORD_FOLDER")?.into(),
+        kind: keeper_core::vm::RecordingDestinationKind::Folder,
+        profile_id: None,
+        profile_name: None,
+    })
+}
+
+#[cfg(not(all(debug_assertions, target_os = "linux")))]
+fn test_destination() -> Option<RecordingDestination> {
+    None
 }
 
 /// The chosen drive's recordings folder, or `None` when this device holds it no more.
@@ -641,10 +678,8 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn nothing_asked() -> SessionStart {
         SessionStart {
-            busy: crate::close_work::RECORDINGS.enter(),
             target: Some(RecordingTargetVm::AudioOnly),
             system_audio: None,
             microphone_enabled: Some(true),
@@ -660,6 +695,40 @@ mod tests {
             destination: None,
             audio_extension: "m4a",
             pause: None,
+            writers: None,
+            warning: None,
+        }
+    }
+
+    /// The system allows no microphone. What else was asked for is recorded, and the
+    /// session does not ask for the microphone again: on macOS 13 and 14 that ends it all.
+    #[test]
+    fn a_refused_microphone_is_taken_out_of_the_session() {
+        let start = |target, computer| SessionStart {
+            target: Some(target),
+            system_audio: Some(computer),
+            microphone_device_id: Some("theirs".to_owned()),
+            ..nothing_asked()
+        };
+        let screen = || RecordingTargetVm::Display {
+            display_id: Some(1),
+        };
+        for (session, goes_on) in [
+            (start(screen(), true), true),
+            (start(screen(), false), true),
+            (start(RecordingTargetVm::AudioOnly, true), true),
+            (start(RecordingTargetVm::AudioOnly, false), false),
+        ] {
+            let computer = session.system_audio;
+            let without = ipc::recording::without_the_microphone(session);
+            assert_eq!(without.is_some(), goes_on);
+            let Some(without) = without else { continue };
+            assert_eq!(without.microphone_enabled, Some(false));
+            assert_eq!(without.microphone_device_id, None);
+            assert_eq!(without.system_audio, computer);
+            assert!(without
+                .warning
+                .is_some_and(|said| said.contains("without your microphone")));
         }
     }
 

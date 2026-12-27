@@ -23,11 +23,16 @@
 //! the same, with the catalogue from its first connection, and is stopped at a
 //! switch-off as [`Server::start`]'s is ([`follow_switch`]; companion E04 S4).
 //!
+//! [`KeySocket`] is another socket and another line: the private one of the
+//! program that keeps the key ([`key_line`], D-118).
+//!
 //! Role `transport` (MA-G3): edges to keeper-runtime, keeper-runtime-api and
 //! keeper-wire-api only, and none of `tonic`, `prost`, `hyper` or `tower`.
 
 mod conn;
 mod dispatch;
+#[cfg(target_os = "linux")]
+pub mod key_line;
 mod opens;
 mod switch;
 
@@ -42,8 +47,12 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-pub use dispatch::{with_context, ContextCall, Dispatch, Launcher, Stream};
+pub use dispatch::{
+    with_context, ContextCall, ContextOperation, Dispatch, Launcher, Stream, CONTEXT_OPERATIONS,
+};
 pub use keeper_runtime::WireDispatcher;
+#[cfg(target_os = "linux")]
+pub use key_line::{KeySocket, KeySocketError};
 pub use opens::WindowOpens;
 pub use switch::{
     debug_override, follow_switch, follow_switch_daemon, follow_switch_daemon_on,
@@ -214,11 +223,33 @@ impl Counter {
     }
 }
 
-/// What a listener serves: the catalogue through a dispatcher, or, on
-/// `keeperd`'s listener while the wire is off, the launcher alone.
+/// Why a listener is closed to every operation but `open_window` (D-118).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockState {
+    /// Protected and locked: no key held yet (E02-REQ-16).
+    Locked,
+    /// Protected and needing recovery before opening (INV-6).
+    Recovery,
+}
+
+impl LockState {
+    /// The `ServerHello.state` value and `WireError.reason` for this state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Locked => keeper_wire_api::STATE_LOCKED,
+            Self::Recovery => keeper_wire_api::STATE_RECOVERY,
+        }
+    }
+}
+
+/// What a listener serves: the catalogue through a dispatcher, on
+/// `keeperd`'s listener while the wire is off the launcher alone, or while
+/// locked/recovering only `open_window` and the closed reason.
 #[derive(Clone)]
 pub(crate) enum Mode {
     Launcher,
+    Closed(LockState),
     Catalogue(Arc<dyn Dispatch>),
 }
 
@@ -426,6 +457,26 @@ impl Server {
     ) -> Result<Self, ServeError> {
         let mode = initial.map_or(Mode::Launcher, Mode::Catalogue);
         Self::bind(lock, mode, Some(launcher), limits, hooks, opens)
+    }
+
+    /// A locked `keeperd`'s listener (D-118, E02-REQ-16): bound under `lock`,
+    /// answering only `open_window` (via `launcher`) and the fixed `locked` or
+    /// `recovery` refusal on every `call`, `watch`, and `describe`.
+    pub fn start_locked(
+        lock: Arc<DataLock>,
+        launcher: Arc<dyn Launcher>,
+        state: LockState,
+        limits: Limits,
+        hooks: Hooks,
+    ) -> Result<Self, ServeError> {
+        Self::bind(
+            lock,
+            Mode::Closed(state),
+            Some(launcher),
+            limits,
+            hooks,
+            None,
+        )
     }
 
     fn bind(

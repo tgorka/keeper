@@ -2,6 +2,7 @@ package dev.tgorka.keeper
 
 import android.app.Activity
 import android.app.Application
+import android.app.UiAutomation
 import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
@@ -21,6 +22,7 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -28,6 +30,7 @@ import org.junit.Before
 
 internal const val PEN = MotionEvent.TOOL_TYPE_STYLUS
 internal const val FINGER = MotionEvent.TOOL_TYPE_FINGER
+private val HOVERS = MotionEvent.ACTION_HOVER_MOVE..MotionEvent.ACTION_HOVER_EXIT
 internal const val KEEPER = "dev.tgorka.keeper.MainActivity"
 internal const val KEEPERBOOK = "dev.tgorka.keeper.KeeperbookLauncher"
 internal const val SHELF = "keeper://view/keeperbook"
@@ -182,6 +185,61 @@ abstract class KeeperOnDevice {
     }
   }
 
+  /** Until the page has drawn what it holds now. */
+  protected fun painted() {
+    js("window.drawn = 0; requestAnimationFrame(() => requestAnimationFrame(() => { drawn = 1 }))")
+    until("a drawn page") { js("window.drawn") == "1" }
+    SystemClock.sleep(100)
+  }
+
+  /** One of Android's own commands, as `adb shell` has them; what it said. */
+  protected fun shell(command: String): String =
+    android.os.ParcelFileDescriptor.AutoCloseInputStream(
+        instrumentation.uiAutomation.executeShellCommand(command)
+      )
+      .use { it.readBytes().decodeToString().trim() }
+
+  /**
+   * The device as a person sets it who wants to see larger: the display's `density` (160 is one pixel
+   * of the page for one of the glass) and the text. Always followed by [asItWas].
+   */
+  protected fun larger(density: Int, text: String) {
+    shell("wm density $density")
+    shell("settings put system font_scale $text")
+    SystemClock.sleep(3_000)
+  }
+
+  protected fun asItWas() {
+    shell("wm density reset")
+    shell("settings put system font_scale 1.0")
+    instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
+    SystemClock.sleep(1_500)
+  }
+
+  /** What a finger cannot press on the screen (`assets/whole.js`), sideways and upright, with a picture of each. */
+  protected fun faultsBothWays(name: String): List<String> =
+    listOf(0 to "side", 1 to "up").flatMap { (turn, way) ->
+      turned(turn)
+      faults("$name-$way")
+    }
+
+  /** The tablet lies as the emulator holds it (0, sideways) or stands (1). */
+  protected fun turned(turn: Int) {
+    instrumentation.uiAutomation.setRotation(turn)
+    until("a screen turned to $turn") { screen().let { (it.width > it.height) == (turn == 0) } }
+    SystemClock.sleep(1_500)
+  }
+
+  /** What a finger cannot press on the screen as it is, with a picture of it. */
+  protected fun faults(name: String): List<String> {
+    val check = instrumentation.context.assets.open("whole.js").use { it.readBytes().decodeToString() }
+    painted()
+    picture(name)
+    val found = org.json.JSONTokener(js(check)).nextValue()
+    assertTrue("the check of $name answers: $found", found is String)
+    return (found as String).lines().filter { it.isNotBlank() }.map { "$name: $it" }
+  }
+
   /** Waits long, and writes down how long it was. */
   protected fun timed(what: String, holds: () -> Boolean) {
     val began = SystemClock.uptimeMillis()
@@ -196,6 +254,22 @@ abstract class KeeperOnDevice {
     pen.to(to.first, to.second)
     pen.up()
     SystemClock.sleep(100)
+  }
+
+  /**
+   * A case that failed with its pen down leaves it on the glass for good, and Android takes no other
+   * touch then. Refused where nothing lies there, which is the usual answer.
+   */
+  @Before
+  @After
+  fun nothingLiesOnTheGlass() {
+    for (source in listOf(InputDevice.SOURCE_TOUCHSCREEN, InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_STYLUS)) {
+      val now = SystemClock.uptimeMillis()
+      val event = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+      event.source = source
+      instrumentation.uiAutomation.injectInputEvent(event, true)
+      event.recycle()
+    }
   }
 
   /** One pointer whose events go in where a digitiser's do. */
@@ -225,12 +299,24 @@ abstract class KeeperOnDevice {
 
     fun up() = send(MotionEvent.ACTION_UP, x, y)
 
+    /** The pen over the glass, trembling as a hand's does, for [forMs]; it says nothing when it goes. */
+    fun hover(x: Float, y: Float, forMs: Long) {
+      began = SystemClock.uptimeMillis()
+      send(MotionEvent.ACTION_HOVER_ENTER, x, y)
+      while (SystemClock.uptimeMillis() < began + forMs) {
+        SystemClock.sleep(20)
+        send(MotionEvent.ACTION_HOVER_MOVE, x + (SystemClock.uptimeMillis() % 3), y)
+      }
+    }
+
+    fun leave() = send(MotionEvent.ACTION_HOVER_EXIT, x, y)
+
     fun cancel() = send(MotionEvent.ACTION_CANCEL, x, y)
 
     private fun send(action: Int, x: Float, y: Float) {
       this.x = x
       this.y = y
-      val lifted = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+      val lifted = action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
       val event =
         MotionEvent.obtain(
           began,
@@ -255,14 +341,17 @@ abstract class KeeperOnDevice {
           if (lifted) 0 else buttons,
           1f,
           1f,
-          0,
+          // A pen in the air is a device beside the glass: with one number for both a touch would end its hover.
+          if (action in HOVERS) 7 else 0,
           0,
           if (tool == FINGER) InputDevice.SOURCE_TOUCHSCREEN
           else InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_STYLUS,
           0,
         )
-      assertTrue(instrumentation.uiAutomation.injectInputEvent(event, true))
+      val taken = instrumentation.uiAutomation.injectInputEvent(event, true)
       event.recycle()
+      // Behind another app Android has ended the hover already, and wants no second end.
+      assertTrue("Android takes the event $action", taken || action == MotionEvent.ACTION_HOVER_EXIT)
     }
   }
 

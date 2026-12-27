@@ -25,3 +25,10 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 # The object layout's metadata value (`layout`, story 115.3): base64url.
 base64 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# The small files' folders, held open (`sealed`): `openat`, `renameat`.
+rustix = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

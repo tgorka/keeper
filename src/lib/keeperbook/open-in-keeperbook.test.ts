@@ -104,7 +104,9 @@ describe("a new page from the map", () => {
       entryId: "p-new",
       title: "Untitled 1",
     });
-    expect(primaryViewStore.getState().view).toBe("keeperbook");
+    // Over the map, which stays the view: the way back leads to it as it was left.
+    expect(keeperbookStore.getState().overMap).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("inbox");
   });
 
   it("leaves the notebook to the shelf elsewhere on the drive, and beside one that begins alike", async () => {
@@ -142,6 +144,15 @@ describe("a new page from the map", () => {
     const { shelf, createPage } = rig(null, []);
     await expect(newInKeeperbook([], shelf, yes)).rejects.toThrow(ShelfFailure);
     expect(createPage).not.toHaveBeenCalled();
+  });
+
+  it("leaves a page alone that was opened over the map meanwhile", async () => {
+    const { shelf } = rig(WORK.path);
+    const theirs = { server, domain: "alpha", entryId: "theirs", title: "Theirs" };
+    const made = newInKeeperbook([folder("alpha")], shelf, yes);
+    keeperbookStore.getState().openOverMap(theirs);
+    await made;
+    expect(keeperbookStore.getState().page).toEqual(theirs);
   });
 
   it("carries nobody away who has left the map meanwhile", async () => {

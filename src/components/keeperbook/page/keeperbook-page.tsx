@@ -18,6 +18,7 @@ import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
 import { inkColor } from "@/lib/keeperbook/page-style";
+import { lampWords } from "@/lib/keeperbook/session/sentences";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type {
   PageView,
@@ -37,6 +38,7 @@ import {
   type TextElement,
 } from "@/lib/keeperbook/types";
 import { createPageTools, toolStateOf } from "@/lib/keeperbook/ui/page-tools";
+import { isPhone } from "@/lib/stores/platform";
 import { cn } from "@/lib/utils";
 import type { FileFrame, FileRoom } from "@/lib/viewers/file-frame";
 import type { ViewerProps } from "@/lib/viewers/types";
@@ -69,6 +71,7 @@ import {
 } from "./page-geometry";
 import { headerRoom, PageHeader, type PageMenu } from "./page-header";
 import { PaperPanel } from "./paper-panel";
+import { PEN_ONLY, PEN_SETTINGS, PenPanel } from "./pen-panel";
 import { headerName, type Person, peopleOf } from "./people";
 import { PeoplePanel } from "./people-panel";
 import { PeoplePlaces } from "./people-places";
@@ -83,7 +86,7 @@ import {
   pictureBox,
   TroubleBox,
 } from "./pictures";
-import { PEN_ONLY, Rail, type RailPlace, railHeight, TOOL_NAMES } from "./rail";
+import { Rail, type RailPlace, railHeight, TOOL_NAMES } from "./rail";
 import { RenamePanel } from "./rename-panel";
 import {
   continuedTitle,
@@ -96,13 +99,14 @@ import {
 } from "./save-state";
 import { TextBox } from "./text-boxes";
 import { type EditedBox, TextEditor } from "./text-editor";
-import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
+import { EraserPanel, MarkerPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
 import { useCalmLabel } from "./use-calm-label";
 import { useFold } from "./use-fold";
 import { useHandSeen } from "./use-hand-seen";
 import { useHoles } from "./use-holes";
 import { useLeaving } from "./use-leaving";
 import { PressingProvider, usePress } from "./use-press";
+import { useQuietWriting } from "./use-quiet-writing";
 import { usePageDoc, useSessionState } from "./use-session";
 import { useWhose } from "./use-whose";
 import { linksIn } from "./words";
@@ -129,6 +133,8 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
+  /** `onClose` leads to the river map, and not to the shelf. */
+  readonly fromRiver?: boolean;
   /** Makes another page in this one's notebook. Absent where nobody may write in that, or the page lies in none. */
   onNewPage?(next: NextPage): void | Promise<void>;
   /** It is only shown: it has no tools, no paper to choose and no name to give. One that may only be read has them, disabled. */
@@ -148,6 +154,14 @@ export interface KeeperbookPageProps {
   readonly ref?: Ref<PageHandle>;
 }
 
+/** What zoom takes beside a bar that lies at the foot: itself, and what is left free around both. */
+const ZOOM_WIDTH = 184;
+/** The most a phone's screen loses at both sides to its notch and its corners. */
+const NOTCHES = 124;
+/** What a lying bar takes of the foot, with the home indicator under it. */
+const FOOT_BAR = 98;
+/** How much higher a notice stands where zoom is above the bar. */
+const ZOOM_ROW = 56;
 const TOAST_MS = 2100;
 /** Nearer to an edge than this, writing would go under a notice there. */
 const NOTICE_REACH = 180;
@@ -181,7 +195,7 @@ const MENU_TITLES: Readonly<Record<PageMenu, string>> = {
   more: "More",
   contents: "Page contents",
   links: "Links",
-  pen: TOOL_NAMES.pen,
+  pen: PEN_SETTINGS,
   marker: TOOL_NAMES.marker,
   eraser: TOOL_NAMES.eraser,
   room: TOOL_NAMES.room,
@@ -231,6 +245,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const onNewPage = reading || state.notice === "role_lost" ? undefined : props.onNewPage;
   const { look, toggle: toggleTheme } = usePaperTheme();
   const [tools] = useState(() => createPageTools(account));
+  useEffect(() => tools.getState().follow(account), [tools, account]);
   const held = useStore(tools);
   const { tool, preferences, fingerDraws } = held;
   const toolState = useMemo(() => toolStateOf(held), [held]);
@@ -244,7 +259,10 @@ function OpenPage(props: KeeperbookPageProps) {
   const menuAnchor = useRef<HTMLElement | null>(null);
 
   const isMine = useWhose(root, rock, framed);
+  useQuietWriting(root, writable);
 
+  const [phone] = useState(isPhone);
+  const zoomIsAbove = useRef(false);
   const [width, setWidth] = useState(1280);
   /** `null` until the page was measured. */
   const [height, setHeight] = useState<number | null>(null);
@@ -315,6 +333,10 @@ function OpenPage(props: KeeperbookPageProps) {
   // --- words -----------------------------------------------------------------------------------------------------
 
   const [edited, setEdited] = useState<(EditedBox & { readonly key: number }) | null>(null);
+  // The hint of the Text tool has done its work, and would lie over the box.
+  useEffect(() => {
+    if (edited !== null) setToast((now) => (now?.words === HINTS.text ? null : now));
+  }, [edited]);
   const [heights] = useState(() => new Map<string, number>());
   const onHeight = useCallback(
     (id: string, height: number | null) => {
@@ -511,6 +533,14 @@ function OpenPage(props: KeeperbookPageProps) {
     [tools, tell],
   );
 
+  const switchFingerDraws = useCallback(
+    (on: boolean) => {
+      tools.getState().setFingerDraws(on);
+      tell(on ? "Finger drawing on" : "Finger drawing off");
+    },
+    [tools, tell],
+  );
+
   const chooseTool = useCallback(
     (next: ToolId, button: HTMLElement | null) => {
       doings.current += 1;
@@ -592,7 +622,10 @@ function OpenPage(props: KeeperbookPageProps) {
     (clientY: number) => {
       if (root === null) return;
       const y = clientY - root.getBoundingClientRect().y;
-      const least = NOTICE_REACH + Math.max(0, (strip.current?.offsetHeight ?? 0) - 52);
+      const least =
+        NOTICE_REACH +
+        (zoomIsAbove.current ? ZOOM_ROW : 0) +
+        Math.max(0, (strip.current?.offsetHeight ?? 0) - 52);
       const low = y > root.clientHeight - least;
       const high = y < least;
       if (low && high) setNoticeAtTop(y > root.clientHeight / 2);
@@ -671,6 +704,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const [dismissed, setDismissed] = useState<Notice["kind"] | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<NoticeAction>>(new Set());
   const { save: saveState } = state;
+  const hereWords = saveState === "offline" ? lampWords(state) : null;
   // What the session has to tell comes first; the page's own waits behind it.
   const said = pageNotice(state);
   const told =
@@ -690,8 +724,8 @@ function OpenPage(props: KeeperbookPageProps) {
       : { ...found, actions: found.actions.filter(can) };
 
   useEffect(() => {
-    if (saveState === "offline") say("Offline · Saved on this device");
-  }, [saveState, say]);
+    if (hereWords !== null) say(hereWords);
+  }, [hereWords, say]);
 
   /** Runs what a button promises; when it fails, the page says so and stays as it is. */
   const attempt = async (work: () => void | Promise<void>) => {
@@ -769,6 +803,8 @@ function OpenPage(props: KeeperbookPageProps) {
     ref,
     () => ({
       back: () => {
+        // The hand beside the pen can cause Android's Back: what is being written stays, and nothing else happens.
+        if (surface.current?.penIsDown()) return true;
         if (back()) return true;
         if (onClose === undefined) return false;
         // The page goes by itself, once it knows that everything is kept.
@@ -946,9 +982,8 @@ function OpenPage(props: KeeperbookPageProps) {
       toggleTheme();
     },
     onFingerDraws: (on) => {
-      tools.getState().setFingerDraws(on);
       closeMenu();
-      tell(on ? "Finger drawing on" : "Finger drawing off");
+      switchFingerDraws(on);
     },
     onPenOnly: (on) => {
       closeMenu();
@@ -966,22 +1001,27 @@ function OpenPage(props: KeeperbookPageProps) {
   const hasRail = !reading || boardOn;
   const railNeeds = railHeight({ penOnly: preferences.penOnly, hands });
   const railPlace: RailPlace =
-    rock !== null ? "rock" : onStone && (height ?? 0) < railNeeds ? "along" : "page";
+    rock !== null ? "rock" : phone || (onStone && (height ?? 0) < railNeeds) ? "along" : "page";
   const header = !boardOn && !framed;
   /** On the stone zoom is in the frame's bar, so that the whole small sheet can be written on. */
   const zoomStrip = !boardOn && !onStone;
+  /** A phone held upright has no room for zoom beside the lying bar. */
+  const barAtFoot = hasRail && railPlace === "along";
+  const zoomAbove = zoomStrip && barAtFoot && width < railNeeds + ZOOM_WIDTH + NOTCHES;
+  zoomIsAbove.current = zoomAbove;
   const clear: Clear = {
     header,
-    zoom: zoomStrip,
+    zoom: zoomStrip && (zoomAbove ? "above" : "foot"),
     rail: railPlace === "rock" || !hasRail ? null : railPlace === "along" ? "bottom" : railSide,
   };
   const clearTop = header ? 64 : 12;
+  const clearFoot = barAtFoot && !onStone ? FOOT_BAR : 0;
   /**
    * A bar that finds no place on the rock takes one of the small sheet instead of lying over it, and so it does on a tablet
-   * held upright. In a wider window the page's own margin is wider than the bar, and on a phone the paper needs the width.
+   * held upright and at a phone's foot. In a wider window the page's own margin is wider than the bar.
    */
   const upright = width >= PHONE_BELOW && width < MARGIN_FROM;
-  const beside = (onStone || upright) && !boardOn ? clear.rail : null;
+  const beside = (onStone || upright || phone) && !boardOn ? clear.rail : null;
 
   // Another room shows the same middle of the page; whoever was at its top is at its top again.
   const roomNow = stand?.room;
@@ -1067,6 +1107,7 @@ function OpenPage(props: KeeperbookPageProps) {
       preferences={preferences}
       side={railSide}
       place={railPlace}
+      aside={zoomStrip && barAtFoot && !zoomAbove}
       header={header}
       night={onStone}
       hidden={hidden}
@@ -1118,8 +1159,11 @@ function OpenPage(props: KeeperbookPageProps) {
             if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
               return;
             const area = root.getBoundingClientRect();
-            const fromRail =
-              railSide === "left" ? event.clientX - area.x : area.right - event.clientX;
+            const fromRail = barAtFoot
+              ? area.bottom - event.clientY
+              : railSide === "left"
+                ? event.clientX - area.x
+                : area.right - event.clientX;
             if ((header && event.clientY - area.y < 52) || fromRail < 68) fold.reveal();
           }}
           onDragOver={(event) => {
@@ -1152,6 +1196,7 @@ function OpenPage(props: KeeperbookPageProps) {
               people={people}
               menu={menu}
               onShelf={onClose === undefined ? undefined : close}
+              fromRiver={props.fromRiver}
               onMenu={openMenu}
               onUndo={() => undo(true)}
               onRedo={() => undo(false)}
@@ -1163,7 +1208,8 @@ function OpenPage(props: KeeperbookPageProps) {
             className={cn(
               "absolute inset-0",
               header && "top-[calc(52px+var(--safe-top))]",
-              beside === "bottom" && "bottom-[60px]",
+              beside === "bottom" &&
+                (onStone ? "bottom-[60px]" : "bottom-[calc(60px+var(--safe-bottom))]"),
               beside === "left" && "left-[76px]",
               beside === "right" && "right-[76px]",
             )}
@@ -1222,6 +1268,7 @@ function OpenPage(props: KeeperbookPageProps) {
                           view={view}
                           chrome={root}
                           clearTop={clearTop}
+                          clearFoot={clearFoot}
                           commit={commitText}
                           onTouch={touch}
                           onId={(id) =>
@@ -1276,6 +1323,7 @@ function OpenPage(props: KeeperbookPageProps) {
               view={view}
               hidden={hidden}
               side={otherSide}
+              bar={!barAtFoot ? null : zoomAbove ? "above" : "beside"}
               onZoom={(out) => zoomBy(surface.current, view, out)}
               onFit={() => surface.current?.fitWidth()}
             />
@@ -1305,7 +1353,12 @@ function OpenPage(props: KeeperbookPageProps) {
           )}
 
           {selectionBox !== null && selection.length > 0 && !editing && writable && (
-            <FloatingBar label="Selection" target={selectionBox} clearTop={clearTop}>
+            <FloatingBar
+              label="Selection"
+              target={selectionBox}
+              clearTop={clearTop}
+              clearFoot={clearFoot}
+            >
               {single?.type === "text" && linksIn(single.html).length > 0 && (
                 <ChromeButton
                   label="Links"
@@ -1352,7 +1405,13 @@ function OpenPage(props: KeeperbookPageProps) {
             className={cn(
               "pointer-events-none absolute inset-x-0 z-30 flex justify-center",
               // The small sheet has its notices and the selection's buttons at its foot.
-              onStone ? "top-3" : "bottom-[calc(20px+var(--safe-bottom))]",
+              onStone
+                ? "top-3"
+                : zoomAbove
+                  ? "bottom-[calc(132px+var(--safe-bottom))]"
+                  : barAtFoot
+                    ? "bottom-[calc(76px+var(--safe-bottom))]"
+                    : "bottom-[calc(20px+var(--safe-bottom))]",
             )}
           >
             {toast !== null && (
@@ -1400,15 +1459,20 @@ function OpenPage(props: KeeperbookPageProps) {
                 RAIL_MENUS.has(menu) ? (railPlace === "along" ? "top" : otherSide) : undefined
               }
               fromStart={framed && menu === "rename"}
+              icon={menu === "pen" ? "pen" : undefined}
               {...menuProps}
             >
               {menu === "pen" && (
                 <PenPanel
-                  slot={preferences.pen}
-                  pen={preferences.pens[preferences.pen]}
-                  shapeHold={preferences.shapeHold}
+                  preferences={preferences}
+                  onPen={(slot) => {
+                    tools.getState().choosePen(slot);
+                    say(`Pen ${slot + 1}`);
+                  }}
                   onEdit={tools.getState().editPen}
-                  onShapeHold={(shapeHold) => tools.getState().prefer({ shapeHold })}
+                  onPrefer={tools.getState().prefer}
+                  onPenOnly={hands ? switchPenOnly : undefined}
+                  finger={{ on: fingerDraws, onChange: switchFingerDraws }}
                 />
               )}
               {menu === "marker" && <MarkerPanel />}

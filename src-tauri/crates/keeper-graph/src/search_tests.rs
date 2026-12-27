@@ -154,6 +154,7 @@ impl SearchIndex for Told {
                 meaning: GraphSearchState::Building,
                 indexed: 3,
                 total: 4,
+                problem: None,
             },
             late: false,
         })
@@ -1117,4 +1118,1031 @@ async fn a_search_has_so_long_and_no_longer() {
     );
     let hour = Until::from(Instant::now() + Duration::from_secs(3_600));
     assert!(search(&hour).is_ok());
+}
+
+/// When `until` expires while validating ranked candidates in chunks (e.g. over
+/// a slow or cold filtered replica), `graph.search` aborts with
+/// `search_too_long` before scanning the remaining candidate chunks.
+#[test]
+fn chunked_candidate_validation_stops_promptly_when_until_expires() {
+    use keeper_ports::{ReplicaError, ReplicaState};
+
+    /// Wraps a replica and flips `until.off` after the first `files_entries`
+    /// chunk query so chunk 2 must never execute.
+    struct CancellingReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        file_queries: Arc<AtomicUsize>,
+    }
+
+    impl Replica for CancellingReplica {
+        fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            if sql.contains("files_entries") {
+                self.file_queries.fetch_add(1, Ordering::SeqCst);
+                self.off.store(true, Ordering::SeqCst);
+            }
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let w = World::new();
+    // Return 1,001 ranked file entries (requiring 3 chunks of 500 in `files()`).
+    let ranked: Vec<SearchRanked> = (0..1_001usize)
+        .map(|i| SearchRanked {
+            node: None,
+            entry: Some(format!("01F0000000000000000000{i:04}")),
+            title: vec![],
+            score: 1_000_000,
+            reasons: vec![GraphSearchReason::Words],
+            passage: Vec::new(),
+            near: None,
+        })
+        .collect();
+    let index = Told {
+        ranked: Mutex::new(Some(ranked)),
+        asked: Mutex::default(),
+    };
+    let off = Arc::new(AtomicBool::new(false));
+    let file_queries = Arc::new(AtomicUsize::new(0));
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::new(CancellingReplica {
+            inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            off: Arc::clone(&off),
+            file_queries: Arc::clone(&file_queries),
+        }),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let until = Until {
+        at: Instant::now() + Duration::from_secs(60),
+        off,
+    };
+    let input: Search =
+        serde_json::from_value(json!({"target": target(), "text": "tide"})).expect("input");
+    let err = search(&source, &input, Some(&index), Some(&until)).expect_err("must time out");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(err.reason, "search_too_long");
+    assert_eq!(
+        file_queries.load(Ordering::SeqCst),
+        1,
+        "must abort before chunk 2 once until expires"
+    );
+
+    // Cancellation during page assembly (folder lookup) must also fail with
+    // `search_too_long` instead of returning `Ok`.
+    struct PageCancellingReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        matched: Arc<AtomicBool>,
+        match_sql: &'static str,
+    }
+    impl Replica for PageCancellingReplica {
+        fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            if sql.contains(self.match_sql) {
+                self.matched.store(true, Ordering::SeqCst);
+                self.off.store(true, Ordering::SeqCst);
+            }
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    // 1. Cancellation during folder resolution in `Page::of`.
+    w.rank(vec![hit(None, Some(LOOSE), 1_000_000, "umowa")]);
+    let page_off = Arc::new(AtomicBool::new(false));
+    let page_matched = Arc::new(AtomicBool::new(false));
+    let page_source = Source {
+        database: DB.to_owned(),
+        replica: Arc::new(PageCancellingReplica {
+            inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            off: Arc::clone(&page_off),
+            matched: Arc::clone(&page_matched),
+            match_sql: "WITH RECURSIVE above",
+        }),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let page_until = Until {
+        at: Instant::now() + Duration::from_secs(60),
+        off: page_off,
+    };
+    let err = search(&page_source, &input, Some(&*w.told), Some(&page_until))
+        .expect_err("cancellation during page folder lookup must fail");
+    assert!(page_matched.load(Ordering::SeqCst), "folder query ran");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(err.reason, "search_too_long");
+
+    // 2. Cancellation during name-only fallback (`index: None`).
+    let name_off = Arc::new(AtomicBool::new(false));
+    let name_matched = Arc::new(AtomicBool::new(false));
+    let name_source = Source {
+        database: DB.to_owned(),
+        replica: Arc::new(PageCancellingReplica {
+            inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            off: Arc::clone(&name_off),
+            matched: Arc::clone(&name_matched),
+            match_sql: "FROM kg_nodes",
+        }),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let name_until = Until {
+        at: Instant::now() + Duration::from_secs(60),
+        off: name_off,
+    };
+    let err = search(&name_source, &input, None, Some(&name_until))
+        .expect_err("cancellation during name-only fallback must fail");
+    assert!(name_matched.load(Ordering::SeqCst), "name query ran");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(err.reason, "search_too_long");
+
+    // 3. Deep collection hierarchy: cancelling on the 2nd parent query during
+    // `Reader::path` must execute ZERO additional SQL queries in both ranked
+    // pagination and name-only fallback.
+    let deep_dir = tempdir().expect("dir");
+    let deep_replica = open(deep_dir.path());
+    let mut ops = vec![node(
+        ROOT,
+        "Collection",
+        "Harbour",
+        json!({"okf:profile_version": 2}),
+    )];
+    let mut prev = ROOT;
+    for depth in 1..=50u32 {
+        let col = 10_000 + depth;
+        ops.push(node(
+            col,
+            "Collection",
+            &format!("Depth {depth}"),
+            json!({}),
+        ));
+        ops.push(edge(20_000 + depth, "contains", prev, col, json!({})));
+        prev = col;
+    }
+    let leaf = 30_001u32;
+    ops.push(node(leaf, "Resource", "Deep Tide Chart", json!({})));
+    ops.push(edge(40_001, "contains", prev, leaf, json!({})));
+    deep_replica.mutate(ops).expect("seeded deep tree");
+
+    struct DeepPathReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        parent_queries: Arc<AtomicUsize>,
+        after_cancel: Arc<AtomicUsize>,
+    }
+    impl Replica for DeepPathReplica {
+        fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            if self.off.load(Ordering::SeqCst) {
+                self.after_cancel.fetch_add(1, Ordering::SeqCst);
+            }
+            if sql.contains("AS child") && sql.contains("n.kind = 'Collection'") {
+                let seen = self.parent_queries.fetch_add(1, Ordering::SeqCst) + 1;
+                if seen == 2 {
+                    self.off.store(true, Ordering::SeqCst);
+                }
+            }
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let deep_index = Told {
+        ranked: Mutex::new(Some(vec![hit(
+            Some(leaf),
+            None,
+            1_000_000,
+            "Deep Tide Chart",
+        )])),
+        asked: Mutex::default(),
+    };
+    for (label, idx) in [
+        ("ranked", Some(&deep_index as &dyn SearchIndex)),
+        ("name-only", None),
+    ] {
+        let off = Arc::new(AtomicBool::new(false));
+        let parent_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let deep_source = Source {
+            database: DB.to_owned(),
+            replica: Arc::new(DeepPathReplica {
+                inner: Arc::clone(&deep_replica) as Arc<dyn Replica>,
+                off: Arc::clone(&off),
+                parent_queries: Arc::clone(&parent_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let deep_until = Until {
+            at: Instant::now() + Duration::from_secs(60),
+            off,
+        };
+        let err = search(&deep_source, &input, idx, Some(&deep_until))
+            .expect_err("deep path cancellation must fail");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{label}");
+        assert_eq!(err.reason, "search_too_long", "{label}");
+        assert_eq!(
+            parent_queries.load(Ordering::SeqCst),
+            2,
+            "{label}: expected cancellation on 2nd parent query"
+        );
+        assert_eq!(
+            after_cancel.load(Ordering::SeqCst),
+            0,
+            "{label}: must execute zero SQL queries after cancellation"
+        );
+    }
+}
+
+/// An index that is there and cannot be read.
+struct Unread;
+
+impl SearchIndex for Unread {
+    fn rank(&self, _: &str, _: &str, _: &SearchQuestion) -> Option<SearchRanking> {
+        None
+    }
+
+    fn problem(&self, _: &str, domain: &str) -> Option<String> {
+        Some(format!("The search index of {domain} is damaged."))
+    }
+}
+
+/// The names answer then, and the answer says why nothing else does; a query
+/// that searches says it in place of a table. Without a problem the answer is
+/// as it was before there was a word for one.
+#[tokio::test]
+async fn an_index_that_cannot_be_read_is_told_with_the_answer() {
+    let w = World::new();
+    let replica = || Arc::clone(&w.replica) as Arc<dyn Replica>;
+    let d = dispatcher(replica(), Some(Arc::new(Unread)));
+    let answer = ask(&d, json!({"text": "tide"})).await.expect("an answer");
+    assert_eq!(shown(&answer), ["Tide table"]);
+    let why = format!("The search index of {DB} is damaged.");
+    assert_eq!(answer.index.problem.as_deref(), Some(why.as_str()));
+
+    let none = ask(&dispatcher(replica(), None), json!({"text": "tide"})).await;
+    let index = serde_json::to_value(none.expect("an answer").index).expect("json");
+    assert_eq!(index.get("problem"), None);
+    // As a keeper from before writes it.
+    let before: GraphSearchIndexVm = serde_json::from_value(index).expect("read");
+    assert_eq!(before.problem, None);
+}
+
+/// Cancelling a search through `Door::source()` during cold-cache schema
+/// discovery or inside `Lesser`'s snapshot retry loop must execute ZERO
+/// additional SQL statements in both ranked and name-only modes, return
+/// `DeadlineExceeded / search_too_long`, and leave the door usable for a
+/// subsequent non-cancelled search.
+#[test]
+fn search_cancels_inside_door_source_with_zero_extra_sql() {
+    use keeper_private::{At, Door, Texts};
+
+    struct OpenTexts;
+    impl Texts for OpenTexts {
+        fn here(&self, _: At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Trigger {
+        ColdSchema,
+        RetryLoop,
+    }
+
+    struct InnerDoorReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        trigger: Trigger,
+        cancel_on_trigger: bool,
+        triggered: Arc<AtomicUsize>,
+        schema_queries: Arc<AtomicUsize>,
+        after_cancel: Arc<AtomicUsize>,
+    }
+
+    impl InnerDoorReplica {
+        fn observe(&self, sql: &str, is_query_at: bool) -> bool {
+            if self.off.load(Ordering::SeqCst) {
+                self.after_cancel.fetch_add(1, Ordering::SeqCst);
+            }
+            if sql.contains("pragma_table_info") {
+                self.schema_queries.fetch_add(1, Ordering::SeqCst);
+            }
+            let hit = match self.trigger {
+                Trigger::ColdSchema => sql.contains("pragma_table_info"),
+                Trigger::RetryLoop => {
+                    is_query_at && !sql.contains("json_group_array") && sql.contains("kg_nodes")
+                }
+            };
+            if hit && self.triggered.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.cancel_on_trigger {
+                    self.off.store(true, Ordering::SeqCst);
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    impl Replica for InnerDoorReplica {
+        fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.observe(sql, false);
+            self.inner.query(sql, params)
+        }
+        fn query_at(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<keeper_ports::RowsAt, ReplicaError> {
+            let hit = self.observe(sql, true);
+            let (rows, rev) = self.inner.query_at(sql, params)?;
+            if hit && self.trigger == Trigger::RetryLoop {
+                // Force revision mismatch so `Lesser::steady` would retry if not cancelled.
+                return Ok((rows, Some("999999999".to_owned())));
+            }
+            Ok((rows, rev))
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let w = World::new();
+    w.rank(vec![hit(Some(PILOT), None, 1_000_000, "Pilot station")]);
+    let input: Search = serde_json::from_value(json!({
+        "target": target(),
+        "text": "pilot",
+        "mode": "words"
+    }))
+    .expect("search input");
+
+    // Control: without cancellation, the retry trigger hits the rewritten outer
+    // query (not the initial snapshot) and drives a genuine second schema read.
+    for (mode_label, idx) in [
+        ("ranked", Some(&*w.told as &dyn SearchIndex)),
+        ("name-only", None),
+    ] {
+        let off = Arc::new(AtomicBool::new(false));
+        let triggered = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let raw_source = Source {
+            database: DB.to_owned(),
+            replica: Arc::new(InnerDoorReplica {
+                inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+                off: Arc::clone(&off),
+                trigger: Trigger::RetryLoop,
+                cancel_on_trigger: false,
+                triggered: Arc::clone(&triggered),
+                schema_queries: Arc::clone(&schema_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let door = Door::new(None, Arc::new(OpenTexts));
+        let lesser = door.source(SERVER, &raw_source);
+        let ok = search(&lesser, &input, idx, None).expect("retry control must succeed");
+        assert_eq!(shown(&ok), ["Pilot station"], "{mode_label}");
+        assert!(
+            schema_queries.load(Ordering::SeqCst) >= 2,
+            "{mode_label}: moving revision on outer query must trigger a second schema read"
+        );
+    }
+
+    for trigger in [Trigger::ColdSchema, Trigger::RetryLoop] {
+        for (mode_label, idx) in [
+            ("ranked", Some(&*w.told as &dyn SearchIndex)),
+            ("name-only", None),
+        ] {
+            let off = Arc::new(AtomicBool::new(false));
+            let triggered = Arc::new(AtomicUsize::new(0));
+            let schema_queries = Arc::new(AtomicUsize::new(0));
+            let after_cancel = Arc::new(AtomicUsize::new(0));
+            let raw_source = Source {
+                database: DB.to_owned(),
+                replica: Arc::new(InnerDoorReplica {
+                    inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+                    off: Arc::clone(&off),
+                    trigger,
+                    cancel_on_trigger: true,
+                    triggered: Arc::clone(&triggered),
+                    schema_queries: Arc::clone(&schema_queries),
+                    after_cancel: Arc::clone(&after_cancel),
+                }),
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let door = Door::new(None, Arc::new(OpenTexts));
+            let lesser = door.source(SERVER, &raw_source);
+            let until = Until {
+                at: Instant::now() + Duration::from_secs(60),
+                off: Arc::clone(&off),
+            };
+            let err = search(&lesser, &input, idx, Some(&until))
+                .expect_err("cancelled Door::source search must fail");
+            assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{mode_label}");
+            assert_eq!(err.reason, "search_too_long", "{mode_label}");
+            assert_eq!(
+                triggered.load(Ordering::SeqCst),
+                1,
+                "{mode_label}: expected trigger to fire once"
+            );
+            assert_eq!(
+                schema_queries.load(Ordering::SeqCst),
+                1,
+                "{mode_label}: must not start a second schema discovery after cancel"
+            );
+            assert_eq!(
+                after_cancel.load(Ordering::SeqCst),
+                0,
+                "{mode_label}: must execute ZERO SQL statements after cancellation inside Door::source()"
+            );
+
+            // Reset `off` and confirm the same `Door::source()` still serves a
+            // subsequent non-cancelled search cleanly (no poisoned cache).
+            off.store(false, Ordering::SeqCst);
+            let ok = search(&lesser, &input, idx, None)
+                .expect("follow-up non-cancelled search on same Door::source must succeed");
+            assert_eq!(shown(&ok), ["Pilot station"], "{mode_label}");
+        }
+    }
+
+    // Expired outer deadline with a live inner deadline must still map to
+    // `DeadlineExceeded / search_too_long` (never `Unavailable / storage_unavailable`),
+    // both when pre-expired and when the outer deadline trips mid-search.
+    for (mode_label, idx) in [
+        ("ranked", Some(&*w.told as &dyn SearchIndex)),
+        ("name-only", None),
+    ] {
+        let door = Door::new(None, Arc::new(OpenTexts));
+        let raw_source = Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let lesser = door.source(SERVER, &raw_source);
+        let live_inner = Until {
+            at: Instant::now() + Duration::from_secs(60),
+            off: Arc::new(AtomicBool::new(false)),
+        };
+        let err =
+            keeper_private::with_deadline(Instant::now(), Arc::new(AtomicBool::new(true)), || {
+                search(&lesser, &input, idx, Some(&live_inner))
+            })
+            .expect_err("pre-expired outer deadline must fail search");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{mode_label} pre");
+        assert_eq!(err.reason, "search_too_long", "{mode_label} pre");
+
+        // Mid-flight outer cancellation during schema discovery while inner is live.
+        let outer_off = Arc::new(AtomicBool::new(false));
+        let triggered = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let mid_raw = Source {
+            database: DB.to_owned(),
+            replica: Arc::new(InnerDoorReplica {
+                inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+                off: Arc::clone(&outer_off),
+                trigger: Trigger::ColdSchema,
+                cancel_on_trigger: true,
+                triggered: Arc::clone(&triggered),
+                schema_queries: Arc::clone(&schema_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let mid_door = Door::new(None, Arc::new(OpenTexts));
+        let mid_lesser = mid_door.source(SERVER, &mid_raw);
+        let err = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&outer_off),
+            || search(&mid_lesser, &input, idx, Some(&live_inner)),
+        )
+        .expect_err("mid-flight outer deadline must fail search");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{mode_label} mid");
+        assert_eq!(err.reason, "search_too_long", "{mode_label} mid");
+        assert_eq!(
+            after_cancel.load(Ordering::SeqCst),
+            0,
+            "{mode_label} mid: zero extra SQL after outer cancellation"
+        );
+    }
 }

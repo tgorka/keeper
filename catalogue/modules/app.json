@@ -68,6 +68,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "the platform, and which operations are available here and why not",
@@ -132,6 +133,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "the caller's visible domains",
@@ -193,6 +195,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "whether keeper is serving, degraded or stopped",
@@ -340,6 +343,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "the channel and the features resolved for this device; no domain is named",
@@ -412,6 +416,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "each module of this build: ready, absent or failed",
@@ -638,6 +643,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "keeper's version, build and catalogue snapshot digest",

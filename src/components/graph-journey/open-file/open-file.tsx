@@ -100,8 +100,11 @@ function Frame(props: OpenFileProps) {
 
   // ── The way out ──
 
-  /** The way pressed last, while the viewer is asked; `stays`: the file itself stays open. */
-  const way = useRef<{ go: () => void; stays: boolean } | null>(null);
+  /**
+   * The way pressed last, while the viewer is asked; `stays`: the file itself stays open. `not`: told when
+   * nobody went that way.
+   */
+  const way = useRef<{ go: () => void; stays: boolean; not?: () => void } | null>(null);
   const ask = useRef<(go: () => void) => void>((go) => go());
   const [asking, setAsking] = useState(false);
   /** The file goes, and nobody is asked any more. */
@@ -171,10 +174,13 @@ function Frame(props: OpenFileProps) {
     });
   });
   const leave = useCallback(
-    (go: () => void, stays = false) => {
-      const under = way.current !== null;
-      way.current = { go, stays };
-      if (under) return;
+    (go: () => void, not?: () => void, stays = false) => {
+      const before = way.current;
+      way.current = { go, stays, not };
+      if (before !== null) {
+        before.not?.();
+        return;
+      }
       const late = setTimeout(() => setAsking(true), SHOW_ASKING_MS);
       store
         .mayLeave()
@@ -187,16 +193,18 @@ function Frame(props: OpenFileProps) {
           clearTimeout(late);
           const taken = way.current;
           way.current = null;
-          if (!mounted.current) return;
-          setAsking(false);
-          if (!may || taken === null) return;
+          if (mounted.current) setAsking(false);
+          if (!mounted.current || !may || taken === null) {
+            taken?.not?.();
+            return;
+          }
           if (taken.stays) taken.go();
           else pass(taken.go);
         });
     },
     [store, pass],
   );
-  ask.current = (go) => leave(go, true);
+  ask.current = (go) => leave(go, undefined, true);
   const back = useCallback(() => {
     const { room, want } = latest.current.file;
     if (room === "full" && store.host.stand().rooms.includes("stone")) want("stone");

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Standalone unlock window document (Story 2.5, E02-REQ-23..25):
+         loaded by the isolated `unlock_mode` process with `incognito(true)` (zero persistent
+         webview storage), zero plugins, zero app stores, and zero `localStorage` access.
+         Appearance follows `prefers-color-scheme` only. -->
+    <title>Unlock keeper</title>
+    <script>
+      (() => {
+        const chosen = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        document.documentElement.classList.add(chosen);
+        document.documentElement.style.colorScheme = chosen;
+      })();
+    </script>
+  </head>
+
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/unlock-main.tsx"></script>
+  </body>
+</html>

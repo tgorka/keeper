@@ -198,6 +198,59 @@ describe("what lies on the shelf", () => {
     await sound(container);
   });
 
+  it("leads to the server where this device knows none, as no drive can come", async () => {
+    const [onChooseDrive, onSetServer] = [vi.fn(), vi.fn()];
+    const { container } = await show(new FakeShelf({ drives: [] }), { onChooseDrive, onSetServer });
+    expect(await screen.findByText(/^No server is set on this device\./)).toBeInTheDocument();
+    expect(screen.queryByText("Choose a drive to start writing.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Set the server" }));
+    expect(onSetServer).toHaveBeenCalled();
+    expect(onChooseDrive).not.toHaveBeenCalled();
+    await sound(container);
+  });
+
+  it("says that its server is out of reach, but not of a moment without it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const shelf = filled();
+      await show(shelf);
+      const words = () => screen.queryByText("Offline · Showing what is on this device");
+      act(() => shelf.link(false));
+      act(() => vi.advanceTimersByTime(2_000));
+      act(() => shelf.link(true));
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(words()).toBeNull();
+      act(() => shelf.link(false));
+      act(() => vi.advanceTimersByTime(2_000));
+      act(() => shelf.link(false));
+      act(() => vi.advanceTimersByTime(1_500));
+      expect(words()).toBeVisible();
+      expect(tiles().length).toBeGreaterThan(0);
+      expect(screen.getByRole("button", { name: "New page" })).toBeEnabled();
+      act(() => shelf.link(true));
+      expect(words()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says of a page that waits without a server that it is saved here, not that it syncs", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const shelf = filled();
+      shelf.entries = [page("Alone", 2, { state: "unsaved" })];
+      await show(shelf);
+      expect(tile("Alone")).toHaveAccessibleName(/Syncing…/);
+      act(() => shelf.link(false));
+      act(() => vi.advanceTimersByTime(3_500));
+      expect(tile("Alone")).toHaveAccessibleName(/Offline · Saved on this device/);
+      act(() => shelf.link(true));
+      expect(tile("Alone")).toHaveAccessibleName(/Syncing…/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps what it showed when a later reading fails offline", async () => {
     const shelf = filled();
     await show(shelf);
@@ -234,7 +287,9 @@ describe("what lies on the shelf", () => {
       page("Alone (2)", 1, { conflictCopy: true }),
     ];
     await show(shelf);
-    expect(tile("Alone")).toHaveAccessibleName(/Offline · Saved on this device/);
+    // Its server may well be there: that the drive does not have it yet is no sign.
+    expect(tile("Alone")).toHaveAccessibleName(/Saved on this device/);
+    expect(tile("Alone")).not.toHaveAccessibleName(/Offline/);
     expect(tile("Alone (2)")).toHaveAccessibleName(
       /Second version\. This page was changed in two places at once\./,
     );
@@ -246,7 +301,7 @@ describe("a new page", () => {
     const shelf = filled();
     shelf.pages = () => Promise.reject(new ShelfFailure("offline", "no network"));
     const { onOpenPage } = await show(shelf);
-    expect(await screen.findByText("Offline · This drive isn’t on this device yet.")).toBeVisible();
+    expect(await screen.findByText("This drive isn’t on this device yet.")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "New page" }));
     await waitFor(() => expect(onOpenPage).toHaveBeenCalled());
   });
@@ -446,6 +501,21 @@ describe("other notes", () => {
     expect(titleMatches("North ridge", "ridge nor")).toBe(true);
   });
 
+  it("leave private ones out and count those of the notebook, though nothing else is there", async () => {
+    const shelf = filled();
+    const diary = { ...note("Diary", `${FIELD.path}/diary.md`), tags: ["private"] };
+    shelf.ordinary = [...shelf.ordinary, diary];
+    const { container } = await show(shelf);
+    expect(screen.getByText("1 private")).toBeInTheDocument();
+    expect(screen.queryByText("Diary")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Field notes" }));
+    expect(screen.getByText("1 private")).toBeInTheDocument();
+    expect(screen.queryByText("No notes found.")).toBeNull();
+    await sound(container);
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    expect(screen.queryByText(/ private$/)).toBeNull();
+  });
+
   it("are read, not written, and Back returns to the row", async () => {
     const onEditNote = vi.fn();
     const { container } = await show(filled(), { onEditNote });
@@ -498,5 +568,321 @@ describe("other notes", () => {
     expect(bodyOf("---\ntags: [a]\n---\n\n# Title\n")).toBe("# Title\n");
     expect(bodyOf("---\n---\nText")).toBe("Text");
     expect(bodyOf("Text\n---\nmore\n---\n")).toBe("Text\n---\nmore\n---\n");
+  });
+});
+
+describe("pre-upgrade legacy work recovery", () => {
+  it("offers Keep in my account and two-step Discard for preserved legacy pages", async () => {
+    const shelf = filled();
+    let items = [
+      {
+        owner: "device\ns1\nhome\np-old-1",
+        legacyPrincipal: "device",
+        server: "s1",
+        domain: "home",
+        entryId: "p-old-1",
+        title: "Old Field Sketch",
+        changedMs: 500,
+        pictureCount: 1,
+        unattributed: true,
+      },
+      {
+        owner: "account:org:ana\ns1\nhome\np-old-2",
+        legacyPrincipal: "account:org:ana",
+        server: "s1",
+        domain: "home",
+        entryId: "p-old-2",
+        title: "Old Meeting Notes",
+        changedMs: 400,
+        pictureCount: 0,
+        unattributed: false,
+      },
+    ];
+    shelf.legacyWork = vi.fn(async () => items);
+    shelf.adoptLegacy = vi.fn(async (owner: string) => {
+      items = items.filter((one) => one.owner !== owner);
+      return true;
+    });
+    shelf.discardLegacy = vi.fn(async (owner: string) => {
+      items = items.filter((one) => one.owner !== owner);
+      return true;
+    });
+
+    const { container } = await show(shelf);
+    const section = await screen.findByRole("region", {
+      name: "Unsent pages from an earlier version",
+    });
+    expect(within(section).getByText(/Old Field Sketch/)).toBeInTheDocument();
+    expect(within(section).getByText(/1 unsent picture/)).toBeInTheDocument();
+    expect(within(section).getByText(/keeper does not know whose they are/)).toBeInTheDocument();
+    await sound(container);
+
+    // Keep the first item in current account.
+    fireEvent.click(within(section).getAllByRole("button", { name: "Keep in my account" })[0]);
+    await waitFor(() =>
+      expect(shelf.adoptLegacy).toHaveBeenCalledWith("device\ns1\nhome\np-old-1"),
+    );
+    await waitFor(() => expect(within(section).queryByText(/Old Field Sketch/)).toBeNull());
+
+    // Two-step discard for the second item: first click asks confirmation without deleting yet.
+    fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
+    expect(shelf.discardLegacy).not.toHaveBeenCalled();
+    fireEvent.click(within(section).getByRole("button", { name: "Keep it" }));
+    expect(shelf.discardLegacy).not.toHaveBeenCalled();
+
+    fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Discard for good" }));
+    await waitFor(() =>
+      expect(shelf.discardLegacy).toHaveBeenCalledWith("account:org:ana\ns1\nhome\np-old-2"),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Unsent pages from an earlier version" }),
+      ).toBeNull(),
+    );
+  });
+
+  it("shows an actionable error when adoptLegacy or discardLegacy returns false", async () => {
+    const shelf = filled();
+    shelf.legacyWork = vi.fn(async () => [
+      {
+        owner: "device\ns1\nhome\np-busy",
+        legacyPrincipal: "device",
+        server: "s1",
+        domain: "home",
+        entryId: "p-busy",
+        title: "Busy Draft",
+        changedMs: 100,
+        pictureCount: 0,
+        unattributed: true,
+      },
+    ]);
+    shelf.adoptLegacy = vi.fn(async () => false);
+    shelf.discardLegacy = vi.fn(async () => false);
+
+    await show(shelf);
+    const section = await screen.findByRole("region", {
+      name: "Unsent pages from an earlier version",
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Keep in my account" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Couldn’t recover these changes right now/,
+    );
+
+    fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Discard for good" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Couldn’t discard these changes right now/,
+    );
+  });
+
+  it("shows legacy recovery errors even when no writable drive is present", async () => {
+    const shelf = filled();
+    shelf.drivesHere = [];
+    shelf.legacyWork = vi.fn(async () => [
+      {
+        owner: "device\ns1\nhome\np-nodrive",
+        legacyPrincipal: "device",
+        server: "s1",
+        domain: "home",
+        entryId: "p-nodrive",
+        title: "No Drive Draft",
+        changedMs: 100,
+        pictureCount: 0,
+        unattributed: true,
+      },
+    ]);
+    shelf.adoptLegacy = vi.fn(async () => false);
+
+    await show(shelf);
+    const section = await screen.findByRole("region", {
+      name: "Unsent pages from an earlier version",
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Keep in my account" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Couldn’t recover these changes right now/,
+    );
+  });
+
+  it("closes open note readers and trash dialogs on live account switch and ignores stale recovery completions", async () => {
+    const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+    const setActor = (actorId: string, revision: number) => {
+      accountStore
+        .getState()
+        .setSubscribedVm({ ...NO_ACCOUNT, configured: false, state: "none", revision });
+      hqHolderStore.getState().setHolder({
+        kind: "person",
+        server: "https://hq.example",
+        actorId,
+        clientId: `c-${actorId}`,
+      });
+    };
+
+    try {
+      setActor("alice", 1);
+      const shelf = filled();
+      const removeSpy = vi.spyOn(shelf, "remove").mockResolvedValue();
+      const { container } = await show(shelf);
+
+      // 1. Alice opens a note -> Bob switches in with no drives -> Alice's note disappears immediately.
+      fireEvent.click(screen.getByRole("button", { name: /Route details/ }));
+      expect(await screen.findByText(/The first train leaves/)).toBeInTheDocument();
+      shelf.drivesHere = [];
+      act(() => setActor("bob", 2));
+      expect(screen.queryByText(/The first train leaves/)).toBeNull();
+      expect(screen.queryByText("Route details")).toBeNull();
+
+      // 2. Alice opens a trash confirmation dialog -> Bob switches in -> dialog closes immediately.
+      shelf.drivesHere = [HOME];
+      act(() => setActor("alice", 3));
+      await screen.findByRole("button", { name: /More for North ridge/ });
+      await choose("North ridge", "Move to trash");
+      expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+      act(() => setActor("bob", 4));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(removeSpy).not.toHaveBeenCalled();
+
+      // 3. A delayed Alice adoptLegacy returning false must not cancel Bob's refresh or leave Bob busy.
+      let resolveAliceAdopt: ((ok: boolean) => void) | null = null;
+      shelf.legacyWork = vi.fn(async () => {
+        const holder = hqHolderStore.getState().holder;
+        if (holder?.kind === "person" && holder.actorId === "alice") {
+          return [
+            {
+              owner: "device\nhttps://hq.example\nhome\np-stale",
+              legacyPrincipal: "device",
+              server: "https://hq.example",
+              domain: "home",
+              entryId: "p-stale",
+              title: "Alice Stale",
+              changedMs: 100,
+              pictureCount: 0,
+              unattributed: true,
+            },
+          ];
+        }
+        return [];
+      });
+      shelf.adoptLegacy = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveAliceAdopt = resolve;
+          }),
+      );
+      act(() => setActor("alice", 5));
+      const section = await screen.findByRole("region", {
+        name: "Unsent pages from an earlier version",
+      });
+      fireEvent.click(within(section).getByRole("button", { name: "Keep in my account" }));
+      act(() => setActor("bob", 6));
+      await act(async () => {
+        resolveAliceAdopt?.(false);
+        await Promise.resolve();
+      });
+      await waitFor(() =>
+        expect(container.querySelector("main")).toHaveAttribute("aria-busy", "false"),
+      );
+      expect(screen.queryByRole("alert")?.textContent ?? "").toBe("");
+    } finally {
+      accountStore.setState({
+        vm: NO_ACCOUNT,
+        mirrorStatus: "pending",
+        awaitingSubscription: true,
+        mirrorRetryNonce: 0,
+      });
+      hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
+    }
+  });
+
+  it("never flashes cached legacy titles across accounts on remount or live switch and resets discard confirm", async () => {
+    const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+    const setActor = (actorId: string, revision: number) => {
+      accountStore
+        .getState()
+        .setSubscribedVm({ ...NO_ACCOUNT, configured: false, state: "none", revision });
+      hqHolderStore.getState().setHolder({
+        kind: "person",
+        server: "https://hq.example",
+        actorId,
+        clientId: `c-${actorId}`,
+      });
+    };
+
+    try {
+      setActor("alice", 1);
+      const shelf = filled();
+      let resolveBobLegacy:
+        | ((items: readonly import("@/lib/keeperbook/shelf").LegacyWork[]) => void)
+        | null = null;
+      shelf.legacyWork = vi.fn(
+        (): Promise<readonly import("@/lib/keeperbook/shelf").LegacyWork[]> => {
+          const holder = hqHolderStore.getState().holder;
+          if (holder?.kind === "person" && holder.actorId === "alice") {
+            return Promise.resolve([
+              {
+                owner: "account:org:alice\nhttps://hq.example\nhome\np-priv",
+                legacyPrincipal: "account:org:alice",
+                server: "https://hq.example",
+                domain: "home",
+                entryId: "p-priv",
+                title: "Alice Private Legacy Title",
+                changedMs: 100,
+                pictureCount: 0,
+                unattributed: false,
+              },
+            ]);
+          }
+          return new Promise((resolve) => {
+            resolveBobLegacy = resolve;
+          });
+        },
+      );
+      shelf.discardLegacy = vi.fn(async () => true);
+
+      // 1. Alice sees her legacy item and opens the discard confirmation.
+      const first = await show(shelf);
+      expect(await screen.findByText(/Alice Private Legacy Title/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+      expect(screen.getByRole("button", { name: "Discard for good" })).toBeInTheDocument();
+
+      // 2. Unmount, switch to Bob, remount the SAME singleton shelf -> Bob's very first render
+      //    (while Bob's async legacyWork is still pending!) must NOT show Alice's title.
+      first.unmount();
+      setActor("bob", 2);
+      const bobView = render(
+        <KeeperbookShelf shelf={shelf} onOpenPage={vi.fn()} onLeave={null} draw={draw} />,
+      );
+      expect(screen.queryByText(/Alice Private Legacy Title/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Discard for good" })).toBeNull();
+      act(() => resolveBobLegacy?.([]));
+      await waitFor(() =>
+        expect(bobView.container.querySelector("main")).toHaveAttribute("aria-busy", "false"),
+      );
+      expect(screen.queryByText(/Alice Private Legacy Title/)).toBeNull();
+      bobView.unmount();
+
+      // 3. Live switch while mounted: Alice opens discard confirm, switches directly to Bob ->
+      //    synchronous render hides Alice's title and clears discard confirm immediately.
+      setActor("alice", 3);
+      const live = await show(shelf);
+      expect(await screen.findByText(/Alice Private Legacy Title/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+      expect(screen.getByRole("button", { name: "Discard for good" })).toBeInTheDocument();
+      act(() => setActor("bob", 4));
+      expect(screen.queryByText(/Alice Private Legacy Title/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Discard for good" })).toBeNull();
+      act(() => resolveBobLegacy?.([]));
+      live.unmount();
+    } finally {
+      accountStore.setState({
+        vm: NO_ACCOUNT,
+        mirrorStatus: "pending",
+        awaitingSubscription: true,
+        mirrorRetryNonce: 0,
+      });
+      hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
+    }
   });
 });

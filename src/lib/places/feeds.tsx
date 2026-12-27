@@ -22,7 +22,9 @@ import {
 } from "@/lib/contributions/nodes";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
+import { usePlatformStore } from "@/lib/stores/platform";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import {
   COMPANION_SIGN,
@@ -30,13 +32,13 @@ import {
   PEOPLE_SIGN,
   PINNED_COMPANION_SIGN,
   ROOMS_SIGN,
+  SETTINGS_SIGN,
+  WINDOWS_SIGN,
   WORKFLOWS_SIGN,
 } from "./later";
 import { MessagesPlace } from "./messages";
 import { useModuleNodes, useSettingsNodes } from "./module-nodes";
 import { areOpen, offerSettings, settingsStore } from "./module-settings";
-import { SettingsPlace } from "./settings";
-import { WindowsPlace } from "./windows";
 
 /** Whether the companion is on; where the switch could not be read its feed asks on by itself. */
 function useCompanionWanted(): boolean {
@@ -77,6 +79,19 @@ const LateRoomsPlace = laterFeed(ROOMS_SIGN, async () => ({
 const LateWorkflowsPlace = laterFeed(WORKFLOWS_SIGN, async () => ({
   default: (await import("./workflows")).WorkflowsPlace,
 }));
+const useSettingsWanted = (): boolean => !useHiddenViews().includes("settings");
+export const LateSettingsPlace = laterFeed(
+  SETTINGS_SIGN,
+  async () => ({ default: (await import("./settings")).SettingsPlace }),
+  useSettingsWanted,
+);
+/** Where keeper has windows to list: a phone has one, and no command that lists it. */
+const useHasWindows = (): boolean => usePlatformStore((s) => s.disclosure === null);
+export const LateWindowsPlace = laterFeed(
+  WINDOWS_SIGN,
+  async () => ({ default: (await import("./windows")).WindowsPlace }),
+  useHasWindows,
+);
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
@@ -86,8 +101,8 @@ export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["pinned-companion", LatePinnedCompanionPlace],
   ["workflows", LateWorkflowsPlace],
   ["people", LatePeoplePlace],
-  ["settings", SettingsPlace],
-  ["windows", WindowsPlace],
+  ["settings", LateSettingsPlace],
+  ["windows", LateWindowsPlace],
 ];
 
 const NONE: readonly never[] = [];
@@ -167,7 +182,7 @@ export function PhonePlaceFeeds() {
   return (
     <>
       <MessagesPlace />
-      <SettingsPlace />
+      <LateSettingsPlace />
     </>
   );
 }

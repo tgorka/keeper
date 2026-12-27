@@ -24,6 +24,7 @@ import axe from "axe-core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
+import { keepQuiet } from "@/lib/quiet";
 import { RIVER_IDS } from "../../../dev/river-fixture";
 import { type RiverTransport, riverTransport } from "../../../dev/river-transport";
 import { AMBIENCE_COOKIE, insideWater, MAX_LEAVES, SCENES } from "./ambience.ts";
@@ -579,6 +580,20 @@ describe("held where it would be in the way", () => {
     await waitFor(() => expect(view()).toHaveAttribute("data-ambient", "held"));
   });
 
+  it("stands while it is quiet, at once and without a drawing of the map, and goes on after", async () => {
+    await opened();
+    const letGo = keepQuiet();
+    // Outside of `act`: nothing of React's has to come first.
+    expect(view()).toHaveAttribute("data-ambient", "held");
+    // The window loses the focus and has it again under the pen: React writes its own word anew.
+    act(() => void window.dispatchEvent(new Event("blur")));
+    expect(view()).toHaveAttribute("data-ambient", "paused");
+    act(() => void window.dispatchEvent(new Event("focus")));
+    expect(view()).toHaveAttribute("data-ambient", "held");
+    act(() => letGo());
+    expect(view()).toHaveAttribute("data-ambient", "running");
+  });
+
   it("stands while the person types, and a moment longer", async () => {
     render(<input aria-label="A note beside the map" />);
     await opened();
@@ -618,6 +633,17 @@ describe("held where it would be in the way", () => {
     expect(result.current.ambient).toBe("off");
     act(() => result.current.toggleMotion());
     expect(result.current.ambient).toBe("running");
+  });
+
+  it("times no frame while it is quiet, as somebody else's work would be in it, and does after", async () => {
+    const frames = framesTake(12);
+    const { result } = renderHook(() => useAmbience("bend", "a"));
+    const letGo = keepQuiet();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 1_600)));
+    expect(frames).not.toHaveBeenCalled();
+    expect(result.current.ambient).toBe("running");
+    letGo();
+    await waitFor(() => expect(result.current.ambient).toBe("held"), { timeout: 4_000 });
   });
 
   it("runs on where a frame costs the page next to nothing", async () => {

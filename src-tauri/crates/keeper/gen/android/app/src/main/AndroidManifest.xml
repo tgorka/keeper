@@ -64,8 +64,13 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.keeper"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
+        <!--
+          Every change of the device keeper can take without a new window: a new one loads the
+          page again under the person's hand. A changed font or display size, a keyboard, a
+          trackpad or a screen that is plugged in and the colours of a new wallpaper are among them.
+        -->
         <activity
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|touchscreen|screenSize|smallestScreenSize|screenLayout|density|fontScale|fontWeightAdjustment|locale|layoutDirection|grammaticalGender|uiMode|colorMode|assetsPaths|mcc|mnc"
             android:launchMode="singleTask"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"

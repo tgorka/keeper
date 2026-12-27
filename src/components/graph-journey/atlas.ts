@@ -51,6 +51,8 @@ import { containsEdge, LINKS_TO } from "./river-edges";
 
 /** The root's name when it holds several drives. */
 export const ALL_DRIVES = "All drives";
+/** By priority, as under every sort, and then by last updated (newest first; D-126). */
+const BY_UPDATED = "updated";
 /** By priority, as under every sort, and then by title. */
 const BY_TITLE = "title";
 /** After every `keeper:priority`: what has none follows what has one. */
@@ -540,6 +542,13 @@ const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /** How two nodes of one priority stand under `sort`; 0 when it cannot say across drives. */
 function compareBy(sort: string, a: GraphRiverNodeVm, b: GraphRiverNodeVm): number {
+  if (sort === "updated") {
+    const [x, y] = [a.updated_ms, b.updated_ms];
+    if (x == null || y == null) {
+      return x == null && y == null ? byText(a.title, b.title) : x == null ? 1 : -1;
+    }
+    return (x < y ? 1 : x > y ? -1 : 0) || byText(a.title, b.title);
+  }
   if (sort === "title") return byText(a.title, b.title);
   if (sort !== "date") return 0;
   const [x, y] = [a.date ?? "", b.date ?? ""];
@@ -547,9 +556,9 @@ function compareBy(sort: string, a: GraphRiverNodeVm, b: GraphRiverNodeVm): numb
   return byText(y, x) || byText(a.title, b.title);
 }
 
-/** A stone's sort, and whether a person chose it; else each drive lists its own part by its own. */
+/** A stone's sort, passed to every drive in a multi-drive merge so pages share one order. */
 type Sorted = Pick<GraphStoneViewVm, "sort" | "sort_chosen">;
-const asked = (view: Sorted) => (view.sort_chosen ? view.sort : undefined);
+const asked = (view: Sorted) => view.sort;
 
 /** Two nodes as every list of the map has them: by priority, lower first, then `sort`. */
 const compareIn = (sort: string, a: GraphRiverNodeVm, b: GraphRiverNodeVm): number =>
@@ -772,8 +781,13 @@ export class Atlas {
     return kept;
   }
 
-  /** The member collections of `id`, in `sort`'s order, else as its drive lists them. */
-  private childrenOf(drive: DomainVm, id: string, sort?: string): Promise<GraphFindHitVm[]> {
+  /** The member collections of `id`, in `sort`'s order, defaulting to `updated` so sort-agnostic
+   *  callers (`readTop`, `ownTop`, `locate`, `trunkFrom`, `topFolder`) share cache entries with `seen`. */
+  private childrenOf(
+    drive: DomainVm,
+    id: string,
+    sort: string = BY_UPDATED,
+  ): Promise<GraphFindHitVm[]> {
     return this.keep(this.of(drive).children, `${sort} ${id}`, async () => {
       const out: GraphFindHitVm[] = [];
       let after: string | null = null;
@@ -1023,6 +1037,12 @@ export class Atlas {
     const members = (seen.length === 0 ? group.members : seen).map(({ node }) => node);
     // One priority: the lowest, with its band.
     const lead = members.reduce((best, node) => (numberOf(node) < numberOf(best) ? node : best));
+    // One last-updated time: the most recent across the visible drives (D-126).
+    const updated = members.reduce<number | undefined>(
+      (best, { updated_ms }) =>
+        updated_ms == null ? best : best == null || updated_ms > best ? updated_ms : best,
+      undefined,
+    );
     return {
       ...first,
       id: group.id,
@@ -1035,6 +1055,7 @@ export class Atlas {
         first.stands_for === "graph" && members.some((node) => node.stands_for === "folder")
           ? "folder"
           : first.stands_for,
+      ...(updated === undefined ? {} : { updated_ms: updated }),
     };
   }
 
@@ -1128,11 +1149,12 @@ export class Atlas {
       return { ...first.stone, node, role, bank, tagged, sentence, rows };
     }
     const view: GraphStoneViewVm = group.root
-      ? { mode: "names", rows: 2, sort: BY_TITLE, stored: false }
+      ? { mode: "names", rows: 2, sort: BY_UPDATED, sort_chosen: false, stored: false }
       : { ...first.stone.view };
-    // By title only where every drive's part is; one that keeps its own order keeps it in the weave.
-    if (view.sort_chosen) parts = await this.partsOf(group, ask, view.sort);
-    else if (parts.some(({ stone }) => stone.view.sort !== BY_TITLE)) view.sort = "order";
+    // Every drive's rows must share the stone's sort before they merge across drives.
+    if (parts.some(({ stone }) => stone.view.sort !== view.sort)) {
+      parts = await this.partsOf(group, ask, view.sort);
+    }
     const under = await this.seen(group, view, ask);
     const entries = parts.reduce((sum, { stone }) => sum + stone.entries, 0);
     const files = parts.flatMap(({ drive, stone }) =>
@@ -1573,7 +1595,7 @@ export class Atlas {
         failed: [],
       };
     }
-    let view: Sorted = { sort: input.sort ?? BY_TITLE, sort_chosen: true };
+    let view: Sorted = { sort: input.sort ?? BY_UPDATED, sort_chosen: true };
     if (group === null || !listing) {
       const found = await this.mixed(asks, input, view);
       // Found by its words, a folder keeps the title it was found by; else it is the map's.
@@ -2192,11 +2214,13 @@ function oneIndex(all: readonly GraphSearchIndexVm[]): GraphSearchIndexVm | null
       : all.some((one) => one[side] === "ready")
         ? "ready"
         : "absent";
+  const problems = all.flatMap(({ problem }) => problem ?? []);
   return {
     words: state("words"),
     meaning: state("meaning"),
     indexed: all.reduce((sum, one) => sum + one.indexed, 0),
     total: all.reduce((sum, one) => sum + one.total, 0),
+    ...(problems.length === 0 ? {} : { problem: problems.join(" ") }),
   };
 }
 

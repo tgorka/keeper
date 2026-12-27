@@ -46,6 +46,7 @@ mod write;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ use encoder::Encoder;
 use follow::Work;
 use kind::Kind;
 use room::Room;
+pub use store::Unreadable;
 
 /// A domain to index.
 pub struct Domain {
@@ -262,18 +264,24 @@ impl Indexes {
     /// tenths of a second for a large drive. One that cannot be opened is
     /// told in the log and tried again by [`Self::follow`].
     pub fn open(domains: Vec<Domain>) -> Self {
-        Self::with(domains, true, room::MOST)
+        Self::open_as(domains, Unreadable::default())
+    }
+
+    /// As [`Self::open`], and what cannot be read becomes what `unreadable`
+    /// says.
+    pub fn open_as(domains: Vec<Domain>, unreadable: Unreadable) -> Self {
+        Self::with(domains, true, room::MOST, unreadable)
     }
 
     /// Opens the indexes that are there, as they are now, to ask and never to
     /// write: for a process that asks once beside the one that keeps them.
     /// [`Self::follow`] does nothing.
     pub fn open_existing(domains: Vec<Domain>) -> Self {
-        Self::with(domains, false, room::MOST)
+        Self::with(domains, false, room::MOST, Unreadable::Stays)
     }
 
     /// With room for so many bytes of source code, all domains together.
-    fn with(domains: Vec<Domain>, keep: bool, most: u64) -> Self {
+    fn with(domains: Vec<Domain>, keep: bool, most: u64, unreadable: Unreadable) -> Self {
         let mut encoders: Vec<Arc<Encoder>> = Vec::new();
         let room = Arc::new(Room::new(most, domains.len()));
         let drives = domains
@@ -290,7 +298,8 @@ impl Indexes {
                         }
                     }
                 });
-                Arc::new(Drive::open(domain, encoder, keep, (Arc::clone(&room), at)))
+                let room = (Arc::clone(&room), at);
+                Arc::new(Drive::open(domain, encoder, keep, room, unreadable))
             })
             .collect();
         Self {
@@ -307,6 +316,25 @@ impl Indexes {
         for drive in &self.drives {
             follow::start(drive, &self.work);
         }
+    }
+
+    /// Has the index of `domain` made anew though it cannot be read, because a
+    /// person said so. What was there goes once the new one stands. The
+    /// background work does it, so [`Self::follow`] comes first. Whether there
+    /// is such a domain.
+    pub fn make_anew(&self, server: &str, domain: &str) -> bool {
+        let Some(drive) = self.drive(server, domain).filter(|drive| drive.keep) else {
+            return false;
+        };
+        drive.anew.store(true, Ordering::Release);
+        drive.mail.wake.notify_one();
+        true
+    }
+
+    fn drive(&self, server: &str, domain: &str) -> Option<&Arc<Drive>> {
+        self.drives
+            .iter()
+            .find(|drive| drive.source.database == domain && drive.server == server)
     }
 
     /// Ends the background work, for good, and waits for it at most 200 ms.
@@ -330,9 +358,10 @@ impl SearchIndex for Indexes {
     /// from the replica. Nothing, and no index, where the server refused this
     /// device.
     fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking> {
-        self.drives
-            .iter()
-            .find(|drive| drive.source.database == domain && drive.server == server)?
-            .rank(question)
+        self.drive(server, domain)?.rank(question)
+    }
+
+    fn problem(&self, server: &str, domain: &str) -> Option<String> {
+        self.drive(server, domain)?.problem()
     }
 }

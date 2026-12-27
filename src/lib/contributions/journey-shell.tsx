@@ -5,17 +5,33 @@
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { lazy, type ReactNode, Suspense, useEffect } from "react";
+import {
+  Component,
+  type ComponentType,
+  type LazyExoticComponent,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useEffect,
+} from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
-import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
+import type {
+  JourneyConversationShell,
+  JourneyShell,
+  WindowFileDropEvent,
+} from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
-import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
+import { closeThisWindow } from "@/lib/close-report";
+import {
+  type JourneyRecovery,
+  JourneyView,
+  type JourneyViewProps,
+} from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
-  companionOpen,
   connectionChange,
   connectionsSubscribe,
   connectionsUnsubscribe,
@@ -29,7 +45,6 @@ import {
   filesUploadPlan,
   filesUploadRun,
   graphNodeOfEntry,
-  journeyClose,
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
@@ -39,14 +54,19 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { companionElsewhere } from "@/lib/places/companion-elsewhere";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
+import { openCompanion } from "@/lib/stores/companion-inside";
+import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
+import { primaryViewStore } from "@/lib/stores/primary-view";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 const LeafViewer = lazy(() =>
   import("@/components/graph-journey/leaf-viewer").then((module) => ({
@@ -75,11 +95,70 @@ async function readFile(domain: string, entryId: string): Promise<string> {
 /**
  * What each feature of keeper says on the map (epic-journey-places), read only while the map is on
  * screen and in a chunk of its own: neither keeper's first one nor the map's holds a feature.
+ * A failed import starts a fresh generation so a transient load failure never latches forever.
  */
-const PlaceFeeds = lazy(() => import("@/lib/places/feeds"));
-const PhonePlaceFeeds = lazy(async () => ({
+function feedsGeneration(
+  load: () => Promise<{ default: ComponentType }>,
+): () => LazyExoticComponent<ComponentType> {
+  let current = make();
+  function make(): LazyExoticComponent<ComponentType> {
+    const next: LazyExoticComponent<ComponentType> = lazy(() =>
+      load().catch((error: unknown) => {
+        if (next === current) current = make();
+        throw error;
+      }),
+    );
+    return next;
+  }
+  return () => current;
+}
+
+const placeFeeds = feedsGeneration(() => import("@/lib/places/feeds"));
+const phonePlaceFeeds = feedsGeneration(async () => ({
   default: (await import("@/lib/places/feeds")).PhonePlaceFeeds,
 }));
+
+/** Recovery actions beside Retry when the River map fails on mobile (no process-exit Quit). */
+const baseJourneyRecovery: JourneyRecovery = {
+  onSettings: () => {
+    primaryViewStore.getState().setView("settings");
+  },
+  onLogs: () => {
+    settingsUiStore.getState().revealSection("about", "debug-mode");
+    primaryViewStore.getState().setView("settings");
+  },
+  onUpdate: () => {
+    settingsUiStore.getState().revealSection("about");
+    primaryViewStore.getState().setView("settings");
+  },
+};
+
+/** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
+const desktopJourneyRecovery: JourneyRecovery = {
+  ...baseJourneyRecovery,
+  onQuit: () => {
+    void import("@tauri-apps/plugin-process")
+      .then(({ exit }) => exit(0))
+      .catch(logFailure("journey.quit"));
+  },
+};
+
+/** What features say on the map is less than the map: when it does not come the map stands without it, and so does a view over it. */
+class FeedsBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  override componentDidCatch(error: Error): void {
+    logFailure("journey.feeds")(error);
+  }
+
+  override render(): ReactNode {
+    return this.state.failed ? null : this.props.children;
+  }
+}
 
 const logListing = logFailure("journey.driveIcons");
 
@@ -143,12 +222,25 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
 }
 
 /**
- * What a row and the main act of the Conversations place do (CO/AD-10): the companion window, opened
- * by keeper's own native code, in the app window and in a detached one alike (`window_gate.rs`
- * grants both `companion_open`). The place's feed takes it from here, so no feed holds a shell
- * command of its own.
+ * What a row and the main act of the Conversations place do (CO/AD-10, D-120): the companion here, in
+ * keeper's own window, or in its separate one, as the person chose last. A detached window has only the
+ * separate one (`window_gate.rs`). The place's feed takes it from here, so no feed holds a shell command
+ * of its own.
  */
-export const companionShell = { open: companionOpen };
+export const companionShell = { open: openCompanion };
+
+/** A node and the conversations: those saved in it, and a new one about it. */
+const desktopConversation: JourneyConversationShell = {
+  localEnvironment: companionLocalEnvironment,
+  canChat: () => companionStore.getState().status?.connected === true,
+  ask: async (subject) => {
+    const { aboutSubject } = await import("@/components/companion-chat/subject");
+    return await openCompanion({ prompt: aboutSubject(subject) });
+  },
+  openInT3: ({ threadId, environmentId }) => openCompanion({ threadId, environmentId }),
+  elsewhere: companionElsewhere,
+  chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
+};
 
 /** keeper's shell, as the River view asks for it. */
 export const desktopJourneyShell: JourneyShell = {
@@ -188,7 +280,7 @@ export const desktopJourneyShell: JourneyShell = {
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
   commands: {
-    openCompanion: companionOpen,
+    openCompanion: (target) => openCompanion(target),
     pinnedCompanion: ensurePinnedCompanion,
     moduleDrives: (module) => {
       const create = createsStore.getState()[module];
@@ -212,12 +304,7 @@ export const desktopJourneyShell: JourneyShell = {
     target: sessionsPromoteTarget,
     panel: async () => (await import("@/components/sessions/promote-panel")).PromotePanel,
   },
-  conversation: {
-    localEnvironment: companionLocalEnvironment,
-    canChat: () => companionStore.getState().status?.connected === true,
-    openInT3: ({ threadId, environmentId }) => companionOpen({ threadId, environmentId }),
-    chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
-  },
+  conversation: desktopConversation,
 };
 
 /**
@@ -248,6 +335,15 @@ export const phoneJourneyShell: JourneyShell = {
   conversation: undefined,
 };
 
+const TabletLeafViewer = lazy(() => import("./tablet-leaf-viewer"));
+
+/** A tablet's: one press on a page of Keeperbook leads to Keeperbook's own view over the map, to be written in. */
+export const tabletJourneyShell: JourneyShell = {
+  ...phoneJourneyShell,
+  LeafViewer: TabletLeafViewer,
+  useCovered: () => useKeeperbook(pageOverMap),
+};
+
 /** Whether this is a phone's or a tablet's build: Rust says so before the bundle runs. */
 const onPhone = () => platformStore.getState().disclosure !== null;
 
@@ -267,12 +363,17 @@ const detachedJourneyShell: JourneyShell = {
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   playsMedia: undefined,
-  closeWindow: journeyClose,
+  closeWindow: closeThisWindow,
   pictures: { read: readFile },
   nodeOpen: undefined,
   promote: undefined,
   talk: undefined,
-  commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
+  // A conversation is begun beside the map it is about: in the app window.
+  conversation: { ...desktopConversation, ask: undefined },
+  commands: {
+    openCompanion: (target) => openCompanion(target),
+    pinnedCompanion: ensurePinnedCompanion,
+  },
 };
 
 /**
@@ -296,13 +397,25 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
   const shell = props.detached
     ? detachedJourneyShell
     : phone
-      ? phoneJourneyShell
+      ? platformStore.getState().tablet
+        ? tabletJourneyShell
+        : phoneJourneyShell
       : desktopJourneyShell;
+  const Feeds = phone ? phonePlaceFeeds() : placeFeeds();
+  const defaultRecovery = phone ? baseJourneyRecovery : desktopJourneyRecovery;
   return (
     <>
-      <JourneyView {...props} shell={shell} />
+      <JourneyView
+        {...props}
+        shell={shell}
+        recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
+      />
       {!props.detached && (
-        <Suspense fallback={null}>{phone ? <PhonePlaceFeeds /> : <PlaceFeeds />}</Suspense>
+        <FeedsBoundary>
+          <Suspense fallback={null}>
+            <Feeds />
+          </Suspense>
+        </FeedsBoundary>
       )}
     </>
   );

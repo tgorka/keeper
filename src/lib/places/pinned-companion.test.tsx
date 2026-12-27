@@ -1,6 +1,16 @@
-import { describe, expect, it, vi } from "vitest";
-import { companionStatus, companionThread } from "../../../dev/companion-fixture";
-import { pinnedCompanionVm } from "./pinned-companion";
+import { act, cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
+import { resetPinnedCompanionForTest } from "@/lib/stores/pinned-companion";
+import {
+  companionMachine,
+  companionPage,
+  companionStatus,
+  companionThread,
+  linkedThread,
+} from "../../../dev/companion-fixture";
+import { PinnedCompanionPlace, pinnedCompanionVm } from "./pinned-companion";
+import { publishedStore } from "./published";
 
 describe("pinnedCompanionVm (Story 2.3)", () => {
   const go = {
@@ -54,5 +64,46 @@ describe("pinnedCompanionVm (Story 2.3)", () => {
     });
     expect(off?.reading.text).toBe("Companion off");
     expect(off?.face.lead).toContain("switched off");
+  });
+});
+
+describe("a conversation of the same id on two machines", () => {
+  afterEach(() => {
+    cleanup();
+    resetCompanionForTest();
+    resetPinnedCompanionForTest(null, false);
+  });
+
+  const birch = companionMachine("env-birch");
+  const cedar = companionMachine("env-cedar", { state: "silent", heardAtMs: 5 });
+  const rows = [
+    linkedThread(birch, "t-1", { state: "needs_you" }),
+    companionThread("t-1", { state: "working" }),
+    linkedThread(cedar, "t-1", { state: "needs_you" }),
+  ];
+  const reading = () =>
+    publishedStore.getState().places.find(({ id }) => id === "pinned-companion")?.reading.text;
+
+  it.each([
+    [null, "Working"],
+    ["env-fixture", "Working"],
+    ["env-birch", "Needs you"],
+    // Its machine does not answer: how it was is not how it is.
+    ["env-cedar", "Linked"],
+    ["env-nobody", "Linked"],
+  ])("says how the one that was pinned stands (%s)", (environmentId, text) => {
+    resetPinnedCompanionForTest({ label: "Desk", threadId: "t-1", environmentId }, true);
+    render(<PinnedCompanionPlace />);
+    act(() =>
+      companionStore.setState({
+        on: true,
+        status: companionStatus(null),
+        active: companionPage(rows),
+      }),
+    );
+    expect(reading()).toBe(text);
+    // Whatever the companion put first.
+    act(() => companionStore.setState({ active: companionPage([...rows].reverse()) }));
+    expect(reading()).toBe(text);
   });
 });

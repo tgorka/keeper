@@ -320,7 +320,9 @@ why (`docs/android.md` has the whole list):
 Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate and
 the desktop-only `keeper-companion-host` crate may carry function-level, audited
 `#[allow(unsafe_code)]` exceptions for platform FFI with no safe binding. The graph worker
-`keeper-graph-query` carries exactly the eleven below (OD-1).
+`keeper-graph-query` carries exactly the eleven below (OD-1), and `keeper-keyed` the twelve
+production allowances (K01–K12, plus two test-only in `shim.rs`) that give a database its key
+(D-118).
 Current inventory:
 
 ### Graph worker `keeper-graph-query` (OD-1; story 110.5)
@@ -732,22 +734,100 @@ no framework outside its pinned allowlist, each entry naming its crate):
   (target `keeper::shell`), so the real-window end-to-end test proves the Agents window answers
   from keeperd. A release build has no such seam.
 
+### The key of every database: `keeper-keyed` (D-118)
+
+SQLite calls a program back only through C, and a database key is given through C. That is all this
+crate does with `unsafe`: twelve function-level allowances in two files, none on a crate or a module.
+`keeper-vault`, which makes the key, has none. A person's data passes through these functions, so
+an edit to one of them is reviewed again. Each carries a `// SAFETY:` comment, and no panic leaves
+any callback that SQLite invokes.
+
+| ID | Function | Boundary |
+|---|---|---|
+| K01 | `shim::install` | Copies SQLite's default file layer (`sqlite3_vfs`), caches native `xOpen`, puts `shim::open` in the copy and registers it |
+| K02 | `shim::step_aside` | Makes SQLite's own layer the default again; the copy stays on the list, unused |
+| K03 | `shim::open` | `xOpen`: judges under `HELD.read()`, calls cached native `xOpen`, checks header, or refuses before a file is opened |
+| K04 | `shim::brings_a_key` | Asks SQLite whether a file's address names a key of its own |
+| K05 | `shim::read_header` | Reads the first 16 bytes of an open file through SQLite's own `xRead`, propagating real I/O errors |
+| K06 | `shim::watch` | Copies a native `sqlite3_io_methods` table once per VFS and installs thin `xWrite`/`xLock`/`xClose` shims on newly created closed handles |
+| K07 | `shim::write` | `xWrite`: delegates to native `xWrite`; invalidates empty-creation provenance on the first successful non-empty write |
+| K08 | `shim::lock` | `xLock`: discharges any unclaimed live open reservation (an `ATTACH` bypassing `on_open`) and delegates to native `xLock` |
+| K09 | `shim::close` | `xClose`: cleans up the handle watch and any unclaimed live open reservation, then delegates to native `xClose` |
+| K10 | `hook::install` | Registers the auto-extension |
+| K11 | `hook::on_open` | The auto-extension: the connection's file name in, the key or a refusal out |
+| K12 | `hook::give` | `sqlite3_key`, then `PRAGMA cipher_compatibility = 4` |
+
+Two test-only allowances in `shim.rs` read the default layer's name and exercise `read_header` with mock `sqlite3_io_methods`. The hook alone does not do: SQLite has made the
+file by the time it runs, so a refusal would leave an empty one behind.
+
+What the design does not cover, and what is done about it:
+
+- **`ATTACH`** calls no hook. A test over the text of keeper's code and of the vendored syncular client
+  forbids it (`keeper-keyed/tests/scans.rs`), and with it `VACUUM INTO`, which attaches inside.
+- **`?vfs=` in a database's address** goes past the shim, not past the hook: what is locked stays
+  refused, but SQLite has made the file by then. The same test forbids it.
+- **The reason of a refusal** is an extended code of SQLite's `SQLITE_AUTH`, which
+  `keeper_keyed::refusal` reads. A library in between says "authorization denied".
+- **Windows:** nothing ships there. The crate has code for its paths that nobody has compiled, and the
+  data directory is told there by its spelling alone.
+- **The graph's projection** (`<actor>.projection`) stays a plain database below the data directory.
+  A separate, confined worker writes and reads it, which has neither the hook nor a key. It holds the
+  titles and texts of the graph's nodes. It moves into the closed folder before anybody can switch
+  protection on. The worker gets the name of a projection alone, and keeper hands it none that does
+  not begin as a plain database (`keeper-graph`'s `projection::header_ok`), so it cannot take a closed
+  store for a damaged one.
+- **What SQLite sorts and its temporary tables** pass by the key. They stay in memory while the data is
+  protected; a file for them is refused whatever a pragma asks for.
+- **A copy of a page put back in its place** is accepted, by SQLCipher as by any encryption of a disk.
+  Nothing here is proof against somebody who can write to the disk and gives the device back.
+- **Never protected** is not without any change: SQLCipher is compiled with `SQLITE_TEMP_STORE=2`, so
+  what SQLite sorts stays in memory by default, where the plain build puts it in a file. The files a
+  person has are the same to the byte.
+- **A `VACUUM` needs as much memory as the database is large**, for everybody and on every system: SQLite
+  builds the new one as a temporary database. On 2026-12-26 a 195 MiB database took 226 MiB at its peak
+  plain and closed alike (against 18 MiB with a temporary file, as before; closed took 1.0 s against
+  0.55 s plain). SQLCipher 4 also keeps 80 bytes per 4,096-byte page for its IV and HMAC, so a closed
+  database holds slightly fewer rows per page. A computer bears that. On a phone it is to be decided,
+  with the phones' version of protection, whether a large replica may be vacuumed at all; on Android
+  the plain build kept such data in memory already.
+- **Speed** (one computer, 2026-12-26, medians): a folder of 80 files opens in 0.12 ms instead of 0.09, a
+  search and a first start take as long as before. A question that reads every page of a large table
+  takes three times as long (20,000 names: 7 ms instead of 2).
+
 ### Existing platform exceptions
 
-- keeper's window adopts the person's authority (story E02 S3, KD/AD-7 as amended by the E02 S1
-  spike): `KEEPER_SHELL_FD`'s socket-pair end via `libc::fcntl(F_GETFD)`,
-  `BorrowedFd::borrow_raw` and `OwnedFd::from_raw_fd` — the single function-level
-  `#[allow(unsafe_code)]` in `shell_fd::adopt`, `crates/keeper/src/shell_fd.rs`, three
-  `// SAFETY:` comments. A raw `F_GETFD` proves the number open before any borrow; the borrow only
-  reads (`fstat` a socket, `getsockname` `AF_UNIX`, `SO_TYPE` `SOCK_STREAM`) and ends before
-  ownership is taken; then close-on-exec is set again, `std::env::remove_var` forgets the variable,
-  and on Linux `PR_SET_DUMPABLE 0` (rustix). Precondition: it is the first statement of `main`
-  (`crates/keeper/src/main.rs`), before any thread exists — `remove_var` is not thread-safe — and
-  before the process opens a descriptor of its own, so the number names nothing else in the
+- keeper's window adopts descriptors inherited from `keeperd` (story E02 S3, KD/AD-7 as amended by
+  the E02 S1 spike; extended by Story 2.5 for `KEEPER_SHELL_KEY_FD`, `KEEPER_UNLOCK_CTRL_FD`, and
+  `KEEPER_UNLOCK_KEY_FD`): via `libc::fcntl(F_GETFD)`, `BorrowedFd::borrow_raw` and
+  `OwnedFd::from_raw_fd` — the single function-level `#[allow(unsafe_code)]` in
+  `shell_fd::adopt_var`, `crates/keeper/src/shell_fd.rs`, three `// SAFETY:` comments. A raw
+  `F_GETFD` proves the number open (> 2) before any borrow; the borrow only reads (`fstat` matching
+  the expected kind — `S_IFSOCK` + `getsockname` `AF_UNIX` + `SO_TYPE` `SOCK_STREAM` for sockets,
+  or `S_IFIFO` for the one-shot key pipe — rejecting regular files and mismatched types) and ends
+  before ownership is taken; then close-on-exec is set again, `std::env::remove_var` forgets the
+  variable, and `shell_fd::harden_process` sets `RLIMIT_CORE = 0` and (on Linux)
+  `PR_SET_DUMPABLE 0` (rustix). Precondition: `shell_fd::adopt_mode` is the first statement of
+  `main` (`crates/keeper/src/main.rs`), before any thread exists — `remove_var` is not thread-safe —
+  and before the process opens a descriptor of its own, so the number names nothing else in the
   process. A debug build's seam, `KEEPER_TEST_DUMPABLE=1` (`#[cfg(debug_assertions)]`, as
-  `KEEPER_TEST_LOCK_UNSUPPORTED`), skips `PR_SET_DUMPABLE 0` so the end-to-end test can read the
-  window's descriptor table; a release build has no such seam. Linux and macOS compile and test
-  it; `keeperd` starts a window with one on both.
+  `KEEPER_TEST_LOCK_UNSUPPORTED`), leaves `PR_SET_DUMPABLE` unset (while still keeping
+  `RLIMIT_CORE = 0`) so the end-to-end test can read the window's descriptor table; a release build
+  has no such seam. Linux and macOS compile and test it; `keeperd` starts a window with one on both.
+- keeper's window detects a closed `keeperd` pair behind unread bytes on macOS via
+  `rustix::event::kqueue::kevent` (`EVFILT_READ` + `EV_ADD | EV_ONESHOT`, zero timeout, reading
+  `EV_EOF` or a non-transient `EV_ERROR`; transient `kqueue`/`kevent` errors return `false`): one
+  function-level `#[allow(unsafe_code)]` on `shell_mode::is_closed` (`#[cfg(target_os = "macos")]`),
+  `crates/keeper/src/shell_mode.rs`, with a `// SAFETY:` comment. `rustix`'s `kevent` is `unsafe`
+  because a `kqueue` can outlive raw descriptors registered on it; here `kq` is a local `OwnedFd`
+  dropped before `is_closed` returns while `stream` is borrowed via `AsFd` for the whole call. The
+  Linux half uses safe `rustix::event::poll`.
+- A notice's press brings keeper's window up under Wayland (agents-in-atlas S5, A4-REQ-01): one
+  function-level `#[allow(unsafe_code)]`, `activation::hand_over` in
+  `crates/keeper/src/activation.rs`, with a `// SAFETY:` comment, for
+  `gdk_wayland_display_set_startup_notification_id`, which the safe `gdk` crate does not bind. It
+  runs on GTK's thread, on GDK's own default display and only where that is a Wayland one; GDK
+  copies the string. The token is the desktop's, of printable ASCII and at most 512 bytes. Linux
+  compiles it; what a compositor does with it is seen on a real desktop alone.
 - The companion window's page on macOS (companion E01 S5, CO/AD-8): four function-level
   `#[allow(unsafe_code)]` in `crates/keeper-companion-host/src/companion_process/view_macos.rs`, each with a
   `// SAFETY:` comment, in the process that holds nothing of keeper's. `wry` gives a page's scripts

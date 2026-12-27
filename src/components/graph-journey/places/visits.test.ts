@@ -38,6 +38,8 @@ function on(focus: string, how: Partial<Visit> = {}): Visit {
 const at = (title: string, stand: Stand, how: Partial<Visit> = {}) =>
   on("Work", { stand, title, ...how });
 const place = (id: string, onlyFresh = false) => at(id, { at: "place", id, onlyFresh });
+const room = (view: string, title: string, how: Partial<Visit> = {}) =>
+  on("Work", { stand: { at: "room", view }, file: null, title, ...how });
 const answer = (question: Partial<SearchQuestion>, saved: string | null = null) =>
   at("harbor", { at: "answer", question: { ...NO_QUESTION, ...question }, saved });
 const row = (id: string) => ({ id, holder: "Work" });
@@ -47,6 +49,20 @@ const titles = (visits: Visits) => [
 ];
 
 describe("visits", () => {
+  it("tells one conversation on a drawn face from another, also when what lay between them is gone", () => {
+    const talk = (threadId: string) =>
+      at(threadId, {
+        at: "place",
+        id: "conversation",
+        onlyFresh: false,
+        kept: { row: null, top: 0, at: { environmentId: "env", threadId } },
+      });
+    const visits = [on("Root"), talk("a"), on("Gone")].reduce(leave, NO_VISITS);
+    const left = drop(visits, ({ title }) => title === "Gone", talk("b"));
+    expect(stepBack(left, talk("b")).to?.title).toBe("a");
+    expect(sameVisit(talk("a"), talk("a"))).toBe(true);
+  });
+
   it("walks the owner's detour back as it was, forward again, and forgets it on a new turn", () => {
     const root = on("All drives");
     const file = on("Work", {
@@ -164,6 +180,24 @@ describe("visits", () => {
     ["a place, and the map under it", place("Messages"), on("Work"), false],
     ["the map, and a place over it", on("Work"), place("Messages"), false],
     [
+      "the same room over different map focus, row, file, or inner place",
+      room("files", "Files", {
+        stand: { at: "room", view: "files", place: { folderId: "a" } },
+        request: { ...FIRST_REQUEST, focus: "Work" },
+        row: row("r1"),
+      }),
+      room("files", "Files", {
+        stand: { at: "room", view: "files", place: { folderId: "b" } },
+        request: { ...FIRST_REQUEST, focus: "Notes" },
+        row: { id: "r2", holder: "Notes", connections: { offset: 0 } },
+        file: { node: { id: "f1" }, path: [], over: null } as never,
+      }),
+      true,
+    ],
+    ["two different rooms", room("files", "Files"), room("inbox", "Chats"), false],
+    ["a room and the map under it", room("files", "Files"), on("Work"), false],
+    ["a room and a place", room("files", "Files"), place("Messages"), false],
+    [
       "one question, whatever it is called or the order it was put together in",
       answer({ text: "harbor", drives: ["a", "b"], tags: ["x", "y"], sentence: "Harbor" }),
       answer({ text: "harbor", drives: ["b", "a"], tags: ["y", "x"] }, "s1"),
@@ -208,5 +242,31 @@ describe("a choice of the visits that way", () => {
   it("moves nothing where it runs out", () => {
     expect(stepTo(four, on("E"), "forward", 0)).toEqual({ visits: four, to: null });
     expect(stepTo(four, on("E"), "back", -1)).toEqual({ visits: four, to: null });
+  });
+
+  it("walks Map -> Files -> Chats -> Back -> Back -> Forward -> Forward and drops unavailable rooms", () => {
+    const map = on("Notes", { row: row("brief"), tops: scrolled(120) });
+    const files = room("files", "Files");
+    const chats = room("inbox", "Chats");
+    const visits = leave(leave(NO_VISITS, map), files);
+
+    const b1 = stepBack(visits, chats);
+    expect(b1.to).toEqual(files);
+    expect(titles(b1.visits)).toEqual([["Notes"], ["Chats"]]);
+
+    const b2 = stepBack(b1.visits, files);
+    expect(b2.to).toEqual(map);
+    expect(titles(b2.visits)).toEqual([[], ["Chats", "Files"]]);
+
+    const f1 = stepForward(b2.visits, map);
+    expect(f1.to).toEqual(files);
+    const f2 = stepForward(f1.visits, files);
+    expect(f2.to).toEqual(chats);
+    expect(titles(f2.visits)).toEqual([["Notes", "Files"], []]);
+
+    // Dropping an unavailable room collapses identical rooms on either side of it.
+    const trail = [map, files, room("graph", "Graph"), files].reduce(leave, NO_VISITS);
+    const cleaned = drop(trail, (v) => v.stand.at === "room" && v.stand.view === "graph", chats);
+    expect(titles(cleaned)).toEqual([["Notes", "Files"], []]);
   });
 });

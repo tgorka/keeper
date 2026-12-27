@@ -5,9 +5,14 @@
  * The list is keeper's own (`keeper-companion`); this mirrors one page of it. Nothing of the
  * companion's is asked before the switch is known to be on, and {@link watchCompanion} waits for
  * changes only while its caller lets it: the place on the map does so while a person can see it.
+ *
+ * The active shelf holds the conversations of the person's other machines too, where they switched those
+ * on (AA/AD-11). They are read and opened here, and changed by nothing of keeper's; what is done or kept of
+ * one is known by its machine and its id ({@link conversationKey}).
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { type Conversation, conversationKey } from "@/lib/conversation-key";
 import {
   type CoreCallId,
   type CoreInput,
@@ -50,7 +55,7 @@ export interface CompanionState {
   archived: number | null;
   /** How many rows of the chosen shelf the person asked for. */
   wanted: number;
-  /** The conversations something is being done with: one thing at a time. */
+  /** The conversations something is being done with, by their keys: one thing at a time. */
   acting: readonly string[];
   /** The last `companion.settings` answer read in this window; `null` until read or while off. */
   settings: CompanionSettingsVm | null;
@@ -97,6 +102,7 @@ export function companionLocalEnvironment(): string | null {
     const direct = page.environmentId?.trim();
     if (direct) return direct;
     for (const row of page.rows) {
+      if (!row.machine.here) continue;
       const fromProject = environmentOfProject(row.project);
       if (fromProject !== null) return fromProject;
     }
@@ -118,6 +124,7 @@ export function companionSwitched(on: boolean): void {
   }
   epoch += 1;
   statusAtMs = 0;
+  activeWanted = 0;
   looking = null;
   waiting = null;
   const { settingsSeq } = companionStore.getState();
@@ -225,7 +232,7 @@ async function gathered(
   current: () => boolean,
 ): Promise<{ page: ThreadsPageVm; failed: string | null }> {
   const rows = [...first.rows];
-  const ids = new Set(rows.map(({ id }) => id));
+  const met = new Set(rows.map(conversationKey));
   let last = first;
   let failed: string | null = null;
   while (last.nextCursor !== null && rows.length < wanted && failed === null && current()) {
@@ -234,6 +241,7 @@ async function gathered(
         shelf,
         cursor: last.nextCursor,
         limit: Math.min(PAGE_MOST, wanted - rows.length),
+        ...everywhere(shelf),
       });
     } catch (raw: unknown) {
       logFailure("companion.page")(raw);
@@ -242,8 +250,9 @@ async function gathered(
     }
     // One that moved while the pages were read is in both.
     for (const row of last.rows) {
-      if (!ids.has(row.id)) rows.push(row);
-      ids.add(row.id);
+      const key = conversationKey(row);
+      if (!met.has(key)) rows.push(row);
+      met.add(key);
     }
   }
   return { page: { ...last, revision: first.revision, rows }, failed };
@@ -253,8 +262,18 @@ async function gathered(
 const archivedIn = (page: ThreadsPageVm, shelf: Shelf): Partial<CompanionState> =>
   shelf === "archived" || page.counts.archived > 0 ? { archived: page.counts.archived } : {};
 
+/** The active shelf is asked for with every machine's; the others are this device's alone. */
+const everywhere = (shelf: Shelf) => (shelf === "active" ? { machines: true } : {});
+
 const first = (shelf: Shelf, wanted: number) =>
-  ask("companion.threads", { shelf, limit: Math.min(PAGE_MOST, wanted) });
+  ask("companion.threads", {
+    shelf,
+    limit: Math.min(PAGE_MOST, wanted),
+    ...everywhere(shelf),
+  });
+
+/** How many of the active ones the list beside the companion asked for, whatever shelf the map is on. */
+let activeWanted = 0;
 
 /** The readings of the active shelf in their order, and the one that is shown. */
 let activeTurn = 0;
@@ -286,8 +305,9 @@ async function keepActive(page: Promise<ThreadsPageVm>, waited = false): Promise
   const { page: active, failed } = await gathered(
     answer,
     "active",
-    shelf === "active" ? wanted : 0,
-    () => current() && companionStore.getState().shelf === shelf,
+    Math.max(shelf === "active" ? wanted : 0, activeWanted),
+    // The map went to another shelf: what was read for it alone is of no use.
+    () => current() && (activeWanted > 0 || companionStore.getState().shelf === shelf),
   );
   if (current()) {
     activeShown = turn;
@@ -372,11 +392,14 @@ function nextActive(failed: boolean): Promise<string | null> {
   const revision = companionStore.getState().active?.revision;
   if (revision === undefined || failed) return readActive();
   if (waiting === null) {
-    const wait = ask("companion.next", { revision, shelf: "active", limit: PAGE_MOST }).finally(
-      () => {
-        if (waiting === wait) waiting = null;
-      },
-    );
+    const wait = ask("companion.next", {
+      revision,
+      shelf: "active",
+      limit: PAGE_MOST,
+      ...everywhere("active"),
+    }).finally(() => {
+      if (waiting === wait) waiting = null;
+    });
     waiting = wait;
   }
   return keepActive(waiting, true);
@@ -455,6 +478,12 @@ export async function showMoreConversations(): Promise<string | null> {
   return companionStore.getState().other?.failed ?? null;
 }
 
+/** Show more of the active ones beside the companion; the shelf the map stands on stays as it is. */
+export async function showMoreActive(): Promise<string | null> {
+  activeWanted = (companionStore.getState().active?.rows.length ?? 0) + SHELF_STEP;
+  return await readActive();
+}
+
 /** Why something is not done with a conversation now: something else is. */
 export const ONE_AT_A_TIME = "This conversation is being changed. Wait for that first.";
 
@@ -463,30 +492,41 @@ export const ONE_AT_A_TIME = "This conversation is being changed. Wait for that 
  * sentence is why it was not done: two changes of one conversation at once would end either way.
  */
 async function withConversation(
-  threadId: string,
+  conversation: Conversation,
   work: () => Promise<unknown>,
 ): Promise<string | null> {
+  const key = conversationKey(conversation);
   const acting = () => companionStore.getState().acting;
-  if (acting().includes(threadId)) return ONE_AT_A_TIME;
-  companionStore.setState({ acting: [...acting(), threadId] });
+  if (acting().includes(key)) return ONE_AT_A_TIME;
+  companionStore.setState({ acting: [...acting(), key] });
   try {
     await work();
     await readAgain();
   } finally {
-    companionStore.setState({ acting: acting().filter((id) => id !== threadId) });
+    companionStore.setState({ acting: acting().filter((one) => one !== key) });
   }
   return null;
 }
 
+/** What an act names: keeper refuses one that names another machine than this one. */
+const named = ({ id, machine }: Conversation) => ({
+  threadId: id,
+  environmentId: machine.environmentId,
+});
+
 /** Change one conversation in the companion; `until` is a snooze's end. */
-export const organizeConversation = (threadId: string, change: OrganizeChange, until?: number) =>
-  withConversation(threadId, () =>
-    ask("companion.organize", { threadId, change, snoozedUntilMs: until }),
+export const organizeConversation = (
+  conversation: Conversation,
+  change: OrganizeChange,
+  until?: number,
+) =>
+  withConversation(conversation, () =>
+    ask("companion.organize", { ...named(conversation), change, snoozedUntilMs: until }),
   );
 
 /** Write one conversation to its session's folder now. */
-export const saveConversation = (threadId: string) =>
-  withConversation(threadId, () => ask("companion.save", { threadId }));
+export const saveConversation = (conversation: Conversation) =>
+  withConversation(conversation, () => ask("companion.save", named(conversation)));
 
 /** Test-only: as a window that has read nothing. */
 export function resetCompanionForTest(on: boolean | null = null): void {

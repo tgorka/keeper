@@ -17,6 +17,8 @@ mod fake;
 mod far_end;
 mod hostile;
 mod inv;
+mod linked;
+mod neighbours;
 mod rooms;
 mod speech;
 mod watching;
@@ -459,6 +461,94 @@ async fn a_session_granted_other_than_asked_is_given_back() {
     }
 }
 
+/// Core-S7: missing or mixed-type scopes on primary issuance are rejected and
+/// routed through the session cleanup / owed-debt path rather than losing the id.
+#[tokio::test]
+async fn malformed_primary_scopes_are_rejected_and_ended_or_owed() {
+    let expires_at = fixture("cli-session-issue")["stdout"]["expiresAt"].clone();
+    let payloads = [
+        json!({
+            "token": TOKEN,
+            "sessionId": SESSION,
+            "expiresAt": expires_at,
+        }),
+        json!({
+            "token": TOKEN,
+            "sessionId": SESSION,
+            "scopes": ["orchestration:read", "orchestration:operate", null],
+            "expiresAt": expires_at,
+        }),
+    ];
+    for payload in &payloads {
+        // Revocation succeeds: session is ended immediately and nothing stored.
+        let scene = Scene::new();
+        scene.cli_says("issue", &payload.to_string(), 0);
+        let refused = scene.provider().issue().await.expect_err("refused");
+        assert!(matches!(refused, CompanionError::Refused(_)), "{refused:?}");
+        assert!(
+            scene.argv().contains(&revoke_argv(&scene, SESSION)),
+            "issued session must be revoked: {:?}",
+            scene.argv()
+        );
+        assert!(scene.secrets.keys().is_empty());
+
+        // Revocation fails: session is recorded as owed (never lost) and no active token stored.
+        let scene = Scene::new();
+        scene.cli_says("issue", &payload.to_string(), 0);
+        scene.cli_says("revoke", "", 1);
+        scene.cli_says("list", &json!([{ "sessionId": SESSION }]).to_string(), 0);
+        let refused = scene.provider().issue().await.expect_err("refused");
+        assert!(matches!(refused, CompanionError::Refused(_)), "{refused:?}");
+        let stored = scene.record().expect("owed record stored");
+        assert_eq!(stored["token"], Value::Null);
+        assert_eq!(stored["owed"][0]["sessionId"], SESSION);
+    }
+}
+
+/// Core-S7: a primary renewal whose `expiresAt` is already at or before the
+/// current clock is rejected, revoked (or owed with a conservative future
+/// lifetime), and leaves the previous working grant untouched.
+#[tokio::test]
+async fn primary_renewal_with_already_past_expiry_is_rejected_and_cleaned_up() {
+    let past_payload = json!({
+        "token": "fake-token-past",
+        "sessionId": "session-past",
+        "scopes": SCOPES,
+        "expiresAt": fake::NOW,
+    });
+
+    // 1. Revocation succeeds: previous grant survives and `session-past` is revoked.
+    let (scene, provider) = connected().await;
+    let before = scene.record().expect("previous grant");
+    scene.cli_says("issue", &past_payload.to_string(), 0);
+    assert_eq!(provider.issue().await, Err(CompanionError::Protocol));
+    assert!(
+        scene.argv().contains(&revoke_argv(&scene, "session-past")),
+        "past-expiry session must be revoked: {:?}",
+        scene.argv()
+    );
+    assert_eq!(scene.record().expect("still kept"), before);
+
+    // 2. Revocation fails: previous grant survives and `session-past` is owed
+    //    with a conservative future lifetime so it is not discarded on retry.
+    let (scene, provider) = connected().await;
+    scene.cli_says("issue", &past_payload.to_string(), 0);
+    scene.cli_says("revoke", "", 1);
+    scene.cli_says(
+        "list",
+        &json!([{ "sessionId": "session-past" }]).to_string(),
+        0,
+    );
+    assert_eq!(provider.issue().await, Err(CompanionError::Protocol));
+    let stored = scene.record().expect("kept");
+    assert_eq!(stored["sessionId"], SESSION);
+    assert_eq!(stored["owed"][0]["sessionId"], "session-past");
+    assert!(
+        stored["owed"][0]["expiresAtMs"].as_u64().unwrap_or(0) > at(fake::NOW),
+        "owed past-expiry session gets conservative future lifetime bound"
+    );
+}
+
 /// A store that reads and keeps nothing.
 struct ReadOnly;
 
@@ -781,7 +871,7 @@ async fn the_window_is_placed_signed_in_and_ended() {
             .expect("empty new conversation");
         assert_eq!(
             place.url,
-            format!("{origin}/"),
+            format!("{origin}/?new=1"),
             "T3 v0.1.17 rejects /new without a prompt ({blank:?})"
         );
     }
@@ -791,7 +881,7 @@ async fn the_window_is_placed_signed_in_and_ended() {
 /// C2-REQ-01 / C2-REQ-02: every URL `window_place` produces satisfies T3 v0.1.17's
 /// own link parser rules (`packages/shared/src/promptLinks.ts`):
 /// - `/new` is only emitted when `prompt` is non-empty after trim and <= 8,000 UTF-16 units;
-/// - an empty or blank new-conversation target opens `/` (`_chat.index.tsx` draft landing);
+/// - an empty or blank new-conversation target opens `/?new=1` (`_chat.index.tsx` draft landing);
 /// - a thread target uses `/<env>/<encoded-thread-id>` with `?prompt=<draft>` only when non-blank.
 #[tokio::test]
 async fn window_places_follow_t3_v0_1_17_link_parser_rules() {
@@ -827,10 +917,12 @@ async fn window_places_follow_t3_v0_1_17_link_parser_rules() {
             prompt: Some(" \r\n\t ".to_owned()),
         },
     ] {
+        // What is new is told from what is only shown again.
+        let query = matches!(target, WindowTarget::New { .. }).then_some("new=1");
         let place = provider.window_place(target).await.expect("place");
         let parsed = url::Url::parse(&place.url).expect("url");
         assert_eq!(parsed.path(), "/", "must open index draft landing");
-        assert_eq!(parsed.query(), None);
+        assert_eq!(parsed.query(), query);
         assert_eq!(parsed.fragment(), None);
     }
 
@@ -1038,7 +1130,7 @@ async fn linked_window_place_builds_loopback_url_and_reports_unpaired_or_asleep(
         Err(CompanionError::PeerUnreachable)
     );
 
-    // Paired link whose remote token was rejected/expired maps to LinkNotPaired.
+    // Paired link whose remote token was rejected there: its own word, not "never paired".
     scene.server.on_ws(|ws| {
         while let Some(frame) = ws.recv() {
             if frame["_tag"] != "Request" {
@@ -1086,7 +1178,7 @@ async fn linked_window_place_builds_loopback_url_and_reports_unpaired_or_asleep(
                 prompt: None,
             })
             .await,
-        Err(CompanionError::LinkNotPaired)
+        Err(CompanionError::LinkRefused)
     );
 }
 
@@ -1237,6 +1329,10 @@ fn the_recorded_states_decode() {
             Some(_) => assert_eq!(row.pending, Some(Pending::Approval)),
             None => assert_eq!(row.pending, None),
         }
+        assert_eq!(
+            row.request_id.as_deref(),
+            raw["pendingRuntimeRequest"]["id"].as_str()
+        );
         assert_eq!(row.settled, raw["settledOverride"] == "settled");
         if row.active || raw["latestRunCompletedAt"].is_null() {
             assert_eq!(row.finished, None);

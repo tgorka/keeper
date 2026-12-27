@@ -26,7 +26,7 @@
 //! `UNAVAILABLE` (`window_closed`), and so is every later call, until a shell
 //! attaches again. A second shell is refused while one is attached.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
@@ -49,7 +49,8 @@ pub type ServerUrlSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 /// What runs when the attached shell detaches (its subscriptions end).
 pub type DetachSink = Arc<dyn Fn() + Send + Sync>;
 
-/// Work an exit would interrupt, and uploads to check on restart. No file or session identity crosses the pair.
+/// What closing this window would cut or lose, in counts: no name of a file or a session
+/// crosses the pair. A missing fact is unknown.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowFacts {
@@ -57,7 +58,7 @@ pub struct WindowFacts {
     pub unsaved_files: Option<u32>,
     pub unsaved_drafts: Option<u32>,
     pub transcription: Option<bool>,
-    pub waiting_uploads: Option<u32>,
+    pub uploads: Option<u32>,
 }
 
 /// One domain the shell holds, as its report says it.
@@ -79,6 +80,7 @@ pub struct Report {
     pub modules: Vec<String>,
     pub domains: Vec<ReportedDomain>,
     pub vaults: Vec<String>,
+    pub vault_default_templates: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +95,8 @@ struct AttachFrame {
     #[serde(default)]
     vaults: Vec<String>,
     #[serde(default)]
+    vault_default_templates: BTreeMap<String, String>,
+    #[serde(default)]
     server_url: Option<String>,
 }
 
@@ -106,6 +110,8 @@ pub enum AttachError {
     Protocol(String),
     /// No `attach` within the bound.
     Timeout,
+    /// keeperd stopped first.
+    Stopping,
 }
 
 impl std::fmt::Display for AttachError {
@@ -115,6 +121,7 @@ impl std::fmt::Display for AttachError {
             Self::Io(error) => write!(f, "the shell channel failed: {error}"),
             Self::Protocol(why) => write!(f, "the shell's attach: {why}"),
             Self::Timeout => f.write_str("the shell did not attach in time"),
+            Self::Stopping => f.write_str("keeperd stopped before the shell attached"),
         }
     }
 }
@@ -173,6 +180,30 @@ pub fn window_cooling_down() -> OpError {
         "window_cooling_down",
         "keeper's window failed to start recently; keeper tries again within a minute",
     )
+}
+
+/// `UNAVAILABLE` (`locked`, retryable): this device's data is protected and no
+/// key is held yet (D-118, E02-REQ-16, E02-REQ-17).
+#[must_use]
+pub fn device_locked() -> OpError {
+    OpError::new(
+        ErrorCode::Unavailable,
+        keeper_wire_api::STATE_LOCKED,
+        keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_LOCKED),
+    )
+    .retryable(true)
+}
+
+/// `UNAVAILABLE` (`recovery`, not retryable): this device's protection is
+/// missing, unreadable, or inconsistent and needs recovery (D-118, INV-6).
+#[must_use]
+pub fn device_recovery() -> OpError {
+    OpError::new(
+        ErrorCode::Unavailable,
+        keeper_wire_api::STATE_RECOVERY,
+        keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_RECOVERY),
+    )
+    .retryable(false)
 }
 
 /// The channel to the attached shell, shared by every proxy.
@@ -359,6 +390,7 @@ impl ShellLink {
                     modules: frame.modules,
                     domains: frame.domains,
                     vaults: frame.vaults,
+                    vault_default_templates: frame.vault_default_templates,
                 },
                 writer: tx,
                 waiters: HashMap::new(),
@@ -422,6 +454,12 @@ impl ShellLink {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                 {
                     attached.report.vaults = vaults;
+                }
+                if let Some(templates) = frame
+                    .get("vault_default_templates")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                {
+                    attached.report.vault_default_templates = templates;
                 }
                 // The modules the window hosts can change after its attach
                 // (a binding made once it paired adds `sessions`, `agents`,

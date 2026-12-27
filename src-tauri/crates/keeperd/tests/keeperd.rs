@@ -15,6 +15,9 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/stores.rs"]
+mod stores;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -407,7 +410,7 @@ async fn the_wire_off_serves_the_launcher_alone() {
     // E02-REQ-24 (OKR-4): the A2UI store is keeperd's too.
     let stores = keeperd.line("daemon.stores");
     assert!(
-        stores.contains("wire/state.db,wire/proposals.jsonl,a2ui/a2ui.db"),
+        stores.contains("wire/state.db,private.db,wire/proposals.jsonl,a2ui/a2ui.db"),
         "{stores}"
     );
     let mode = std::fs::metadata(home.socket())
@@ -498,6 +501,24 @@ async fn sigterm_stops_cleanly_with_a_client_connected() {
         until(Duration::from_secs(5), || client.is_closed()),
         "the client's connection ended"
     );
+}
+
+/// A thread that nobody knows of and that never ends does not hold keeperd: it exits well
+/// within its stop's bound, and the next one finds the lock free.
+#[test]
+fn a_thread_that_never_ends_does_not_hold_the_exit() {
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon")]);
+    let stall = [("KEEPER_TEST_STALL", Path::new("job"))];
+    let mut keeperd = Keeperd::ready(Keeperd::spawn_vars(&home, &stall));
+    let began = Instant::now();
+    assert_eq!(keeperd.terminate().code(), Some(0));
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        began.elapsed()
+    );
+    DataLock::acquire(&home.data(), "the next keeperd").expect("the lock is free");
 }
 
 /// E02-REQ-29: the first start reads `keeper.db` for the agents server's
@@ -875,6 +896,58 @@ fn paired(home: &Home, values: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     (replica, secrets)
+}
+
+/// Include a real paired replica, a query and the socket while it is live,
+/// then check again after the stores have closed.
+#[test]
+fn store_manifest_covers_a_paired_daemon() {
+    let home = Home::new();
+    let (_, secrets) = paired(&home, &[]);
+    let mut daemon = Keeperd::ready(Keeperd::spawn_vars(
+        &home,
+        &[("KEEPER_TEST_SECRETS", secrets.as_path())],
+    ));
+    holds_tgdrive(&daemon);
+    let (code, _, raw) = home.cli(&["app", "health"]);
+    assert_eq!(code, Some(0), "{raw}");
+    stores::check(&home.data());
+    assert!(daemon.terminate().success());
+    stores::check(&home.data());
+}
+
+#[test]
+fn store_manifest_rejects_unknown_siblings() {
+    for (path, dir) in [
+        ("extra", true),
+        ("hq/servers/one/drive/new.db", false),
+        ("wire/new.db-wal", false),
+        ("unsaved-files/unrelated.bak", false),
+        ("unfinished-recordings/session.bak", false),
+        ("hq/servers/one/drive/person.files/other", true),
+    ] {
+        assert!(!stores::named(path, dir), "{path}");
+    }
+    for path in [
+        "accounts/one/sdk/store",
+        "hq/servers/one/drive/person.files/live-drafts/draft-1.json",
+        "hq/servers/one/drive/person.files/live-drafts/draft.copy",
+        "hq/servers/one/drive/person.files/live-drafts/draft.words",
+        "unsaved-files/unknown-01AB.json",
+        "unsaved-files/0123456789abcdef-01AB.json",
+        "unsaved-files/01AB.tmp",
+        "unsaved-files/0123456789abcdef-01AB.json.01CD.unread",
+        "unsaved-files/last-here",
+        "unsaved-files/kept.lock",
+        "unfinished-recordings/session.json",
+        "unfinished-recordings/session.tmp",
+        "unfinished-recordings/session.lock",
+        "hq/servers/one/drive/person.sqlite-wal",
+        "hq/servers/one/drive/person.files/files.sqlite-shm",
+        "wire/state.db-journal",
+    ] {
+        assert!(stores::named(path, false), "{path}");
+    }
 }
 
 /// Whether process `pid` holds `path` open (Linux: `/proc/<pid>/fd`).

@@ -7,13 +7,15 @@ use std::future::Future;
 use std::sync::Arc;
 
 use keeper_companion_api::{
-    CompanionNoInput, KeepInput, NextInput, OrganizeInput, SaveInput, SendInput, StopInput,
-    ThreadsInput, TranscribeInput, TranscriptInput, WindowInput, WindowSignInInput,
-    WorkflowAnswerInput, WorkflowCancelInput, WorkflowStartInput, WorkflowsInput, ASK_FIRST,
-    CONNECT, DISCONNECT, KEEP, LINK_NOT_PAIRED, MODULE, NEXT, OPERATIONS, ORGANIZE,
-    PEER_UNREACHABLE, SAVE, SEND, SERVER_REFUSED, SETTINGS, SPEECH_STATUS, STATUS, STOP, THREADS,
-    TRANSCRIBE, TRANSCRIPT, UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN, WORKFLOWS, WORKFLOW_ANSWER,
-    WORKFLOW_CANCEL, WORKFLOW_START,
+    CompanionNoInput, KeepInput, NeedsInput, NeighboursInput, NextInput, OrganizeInput,
+    OtherMachinesInput, SaveInput, SendInput, StopInput, ThreadsInput, TranscribeInput,
+    TranscriptInput, WindowInput, WindowSignInInput, WorkflowAnswerInput, WorkflowCancelInput,
+    WorkflowStartInput, WorkflowsInput, ASK_FIRST, CONNECT, DISCONNECT, KEEP, LINK_EXPIRED,
+    LINK_NOT_PAIRED, LINK_REFUSED, LINK_TOO_OLD, MODULE, NEEDS, NEIGHBOURS, NEIGHBOURS_BUSY, NEXT,
+    OPERATIONS, ORGANIZE, OTHER_MACHINE, OTHER_MACHINES, PEER_UNREACHABLE, SAVE, SEND,
+    SERVER_REFUSED, SETTINGS, SPEECH_STATUS, STATUS, STOP, THREADS, TRANSCRIBE, TRANSCRIPT,
+    UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN, WORKFLOWS, WORKFLOW_ANSWER, WORKFLOW_CANCEL,
+    WORKFLOW_START,
 };
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -22,8 +24,8 @@ use keeper_runtime_api::{
 use serde::Serialize;
 
 use crate::{
-    connect, history, index, organize, send, settings, speech, status, transcript, window,
-    workflows, Companion, Fault,
+    connect, history, index, machines, neighbours, organize, send, settings, speech, status,
+    transcript, window, workflows, Companion, Fault,
 };
 
 /// The companion module over the one state its composition root keeps: each
@@ -66,6 +68,31 @@ pub fn op_error(fault: Fault) -> OpError {
             ErrorCode::Unavailable,
             PEER_UNREACHABLE,
             "The other machine did not answer — it may be asleep or offline. Wake it up and try again.",
+        ),
+        Fault::LinkExpired => OpError::new(
+            ErrorCode::Unavailable,
+            LINK_EXPIRED,
+            "The link to that machine has expired. Link it again in T3 Code's Settings → Connections.",
+        ),
+        Fault::LinkRefused => OpError::new(
+            ErrorCode::Unavailable,
+            LINK_REFUSED,
+            "That machine does not accept the link any more. Link it again in T3 Code's Settings → Connections.",
+        ),
+        Fault::LinkTooOld => OpError::new(
+            ErrorCode::Unavailable,
+            LINK_TOO_OLD,
+            "The T3 Code of that machine does not give this over a link. Update it there.",
+        ),
+        Fault::OtherMachine => OpError::new(
+            ErrorCode::Refused,
+            OTHER_MACHINE,
+            "This conversation is on another machine, so keeper changes nothing in it. Open it and do that there.",
+        ),
+        Fault::Busy => OpError::new(
+            ErrorCode::Refused,
+            NEIGHBOURS_BUSY,
+            "The companion is busy checking links; try again in a moment.",
         ),
         Fault::Speech { kind, sentence } => {
             let code = match kind {
@@ -216,6 +243,13 @@ impl Module for CompanionModule {
             start_wf(input)
         });
 
+        let others = run(&self.companion, |c, input: OtherMachinesInput| async move {
+            machines::other_machines(&c, input).await
+        });
+        bindings.decide(OTHER_MACHINES, move |_: CallContext<Decide>, input| {
+            others(input)
+        });
+
         let shown = run(&self.companion, |c, _: CompanionNoInput| async move {
             settings::settings(&c).await
         });
@@ -231,6 +265,18 @@ impl Module for CompanionModule {
         });
         bindings.secret(WINDOW_SIGN_IN, move |_: CallContext<Secret>, input| {
             sign_in(input)
+        });
+
+        let waiting = run(&self.companion, |c, input: NeedsInput| async move {
+            index::needs(&c, input).await
+        });
+        bindings.secret(NEEDS, move |_: CallContext<Secret>, input| waiting(input));
+
+        let linked_neighbours = run(&self.companion, |c, input: NeighboursInput| async move {
+            neighbours::neighbours(&c, input).await
+        });
+        bindings.secret(NEIGHBOURS, move |_: CallContext<Secret>, input| {
+            linked_neighbours(input)
         });
     }
 }

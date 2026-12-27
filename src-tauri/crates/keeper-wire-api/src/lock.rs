@@ -19,6 +19,9 @@ pub const LOCK_FILE: &str = "keeper.lock";
 /// window takes it before it opens the stores it still owns, while
 /// `keeperd` holds [`LOCK_FILE`].
 pub const SHELL_LOCK_FILE: &str = "shell.lock";
+/// The lock file of the program that keeps the key (D-118, AD-12): one for
+/// each data directory, whoever holds [`LOCK_FILE`].
+pub const KEY_LOCK_FILE: &str = "key.lock";
 
 /// Why the lock was not taken.
 #[derive(Debug)]
@@ -166,6 +169,12 @@ impl DataLock {
     /// `keeper.lock`. The same checks and the same answers.
     pub fn acquire_shell(data_dir: &Path, holder: &str) -> Result<Self, LockError> {
         Self::acquire_file(data_dir, SHELL_LOCK_FILE, holder)
+    }
+
+    /// [`DataLock::acquire`] of `<data dir>/key.lock` ([`KEY_LOCK_FILE`]): the
+    /// program that keeps the key. The same checks and the same answers.
+    pub fn acquire_key(data_dir: &Path, holder: &str) -> Result<Self, LockError> {
+        Self::acquire_file(data_dir, KEY_LOCK_FILE, holder)
     }
 
     fn acquire_file(data_dir: &Path, name: &str, holder: &str) -> Result<Self, LockError> {

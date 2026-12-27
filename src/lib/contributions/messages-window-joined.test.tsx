@@ -251,9 +251,7 @@ it.each([
   const beside = await thread();
   fireEvent.change(beside.getByRole("textbox"), { target: { value: "half an answer" } });
   if (leaves) fireEvent.click(beside.getByRole("button", { name: "Close the thread" }));
-  await waitFor(() =>
-    expect(of("window_report_edits").slice(-1)[0]).toMatchObject({ drafts: 1, kinds: ["thread"] }),
-  );
+  expect(editCounts()).toMatchObject({ drafts: 1, kinds: ["thread"] });
   tells({ kind: "closeAsked" });
   const ask = await screen.findByRole("alertdialog", { name: /what you wrote in a thread/ });
   fireEvent.click(within(ask).getByRole("button", { name: "Stay" }));

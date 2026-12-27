@@ -40,6 +40,147 @@ below switches the usage counts off.
 The window from the map starts with T3 Code's list of threads folded, so a conversation's details (lineage, servers,
 git) stand docked beside it; what you fold or unfold there stays.
 
+## In keeper's window, or in its own
+
+On Linux T3 Code's client can stand **inside keeper's window** (D-120). keeper lays T3 Code's own page over a rectangle of its own and draws
+nothing on it; a page of keeper's never learns its address, a code or a title from it. Where keeper cannot do that (a Mac, for now) the
+separate window opens as before. Going to a window of its own and back opens the same conversation there anew, with the text and the
+pictures you had not sent; a dictation or a download that is going on ends.
+
+- **On the stone, or in the whole window** (D-122). Opened from the map a conversation stands on the river's large stone, where that has
+  the room: a map of about 1240 by 780 px. Opened from anywhere else, or from Companion in the menu, it has the whole window. Going from
+  one to the other loads nothing: draft, scroll and what runs stay.
+- **Ways in:** Companion in the menu, a conversation on the Companion stone, its flag, `/nixi` in the bar, the pinned conversation, and
+  the menu of a saved conversation's node. A row's, a node's and the pinned button's menu (right click) also offer the other places. What
+  you named last is what a plain press does next.
+- **Around the stone** stands what the conversation connects to: the file it is saved in, files recorded in completed checkpoints on
+  this computer, explicit GitHub pull requests, notes and people you sent as `keeper://d/…` links, and the project's sessions and
+  their people. `n links` lists them all in T3 Code's place.
+- **How those links are found, and their limits:** while you stand on the stone, keeper joins one local snapshot from T3 Code to
+  drives already held and readable on this computer, in memory alone. Nothing is written to a drive or a graph, no agent answer or
+  tool diff is scanned, and repositories outside your drives are left out. Pressing a pull request hides T3 Code and shows the full
+  `https://github.com/…` address with **Cancel** focused first before opening your browser. Inspection is bounded (at most the latest
+  512 visible items, 128 checkpoints, 24 changed files, 12 named notes or people, and 8 pull requests); when a bound, omitted history,
+  a busy cooldown or an unread drive leaves something unchecked, the stone says `Some links could not be checked.` without hiding T3
+  Code. A conversation of another machine shows only its project's sessions and people when keeper lists it (below); keeper never
+  reads a remote transcript.
+- **On the stone T3 Code is narrower than on its own.** Its list, and its diff, files and terminal, lie over the chat there. Read, answer
+  and steer on the stone; review in full screen.
+- **After keeper was closed** Companion opens the conversation that stood there last; or a new one, when that one is gone or
+  a new one stood there. keeper keeps its number for that, not its title, and forgets it when you disconnect. One of a linked machine that T3
+  Code shows through the link is not kept: the one before it opens. One that T3 Code opened on that machine itself is, and when that
+  machine does not answer then, T3 Code says so.
+- **Beside it** stands the list of conversations: new, search over titles, projects, groups and tags on every shelf, who needs you, who
+  works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
+  line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.
+  **What an agent asks you is answered in the conversation alone**, never in the list.
+- **Put away** on the stone leads to the map under it, and the Companion flag brings the conversation back. While it stands there the map's
+  own small conversation gives way; it is there again afterwards, as you left it.
+- **Ask about this…** in a stone's or a file's menu and in its Inspector begins a new conversation with one line in the draft: its name and
+  its link. Nothing of what is in it goes along, and nothing is sent until you send it.
+- **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map stands at the same stone, row, file or search; an open
+  Inspector is closed, and another view opens as it does from the menu. The agents work on, and the conversation, its scroll and its draft
+  stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
+- **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
+- **A narrow window** (below 1316 px) shows the list in the conversation's place while you pick from it.
+- The list is this device's, and that of the machines you linked in T3 Code once you switch those on: see below.
+
+| Key | |
+| --- | --- |
+| F6, Shift+F6 | From the menu to the list, into T3 Code, and round again; back |
+| Shift+F11 | Between the whole window and where you came from, both ways |
+| F6 on the stone | Out of T3 Code to keeper's bar, and in again; Escape on the bar leads to the map |
+| Alt+B | Show or fold the list |
+| Alt+T, Alt+/, Alt+J | New conversation, search, who needs you |
+| Alt+O | Separate window |
+| Arrows, Home, End, Enter | Through the list; Right and Left open and fold; Enter opens and leaves the keyboard in the list |
+| Shift+F10, Escape | All about a line; one step back in the list |
+| Ctrl+Z | Take the last Settle or Archive back, while it is offered |
+
+**From one conversation to the next** while the keyboard is in T3 Code: **Ctrl+Shift+[** and **Ctrl+Shift+]**, T3 Code's own keys. Ctrl+1 to
+Ctrl+9 it keeps for its desktop app. To have them here too, open T3 Code's Settings › Keybindings, find *Thread: Jump* and take `isDesktop` out
+of the condition of each; that is T3 Code's own setting, on its server, and holds in all its windows. keeper changes none of it and presses no
+key for you. Do not do the same with Ctrl+Tab: here it also takes the keyboard out of T3 Code. In keeper's list the arrows and Enter do it.
+
+What an agent asks keeper to show waits in keeper's own line while the conversation is on screen. While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
+
+**Its look** is keeper's, in light and dark. keeper chooses it once, and again when keeper's own colours change; in between choose what you
+like in T3 Code's Settings › Appearance.
+
+### What works otherwise than in T3 Code's desktop app
+
+This is about Linux, inside keeper's window; on a Mac the separate window is untried. Everything else of T3 Code's is there: approvals, questions and secrets are answered in its page, screenshots can be pasted, a picture of an
+answer copied out, and files dropped from a file manager. What is not, and why:
+
+- **A file copied in a file manager** and pasted writes its path, which an agent on this computer can open; it is not attached. keeper reads no
+  file because the clipboard names it: any page can write there. Drop it, or use the paper clip.
+- **A folder** cannot be dropped, nor more than 10 files or 50 MB at once: keeper hands files over as copies. Write the folder's path.
+- **A file cannot be dragged out** of T3 Code's viewer; that needs its desktop app. Save it: you are asked where.
+- **An editor on another machine** (over SSH) opens from the desktop app only. The editors of this computer open from here.
+- **Links to keeper** (`keeper://…`) in an answer look like links and lead nowhere: T3 Code takes the address away before keeper could see it. An agent
+  that shows you stones of your map does it with keeper's card (below), whose *Open* works. Links to other conversations open in place, and web
+  links in your browser.
+- **Ctrl+1 to Ctrl+9 and Ctrl+Tab**: see above.
+- **The diff, files and terminal** stand beside the chat from 980 px on, and over it below that. That is T3 Code's own rule; fold the list, or
+  use the whole window.
+- **Dictation** needs a voice model on T3 Code's server, as everywhere, and asks you once for the microphone. On a screen that does not show the
+  conversation it hears nothing.
+- **Paste in the terminal's menu** asks you once whether T3 Code may read what you copied. On Wayland the first press after that question
+  pastes nothing: press again. Pasting by the keyboard asks nothing.
+- **T3 Code's own notices** do not come from this page: keeper tells you itself (below).
+- **keeper's small conversation** beside the map only reads, answers and stops. New conversations with a model and a mode, steering, approvals,
+  files, pictures, diffs and terminals are T3 Code's page, one press away, on purpose: a second set of them would always lag behind.
+
+## Your other machines
+
+When you linked other machines in T3 Code (its Settings › Connections, on this computer), keeper can show their active conversations among
+this computer's. **It is off** until you switch it on: Settings › Companion › *Show conversations of my other machines*. Until then the list
+says in one line how many machines are left out.
+
+- **What keeper reads:** titles, projects and groups, the model, and whether a conversation works or waits for you. Never what is written
+  in it. A machine does not say whether it asks a question or for approval, so the row says "Needs you".
+- **Of whom:** T3 Code on this computer, and nobody else. It asks the other machines itself, over the links you made. This computer must be
+  linked **to** the machine; a link in the other direction does not show it here. A link for reading is enough.
+- **What keeper may do there:** open a conversation, where your conversations opened last: on the stone, in full screen, or in the
+  separate window when you chose that. Over a link for reading T3 Code's page shows it, and asks for a pairing code of that machine before you
+  can write or answer there; over a link that lets this computer work there it connects by itself. Pin, snooze, settle, archive and save are for this
+  computer's conversations; do those in T3 Code there.
+- **How fresh it is:** what works or waits within 20 seconds while keeper shows the list, else within a minute; all the rest within five
+  minutes, such as a conversation that began and ended between two looks.
+- **A machine that does not answer** keeps its rows, dimmed, with the time they are from: "birch does not answer. Its list is from 14:05."
+  keeper cannot tell whether it is asleep, off or elsewhere. A link that has expired, or that the machine does not accept any more, is said as
+  that: link it again in T3 Code. When it answers and yet gives no list twice in a row, keeper says to update T3 Code
+  there. Rows of an older list are not counted with who needs you now.
+- **Settled, archived and saved** conversations, and notices, stay this computer's. At most 16 machines and 400 conversations of each.
+
+**The access it takes:** a second one, for reading alone, listed in T3 Code as **keeper list** beside *keeper*. Switching the list off,
+or disconnecting, gives it back; so does ending it in T3 Code. A link that keeper reads over does not run out after 30 days, as one in use never
+does in T3 Code.
+
+## When an agent needs you
+
+When an agent asks you a question or for approval, keeper shows one notice on this computer: "An agent needs you", with the conversation's
+title and whether it asks a question or for approval. It never says what is asked, and it has no button: **you answer in the conversation**.
+
+- **A press opens that conversation**, where your conversations opened last: in keeper's window or in the separate one. In keeper's window
+  the keyboard stays with keeper until you press in the conversation or F6, so that nothing you type meanwhile answers an agent. On Linux
+  the desktop has to support pressing a notice; most do. On a Mac a press brings keeper forward, and Companion in the menu shows how many need you.
+- **Once for each request**, after a restart too. More than three at once are one notice; its press opens the companion, where keeper's
+  list shows who waits.
+- **You get none** of a conversation you have before you, in the window that has the focus: after two seconds, or once you press something in
+  it, keeper takes it that you saw it, also when you leave it unanswered. Nor under Do Not Disturb; what still waits when that ends is told then.
+- **It goes away** on Linux once you answered, wherever you did, or opened the conversation. A Mac keeps it until you clear it. When keeper
+  ends, some desktops keep its notices; a press on one then does nothing, and keeper does not tell the same again.
+- **Disconnect** in Settings, and keeper forgets which requests it told you.
+- With message previews off (Settings › Notifications) it does not name the conversation.
+- It is about this computer's conversations, while keeper runs, its window open or not.
+
+**To switch it off:** Settings › Companion › *Tell me when an agent needs me*. It is on by default, for this computer alone.
+
+T3 Code's page inside keeper can show no notices of its own, so nobody is told twice. If you also run **T3 Code's own app**, or its page in a
+browser, that one may tell you as well: keep one of the two. Switch keeper's off as above, or T3 Code's in its own Settings, or in your
+desktop's settings for notifications.
+
 ## You already have T3 Code
 
 Then there is nothing to install. keeper finds a T3 Code server that runs on this
@@ -257,6 +398,40 @@ It runs the real T3 Code server and its web client, the agent program as it is, 
 `keeper-cli mcp` and keeper with its window, in a sandbox without a network; only the
 model and keeper's server are stand-ins. Run it when T3 Code's pin moves. A real model, a
 Wayland desktop and a Mac are outside it.
+
+## For maintainers: T3 Code inside keeper, live
+
+```sh
+bunx vite build
+cd src-tauri && cargo build -p keeper --bin keeper --features tauri/custom-protocol
+cargo build -p keeper-replica --example seed_drive && cd ..
+scripts/companion-inside-live.sh --keeper src-tauri/target/debug/keeper \
+  --seed src-tauri/target/debug/examples/seed_drive --server /path/to/t3 [--only ways,moved] [--wayland]
+```
+
+It runs keeper's own program and a T3 Code server of its own, each scenario with a home, a server and a screen that are
+gone afterwards, and presses what a person presses. Without `--wayland` the screen is Xvfb's, where nothing is drawn with a
+graphics card. **With `--wayland` it is sway without a screen, on this machine's card**: nothing of it is seen on the
+desktop you sit at. `ways_twice` is the one at scale 2. On NixOS or with Nix:
+
+```sh
+nix-shell -p sway grim wl-clipboard imagemagick nodejs gcc pkg-config wayland libxkbcommon dbus bubblewrap gtk3 \
+  gobject-introspection "python3.withPackages (p: [ p.pygobject3 ])" --run "scripts/companion-inside-live.sh … --wayland"
+```
+
+Run it with `--wayland` on a computer with a card **before merging anything that touches where the view stands, what
+window it is in or how it is drawn**, and when WebKitGTK or T3 Code's pin moves. Once a view that went to another window was
+black on a real card and well on Xvfb, and every other test was green. `heard_away` runs on X alone: on Wayland no program
+takes a key of the whole desktop's.
+
+## For maintainers: two machines linked to each other
+
+```sh
+src-tauri/crates/keeper-t3/probe/linked.sh --server /path/to/t3   # keeper's own code, some three minutes
+bun src-tauri/crates/keeper-t3/probe/linked.ts --server /path/to/t3   # what T3 answers, as fixtures
+```
+
+Both run two throwaway servers in keeper-t3's sandbox. Run them when T3 Code's pin moves: `/mcp` may change in any release.
 
 ## For maintainers: moving the pin
 

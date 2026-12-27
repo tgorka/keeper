@@ -15,26 +15,46 @@ import { toast } from "sonner";
 import { useStore } from "zustand";
 import type {
   PlaceAct,
-  PlaceLink,
   PlaceReading,
   PlaceRow,
   PlaceTie,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
+import {
+  asOf,
+  DID,
+  groupByProject,
+  groupByT3Group,
+  machineOf,
+  machineSays,
+  othersSay,
+  projectTitleOf,
+  says,
+  takeBack,
+  titleOf,
+  UNDO_MS,
+} from "@/lib/companion-rows";
 import { companionShell } from "@/lib/contributions/journey-shell";
+import {
+  type Conversation,
+  conversationKey,
+  isFresh,
+  isNamed,
+  targetOf,
+} from "@/lib/conversation-key";
 import { sayFailure } from "@/lib/failure";
-import { formatDraftAge, formatRoomTimestamp } from "@/lib/format-time";
+import { formatDraftAge } from "@/lib/format-time";
 import type { PinnedConversationVm } from "@/lib/ipc/client";
 import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
-import type { ThreadProjectVm } from "@/lib/ipc/gen/ThreadProjectVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadState } from "@/lib/ipc/gen/ThreadState";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { openRoom } from "@/lib/open-room";
 import type { RoomRef } from "@/lib/people/contract";
+import { plain } from "@/lib/people/people";
 import {
   asWritten,
   type PersonLink,
@@ -59,6 +79,13 @@ import {
   watchCompanion,
 } from "@/lib/stores/companion";
 import {
+  PLACE_WORDS,
+  returnToCompanion,
+  useOpensHere,
+  useOtherPlaces,
+  useShrunk,
+} from "@/lib/stores/companion-inside";
+import {
   clearPinnedConversation,
   pinConversation,
   usePinnedCompanion,
@@ -70,22 +97,32 @@ import {
   type SavedNodeResolution,
   type SavedNodesIndex,
 } from "./companion-saved";
+import { ConversationPlace } from "./conversation";
 import { type DriveFolder, findSessionsFolders, useDriveFolders } from "./drive-folders";
 import { COMPANION_SIGN, loadingPlace } from "./later";
 import { leadTo } from "./leads";
 import { publishedStore, publishPlace } from "./published";
+import { sessionLink, WORKS_IN } from "./session-link";
 import { useSeen } from "./views-here";
 
 const ID = COMPANION_SIGN.id;
 const MESSAGES = "messages";
 
 export interface CompanionGo {
-  /** Open the companion window at a conversation. */
-  open(threadId: string): void;
+  /** Open the companion at a conversation, where the person opened the last one. */
+  open(conversation: Conversation): void;
+  /** Open it in the other place, by what that is called; absent where there is only one. */
+  elsewhere?: {
+    label: string;
+    icon: PlaceAct["icon"];
+    open(threadId?: string): Promise<string | null>;
+  };
+  /** Show the companion in the whole of this window as it was; absent where it cannot stand here. */
+  companion?(): Promise<string | null>;
   /** Open it at a new one. */
   start(): Promise<string | null>;
   organize(row: ThreadRowVm, change: OrganizeChange): Promise<string | null>;
-  save(threadId: string): Promise<string | null>;
+  save(conversation: Conversation): Promise<string | null>;
   pinQuick?(row: ThreadRowVm): Promise<string | null>;
   unpinQuick?(): Promise<string | null>;
   file(link: string): Promise<string | null>;
@@ -114,12 +151,14 @@ export interface CompanionPlaceState
   sessions?: CompanionSessions | null;
   /** Graph index of saved conversation files, keyed by `(t3_environment, t3_project, t3_thread)`. */
   savedNodes?: SavedNodesIndex | null;
-  /** Conversation currently being opened in the companion window, for instant row feedback. */
+  /** Conversation currently being opened in the companion window, by its key, for instant row feedback. */
   openingThreadId?: string | null;
   /** The drives' sessions folders. */
   folders: readonly DriveFolder[];
   /** What Messages says now; `null` while it is not on the map. */
   messages: string | null;
+  /** It stands in this window, put away: its flag says how its agents are and leads back to it. */
+  shrunk?: boolean;
   /** The device's pinned quick-open conversation, if any (Story 2.3). */
   pinned?: PinnedConversationVm | null;
   nowMs: number;
@@ -151,9 +190,6 @@ const TONE: Partial<Record<ThreadState, PlaceRow["tone"]>> = {
   failed: "warn",
 };
 
-const titleOf = ({ title }: ThreadRowVm) => title.trim() || "Untitled conversation";
-const projectTitleOf = ({ title, folder }: ThreadProjectVm) =>
-  title.trim() || folder || "Untitled project";
 const countConversations = (count: number) =>
   `${count.toLocaleString()} ${count === 1 ? "conversation" : "conversations"}`;
 const tagsOf = (tags: readonly string[]): string | null => {
@@ -162,78 +198,6 @@ const tagsOf = (tags: readonly string[]): string | null => {
     ? null
     : clean.map((tag) => (tag.startsWith("#") ? tag : `#${tag}`)).join(" ");
 };
-
-interface ProjectBucket {
-  project: ThreadProjectVm;
-  rows: ThreadRowVm[];
-}
-
-/** Group rows by project key, placing pinned projects first while keeping shelf order. */
-function groupByProject(threads: readonly ThreadRowVm[]): ProjectBucket[] {
-  const byKey = new Map<string, ProjectBucket>();
-  for (const row of threads) {
-    const bucket = byKey.get(row.project.key);
-    if (bucket !== undefined) bucket.rows.push(row);
-    else byKey.set(row.project.key, { project: row.project, rows: [row] });
-  }
-  const buckets = [...byKey.values()];
-  return buckets.sort(
-    (a, b) => (a.project.pinnedAtMs !== null ? 0 : 1) - (b.project.pinnedAtMs !== null ? 0 : 1),
-  );
-}
-
-type ProjectChunk =
-  | { kind: "group"; group: NonNullable<ThreadRowVm["group"]>; rows: ThreadRowVm[] }
-  | { kind: "row"; row: ThreadRowVm };
-
-/** Gather a project's threads by T3's group at each group's highest-priority member. */
-function groupByT3Group(rows: readonly ThreadRowVm[]): ProjectChunk[] {
-  const chunks: ProjectChunk[] = [];
-  const byId = new Map<string, Extract<ProjectChunk, { kind: "group" }>>();
-  for (const row of rows) {
-    if (row.group === null) {
-      chunks.push({ kind: "row", row });
-      continue;
-    }
-    const existing = byId.get(row.group.id);
-    if (existing !== undefined) {
-      existing.rows.push(row);
-    } else {
-      const chunk: Extract<ProjectChunk, { kind: "group" }> = {
-        kind: "group",
-        group: row.group,
-        rows: [row],
-      };
-      byId.set(row.group.id, chunk);
-      chunks.push(chunk);
-    }
-  }
-  return chunks;
-}
-
-/** What a conversation does, in words: colour never says it alone. */
-function says(row: ThreadRowVm, nowMs: number): string | null {
-  switch (row.state) {
-    case "needs_you":
-      return row.needs === "approval"
-        ? "Needs your approval"
-        : row.needs === "question"
-          ? "Asks you a question"
-          : "Needs you";
-    case "working":
-      return row.subagents === 0
-        ? "Working"
-        : `Working with ${row.subagents} ${row.subagents === 1 ? "helper" : "helpers"}`;
-    case "snoozed":
-      return row.snoozedUntilMs === null
-        ? "Snoozed"
-        : `Snoozed until ${formatRoomTimestamp(row.snoozedUntilMs, nowMs)}`;
-    case "failed":
-      return row.error === null ? "Failed" : `Failed: ${row.error}`;
-    default:
-      return null;
-  }
-}
 
 /** What a row offers. Without the companion only a file that is here already can be opened. */
 function actsOf(
@@ -245,6 +209,8 @@ function actsOf(
   savedState: SavedNodeResolution | null,
   go: CompanionGo,
 ): PlaceAct[] {
+  // Another machine's is opened, and changed by nothing of keeper's (AA/AD-11).
+  if (!row.machine.here) return [];
   const off = acting ? ONE_AT_A_TIME : null;
   const change = (id: OrganizeChange, label: string, icon: PlaceAct["icon"]): PlaceAct => ({
     id,
@@ -254,6 +220,11 @@ function actsOf(
     run: () => go.organize(row, id),
   });
   const acts: PlaceAct[] = [];
+  const { elsewhere } = go;
+  if (up && elsewhere !== undefined) {
+    const { label, icon, open } = elsewhere;
+    acts.push({ id: "elsewhere", label, icon, run: () => open(row.id) });
+  }
   if (up && row.state === "archived") acts.push(change("unarchive", "Restore", "upload"));
   else if (up) {
     acts.push(
@@ -302,7 +273,7 @@ function actsOf(
           label: "Save file",
           icon: "download",
           off,
-          run: () => go.save(row.id),
+          run: () => go.save(row),
         });
       }
     } else if (up && saves) {
@@ -311,7 +282,7 @@ function actsOf(
         label: "Save file",
         icon: "download",
         off,
-        run: () => go.save(row.id),
+        run: () => go.save(row),
       });
     }
   } else if (row.saved !== null) {
@@ -323,7 +294,7 @@ function actsOf(
       label: "Save file",
       icon: "download",
       off,
-      run: () => go.save(row.id),
+      run: () => go.save(row),
     });
   }
   return acts;
@@ -444,18 +415,6 @@ function unreadNote({ of, unread, failed }: CompanionSessions): string | null {
   return unread.length > 0 ? unreadSentence(unread) : null;
 }
 
-/** What the place's stone says of a session, and the edge that joins them. */
-const WORKS_IN = "Works in";
-const sessionLink = ({ domain, node, title, folder, active, stone }: SessionHere): PlaceLink => ({
-  id: `session:${domain}:${node}`,
-  verb: WORKS_IN,
-  title,
-  detail: joined(active ? null : "Archived", folder === title ? null : folder) || null,
-  icon: "folder",
-  drive: { domain },
-  target: { to: "node", link: stone },
-});
-
 /** Whether there is a place: the companion is connected, or was until it stopped. */
 function companionHere({
   on,
@@ -475,8 +434,9 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
 
   // The companion answers, and this is how things are: only then is anything offered that needs it.
   const up = connected && active?.live === true;
-  const needs = active?.rows.filter((row) => row.state === "needs_you").length ?? 0;
-  const working = active?.rows.filter((row) => row.state === "working").length ?? 0;
+  const fresh = active?.rows.filter(isFresh) ?? [];
+  const needs = fresh.filter((row) => row.state === "needs_you").length;
+  const working = fresh.filter((row) => row.state === "working").length;
   // `onlyFresh` here is the way past the folder's stone to this one, where its rows are. None is
   // marked fresh: who needs the person stands first already, and a filter would take a row's room.
   const reading: PlaceReading =
@@ -486,16 +446,27 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
         ? { tone: "quiet", text: (reason && DOWN[reason]) ?? "Not available", icon: "clock" }
         : !up
           ? { tone: "quiet", text: "Not up to date", icon: "clock" }
-          : needs > 0
+          : state.shrunk && needs + working > 0
             ? {
-                tone: "warn",
-                text: `${needs} ${needs === 1 ? "needs" : "need"} you`,
+                tone: needs > 0 ? "warn" : "live",
+                text: [
+                  working > 0 ? `${working} working` : null,
+                  needs > 0 ? `${needs} ${needs === 1 ? "needs" : "need"} you` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
                 icon: "agent",
-                onlyFresh: true,
               }
-            : working > 0
-              ? { tone: "live", text: `${working} working`, icon: "agent", onlyFresh: true }
-              : { tone: "quiet", text: "All quiet", icon: "agent" };
+            : needs > 0
+              ? {
+                  tone: "warn",
+                  text: `${needs} ${needs === 1 ? "needs" : "need"} you`,
+                  icon: "agent",
+                  onlyFresh: true,
+                }
+              : working > 0
+                ? { tone: "live", text: `${working} working`, icon: "agent", onlyFresh: true }
+                : { tone: "quiet", text: "All quiet", icon: "agent" };
 
   const page = shelf === "active" ? active : other?.shelf === shelf ? other.page : null;
   const failed = shelf === "active" || other?.shelf !== shelf ? null : other.failed;
@@ -510,12 +481,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   const showProjectHeaders =
     projects.length > 1 || projects.some(({ project }) => project.pinnedAtMs !== null);
   const quickPinned = state.pinned ?? null;
-  const isQuickPinnedRow = (row: ThreadRowVm): boolean => {
-    if (quickPinned === null || quickPinned.threadId !== row.id) return false;
-    if (quickPinned.environmentId === null) return true;
-    const rowEnv = row.project.key.split("/")[0];
-    return rowEnv === "" || rowEnv === quickPinned.environmentId;
-  };
+  const isQuickPinnedRow = (row: ThreadRowVm) => quickPinned !== null && isNamed(row, quickPinned);
   const renderThread = (row: ThreadRowVm, inset: boolean): PlaceRow[] => {
     const { key } = row.project;
     const links = met.has(key) ? undefined : sessions?.of[key];
@@ -526,16 +492,18 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
         link: savedState.link,
         verb: "Saved conversation",
         says: "Open conversation",
-        run: () => go.open(row.id),
+        run: () => go.open(row),
       });
     }
     const folder = showProjectHeaders ? null : row.project.title.trim() || row.project.folder;
     const quick = isQuickPinnedRow(row);
     const quickBadge = quick && quickPinned !== null ? `Quick open: ${quickPinned.label}` : null;
-    const opening = up && state.openingThreadId === row.id;
+    const opening = up && state.openingThreadId === conversationKey(row);
     const detail = [
       opening ? "Opening…" : null,
+      machineOf(row),
       says(row, nowMs),
+      asOf(row, nowMs),
       folder,
       tagsOf(row.tags),
       savedDetailOf(savedState),
@@ -543,17 +511,19 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       row.pinned ? "Pinned" : null,
     ];
     const thread: PlaceRow = {
-      id: `thread:${row.id}`,
-      title: titleOf(row),
-      detail: detail.filter(Boolean).join(" · ") || null,
+      id: `thread:${row.machine.here ? row.id : conversationKey(row)}`,
+      // What the companion or another machine wrote: a sign that hides or turns letters is seen.
+      title: plain(titleOf(row)),
+      detail: plain(detail.filter(Boolean).join(" · ")) || null,
       icon: "agent",
       ...(savedState?.kind === "node" ? { drive: { domain: savedState.domain } } : {}),
       ...(inset ? { inset: true } : {}),
       // What was so when the list was read is not shown as going on.
-      tone: up ? (opening ? (TONE[row.state] ?? "live") : TONE[row.state]) : undefined,
+      tone:
+        up && isFresh(row) ? (opening ? (TONE[row.state] ?? "live") : TONE[row.state]) : undefined,
       atMs: row.updatedAtMs,
-      target: up ? { to: "elsewhere", run: () => go.open(row.id) } : undefined,
-      acts: actsOf(row, up, saves, acting.includes(row.id), quick, savedState, go),
+      target: up ? { to: "elsewhere", run: () => go.open(row) } : undefined,
+      acts: actsOf(row, up, saves, acting.includes(conversationKey(row)), quick, savedState, go),
     };
     return links === undefined || sessions === null
       ? [thread]
@@ -564,7 +534,9 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       ? [
           {
             id: `project:${project.key}`,
-            title: projectTitleOf(project),
+            title: plain(
+              [projectTitleOf(project), machineOf(projectRows[0])].filter(Boolean).join(" · "),
+            ),
             detail: joined(
               project.pinnedAtMs !== null ? "Pinned" : null,
               countConversations(projectRows.length),
@@ -577,7 +549,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       if (chunk.kind === "row") return renderThread(chunk.row, false);
       const groupHeading: PlaceRow = {
         id: `group:${project.key}:${chunk.group.id}`,
-        title: chunk.group.name,
+        title: plain(chunk.group.name),
         detail: countConversations(chunk.rows.length),
         icon: "bookmark",
       };
@@ -604,6 +576,9 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   if (up) {
     acts.push({ id: "new", label: "New conversation", icon: "plus", main: true, run: go.start });
   }
+  if (up && go.companion !== undefined) {
+    acts.push({ id: "companion", label: "Open Companion", icon: "agent", run: go.companion });
+  }
 
   const counts = page?.counts ?? active?.counts;
   // The archive is not counted before keeper read it: that is no zero.
@@ -617,12 +592,16 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       ? `The first ${threads.length.toLocaleString()} of ${held.toLocaleString()}.`
       : null,
     sessions === null ? null : unreadNote(sessions),
+    ...(shelf === "active" && active !== null
+      ? [...active.machines.map((machine) => machineSays(machine, nowMs)), othersSay(active)]
+      : []),
   ].filter((part) => part !== null);
 
   return {
     ...COMPANION_SIGN,
     folders: state.folders.flatMap(({ link }) => (link === null ? [] : [link])),
-    reading,
+    // Put away it is one press off, wherever on its flag, and wherever the person stands on the map.
+    reading: state.shrunk ? { ...reading, press: returnToCompanion } : reading,
     face: {
       lead:
         !connected || stopped
@@ -677,28 +656,15 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
 // ── The feed ─────────────────────────────────────────────────────────────────────────────────
 
 const NOT_OPENED = "The companion window did not open.";
-/** How long what was done with a conversation is said, with a way back. */
-export const UNDO_MS = 8_000;
 
-/** What an act that takes a conversation off its shelf did, in a word. */
-const DID: Partial<Record<OrganizeChange, string>> = { settle: "Settled", archive: "Archived" };
+/** `opening`, said as an act says it: what refuses it throws. */
+const opened = async (opening: Promise<boolean>) => ((await opening) ? null : NOT_OPENED);
 /** What was said last of each conversation: something else done with it ends that way back. */
 const said = new Map<string, string | number>();
 
-/** Put `row` back as it was before `change`: settling takes a pin and a snooze away too. */
-async function takeBack(row: ThreadRowVm, change: OrganizeChange): Promise<void> {
-  const back = change === "archive" ? "unarchive" : row.pinned ? "pin" : "unsettle";
-  const until = change === "archive" ? null : row.snoozedUntilMs;
-  let refused = await organizeConversation(row.id, back);
-  if (refused === null && until !== null && until > Date.now()) {
-    refused = await organizeConversation(row.id, "snooze", until);
-  }
-  if (refused !== null) toast.error(refused);
-}
-
 /** Change a conversation; one that left its shelf is said, for a while, with a way back. */
 async function organize(row: ThreadRowVm, change: OrganizeChange): Promise<string | null> {
-  const refused = await organizeConversation(row.id, change);
+  const refused = await organizeConversation(row, change);
   if (refused !== null) return refused;
   const earlier = said.get(row.id);
   if (earlier !== undefined) toast.dismiss(earlier);
@@ -706,7 +672,8 @@ async function organize(row: ThreadRowVm, change: OrganizeChange): Promise<strin
   const did = DID[change];
   if (did === undefined) return null;
   const undo = () =>
-    void takeBack(row, change).catch(
+    void takeBack(row, change).then(
+      (refused) => refused !== null && toast.error(refused),
       sayFailure("places.companion.undo", "That could not be taken back."),
     );
   const now = toast(`${did} “${titleOf(row)}”.`, {
@@ -719,16 +686,16 @@ async function organize(row: ThreadRowVm, change: OrganizeChange): Promise<strin
 
 /** An act that is refused throws: the stone says the companion's or keeper's own sentence. */
 const go: CompanionGo = {
-  open(threadId) {
+  open(conversation) {
     companionShell
-      .open({ threadId })
+      .open(targetOf(conversation))
       .then(
         (opened) => opened || toast(NOT_OPENED),
         sayFailure("places.companion.open", NOT_OPENED),
       );
   },
   // T3's own page for a new conversation, with nothing written in it.
-  start: async () => ((await companionShell.open({ prompt: "" })) ? null : NOT_OPENED),
+  start: () => opened(companionShell.open({ prompt: "" })),
   organize,
   save: saveConversation,
   async pinQuick(row) {
@@ -913,27 +880,41 @@ export function CompanionPlace() {
 
   const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
   const openSeqRef = useRef(0);
+  const [otherPlace = null] = useOtherPlaces();
+  const shrunk = useShrunk();
+  const inside = useOpensHere();
   const placeGo = useMemo<CompanionGo>(
     () => ({
       ...go,
-      open(threadId) {
+      ...(otherPlace === null
+        ? {}
+        : {
+            companion: () => opened(companionShell.open({}, { where: "here" })),
+            elsewhere: {
+              label: PLACE_WORDS[otherPlace],
+              icon: otherPlace === "window" ? "computer" : "agent",
+              open: (threadId) => opened(companionShell.open({ threadId }, { where: otherPlace })),
+            },
+          }),
+      open(conversation) {
         openSeqRef.current += 1;
         const seq = openSeqRef.current;
-        setOpeningThreadId(threadId);
+        const key = conversationKey(conversation);
+        setOpeningThreadId(key);
         companionShell
-          .open({ threadId })
+          .open(targetOf(conversation))
           .then(
             (opened) => opened || toast(NOT_OPENED),
             sayFailure("places.companion.open", NOT_OPENED),
           )
           .finally(() => {
             setOpeningThreadId((current) =>
-              openSeqRef.current === seq && current === threadId ? null : current,
+              openSeqRef.current === seq && current === key ? null : current,
             );
           });
       },
     }),
-    [],
+    [otherPlace],
   );
 
   const vm = useMemo(
@@ -952,6 +933,7 @@ export function CompanionPlace() {
         openingThreadId,
         messages,
         pinned,
+        shrunk,
         nowMs,
         go: placeGo,
       }),
@@ -969,6 +951,7 @@ export function CompanionPlace() {
       openingThreadId,
       messages,
       pinned,
+      shrunk,
       nowMs,
       placeGo,
     ],
@@ -976,5 +959,6 @@ export function CompanionPlace() {
   const loading = on === true && !looked;
   useEffect(() => publishPlace(ID, vm ?? (loading ? LOADING : null)), [vm, loading]);
   useEffect(() => () => publishPlace(ID, null), []);
-  return null;
+  // The conversation has a stone of its own, where the shell can lay T3 Code's client over the map.
+  return inside ? <ConversationPlace /> : null;
 }

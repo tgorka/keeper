@@ -56,6 +56,9 @@ import {
   useCaptureWindowTitleBar,
 } from "@/components/capture/capture-window";
 import { SystemTheme } from "@/components/system-theme";
+import { Toaster } from "@/components/ui/sonner";
+import { useCloseReport } from "@/hooks/use-close-report";
+import { useEditorsKey } from "@/hooks/use-turn";
 import { captureTargetFromSearch, DRAFT_CAPTURE_KEY } from "@/lib/capture-target";
 import { logFailure } from "@/lib/failure";
 import "./index.css";
@@ -129,14 +132,18 @@ function DeferredCaptureDraftWindow() {
 }
 
 export function CapturePanel({ search }: { search: string }) {
+  // The note it holds is written before keeper ends.
+  useCloseReport();
+  const editors = useEditorsKey();
   const target = captureTargetFromSearch(search);
   return (
-    <SystemTheme>
+    <SystemTheme key={editors}>
       {target.kind === "note" ? (
         <CaptureNoteWindow vaultId={target.vaultId} noteId={target.noteId} />
       ) : (
         <DeferredCaptureDraftWindow />
       )}
+      <Toaster />
     </SystemTheme>
   );
 }

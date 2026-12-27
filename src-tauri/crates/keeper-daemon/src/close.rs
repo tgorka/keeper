@@ -1,5 +1,6 @@
 //! One close check. Read durable queues off the async workers, then ask
 //! about work a quit would interrupt as close to the reply as possible.
+//! Nothing is started, written or waited for beyond a second.
 
 use std::sync::Arc;
 
@@ -42,12 +43,13 @@ pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::C
             };
             let blocks = CloseBlockers {
                 recording: facts.recording,
-                transcription: facts.transcription,
-                unsaved_drafts: facts.unsaved_drafts,
-                unsaved_files: facts.unsaved_files,
                 device_fetch: crate::device_source::here().map(|source| source.fetching()),
+                unsaved_files: facts.unsaved_files,
+                unsaved_drafts: facts.unsaved_drafts,
+                transcription: facts.transcription,
+                uploads: facts.uploads,
             };
-            SafeToCloseVm::new(blocks, waits, facts.waiting_uploads)
+            SafeToCloseVm::new(blocks, waits)
         })
     })
 }

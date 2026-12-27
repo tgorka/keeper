@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountVm, HomeVm, HqStatusVm } from "@/lib/ipc/client";
 
@@ -36,6 +36,20 @@ const mockCoreWatch = vi.hoisted(() =>
 const mockHqStatusSubscribe = vi.hoisted(() => vi.fn());
 const mockStartViewGet = vi.hoisted(() => vi.fn(async () => "journey" as const));
 const mockWindowFullscreenGet = vi.hoisted(() => vi.fn(async () => false));
+const mockLockStateGet = vi.hoisted(() =>
+  vi.fn(async () => ({
+    locked: false,
+    reason: null as "started_locked" | "idle" | "manual" | null,
+    unlockAvailable: false,
+  })),
+);
+const mockLockWindowUnlock = vi.hoisted(() =>
+  vi.fn(async () => ({
+    unlocked: false,
+    message: "System unlock is not enabled in this build." as string | null,
+  })),
+);
+const mockListenWindowLockChanged = vi.hoisted(() => vi.fn(async () => () => {}));
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -61,10 +75,15 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     listenHqPairOffer: vi.fn(async () => () => {}),
     hqStatusSubscribe: mockHqStatusSubscribe,
     hqStatusUnsubscribe: vi.fn(async () => {}),
+    hqPairOfferAccept: vi.fn(async () => ({ ...NO_SERVER, phase: "paired" })),
+    hqPairOfferDismiss: vi.fn(async () => {}),
     coreWatch: mockCoreWatch,
     homeSubscribe: mockHomeSubscribe,
     uiStartViewGet: mockStartViewGet,
     windowFullscreenGet: mockWindowFullscreenGet,
+    lockStateGet: mockLockStateGet,
+    lockWindowUnlock: mockLockWindowUnlock,
+    listenWindowLockChanged: mockListenWindowLockChanged,
   };
 });
 
@@ -75,8 +94,10 @@ import { readersStore } from "@/lib/people/readers";
 import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
+import { addAccountStore } from "@/lib/stores/add-account";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
+import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -117,8 +138,19 @@ function hqOffers(offer: string | null) {
 
 describe("App", () => {
   beforeEach(() => {
+    delete window.__KEEPER_WINDOW_LOCKED__;
+    mockLockStateGet.mockReset();
+    mockLockStateGet.mockResolvedValue({ locked: false, reason: null, unlockAvailable: false });
+    mockLockWindowUnlock.mockReset();
+    mockLockWindowUnlock.mockResolvedValue({
+      unlocked: false,
+      message: "System unlock is not enabled in this build.",
+    });
+    mockListenWindowLockChanged.mockReset();
+    mockListenWindowLockChanged.mockResolvedValue(() => {});
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
+    hqPairOfferStore.getState().close();
     wizardStore.setState({ active: false, dismissed: false, step: "welcome", accountId: null });
     // Default: posture chosen (off) so the login screen shows past the gate.
     mockEncryptionPosture.mockReset();
@@ -130,14 +162,17 @@ describe("App", () => {
     // Default: nobody has silenced setup, so first run still opens the wizard.
     mockFirstRunSetupDone.mockResolvedValue(false);
     hqOffers(null);
+    hqPairOfferStore.getState().close();
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
     primaryViewStore.getState().setView("inbox");
     leadingDrawerStore.getState().close();
   });
 
   afterEach(() => {
+    delete window.__KEEPER_WINDOW_LOCKED__;
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
+    hqPairOfferStore.getState().close();
     wizardStore.setState({ active: false, dismissed: false, step: "welcome", accountId: null });
     window.matchMedia = originalMatchMedia;
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
@@ -172,12 +207,12 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
   });
 
-  it("renders the app shell landmarks once hydrated with an account set", () => {
+  it("renders the app shell landmarks once hydrated with an account set", async () => {
     accountsStore.getState().addAccount(account);
     accountsStore.getState().markHydrated();
     render(<App />);
     expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
-    expect(screen.getByRole("main")).toBeInTheDocument();
+    expect(await screen.findByRole("main", {}, { timeout: 3_000 })).toBeInTheDocument();
     // The room-list subscribe has not delivered a batch yet, so the chat list
     // sits in its loading state.
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
@@ -334,10 +369,9 @@ describe("App", () => {
   });
 
   describe("a pairing link that started keeper", () => {
-    // The whole of Settings is drawn behind the question.
-    const SLOW = { timeout: 4_000 };
     const setup = () => screen.queryByRole("region", { name: "First-run setup" });
     beforeEach(() => {
+      hqPairOfferStore.getState().close();
       settingsUiStore.getState().clearReveal();
       mockEncryptionPosture.mockResolvedValue(false);
       hqOffers("https://hq.example.org");
@@ -349,10 +383,13 @@ describe("App", () => {
     }
 
     async function expectTheQuestion() {
-      const button = { selector: "button" };
-      expect(await screen.findByText("Pair this device", button, SLOW)).toBeInTheDocument();
-      expect(primaryViewStore.getState().view).toBe("settings");
+      const dialog = await screen.findByRole("dialog", { name: "Pair this device" });
+      expect(dialog).toHaveTextContent("https://hq.example.org");
+      expect(within(dialog).getByRole("button", { name: "Pair this device" })).toBeInTheDocument();
+      // E01-REQ-12: pairing opens as a dialog over whatever is on screen without switching to Settings.
+      expect(primaryViewStore.getState().view).toBe("inbox");
       expect(setup()).toBeNull();
+      return dialog;
     }
 
     it("ends at its question once this device is set up", async () => {
@@ -367,19 +404,24 @@ describe("App", () => {
       expect(firstRunSetupSkippedSet).not.toHaveBeenCalled();
     });
 
-    it("waits behind the encryption choice, and the setup does not cover it after", async () => {
+    it("opens over the encryption choice, and the setup does not cover the shell after", async () => {
       mockEncryptionPosture.mockResolvedValue(null);
       accountsStore.getState().markHydrated();
       render(<App />);
       expect(await screen.findByText(CHOICE_TITLE)).toBeInTheDocument();
-      await waitFor(() => expect(primaryViewStore.getState().view).toBe("settings"));
+      const dialog = await expectTheQuestion();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-      await expectTheQuestion();
+      expect(await screen.findByRole("main")).toBeInTheDocument();
+      expect(setup()).toBeNull();
     });
 
     it("is not asked about again after a no and a restart: the setup is back", async () => {
       const close = start();
-      await expectTheQuestion();
+      const dialog = await expectTheQuestion();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
+      await waitFor(() => expect(hqPairOfferStore.getState().open).toBe(false));
       close();
       // Rust forgot the link with the "Not now", and holds it in memory alone.
       hqOffers(null);
@@ -389,6 +431,18 @@ describe("App", () => {
       await waitFor(() => expect(setup()).toBeInTheDocument());
       expect(primaryViewStore.getState().view).toBe("inbox");
     });
+  });
+
+  it("says of the form that adds an account that it covers what lies over the shell (D-120)", async () => {
+    accountsStore.getState().addAccount(account);
+    accountsStore.getState().markHydrated();
+    render(<App />);
+    await screen.findByRole("main");
+    act(() => addAccountStore.setState({ open: true }));
+    const over = await screen.findByRole("dialog", { name: "Add account" });
+    expect(over).toHaveAttribute("data-over-view");
+    act(() => addAccountStore.setState({ open: false }));
+    expect(screen.queryByRole("dialog", { name: "Add account" })).toBeNull();
   });
 
   it("renders the shell on a suppressed boot even if nothing records the dismissal", async () => {
@@ -628,5 +682,55 @@ describe("App", () => {
     act(() => {
       readersStore.setState({ question: null });
     });
+
+    hqOffers("https://hq.example.org");
+    act(() => {
+      hqPairOfferStore.getState().openOffer("https://hq.example.org");
+    });
+    expect(await screen.findByRole("dialog", { name: "Pair this device" })).toBeInTheDocument();
+    act(() => {
+      hqPairOfferStore.getState().close();
+    });
+  });
+
+  it("mounts LockGate on frame 0 and runs zero app boot hooks when booted locked (E02-REQ-26)", async () => {
+    mockHomeSubscribe.mockClear();
+    mockCoreWatch.mockClear();
+    window.__KEEPER_WINDOW_LOCKED__ = true;
+    mockLockStateGet.mockResolvedValue({
+      locked: true,
+      reason: "started_locked",
+      unlockAvailable: false,
+    });
+    accountsStore.getState().addAccount(account);
+    accountsStore.getState().markHydrated();
+    const { container } = render(<App />);
+
+    // Frame 0: Screen 09 is shown, shell never mounts, zero password inputs.
+    expect(screen.getByRole("heading", { level: 1, name: "Window locked" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Unlock window" })).toBeInTheDocument();
+    expect(container.querySelectorAll("input, textarea")).toHaveLength(0);
+    expect(screen.queryByRole("main", { name: "Views" })).not.toBeInTheDocument();
+
+    await act(async () => {});
+    expect(mockLockStateGet).toHaveBeenCalledTimes(1);
+    expect(mockEncryptionPosture).not.toHaveBeenCalled();
+    expect(mockFirstRunSetupDone).not.toHaveBeenCalled();
+    expect(mockCapabilities).not.toHaveBeenCalled();
+    expect(mockHomeSubscribe).not.toHaveBeenCalled();
+    expect(mockCoreWatch).not.toHaveBeenCalled();
+    expect(mockListenNotesOpenNote).not.toHaveBeenCalled();
+
+    // Clicking Unlock window hits the honest Story 2.5 refusal and keeps UnlockedApp unmounted.
+    fireEvent.click(screen.getByRole("button", { name: "Unlock window" }));
+    expect(
+      await screen.findByText("System unlock is not enabled in this build."),
+    ).toBeInTheDocument();
+    expect(mockEncryptionPosture).not.toHaveBeenCalled();
+
+    // When the unlock seam returns unlocked: true (Story 2.6), UnlockedApp mounts cleanly.
+    mockLockWindowUnlock.mockResolvedValueOnce({ unlocked: true, message: null });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock window" }));
+    expect(await screen.findByRole("navigation", { name: "Views" })).toBeInTheDocument();
   });
 });

@@ -56,6 +56,11 @@ signInLink?: SignInLinkVm,
  */
 settingsHome?: string, 
 /**
+ * Signed in, and this device knows no agents server: the person's
+ * settings and drives lie there, so none of them can come.
+ */
+needsServer?: boolean, 
+/**
  * Increases with every VM this process composes, so a subscriber that
  * receives two out of order keeps the newer one.
  */

@@ -1,0 +1,83 @@
+/* A view of keeper's stands on the stone (D-123): the rock, its flag, the house with its light, the flags and the top bar stay. What
+ * the stones say goes, with the bank, the stone they came from and the edges. The Ask bar and conversation stay where free water fits
+ * (`data-room-ask`); otherwise they hide too. All of it stays mounted, as it was left. */
+.journey-plane[data-roomed]
+:is(
+  [data-place="river"] > .journey-face,
+  [data-place="parent"],
+  [data-place="right"],
+  [data-place="source"],
+  [data-preview],
+  .journey-edge-layer,
+  .journey-edges,
+  .journey-edge-name,
+  .journey-bank-track,
+  .journey-bank-pager
+),
+.journey-plane[data-roomed]:not([data-room-ask]) :is(.journey-ask, .journey-talk) {
+  visibility: hidden;
+}
+
+/* The ground the view is read on: the rock's shade, feathered into the rock, and under the light's switch that stands beside it. The
+ * face's edges are what `stone-room.ts` counts with. Narrowed to single-stone rooms so the hidden river rock's scrim never paints
+ * across multi-stone water gaps (`data-roomed-multi`). */
+.journey-plane[data-roomed]:not([data-roomed-multi]) [data-place="river"] > .journey-face {
+  inset: 12% 10% 10% 13%;
+}
+
+.journey-plane[data-roomed]:not([data-roomed-multi]) [data-place="river"] > .journey-face::before {
+  visibility: visible;
+  inset: -8% -7%;
+  border-radius: 10%;
+  background: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--river-jade-deep) 24%, black) 89%,
+    transparent
+  );
+  filter: none;
+  mask-image:
+    linear-gradient(90deg, transparent, black 6% 94%, transparent),
+    linear-gradient(0deg, transparent, black 7% 93%, transparent);
+  mask-composite: intersect;
+}
+
+/* Several stones in one room (D-123): the single underlying river rock hides so living water shows
+ * in the channels between the rendered multi-stone rocks, and returns untouched when leaving. */
+.journey-plane[data-roomed-multi] [data-place="river"] {
+  visibility: hidden;
+}
+
+.room-multi-stones,
+.room-multi-stone {
+  pointer-events: none;
+  cursor: default;
+}
+
+/* Matches MULTI_STONE_FACE (`stone-room.ts`): 12 % top, 8 % right, 10 % bottom, 8 % left. */
+.room-multi-face {
+  position: absolute;
+  inset: 12% 8% 10% 8%;
+  isolation: isolate;
+  pointer-events: none;
+}
+
+/* Same feathered dark rock-face scrim as single-stone `.journey-face::before` so text maintains
+ * >= 4.5:1 contrast across all 3 scenes (bend, bridge, falls) and all 3 lights. */
+.room-multi-face::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -8% -7%;
+  border-radius: 10%;
+  background: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--river-jade-deep) 24%, black) 89%,
+    transparent
+  );
+  filter: none;
+  mask-image:
+    linear-gradient(90deg, transparent, black 6% 94%, transparent),
+    linear-gradient(0deg, transparent, black 7% 93%, transparent);
+  mask-composite: intersect;
+  -webkit-mask-composite: source-in;
+}

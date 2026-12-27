@@ -4,22 +4,30 @@
 
 use std::cmp::Reverse;
 
-use keeper_companion_api::{CompanionReason, Shelf, ShelfCountsVm, ThreadsPageVm};
+use keeper_companion_api::{
+    CompanionReason, OtherMachinesVm, Shelf, ShelfCountsVm, ThreadMachineVm, ThreadsPageVm,
+};
 use keeper_ports::companion::{ProjectRecord, ThreadRecord};
 
+use super::linked::{LinkedRow, Named};
 use super::place::{Mark, PinKey, Place};
 use super::state::{rank, row_vm, shelf_of, state, subagent_counts};
-use super::{More, Slot};
+use super::{ArchiveSet, More, Slot};
 use crate::{Companion, Fault, Listing};
 
 /// The most older settled conversations the server gives in one page.
 const OLDER_PAGE: usize = 50;
+/// Maximum epoch-change retries while reading the archive before giving up.
+const MAX_ARCHIVE_RETRIES: usize = 8;
 
 /// The settled shelf's groups: pinned first (CO/AD-7), then what the server
 /// lists, then what is older than its list.
 const SETTLED_PINNED: u8 = 0;
 const LISTED: u8 = 1;
 const OLDER: u8 = 2;
+
+/// The machine of a row of this device's, in its [`Place`].
+const HERE: &str = "";
 
 fn pin_key(row: &ThreadRecord) -> PinKey<'_> {
     match (row.pinned_at_ms, row.pin_order_key.as_deref()) {
@@ -33,6 +41,8 @@ struct Taken {
     row: ThreadRecord,
     project: Option<ProjectRecord>,
     subagents: u32,
+    /// The linked machine it is on, by its environment; `None` for this device.
+    machine: Option<(String, Named)>,
 }
 
 /// A page taken out of the listing, before its texts are cleaned.
@@ -62,6 +72,8 @@ struct Asked<'a> {
     shelf: Shelf,
     after: Option<&'a Mark>,
     limit: usize,
+    /// The linked machines' rows among them.
+    machines: bool,
 }
 
 /// The fault of a page asked for before any list: why there is none.
@@ -75,8 +87,10 @@ pub(super) async fn page(
     shelf: Shelf,
     after: Option<&Mark>,
     limit: usize,
+    machines: bool,
 ) -> Result<ThreadsPageVm, Fault> {
     let revision = companion.notices().revision();
+    let drives_revision = companion.notices().drives_revision();
     let slot = companion.index();
     if companion.listing(|listing| listing.as_of_ms()).is_none() {
         return Err(unlisted(slot));
@@ -88,6 +102,7 @@ pub(super) async fn page(
         shelf,
         after,
         limit,
+        machines,
     };
     let now_ms = companion.now_ms();
     let mut unanswered = None;
@@ -117,13 +132,28 @@ pub(super) async fn page(
         }
     };
     let archived = shelf == Shelf::Archived;
+    let here = ThreadMachineVm {
+        environment_id: page.environment.clone(),
+        label: String::new(),
+        here: true,
+        old_ms: None,
+    };
     let rows = page
         .rows
         .iter()
         .map(|taken| {
+            let there = taken
+                .machine
+                .as_ref()
+                .map(|(environment, named)| ThreadMachineVm {
+                    environment_id: environment.clone(),
+                    label: companion.clean(&named.label),
+                    here: false,
+                    old_ms: named.old_ms,
+                });
             row_vm(
                 companion,
-                &page.environment,
+                there.as_ref().unwrap_or(&here),
                 &taken.row,
                 taken.project.as_ref(),
                 taken.subagents,
@@ -132,8 +162,16 @@ pub(super) async fn page(
             )
         })
         .collect();
+    let (others, machines) = if machines {
+        slot.linked().vm(companion)
+    } else {
+        (OtherMachinesVm::default(), Vec::new())
+    };
     Ok(ThreadsPageVm {
         revision,
+        drives_revision,
+        machines,
+        others,
         environment_id: Some(page.environment),
         counts: page.counts,
         rows,
@@ -160,12 +198,13 @@ async fn archive_for(companion: &Companion, first: bool) -> Result<(), Fault> {
         return Ok(());
     }
     match read_archive(companion).await {
-        Err(fault) if read && unreachable(&fault) => {
+        Err(fault) if unreachable(&fault) => {
+            let (read_now, behind_now) = slot.archive_read();
             let live = companion.listing(|listing| listing.live());
-            if behind && live {
-                Err(fault)
-            } else {
+            if read_now && !(behind_now && live) {
                 Ok(())
+            } else {
+                Err(fault)
             }
         }
         answer => answer,
@@ -175,21 +214,28 @@ async fn archive_for(companion: &Companion, first: bool) -> Result<(), Fault> {
 /// Read the archive, whole, into the slot.
 pub(super) async fn read_archive(companion: &Companion) -> Result<(), Fault> {
     let slot = companion.index();
-    loop {
+    for _ in 0..MAX_ARCHIVE_RETRIES {
         let epoch = slot.epoch();
         let archived = companion.ask(|server| server.archived()).await?;
-        let kept = companion.listing(|listing| {
-            let kept = slot.set_archive(epoch, archived.sequence, archived.threads);
-            if kept {
+        let outcome = companion.listing(|listing| {
+            let outcome = slot.set_archive_checked(epoch, archived.sequence, archived.threads);
+            if outcome == ArchiveSet::Kept {
                 add_unknown(listing, archived.projects);
             }
-            kept
+            outcome
         });
-        // Else a whole list came meanwhile, and this is of the one before.
-        if kept {
-            return Ok(());
+        match outcome {
+            ArchiveSet::Kept => return Ok(()),
+            // A whole list came meanwhile, so this reply is of the epoch before.
+            ArchiveSet::EpochChanged => {}
+            // Older than this epoch's monotonic `archive_floor`: rows and
+            // project metadata were discarded without clearing `behind`.
+            ArchiveSet::Stale => {
+                return Err(Fault::Unavailable(CompanionReason::NotRunning));
+            }
         }
     }
+    Err(Fault::Unavailable(CompanionReason::NotRunning))
 }
 
 /// Read a page of the older settled conversations into the slot, `missing` of
@@ -241,6 +287,11 @@ fn take(
     unanswered: bool,
 ) -> Option<Read> {
     let as_of_ms = listing.as_of_ms()?;
+    let linked = if asked.machines {
+        slot.linked().rows(now_ms)
+    } else {
+        Vec::new()
+    };
     let cached = slot.cached();
     let mut active: Vec<(Place<'_>, &ThreadRecord)> = Vec::new();
     let mut settled: Vec<(Place<'_>, &ThreadRecord)> = Vec::new();
@@ -252,6 +303,7 @@ fn take(
                     rank(row, state),
                     pin_key(row),
                     Reverse(Some(row.updated_at_ms)),
+                    HERE,
                     &*row.id,
                 );
                 active.push((place, row));
@@ -263,11 +315,34 @@ fn take(
                     LISTED
                 };
                 settled.push((
-                    (group, pin_key(row), Reverse(row.settled_at_ms), &row.id),
+                    (
+                        group,
+                        pin_key(row),
+                        Reverse(row.settled_at_ms),
+                        HERE,
+                        &*row.id,
+                    ),
                     row,
                 ));
             }
             Shelf::Archived => {}
+        }
+    }
+    for (environment, _, rows) in &linked {
+        for LinkedRow { row, .. } in rows {
+            let state = state(row, now_ms, false);
+            // Only the active ones: the other shelves are this device's.
+            if shelf_of(state) == Shelf::Active {
+                let at = Reverse(Some(row.updated_at_ms));
+                let place = (
+                    rank(row, state),
+                    pin_key(row),
+                    at,
+                    environment.as_str(),
+                    &*row.id,
+                );
+                active.push((place, row));
+            }
         }
     }
     // What is listed is in no other place, whatever was read of it before.
@@ -278,7 +353,13 @@ fn take(
         .map(|row| {
             let group = u8::from(row.pinned_at_ms.is_none());
             (
-                (group, pin_key(row), Reverse(row.archived_at_ms), &*row.id),
+                (
+                    group,
+                    pin_key(row),
+                    Reverse(row.archived_at_ms),
+                    HERE,
+                    &*row.id,
+                ),
                 row,
             )
         })
@@ -293,7 +374,13 @@ fn take(
     let older = cached.older.iter().filter(unlisted);
     settled.extend(older.map(|row| {
         (
-            (OLDER, PinKey::None, Reverse(row.settled_at_ms), &*row.id),
+            (
+                OLDER,
+                PinKey::None,
+                Reverse(row.settled_at_ms),
+                HERE,
+                &*row.id,
+            ),
             row,
         )
     }));
@@ -336,14 +423,31 @@ fn take(
     } else {
         subagent_counts(listing.threads())
     };
-    let rows = rows
-        .into_iter()
-        .map(|(_, row)| Taken {
-            row: row.clone(),
-            project: listing.project(&row.project_id).cloned(),
-            subagents: subagents.get(&row.id).copied().unwrap_or(0),
-        })
-        .collect();
+    let rows =
+        rows.into_iter()
+            .map(|((_, _, _, environment, _), row)| {
+                let there = linked.iter().find(|(id, ..)| id == environment).and_then(
+                    |(id, named, rows)| {
+                        let taken = rows.iter().find(|one| one.row.id == row.id)?;
+                        Some((id, named, taken))
+                    },
+                );
+                match there {
+                    Some((id, named, taken)) => Taken {
+                        row: row.clone(),
+                        project: taken.project.clone(),
+                        subagents: taken.subagents,
+                        machine: Some((id.clone(), named.clone())),
+                    },
+                    None => Taken {
+                        row: row.clone(),
+                        project: listing.project(&row.project_id).cloned(),
+                        subagents: subagents.get(&row.id).copied().unwrap_or(0),
+                        machine: None,
+                    },
+                }
+            })
+            .collect();
     Some(Read::Page(Page {
         environment: listing.environment().to_owned(),
         rows,

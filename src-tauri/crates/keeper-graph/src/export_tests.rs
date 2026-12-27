@@ -788,6 +788,34 @@ async fn a_variant_a_rule_and_outside_content_say_what_they_are() {
     assert_eq!(about.tags, ["sea/tide/spring"]);
 }
 
+/// The one event that gave `entry` its bytes, its person's own.
+fn written_by_ana(entry: u32) -> [RowOp; 2] {
+    [
+        upsert(
+            "files_events",
+            json!({"id": "f1", "domain": DB, "seq": "1", "page_key": "p", "descriptor": "d",
+                "request_id": "r", "request_digest": "", "actor_id": "ana",
+                "client_id": "dev1", "origin_class": "human", "origin_actor": null,
+                "origin_chain": null, "context_id": null, "approval_id": null,
+                "approval_basis": json!({"basis": "direct"}).to_string(),
+                "proposal_id": null, "change_set_id": null, "job_id": null,
+                "job_ordinal": null, "job_attempt_id": null, "reverses_event_id": null,
+                "event_time_ms": null, "recorded_at_ms": THEN,
+                "op_count": 1, "delta_digest": "", "author_actor": "server",
+                "author_client": "server"}),
+        ),
+        upsert(
+            "files_event_ops",
+            json!({"id": "f1/0", "domain": DB, "event_id": "f1", "ordinal": 0,
+                "page_key": "p", "entity_type": "entry", "entity_id": id(entry),
+                "operation": "create", "before_revision": null, "after_revision": "1",
+                "before_value": null, "after_value": null, "before_content_id": null,
+                "after_content_id": null, "author_actor": "server",
+                "author_client": "server"}),
+        ),
+    ]
+}
+
 /// Nothing from outside leaves without a word: neither what lies in an inbox
 /// with no node, nor a picture there; a note its person wrote in keeper is no
 /// such thing, as long as every one of its bytes is known to be theirs.
@@ -804,29 +832,8 @@ async fn what_waits_in_the_inbox_says_whose_it_is() {
             entry(E + MAIL, 8_000, "mine.md", false, true),
             entry(8_001, 8_000, "theirs.md", false, true),
             entry(8_002, 8_000, "photo.jpg", false, true),
-            upsert(
-                "files_events",
-                json!({"id": "f1", "domain": DB, "seq": "1", "page_key": "p", "descriptor": "d",
-                    "request_id": "r", "request_digest": "", "actor_id": "ana",
-                    "client_id": "dev1", "origin_class": "human", "origin_actor": null,
-                    "origin_chain": null, "context_id": null, "approval_id": null,
-                    "approval_basis": json!({"basis": "direct"}).to_string(),
-                    "proposal_id": null, "change_set_id": null, "job_id": null,
-                    "job_ordinal": null, "job_attempt_id": null, "reverses_event_id": null,
-                    "event_time_ms": null, "recorded_at_ms": THEN,
-                    "op_count": 1, "delta_digest": "", "author_actor": "server",
-                    "author_client": "server"}),
-            ),
-            upsert(
-                "files_event_ops",
-                json!({"id": "f1/0", "domain": DB, "event_id": "f1", "ordinal": 0,
-                    "page_key": "p", "entity_type": "entry", "entity_id": id(E + MAIL),
-                    "operation": "create", "before_revision": null, "after_revision": "1",
-                    "before_value": null, "after_value": null, "before_content_id": null,
-                    "after_content_id": null, "author_actor": "server",
-                    "author_client": "server"}),
-            ),
         ]);
+        s.ops.extend(written_by_ana(E + MAIL));
         replica.mutate(s.ops).expect("an inbox");
     });
     for (n, text) in [(E + MAIL, "Mine."), (8_001, "Theirs."), (8_002, "jpg")] {
@@ -856,6 +863,50 @@ async fn what_waits_in_the_inbox_says_whose_it_is() {
     assert!(w.ask(DRIVE, &again).await.expect("an answer").ok);
     let meta = Written::at(&again).read("inbox/mine.md").1;
     assert_eq!(meta.get("x-keeper-outside"), Some(&Yaml::Bool(true)));
+}
+
+/// A saved panel leaves with the word that it is outside content: from the
+/// person's own folder, from the inbox though its person wrote all of it, and
+/// whatever the case of its name. A note beside it leaves as a note.
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_panel_leaves_as_outside_content() {
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let mut s = Seed::new();
+        let written = file(MAIL, json!({"keeper:written": true}));
+        s.member(DRIVE, MAIL, "Resource", "Mine", written, None);
+        s.ops.push(reference(MAIL, "Resource"));
+        s.ops.extend([
+            entry(8_000, E + DRIVE, "inbox", true, true),
+            entry(E + MAIL, 8_000, "mine.panel.md", false, true),
+            entry(8_003, E + DRIVE, "panels", true, true),
+            entry(8_004, 8_003, "trip.panel.md", false, true),
+            entry(8_005, 8_003, "Later.PANEL.md", false, true),
+            entry(8_006, 8_003, "packing.md", false, true),
+            entry(8_007, 8_003, "solar.panels.md", false, true),
+            entry(8_009, 8_003, "trip.panel 2.md", false, true),
+            entry(8_008, 8_003, "before.panel.json", false, true),
+        ]);
+        s.ops.extend(written_by_ana(E + MAIL));
+        replica.mutate(s.ops).expect("saved panels");
+    });
+    for n in [E + MAIL, 8_004, 8_005, 8_006, 8_007, 8_008, 8_009] {
+        w.shelf.put(n, b"Words.");
+    }
+    let (answer, bundle) = w.export(DRIVE).await;
+    assert!(answer.ok, "{answer:?}");
+    let outside = |path: &str| bundle.read(path).1.get("x-keeper-outside").cloned();
+    for (path, is) in [
+        ("inbox/mine.panel.md", true),
+        ("panels/trip.panel.md", true),
+        ("panels/Later.PANEL.md", true),
+        ("panels/before.panel.json.md", true),
+        ("panels/packing.md", false),
+        ("panels/trip.panel 2.md", true),
+        ("panels/solar.panels.md", false),
+    ] {
+        assert_eq!(outside(path), is.then_some(Yaml::Bool(true)), "{path}");
+    }
 }
 
 /// E06-REQ-19: a folder with a file in it, one inside a drive and one that is not
@@ -1408,6 +1459,142 @@ async fn a_private_folder_of_the_drive_counts_from_anywhere() {
         (false, ALL_PRIVATE)
     );
     assert!(Written::at(&empty).names().is_empty());
+}
+
+/// An inline `#private` mark in a file's text leaves it out of an export without
+/// `private: true`, even when neither its node nor its frontmatter carries the tag.
+#[tokio::test(flavor = "current_thread")]
+async fn an_inline_mark_in_text_leaves_the_page_out_of_export() {
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let mut s = Seed::new();
+        let topic = |tag: &str| json!({"keeper:tag": tag});
+        s.member(DRIVE, BOATS, "Collection", "Sea", topic("sea"), None);
+        replica.mutate(s.ops).expect("sea");
+    });
+    w.shelf
+        .put(E + TIDE, b"# Tide\nKeep this #private/notes.\n");
+    w.shelf.put(E + REPORT, PDF);
+    let (answer, bundle) = w.export_without(BOATS).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(!bundle.holds("tide.md"), "{:?}", bundle.names());
+    assert!(bundle.holds("report.pdf"), "{:?}", bundle.names());
+    assert_eq!(answer.private_left, 1);
+}
+
+/// Taggable non-Markdown assets (`.txt`, `.htm`, `manifest.json`, saved panels)
+/// are judged before copying when private inclusion is off, and oversized
+/// saved panels (> 2 MiB) fail closed.
+#[tokio::test(flavor = "current_thread")]
+async fn taggable_assets_and_oversized_panels_are_judged_before_export() {
+    const PRIV_TXT: u32 = 8_101;
+    const OPEN_TXT: u32 = 8_102;
+    const PRIV_HTM: u32 = 8_103;
+    const PRIV_MANIFEST: u32 = 8_104;
+    const PRIV_PANEL: u32 = 8_105;
+    const BIG_PANEL: u32 = 8_106;
+    const OPEN_PANEL: u32 = 8_107;
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let ops = vec![
+            entry(E + PRIV_TXT, E + CHARTS, "secret.txt", false, true),
+            entry(E + OPEN_TXT, E + CHARTS, "open.txt", false, true),
+            entry(E + PRIV_HTM, E + CHARTS, "note.htm", false, true),
+            entry(E + PRIV_MANIFEST, E + CHARTS, "manifest.json", false, true),
+            entry(E + PRIV_PANEL, E + CHARTS, "secret.panel.json", false, true),
+            entry(E + BIG_PANEL, E + CHARTS, "huge.panel.json", false, true),
+            entry(E + OPEN_PANEL, E + CHARTS, "open.panel.json", false, true),
+        ];
+        replica.mutate(ops).expect("assets");
+    });
+    w.shelf.put(E + PRIV_TXT, b"Notes #private\n");
+    w.shelf.put(E + OPEN_TXT, b"Public note\n");
+    w.shelf.put(E + PRIV_HTM, b"<p>Hidden #private</p>");
+    w.shelf.put(
+        E + PRIV_MANIFEST,
+        br#"{"title":"Call","meta":{"tags":["private"]}}"#,
+    );
+    w.shelf.put(
+        E + PRIV_PANEL,
+        br#"{"format":1,"panel_id":"p1","tags":["private"],"state":{}}"#,
+    );
+    let pad = "x".repeat(keeper_private::PANEL_MAX_BYTES as usize + 64);
+    let huge = format!(r#"{{"format":1,"panel_id":"p2","tags":[],"pad":"{pad}"}}"#);
+    w.shelf.put(E + BIG_PANEL, huge.as_bytes());
+    w.shelf.put(
+        E + OPEN_PANEL,
+        br#"{"format":1,"panel_id":"p3","tags":["work"],"state":{"tags":["private"]}}"#,
+    );
+
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(bundle.holds("charts/open.txt"), "{:?}", bundle.names());
+    assert!(
+        bundle.holds("charts/open.panel.json"),
+        "{:?}",
+        bundle.names()
+    );
+    for left in [
+        "charts/secret.txt",
+        "charts/note.htm",
+        "charts/manifest.json",
+        "charts/secret.panel.json",
+        "charts/huge.panel.json",
+    ] {
+        assert!(
+            !bundle.holds(left),
+            "{left} should be omitted: {:?}",
+            bundle.names()
+        );
+    }
+}
+
+/// The same panel-shaped JSON payload with `#private` and nested private tags
+/// is judged strictly by each file's filename role during export: only the
+/// saved panel (`*.panel.json`) is exported, while `.md`, `.htm`,
+/// `manifest.json`, and `recording.json` stay omitted.
+#[tokio::test(flavor = "current_thread")]
+async fn export_judges_panel_shaped_json_by_filename_role() {
+    const P_MD: u32 = 8_201;
+    const P_HTM: u32 = 8_202;
+    const P_MANIFEST: u32 = 8_203;
+    const P_RECORDING: u32 = 8_204;
+    const P_PANEL: u32 = 8_205;
+    let payload = br##"{"format":1,"panel_id":"p1","tags":["work"],"meta":{"tags":["private"]},"body":"#private"}"##;
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let ops = vec![
+            entry(E + P_MD, E + CHARTS, "panel_note.md", false, true),
+            entry(E + P_HTM, E + CHARTS, "panel_page.htm", false, true),
+            entry(E + P_MANIFEST, E + CHARTS, "manifest.json", false, true),
+            entry(E + P_RECORDING, E + CHARTS, "recording.json", false, true),
+            entry(E + P_PANEL, E + CHARTS, "board.panel.json", false, true),
+        ];
+        replica.mutate(ops).expect("role entries");
+    });
+    for n in [P_MD, P_HTM, P_MANIFEST, P_RECORDING, P_PANEL] {
+        w.shelf.put(E + n, payload);
+    }
+
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(
+        bundle.holds("charts/board.panel.json"),
+        "saved panel should be exported: {:?}",
+        bundle.names()
+    );
+    for omitted in [
+        "charts/panel_note.md",
+        "charts/panel_page.htm",
+        "charts/manifest.json",
+        "charts/recording.json",
+    ] {
+        assert!(
+            !bundle.holds(omitted),
+            "{omitted} must be omitted: {:?}",
+            bundle.names()
+        );
+    }
 }
 
 /// A topic brings what carries its tag; each page stands once, and every listing

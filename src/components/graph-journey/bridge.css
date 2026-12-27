@@ -1,0 +1,7 @@
+/* The bridge for a view outside the map (the companion's banner and bar, D-120). By a stylesheet and not
+ * by `art.ts`: a second importer of that module takes it out of the river's own chunk, which is full.
+ * WebP, since a stylesheet's one picture has nothing to fall back to and not every WebKitGTK reads AVIF. */
+.river-bridge {
+  background-image: url("../../assets/graph-journey/bridge.1672.webp");
+  background-size: cover;
+}

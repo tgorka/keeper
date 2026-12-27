@@ -520,11 +520,12 @@ pub fn verb_command(verb: &Verb) -> Command {
     let mut cmd = Command::new(verb.word.clone()).about(verb.summary.clone());
     if verb.id == keeper_app_api::SAFE_TO_CLOSE {
         cmd = cmd.after_help(
-            "This check only asks the running listener, even with --state. The local socket is off \
-             by default. A stopped or older service can give exit 3. The default deadline is five \
-             seconds. A recording, device fetch, requested transcription or unsaved files or drafts \
-             block closing. Queues, saved drafts and uploads can wait. Check unfinished uploads \
-             after restarting. Unknown facts are null in JSON. Missing wait counts leave the exit code unchanged.",
+            "Ends with 0 when nothing is in the way, 3 when it cannot be told, 5 or 6 when keeper \
+             is locked or needs recovery, and with the code of the first kind of work it finds: 10 \
+             a recording, 11 a transfer from a sound device, 12 text that is not saved, 13 a \
+             transcription, 14 an upload, 15 changes not sent yet. Only a running keeper can \
+             tell, over its local socket, which is off by default. Five seconds at most, unless \
+             --deadline says otherwise. In JSON a fact that is not known is null.",
         );
     }
     let props = properties(verb);
@@ -907,6 +908,7 @@ mod tests {
             effect: Effect::Read,
             summary: "a fixture operation",
             scope: Scope::App,
+            private: keeper_runtime_api::Private::CarriesNone,
             proposal: ProposalForm::None,
             input: note,
             output: note,

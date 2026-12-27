@@ -1,0 +1,197 @@
+/* A room over the River's map (`room.tsx`, D-123). On the stone it lies on the rock's face in the river's colours, in either theme, and
+ * the shade under it is the rock's own (`room-stone.css`); in full screen it covers the map in keeper's own. Nothing around the view has a transform, a filter or an opacity, and the box is
+ * never animated: pages and native views are placed by its rectangle. */
+
+.room {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Over an open file in its full room, and under what keeper opens over a page. */
+.room[data-size="full"] {
+  inset: 0;
+  z-index: 21;
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.room[data-size="stone"] {
+  z-index: 8;
+}
+
+/* The search unfolds over the stones: the view keeps its scroll and its caret under it. */
+.room[data-hidden] {
+  visibility: hidden;
+}
+
+/* ── The river's colours, for the bar and the view on the stone ─────────────────────────────── */
+
+.room-river {
+  color-scheme: dark;
+  color: var(--foreground);
+  --background: color-mix(in srgb, var(--river-jade-deep) 16%, black);
+  --foreground: var(--river-edge-contains);
+  --card: transparent;
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --muted: color-mix(in srgb, var(--foreground) 9%, transparent);
+  --muted-foreground: color-mix(in srgb, var(--foreground) 86%, var(--river-jade));
+  --secondary: color-mix(in srgb, var(--foreground) 10%, var(--background));
+  --secondary-foreground: var(--foreground);
+  --accent: color-mix(in srgb, var(--foreground) 14%, var(--background));
+  --accent-foreground: var(--foreground);
+  --primary: var(--river-lantern);
+  --primary-foreground: var(--river-on-lantern);
+  --border: color-mix(in srgb, var(--foreground) 52%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 52%, transparent);
+  --ring: var(--river-lantern-pane);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--foreground));
+}
+
+/* What a field asks for is read on the rock as any quiet word is. */
+.room-river ::placeholder {
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+
+/* ── The bar ─────────────────────────────────────────────────────────────────────────────── */
+
+.room-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.room[data-size="stone"] > .room-bar {
+  height: 46px;
+  gap: 16px;
+}
+
+.room[data-size="full"] > .room-bar {
+  height: 40px;
+  gap: 14px;
+  padding-inline: 14px;
+}
+
+.room-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding-inline: 10px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.room[data-size="stone"] .room-button {
+  border-color: var(--border);
+}
+
+.room-button:hover {
+  background: var(--accent);
+}
+
+.room-button:focus-visible,
+.room-title:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.room-button > svg {
+  width: 15px;
+  height: 15px;
+}
+
+.room-full {
+  margin-inline-start: auto;
+}
+
+.room-key {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.room-title {
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 4px;
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  text-overflow: ellipsis;
+  outline: none;
+}
+
+.room[data-size="full"] .room-title {
+  border-inline-start: 1px solid var(--border);
+  border-radius: 0;
+  padding-inline-start: 14px;
+  font-size: 16px;
+}
+
+/* ── The view ────────────────────────────────────────────────────────────────────────────── */
+
+/* A pane is an item of the shell's row, and so it is here. `relative`: what a pane places by itself it places in its box. */
+.room-pane {
+  position: relative;
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.room[data-size="stone"] .room-pane > :is(section, main, aside, nav, .bg-background),
+.room[data-size="stone"] .room-pane > section > section.bg-background,
+.room[data-size="stone"]
+  .room-pane
+  > div
+  > :is(nav, div, section, aside):is(.bg-background, .bg-sidebar),
+.room[data-size="stone"] .room-pane > div > section > section.bg-background {
+  background: transparent;
+}
+
+/* The bar says what the view is called, and once is enough. What else stands in its head stays. */
+.room-pane > section > header h1 {
+  display: none;
+}
+
+.room-pane > section > header:not(:has(:not(h1))) {
+  display: none;
+}
+
+/* ── Several stones in one room (D-123) ──────────────────────────────────────────────────── */
+
+/* Water gaps between stones pass pointer events through to the River underneath; only the room bar
+ * (aligned strictly over the primary/editor stone) and each stone face catch them. */
+.room[data-size="stone"][data-faces],
+.room[data-size="stone"][data-faces] > .room-pane {
+  pointer-events: none;
+}
+
+.room[data-size="stone"][data-faces] > .room-bar {
+  position: absolute;
+  top: 0;
+  z-index: 2;
+  pointer-events: auto;
+}
+
+.room[data-size="stone"][data-faces] [data-face] {
+  pointer-events: auto;
+}
+
+.room[data-size="stone"][data-faces] [data-face-end] {
+  border-right: none;
+}

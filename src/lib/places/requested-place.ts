@@ -8,10 +8,12 @@
 import { useEffect, useRef } from "react";
 import { createStore } from "zustand/vanilla";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
 import {
+  hasViewDoor,
   primaryViewStore,
   RIVER_VIEW,
   registerLegacySessionsRedirect,
@@ -19,8 +21,11 @@ import {
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 export const COMPANION_PLACE_ID = "companion";
+/** T3 Code's client on the map's large stone. */
+export const CONVERSATION_PLACE_ID = "conversation";
 
 export interface RequestedPlaceState {
+  /** `null` once a map answered it, or the person left the river before one could. */
   placeId: string | null;
   seq: number;
 }
@@ -33,6 +38,13 @@ export const requestedPlaceStore = createStore<RequestedPlaceState>()(() => ({
 /** Request that the river map stand on `placeId` as soon as that place is published. */
 export function requestRiverPlace(placeId: string): void {
   requestedPlaceStore.setState((state) => ({ placeId, seq: state.seq + 1 }));
+}
+
+/** Nobody answers it any more: `seq` rises, so whoever asked can tell that from an answer. */
+function forgetRequest(): void {
+  requestedPlaceStore.setState(({ placeId, seq }) =>
+    placeId === null ? { placeId, seq } : { placeId: null, seq: seq + 1 },
+  );
 }
 
 let pendingRiver: (() => void) | null = null;
@@ -50,7 +62,7 @@ function isRiverPresent(): boolean {
   ).some((entry) => entry.id === RIVER_VIEW);
 }
 
-function landOnRiver(): boolean {
+function landOnRiver(placeId: string): boolean {
   if (hiddenViews().includes(RIVER_VIEW)) {
     clearPendingRiver();
     return false;
@@ -64,19 +76,24 @@ function landOnRiver(): boolean {
     return false;
   }
   clearPendingRiver();
-  if (primaryViewStore.getState().view !== RIVER_VIEW) {
-    leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW));
+  const commit = () => requestRiverPlace(placeId);
+  if (primaryViewStore.getState().view === RIVER_VIEW || hasViewDoor()) {
+    primaryViewStore.getState().setView(RIVER_VIEW, commit);
+  } else {
+    leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW, commit));
   }
   return true;
 }
 
+/** Navigate to the Companion place on the river, as {@link openOnRiver} does. */
+export const openCompanionConversations = (): boolean => openOnRiver(COMPANION_PLACE_ID);
+
 /**
- * Navigate to the Companion place on the river. Returns `true` if the river view is shown now, or
- * `false` if waiting for the river view to join the registry (or if the river is unavailable/hidden).
+ * Navigate to `placeId` on the river. Returns `true` if the river view is shown now, or `false` if
+ * waiting for the river view to join the registry (or if the river is unavailable/hidden).
  */
-export function openCompanionConversations(): boolean {
-  requestRiverPlace(COMPANION_PLACE_ID);
-  if (landOnRiver()) {
+export function openOnRiver(placeId: string): boolean {
+  if (landOnRiver(placeId)) {
     return true;
   }
   if (hiddenViews().includes(RIVER_VIEW)) {
@@ -86,6 +103,8 @@ export function openCompanionConversations(): boolean {
   if (caps.hydrated && isReducedCapabilityPlatform(caps)) {
     return false;
   }
+  // River is not in the registry yet: park the request for hydration and land once it joins.
+  requestRiverPlace(placeId);
   clearPendingRiver();
   const initialView = primaryViewStore.getState().view;
   const check = () => {
@@ -93,7 +112,7 @@ export function openCompanionConversations(): boolean {
       clearPendingRiver();
       return;
     }
-    void landOnRiver();
+    void landOnRiver(placeId);
   };
   const offRegistry = shellRegistryStore.subscribe(check);
   const offCaps = capabilitiesStore.subscribe(check);
@@ -121,28 +140,51 @@ registerLegacySessionsRedirect(() => {
   }
 });
 
-/** Follow requested places in the main river window once each requested place is published. */
+const LANDED = { current: null };
+
+/**
+ * Follow requested places in the main river window once each requested place is published. `landing`: the
+ * step the map is on its way with, as one that is mounted anew goes back to where it was left; what is asked
+ * for waits for that, or the way back would take its place. `null`: the map has drawn no frame yet.
+ * Each is answered once, whichever map does it: one that is mounted later stands where it was left. When
+ * `goPlace` says that the person stayed, as in a file they would not leave, the request is nobody's any more.
+ */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
-  goPlace: (id: string) => unknown,
+  goPlace: (id: string) => Promise<boolean>,
   detached: boolean,
+  landing: { readonly current: unknown } | null = LANDED,
 ): void {
-  const handledSeq = useRef(0);
   const goPlaceRef = useRef(goPlace);
   goPlaceRef.current = goPlace;
 
+  // At every drawing: the map says nothing else when it has come.
   useEffect(() => {
-    if (detached) return;
+    if (detached || landing === null) return;
     const tryOpen = () => {
+      if (landing.current !== null) return;
       const { placeId, seq } = requestedPlaceStore.getState();
-      if (placeId === null || seq <= handledSeq.current) return;
-      if (!placesById.has(placeId)) return;
-      handledSeq.current = seq;
-      void goPlaceRef.current(placeId);
+      if (placeId === null || !placesById.has(placeId)) return;
+      requestedPlaceStore.setState({ placeId: null, seq });
+      void goPlaceRef.current(placeId).then((went) => {
+        if (!went && requestedPlaceStore.getState().seq === seq)
+          requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
+      }, logFailure("places.requested"));
     };
     tryOpen();
     return requestedPlaceStore.subscribe(tryOpen);
-  }, [detached, placesById]);
+  });
+  useEffect(() => {
+    if (detached) return;
+    const off = primaryViewStore.subscribe(({ view }, before) => {
+      // The map stays under a view of keeper's (D-123): what comes only then calls nobody out of it.
+      if (view !== before.view && view !== RIVER_VIEW) forgetRequest();
+    });
+    return () => {
+      off();
+      if (primaryViewStore.getState().view !== RIVER_VIEW) forgetRequest();
+    };
+  }, [detached]);
 }
 
 export function resetRequestedPlaceForTest(): void {

@@ -134,6 +134,10 @@ fn absent_table(error: &ReplicaError) -> bool {
     error.to_string().contains("no such table")
 }
 
+fn absent_column(error: &ReplicaError) -> bool {
+    error.to_string().contains("no such column")
+}
+
 /// `revision` moved on by `by` changes.
 pub(super) fn plus(revision: &str, by: usize) -> Option<String> {
     let base: u128 = revision.parse().ok()?;
@@ -166,6 +170,15 @@ pub(super) fn quoted(text: &str) -> String {
     format!("“{text}”")
 }
 
+/// Which event-timestamp columns this replica's schema holds (D-126).
+/// Probed once per [`Graph`] so simplified or graph-only replicas fall back
+/// without SQL errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpdatedSchema {
+    pub(crate) nodes: bool,
+    pub(crate) files: bool,
+}
+
 /// One domain's graph rows on this device.
 pub struct Graph<'a> {
     pub(super) replica: &'a dyn Replica,
@@ -183,6 +196,8 @@ pub struct Graph<'a> {
     pub(super) programs: bool,
     /// The nodes of texts from outside, once they were asked for.
     outside: OnceLock<Vec<String>>,
+    /// Whether `kg_nodes` and `files_entries` expose `updated_event_id`.
+    updated_schema: OnceLock<UpdatedSchema>,
 }
 
 /// Why a read could not be made.
@@ -219,7 +234,28 @@ impl<'a> Graph<'a> {
             item: None,
             programs: false,
             outside: OnceLock::new(),
+            updated_schema: OnceLock::new(),
         }
+    }
+
+    /// Which tables on this replica carry `updated_event_id` for `Sort::Updated`.
+    /// Missing tables or columns fall back safely; unexpected replica errors
+    /// propagate rather than silently mis-sorting.
+    pub(crate) fn updated_schema(&self) -> Result<UpdatedSchema, ReadError> {
+        if let Some(&schema) = self.updated_schema.get() {
+            return Ok(schema);
+        }
+        let probe = |sql: &str| match self.replica.query(sql, &[]) {
+            Ok(_) => Ok(true),
+            Err(error) if absent_table(&error) || absent_column(&error) => Ok(false),
+            Err(error) => Err(ReadError::Replica(error.to_string())),
+        };
+        let schema = UpdatedSchema {
+            nodes: probe("SELECT updated_event_id FROM kg_nodes LIMIT 0")?,
+            files: probe("SELECT id, domain, updated_event_id FROM files_entries LIMIT 0")?,
+        };
+        let _ = self.updated_schema.set(schema);
+        Ok(schema)
     }
 
     /// The nodes that were made of a text from outside (D-95): it stands beside

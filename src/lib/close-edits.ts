@@ -1,6 +1,7 @@
 /** Per webview. Only counts and the quit question's fixed categories leave it. */
 import { useLayoutEffect, useRef } from "react";
-import type { Unsaved } from "@/lib/kept-drafts";
+import type { KeptDraft } from "@/lib/kept-drafts";
+import { followTexts, isUntouched, markPreAnswerEdit } from "@/lib/kept-texts";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 
 export type EditKind =
@@ -19,7 +20,7 @@ export type EditKind =
 
 const held = new Map<symbol, { key: string | symbol; kind: EditKind }>();
 const sessions = new Map<symbol, string>();
-let kept: readonly Unsaved[] = [];
+let kept: readonly KeptDraft[] = [];
 let newSession = false;
 let threads = 0;
 const listeners = new Set<() => void>();
@@ -31,8 +32,10 @@ function changed() {
 /** An editor can hold changes outside the leaf store. Use its kept key to avoid double counting. */
 export function useUnkeptFile(dirty: boolean, file?: string, kind: EditKind = "file") {
   const id = useRef(Symbol());
+  if (dirty) markPreAnswerEdit();
   useLayoutEffect(() => {
     if (!dirty) return;
+    markPreAnswerEdit();
     const editor = id.current;
     held.set(editor, { key: file ?? editor, kind });
     changed();
@@ -53,6 +56,7 @@ export function useSessionDraft(key: string) {
     };
   }, []);
   return (dirty: boolean) => {
+    if (dirty) markPreAnswerEdit();
     if (dirty === sessions.has(id.current)) return;
     if (dirty) sessions.set(id.current, key);
     else sessions.delete(id.current);
@@ -60,7 +64,7 @@ export function useSessionDraft(key: string) {
   };
 }
 
-export function keptDraftsChanged(values: Iterable<Unsaved>) {
+export function keptDraftsChanged(values: Iterable<KeptDraft>) {
   kept = [...values];
   changed();
 }
@@ -88,8 +92,9 @@ export function editCounts() {
   const kinds = new Set<EditKind>();
   // Only a local edit sets wroteRef in the live editor. Peer text came
   // through the replica and does not depend on this view staying alive.
+  // One that came back from the disk and is as it was costs nothing: the disk has it.
   for (const [key, draft] of Object.entries(drafts)) {
-    if (draft.others !== true) files.add(key);
+    if (draft.others !== true && !isUntouched(key)) files.add(key);
   }
   for (const key of Object.keys(comments)) {
     files.add(key);
@@ -115,8 +120,11 @@ export function editCounts() {
 export function followEdits(listener: () => void) {
   listeners.add(listener);
   const stop = leafDraftsStore.subscribe(listener);
+  // Also a text that is in no store here: one that came late, or that was let go of.
+  const stopTexts = followTexts(listener);
   return () => {
     stop();
+    stopTexts();
     listeners.delete(listener);
   };
 }

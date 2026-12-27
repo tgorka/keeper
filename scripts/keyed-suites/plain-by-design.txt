@@ -1,0 +1,65 @@
+# One nextest filter a line: a test whose subject is a plain file, and why.
+
+# They look for a person's words in the bytes of a plain file, before and after they are overwritten.
+(package(keeper-core) & test(=archive::db::tests::a_purged_archive_is_overwritten))
+
+# The same.
+(package(keeper-daemon) & test(=messages::tests::a_draft_that_is_gone_is_overwritten))
+
+# Their fixture writes an empty file where a replica would be. Among protected data that is damage.
+(package(keeper-hq-client) & test(=tests::a_dock_tick_stays_unseen_wherever_its_chat_is_shown_until_a_person_answers_it))
+(package(keeper-hq-client) & test(=tests::a_heard_mark_is_stored_as_the_mark_the_runtime_reads))
+(package(keeper-hq-client) & test(=tests::a_lost_or_foreign_seen_record_fails_toward_the_warning))
+(package(keeper-hq-client) & test(=tests::a_manual_tick_records_its_own_id_not_a_post_write_replacement))
+(package(keeper-hq-client) & test(=tests::a_message_sent_from_the_notes_assistant_carries_the_note_as_focus))
+(package(keeper-hq-client) & test(=tests::a_message_the_server_refuses_for_its_note_goes_again_without_it))
+(package(keeper-hq-client) & test(=tests::a_note_s_focus_never_reaches_a_wider_audience_than_its_drive))
+(package(keeper-hq-client) & test(=tests::a_people_change_while_the_sheet_is_first_read_is_not_missed))
+(package(keeper-hq-client) & test(=tests::a_person_s_own_tick_is_seen_and_the_dock_s_warns))
+(package(keeper-hq-client) & test(=tests::a_person_s_untick_racing_the_dock_s_tick_never_leaves_a_silent_tick))
+(package(keeper-hq-client) & test(=tests::a_seen_record_that_cannot_be_written_keeps_the_warning))
+(package(keeper-hq-client) & test(=tests::a_spoken_question_to_an_agent_of_one_database_opens_its_conversation_there))
+(package(keeper-hq-client) & test(=tests::a_spoken_question_to_an_agent_of_two_databases_waits_for_a_choice))
+(package(keeper-hq-client) & test(=tests::a_tick_without_an_id_refuses_ok_until_unticked_and_selected_again))
+(package(keeper-hq-client) & test(=tests::a_view_preference_a_settings_file_sets_stays_as_the_file_says))
+(package(keeper-hq-client) & test(=tests::an_answer_on_another_server_or_by_another_person_is_not_this_one))
+(package(keeper-hq-client) & test(=tests::an_older_view_never_forgets_a_turn_a_newer_stream_saw))
+(package(keeper-hq-client) & test(=tests::clean_carries_a_fresh_tick_that_warns_until_its_own_ok))
+(package(keeper-hq-client) & test(=tests::delayed_legacy_ok_never_adopts_a_later_legacy_tick))
+(package(keeper-hq-client) & test(=tests::home_choose_tests::settings_file_stays_in_sync_refuses_mismatch_and_survives_cut))
+(package(keeper-hq-client) & test(=tests::ok_and_untick_wake_the_session_stream))
+(package(keeper-hq-client) & test(=tests::ok_for_a_replaced_tick_acknowledges_nothing))
+(package(keeper-hq-client) & test(=tests::p1_a_lost_untick_record_never_acknowledges_the_next_tick))
+(package(keeper-hq-client) & test(=tests::p2_an_untick_elsewhere_never_seen_here_leaves_the_dock_s_re_tick_warning))
+(package(keeper-hq-client) & test(=tests::p3_an_untick_and_re_tick_elsewhere_warns_here))
+(package(keeper-hq-client) & test(=tests::pruning_leaves_databases_not_held_alone))
+(package(keeper-hq-client) & test(=tests::same_ms_modern_retick_rejects_stale_ok_and_accepts_matching_ok))
+(package(keeper-hq-client) & test(=tests::the_notes_assistant_opens_the_notes_drive_chat_and_ticks_it_once))
+(package(keeper-hq-client) & test(=tests::the_notes_assistant_says_why_it_did_not_tick_the_notes_drive))
+(package(keeper-hq-client) & test(=tests::the_seen_record_drops_gone_sessions_and_unticked_drives))
+(package(keeper-hq-client) & test(=tests::two_streams_of_one_session_never_drop_each_others_tail))
+
+# They look into a plain log and a plain page, damage one, or ask SQLite for a file of its own.
+(package(keeper-notes) & test(=search_index::tests::a_damaged_list_of_tables_beside_a_log_is_told_and_stays))
+(package(keeper-notes) & test(=search_index::tests::a_log_whose_file_went_is_not_taken_in))
+(package(keeper-notes) & test(=search_index::tests::an_index_of_another_vault_is_made_anew_all_the_same))
+(package(keeper-notes) & test(=search_index::tests::nothing_is_put_into_other_files))
+(package(keeper-notes) & test(=search_index::tests::one_that_may_not_be_read_is_never_made_anew))
+(package(keeper-notes) & test(=search_index::tests::what_cannot_be_opened_stays_where_it_is_to))
+(package(keeper-notes) & test(=search_index::tests::what_is_in_the_log_alone_is_found))
+
+# The same.
+(package(keeper-search) & test(=tests::changes::a_damaged_file_is_made_anew_at_the_start))
+(package(keeper-search) & test(=tests::changes::a_file_damaged_while_it_is_open_is_made_anew))
+(package(keeper-search) & test(=tests::changes::what_was_taken_back_is_not_left_on_the_disk))
+(package(keeper-search) & test(=tests::unreadable::a_damaged_list_of_tables_beside_a_log_is_told_and_stays))
+(package(keeper-search) & test(=tests::unreadable::a_log_whose_file_went_is_not_taken_in))
+(package(keeper-search) & test(=tests::unreadable::one_that_may_not_be_read_is_never_made_anew))
+(package(keeper-search) & test(=tests::unreadable::the_watch_sees_a_file_of_sqlites_own))
+(package(keeper-search) & test(=tests::unreadable::what_cannot_be_opened_stays_where_it_is_to))
+(package(keeper-search) & test(=tests::unreadable::what_is_in_the_log_alone_is_found))
+
+# They open the graph's projection themselves, the one database that stays plain
+# (docs/constraints-and-limitations.md, D-118).
+(package(keeper-graph) & test(=capacity_tests::histories_reproduce_through_the_exporter_and_the_worker))
+(package(keeper-graph) & test(=query::tests::a_corrupt_selected_generation_is_rebuilt))

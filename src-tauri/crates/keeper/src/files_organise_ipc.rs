@@ -12,6 +12,7 @@
 //! dropped for an upload (AD-65).
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
@@ -29,6 +30,29 @@ static CANCELLED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new
 
 fn cancelled() -> std::sync::MutexGuard<'static, HashSet<String>> {
     CANCELLED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The uploads this process runs itself: in daemon mode keeperd runs them, and counts them.
+static HERE: AtomicU32 = AtomicU32::new(0);
+
+struct RunsHere;
+
+impl RunsHere {
+    fn begin() -> Self {
+        HERE.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for RunsHere {
+    fn drop(&mut self) {
+        HERE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn uploads_here() -> u32 {
+    HERE.load(Ordering::SeqCst)
 }
 
 fn refusal(message: String) -> IpcError {
@@ -110,9 +134,9 @@ pub async fn files_upload_run(
         return upload_relayed(domain, drive, folder, sources, collide, run_id, on_progress).await;
     }
     let id = run_id.clone();
-    let upload = crate::close_work::UPLOADS.enter();
+    let runs = RunsHere::begin();
     let ran = with_domain(domain, move |files, writes| {
-        let _upload = upload;
+        let _runs = runs;
         let plan = files.upload_plan(writes, &drive, &folder, &sources)?;
         files.upload_run(
             plan,
@@ -323,5 +347,25 @@ pub async fn files_reveal_here(
         let file = brought_here(domain, drive, path).await?;
         tauri_plugin_opener::reveal_item_in_dir(&file)
             .map_err(|error| refusal(format!("could not show the file: {error}")))
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    /// An upload counts until its own thread is done with it, however that ends.
+    #[test]
+    fn safe_to_close_counts_the_uploads_that_run_here() {
+        assert_eq!(uploads_here(), 0);
+        let (one, other) = (RunsHere::begin(), RunsHere::begin());
+        assert_eq!(uploads_here(), 2);
+        drop(one);
+        let broke_off = std::thread::spawn(move || {
+            let _other = other;
+            panic!("an upload that breaks off");
+        });
+        assert!(broke_off.join().is_err());
+        assert_eq!(uploads_here(), 0);
     }
 }

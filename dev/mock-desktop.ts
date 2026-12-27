@@ -16,6 +16,8 @@ const params = new URLSearchParams(window.location.search);
 
 /** Whether the mock shows the Linux desktop. */
 export const MOCK_LINUX = params.get("platform") === "linux";
+/** `?inside=1` with it: this shell can lay the companion's client in the window (`companion-inside-fixture.ts`). */
+export const MOCK_INSIDE = params.get("inside");
 /** Whether the Linux mock is a Nix store install. */
 export const MOCK_NIX = MOCK_LINUX && params.get("nix") === "1";
 /** Whether the Linux mock found no Secret Service (secrets end with the session). */
@@ -30,8 +32,17 @@ export const MOCK_LINUX_UPDATE_HOW = MOCK_NIX
  *  build: the Mac's glyph chord, or Rust's `chord_label` for Linux. */
 export const MOCK_ACTIONS = (
   [
+    ["open-river", "Open River", null, null],
+    ["open-home", "Open Home", null, null],
     ["open-inbox", "Open Inbox", "⌘1", "Alt+1"],
     ["open-archive", "Open Archive", "⌘2", "Alt+2"],
+    ["open-agents", "Open Agents", null, null],
+    ["open-sync", "Open Sync", null, null],
+    ["open-files", "Open Files", null, null],
+    ["open-notes", "Open Notes", "⌘6", "Alt+6"],
+    ["open-keeperbook", "Open Keeperbook", null, null],
+    ["open-graph", "Open Graph", null, null],
+    ["open-settings", "Open Settings", null, null],
     ["new-chat", "New Chat", "⌘N", "Alt+N"],
     ["notes-new", "New Note", "⌘⌥N", "Ctrl+Alt+N"],
     ["notes-capture", "Quick Capture", "⌘⌥K", "Ctrl+Alt+K"],

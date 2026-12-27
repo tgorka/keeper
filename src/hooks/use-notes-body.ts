@@ -54,6 +54,7 @@
  * finds the document already there.
  */
 import { useCallback, useEffect, useRef } from "react";
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import {
   type IpcError,
@@ -63,7 +64,7 @@ import {
   notesOpen,
   notesSave,
 } from "@/lib/ipc/client";
-import type { NotePending } from "@/lib/stores/notes-editor";
+import type { NoteDocument, NotePending } from "@/lib/stores/notes-editor";
 import {
   adoptBodySubscription,
   applyBodyBatch,
@@ -120,10 +121,21 @@ function mayDiscard(vaultId: string, noteId: string): boolean {
   return !panelsStore.getState().panels.some((panel) => sameTarget(panel.target, note));
 }
 
-/** Hand one subscription back to Rust, and follow a removal out of every panel. */
-function release(vaultId: string, noteId: string, subscriptionId: string, request: NoteReleaseReq) {
+/**
+ * Hand one subscription back to Rust, and follow a removal out of every panel. Words that ride it and that
+ * the note does not take are kept, as those of the opening they were typed in: `closed`, if there was one.
+ */
+function release(
+  vaultId: string,
+  noteId: string,
+  subscriptionId: string,
+  request: NoteReleaseReq,
+  closed: NoteDocument | null,
+) {
   notesClose(subscriptionId, request)
     .then((removed) => {
+      // The note has them, also those that an earlier write did not bring there.
+      closed?.held?.saved(closed.edit);
       if (removed) {
         // Nobody wrote in a new note, so Rust removed it. Back onto it
         // would open nothing, and words typed there would go nowhere.
@@ -134,11 +146,11 @@ function release(vaultId: string, noteId: string, subscriptionId: string, reques
     // is only logged — unless it carried unsaved words, which then never
     // reached the disk: that the person has to hear, and the toast outlives
     // the editor.
-    .catch(
-      request.text === null
-        ? logFailure("notes.release")
-        : sayFailure("notes.release", "keeper couldn't save the note."),
-    );
+    .catch((error: unknown) => {
+      if (request.text === null) return logFailure("notes.release")(error);
+      closed?.held?.rescue(request.text, closed.edit, false);
+      sayFailure("notes.release", "keeper couldn't save the note. Its text is kept.")(error);
+    });
 }
 
 /**
@@ -181,12 +193,16 @@ function release(vaultId: string, noteId: string, subscriptionId: string, reques
  * one landed.
  */
 export function saveNote(vaultId: string, noteId: string): Promise<boolean> {
-  const key = documentKey(vaultId, noteId);
+  const { generation } = readNoteDocument(vaultId, noteId);
+  if (generation === 0) {
+    return Promise.resolve(true);
+  }
+  const key = `${documentKey(vaultId, noteId)}\u0000${generation}`;
   const before = savesInFlight.get(key);
   const write =
     before === undefined
-      ? writeNote(vaultId, noteId)
-      : before.then(() => writeNote(vaultId, noteId));
+      ? writeNote(vaultId, noteId, generation)
+      : before.then(() => writeNote(vaultId, noteId, generation));
   savesInFlight.set(key, write);
   void write.finally(() => {
     if (savesInFlight.get(key) === write) savesInFlight.delete(key);
@@ -194,32 +210,46 @@ export function saveNote(vaultId: string, noteId: string): Promise<boolean> {
   return write;
 }
 
-/** The last write queued per note ({@link saveNote}), by document key. */
+/** The last write queued per note opening ({@link saveNote}), by document key and opening generation. */
 const savesInFlight = new Map<string, Promise<boolean>>();
 
-async function writeNote(vaultId: string, noteId: string): Promise<boolean> {
+async function writeNote(
+  vaultId: string,
+  noteId: string,
+  expectedGeneration: number,
+): Promise<boolean> {
   const document = readNoteDocument(vaultId, noteId);
-  if (document.subscriptionId === null || !document.dirty) {
+  if (
+    document.generation !== expectedGeneration ||
+    document.subscriptionId === null ||
+    !document.dirty
+  ) {
     // Nothing to write is not a failure: the bytes the caller cares about are
     // already the bytes on disk, which is what it is about to ask Rust. A note
-    // nobody has open takes this branch too, and correctly — its file is not
-    // being held back by any buffer in this webview.
+    // nobody has open (or one reopened as a newer generation) takes this branch too.
     return true;
   }
-  const written = document.text;
-  beginSave(vaultId, noteId);
+  const { text: written, generation, edit, held, base } = document;
+  beginSave(vaultId, noteId, generation);
   try {
-    markSaved(
-      vaultId,
-      noteId,
-      written,
-      await notesSave(document.subscriptionId, written, document.rev),
-    );
+    const write = await notesSave(document.subscriptionId, written, document.rev);
+    markSaved(vaultId, noteId, written, write, generation);
+    held?.saved(edit);
     return true;
   } catch (error: unknown) {
     // The editor says it inline (the save bar); the log says it too (R387).
     logFailure("notes.save")(error);
-    markSaveFailed(vaultId, noteId, isIpcError(error) ? error.message : String(error));
+    const why = isIpcError(error) ? error.message : String(error);
+    markSaveFailed(vaultId, noteId, why, generation);
+    const now = readNoteDocument(vaultId, noteId);
+    const stillOpen = now.generation === generation;
+    if (stillOpen && !now.dirty) {
+      // The buffer was undone back to disk base while this failed write was in flight.
+      held?.saved(now.edit);
+    } else {
+      // Rescue the exact failed version immediately so a kill minutes later does not lose it.
+      held?.rescue(written, edit, stillOpen, base);
+    }
     return false;
   }
 }
@@ -259,6 +289,21 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
     await saveNote(vaultId, noteId);
   }, [vaultId, noteId]);
 
+  // keeper quits or locks: rescue the dirty snapshot synchronously into `unsaved-files/`
+  // without writing unfinished notes into the vault/drive file (E01-REQ-23).
+  useEffect(
+    () =>
+      writesWhenAsked(() => {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = undefined;
+        if (vaultId === null || noteId === null) return;
+        const snap = readNoteDocument(vaultId, noteId);
+        if (!snap.dirty) return;
+        snap.held?.rescue(snap.text, snap.edit, true, snap.base);
+      }),
+    [vaultId, noteId],
+  );
+
   const onEdit = useCallback(
     (next: string) => {
       if (vaultId === null || noteId === null) {
@@ -296,7 +341,7 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
     const opening = openNoteDocument(vaultId, noteId);
     const generation = readNoteDocument(vaultId, noteId).generation;
     if (opening) {
-      void notesOpen(vaultId, noteId, (batch) => applyBodyBatch(vaultId, noteId, batch))
+      void notesOpen(vaultId, noteId, (batch) => applyBodyBatch(vaultId, noteId, batch, generation))
         .then((subscriptionId) => {
           if (adoptBodySubscription(vaultId, noteId, generation, subscriptionId)) {
             return;
@@ -309,18 +354,16 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
           // a new note left before its open resolved (⌘⌥N twice) must go
           // like any other.
           if (readNoteDocument(vaultId, noteId).views === 0) {
-            release(vaultId, noteId, subscriptionId, {
-              text: null,
-              baseRev: "",
-              discard: mayDiscard(vaultId, noteId),
-            });
+            const request = { text: null, baseRev: "", discard: mayDiscard(vaultId, noteId) };
+            release(vaultId, noteId, subscriptionId, request, null);
           } else {
             notesClose(subscriptionId, null).catch(logFailure("notes.close"));
           }
         })
         .catch((error: unknown) => {
           logFailure("notes.open")(error);
-          markSaveFailed(vaultId, noteId, isIpcError(error) ? error.message : String(error));
+          const why = isIpcError(error) ? error.message : String(error);
+          markSaveFailed(vaultId, noteId, why, generation);
           if (isNoteNotFound(error)) {
             // A panel onto a note that is not there has nothing to offer:
             // typing into it would write nowhere.
@@ -338,8 +381,11 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
       clearTimeout(saveTimer.current);
       saveTimer.current = undefined;
       const closed = dropNoteDocument(vaultId, noteId);
-      if (closed === null || closed.subscriptionId === null) {
-        // Another view still holds the document, or the channel never opened.
+      // Another view still holds the document.
+      if (closed === null) return;
+      if (closed.subscriptionId === null) {
+        // The channel never opened: there is nothing to give back, and no note to write in.
+        if (closed.dirty) closed.held?.rescue(closed.text, closed.edit, false);
         return;
       }
       // Switching notes — or switching vaults, which hands this hook a null
@@ -349,13 +395,14 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
       // save. Unreported on purpose: by the time the release resolves this
       // document is gone, and stamping its revision onto whatever replaced it
       // would be a genuine corruption.
-      release(vaultId, noteId, closed.subscriptionId, {
+      const request = {
         text: closed.dirty ? closed.text : null,
         baseRev: closed.rev,
         // Read now, not at mount: by the time this cleanup runs the panel has
         // already moved on, folded, or gone.
         discard: mayDiscard(vaultId, noteId),
-      });
+      };
+      release(vaultId, noteId, closed.subscriptionId, request, closed);
     };
   }, [vaultId, noteId]);
 

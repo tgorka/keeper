@@ -11,9 +11,11 @@
 import { useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import type { PlaceReading, PlaceVm } from "@/components/graph-journey/places/contract";
+import { isFresh, isNamed } from "@/lib/conversation-key";
 import type { PinnedConversationVm } from "@/lib/ipc/client";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import { plain } from "@/lib/people/people";
 import { useCompanion } from "@/lib/stores/companion";
 import { openPinnedConversation, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { PINNED_COMPANION_SIGN } from "./later";
@@ -30,7 +32,7 @@ export interface PinnedPlaceGo {
 export interface PinnedPlaceState {
   pinned: PinnedConversationVm | null;
   status: CompanionStatusVm | null;
-  /** Matching row on the local companion's active shelf, when local and loaded. */
+  /** Its row on the companion's active shelf, on the machine it was pinned on, when loaded. */
   row: ThreadRowVm | null;
   go: PinnedPlaceGo;
 }
@@ -46,7 +48,8 @@ function readingOf(
   if (status !== null && !status.connected) {
     return { tone: "quiet", text: "Not connected", icon: "clock" };
   }
-  if (row !== null) {
+  // How it was when its machine last answered is not how it is.
+  if (row !== null && isFresh(row)) {
     if (row.state === "needs_you") {
       return { tone: "warn", text: "Needs you", icon: "agent", onlyFresh: true };
     }
@@ -68,9 +71,10 @@ function readingOf(
 export function pinnedCompanionVm(state: PinnedPlaceState): PlaceVm | null {
   const { pinned, status, row, go } = state;
   if (pinned === null) return null;
-  const label = pinned.label;
+  const label = plain(pinned.label);
+  const title = plain(row?.title ?? "").trim();
   const detail = [
-    row?.title && row.title.trim() !== "" && row.title.trim() !== label ? row.title.trim() : null,
+    title !== "" && title !== label ? title : null,
     pinned.environmentId !== null ? `Linked (${pinned.environmentId})` : "This device",
   ]
     .filter(Boolean)
@@ -146,7 +150,7 @@ export function PinnedCompanionPlace() {
 
   const row = useMemo(() => {
     if (pinned === null || active === null) return null;
-    return active.rows.find((candidate) => candidate.id === pinned.threadId) ?? null;
+    return active.rows.find((candidate) => isNamed(candidate, pinned)) ?? null;
   }, [pinned, active]);
 
   const vm = useMemo(() => pinnedCompanionVm({ pinned, status, row, go }), [pinned, status, row]);

@@ -1,6 +1,6 @@
 //! Files the companion window's page saves (E01-REQ-13).
 //!
-//! `wry` must be told at once where a file goes, in the middle of a call it
+//! WebKit must be told at once where a file goes, in the middle of a call it
 //! may not be asked again in, so the person cannot be asked there. A file
 //! arrives in a directory of the window's own web data first ([`Saves`]); once
 //! it is whole the person says where it goes, and it is moved ([`put`]). One

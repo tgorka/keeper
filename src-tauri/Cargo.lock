@@ -4230,6 +4230,7 @@ dependencies = [
  "fluidaudio-rs",
  "fs4",
  "futures-core",
+ "gdkwayland-sys",
  "gtk",
  "jni 0.22.4",
  "keeper-a2ui",
@@ -4253,6 +4254,8 @@ dependencies = [
  "keeper-graph-api",
  "keeper-hq-client",
  "keeper-jobs",
+ "keeper-key",
+ "keeper-keyed",
  "keeper-link-api",
  "keeper-logfile",
  "keeper-matrix",
@@ -4267,11 +4270,13 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sealed",
  "keeper-sessions",
  "keeper-settings",
  "keeper-settings-api",
  "keeper-telemetry",
  "keeper-testkit",
+ "keeper-vault",
  "keeper-wire-api",
  "keyring",
  "libc",
@@ -4316,7 +4321,9 @@ dependencies = [
  "ts-rs",
  "ulid 1.2.1",
  "url",
+ "wry",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -4328,6 +4335,7 @@ dependencies = [
  "hex",
  "jsonschema",
  "keeper-a2ui-api",
+ "keeper-graph-protocol",
  "keeper-ports",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4477,10 +4485,12 @@ name = "keeper-cli"
 version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "clap",
  "dirs 6.0.0",
  "futures-core",
  "futures-util",
+ "iana-time-zone",
  "jsonschema",
  "keeper-a2ui",
  "keeper-a2ui-api",
@@ -4499,12 +4509,14 @@ dependencies = [
  "keeper-hq-client",
  "keeper-jobs",
  "keeper-jobs-api",
+ "keeper-keyed",
  "keeper-link-api",
  "keeper-messages-api",
  "keeper-notes",
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms-api",
  "keeper-runtime",
@@ -4580,6 +4592,7 @@ version = "0.14.4"
 dependencies = [
  "block2",
  "dirs 6.0.0",
+ "futures-util",
  "gtk",
  "javascriptcore-rs",
  "keeper-companion-api",
@@ -4591,6 +4604,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-web-kit",
+ "percent-encoding",
  "rfd",
  "rustix",
  "serde",
@@ -4603,6 +4617,7 @@ dependencies = [
  "url",
  "webkit2gtk",
  "wry",
+ "zbus",
 ]
 
 [[package]]
@@ -4653,6 +4668,7 @@ dependencies = [
  "keeper-agents",
  "keeper-core",
  "keeper-graph-api",
+ "keeper-graph-protocol",
  "keeper-hq-client",
  "keeper-notes",
  "keeper-notes-api",
@@ -4714,6 +4730,7 @@ dependencies = [
  "keeper-hq-client",
  "keeper-jobs",
  "keeper-jobs-api",
+ "keeper-keyed",
  "keeper-link-api",
  "keeper-messages",
  "keeper-messages-api",
@@ -4723,6 +4740,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms",
  "keeper-rooms-api",
@@ -4750,6 +4768,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "ulid 1.2.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -4791,6 +4810,7 @@ dependencies = [
  "keeper-link-api",
  "keeper-paths",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4866,6 +4886,7 @@ dependencies = [
  "keeper-link-api",
  "keeper-ported",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4988,6 +5009,7 @@ dependencies = [
  "keeper-graph-api",
  "keeper-jobs-api",
  "keeper-ports",
+ "keeper-private",
  "keeper-runtime-api",
  "keeper-testkit",
  "serde",
@@ -5019,6 +5041,8 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "httparse",
+ "keeper-graph-protocol",
+ "keeper-paths",
  "lru",
  "ort",
  "rand 0.9.4",
@@ -5032,6 +5056,41 @@ dependencies = [
  "tokenizers",
  "unicase",
  "unicode-normalization",
+]
+
+[[package]]
+name = "keeper-key"
+version = "0.14.4"
+dependencies = [
+ "command-fds",
+ "futures-core",
+ "keeper-paths",
+ "keeper-vault",
+ "nix 0.31.3",
+ "rustix",
+ "serde",
+ "serde_json",
+ "static_assertions",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "keeper-keyed"
+version = "0.14.4"
+dependencies = [
+ "keeper-paths",
+ "keeper-vault",
+ "rusqlite",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -5128,6 +5187,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-migrate"
+version = "0.14.4"
+dependencies = [
+ "fs4",
+ "hex",
+ "keeper-a2ui",
+ "keeper-a2ui-api",
+ "keeper-core",
+ "keeper-daemon",
+ "keeper-daemon-api",
+ "keeper-files",
+ "keeper-graph",
+ "keeper-keyed",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-recordings",
+ "keeper-replica",
+ "keeper-vault",
+ "keeper-wire-api",
+ "matrix-sdk",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-notes"
 version = "0.14.4"
 dependencies = [
@@ -5160,6 +5252,7 @@ dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5237,12 +5330,31 @@ dependencies = [
  "futures-core",
  "hex",
  "keeper-paths",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "keeper-private"
+version = "0.14.4"
+dependencies = [
+ "hex",
+ "keeper-graph-protocol",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-testkit",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5272,6 +5384,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ported",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -5314,6 +5427,7 @@ dependencies = [
  "futures-core",
  "keeper-link-api",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms-api",
  "keeper-runtime",
@@ -5369,11 +5483,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-sealed"
+version = "0.14.4"
+dependencies = [
+ "keeper-ports",
+ "keeper-vault",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-search"
 version = "0.14.4"
 dependencies = [
  "keeper-graph-api",
  "keeper-kce",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-settings-api",
@@ -5468,6 +5594,7 @@ dependencies = [
 name = "keeper-t3"
 version = "0.14.4"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "futures-core",
  "futures-util",
@@ -5475,11 +5602,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "keeper-companion",
+ "keeper-companion-api",
  "keeper-ports",
  "keeper-testkit",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -5552,6 +5681,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-vault"
+version = "0.14.4"
+dependencies = [
+ "chacha20poly1305 0.11.0",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "p256",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.1",
+ "static_assertions",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-web-host"
 version = "0.14.4"
 dependencies = [
@@ -5605,22 +5754,40 @@ version = "0.14.4"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
+ "keeper-a2ui",
+ "keeper-a2ui-api",
  "keeper-companion-api",
  "keeper-core",
  "keeper-daemon",
+ "keeper-files",
+ "keeper-graph",
+ "keeper-graph-api",
  "keeper-hq-client",
+ "keeper-key",
+ "keeper-keyed",
  "keeper-logfile",
  "keeper-matrix",
+ "keeper-notes",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sealed",
+ "keeper-search",
  "keeper-sessions",
+ "keeper-testkit",
+ "keeper-vault",
+ "keeper-wire",
  "keeper-wire-api",
  "matrix-sdk",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
+ "syn 2.0.118",
+ "syncular-client",
+ "syncular-ssp2",
  "tempfile",
  "tokio",
  "tracing",
@@ -5628,6 +5795,9 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+ "x11rb",
+ "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -5793,11 +5963,11 @@ dependencies = [
 [[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
 dependencies = [
  "cc",
+ "openssl-sys",
  "pkg-config",
+ "sqlcipher-src",
  "vcpkg",
 ]
 
@@ -6695,6 +6865,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -7323,6 +7494,28 @@ name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
+
+[[package]]
+name = "openssl-src"
+version = "400.1.0+4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb32669a3bd9a4c093f25e7a91a39e6ccc8cf66f60e5acc3c6e1dbd5140ee0e"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.119"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
+dependencies = [
+ "cc",
+ "libc",
+ "openssl-src",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "option-ext"
@@ -9489,6 +9682,12 @@ dependencies = [
  "serde",
  "unicode-segmentation",
 ]
+
+[[package]]
+name = "sqlcipher-src"
+version = "421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbcf02307df45f68565e0dcba007c21db0973d911f1fd5956b24a2cea3f3f899"
 
 [[package]]
 name = "sqlite-wasm-rs"
@@ -11979,8 +12178,6 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 [[package]]
 name = "wry"
 version = "0.55.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "186f9871daa55fd9c016578b810d149de58367113db7fb72b462d2323ce19514"
 dependencies = [
  "base64 0.22.1",
  "block2",

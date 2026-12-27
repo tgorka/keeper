@@ -336,11 +336,36 @@ fn partial_response(
 /// re-interpreted by the webview, which would turn an agent-authored note into
 /// an HTML injection point.
 fn base(status: StatusCode, mimetype: &str) -> tauri::http::response::Builder {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, mimetype)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+    played_from_memory(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, mimetype)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        mimetype,
+    )
+}
+
+/// The one page that may read a sound or a film: keeper's own.
+const OWN_ORIGIN: &str = "tauri://localhost";
+
+/// On Linux lets keeper's page read the bytes of a sound or a film.
+///
+/// WebKitGTK gives what an element plays to GStreamer, which knows no scheme of an app, so there
+/// the page reads the file itself and plays it from memory (`src/lib/playable-media.ts`). That is
+/// a read from another origin, and only this header allows it: to keeper's page by name, so not to
+/// a document drawn in a sandbox (its origin is `null`), and of nothing but sound and film.
+pub(crate) fn played_from_memory(
+    response: tauri::http::response::Builder,
+    mimetype: &str,
+) -> tauri::http::response::Builder {
+    let plays = mimetype.starts_with("audio/") || mimetype.starts_with("video/");
+    if !cfg!(target_os = "linux") || !plays {
+        return response;
+    }
+    response
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, OWN_ORIGIN)
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range")
 }
 
 /// A 404 with an empty body — the honest "no such asset" answer, and the single
@@ -539,6 +564,30 @@ mod tests {
             1_000 + MAX_RANGE_CHUNK - 1,
             "the cap is relative to the start and never overflows"
         );
+    }
+
+    #[test]
+    fn only_a_sound_or_a_film_may_be_read_by_keepers_page_and_only_on_linux() {
+        let allowed = |mimetype: &str, response: Response<Vec<u8>>| {
+            let headers = response.headers();
+            let origin = headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).cloned();
+            assert_eq!(
+                headers.contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS),
+                origin.is_some(),
+                "{mimetype}"
+            );
+            origin.and_then(|value| value.to_str().ok().map(str::to_owned))
+        };
+        let own = cfg!(target_os = "linux").then(|| OWN_ORIGIN.to_owned());
+        for mimetype in ["audio/mpeg", "video/quicktime"] {
+            let whole = full_response(vec![1, 2], mimetype);
+            assert_eq!(allowed(mimetype, whole), own);
+            let slice = partial_response(vec![1, 2], mimetype, 0, 1, 9);
+            assert_eq!(allowed(mimetype, slice), own);
+        }
+        for mimetype in ["image/png", "application/pdf"] {
+            assert_eq!(allowed(mimetype, full_response(vec![1], mimetype)), None);
+        }
     }
 
     #[test]

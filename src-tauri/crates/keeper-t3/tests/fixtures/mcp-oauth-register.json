@@ -1,0 +1,27 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/oauth/mcp/register",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "client_name": "keeper list",
+      "redirect_uris": ["http://127.0.0.1/cb"]
+    }
+  },
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "client_id": "fake-client-one",
+      "client_name": "keeper list",
+      "redirect_uris": ["http://127.0.0.1/cb"],
+      "grant_types": ["authorization_code"],
+      "response_types": ["code"],
+      "token_endpoint_auth_method": "none"
+    }
+  }
+}

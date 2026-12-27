@@ -32,7 +32,6 @@ import type { ReactNode, RefObject } from "react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   categoryOf,
   type SettingsCategoryId,
@@ -112,11 +111,14 @@ export function SettingsCategories({
   layout,
   sections,
   owner,
+  within,
 }: {
   layout: SettingsLayout;
   sections: SettingsSections;
   /** The phone shell, when it owns the drill-in's back (`drill` only). */
   owner?: SettingsDrillOwner;
+  /** Registers a one-step drill-back inside a room over the River (`Room["within"]`). */
+  within?: (step: () => boolean) => () => void;
 }) {
   const uid = useId();
   // The categories and their sections, in host order, as the shell registry
@@ -130,6 +132,10 @@ export function SettingsCategories({
   // person drilled in. A ref, because focus follows the render that shows the
   // element, not the click.
   const focusBack = useRef(false);
+  // Whether the person drilled into the current category from this list (as opposed to landing
+  // directly on a section via `revealSection`). Only an in-room drill-in consumes Escape/Back via
+  // `within`; a direct reveal from the Settings stone leaves the room on the first Escape.
+  const drilledInList = useRef(false);
   const reveal = useStore(settingsUiStore, (s) => s.reveal);
   const [pending, setPending] = useState<SettingsReveal | null>(reveal);
   // The reveal whose place is held while the layout settles; outlives
@@ -183,11 +189,33 @@ export function SettingsCategories({
     if (!reveal) {
       return;
     }
+    drilledInList.current = false;
     setSelected(categoryOf(reveal.section));
     setPending(reveal);
     setHolding(reveal);
     settingsUiStore.getState().clearReveal();
   }, [reveal, setSelected]);
+
+  const stepRef = useRef<() => boolean>(() => false);
+  stepRef.current = () => {
+    if (
+      layout !== "drill" ||
+      owner !== undefined ||
+      shown === undefined ||
+      !drilledInList.current
+    ) {
+      return false;
+    }
+    drilledInList.current = false;
+    setSelected(null);
+    return true;
+  };
+  useEffect(() => {
+    if (within === undefined) {
+      return;
+    }
+    return within(() => stepRef.current());
+  }, [within]);
 
   // Land a reveal once its category is the one showing: scroll its section
   // into view at once, then focus the element it names once that can take
@@ -324,6 +352,7 @@ export function SettingsCategories({
     setPending(null);
     setHolding(null);
     focusBack.current = layout === "drill";
+    drilledInList.current = layout === "drill";
     setSelected(id);
     if (layout === "rail") {
       panels.current?.scrollIntoView?.({ block: "start" });
@@ -422,21 +451,17 @@ export function SettingsCategories({
     </div>
   );
 
-  if (layout === "rail") {
-    return (
-      <div className="flex min-h-0 min-w-0 flex-1">
+  // Keep `{body}` in the same tree position across `rail` <-> `drill` transitions so resizing a
+  // room between stone and full screen never remounts form controls or discards unsaved edits.
+  return (
+    <div
+      className={layout === "rail" ? "flex min-h-0 min-w-0 flex-1" : "flex min-w-0 flex-col gap-4"}
+    >
+      {layout === "rail" ? (
         <div className="w-52 shrink-0 overflow-y-auto border-border border-r p-2 last:border-r-0">
           {list}
         </div>
-        <ScrollArea className="min-h-0 flex-1" fitWidth>
-          <div className="p-4">{body}</div>
-        </ScrollArea>
-      </div>
-    );
-  }
-  return (
-    <div className="flex min-w-0 flex-col gap-4">
-      {shown === undefined ? (
+      ) : shown === undefined ? (
         list
       ) : owner ? null : (
         <Button
@@ -444,13 +469,18 @@ export function SettingsCategories({
           type="button"
           variant="ghost"
           className="min-h-11 self-start"
-          onClick={() => setSelected(null)}
+          onClick={() => {
+            drilledInList.current = false;
+            setSelected(null);
+          }}
         >
           <ChevronLeft aria-hidden="true" />
           {SETTINGS_BACK_LABEL}
         </Button>
       )}
-      {body}
+      <div className={layout === "rail" ? "min-h-0 min-w-0 flex-1 overflow-y-auto p-4" : "min-w-0"}>
+        {body}
+      </div>
     </div>
   );
 }

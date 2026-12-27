@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::drive_settings::{
-    boot_device_facts, cache_path, clear, evaluate, follow, install_cached_at_boot, load_cached,
-    save_cached, CachedDriveSettings, Evaluation, DRIVE_SETTINGS_PATH,
+    boot_device_facts, cache_path, clear, clear_cached, evaluate, follow, install_cached_at_boot,
+    load_cached, save_cached, CacheRead, CachedDriveSettings, Evaluation, DRIVE_SETTINGS_PATH,
 };
 
 const SERVER: &str = "https://hq.example.org";
@@ -224,6 +224,7 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
     .await;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Option<DriveLayers>>();
+    let (stops, quit) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(follow(
         Arc::clone(&hq),
         DeviceClass::Desktop,
@@ -231,6 +232,10 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
         Arc::new(open_local_files),
         move |layers| {
             let _ = tx.send(layers.clone());
+            std::future::ready(())
+        },
+        async move {
+            let _ = quit.await;
         },
     ));
 
@@ -315,8 +320,65 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
         15
     );
 
-    task.abort();
+    stops.send(()).expect("it follows");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("it ends by the stop")
+        .expect("ran");
     hq.shutdown().await;
+}
+
+/// What a changed setting began is waited for, whatever is asked meanwhile: it may hold
+/// a thread that joins the replicas of before. Nothing is begun after the stop, and
+/// nothing opens a service again that was stopped.
+#[tokio::test]
+async fn a_stop_waits_for_what_a_setting_began_and_nothing_begins_again() {
+    let _cleanup = Cleanup;
+    let world = World::new();
+    let server = DriveServer::of(&["alpha"]);
+    server.seed_drive("alpha", "alpha");
+    world.paired(SERVER, &["alpha"]);
+    let listed = Some(vec![entry("alpha", Personal)]);
+    let hq = start_hq(&world, &server, listed, "alpha-box").await;
+    let (begun, mut begins) = mpsc::unbounded_channel::<()>();
+    let (stops, quit) = tokio::sync::oneshot::channel::<()>();
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let holds = Arc::clone(&held);
+    let mut task = tokio::spawn(follow(
+        Arc::clone(&hq),
+        DeviceClass::Desktop,
+        Arc::new(open_local_files),
+        Arc::new(open_local_files),
+        move |_| {
+            let _ = begun.send(());
+            let held = Arc::clone(&holds);
+            // As the join of a replica whose owner does not end.
+            async move {
+                let _ = held.acquire().await;
+            }
+        },
+        async move {
+            let _ = quit.await;
+        },
+    ));
+    begins.recv().await.expect("it begins");
+    stops.send(()).expect("it follows");
+    server.put_keeper_toml("alpha", "[settings]\n\"recording.fps\" = 60\n", Some(&hq));
+    let still = tokio::time::timeout(Duration::from_millis(500), &mut task).await;
+    assert!(still.is_err(), "it is not lost sight of");
+    held.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("it ends by the stop")
+        .expect("ran");
+    assert!(begins.try_recv().is_err(), "nothing was begun after it");
+
+    hq.shutdown().await;
+    let elsewhere = ServerUrl::parse("https://elsewhere.example.org").expect("an address");
+    keeper_core::registry::set_agents_server_url(&world.data_dir(), elsewhere.as_ref())
+        .expect("set");
+    hq.reconcile().await.expect("nothing to do");
+    assert_eq!(hq.status().borrow().server.as_deref(), Some(SERVER));
 }
 
 /// E04-REQ-16: `[device.<id or name>]` applies on that device alone, over the
@@ -489,7 +551,10 @@ async fn broken_file_keeps_last_good_copy_and_names_fault() {
         broken.faults[0].message
     );
     assert_eq!(
-        load_cached(&data_dir).map(|c| c.text),
+        match load_cached(&data_dir) {
+            CacheRead::Loaded(c) => Some(c.text),
+            other => panic!("expected loaded cache, got {other:?}"),
+        },
         Some(good.to_owned()),
         "cache file must not be overwritten with broken TOML"
     );
@@ -769,4 +834,184 @@ async fn sign_out_and_account_change_drop_values_and_copy() {
     assert_eq!(config::setting_override("recording.fps"), None);
     let _ = DRIVE_SETTINGS_PATH;
     hq.shutdown().await;
+}
+
+/// S1: corrupt JSON, sealed (`.kseal`) companions, symlinks, and unreadable
+/// `hq/drive-settings.json` files are never mistaken for absent, never
+/// overwritten by `save_cached` or `evaluate`, and never deleted by
+/// `clear_cached` or `clear`.
+#[tokio::test]
+async fn corrupt_sealed_and_unreadable_cache_is_never_treated_as_empty_or_overwritten() {
+    let _cleanup = Cleanup;
+    let world = World::new();
+    let data_dir = world.data_dir();
+    let path = cache_path(&data_dir);
+    std::fs::create_dir_all(path.parent().expect("hq parent")).expect("mkdir");
+
+    let valid_entry = CachedDriveSettings {
+        server: SERVER.to_owned(),
+        account_id: None,
+        actor_id: "ana".to_owned(),
+        domain: "alpha".to_owned(),
+        drive: "alpha".to_owned(),
+        content_id: None,
+        text: "[settings]\n\"recording.fps\" = 60\n".to_owned(),
+    };
+
+    // 1. Corrupt JSON: explicitly reported as Corrupt, never overwritten, never deleted.
+    let corrupt_bytes = b"{not valid json";
+    std::fs::write(&path, corrupt_bytes).expect("write corrupt");
+    assert!(
+        matches!(load_cached(&data_dir), CacheRead::Corrupt(_)),
+        "corrupt JSON must not look absent"
+    );
+    let facts = boot_device_facts(&data_dir, "alpha-box", DeviceClass::Desktop);
+    assert!(!install_cached_at_boot(&data_dir, &facts));
+    assert!(
+        save_cached(&data_dir, &valid_entry).is_err(),
+        "save_cached must refuse to overwrite corrupt JSON"
+    );
+    clear(&data_dir);
+    assert_eq!(
+        std::fs::read(&path).expect("still present"),
+        corrupt_bytes,
+        "clear must not delete corrupt JSON"
+    );
+
+    // Live `evaluate` with a valid drive file installs layers in memory while
+    // leaving the corrupt cache file untouched on disk.
+    let server = DriveServer::of(&["alpha"]);
+    server.seed_drive("alpha", "alpha");
+    world.paired(SERVER, &["alpha"]);
+    let hq = start_hq(
+        &world,
+        &server,
+        Some(vec![entry("alpha", Personal)]),
+        "alpha-box",
+    )
+    .await;
+    server.put_keeper_toml("alpha", "[settings]\n\"recording.fps\" = 30\n", Some(&hq));
+    let Evaluation::Install {
+        layers: Some(layers),
+        ..
+    } = evaluate(
+        &hq,
+        DeviceClass::Desktop,
+        &open_local_files,
+        &open_local_files,
+    )
+    else {
+        panic!("expected live layers from drive");
+    };
+    assert_eq!(layers.overrides["recording.fps"].value, "30");
+    assert_eq!(
+        std::fs::read(&path).expect("corrupt file untouched"),
+        corrupt_bytes
+    );
+    // Even after confirmed deletion on drive, corrupt cache stays untouched.
+    server.delete_keeper_toml("alpha");
+    let eval = evaluate(
+        &hq,
+        DeviceClass::Desktop,
+        &open_local_files,
+        &open_local_files,
+    );
+    assert_eq!(
+        eval,
+        Evaluation::Install {
+            layers: None,
+            retry: false,
+        }
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("corrupt file still untouched"),
+        corrupt_bytes
+    );
+    hq.shutdown().await;
+    std::fs::remove_file(&path).expect("clean up corrupt fixture");
+
+    // 2. `.kseal` companion alone (lowercase, uppercase `.KSEAL`, Unicode
+    //    Kelvin sign `.Kseal`, and long-s `.kſeal`): reported Unreadable, untouched.
+    for ending in [
+        keeper_ports::sealed::SEALED_ENDING,
+        ".KSEAL",
+        ".\u{212A}seal",
+        ".k\u{017F}eal",
+    ] {
+        let sealed_path = {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(ending);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&sealed_path, b"sealed-ciphertext").expect("write sealed");
+        assert!(
+            matches!(load_cached(&data_dir), CacheRead::Unreadable(_)),
+            "{ending} companion must report Unreadable"
+        );
+        assert!(save_cached(&data_dir, &valid_entry).is_err());
+        clear_cached(&data_dir);
+        assert_eq!(
+            std::fs::read(&sealed_path).expect("sealed file untouched"),
+            b"sealed-ciphertext"
+        );
+        assert!(!path.exists(), "must not create plain file beside {ending}");
+        std::fs::remove_file(&sealed_path).expect("clean up sealed fixture");
+    }
+
+    // 3. Symlink, unreadable permissions, dangling ancestor symlink, and
+    //    searchable-but-unlistable (0111) directory (Unix): all Unreadable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let target = data_dir.join("target-outside.json");
+        std::fs::write(&target, b"keep-me").expect("target");
+        symlink(&target, &path).expect("symlink");
+        assert!(matches!(load_cached(&data_dir), CacheRead::Unreadable(_)));
+        assert!(save_cached(&data_dir, &valid_entry).is_err());
+        clear_cached(&data_dir);
+        assert!(std::fs::symlink_metadata(&path)
+            .expect("symlink untouched")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read(&target).expect("target untouched"),
+            b"keep-me"
+        );
+        std::fs::remove_file(&path).expect("remove symlink");
+
+        std::fs::write(&path, b"{}").expect("write file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert!(matches!(load_cached(&data_dir), CacheRead::Unreadable(_)));
+        assert!(save_cached(&data_dir, &valid_entry).is_err());
+        clear_cached(&data_dir);
+        assert!(std::fs::symlink_metadata(&path).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore mode");
+        std::fs::remove_file(&path).expect("remove file");
+
+        // Dangling ancestor symlink under data_dir -> Unreadable (not Absent!).
+        let broken_tmp = tempfile::tempdir().expect("broken tmp");
+        let broken_root = broken_tmp.path().join("broken-data-dir");
+        symlink(broken_tmp.path().join("missing-target"), &broken_root)
+            .expect("broken ancestor symlink");
+        assert!(
+            matches!(load_cached(&broken_root), CacheRead::Unreadable(_)),
+            "missing hq/ under dangling ancestor symlink must report Unreadable"
+        );
+        assert!(save_cached(&broken_root, &valid_entry).is_err());
+
+        // Searchable-but-unlistable (0111) `hq/` directory -> Unreadable!
+        let unlistable_tmp = tempfile::tempdir().expect("unlistable tmp");
+        let hq_dir = unlistable_tmp.path().join("hq");
+        std::fs::create_dir(&hq_dir).expect("mkdir hq");
+        std::fs::set_permissions(&hq_dir, std::fs::Permissions::from_mode(0o111))
+            .expect("chmod 0111");
+        assert!(
+            matches!(load_cached(unlistable_tmp.path()), CacheRead::Unreadable(_)),
+            "unlistable hq/ directory must report Unreadable"
+        );
+        assert!(save_cached(unlistable_tmp.path(), &valid_entry).is_err());
+        std::fs::set_permissions(&hq_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700");
+    }
 }

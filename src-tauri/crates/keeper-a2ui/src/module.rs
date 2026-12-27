@@ -1,5 +1,5 @@
 //! The a2ui module of keeper's runtime (A2UI/AD-8, AD-9; feature `module`):
-//! `keeper-a2ui-api`'s eight operations bound to one shell-created
+//! `keeper-a2ui-api`'s operations bound to one shell-created
 //! [`Store`] (A2UI/AD-12), given to the module or opened after the
 //! composition that lists it ([`A2uiModule::opening`]).
 //!
@@ -8,10 +8,14 @@
 //!   only a `present` handler reaches the store's crate-private mutators;
 //!   whether a door may call one at all is the dispatcher's rule
 //!   (`wire.surfaces`), never this module's.
-//! - `action_emit` is `decide`: its facade takes [`Decide`], which only a
+//! - `action_emit`, `state_check`, `surface_restore`, `kept_list` and
+//!   `kept_remove` are `decide`: their facade takes [`Decide`], which only a
 //!   local caller is ever given.
-//! - `state_get`, `state_snapshot` and `action_poll` are reads, and
-//!   `state_watch` a read stream.
+//! - `state_get`, `state_snapshot`, `state_export` and `action_poll` are
+//!   reads, and `state_watch` a read stream. A poll changes nothing the store
+//!   keeps: how far an agent has read is remembered in memory, and its next
+//!   change of the panel, a `present` call, is what takes the mark of a
+//!   restored panel away (D-125).
 //!
 //! A surface may ask for a slot (RJ/AD-7) only when a module of the
 //! composition declares it: [`Module::start`] keeps the slots its
@@ -33,8 +37,9 @@ use std::task::{Context, Poll};
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::op::{
-    ActionEmitInput, ActionPollInput, StateGetInput, StatePatchInput, StateWatchInput,
-    SurfaceInput, SurfaceUpsertInput,
+    ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
+    StateExportInput, StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput,
+    SurfaceRestoreInput, SurfaceUpsertInput,
 };
 use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind};
 use keeper_runtime_api::{
@@ -90,6 +95,39 @@ fn declared(slots: &Slots) -> Vec<&'static str> {
     slots.read().map(|slots| slots.clone()).unwrap_or_default()
 }
 
+/// Where a later-opened A2UI store lives (either a process-global static slot
+/// or a ref-counted slot owned by a restartable `Headless` instance).
+#[derive(Clone)]
+enum StoreSlot {
+    Static(&'static OnceLock<Arc<Store>>),
+    Shared(Arc<OnceLock<Arc<Store>>>),
+}
+
+impl StoreSlot {
+    fn get(&self) -> Option<Arc<Store>> {
+        match self {
+            Self::Static(slot) => slot.get().cloned(),
+            Self::Shared(slot) => slot.get().cloned(),
+        }
+    }
+}
+
+/// Failure flag paired with [`StoreSlot`].
+#[derive(Clone)]
+enum FailFlag {
+    Static(&'static AtomicBool),
+    Shared(Arc<AtomicBool>),
+}
+
+impl FailFlag {
+    fn is_set(&self) -> bool {
+        match self {
+            Self::Static(flag) => flag.load(Ordering::Acquire),
+            Self::Shared(flag) => flag.load(Ordering::Acquire),
+        }
+    }
+}
+
 /// Where the module finds its store.
 #[derive(Clone)]
 enum Source {
@@ -97,15 +135,15 @@ enum Source {
     Open(Arc<Store>),
     /// Put in this slot by the composition root once it opens; the flag,
     /// when given, is set once its opening has ended without a store.
-    Later(&'static OnceLock<Arc<Store>>, Option<&'static AtomicBool>),
+    Later(StoreSlot, Option<FailFlag>),
 }
 
 impl Source {
     fn get(&self) -> Result<Arc<Store>, OpError> {
         match self {
             Self::Open(store) => Ok(Arc::clone(store)),
-            Self::Later(slot, failed) => slot.get().cloned().ok_or_else(|| {
-                if failed.is_some_and(|failed| failed.load(Ordering::Acquire)) {
+            Self::Later(slot, failed) => slot.get().ok_or_else(|| {
+                if failed.as_ref().is_some_and(FailFlag::is_set) {
                     OpError::new(
                         ErrorCode::Unavailable,
                         FAILED_REASON,
@@ -146,7 +184,18 @@ impl A2uiModule {
     #[must_use]
     pub fn opening(slot: &'static OnceLock<Arc<Store>>) -> Self {
         Self {
-            source: Source::Later(slot, None),
+            source: Source::Later(StoreSlot::Static(slot), None),
+            slots: Slots::default(),
+        }
+    }
+
+    /// Like [`Self::opening`], backed by a ref-counted slot owned by a
+    /// stoppable `Headless` instance so stopping drops the store and closes
+    /// `a2ui.db` cleanly without leaking memory or file descriptors.
+    #[must_use]
+    pub fn opening_shared(slot: Arc<OnceLock<Arc<Store>>>) -> Self {
+        Self {
+            source: Source::Later(StoreSlot::Shared(slot), None),
             slots: Slots::default(),
         }
     }
@@ -160,7 +209,19 @@ impl A2uiModule {
     pub fn with_failure(self, failed: &'static AtomicBool) -> Self {
         match self.source {
             Source::Later(slot, _) => Self {
-                source: Source::Later(slot, Some(failed)),
+                source: Source::Later(slot, Some(FailFlag::Static(failed))),
+                slots: self.slots,
+            },
+            Source::Open(_) => self,
+        }
+    }
+
+    /// Like [`Self::with_failure`], backed by a ref-counted flag.
+    #[must_use]
+    pub fn with_shared_failure(self, failed: Arc<AtomicBool>) -> Self {
+        match self.source {
+            Source::Later(slot, _) => Self {
+                source: Source::Later(slot, Some(FailFlag::Shared(failed))),
                 slots: self.slots,
             },
             Source::Open(_) => self,
@@ -188,6 +249,7 @@ fn op_error(error: &A2uiError) -> OpError {
         Code::NotFound => ErrorCode::NotFound,
         Code::InvalidArgument => ErrorCode::InvalidArgument,
         Code::ResourceExhausted => ErrorCode::ResourceExhausted,
+        Code::Conflict => ErrorCode::Conflict,
         Code::Internal => ErrorCode::Internal,
     };
     OpError::new(
@@ -254,6 +316,41 @@ fn action_emit(
     store.action_emit(input)
 }
 
+fn state_check(
+    store: &Store,
+    _: &Decide,
+    input: &StateCheckInput,
+    declared: &[&str],
+) -> Result<keeper_a2ui_api::op::StateCheckOutput, A2uiError> {
+    store.state_check_declared(input, declared)
+}
+
+fn surface_restore(
+    store: &Store,
+    _: &Decide,
+    input: &SurfaceRestoreInput,
+    declared: &[&str],
+) -> Result<keeper_a2ui_api::op::SurfaceRestoreOutput, A2uiError> {
+    store.surface_restore_declared(input, declared)
+}
+
+fn kept_list(
+    store: &Store,
+    _: &Decide,
+    input: &KeptListInput,
+    declared: &[&str],
+) -> Result<keeper_a2ui_api::op::KeptListOutput, A2uiError> {
+    store.kept_list_declared(input, declared)
+}
+
+fn kept_remove(
+    store: &Store,
+    _: &Decide,
+    input: &KeptRemoveInput,
+) -> Result<keeper_a2ui_api::op::KeptRemoveOutput, A2uiError> {
+    store.kept_remove(input)
+}
+
 /// The reason a follower the store cut off for falling behind ends with:
 /// keeper-wire-api's fixed sentence asks it to open the stream again, whose
 /// opening batches carry every surface whole (A2UI/AD-12).
@@ -284,15 +381,20 @@ struct Batches {
     opening_left: Option<usize>,
     /// How many opening batches the boundary counts.
     opening: usize,
+    /// Optional off-runtime deferred-erasure retry started when the watch
+    /// opened while `erasure_pending` was set; awaited non-blockingly before
+    /// the opening boundary.
+    erasure: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Batches {
-    fn new(watch: Watch) -> Self {
+    fn new(watch: Watch, erasure: Option<tokio::task::JoinHandle<()>>) -> Self {
         let opening = watch.opening();
         Self {
             pending: Some(next(watch)),
             opening_left: Some(opening),
             opening,
+            erasure,
         }
     }
 }
@@ -302,6 +404,12 @@ impl futures_core::Stream for Batches {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Reply>> {
         if self.opening_left == Some(0) {
+            if let Some(erasure) = self.erasure.as_mut() {
+                if Pin::new(erasure).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.erasure = None;
+            }
             self.opening_left = None;
             let count = u64::try_from(self.opening).unwrap_or(u64::MAX);
             return Poll::Ready(Some(Ok(keeper_runtime_api::opening_complete(count))));
@@ -457,8 +565,14 @@ impl Module for A2uiModule {
                     Ok(store) => store,
                     Err(error) => return stream_error(error),
                 };
-                match store.watch(caller(context.caller()), input) {
-                    Ok(watch) => Box::pin(Batches::new(watch)),
+                match store.watch_memory(caller(context.caller()), input) {
+                    Ok(watch) => {
+                        let erasure = store.has_erasure_pending().then(|| {
+                            let store = Arc::clone(&store);
+                            tokio::task::spawn_blocking(move || store.retry_erasure())
+                        });
+                        Box::pin(Batches::new(watch, erasure))
+                    }
                     Err(error) => stream_error(op_error(&error)),
                 }
             },
@@ -471,6 +585,70 @@ impl Module for A2uiModule {
                 async move {
                     let store = store?;
                     blocking(move || action_emit(&store, context.witness(), input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        bindings.read(
+            "a2ui.state_export",
+            move |context: CallContext<Read>, input: StateExportInput| {
+                let store = source.get();
+                let who = caller(context.caller());
+                async move {
+                    let store = store?;
+                    blocking(move || store.state_export(who, input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let slots = Arc::clone(&self.slots);
+        bindings.decide(
+            "a2ui.state_check",
+            move |context: CallContext<Decide>, input: StateCheckInput| {
+                let store = source.get();
+                let declared = declared(&slots);
+                async move {
+                    let store = store?;
+                    blocking(move || state_check(&store, context.witness(), &input, &declared))
+                        .await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let slots = Arc::clone(&self.slots);
+        bindings.decide(
+            "a2ui.surface_restore",
+            move |context: CallContext<Decide>, input: SurfaceRestoreInput| {
+                let store = source.get();
+                let declared = declared(&slots);
+                async move {
+                    let store = store?;
+                    blocking(move || surface_restore(&store, context.witness(), &input, &declared))
+                        .await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let slots = Arc::clone(&self.slots);
+        bindings.decide(
+            "a2ui.kept_list",
+            move |context: CallContext<Decide>, input: KeptListInput| {
+                let store = source.get();
+                let declared = declared(&slots);
+                async move {
+                    let store = store?;
+                    blocking(move || kept_list(&store, context.witness(), &input, &declared)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        bindings.decide(
+            "a2ui.kept_remove",
+            move |context: CallContext<Decide>, input: KeptRemoveInput| {
+                let store = source.get();
+                async move {
+                    let store = store?;
+                    blocking(move || kept_remove(&store, context.witness(), &input)).await
                 }
             },
         );

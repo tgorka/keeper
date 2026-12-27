@@ -16,12 +16,13 @@ import {
   journalLocks,
   journalStore,
 } from "./journal-store";
-import { type FollowLink, followStatus, type Linked } from "./link";
+import { onLegacyAdopted } from "./legacy-work";
+import { type FollowLink, followStatus, type Link, type Linked } from "./link";
 import { isPageOpen, onPagesChanged, openPageSession, pagesChanged } from "./open-page";
 import { type CacheReads, type DomainTarget, pageFiles } from "./page-files";
 import { type OpenedPage, orNull, type PageSessionOptions } from "./page-session";
 import { pagePictures } from "./pictures";
-import { type Owner, onPrincipal, ownerNow } from "./principal";
+import { type Owner, onOwnerChange, ownerNow } from "./principal";
 
 /** How often it is tried again while something waits. */
 export const ROUND_MS = 30_000;
@@ -57,6 +58,9 @@ interface Waiting extends DomainTarget {
 }
 
 const parentOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+
+/** Nothing can go to such a domain now, and its return is told. */
+const isAway = (link: Link): boolean => link === false || link === "apart";
 
 export function createSender(client: CoreClient, options: SenderOptions = {}): Sender {
   const store: JournalStore = options.store ?? journalStore();
@@ -129,6 +133,7 @@ export function createSender(client: CoreClient, options: SenderOptions = {}): S
       store,
       locks,
       principal: own.principal,
+      epoch: options.principal === undefined ? own.epoch : null,
       still: own.still,
       reads: options.reads,
       createModel: options.createModel,
@@ -164,7 +169,7 @@ export function createSender(client: CoreClient, options: SenderOptions = {}): S
     for (const one of attend(await waiting(own))) {
       if (stopped || !own.still()) break;
       const { principal } = own;
-      if (linked(one.domain) === false || isPageOpen(one, one.entryId, principal)) continue;
+      if (isAway(linked(one.domain)) || isPageOpen(one, one.entryId, principal)) continue;
       if ((tries.get(one.owner)?.next ?? 0) > performance.now()) continue;
       tried.push(one.owner);
       if (one.heads.length > 0) await sendWork(one, own);
@@ -178,7 +183,7 @@ export function createSender(client: CoreClient, options: SenderOptions = {}): S
       const one = left.get(owner);
       const times = (tries.get(owner)?.times ?? 0) + 1;
       // Without a link it was nobody's fault, and its return is told.
-      if (one === undefined || linked(one.domain) === false) tries.delete(owner);
+      if (one === undefined || isAway(linked(one.domain))) tries.delete(owner);
       else {
         const wait = Math.min(SELDOM_MS, ROUND_MS * 2 ** times);
         tries.set(owner, { times, next: performance.now() + wait });
@@ -201,8 +206,13 @@ export function createSender(client: CoreClient, options: SenderOptions = {}): S
     unfollow ??= follow((next) => {
       const was = linked;
       linked = next;
-      const back = domains.filter((domain) => was(domain) !== true && next(domain) === true);
-      if (back.length > 0) run(back.some((domain) => was(domain) === false));
+      const back = domains.filter(
+        (domain) =>
+          (was(domain) !== true && next(domain) === true) ||
+          (isAway(was(domain)) && next(domain) === "reading"),
+      );
+      // What did not go before had no server to go to, or a drive that was not all here.
+      if (back.length > 0) run(back.some((domain) => was(domain) !== null));
     });
     return all;
   }
@@ -252,8 +262,10 @@ export function createSender(client: CoreClient, options: SenderOptions = {}): S
     onPagesChanged(look),
     // A device binds its domains a while after it starts, or when it is paired.
     onDomainsMoved(everything),
-    // What another account left here goes when it is back.
-    onPrincipal(everything),
+    // What another account left here goes when it is back, and a credential rotation resumes immediately.
+    onOwnerChange(everything),
+    // Explicitly recovered pre-upgrade pages/pictures go right away.
+    onLegacyAdopted(everything),
   ];
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("online", everything);

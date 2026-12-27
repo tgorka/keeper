@@ -50,6 +50,7 @@
   inset: 58px auto auto clamp(10px, 1.85%, 28px);
   z-index: 5;
   display: flex;
+  align-items: center;
   gap: 8px;
 }
 
@@ -59,9 +60,57 @@
   visibility: hidden;
 }
 
-@container (max-height: 699px) {
-  .journey-corner button + button {
+@container (max-height: 599px) {
+  .journey-corner button + button,
+  .journey-corner[data-wide] .journey-corner-word {
     display: none;
+  }
+
+  /* "Pen only" must answer a finger: it lies over the flags, as small as it can be. */
+  .journey-corner {
+    z-index: 7;
+  }
+
+  .journey-corner-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+.journey-corner-word {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  color: var(--journey-ink);
+  font-size: 12px;
+  max-width: min(46cqw, 320px);
+  white-space: nowrap;
+}
+
+.journey-corner-word > bdi {
+  /* The name gives way, what is said of it stays. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The word alone: in the corner of a phone; on an upright tablet between the flags of the far bank. */
+.journey-corner:not([data-wide]) {
+  pointer-events: none;
+}
+
+@container (min-width: 631px) {
+  .journey-corner:not([data-wide]) {
+    right: 0;
+    left: 0;
+    justify-content: center;
   }
 }
 
@@ -77,6 +126,16 @@
   background: color-mix(in srgb, var(--river-pill) 80%, transparent);
   color: var(--journey-ink);
   font-size: 13px;
+}
+
+.journey-corner button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--river-row-selected) 70%, var(--river-pill));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 45%, transparent);
+}
+
+.journey-corner button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .journey-topline > * {
@@ -154,6 +213,17 @@
 
 .journey-topline .journey-breadcrumb[data-folded] li:first-child {
   min-width: 50px;
+}
+
+/* A file is named on the stone and in the inspector too: its name is cut first, and the folder it is in last. */
+.journey-topline .journey-breadcrumb[data-tight][data-file] li:last-child {
+  flex-shrink: 10000;
+  min-width: 72px;
+}
+
+.journey-topline .journey-breadcrumb[data-tight][data-file] li:nth-last-child(2) {
+  flex-shrink: 1;
+  min-width: 48px;
 }
 
 .journey-topline .journey-breadcrumb :is(button, svg) {

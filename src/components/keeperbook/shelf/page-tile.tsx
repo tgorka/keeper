@@ -30,15 +30,18 @@ import type { PageEntry, Shelf } from "@/lib/keeperbook/shelf";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
 import type { PageTemplate } from "@/lib/keeperbook/types";
+import { mayDo, ofPage } from "@/lib/notes/one/note";
 import { cn } from "@/lib/utils";
 import { useThumbnail } from "./use-thumbnail";
-import { CONFLICT_COPY, PAGE_NOT_HERE, PAGE_STATES } from "./words";
+import { CONFLICT_COPY, PAGE_NOT_HERE, PAGE_OFFLINE, PAGE_STATES } from "./words";
 
 export interface PageTileProps {
   readonly shelf: Shelf;
   readonly page: PageEntry;
   readonly theme: PaperTheme;
   readonly draw: DrawThumbnail;
+  /** The drive's server is out of reach: what waits here is not on its way. */
+  readonly offline: boolean;
   /** The one tile of the grid that Tab reaches; arrows move on from it. */
   readonly tabStop: boolean;
   readonly onOpen: (page: PageEntry) => void;
@@ -164,6 +167,7 @@ export const PageTile = memo(function PageTile({
   page,
   theme,
   draw,
+  offline,
   tabStop,
   onOpen,
   onRename,
@@ -173,8 +177,9 @@ export const PageTile = memo(function PageTile({
   const longPress = useLongPress();
   /** Known once the page was read for its picture. */
   const [paper, setPaper] = useState<PageTemplate | null>(null);
-  const state = PAGE_STATES[page.state];
-  const writable = page.notebook?.writable !== false && page.state !== "read_only";
+  const isHereAlone = page.state === "unsaved" || page.state === "offline";
+  const state = offline && isHereAlone ? PAGE_OFFLINE : PAGE_STATES[page.state];
+  const writable = mayDo(ofPage(page)).has("rename");
   const place = [page.notebook?.name, paper === null ? undefined : TEMPLATES[paper].name]
     .filter((part) => part !== undefined)
     .join(" · ");

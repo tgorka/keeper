@@ -20,7 +20,8 @@ mod versions;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
@@ -35,13 +36,14 @@ use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
 use keeper_files_api::live_view::{PresentInput, SelectionInput};
 use keeper_files_api::memory::{InspectInput, ProposeInput as MemoryProposeInput, ReviewInput};
-use keeper_files_api::rows::Entry;
+use keeper_files_api::rows::{Entry, Kind};
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_graph_api::{EntryFile, EntryText, EntryTexts};
 use keeper_ports::{ReplicaError, Source};
+use keeper_private::{At, Door};
 use keeper_runtime_api::{
-    Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
-    SlotDecl, Write,
+    Bindings, CallContext, Caller, Contributions, Decide, ErrorCode, Manifest, Module, OpError,
+    Read, SlotDecl, Write,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -118,6 +120,89 @@ impl EntryTexts for Texts {
             .open(server, domain)
             .and_then(|files| entry_file(&files, entry));
         had.map_or_else(EntryFile::Unreadable, EntryFile::Here)
+    }
+}
+
+/// Reads the files of the domains the module holds for judging them alone: whole,
+/// and for nobody to see. What is on this device is read from its cache.
+struct ToJudge {
+    bindings: Arc<Vec<FilesBinding>>,
+    /// The domains opened last and when: one call asks for many texts.
+    open: Mutex<Vec<(DomainTarget, Instant, Arc<Files>)>>,
+}
+
+/// How long an opened domain is used for judging before it is opened anew.
+const OPEN_FOR: Duration = Duration::from_secs(5);
+
+impl ToJudge {
+    fn open(&self, at: At<'_>) -> Option<Arc<Files>> {
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        let target = DomainTarget {
+            server: at.server.to_owned(),
+            domain: at.domain.to_owned(),
+        };
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        open.retain(|(_, since, _)| since.elapsed() < OPEN_FOR);
+        if let Some((.., files)) = open.iter().find(|(of, ..)| *of == target) {
+            return Some(Arc::clone(files));
+        }
+        let files = (chosen(&self.bindings, &target).ok()?.open)().ok()?;
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        let files = Arc::new(files);
+        if files.transfer.is_some() {
+            open.push((target, Instant::now(), Arc::clone(&files)));
+        }
+        Some(files)
+    }
+}
+
+/// What the file `at` holds, when it is at most `most` bytes.
+fn small(at: &std::path::Path, most: u64) -> Option<Vec<u8>> {
+    let size = std::fs::metadata(at).ok()?.len();
+    (size <= most).then(|| std::fs::read(at).ok())?
+}
+
+impl keeper_private::Texts for ToJudge {
+    fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        let files = self.open(at)?;
+        files.read_here(at.entry, content, most)
+    }
+
+    fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        let files = self.open(at)?;
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        let entry = files.entry(at.entry).ok()??;
+        if keeper_private::deadline_over() {
+            return None;
+        }
+        let fetched = files.obtain_body(&entry, content, size, &mut |_| {}, &|content| {
+            files.now_theirs(content);
+        });
+        match fetched {
+            Ok(fetched) => small(&fetched.file, most),
+            Err(error) => {
+                tracing::debug!(
+                    code = %code_of(&error),
+                    "files: a text was not brought to be judged"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -234,6 +319,8 @@ pub struct FilesModule {
     /// block reads behind active uploads; enabled only for standalone one-shot
     /// `keeper-cli` invocations that close the replica immediately on return.
     flush_on_read: bool,
+    /// What stands between these drives and whoever is not the person.
+    door: Door,
 }
 
 impl FilesModule {
@@ -247,7 +334,32 @@ impl FilesModule {
             editing: false,
             text_access: None,
             flush_on_read: false,
+            door: Door::unread(),
         }
+    }
+
+    /// A door over the same domains, which keeps what each text said at `kept`.
+    #[must_use]
+    pub fn door(&self, kept: Option<&std::path::Path>) -> Door {
+        let bindings = Arc::clone(&self.bindings);
+        let open = Mutex::default();
+        Door::new(kept, Arc::new(ToJudge { bindings, open }))
+    }
+
+    /// What stands between the drives and whoever is not the person: the other
+    /// modules over the same domains share it.
+    #[must_use]
+    pub fn its_door(&self) -> &Door {
+        &self.door
+    }
+
+    /// The module with `door` between its drives and whoever is not the person.
+    /// Without one no text can be judged, and no file that can hold a tag is there
+    /// for them.
+    #[must_use]
+    pub fn behind(mut self, door: Door) -> Self {
+        self.door = door;
+        self
     }
 
     /// Flush queued puts synchronously on read verbs (still skipping
@@ -379,6 +491,7 @@ pub fn code_of(error: &FilesError) -> String {
         FilesError::Reentrant(_) => "reentrant".to_owned(),
         FilesError::Changed { .. } => "files.changed".to_owned(),
         FilesError::Exists(_) => "files.exists".to_owned(),
+        FilesError::NoFileList(_) => "no_file_list".to_owned(),
     }
 }
 
@@ -437,6 +550,7 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Declined(_)
         | FilesError::Labelled(_)
         | FilesError::Marked(_)
+        | FilesError::NoFileList(_)
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }
@@ -999,16 +1113,16 @@ pub fn call_read(
 }
 
 /// Synchronous-flush variant of [`call_read`] for one-shot standalone CLI
-/// processes ([`FilesModule::flush_on_read`]): flushes pending puts when the
-/// queue is non-empty (filtering log puts per D-94) and still skips
-/// `files.on_round()`.
+/// processes ([`FilesModule::flush_on_read`]): flushes pending puts and/or
+/// pending mark-cleanup obligations when either is present (filtering log puts
+/// per D-94) and still skips `files.on_round()`.
 fn call_read_flushing(
     files: &Files,
     verb: impl FnOnce(&Files) -> Result<Value, OpError>,
 ) -> Result<Value, OpError> {
-    let (flushed, flush_error) = match files.pending() {
-        Ok(pending) if pending.is_empty() => (Vec::new(), None),
-        Ok(pending) => {
+    let (flushed, flush_error) = match (files.pending(), files.has_mark_cleanups()) {
+        (Ok(pending), Ok(false)) if pending.is_empty() => (Vec::new(), None),
+        (Ok(pending), _) => {
             // A log that goes with them is told to nobody (D-94).
             let logs: HashSet<String> = pending
                 .into_iter()
@@ -1025,7 +1139,12 @@ fn call_read_flushing(
                 Err(e) => (Vec::new(), Some(failure_answer(&e))),
             }
         }
-        Err(e) => (Vec::new(), Some(failure_answer(&e))),
+        (Err(e), has_cleanups) => {
+            if !matches!(has_cleanups, Ok(false)) {
+                let _ = files.flush();
+            }
+            (Vec::new(), Some(failure_answer(&e)))
+        }
     };
     let at = json!(files.at());
     let mut answer = verb(files)?;
@@ -1048,12 +1167,189 @@ fn chosen<'a>(
         .ok_or_else(not_held)
 }
 
+/// Who a drive is opened for: the person, or anybody else, who reads it through
+/// the door. A change is made as the person's own: the dispatcher made it a
+/// proposal where it touches something private.
+#[derive(Clone)]
+struct For(Option<Door>);
+
+impl For {
+    fn reading(door: &Door, caller: &Caller) -> Self {
+        Self((!caller.is_local()).then(|| door.clone()))
+    }
+
+    /// `files`, read first where `asked` is about one of its folders or files that
+    /// nobody has read yet, and how many of the folder stay unread. Refuses with
+    /// the uniform `private` error when an explicitly requested historical
+    /// revision exists and is private or unreadable.
+    fn open(&self, files: Files, asked: &Asked) -> Result<(Files, Option<u32>), OpError> {
+        let Some(door) = &self.0 else {
+            return Ok((files, None));
+        };
+        let mut unread = None;
+        match asked {
+            Asked::Nothing => {}
+            Asked::Folder(at) => {
+                let folder = files
+                    .resolve(at)
+                    .ok()
+                    .filter(|entry| entry.kind == Kind::Dir);
+                let count = folder.and_then(|folder| {
+                    let server = &files.at().server;
+                    door.unread_in(server, &files.source, Some(&folder.id)).ok()
+                });
+                unread = count
+                    .filter(|count| *count > 0)
+                    .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+            }
+            Asked::Versions(pairs) => {
+                for (at, first) in pairs {
+                    admit_historical_revisions(&files, door, at, first)?;
+                }
+            }
+        }
+        Ok((files.behind(door), unread))
+    }
+}
+
+/// What a caller asks about that may have to be read before it can be told.
+enum Asked {
+    Nothing,
+    Folder(Target),
+    /// One or more `(target, requested_revisions)` pairs whose versions are
+    /// admitted independently.
+    Versions(Vec<(Target, Vec<String>)>),
+}
+
+/// Uniform `private` refusal for files/versions.
+fn private_refusal() -> OpError {
+    OpError::new(
+        ErrorCode::Refused,
+        keeper_private::CODE,
+        keeper_private::SENTENCE,
+    )
+}
+
+/// Judge a few versions of the file `at` (requested `first` revisions first),
+/// and refuse with the uniform `private` error if any explicitly requested
+/// revision in `first` exists in the file's history and is private or
+/// unreadable under any taggable filename its content held.
+fn admit_historical_revisions(
+    files: &Files,
+    door: &Door,
+    at: &Target,
+    first: &[String],
+) -> Result<(), OpError> {
+    let entry = match files.file_ever(at) {
+        Ok(entry) => entry,
+        Err(error) => {
+            tracing::debug!(code = %code_of(&error), "files: older versions were not read");
+            return Ok(());
+        }
+    };
+    let history = match files.versions_and_revisions(&entry, first) {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::debug!(code = %code_of(&error), "files: older versions were not read");
+            if !first.is_empty() {
+                return Err(op_error(&error));
+            }
+            return Ok(());
+        }
+    };
+    let domain_at = files.at();
+    // Judge explicitly requested revisions first (using the widest taggable
+    // size bound among the filenames each revision's content held).
+    for item in &history.matched {
+        let Some(size) = item.version.size else {
+            continue;
+        };
+        if let Some(name) = item
+            .names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| keeper_private::can_hold_a_tag(name))
+            .max_by_key(|name| keeper_private::max_bytes_for(name))
+        {
+            door.read_versions(
+                &domain_at.server,
+                &domain_at.domain,
+                &entry.id,
+                name,
+                &[(item.version.content_id.clone(), size)],
+            );
+        }
+    }
+    // For listings without explicit revisions, warm taggable versions using
+    // their own historical filenames.
+    if first.is_empty() {
+        let mut by_name: std::collections::BTreeMap<&str, Vec<(String, u64)>> =
+            std::collections::BTreeMap::new();
+        for (version, names) in &history.versions {
+            let Some(size) = version.size else {
+                continue;
+            };
+            if let Some(name) = names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| keeper_private::can_hold_a_tag(name))
+                .max_by_key(|name| keeper_private::max_bytes_for(name))
+            {
+                by_name
+                    .entry(name)
+                    .or_default()
+                    .push((version.content_id.clone(), size));
+            }
+        }
+        for (name, to_read) in by_name {
+            door.read_versions(
+                &domain_at.server,
+                &domain_at.domain,
+                &entry.id,
+                name,
+                &to_read,
+            );
+        }
+    }
+    for item in &history.matched {
+        let taggable_names: Vec<&str> = item
+            .names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| keeper_private::can_hold_a_tag(name))
+            .collect();
+        let blocked = if !taggable_names.is_empty() {
+            taggable_names.iter().any(|name| {
+                !door.is_content_open(name, &item.version.content_id, item.version.size)
+            })
+        } else {
+            door.is_content_known_private(&item.version.content_id)
+        };
+        if blocked {
+            return Err(private_refusal());
+        }
+    }
+    Ok(())
+}
+
+/// The versions `input`'s file has, those of `first` first; nothing where it names
+/// none.
+fn versions_asked(
+    (drive, entry, path): (Option<&String>, Option<&String>, Option<&String>),
+    first: impl IntoIterator<Item = String>,
+) -> Asked {
+    target(drive, entry, path).map_or(Asked::Nothing, |at| {
+        Asked::Versions(vec![(at, first.into_iter().collect())])
+    })
+}
+
 /// Open the asked domain and run `verb` on it, off the async workers: the
 /// replica's commands and the transfer block. No caller of an operation reads the
 /// devices' logs (D-94).
 async fn opened<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
+    whom: For,
     verb: F,
 ) -> Result<Value, OpError>
 where
@@ -1065,6 +1361,7 @@ where
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
+        let (files, _) = whom.open(files, &Asked::Nothing)?;
         verb(&files)
     })
     .await
@@ -1081,7 +1378,7 @@ async fn blocking<F>(
 where
     F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
 {
-    opened(bindings, target, move |files| {
+    opened(bindings, target, For(None), move |files| {
         if !run_round {
             // A read on a node must not flush puts left by a previous writer.
             let mut answer = verb(files)?;
@@ -1105,6 +1402,7 @@ async fn blocking_read<F>(
     target: DomainTarget,
     run_round: bool,
     flush_on_read: bool,
+    (whom, asked): (For, Asked),
     verb: F,
 ) -> Result<Value, OpError>
 where
@@ -1116,6 +1414,14 @@ where
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
+        let (files, unread) = whom.open(files, &asked)?;
+        let verb = move |files: &Files| {
+            let mut answer = verb(files)?;
+            if let Some(unread) = unread {
+                answer["unread"] = json!(unread);
+            }
+            Ok::<Value, OpError>(answer)
+        };
         if run_round && flush_on_read {
             return Ok::<_, OpError>((call_read_flushing(&files, verb)?, None));
         }
@@ -1132,7 +1438,7 @@ where
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             if let Err(error) = files.flush_if_idle() {
-                tracing::debug!(%error, "files: background queue flush after read did not finish");
+                tracing::debug!(code = %code_of(&error), "files: background queue flush after read did not finish");
             }
         });
     }
@@ -1255,14 +1561,29 @@ impl Module for FilesModule {
         /// [`call_read`] without triggering `on_round()`.
         macro_rules! bind_read {
             ($id:literal, $input:ty, $verb:path) => {{
+                bind_read!($id, $input, $verb, |_input| Asked::Nothing);
+            }};
+            ($id:literal, $input:ty, $verb:path, |$asks:ident| $asked:expr) => {{
                 let held = Arc::clone(&self.bindings);
-                bindings.read($id, move |_: CallContext<Read>, input: $input| {
+                let door = self.door.clone();
+                bindings.read($id, move |context: CallContext<Read>, input: $input| {
                     let held = Arc::clone(&held);
+                    let whom = For::reading(&door, context.caller());
                     async move {
                         let target = input.target.clone();
-                        blocking_read(&held, target, run_round, flush_on_read, move |files| {
-                            $verb(files, &input)
-                        })
+                        let asked = {
+                            let $asks = &input;
+                            $asked
+                        };
+                        let whom = (whom, asked);
+                        blocking_read(
+                            &held,
+                            target,
+                            run_round,
+                            flush_on_read,
+                            whom,
+                            move |files| $verb(files, &input),
+                        )
                         .await
                     }
                 });
@@ -1276,8 +1597,10 @@ impl Module for FilesModule {
             ($method:ident, $id:literal, $input:ty, $query:expr, $decode:expr $(, $caller:pat)?) => {{
                 let query = $query;
                 let held = Arc::clone(&self.bindings);
+                let door = self.door.clone();
                 bindings.$method($id, move |_context, raw| {
                     let held = Arc::clone(&held);
+                    let whom = For::reading(&door, _context.caller());
                     async move {
                         $(if !matches!(_context.caller(), $caller) {
                             return Err(context_unavailable());
@@ -1286,6 +1609,7 @@ impl Module for FilesModule {
                             let input: $input = $decode(raw)?;
                             let binding = chosen(&held, &input.target).ok()?;
                             let files = (binding.open)().ok()?;
+                            let (files, _) = whom.open(files, &Asked::Nothing).ok()?;
                             query(&files, &input)
                         })
                         .await
@@ -1350,26 +1674,46 @@ impl Module for FilesModule {
         );
         bind_context!("files.context_read", ContextReadInput, context_read);
         bind_context!("files.context_check", ContextCheckInput, context_check);
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.read(
             "files.drives",
-            move |_: CallContext<Read>, input: DrivesInput| {
+            move |context: CallContext<Read>, input: DrivesInput| {
                 let held = Arc::clone(&held);
+                let whom = (For::reading(&door, context.caller()), Asked::Nothing);
                 async move {
-                    blocking_read(&held, input.target, run_round, flush_on_read, drives).await
+                    blocking_read(&held, input.target, run_round, flush_on_read, whom, drives).await
                 }
             },
         );
-        bind_read!("files.ls", LsInput, ls);
-        bind_read!("files.get", GetInput, get);
+        bind_read!("files.ls", LsInput, ls, |input| {
+            let at = (
+                input.drive.as_ref(),
+                input.entry.as_ref(),
+                input.path.as_ref(),
+            );
+            target(at.0, at.1, at.2).map_or(Asked::Nothing, Asked::Folder)
+        });
+        bind_read!("files.get", GetInput, get, |input| {
+            let at = (
+                input.drive.as_ref(),
+                input.entry.as_ref(),
+                input.path.as_ref(),
+            );
+            match &input.revision {
+                Some(revision) => versions_asked(at, [revision.clone()]),
+                None => Asked::Nothing,
+            }
+        });
         // A page of a text sends nothing that waits and runs no round.
         let (held, text_access) = (Arc::clone(&self.bindings), self.text_access.clone());
+        let door = self.door.clone();
         bindings.read(
             "files.text",
-            move |_: CallContext<Read>, input: TextInput| {
+            move |context: CallContext<Read>, input: TextInput| {
                 let (held, text_access) = (Arc::clone(&held), text_access.clone());
+                let whom = For::reading(&door, context.caller());
                 async move {
-                    opened(&held, input.target.clone(), move |files| {
+                    opened(&held, input.target.clone(), whom, move |files| {
                         let access = text_access.map_or(TextAccess::Refused, |policy| {
                             policy(&files.at().server, &files.source)
                         });
@@ -1379,15 +1723,69 @@ impl Module for FilesModule {
                 }
             },
         );
-        bind_read!("files.history", HistoryInput, review::history);
-        bind_read!("files.versions", VersionsInput, versions::versions);
-        bind_read!("files.compare", CompareInput, versions::compare);
-        bind!(
-            write,
-            Write,
+        bind_read!("files.history", HistoryInput, review::history, |input| {
+            versions_asked((None, input.entity.as_ref(), None), [])
+        });
+        bind_read!(
+            "files.versions",
+            VersionsInput,
+            versions::versions,
+            |input| {
+                let at = (
+                    input.drive.as_ref(),
+                    input.entry.as_ref(),
+                    input.path.as_ref(),
+                );
+                versions_asked(at, [])
+            }
+        );
+        bind_read!("files.compare", CompareInput, versions::compare, |input| {
+            let at = (
+                input.drive.as_ref(),
+                input.entry.as_ref(),
+                input.path.as_ref(),
+            );
+            match &input.to_entry {
+                None => versions_asked(at, [input.from.clone(), input.to.clone()]),
+                Some(other) => {
+                    let mut pairs = Vec::new();
+                    if let Ok(from_at) = target(at.0, at.1, at.2) {
+                        pairs.push((from_at, vec![input.from.clone()]));
+                    }
+                    pairs.push((Target::Entry(other.clone()), vec![input.to.clone()]));
+                    Asked::Versions(pairs)
+                }
+            }
+        });
+        // A wire caller may not directly restore a private or unreadable
+        // historical revision of a currently open file.
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
+        bindings.write(
             "files.restore",
-            RestoreInput,
-            versions::restore
+            move |ctx: CallContext<Write>, input: RestoreInput| {
+                let (held, door) = (Arc::clone(&held), door.clone());
+                let wire = !ctx.caller().is_local();
+                async move {
+                    let dom = input.target.clone();
+                    blocking(&held, dom, run_round, move |files| {
+                        if wire {
+                            let at = target(
+                                input.drive.as_ref(),
+                                input.entry.as_ref(),
+                                input.path.as_ref(),
+                            )?;
+                            admit_historical_revisions(
+                                files,
+                                &door,
+                                &at,
+                                std::slice::from_ref(&input.revision),
+                            )?;
+                        }
+                        versions::restore(files, &input)
+                    })
+                    .await
+                }
+            },
         );
         bind!(write, Write, "files.copy", CopyInput, versions::copy);
         bind_read!(
@@ -1814,6 +2212,3906 @@ mod tests {
                 Gate::ProposeOnly(_) => "propose_only",
             };
             assert_eq!(said, case["expect"], "{}", case["id"]);
+        }
+    }
+
+    /// When the server revokes `files_drive` for a credential (so the local
+    /// replica receives no synced file rows), path and entry lookups say so
+    /// clearly rather than returning a misleading `not_found`.
+    #[test]
+    fn revoked_drive_rows_refuse_with_no_file_list() {
+        struct RevokedDrive {
+            inner: Arc<dyn keeper_ports::Replica>,
+            revoked: Vec<String>,
+        }
+        impl keeper_ports::Replica for RevokedDrive {
+            fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.query(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &keeper_ports::WindowBase,
+                units: &[String],
+            ) -> Result<keeper_ports::Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(
+                &self,
+                base: &keeper_ports::WindowBase,
+                units: &[String],
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(
+                &self,
+                base: &keeper_ports::WindowBase,
+            ) -> Result<keeper_ports::WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<keeper_ports::BlobBody>,
+                ops: Vec<keeper_ports::RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(
+                &self,
+                table: &str,
+            ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(
+                &self,
+                base: &keeper_ports::WindowBase,
+            ) -> Result<Vec<String>, ReplicaError> {
+                if base.variable == crate::DRIVE_VARIABLE {
+                    return Ok(self.revoked.clone());
+                }
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<keeper_ports::RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now();
+            }
+            fn state(&self) -> keeper_ports::ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        tables.put(
+            "files_head",
+            json!({"id": "mine", "domain": "mine", "seq": "1",
+                "drives": [{"name": "notes", "root_id": "01J0000000000000000000ROOT"}]}),
+        );
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: Arc::new(RevokedDrive {
+                inner: tables,
+                revoked: vec!["mine/notes".to_owned()],
+            }),
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let state = tempfile::tempdir().expect("state");
+        let files = Files::new(
+            "https://hq.example",
+            source,
+            None,
+            &crate::Layout::under(state.path()),
+        )
+        .expect("files");
+        let target = DomainTarget {
+            server: "https://hq.example".to_owned(),
+            domain: "mine".to_owned(),
+        };
+        for err in [
+            ls(
+                &files,
+                &LsInput {
+                    target: target.clone(),
+                    drive: Some("notes".to_owned()),
+                    entry: None,
+                    path: Some(String::new()),
+                    files_writes: None,
+                    after: None,
+                    limit: None,
+                },
+            )
+            .expect_err("ls revoked"),
+            get(
+                &files,
+                &GetInput {
+                    target: target.clone(),
+                    drive: Some("notes".to_owned()),
+                    entry: None,
+                    path: Some("open.md".to_owned()),
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("get path revoked"),
+            get(
+                &files,
+                &GetInput {
+                    target: target.clone(),
+                    drive: None,
+                    entry: Some("01J0000000000000000000FILE".to_owned()),
+                    path: None,
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("get entry revoked"),
+        ] {
+            assert_eq!(err.code, ErrorCode::Refused, "{err}");
+            assert_eq!(err.reason, "no_file_list", "{err}");
+            assert!(err.detail.contains("file list"), "{err}");
+            assert!(err.detail.contains("local socket"), "{err}");
+        }
+
+        // Case (a): single revoked drive alongside a synced drive.
+        // Case (b): ungranted direct drive with no revoked_units row yet.
+        for revoked_units in [vec!["mine/notes".to_owned()], Vec::new()] {
+            let mixed_tables = Arc::new(keeper_testkit::tables::Tables::new());
+            *mixed_tables.granted.lock().expect("granted") = vec!["mine/shared".to_owned()];
+            mixed_tables.put(
+                "files_head",
+                json!({"id": "mine", "domain": "mine", "seq": "2",
+                "drives": [
+                    {"name": "notes", "root_id": "01J000000000000000000NROOT"},
+                    {"name": "shared", "root_id": "01J000000000000000000SROOT"}
+                ]}),
+            );
+            mixed_tables.put(
+                "files_entries",
+                json!({"id": "01J000000000000000000SROOT", "parent_id": "01J000000000000000000SROOT",
+                    "name": "shared", "name_fold": "shared", "domain": "mine",
+                    "drive_key": "mine/shared", "kind": "dir", "lifecycle": "live",
+                    "revision": "1", "updated_seq": "1", "mode": "normal", "mtime_ms": 1}),
+            );
+            let mixed_source = Source {
+                database: "mine".to_owned(),
+                replica: Arc::new(RevokedDrive {
+                    inner: mixed_tables,
+                    revoked: revoked_units,
+                }),
+                actor: "ana".to_owned(),
+                client: "cli".to_owned(),
+            };
+            let mixed_state = tempfile::tempdir().expect("state");
+            let mixed = Files::new(
+                "https://hq.example",
+                mixed_source,
+                None,
+                &crate::Layout::under(mixed_state.path()),
+            )
+            .expect("files");
+            // Missing file list on `notes` returns `no_file_list`, even though `shared` is synced.
+            let notes_err = get(
+                &mixed,
+                &GetInput {
+                    target: target.clone(),
+                    drive: Some("notes".to_owned()),
+                    entry: None,
+                    path: Some("open.md".to_owned()),
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("notes missing file list");
+            assert_eq!(notes_err.code, ErrorCode::Refused, "{notes_err}");
+            assert_eq!(notes_err.reason, "no_file_list", "{notes_err}");
+
+            // Entry lookup when a drive lacks its file list returns `no_file_list`.
+            let entry_err = get(
+                &mixed,
+                &GetInput {
+                    target: target.clone(),
+                    drive: None,
+                    entry: Some("01J0000000000000000000FILE".to_owned()),
+                    path: None,
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("entry missing file list");
+            assert_eq!(entry_err.code, ErrorCode::Refused, "{entry_err}");
+            assert_eq!(entry_err.reason, "no_file_list", "{entry_err}");
+
+            // Ordinary missing path inside the synced `shared` drive still returns `not_found`.
+            let missing_err = get(
+                &mixed,
+                &GetInput {
+                    target: target.clone(),
+                    drive: Some("shared".to_owned()),
+                    entry: None,
+                    path: Some("absent.md".to_owned()),
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("absent in synced drive");
+            assert_eq!(missing_err.code, ErrorCode::NotFound, "{missing_err}");
+            assert_eq!(missing_err.reason, "not_found", "{missing_err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn private_historical_revision_refused_for_get_compare_and_restore() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let priv_bytes = b"Secret #private\n";
+        let unread_bytes = b"Unread revision\n";
+        let open_bytes = b"Open now\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (priv_cid, unread_cid, open_cid) =
+            (cid(priv_bytes), cid(unread_bytes), cid(open_bytes));
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+        let entry_id =
+            server.create_file("ana", &root, "note.md", &priv_cid, priv_bytes.len() as u64);
+        server.replace_file("ana", &entry_id, &unread_cid, unread_bytes.len() as u64);
+        server.replace_file("ana", &entry_id, &open_cid, open_bytes.len() as u64);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        // Cache priv and open bodies locally; leave unread_bytes uncached/unreadable.
+        files.stage_bytes(priv_bytes).expect("priv staged");
+        files.stage_bytes(open_bytes).expect("open staged");
+
+        let at = Target::Entry(entry_id.clone());
+        let entry = files.file_ever(&at).expect("entry");
+        let versions = files.versions_of(&entry).expect("versions");
+        let rev_of = |content: &str| {
+            versions
+                .iter()
+                .find(|v| v.content_id == content)
+                .expect("revision")
+                .revision
+                .clone()
+        };
+        let (priv_rev, unread_rev, open_rev) =
+            (rev_of(&priv_cid), rev_of(&unread_cid), rev_of(&open_cid));
+
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door.clone());
+
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_runtime, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+
+        // Wire `files.get --revision`, `files.compare`, and `files.restore` all
+        // refuse private and unreadable historical revisions with the uniform
+        // `private` refusal without echoing the revision id or mutating the file.
+        for rev in [&priv_rev, &unread_rev] {
+            for (op, input) in [
+                (
+                    "files.get",
+                    json!({"target": target_json, "entry": entry_id, "revision": rev}),
+                ),
+                (
+                    "files.compare",
+                    json!({"target": target_json, "entry": entry_id, "from": rev, "to": open_rev}),
+                ),
+                (
+                    "files.restore",
+                    json!({"target": target_json, "entry": entry_id, "revision": rev, "over": open_rev}),
+                ),
+            ] {
+                let err = local.relayed(wire, op, input).await.expect_err(op);
+                assert_eq!(err.code, ErrorCode::Refused, "{op} {rev}: {err}");
+                assert_eq!(err.reason, keeper_private::CODE, "{op} {rev}: {err}");
+                assert_eq!(err.detail, keeper_private::SENTENCE, "{op} {rev}: {err}");
+                assert!(!err.detail.contains(rev), "{op} echoed revision id");
+            }
+        }
+        // Restoring a private or unread revision never modified the server's file.
+        assert_eq!(
+            server
+                .entry(&entry_id)
+                .expect("entry")
+                .content_id
+                .as_deref(),
+            Some(open_cid.as_str())
+        );
+
+        // Open historical revision is admitted; nonexistent revision yields NotFound.
+        admit_historical_revisions(&files, &door, &at, std::slice::from_ref(&open_rev))
+            .expect("open rev admitted");
+        let missing = local
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_id, "revision": "99999"}),
+            )
+            .await
+            .expect_err("missing rev not found");
+        assert_eq!(missing.code, ErrorCode::NotFound, "{missing}");
+    }
+
+    #[tokio::test]
+    async fn historical_moves_mode_changes_and_cross_entry_compare_enforce_private_rule() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_files_api::caller::Caller as FilesCaller;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let bin_bytes: &[u8] = &[0xff, 0x00, 0xfe, 0x01];
+        let priv_bytes: &[u8] = b"Moved secret #private\n";
+        let open_bin_bytes: &[u8] = b"\x89PNG\r\n\x1a\nopen";
+        let b_priv_bytes: &[u8] = b"Second entry #private\n";
+        let b_open_bytes: &[u8] = b"Second entry open now\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (bin_cid, priv_cid, open_bin_cid, b_priv_cid, b_open_cid) = (
+            cid(bin_bytes),
+            cid(priv_bytes),
+            cid(open_bin_bytes),
+            cid(b_priv_bytes),
+            cid(b_open_bytes),
+        );
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        // Entry A: pure binary rev 1 (`a.bin`, control) -> private text rev 2
+        // (`a.bin`) -> move to `a.md` (rev 3) -> mode change (rev 4) -> move
+        // back to `a.bin` (rev 5) -> open binary rev 6 (`a.bin`).
+        let entry_a = server.create_file("ana", &root, "a.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file("ana", &entry_a, &priv_cid, priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_a, &root, "a.md");
+        let rev_after_move_to_md = server.entry(&entry_a).expect("entry_a").revision;
+        server
+            .apply(
+                &FilesCaller::Person {
+                    actor_id: "ana".to_owned(),
+                    role: Role::Editor,
+                    domain_person: true,
+                },
+                "ana.1",
+                "files.put",
+                json!({
+                    "version": 1,
+                    "request_id": ulid::Ulid::new().to_string(),
+                    "context_id": null,
+                    "payload": {
+                        "operation": {
+                            "op": "replace",
+                            "id": entry_a,
+                            "expected_revision": rev_after_move_to_md,
+                            "content_id": priv_cid,
+                            "size": priv_bytes.len() as u64,
+                            "mode": "executable"
+                        }
+                    }
+                }),
+            )
+            .expect("mode change");
+        server.move_entry("ana", &entry_a, &root, "a.bin");
+        server.replace_file("ana", &entry_a, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Entry B: private historical rev 1 (`b.md`) -> open rev 2 (`b.md`).
+        let entry_b =
+            server.create_file("ana", &root, "b.md", &b_priv_cid, b_priv_bytes.len() as u64);
+        server.replace_file("ana", &entry_b, &b_open_cid, b_open_bytes.len() as u64);
+
+        // Collect every revision of entry_a and entry_b in chronological order.
+        let revisions_of = |id: &str| -> Vec<String> {
+            server
+                .events()
+                .into_iter()
+                .flat_map(|(_, ops)| ops)
+                .filter(|op| op.entity_id == id)
+                .filter_map(|op| op.after_revision)
+                .collect()
+        };
+        let a_revs = revisions_of(&entry_a);
+        assert_eq!(
+            a_revs.len(),
+            6,
+            "expected 6 revisions for entry_a: {a_revs:?}"
+        );
+        let (a_bin_rev, a_priv_create, a_md_rev, a_mode_rev, a_back_bin_rev, a_open_rev) = (
+            &a_revs[0], &a_revs[1], &a_revs[2], &a_revs[3], &a_revs[4], &a_revs[5],
+        );
+        let b_revs = revisions_of(&entry_b);
+        assert_eq!(
+            b_revs.len(),
+            2,
+            "expected 2 revisions for entry_b: {b_revs:?}"
+        );
+        let (b_priv_rev, b_open_rev) = (&b_revs[0], &b_revs[1]);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [
+            bin_bytes,
+            priv_bytes,
+            open_bin_bytes,
+            b_priv_bytes,
+            b_open_bytes,
+        ] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+
+        // Fresh runtime with an empty judgement cache for every check so no
+        // prior cache hit masks missing historical filename recovery.
+        let build_runtime = |db_name: &str| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            let module = module.behind(door);
+            let info = AppInfo {
+                version: "test".to_owned(),
+                build: "test".to_owned(),
+                snapshot_digest: String::new(),
+                module_digests: BTreeMap::new(),
+                domains: Vec::new(),
+                reserved_actions: Vec::new(),
+            };
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>])
+                .expect("runtime")
+                .1
+        };
+
+        // Finding 3: every revision holding `priv_bytes` (before move, after
+        // move to `a.md`, after mode change, and after move back to `a.bin`)
+        // is refused across `files.get`, `files.compare`, and `files.restore`
+        // even with an initially empty `private.db`.
+        for (idx, rev) in [a_back_bin_rev, a_mode_rev, a_md_rev, a_priv_create]
+            .into_iter()
+            .enumerate()
+        {
+            for (op_idx, (op, input)) in [
+                (
+                    "files.get",
+                    json!({"target": target_json, "entry": entry_a, "revision": rev}),
+                ),
+                (
+                    "files.compare",
+                    json!({"target": target_json, "entry": entry_a, "from": rev, "to": a_open_rev}),
+                ),
+                (
+                    "files.restore",
+                    json!({"target": target_json, "entry": entry_a, "revision": rev, "over": a_open_rev}),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let local = build_runtime(&format!("empty-{idx}-{op_idx}.db"));
+                let err = local.relayed(wire, op, input).await.expect_err(op);
+                assert_eq!(err.code, ErrorCode::Refused, "{op} rev={rev}: {err}");
+                assert_eq!(
+                    err.reason,
+                    keeper_private::CODE,
+                    "{op} rev={rev}: {err}"
+                );
+                assert_eq!(
+                    err.detail,
+                    keeper_private::SENTENCE,
+                    "{op} rev={rev}: {err}"
+                );
+                assert!(!err.detail.contains(rev), "{op} echoed revision id");
+            }
+        }
+        // Restore never mutated entry_a.
+        assert_eq!(
+            server
+                .entry(&entry_a)
+                .expect("entry_a")
+                .content_id
+                .as_deref(),
+            Some(open_bin_cid.as_str())
+        );
+
+        // Control: pure-binary rev 1 never held a taggable filename, so it
+        // stays open even though a later revision of the same entry was `a.md`.
+        let local = build_runtime("control-bin.db");
+        local
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_a, "revision": a_bin_rev}),
+            )
+            .await
+            .expect("unrelated pure-binary revision must stay open");
+
+        // Finding 4: cross-entry `files.compare` admits `to_entry`/`to`
+        // independently and returns uniform `REFUSED` (`private`) without
+        // echoing `to` when `to_entry` names a private historical revision.
+        let local = build_runtime("cross-entry.db");
+        let err = local
+            .relayed(
+                wire,
+                "files.compare",
+                json!({
+                    "target": target_json,
+                    "entry": entry_a,
+                    "to_entry": entry_b,
+                    "from": a_open_rev,
+                    "to": b_priv_rev,
+                }),
+            )
+            .await
+            .expect_err("cross-entry private historical revision");
+        assert_eq!(err.code, ErrorCode::Refused, "{err}");
+        assert_eq!(err.reason, keeper_private::CODE, "{err}");
+        assert_eq!(err.detail, keeper_private::SENTENCE, "{err}");
+        assert!(!err.detail.contains(b_priv_rev), "echoed to revision id");
+
+        // Control: cross-entry compare against entry_b's open revision succeeds.
+        local
+            .relayed(
+                wire,
+                "files.compare",
+                json!({
+                    "target": target_json,
+                    "entry": entry_a,
+                    "to_entry": entry_b,
+                    "from": a_open_rev,
+                    "to": b_open_rev,
+                }),
+            )
+            .await
+            .expect("cross-entry open revision admitted");
+    }
+
+    #[tokio::test]
+    async fn unfiltered_and_filtered_history_and_versions_hide_private_moved_and_recording_revisions(
+    ) {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_files_api::caller::Caller as FilesCaller;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let bin_bytes: &[u8] = &[0xff, 0x00, 0xfe, 0x01];
+        let text_priv_bytes: &[u8] = b"Moved secret #private\n";
+        let rec_priv_bytes: &[u8] = br#"{"meta":{"tags":["private"]}}"#;
+        let open_bin_bytes: &[u8] = b"\x89PNG\r\n\x1a\nopen";
+        let b_priv_bytes: &[u8] = b"Second entry #private\n";
+        let b_open_bytes: &[u8] = b"Second entry open now\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (bin_cid, text_priv_cid, rec_priv_cid, open_bin_cid, b_priv_cid, b_open_cid) = (
+            cid(bin_bytes),
+            cid(text_priv_bytes),
+            cid(rec_priv_bytes),
+            cid(open_bin_bytes),
+            cid(b_priv_bytes),
+            cid(b_open_bytes),
+        );
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        let mode_change = |entry_id: &str, content_id: &str, size: u64| {
+            let rev = server.entry(entry_id).expect("entry").revision;
+            server
+                .apply(
+                    &FilesCaller::Person {
+                        actor_id: "ana".to_owned(),
+                        role: Role::Editor,
+                        domain_person: true,
+                    },
+                    "ana.1",
+                    "files.put",
+                    json!({
+                        "version": 1,
+                        "request_id": ulid::Ulid::new().to_string(),
+                        "context_id": null,
+                        "payload": {
+                            "operation": {
+                                "op": "replace",
+                                "id": entry_id,
+                                "expected_revision": rev,
+                                "content_id": content_id,
+                                "size": size,
+                                "mode": "executable"
+                            }
+                        }
+                    }),
+                )
+                .expect("mode change");
+        };
+
+        // Entry A: a.bin (pure binary) -> text_priv -> move a.md -> mode -> move a.bin -> open_bin.
+        let entry_a = server.create_file("ana", &root, "a.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file(
+            "ana",
+            &entry_a,
+            &text_priv_cid,
+            text_priv_bytes.len() as u64,
+        );
+        server.move_entry("ana", &entry_a, &root, "a.md");
+        mode_change(&entry_a, &text_priv_cid, text_priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_a, &root, "a.bin");
+        server.replace_file("ana", &entry_a, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Entry R: r.bin (pure binary) -> rec_priv (nested private tag, plain-text open) ->
+        // move manifest.json -> mode -> move r.bin -> open_bin.
+        let entry_r = server.create_file("ana", &root, "r.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file("ana", &entry_r, &rec_priv_cid, rec_priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_r, &root, "manifest.json");
+        mode_change(&entry_r, &rec_priv_cid, rec_priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_r, &root, "r.bin");
+        server.replace_file("ana", &entry_r, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Entry B: b.md private rev 1 -> open rev 2.
+        let entry_b =
+            server.create_file("ana", &root, "b.md", &b_priv_cid, b_priv_bytes.len() as u64);
+        server.replace_file("ana", &entry_b, &b_open_cid, b_open_bytes.len() as u64);
+
+        let revisions_of = |id: &str| -> Vec<String> {
+            server
+                .events()
+                .into_iter()
+                .flat_map(|(_, ops)| ops)
+                .filter(|op| op.entity_id == id)
+                .filter_map(|op| op.after_revision)
+                .collect()
+        };
+        let a_revs = revisions_of(&entry_a);
+        let r_revs = revisions_of(&entry_r);
+        let b_revs = revisions_of(&entry_b);
+        assert_eq!(a_revs.len(), 6);
+        assert_eq!(r_revs.len(), 6);
+        assert_eq!(b_revs.len(), 2);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [
+            bin_bytes,
+            text_priv_bytes,
+            rec_priv_bytes,
+            open_bin_bytes,
+            b_priv_bytes,
+            b_open_bytes,
+        ] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+
+        let build_runtime = |db_name: &str| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            let module = module.behind(door);
+            let info = AppInfo {
+                version: "test".to_owned(),
+                build: "test".to_owned(),
+                snapshot_digest: String::new(),
+                module_digests: BTreeMap::new(),
+                domains: Vec::new(),
+                reserved_actions: Vec::new(),
+            };
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>])
+                .expect("runtime")
+                .1
+        };
+        let final_check = |db_name: &str, val: Value| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            door.without(server_url, &source, val)
+                .expect("answer")
+                .expect("open")
+        };
+
+        // Fresh empty caches on every call: unfiltered, paginated, filtered, and versions.
+        let all_hist = final_check(
+            "all.db",
+            build_runtime("all.db")
+                .relayed(wire, "files.history", json!({"target": target_json}))
+                .await
+                .expect("unfiltered history"),
+        );
+        // Paginated unfiltered history (`limit: 2` forces per-entity history walk).
+        let paged_rt = build_runtime("paged.db");
+        let mut paged_events = Vec::new();
+        let mut after = "0".to_owned();
+        for _ in 0..20 {
+            let page = final_check(
+                "paged.db",
+                paged_rt
+                    .relayed(
+                        wire,
+                        "files.history",
+                        json!({"target": target_json, "after": after, "limit": 2}),
+                    )
+                    .await
+                    .expect("paged history"),
+            );
+            if let Some(items) = page["events"].as_array() {
+                paged_events.extend(items.iter().cloned());
+            }
+            let scanned = page["scanned_through"].as_str().unwrap_or(&after);
+            if scanned == after {
+                break;
+            }
+            after = scanned.to_owned();
+        }
+        let paged_all = Value::Array(paged_events);
+
+        let a_hist = final_check(
+            "a-hist.db",
+            build_runtime("a-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_a}),
+                )
+                .await
+                .expect("entry_a history"),
+        );
+        let r_hist = final_check(
+            "r-hist.db",
+            build_runtime("r-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_r}),
+                )
+                .await
+                .expect("entry_r history"),
+        );
+        let a_versions = final_check(
+            "a-ver.db",
+            build_runtime("a-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_a}),
+                )
+                .await
+                .expect("entry_a versions"),
+        );
+        let r_versions = final_check(
+            "r-ver.db",
+            build_runtime("r-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_r}),
+                )
+                .await
+                .expect("entry_r versions"),
+        );
+
+        fn ops_of<'a>(val: &'a Value, entity_id: &str) -> Vec<(Option<&'a str>, Option<&'a str>)> {
+            let events = val
+                .get("events")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array());
+            events
+                .into_iter()
+                .flatten()
+                .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+                .filter(|op| op["entity_id"].as_str() == Some(entity_id))
+                .map(|op| {
+                    (
+                        op["before_revision"].as_str(),
+                        op["after_revision"].as_str(),
+                    )
+                })
+                .collect()
+        }
+
+        for (label, val, cid) in [
+            ("all_hist (a)", &all_hist, &text_priv_cid),
+            ("all_hist (r)", &all_hist, &rec_priv_cid),
+            ("all_hist (b)", &all_hist, &b_priv_cid),
+            ("paged_hist (a)", &paged_all, &text_priv_cid),
+            ("paged_hist (r)", &paged_all, &rec_priv_cid),
+            ("paged_hist (b)", &paged_all, &b_priv_cid),
+            ("a_hist", &a_hist, &text_priv_cid),
+            ("r_hist", &r_hist, &rec_priv_cid),
+            ("a_versions", &a_versions, &text_priv_cid),
+            ("r_versions", &r_versions, &rec_priv_cid),
+        ] {
+            let text = val.to_string();
+            assert!(
+                !text.contains(cid),
+                "{label} must not contain private content_id {cid}: {text}"
+            );
+        }
+
+        // Exact op revision checks: private revisions (2..=5 for a/r, 1 for b)
+        // never appear in before_revision or after_revision; open revisions remain.
+        let expected_a_ops = vec![
+            (None, Some(a_revs[0].as_str())),
+            (None, Some(a_revs[5].as_str())),
+        ];
+        let expected_r_ops = vec![
+            (None, Some(r_revs[0].as_str())),
+            (None, Some(r_revs[5].as_str())),
+        ];
+        let expected_b_ops = vec![(None, Some(b_revs[1].as_str()))];
+        assert_eq!(ops_of(&all_hist, &entry_a), expected_a_ops, "all_hist a");
+        assert_eq!(ops_of(&all_hist, &entry_r), expected_r_ops, "all_hist r");
+        assert_eq!(ops_of(&all_hist, &entry_b), expected_b_ops, "all_hist b");
+        assert_eq!(ops_of(&paged_all, &entry_a), expected_a_ops, "paged a");
+        assert_eq!(ops_of(&paged_all, &entry_r), expected_r_ops, "paged r");
+        assert_eq!(ops_of(&paged_all, &entry_b), expected_b_ops, "paged b");
+        assert_eq!(ops_of(&a_hist, &entry_a), expected_a_ops, "a_hist");
+        assert_eq!(ops_of(&r_hist, &entry_r), expected_r_ops, "r_hist");
+
+        // Open pure-binary revisions remain visible in versions.
+        for (label, val, expected_revs) in [
+            ("a_versions", &a_versions, vec![&a_revs[5], &a_revs[0]]),
+            ("r_versions", &r_versions, vec![&r_revs[5], &r_revs[0]]),
+        ] {
+            let revs: Vec<&str> = val["versions"]
+                .as_array()
+                .expect("versions array")
+                .iter()
+                .filter_map(|v| v["revision"].as_str())
+                .collect();
+            assert_eq!(revs, expected_revs, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_panel_historical_revisions_respect_panel_role_in_get_versions_and_history() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let open_panel_v1: &[u8] =
+            br##"{"format":1,"panel_id":"p1","tags":["work"],"body":"#private"}"##;
+        let open_panel_v2: &[u8] = br##"{"format":1,"panel_id":"p1","tags":["work"]}"##;
+        let priv_panel_v1: &[u8] = br##"{"format":1,"panel_id":"p2","tags":["private"]}"##;
+        let priv_panel_v2: &[u8] = br##"{"format":1,"panel_id":"p2","tags":["work"]}"##;
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (x_v1_cid, x_v2_cid, y_v1_cid, y_v2_cid) = (
+            cid(open_panel_v1),
+            cid(open_panel_v2),
+            cid(priv_panel_v1),
+            cid(priv_panel_v2),
+        );
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        let entry_x = server.create_file(
+            "ana",
+            &root,
+            "x.panel.json",
+            &x_v1_cid,
+            open_panel_v1.len() as u64,
+        );
+        server.replace_file("ana", &entry_x, &x_v2_cid, open_panel_v2.len() as u64);
+
+        let entry_y = server.create_file(
+            "ana",
+            &root,
+            "y.panel.json",
+            &y_v1_cid,
+            priv_panel_v1.len() as u64,
+        );
+        server.replace_file("ana", &entry_y, &y_v2_cid, priv_panel_v2.len() as u64);
+
+        let revisions_of = |id: &str| -> Vec<String> {
+            server
+                .events()
+                .into_iter()
+                .flat_map(|(_, ops)| ops)
+                .filter(|op| op.entity_id == id)
+                .filter_map(|op| op.after_revision)
+                .collect()
+        };
+        let x_revs = revisions_of(&entry_x);
+        let y_revs = revisions_of(&entry_y);
+        assert_eq!(x_revs.len(), 2);
+        assert_eq!(y_revs.len(), 2);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [open_panel_v1, open_panel_v2, priv_panel_v1, priv_panel_v2] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+        let build_runtime = |db_name: &str| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            let module = module.behind(door);
+            let info = AppInfo {
+                version: "test".to_owned(),
+                build: "test".to_owned(),
+                snapshot_digest: String::new(),
+                module_digests: BTreeMap::new(),
+                domains: Vec::new(),
+                reserved_actions: Vec::new(),
+            };
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>])
+                .expect("runtime")
+                .1
+        };
+        let final_check = |db_name: &str, val: Value| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            door.without(server_url, &source, val)
+                .expect("answer")
+                .expect("open")
+        };
+
+        // Open saved panel whose state body contains `#private`: rev 1 stays
+        // readable under `files.get --revision`, `files.versions`, and `files.history`.
+        let got = build_runtime("x-get.db")
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_x, "revision": x_revs[0]}),
+            )
+            .await
+            .expect("open saved panel revision must remain accessible");
+        let _ = final_check("x-get.db", got);
+
+        let x_versions = final_check(
+            "x-ver.db",
+            build_runtime("x-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_x}),
+                )
+                .await
+                .expect("x versions"),
+        );
+        let listed_x: Vec<&str> = x_versions["versions"]
+            .as_array()
+            .expect("versions")
+            .iter()
+            .filter_map(|v| v["revision"].as_str())
+            .collect();
+        assert_eq!(listed_x, vec![x_revs[1].as_str(), x_revs[0].as_str()]);
+
+        fn hist_ops<'a>(
+            val: &'a Value,
+            entity_id: &str,
+        ) -> Vec<(Option<&'a str>, Option<&'a str>)> {
+            val["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+                .filter(|op| op["entity_id"].as_str() == Some(entity_id))
+                .map(|op| {
+                    (
+                        op["before_revision"].as_str(),
+                        op["after_revision"].as_str(),
+                    )
+                })
+                .collect()
+        }
+
+        let x_hist = final_check(
+            "x-hist.db",
+            build_runtime("x-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_x}),
+                )
+                .await
+                .expect("x history"),
+        );
+        assert_eq!(
+            hist_ops(&x_hist, &entry_x),
+            vec![
+                (None, Some(x_revs[0].as_str())),
+                (Some(x_revs[0].as_str()), Some(x_revs[1].as_str())),
+            ]
+        );
+
+        // Private saved panel (`tags: ["private"]` at top level): rev 1 is
+        // refused with uniform `REFUSED` (`private`) and hidden from versions/history.
+        let err = build_runtime("y-get.db")
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_y, "revision": y_revs[0]}),
+            )
+            .await
+            .expect_err("private saved panel revision must be refused");
+        assert_eq!(err.code, ErrorCode::Refused, "{err}");
+        assert_eq!(err.reason, keeper_private::CODE, "{err}");
+        assert_eq!(err.detail, keeper_private::SENTENCE, "{err}");
+        assert!(!err.detail.contains(&y_revs[0]));
+
+        let y_versions = final_check(
+            "y-ver.db",
+            build_runtime("y-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_y}),
+                )
+                .await
+                .expect("y versions"),
+        );
+        let listed_y: Vec<&str> = y_versions["versions"]
+            .as_array()
+            .expect("versions")
+            .iter()
+            .filter_map(|v| v["revision"].as_str())
+            .collect();
+        assert_eq!(listed_y, vec![y_revs[1].as_str()]);
+        assert!(!y_versions.to_string().contains(&y_v1_cid));
+
+        let y_hist = final_check(
+            "y-hist.db",
+            build_runtime("y-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_y}),
+                )
+                .await
+                .expect("y history"),
+        );
+        assert!(!y_hist.to_string().contains(&y_v1_cid));
+        assert_eq!(
+            hist_ops(&y_hist, &entry_y),
+            vec![(None, Some(y_revs[1].as_str()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn lagging_replica_does_not_reuse_stale_binary_history_cache() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let bin_bytes: &[u8] = &[0xff, 0x00, 0xfe, 0x01];
+        let priv_bytes: &[u8] = b"Hidden after server rename #private\n";
+        let open_bin_bytes: &[u8] = b"\x89PNG\r\n\x1a\nopen";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (bin_cid, priv_cid, open_bin_cid) =
+            (cid(bin_bytes), cid(priv_bytes), cid(open_bin_bytes));
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        // Phase 1: entry_a is binary (`a.bin`) at rev 1 (`bin_cid`) and rev 2 (`priv_cid`).
+        let entry_a = server.create_file("ana", &root, "a.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file("ana", &entry_a, &priv_cid, priv_bytes.len() as u64);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [bin_bytes, priv_bytes, open_bin_bytes] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files.clone()),
+        }]);
+        let door = module.door(Some(&state.path().join("lag.db")));
+        let module = module.behind(door);
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_, runtime) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        // Warm the history cache while entry_a has only ever been `a.bin`.
+        let initial = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "entity": entry_a}),
+            )
+            .await
+            .expect("initial history");
+        assert!(
+            initial.to_string().contains(&priv_cid),
+            "before rename, binary entry has no taggable name"
+        );
+
+        // Phase 2: advance SERVER history (rename to `a.md`, rename back to
+        // `a.bin`, replace with open binary) WITHOUT pulling the local replica.
+        server.move_entry("ana", &entry_a, &root, "a.md");
+        server.move_entry("ana", &entry_a, &root, "a.bin");
+        server.replace_file("ana", &entry_a, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Confirm local replica deliberately lags at rev 2 (`a.bin`).
+        let local_entry = files.entry(&entry_a).expect("local").expect("present");
+        assert_eq!(local_entry.name, "a.bin");
+        assert_eq!(local_entry.revision, "2");
+
+        // Query an earlier page (`after: "0", limit: 2`) on the SAME warm runtime.
+        let earlier = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "entity": entry_a, "after": "0", "limit": 2}),
+            )
+            .await
+            .expect("earlier page");
+        assert!(
+            !earlier.to_string().contains(&priv_cid),
+            "stale binary-only cache must refresh against server head and hide rev 2: {earlier}"
+        );
+        let earlier_revs: Vec<&str> = earlier["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+            .filter_map(|op| op["after_revision"].as_str())
+            .collect();
+        assert_eq!(earlier_revs, vec!["1"]);
+
+        // Full history query also omits private revisions 2..=4 and keeps 1 and 5.
+        let full = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "entity": entry_a}),
+            )
+            .await
+            .expect("full history");
+        assert!(!full.to_string().contains(&priv_cid));
+        let full_revs: Vec<(Option<&str>, Option<&str>)> = full["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+            .map(|op| {
+                (
+                    op["before_revision"].as_str(),
+                    op["after_revision"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(full_revs, vec![(None, Some("1")), (None, Some("5"))]);
+    }
+
+    #[tokio::test]
+    async fn change_set_history_advances_past_private_shortened_first_page() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_files_api::caller::Caller as FilesCaller;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let priv_bytes: &[u8] = b"Secret filler #private\n";
+        let open_a: &[u8] = b"Open filler alpha\n";
+        let open_b: &[u8] = b"Open filler beta\n";
+        let cs_bytes: &[u8] = b"Change set target on page two\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (priv_cid, open_a_cid, open_b_cid, cs_cid) =
+            (cid(priv_bytes), cid(open_a), cid(open_b), cid(cs_bytes));
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        // Emit 5 private events + 96 open filler events (> LIMIT_MAX = 100) so
+        // page 1 (`seq 1..=100`) is shortened below 100 after private filtering.
+        let secret = server.create_file(
+            "ana",
+            &root,
+            "secret.md",
+            &priv_cid,
+            priv_bytes.len() as u64,
+        );
+        for _ in 0..4 {
+            server.replace_file("ana", &secret, &priv_cid, priv_bytes.len() as u64);
+        }
+        let filler =
+            server.create_file("ana", &root, "filler.md", &open_a_cid, open_a.len() as u64);
+        for i in 0..95 {
+            let (c, len) = if i % 2 == 0 {
+                (&open_b_cid, open_b.len() as u64)
+            } else {
+                (&open_a_cid, open_a.len() as u64)
+            };
+            server.replace_file("ana", &filler, c, len);
+        }
+
+        // Emit the target open event with `change_set_id` past seq 100 (page 2).
+        let cs_id = "01K0000000000000000000CS99";
+        let target_id = ulid::Ulid::new().to_string();
+        server
+            .apply(
+                &FilesCaller::Person {
+                    actor_id: "ana".to_owned(),
+                    role: Role::Editor,
+                    domain_person: true,
+                },
+                "ana.1",
+                "files.put",
+                json!({
+                    "version": 1,
+                    "request_id": ulid::Ulid::new().to_string(),
+                    "context_id": null,
+                    "payload": {
+                        "change_set_id": cs_id,
+                        "operation": {
+                            "op": "create",
+                            "id": target_id,
+                            "parent_id": root,
+                            "name": "target.md",
+                            "kind": "file",
+                            "content_id": cs_cid,
+                            "size": cs_bytes.len() as u64
+                        }
+                    }
+                }),
+            )
+            .expect("create change-set target on page 2");
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [priv_bytes, open_a, open_b, cs_bytes] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files.clone()),
+        }]);
+        let door = module.door(Some(&state.path().join("cs.db")));
+        let module = module.behind(door);
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_, runtime) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        // Confirm first raw-filtered page is indeed shortened below LIMIT_MAX (100).
+        let page1 = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "after": "0", "limit": 100}),
+            )
+            .await
+            .expect("page 1");
+        assert!(
+            page1["events"].as_array().expect("events").len() < 100,
+            "page 1 must be shortened by private filtering"
+        );
+        assert_eq!(page1["scanned_through"].as_str(), Some("100"));
+
+        // `files.history` with `change_set` calls `change_set_history`, which
+        // must keep paging past the shortened first page and find the page-2 event.
+        let cs_page = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "change_set": cs_id}),
+            )
+            .await
+            .expect("change set history");
+        let events = cs_page["events"].as_array().expect("events");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected page-2 change_set event: {cs_page}"
+        );
+        assert_eq!(events[0]["event"]["change_set_id"].as_str(), Some(cs_id));
+        assert!(!cs_page.to_string().contains(&priv_cid));
+    }
+
+    #[test]
+    fn cross_drive_carried_move_histories_remain_visible_through_private_door() {
+        use keeper_files_api::rules::{evaluate, history, Manifest, Server};
+        use keeper_ports::Source;
+        use keeper_private::{At, Door, Texts};
+        use keeper_testkit::tables::Tables;
+        use sha2::{Digest as _, Sha256};
+
+        struct EmptyTexts;
+        impl Texts for EmptyTexts {
+            fn here(&self, _: At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
+                None
+            }
+            fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let ulid_of = |tag: &str| {
+            let tag = tag.to_ascii_uppercase().replace(['I', 'L', 'O', 'U'], "0");
+            format!("01J{}{tag}", "0".repeat(23 - tag.len()))
+        };
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let old = cid(b"old");
+        let new = cid(b"new");
+        let domain = "mine";
+        let actor: keeper_files_api::caller::Caller = serde_json::from_value(json!({
+            "kind": "person",
+            "role": "owner",
+            "actor_id": "person:ana"
+        }))
+        .expect("actor");
+
+        for scenario in [
+            "create-carry",
+            "carry",
+            "carry-rename",
+            "rename-carry",
+            "carry-back",
+            "double-carry",
+            "replace",
+            "rename",
+            "carry-replace",
+            "replace-carry",
+        ] {
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.extend([old.clone(), new.clone()]);
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+
+            let create = json!({
+                "op": "create", "kind": "file", "id": ulid_of("child"),
+                "parent_id": ulid_of("sub"), "name": "old.bin", "content_id": old, "size": 3
+            });
+            let carry = json!({
+                "op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("dest"),
+                "name": "sub", "expected_revision": "1"
+            });
+            let replace = json!({
+                "op": "replace", "id": ulid_of("child"), "expected_revision": "1",
+                "content_id": new, "size": 3
+            });
+            let rename = json!({
+                "op": "move", "id": ulid_of("child"), "parent_id": ulid_of("sub"),
+                "name": "new.bin", "expected_revision": "1"
+            });
+            let mut first = json!([
+                {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                {"op": "create", "kind": "dir", "id": ulid_of("dest"), "name": "dest"},
+                {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"},
+                {"op": "create", "kind": "dir", "id": ulid_of("outer"), "parent_id": ulid_of("dest"), "name": "outer"}
+            ]);
+            if scenario != "create-carry" {
+                first.as_array_mut().expect("arr").push(create.clone());
+            }
+            run(&mut m, "1", first);
+            let ops = match scenario {
+                "create-carry" => json!([create, carry]),
+                "carry-replace" => json!([carry, replace]),
+                "replace-carry" => json!([replace, carry]),
+                "carry" => json!([carry]),
+                "rename" => json!([rename]),
+                "replace" => json!([replace]),
+                "carry-rename" => json!([carry, rename]),
+                "rename-carry" => json!([rename, carry]),
+                "carry-back" => json!([
+                    carry,
+                    {"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                        "name": "new.bin", "expected_revision": "1"}
+                ]),
+                "double-carry" => json!([
+                    {"op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("outer"),
+                        "name": "sub", "expected_revision": "1"},
+                    {"op": "move", "id": ulid_of("outer"), "parent_id": ulid_of("root"),
+                        "name": "outer", "expected_revision": "1"}
+                ]),
+                _ => unreachable!(),
+            };
+            run(&mut m, "2", ops);
+
+            let params = json!({
+                "version": 1,
+                "after": "0",
+                "limit": 50,
+                "filter": {"entity_id": ulid_of("child")}
+            });
+            let page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let tables = Arc::new(Tables::new());
+            *tables.remote.lock().expect("remote") =
+                vec![page.as_object().expect("page object").clone()];
+            let door = Door::new(None, Arc::new(EmptyTexts));
+            let source = Source {
+                database: domain.to_owned(),
+                replica: tables,
+                actor: "ana".to_owned(),
+                client: "device".to_owned(),
+            };
+            let lesser = door.source("https://hq.example", &source);
+            let shown = lesser
+                .replica
+                .remote_query("files.history", params)
+                .expect("filtered history");
+            assert_eq!(
+                shown[0]["events"], page["events"],
+                "valid cross-drive scenario `{scenario}` must remain visible"
+            );
+        }
+
+        // Verify strict Decision 15 fields, known-dir lifecycle replay, and review envelope checks.
+        let filter_page = |page: Value, params: Value, put_root_dir: bool| -> Value {
+            let tables = Arc::new(Tables::new());
+            if put_root_dir {
+                tables.put(
+                    "files_entries",
+                    json!({"id": ulid_of("root"), "parent_id": ulid_of("root"), "name": "notes",
+                        "kind": "dir", "domain": domain, "drive_key": "mine/notes", "lifecycle": "live"}),
+                );
+            }
+            *tables.remote.lock().expect("remote") =
+                vec![page.as_object().expect("page object").clone()];
+            let door = Door::new(None, Arc::new(EmptyTexts));
+            let source = Source {
+                database: domain.to_owned(),
+                replica: tables,
+                actor: "ana".to_owned(),
+                client: "device".to_owned(),
+            };
+            let lesser = door.source("https://hq.example", &source);
+            lesser
+                .replica
+                .remote_query("files.history", params)
+                .expect("filtered")
+                .first()
+                .and_then(|r| r.get("events"))
+                .cloned()
+                .unwrap_or_else(|| json!([]))
+        };
+
+        // Missing create fields & one-sided optional fields on move/replace must fail validation.
+        for (scenario, idx, key) in [
+            ("rename", 0_usize, "media_type"),
+            ("rename", 0, "mtime_ms"),
+            ("rename", 1, "media_type"),
+            ("rename", 1, "drive_key"),
+            ("replace", 1, "mode"),
+        ] {
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.extend([old.clone(), new.clone()]);
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                        "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            let op2 = if scenario == "rename" {
+                json!([{"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                    "name": "new.bin", "expected_revision": "1"}])
+            } else {
+                json!([{"op": "replace", "id": ulid_of("child"), "expected_revision": "1",
+                    "content_id": new, "size": 3}])
+            };
+            run(&mut m, "2", op2);
+            let params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let mut page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let av = &mut page["events"][idx]["ops"][0]["after_value"];
+            if idx == 0 {
+                av.as_object_mut().expect("obj").remove(key);
+            } else {
+                av[key] = json!(match key {
+                    "mode" => "executable",
+                    "drive_key" => "mine/other",
+                    _ => "text/plain",
+                });
+            }
+            assert_eq!(
+                filter_page(page, params, false),
+                json!([]),
+                "malformed decision-15 field `{scenario}[{idx}].{key}` must be rejected"
+            );
+        }
+
+        // Known live directory followed immediately by `restore` must fail lifecycle replay.
+        let event_header = |ev_id: &str, seq: &str, descriptor: &str, op_count: u32| -> Value {
+            json!({
+                "id": ev_id, "domain": domain, "seq": seq, "page_key": "mine/2025-11",
+                "descriptor": descriptor, "request_id": ev_id, "request_digest": "1".repeat(64),
+                "actor_id": "person:ana", "client_id": "device", "origin_class": "human",
+                "origin_actor": null, "origin_chain": null, "context_id": null,
+                "approval_id": null, "approval_basis": {"basis": "direct"},
+                "proposal_id": null, "change_set_id": null, "job_id": null,
+                "job_ordinal": null, "job_attempt_id": null, "reverses_event_id": null,
+                "event_time_ms": null, "recorded_at_ms": 1_795_478_400_000_i64,
+                "op_count": op_count, "delta_digest": "2".repeat(64)
+            })
+        };
+        let dir_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("root")}});
+        let dir_page = json!({
+            "events": [
+                {
+                    "event": event_header(&ulid_of("ev1"), "1", "files.change", 1),
+                    "ops": [{
+                        "id": format!("{}/0", ulid_of("ev1")), "domain": domain,
+                        "event_id": ulid_of("ev1"), "ordinal": 0, "page_key": "mine/2025-11",
+                        "entity_type": "entry", "entity_id": ulid_of("root"), "operation": "create",
+                        "before_revision": null, "after_revision": "1", "before_value": null,
+                        "before_content_id": null, "after_content_id": null,
+                        "after_value": {
+                            "kind": "dir", "drive_key": "mine/notes", "parent_id": ulid_of("root"),
+                            "name": "notes", "name_fold": "notes", "content_id": null,
+                            "size": null, "media_type": null, "mtime_ms": null,
+                            "mode": "normal", "lifecycle": "live"
+                        }
+                    }]
+                },
+                {
+                    "event": event_header(&ulid_of("ev2"), "2", "files.change", 1),
+                    "ops": [{
+                        "id": format!("{}/0", ulid_of("ev2")), "domain": domain,
+                        "event_id": ulid_of("ev2"), "ordinal": 0, "page_key": "mine/2025-11",
+                        "entity_type": "entry", "entity_id": ulid_of("root"), "operation": "restore",
+                        "before_revision": "1", "after_revision": "2",
+                        "before_value": {"lifecycle": "deleted"}, "after_value": {"lifecycle": "live"},
+                        "before_content_id": null, "after_content_id": null
+                    }]
+                }
+            ],
+            "scanned_through": "2"
+        });
+        assert_eq!(
+            filter_page(dir_page, dir_params, true),
+            json!([]),
+            "restore of live known directory must fail lifecycle replay"
+        );
+
+        // Missing envelope fields or u32-overflow ordinal on review ops must be dropped.
+        let mut ack_ev = event_header(&ulid_of("ev8"), "8", "files.acknowledge", 1);
+        ack_ev["actor_id"] = json!("person:reviewer");
+        let base_review = json!({
+            "events": [{
+                "event": ack_ev,
+                "ops": [{
+                    "id": format!("{}/0", ulid_of("ev8")), "domain": domain,
+                    "event_id": ulid_of("ev8"), "ordinal": 0, "page_key": "mine/2025-11",
+                    "entity_type": "review", "entity_id": ulid_of("rev1"), "operation": "create",
+                    "before_revision": null, "after_revision": "1", "before_value": null,
+                    "before_content_id": null, "after_content_id": null,
+                    "after_value": {
+                        "target_event_id": ulid_of("ev1"),
+                        "kind": "acknowledgement",
+                        "reviewer_actor": "person:reviewer"
+                    }
+                }]
+            }],
+            "scanned_through": "8"
+        });
+        let rev_params = json!({"version": 1, "after": "0", "limit": 50});
+        assert_eq!(
+            filter_page(base_review.clone(), rev_params.clone(), false)
+                .as_array()
+                .expect("events")
+                .len(),
+            1
+        );
+        for key in [
+            "id", "domain", "event_id", "page_key", "ordinal", "overflow",
+        ] {
+            let mut mutated = base_review.clone();
+            let op = mutated["events"][0]["ops"][0].as_object_mut().expect("op");
+            if key == "overflow" {
+                op.insert("ordinal".to_owned(), json!(4_294_967_296_u64));
+            } else {
+                op.remove(key);
+            }
+            assert_eq!(
+                filter_page(mutated, rev_params.clone(), false),
+                json!([]),
+                "review missing/overflowing `{key}` must be dropped"
+            );
+        }
+
+        // Duplicate ordinal/id or conflicting final drive keys on nested carries must fail closed.
+        {
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.insert(old.clone());
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("dest"), "name": "dest"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("outer"), "parent_id": ulid_of("dest"), "name": "outer"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("sub"), "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            run(
+                &mut m,
+                "2",
+                json!([
+                    {"op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("outer"), "name": "sub", "expected_revision": "1"},
+                    {"op": "move", "id": ulid_of("outer"), "parent_id": ulid_of("root"), "name": "outer", "expected_revision": "1"}
+                ]),
+            );
+            let params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let mut dupe = page.clone();
+            dupe["events"][1]["ops"][1] = dupe["events"][1]["ops"][0].clone();
+            let mut divergent = page;
+            divergent["events"][1]["ops"][1]["after_value"]["drive_key"] = json!("mine/dest");
+            assert_eq!(filter_page(dupe, params.clone(), false), json!([]));
+            assert_eq!(filter_page(divergent, params, false), json!([]));
+        }
+
+        // Entry-kind invariants: file move to null media_type, dir move changing media_type,
+        // and executable dir create must all be rejected.
+        {
+            let file_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.insert(old.clone());
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                        "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            run(
+                &mut m,
+                "2",
+                json!([{"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                    "name": "new.bin", "expected_revision": "1"}]),
+            );
+            let mut null_mt =
+                serde_json::to_value(history(&m, &actor, &file_params).expect("history"))
+                    .expect("json");
+            null_mt["events"][1]["ops"][0]["before_value"]["media_type"] =
+                json!("application/octet-stream");
+            null_mt["events"][1]["ops"][0]["after_value"]["media_type"] = Value::Null;
+            assert_eq!(filter_page(null_mt, file_params, false), json!([]));
+
+            let sub_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("sub")}});
+            let dir_base = json!({
+                "events": [
+                    {
+                        "event": event_header(&ulid_of("ev1"), "1", "files.change", 1),
+                        "ops": [{
+                            "id": format!("{}/0", ulid_of("ev1")), "domain": domain,
+                            "event_id": ulid_of("ev1"), "ordinal": 0, "page_key": "mine/2025-11",
+                            "entity_type": "entry", "entity_id": ulid_of("sub"), "operation": "create",
+                            "before_revision": null, "after_revision": "1", "before_value": null,
+                            "before_content_id": null, "after_content_id": null,
+                            "after_value": {
+                                "kind": "dir", "drive_key": "mine/notes", "parent_id": ulid_of("root"),
+                                "name": "sub", "name_fold": "sub", "content_id": null,
+                                "size": null, "media_type": null, "mtime_ms": null,
+                                "mode": "normal", "lifecycle": "live"
+                            }
+                        }]
+                    },
+                    {
+                        "event": event_header(&ulid_of("ev2"), "2", "files.change", 1),
+                        "ops": [{
+                            "id": format!("{}/0", ulid_of("ev2")), "domain": domain,
+                            "event_id": ulid_of("ev2"), "ordinal": 0, "page_key": "mine/2025-11",
+                            "entity_type": "entry", "entity_id": ulid_of("sub"), "operation": "move",
+                            "before_revision": "1", "after_revision": "2",
+                            "before_content_id": null, "after_content_id": null,
+                            "before_value": {"parent_id": ulid_of("root"), "name": "sub", "name_fold": "sub"},
+                            "after_value": {"parent_id": ulid_of("root"), "name": "sub2", "name_fold": "sub2"}
+                        }]
+                    }
+                ],
+                "scanned_through": "2"
+            });
+            assert_eq!(
+                filter_page(dir_base.clone(), sub_params.clone(), false),
+                dir_base["events"]
+            );
+            let mut exec_dir = dir_base.clone();
+            exec_dir["events"][0]["ops"][0]["after_value"]["mode"] = json!("executable");
+            assert_eq!(filter_page(exec_dir, sub_params.clone(), false), json!([]));
+            let mut mt_dir = dir_base;
+            mt_dir["events"][1]["ops"][0]["before_value"]["media_type"] = json!("text/plain");
+            mt_dir["events"][1]["ops"][0]["after_value"]["media_type"] = json!("image/png");
+            assert_eq!(filter_page(mt_dir, sub_params, false), json!([]));
+        }
+
+        // Round-13 invariants: review event framing, ordinal < op_count, and explicit
+        // rename-carry drive_key consistency.
+        {
+            // Review event with wrong parent event_id, duplicate ordinal, or descending ordinals.
+            let mut wrong_ev = base_review.clone();
+            wrong_ev["events"][0]["event"]["id"] = json!(ulid_of("other"));
+            let mut dupe_ord = base_review.clone();
+            let op0 = dupe_ord["events"][0]["ops"][0].clone();
+            dupe_ord["events"][0]["ops"]
+                .as_array_mut()
+                .expect("ops")
+                .push(op0);
+            dupe_ord["events"][0]["event"]["op_count"] = json!(2);
+            let mut desc_ord = dupe_ord.clone();
+            desc_ord["events"][0]["ops"][0]["ordinal"] = json!(1);
+            desc_ord["events"][0]["ops"][0]["id"] = json!(format!("{}/1", ulid_of("ev8")));
+            for bad in [wrong_ev, dupe_ord, desc_ord] {
+                assert_eq!(filter_page(bad, rev_params.clone(), false), json!([]));
+            }
+
+            // Ordinal == op_count (out of zero-based range) and explicit rename-carry drive errors.
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.insert(old.clone());
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("dest"), "name": "dest"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("sub"), "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            run(
+                &mut m,
+                "2",
+                json!([
+                    {"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("sub"), "name": "new.bin", "expected_revision": "1"},
+                    {"op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("dest"), "name": "sub", "expected_revision": "1"}
+                ]),
+            );
+            let params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let mut wrong_before = page.clone();
+            wrong_before["events"][1]["ops"][0]["before_value"]["drive_key"] = json!("mine/other");
+            let mut missing_dk = page.clone();
+            for v in ["before_value", "after_value"] {
+                missing_dk["events"][1]["ops"][0][v]
+                    .as_object_mut()
+                    .expect("obj")
+                    .remove("drive_key");
+            }
+            let mut wrong_after = page.clone();
+            wrong_after["events"][1]["ops"][0]["after_value"]["drive_key"] = json!("mine/other");
+            let mut wrong_carried = page.clone();
+            wrong_carried["events"][1]["ops"][1]["before_value"]["drive_key"] = json!("mine/other");
+            let mut oob_ord = page;
+            let op_count = oob_ord["events"][1]["event"]["op_count"]
+                .as_u64()
+                .expect("op_count");
+            oob_ord["events"][1]["ops"][1]["ordinal"] = json!(op_count);
+            oob_ord["events"][1]["ops"][1]["id"] = json!(format!("{}/{op_count}", ulid_of("ev2")));
+            for bad in [
+                wrong_before,
+                missing_dk,
+                wrong_after,
+                wrong_carried,
+                oob_ord,
+            ] {
+                assert_eq!(filter_page(bad, params.clone(), false), json!([]));
+            }
+        }
+
+        // Round-14 invariants: required/bounded `op_count`, same-parent & earlier-carry
+        // drive checks, underfilled unfiltered events, and renumbered ordinals after
+        // stripping private ops.
+        {
+            let run_writer = |kind: &str, entity: Option<&str>| -> (Value, Value, String) {
+                let mut m = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m.roles.insert(
+                    "person:ana".into(),
+                    serde_json::from_value(json!("owner")).expect("role"),
+                );
+                let body = if kind == "private" {
+                    "a #private\n"
+                } else {
+                    "old"
+                };
+                let body_cid = cid(body.as_bytes());
+                m.objects.insert(body_cid.clone());
+                let exec = |m: &mut Manifest, n: &str, desc: &str, payload: Value| {
+                    let srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("r14ev{n}")),
+                        "review_id": ulid_of("r14revA"),
+                        "review_ids": [ulid_of("r14revB")],
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        m,
+                        &actor,
+                        desc,
+                        &json!({"version": 1, "request_id": ulid_of(&format!("r14req{n}")), "payload": payload}),
+                        &srv,
+                    )
+                    .expect("evaluate");
+                };
+                exec(
+                    &mut m,
+                    "1",
+                    "files.change",
+                    json!({"operations": [
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14root"), "name": "notes"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14dest"), "name": "dest"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14third"), "name": "third"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14sub"), "parent_id": ulid_of("r14root"), "name": "sub"},
+                        {"op": "create", "kind": "file", "id": ulid_of("r14child"), "parent_id": ulid_of("r14sub"),
+                         "name": if kind == "private" { "child.md" } else { "old.bin" },
+                         "content_id": body_cid, "size": body.len()}
+                    ]}),
+                );
+                let carry = json!({"op": "move", "id": ulid_of("r14sub"), "parent_id": ulid_of("r14dest"), "name": "sub", "expected_revision": "1"});
+                let mv = |parent: &str| {
+                    json!({"op": "move", "id": ulid_of("r14child"), "parent_id": ulid_of(parent),
+                           "name": if kind == "private" { "new.md" } else { "new.bin" }, "expected_revision": "1"})
+                };
+                let ops = match kind {
+                    "carry-third" => json!([carry, mv("r14third")]),
+                    "carry-rename" => json!([carry, mv("r14sub")]),
+                    _ => json!([mv("r14sub")]),
+                };
+                exec(&mut m, "2", "files.change", json!({"operations": ops}));
+                if kind == "ack" {
+                    let targets = ["r14ev1", "r14ev2"].map(|e| {
+                        json!({"target_event_id": ulid_of(e), "target_delta_digest": m.events[&ulid_of(e)].0.delta_digest})
+                    });
+                    exec(
+                        &mut m,
+                        "3",
+                        "files.acknowledge",
+                        json!({"targets": targets}),
+                    );
+                } else if kind == "reverse" || kind == "private" {
+                    exec(
+                        &mut m,
+                        "3",
+                        "files.reverse",
+                        json!({"event_id": ulid_of("r14ev2")}),
+                    );
+                }
+                let mut params = json!({"version": 1, "after": "0", "limit": 50});
+                if let Some(e) = entity {
+                    params["filter"] = json!({"entity_id": ulid_of(e)});
+                }
+                (
+                    serde_json::to_value(history(&m, &actor, &params).expect("history"))
+                        .expect("json"),
+                    params,
+                    body_cid,
+                )
+            };
+
+            // 1. Valid controls pass verbatim.
+            for kind in ["rename", "carry-third", "carry-rename", "ack", "reverse"] {
+                let (page, params, _) = run_writer(kind, None);
+                assert_eq!(
+                    filter_page(page.clone(), params, false),
+                    page["events"],
+                    "control {kind}"
+                );
+            }
+
+            // 2. Missing, null, or over-bound `op_count` rejected for both entry & review events.
+            for review in [false, true] {
+                let (base, params, _) = if review {
+                    run_writer("ack", Some("r14revB"))
+                } else {
+                    run_writer("carry-third", Some("r14child"))
+                };
+                let idx = usize::from(!review);
+                for mode in ["missing", "null", "over128", "inflated"] {
+                    let mut bad = base.clone();
+                    let ev = &mut bad["events"][idx];
+                    match mode {
+                        "missing" => {
+                            ev["event"].as_object_mut().expect("ev").remove("op_count");
+                        }
+                        "null" => ev["event"]["op_count"] = Value::Null,
+                        "over128" => {
+                            ev["event"]["op_count"] = json!(129);
+                            ev["ops"][0]["ordinal"] = json!(128);
+                            ev["ops"][0]["id"] = json!(format!(
+                                "{}/128",
+                                ev["ops"][0]["event_id"].as_str().expect("id")
+                            ));
+                        }
+                        _ => {
+                            ev["event"]["op_count"] = json!(u32::MAX);
+                            ev["ops"][0]["ordinal"] = json!(u32::MAX - 1);
+                            ev["ops"][0]["id"] = json!(format!(
+                                "{}/{}",
+                                ev["ops"][0]["event_id"].as_str().expect("id"),
+                                u32::MAX - 1
+                            ));
+                        }
+                    }
+                    assert_eq!(
+                        filter_page(bad, params.clone(), false),
+                        json!([]),
+                        "op_count {review} {mode}"
+                    );
+                }
+            }
+
+            // 3. Earlier carry + impossible explicit before_drive_key (`carry-third`, `carry-rename`).
+            for kind in ["carry-third", "carry-rename"] {
+                let (mut bad, params, _) = run_writer(kind, Some("r14child"));
+                let ops = bad["events"][1]["ops"].as_array_mut().expect("ops");
+                ops[1]["before_value"]["drive_key"] = ops[0]["before_value"]["drive_key"].clone();
+                ops[1]["after_value"]["drive_key"] = ops[0]["after_value"]["drive_key"].clone();
+                assert_eq!(
+                    filter_page(bad, params, false),
+                    json!([]),
+                    "earlier carry {kind}"
+                );
+            }
+
+            // 4. Same-parent rename with fabricated drive_key rejected.
+            {
+                let (mut bad, params, _) = run_writer("rename", Some("r14child"));
+                let op = &mut bad["events"][1]["ops"][0];
+                op["before_value"]["drive_key"] = json!("mine/notes");
+                op["after_value"]["drive_key"] = json!("mine/dest");
+                assert_eq!(filter_page(bad, params, false), json!([]));
+            }
+
+            // 5. Underfilled unfiltered events (`ops.len() < op_count`) dropped for ack & reverse.
+            for kind in ["ack", "reverse"] {
+                let (mut bad, params, _) = run_writer(kind, None);
+                bad["events"][2]["ops"]
+                    .as_array_mut()
+                    .expect("ops")
+                    .remove(0);
+                let shown = filter_page(bad, params, false);
+                assert!(
+                    !shown
+                        .as_array()
+                        .expect("events")
+                        .iter()
+                        .any(|e| e["event"]["seq"] == "3"),
+                    "underfilled {kind} must drop seq 3: {shown}"
+                );
+            }
+
+            // 6. Stripping a private op from `files.reverse` renumbers kept ops (`ordinal < op_count`,
+            // matching `id = "<ev>/<ordinal>"`, and valid under `check_event`).
+            {
+                let (page, params, priv_cid) = run_writer("private", None);
+                let tables = Arc::new(Tables::new());
+                for row in [
+                    json!({"id": ulid_of("r14root"), "domain": domain, "drive_key": "mine/notes",
+                           "parent_id": ulid_of("r14root"), "kind": "dir", "name": "notes", "lifecycle": "live"}),
+                    json!({"id": ulid_of("r14sub"), "domain": domain, "drive_key": "mine/notes",
+                           "parent_id": ulid_of("r14root"), "kind": "dir", "name": "sub", "lifecycle": "live"}),
+                    json!({"id": ulid_of("r14child"), "domain": domain, "drive_key": "mine/notes",
+                           "parent_id": ulid_of("r14sub"), "kind": "file", "name": "child.md",
+                           "content_id": priv_cid, "size": 11, "lifecycle": "live"}),
+                ] {
+                    tables.put("files_entries", row);
+                }
+                *tables.remote.lock().expect("remote") =
+                    vec![page.as_object().expect("obj").clone()];
+                let door = Door::new(None, Arc::new(EmptyTexts));
+                let lesser = door.source(
+                    "https://example.invalid",
+                    &Source {
+                        database: domain.to_owned(),
+                        replica: tables,
+                        actor: "ana".to_owned(),
+                        client: "device".to_owned(),
+                    },
+                );
+                let rows = lesser
+                    .replica
+                    .remote_query("files.history", params)
+                    .expect("filtered private reverse");
+                let ev3 = rows[0]["events"]
+                    .as_array()
+                    .expect("events")
+                    .iter()
+                    .find(|e| e["event"]["seq"] == "3")
+                    .expect("seq 3 review survives");
+                assert_eq!(ev3["event"]["op_count"], json!(1));
+                assert_eq!(ev3["ops"].as_array().expect("ops").len(), 1);
+                assert_eq!(ev3["ops"][0]["entity_type"], json!("review"));
+                assert_eq!(ev3["ops"][0]["ordinal"], json!(0));
+                assert_eq!(
+                    ev3["ops"][0]["id"],
+                    json!(format!("{}/0", ulid_of("r14ev3")))
+                );
+                assert!(
+                    keeper_files_api::rules::check_event(&ev3["event"], &ev3["ops"]).is_ok(),
+                    "filtered reversal event must stay valid under check_event: {ev3}"
+                );
+            }
+
+            // Round-15 invariants: full reversal validation (129-op control, reserved review
+            // slot, target/kind/descriptor checks), impossible rename-then-carry round trip,
+            // and closed `rows::Event` header checks on review-only events.
+            {
+                // 1. Reversal header & slot invariants (all 10 descriptor/target/position modes).
+                for mode in [
+                    "null-target",
+                    "absent-target",
+                    "other-target",
+                    "missing-descriptor",
+                    "numeric-descriptor",
+                    "nonreverse",
+                    "bad-target",
+                    "wrong-kind",
+                    "wrong-position",
+                    "no-review",
+                ] {
+                    let (mut bad, params, _) = run_writer("reverse", None);
+                    let e = &mut bad["events"][2];
+                    match mode {
+                        "null-target" => e["event"]["reverses_event_id"] = Value::Null,
+                        "absent-target" => {
+                            e["event"]
+                                .as_object_mut()
+                                .expect("ev")
+                                .remove("reverses_event_id");
+                        }
+                        "other-target" => {
+                            e["event"]["reverses_event_id"] = json!(ulid_of("r14ev1"))
+                        }
+                        "missing-descriptor" => {
+                            e["event"].as_object_mut().expect("ev").remove("descriptor");
+                        }
+                        "numeric-descriptor" => e["event"]["descriptor"] = json!(42),
+                        "nonreverse" => e["event"]["descriptor"] = json!("files.change"),
+                        "bad-target" => e["event"]["reverses_event_id"] = json!("oops"),
+                        "wrong-kind" => {
+                            e["ops"][1]["after_value"]["kind"] = json!("acknowledgement");
+                        }
+                        "wrong-position" => {
+                            let ops = e["ops"].as_array_mut().expect("ops");
+                            ops.reverse();
+                            ops[0]["ordinal"] = json!(0);
+                            ops[0]["id"] = json!(format!("{}/0", ulid_of("r14ev3")));
+                            ops[1]["ordinal"] = json!(1);
+                            ops[1]["id"] = json!(format!("{}/1", ulid_of("r14ev3")));
+                        }
+                        _ => {
+                            e["ops"].as_array_mut().expect("ops").pop();
+                            e["event"]["op_count"] = json!(1);
+                        }
+                    }
+                    let shown = filter_page(bad, params, false);
+                    assert!(
+                        !shown
+                            .as_array()
+                            .expect("events")
+                            .iter()
+                            .any(|ev| ev["event"]["seq"] == "3"),
+                        "invalid reversal `{mode}` must be dropped: {shown}"
+                    );
+                }
+
+                // 2. Entity-filtered reversal entry cannot occupy reserved trailing review slot.
+                for count in [2_u64, 129_u64] {
+                    let (mut bad, params, _) = run_writer("reverse", Some("r14child"));
+                    let e = &mut bad["events"][2];
+                    e["event"]["op_count"] = json!(count);
+                    e["ops"][0]["ordinal"] = json!(count - 1);
+                    e["ops"][0]["id"] = json!(format!("{}/{}", ulid_of("r14ev3"), count - 1));
+                    assert_eq!(
+                        filter_page(bad, params, false),
+                        json!([]),
+                        "entry in reserved reversal slot {count} must fail closed"
+                    );
+                }
+
+                // 3. Genuine 129-op reversal passes, while all-entry or swapped-slot 129-op fails.
+                let mut m129 = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m129.roles.insert(
+                    "person:ana".into(),
+                    serde_json::from_value(json!("owner")).expect("role"),
+                );
+                let run129 = |m: &mut Manifest, n: &str, desc: &str, payload: Value| {
+                    let srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("f129e{n}")),
+                        "review_id": ulid_of("f129rev"),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        m,
+                        &actor,
+                        desc,
+                        &json!({"version": 1, "request_id": ulid_of(&format!("f129r{n}")), "payload": payload}),
+                        &srv,
+                    )
+                    .expect("evaluate");
+                };
+                run129(
+                    &mut m129,
+                    "1",
+                    "files.change",
+                    json!({"operations": [{"op": "create", "kind": "dir", "id": ulid_of("f129root"), "name": "notes"}]}),
+                );
+                let creates: Vec<Value> = (0..128)
+                    .map(|i| {
+                        json!({"op": "create", "kind": "dir", "id": ulid_of(&format!("f129d{i}")),
+                               "name": format!("d{i}"), "parent_id": ulid_of("f129root")})
+                    })
+                    .collect();
+                run129(
+                    &mut m129,
+                    "2",
+                    "files.change",
+                    json!({"operations": creates}),
+                );
+                run129(
+                    &mut m129,
+                    "3",
+                    "files.reverse",
+                    json!({"event_id": ulid_of("f129e2")}),
+                );
+                let p129 = json!({"version": 1, "after": "0", "limit": 50});
+                let full129 = serde_json::to_value(history(&m129, &actor, &p129).expect("history"))
+                    .expect("json");
+                assert_eq!(
+                    filter_page(full129.clone(), p129.clone(), false),
+                    full129["events"]
+                );
+                let mut all_entries = full129.clone();
+                let op127 = all_entries["events"][2]["ops"][127].clone();
+                all_entries["events"][2]["ops"][128] = op127;
+                all_entries["events"][2]["ops"][128]["entity_id"] = json!(ulid_of("f129root"));
+                all_entries["events"][2]["ops"][128]["ordinal"] = json!(128);
+                all_entries["events"][2]["ops"][128]["id"] =
+                    json!(format!("{}/128", ulid_of("f129e3")));
+                let mut swapped_slot = full129;
+                swapped_slot["events"][2]["ops"]
+                    .as_array_mut()
+                    .expect("ops")
+                    .swap(127, 128);
+                for slot in [127_u64, 128_u64] {
+                    swapped_slot["events"][2]["ops"][slot as usize]["ordinal"] = json!(slot);
+                    swapped_slot["events"][2]["ops"][slot as usize]["id"] =
+                        json!(format!("{}/{slot}", ulid_of("f129e3")));
+                }
+                for bad in [all_entries, swapped_slot] {
+                    let shown = filter_page(bad, p129.clone(), false);
+                    assert!(
+                        !shown
+                            .as_array()
+                            .expect("events")
+                            .iter()
+                            .any(|ev| ev["event"]["seq"] == "3"),
+                        "invalid 129-op reversal must be dropped"
+                    );
+                }
+
+                // 4. Impossible same-parent rename + single carry round trip to original drive.
+                let mut m_rc = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m_rc.objects.insert(old.clone());
+                let run_rc = |m: &mut Manifest, n: &str, ops: Value| {
+                    let srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("rce{n}")),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        m,
+                        &actor,
+                        "files.change",
+                        &json!({"version": 1, "request_id": ulid_of(&format!("rcr{n}")), "payload": {"operations": ops}}),
+                        &srv,
+                    )
+                    .expect("evaluate");
+                };
+                run_rc(
+                    &mut m_rc,
+                    "1",
+                    json!([
+                        {"op": "create", "kind": "dir", "id": ulid_of("rcroot"), "name": "notes"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("rcdest"), "name": "dest"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("rcsub"), "parent_id": ulid_of("rcroot"), "name": "sub"},
+                        {"op": "create", "kind": "file", "id": ulid_of("rcchild"), "parent_id": ulid_of("rcsub"), "name": "old.bin", "content_id": old, "size": 3}
+                    ]),
+                );
+                run_rc(
+                    &mut m_rc,
+                    "2",
+                    json!([
+                        {"op": "move", "id": ulid_of("rcchild"), "parent_id": ulid_of("rcsub"), "name": "new.bin", "expected_revision": "1"},
+                        {"op": "move", "id": ulid_of("rcsub"), "parent_id": ulid_of("rcdest"), "name": "sub", "expected_revision": "1"}
+                    ]),
+                );
+                let rc_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("rcchild")}});
+                let mut rc_bad =
+                    serde_json::to_value(history(&m_rc, &actor, &rc_params).expect("history"))
+                        .expect("json");
+                for k in ["before_value", "after_value"] {
+                    rc_bad["events"][1]["ops"][0][k]
+                        .as_object_mut()
+                        .expect("obj")
+                        .remove("drive_key");
+                }
+                rc_bad["events"][1]["ops"][1]["after_value"]["drive_key"] =
+                    rc_bad["events"][1]["ops"][1]["before_value"]["drive_key"].clone();
+                assert_eq!(filter_page(rc_bad, rc_params, false), json!([]));
+
+                // 5. Closed `rows::Event` header validation on review-only events.
+                for mode in [
+                    "missing-seq",
+                    "numeric-seq",
+                    "null-seq",
+                    "missing-descriptor",
+                    "numeric-descriptor",
+                    "extra",
+                ] {
+                    let (mut bad, params, _) = run_writer("ack", Some("r14revB"));
+                    let e = &mut bad["events"][0];
+                    match mode {
+                        "missing-seq" => {
+                            e["event"].as_object_mut().expect("ev").remove("seq");
+                        }
+                        "numeric-seq" => e["event"]["seq"] = json!(3),
+                        "null-seq" => e["event"]["seq"] = Value::Null,
+                        "missing-descriptor" => {
+                            e["event"].as_object_mut().expect("ev").remove("descriptor");
+                        }
+                        "numeric-descriptor" => e["event"]["descriptor"] = json!(30),
+                        _ => e["event"]["extra"] = json!("field"),
+                    }
+                    assert_eq!(
+                        filter_page(bad, params, false),
+                        json!([]),
+                        "invalid review header `{mode}` must be rejected"
+                    );
+                }
+            }
+
+            // Round-16 invariants: person-approved job proposal (`files.decide` with
+            // `origin_class: "human"` + `approval_basis: "proposal"` + job columns),
+            // no-create reversal, unique ack targets, ack reviewer/origin/basis/request_id,
+            // page-level cursor/sequence/filter checks, and fail-closed missing `events`.
+            {
+                use keeper_files_api::rules::{decide, propose};
+
+                // 1. Writer-generated job proposal approved by a person (`files.decide`) passes.
+                let job_caller: keeper_files_api::caller::Caller = serde_json::from_value(json!({
+                    "kind": "job",
+                    "actor_id": "job:test",
+                    "grant": {"grant_id": ulid_of("r16grt"), "grant_revision": "1"},
+                    "files": [{"roots": [ulid_of("r16rt")], "classes": ["write"], "mode": "propose"}]
+                }))
+                .expect("job caller");
+                let mut m_job = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m_job.roles.insert(
+                    "person:ana".into(),
+                    serde_json::from_value(json!("owner")).expect("role"),
+                );
+                let srv_of = |n: &str| -> Server {
+                    serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("r16ev{n}")),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server")
+                };
+                evaluate(
+                    &mut m_job,
+                    &actor,
+                    "files.change",
+                    &json!({"version": 1, "request_id": ulid_of("r16rq1"), "payload": {"operations": [
+                        {"op": "create", "kind": "dir", "id": ulid_of("r16rt"), "name": "notes"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r16sb"), "parent_id": ulid_of("r16rt"), "name": "old"}
+                    ]}}),
+                    &srv_of("1"),
+                )
+                .expect("seed dir");
+                let prop = propose(
+                    &mut m_job,
+                    &job_caller,
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of("r16rq2"),
+                        "job": {"job_id": ulid_of("r16jb"), "ordinal": 1, "attempt_id": ulid_of("r16at")},
+                        "payload": {
+                            "proposal_id": ulid_of("r16pr"),
+                            "base_revision": null,
+                            "reviewers": ["person:ana"],
+                            "expires_at_ms": null,
+                            "change": {"operations": [
+                                {"op": "move", "id": ulid_of("r16sb"), "parent_id": ulid_of("r16rt"), "name": "new", "expected_revision": "1"}
+                            ]}
+                        }
+                    }),
+                    &srv_of("2"),
+                )
+                .expect("propose");
+                decide(
+                    &mut m_job,
+                    &actor,
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of("r16rq3"),
+                        "payload": {"decisions": [{
+                            "proposal_id": ulid_of("r16pr"),
+                            "proposal_revision": "1",
+                            "proposal_digest": prop.proposal_digest,
+                            "decision": "approve"
+                        }]}
+                    }),
+                    &srv_of("3"),
+                )
+                .expect("decide");
+                let job_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("r16sb")}});
+                let job_page =
+                    serde_json::to_value(history(&m_job, &actor, &job_params).expect("history"))
+                        .expect("json");
+                assert_eq!(
+                    job_page["events"][1]["event"]["descriptor"],
+                    json!("files.decide")
+                );
+                assert_eq!(
+                    job_page["events"][1]["event"]["origin_class"],
+                    json!("human")
+                );
+                assert_eq!(
+                    job_page["events"][1]["event"]["job_id"],
+                    json!(ulid_of("r16jb"))
+                );
+                assert_eq!(
+                    filter_page(job_page.clone(), job_params, false),
+                    job_page["events"],
+                    "person-approved job proposal must remain visible"
+                );
+
+                // 2. Reversal cannot contain an entry `create`.
+                let (mut rev_create, rev_p, _) = run_writer("reverse", Some("r14child"));
+                let mut item = rev_create["events"][0].clone();
+                item["event"]["descriptor"] = json!("files.reverse");
+                item["event"]["reverses_event_id"] = json!(ulid_of("r16pv"));
+                item["event"]["seq"] = json!("2");
+                item["event"]["op_count"] = json!(2);
+                item["ops"][0]["ordinal"] = json!(0);
+                item["ops"][0]["id"] = json!(format!(
+                    "{}/0",
+                    item["ops"][0]["event_id"].as_str().expect("id")
+                ));
+                rev_create["events"] = json!([item]);
+                assert_eq!(filter_page(rev_create, rev_p, false), json!([]));
+
+                // 3. Duplicate acknowledgement targets dropped.
+                let (mut dup_ack, dup_p, _) = run_writer("ack", None);
+                let ack_ops = dup_ack["events"][2]["ops"].as_array_mut().expect("ops");
+                for k in ["target_event_id", "target_delta_digest"] {
+                    ack_ops[1]["after_value"][k] = ack_ops[0]["after_value"][k].clone();
+                }
+                let shown_dup = filter_page(dup_ack, dup_p, false);
+                assert!(
+                    !shown_dup
+                        .as_array()
+                        .expect("events")
+                        .iter()
+                        .any(|ev| ev["event"]["seq"] == "3"),
+                    "duplicate ack targets must be dropped"
+                );
+
+                // 4. Review-only page ordering, cursor, filter, and ack-specific checks.
+                for mode in [
+                    "after",
+                    "past-scanned",
+                    "full-cursor",
+                    "duplicate-seq",
+                    "wrong-actor",
+                    "bad-page",
+                    "bad-item",
+                    "bad-domain",
+                    "bad-page-key",
+                    "bad-job",
+                    "bad-release",
+                    "bad-origin",
+                    "bad-basis",
+                    "bad-request-id",
+                    "wrong-reviewer",
+                ] {
+                    let (mut page, mut p, _) = run_writer("ack", Some("r14revB"));
+                    let ev = &mut page["events"][0];
+                    match mode {
+                        "after" => p["after"] = json!("3"),
+                        "past-scanned" => page["scanned_through"] = json!("2"),
+                        "full-cursor" => {
+                            p["limit"] = json!(1);
+                            page["scanned_through"] = json!("4");
+                        }
+                        "duplicate-seq" => {
+                            let other = ev.clone();
+                            page["events"].as_array_mut().expect("events").push(other);
+                        }
+                        "wrong-actor" => p["filter"]["actor_id"] = json!("person:bob"),
+                        "bad-page" => page["extra"] = json!("bad"),
+                        "bad-item" => ev["extra"] = json!("bad"),
+                        "bad-domain" => ev["ops"][0]["domain"] = json!("other"),
+                        "bad-page-key" => ev["ops"][0]["page_key"] = json!("other"),
+                        "bad-job" => ev["event"]["job_id"] = json!(ulid_of("r16jb")),
+                        "bad-release" => {
+                            ev["event"]["approval_basis"] = json!({
+                                "basis": "release", "release_id": "r",
+                                "released_by_actor": "x", "released_by_client": "y"
+                            });
+                            ev["event"]["context_id"] = json!(ulid_of("r16cx"));
+                        }
+                        "bad-origin" => ev["event"]["origin_class"] = json!("agent"),
+                        "bad-basis" => ev["event"]["approval_basis"] = json!({"basis": "import"}),
+                        "bad-request-id" => ev["event"]["request_id"] = json!("invalid"),
+                        _ => ev["ops"][0]["after_value"]["reviewer_actor"] = json!("person:bob"),
+                    }
+                    assert_eq!(
+                        filter_page(page, p, false),
+                        json!([]),
+                        "invalid review page `{mode}` must be rejected"
+                    );
+                }
+
+                // 5. Missing or non-array `events` fails closed (returns zero rows).
+                for bad_page in [
+                    json!({"scanned_through": "0"}),
+                    json!({"events": null, "scanned_through": "0"}),
+                    json!({"events": {}, "scanned_through": "0", "extra": "unexpected"}),
+                ] {
+                    let tables = Arc::new(Tables::new());
+                    *tables.remote.lock().expect("remote") =
+                        vec![bad_page.as_object().expect("obj").clone()];
+                    let door = Door::new(None, Arc::new(EmptyTexts));
+                    let lesser = door.source(
+                        "https://example.invalid",
+                        &Source {
+                            database: domain.to_owned(),
+                            replica: tables,
+                            actor: "ana".to_owned(),
+                            client: "device".to_owned(),
+                        },
+                    );
+                    let rows = lesser
+                        .replica
+                        .remote_query(
+                            "files.history",
+                            json!({"version": 1, "after": "0", "limit": 50}),
+                        )
+                        .expect("query");
+                    assert!(
+                        rows.is_empty(),
+                        "non-array events must return no rows: {rows:?}"
+                    );
+                }
+            }
+
+            // Round-17 invariants: restrict inherited job columns to `files.decide`,
+            // reject malformed page framing whole (never returning an invalid cursor),
+            // require complete job triples for `origin_class: "job"`, enforce closed
+            // query params, and support canonical decimal cursors above `u128::MAX`.
+            {
+                let raw_query =
+                    |page: Value, params: Value| -> Vec<serde_json::Map<String, Value>> {
+                        let tables = Arc::new(Tables::new());
+                        *tables.remote.lock().expect("remote") =
+                            vec![page.as_object().expect("obj").clone()];
+                        let door = Door::new(None, Arc::new(EmptyTexts));
+                        let lesser = door.source(
+                            "https://example.invalid",
+                            &Source {
+                                database: domain.to_owned(),
+                                replica: tables,
+                                actor: "ana".to_owned(),
+                                client: "device".to_owned(),
+                            },
+                        );
+                        lesser
+                            .replica
+                            .remote_query("files.history", params)
+                            .expect("query")
+                    };
+
+                // 1. Backwards cursor and invalid full-page cursor reject whole page (0 rows).
+                let (page, mut p_back, _) = run_writer("ack", Some("r14revB"));
+                p_back["after"] = json!("4");
+                assert!(raw_query(page, p_back).is_empty());
+
+                let (mut full_bad, mut p_full, _) = run_writer("ack", Some("r14revB"));
+                p_full["limit"] = json!(1);
+                full_bad["scanned_through"] = json!("9");
+                assert!(raw_query(full_bad, p_full).is_empty());
+
+                // 2. Canonical decimal `after` > u128::MAX passes cleanly.
+                let empty_m = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                let big_p = json!({"version": 1, "limit": 1, "after": "340282366920938463463374607431768211456"});
+                let big_page =
+                    serde_json::to_value(history(&empty_m, &actor, &big_p).expect("history"))
+                        .expect("json");
+                assert_eq!(json!(raw_query(big_page.clone(), big_p)), json!([big_page]));
+
+                // 3. Closed top-level query params reject unknown keys.
+                let (page, mut p_unk, _) = run_writer("ack", Some("r14revB"));
+                p_unk["unknown"] = json!(true);
+                assert!(raw_query(page, p_unk).is_empty());
+
+                // 4. `files.reverse` cannot carry proposal basis + inherited job columns.
+                let (mut job_rev, p_jrev, _) = run_writer("reverse", Some("r14child"));
+                let ev = &mut job_rev["events"][2]["event"];
+                ev["approval_basis"] = json!({
+                    "basis": "proposal", "proposal_id": ulid_of("r17pr"),
+                    "proposal_revision": "1", "proposal_digest": "3".repeat(64),
+                    "proposer_actor": "job:test", "proposer_client": "device"
+                });
+                ev["proposal_id"] = json!(ulid_of("r17pr"));
+                ev["job_id"] = json!(ulid_of("r17jb"));
+                ev["job_ordinal"] = json!(1);
+                ev["job_attempt_id"] = json!(ulid_of("r17at"));
+                assert_eq!(filter_page(job_rev, p_jrev, false), json!([]));
+
+                // 5. `files.decide` requires human origin + proposal basis, and `job` origin requires triple.
+                let (base_ren, p_ren, _) = run_writer("rename", Some("r14child"));
+                let mut decide_direct = base_ren.clone();
+                decide_direct["events"][1]["event"]["descriptor"] = json!("files.decide");
+                let mut decide_tool = base_ren.clone();
+                decide_tool["events"][1]["event"]["descriptor"] = json!("files.decide");
+                decide_tool["events"][1]["event"]["origin_class"] = json!("tool");
+                decide_tool["events"][1]["event"]["approval_basis"] = json!({
+                    "basis": "proposal", "proposal_id": ulid_of("r17pr"),
+                    "proposal_revision": "1", "proposal_digest": "3".repeat(64),
+                    "proposer_actor": "agent:test", "proposer_client": "device"
+                });
+                decide_tool["events"][1]["event"]["proposal_id"] = json!(ulid_of("r17pr"));
+                let mut job_no_triple = base_ren;
+                job_no_triple["events"][1]["event"]["origin_class"] = json!("job");
+                job_no_triple["events"][1]["event"]["actor_id"] = json!("job:test");
+                job_no_triple["events"][1]["event"]["approval_basis"] = json!({
+                    "basis": "grant", "grant_id": ulid_of("r17gr"),
+                    "grant_revision": "1", "mode": "apply"
+                });
+                for bad in [decide_direct, decide_tool, job_no_triple] {
+                    assert_eq!(filter_page(bad, p_ren.clone(), false), json!([]));
+                }
+            }
+
+            // Round-18 invariants: agent-origin releases remain visible, multi-row responses
+            // fail closed, explicit `filter: null` is rejected, and authorization matrix forbids
+            // tool/job approvals, agent `ask` grants, and all `propose` grants.
+            {
+                // 1. Real writer agent-origin approval and agent-origin release both remain visible.
+                let corpus: Value =
+                    serde_json::from_str(include_str!("../../../../syncular/files.vectors.json"))
+                        .expect("vectors");
+                let step = &corpus["cases"]
+                    .as_array()
+                    .expect("cases")
+                    .iter()
+                    .find(|c| c["id"] == "release-accepted")
+                    .expect("release-accepted")["steps"][0];
+                for is_release in [false, true] {
+                    let mut m_rel = Manifest {
+                        domain: domain.to_owned(),
+                        ..Default::default()
+                    };
+                    let new_cid = step["params"]["payload"]["operation"]["content_id"]
+                        .as_str()
+                        .expect("cid");
+                    let root_id = step["caller"]["files"][1]["roots"][0].clone();
+                    let child_id = step["params"]["payload"]["operation"]["id"].clone();
+                    m_rel.objects.extend([old.clone(), new_cid.to_owned()]);
+                    let seed_srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of("r18e1"),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        &mut m_rel,
+                        &actor,
+                        "files.change",
+                        &json!({"version": 1, "request_id": ulid_of("r18q1"), "payload": {"operations": [
+                            {"op": "create", "kind": "dir", "id": root_id, "name": "notes"},
+                            {"op": "create", "kind": "file", "id": child_id, "parent_id": root_id,
+                             "name": "old.bin", "content_id": old, "size": 3}
+                        ]}}),
+                        &seed_srv,
+                    )
+                    .expect("seed");
+                    let agent: keeper_files_api::caller::Caller =
+                        serde_json::from_value(step["caller"].clone()).expect("agent");
+                    let mut rel_srv: Server =
+                        serde_json::from_value(step["server"].clone()).expect("srv");
+                    if !is_release {
+                        rel_srv.release = None;
+                    }
+                    evaluate(
+                        &mut m_rel,
+                        &agent,
+                        step["descriptor"].as_str().expect("desc"),
+                        &step["params"],
+                        &rel_srv,
+                    )
+                    .expect("agent write");
+                    let rel_p = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": child_id}});
+                    let rel_page =
+                        serde_json::to_value(history(&m_rel, &actor, &rel_p).expect("history"))
+                            .expect("json");
+                    assert_eq!(
+                        filter_page(rel_page.clone(), rel_p, false),
+                        rel_page["events"],
+                        "agent write (release={is_release}) must remain visible"
+                    );
+                }
+
+                // 2. Explicit `filter: null` rejected (0 rows).
+                {
+                    let tables = Arc::new(Tables::new());
+                    *tables.remote.lock().expect("remote") = vec![json!({
+                        "events": [],
+                        "scanned_through": "0"
+                    })
+                    .as_object()
+                    .expect("obj")
+                    .clone()];
+                    let door = Door::new(None, Arc::new(EmptyTexts));
+                    let lesser = door.source(
+                        "https://example.invalid",
+                        &Source {
+                            database: domain.to_owned(),
+                            replica: tables,
+                            actor: "ana".to_owned(),
+                            client: "device".to_owned(),
+                        },
+                    );
+                    let rows = lesser
+                        .replica
+                        .remote_query(
+                            "files.history",
+                            json!({"version": 1, "after": "0", "limit": 50, "filter": null}),
+                        )
+                        .expect("query");
+                    assert!(rows.is_empty(), "explicit filter: null must return 0 rows");
+                }
+
+                // 3. Multi-row response rejected whole (second row never promoted).
+                {
+                    let (page, mut p_multi, _) = run_writer("ack", Some("r14revB"));
+                    p_multi["after"] = json!("2");
+                    p_multi["limit"] = json!(1);
+                    let mut first = page;
+                    first["scanned_through"] = json!("10");
+                    let second = json!({"events": [], "scanned_through": "99"});
+                    let tables = Arc::new(Tables::new());
+                    *tables.remote.lock().expect("remote") = vec![
+                        first.as_object().expect("first").clone(),
+                        second.as_object().expect("second").clone(),
+                    ];
+                    let door = Door::new(None, Arc::new(EmptyTexts));
+                    let lesser = door.source(
+                        "https://example.invalid",
+                        &Source {
+                            database: domain.to_owned(),
+                            replica: tables,
+                            actor: "ana".to_owned(),
+                            client: "device".to_owned(),
+                        },
+                    );
+                    let rows = lesser
+                        .replica
+                        .remote_query("files.history", p_multi)
+                        .expect("query");
+                    assert!(rows.is_empty(), "multi-row response must fail closed");
+                }
+
+                // 4. Invalid authorization matrix pairings rejected.
+                let (base_mat, p_mat, _) = run_writer("rename", Some("r14child"));
+                for mode in [
+                    "tool-approval",
+                    "job-approval",
+                    "agent-ask",
+                    "tool-propose",
+                    "agent-propose",
+                    "job-propose",
+                ] {
+                    let mut bad = base_mat.clone();
+                    let ev = &mut bad["events"][1]["event"];
+                    let (origin, basis) = mode.split_once('-').expect("pair");
+                    ev["origin_class"] = json!(origin);
+                    ev["actor_id"] = json!(format!("{origin}:test"));
+                    if origin == "job" {
+                        ev["job_id"] = json!(ulid_of("r18jb"));
+                        ev["job_ordinal"] = json!(1);
+                        ev["job_attempt_id"] = json!(ulid_of("r18at"));
+                    }
+                    if origin == "agent" {
+                        ev["context_id"] = json!(ulid_of("r18cx"));
+                    }
+                    if basis == "approval" {
+                        let a = format!("mine/{}", ulid_of("r18ap"));
+                        ev["approval_basis"] = json!({"basis": "approval", "approval_id": a});
+                        ev["approval_id"] = json!(a);
+                    } else {
+                        ev["approval_basis"] = json!({
+                            "basis": "grant", "grant_id": ulid_of("r18gr"),
+                            "grant_revision": "1", "mode": basis
+                        });
+                    }
+                    assert_eq!(
+                        filter_page(bad, p_mat.clone(), false),
+                        json!([]),
+                        "invalid auth pairing `{mode}` must be rejected"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bound_folder_read_here_aborts_parent_walk_on_deadline() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+            ReplicaState, RowOp, RowWrites, RowsAt, Source, Unit, UploadRefusal, WindowBase,
+            WindowState,
+        };
+        use keeper_testkit::tables::Tables;
+        use serde_json::{Map, Value};
+        use sha2::{Digest as _, Sha256};
+
+        struct ParentCancellingReplica {
+            inner: Arc<Tables>,
+            off: Arc<AtomicBool>,
+            target_parent: String,
+            parent_lookups: Arc<AtomicUsize>,
+            after_cancel: Arc<AtomicUsize>,
+        }
+
+        impl Replica for ParentCancellingReplica {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                if sql.contains("FROM files_entries WHERE id = ?")
+                    && params.first().and_then(Value::as_str) == Some(self.target_parent.as_str())
+                    && self.parent_lookups.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    self.off.store(true, Ordering::SeqCst);
+                }
+                self.inner.query(sql, params)
+            }
+            fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.query_at(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now()
+            }
+            fn state(&self) -> ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close()
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let drive_dir = dir.path().join("drive-notes");
+        let deep_dir = drive_dir.join("a").join("b").join("c").join("d");
+        std::fs::create_dir_all(&deep_dir).expect("dirs");
+        let body = b"Open deep note on disk.\n";
+        std::fs::write(deep_dir.join("deep.md"), body).expect("write note");
+        let cid = format!("sha256:{:x}", Sha256::digest(body));
+
+        let tables = Arc::new(Tables::new());
+        let domain = "mine";
+        let server = "https://hq.example";
+        let root_id = "01J00000000000000000000001";
+        let d1 = "01J00000000000000000000002";
+        let d2 = "01J00000000000000000000003";
+        let d3 = "01J00000000000000000000004";
+        let d4 = "01J00000000000000000000005";
+        let file_id = "01J00000000000000000000006";
+        for (id, parent, name, kind, content, size) in [
+            (root_id, root_id, "notes", "dir", None, None),
+            (d1, root_id, "a", "dir", None, None),
+            (d2, d1, "b", "dir", None, None),
+            (d3, d2, "c", "dir", None, None),
+            (d4, d3, "d", "dir", None, None),
+            (
+                file_id,
+                d4,
+                "deep.md",
+                "file",
+                Some(cid.as_str()),
+                Some(body.len() as u64),
+            ),
+        ] {
+            tables.put(
+                "files_entries",
+                json!({
+                    "id": id,
+                    "parent_id": parent,
+                    "name": name,
+                    "name_fold": name,
+                    "kind": kind,
+                    "domain": domain,
+                    "drive_key": "mine/notes",
+                    "lifecycle": "live",
+                    "content_id": content,
+                    "size": size,
+                    "media_type": null,
+                    "mtime_ms": 1,
+                    "mode": "normal",
+                    "revision": "1",
+                    "created_event_id": "e1",
+                    "updated_event_id": "e1",
+                    "updated_seq": "1",
+                    "author_actor": "ana",
+                    "author_client": "dev1",
+                }),
+            );
+        }
+
+        let off = Arc::new(AtomicBool::new(false));
+        let parent_lookups = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let files_replica: Arc<dyn Replica> = Arc::new(ParentCancellingReplica {
+            inner: Arc::clone(&tables),
+            off: Arc::clone(&off),
+            target_parent: d4.to_owned(),
+            parent_lookups: Arc::clone(&parent_lookups),
+            after_cancel: Arc::clone(&after_cancel),
+        });
+        let files_source = Source {
+            database: domain.to_owned(),
+            replica: Arc::clone(&files_replica),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let layout = crate::Layout::under(&dir.path().join("state"));
+        let store = crate::local::LocalStore::open(&layout.local_db, server, domain).expect("open");
+        store.set_folder("notes", &drive_dir).expect("set folder");
+        drop(store);
+
+        let binding = FilesBinding {
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new({
+                let layout = layout.clone();
+                let files_source = files_source.clone();
+                move || {
+                    Files::new(server, files_source.clone(), None, &layout)
+                        .map_err(|e| e.to_string())
+                }
+            }),
+        };
+        let module = FilesModule::new(vec![binding]);
+        let door = module.door(None);
+        // `Door::source()` wraps the raw `tables` handle while `Files::read_here`
+        // traverses parents through its own separate `files_replica` handle.
+        let door_source = Source {
+            database: domain.to_owned(),
+            replica: Arc::clone(&tables) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let lesser = door.source(server, &door_source);
+
+        let err = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&off),
+            || {
+                lesser
+                    .replica
+                    .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            },
+        )
+        .expect_err("bound-folder parent walk must abort on deadline");
+        assert_eq!(err, ReplicaError::Client("search_too_long".to_owned()));
+        assert_eq!(
+            parent_lookups.load(Ordering::SeqCst),
+            1,
+            "expected cancellation during first parent lookup"
+        );
+        assert_eq!(
+            after_cancel.load(Ordering::SeqCst),
+            0,
+            "bound-folder path walk must execute ZERO extra SQL statements after cancel"
+        );
+
+        // Reset `off` and verify the cancelled probe did NOT poison `away` cache:
+        // the very next non-cancelled read judges `deep.md` from disk and shows it.
+        off.store(false, Ordering::SeqCst);
+        let rows = lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("follow-up query must succeed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], file_id);
+    }
+
+    #[test]
+    fn to_judge_open_and_query_drives_abort_on_deadline() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+            ReplicaState, RowOp, RowWrites, RowsAt, Source, Unit, UploadRefusal, WindowBase,
+            WindowState,
+        };
+        use keeper_private::Texts as _;
+        use keeper_testkit::tables::Tables;
+        use serde_json::{Map, Value};
+        use sha2::{Digest as _, Sha256};
+
+        struct DrivesCountingReplica {
+            inner: Arc<Tables>,
+            off: Arc<AtomicBool>,
+            after_cancel: Arc<AtomicUsize>,
+        }
+
+        impl Replica for DrivesCountingReplica {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.query(sql, params)
+            }
+            fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.query_at(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now()
+            }
+            fn state(&self) -> ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close()
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tables = Arc::new(Tables::new());
+        let domain = "mine";
+        let server = "https://hq.example";
+        let layout = crate::Layout::under(&dir.path().join("state"));
+        let body = b"Open note.\n";
+        let cid = format!("sha256:{:x}", Sha256::digest(body));
+
+        // 1. Cancellation while waiting on `ToJudge::open`'s mutex must abort
+        // before invoking the opener closure or running any SQL.
+        {
+            let off = Arc::new(AtomicBool::new(false));
+            let after_cancel = Arc::new(AtomicUsize::new(0));
+            let opener_calls = Arc::new(AtomicUsize::new(0));
+            let entering = Arc::new(AtomicBool::new(false));
+            let files_source = Source {
+                database: domain.to_owned(),
+                replica: Arc::new(DrivesCountingReplica {
+                    inner: Arc::clone(&tables),
+                    off: Arc::clone(&off),
+                    after_cancel: Arc::clone(&after_cancel),
+                }),
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let to_judge = Arc::new(ToJudge {
+                bindings: Arc::new(vec![FilesBinding {
+                    server: server.to_owned(),
+                    domain: domain.to_owned(),
+                    open: Arc::new({
+                        let layout = layout.clone();
+                        let files_source = files_source.clone();
+                        let opener_calls = Arc::clone(&opener_calls);
+                        move || {
+                            opener_calls.fetch_add(1, Ordering::SeqCst);
+                            let files = Files::new(server, files_source.clone(), None, &layout)
+                                .map_err(|e| e.to_string())?;
+                            let _ = files.drives().map_err(|e| e.to_string())?;
+                            Ok(files)
+                        }
+                    }),
+                }]),
+                open: Mutex::default(),
+            });
+
+            let guard = to_judge.open.lock().expect("lock open");
+            let worker_judge = Arc::clone(&to_judge);
+            let worker_off = Arc::clone(&off);
+            let worker_entering = Arc::clone(&entering);
+            let worker_cid = cid.clone();
+            let handle = std::thread::spawn(move || {
+                keeper_private::with_deadline(
+                    Instant::now() + Duration::from_secs(60),
+                    worker_off,
+                    move || {
+                        worker_entering.store(true, Ordering::Release);
+                        worker_judge.here(
+                            At {
+                                server,
+                                domain,
+                                entry: "01J00000000000000000000006",
+                            },
+                            &worker_cid,
+                            1024,
+                        )
+                    },
+                )
+            });
+            while !entering.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            off.store(true, Ordering::SeqCst);
+            drop(guard);
+
+            assert!(handle.join().expect("joined").is_none());
+            assert_eq!(opener_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(after_cancel.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Cancellation inside the opener closure right before `files.drives()`
+        // must execute ZERO SQL statements in `query_drives`.
+        {
+            let off = Arc::new(AtomicBool::new(false));
+            let after_cancel = Arc::new(AtomicUsize::new(0));
+            let opener_calls = Arc::new(AtomicUsize::new(0));
+            let files_source = Source {
+                database: domain.to_owned(),
+                replica: Arc::new(DrivesCountingReplica {
+                    inner: Arc::clone(&tables),
+                    off: Arc::clone(&off),
+                    after_cancel: Arc::clone(&after_cancel),
+                }),
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let to_judge = ToJudge {
+                bindings: Arc::new(vec![FilesBinding {
+                    server: server.to_owned(),
+                    domain: domain.to_owned(),
+                    open: Arc::new({
+                        let layout = layout.clone();
+                        let files_source = files_source.clone();
+                        let off = Arc::clone(&off);
+                        let opener_calls = Arc::clone(&opener_calls);
+                        move || {
+                            opener_calls.fetch_add(1, Ordering::SeqCst);
+                            let files = Files::new(server, files_source.clone(), None, &layout)
+                                .map_err(|e| e.to_string())?;
+                            off.store(true, Ordering::SeqCst);
+                            let _ = files.drives().map_err(|e| e.to_string())?;
+                            Ok(files)
+                        }
+                    }),
+                }]),
+                open: Mutex::default(),
+            };
+            let answer = keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                Arc::clone(&off),
+                || {
+                    to_judge.here(
+                        At {
+                            server,
+                            domain,
+                            entry: "01J00000000000000000000006",
+                        },
+                        &cid,
+                        1024,
+                    )
+                },
+            );
+            assert!(answer.is_none());
+            assert_eq!(opener_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                after_cancel.load(Ordering::SeqCst),
+                0,
+                "query_drives must execute ZERO SQL after cancellation"
+            );
+        }
+
+        // 3. Cancellation during `Files::subscribe_drives()`'s `drives()` lookup
+        // must execute ZERO `subscribe` or `set_window` writes and ZERO extra SQL.
+        {
+            struct SubscribeTrackingReplica {
+                inner: Arc<Tables>,
+                off: Arc<AtomicBool>,
+                drives_seen: Arc<AtomicUsize>,
+                after_cancel: Arc<AtomicUsize>,
+                subscribes: Arc<AtomicUsize>,
+                set_windows: Arc<AtomicUsize>,
+            }
+
+            impl Replica for SubscribeTrackingReplica {
+                fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                    self.inner.mutate(ops)
+                }
+                fn query(
+                    &self,
+                    sql: &str,
+                    params: &[Value],
+                ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                    if self.off.load(Ordering::SeqCst) {
+                        self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if sql.contains("FROM files_head")
+                        && self.drives_seen.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        self.off.store(true, Ordering::SeqCst);
+                    }
+                    self.inner.query(sql, params)
+                }
+                fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+                    if self.off.load(Ordering::SeqCst) {
+                        self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                    }
+                    self.inner.query_at(sql, params)
+                }
+                fn query_covered(
+                    &self,
+                    sql: &str,
+                    params: &[Value],
+                    base: &WindowBase,
+                    units: &[String],
+                ) -> Result<Covered, ReplicaError> {
+                    self.inner.query_covered(sql, params, base, units)
+                }
+                fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                    self.subscribes.fetch_add(1, Ordering::SeqCst);
+                    self.inner.subscribe(unit)
+                }
+                fn set_window(
+                    &self,
+                    base: &WindowBase,
+                    units: &[String],
+                ) -> Result<(), ReplicaError> {
+                    self.set_windows.fetch_add(1, Ordering::SeqCst);
+                    self.inner.set_window(base, units)
+                }
+                fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                    self.inner.window_state(base)
+                }
+                fn set_presence(
+                    &self,
+                    scope_key: &str,
+                    doc: Option<Value>,
+                ) -> Result<(), ReplicaError> {
+                    self.inner.set_presence(scope_key, doc)
+                }
+                fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                    self.inner.presence(scope_key)
+                }
+                fn commit_with_blobs(
+                    &self,
+                    blobs: Vec<BlobBody>,
+                    ops: Vec<RowOp>,
+                ) -> Result<String, ReplicaError> {
+                    self.inner.commit_with_blobs(blobs, ops)
+                }
+                fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                    self.inner.fetch_blob(blob)
+                }
+                fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                    self.inner.cached_blob(blob)
+                }
+                fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                    self.inner.delivery(commit_id)
+                }
+                fn row_writes(
+                    &self,
+                    table: &str,
+                    row_id: &str,
+                    field: Option<&str>,
+                ) -> Result<RowWrites, ReplicaError> {
+                    self.inner.row_writes(table, row_id, field)
+                }
+                fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                    self.inner.refused_commits(table)
+                }
+                fn granted(
+                    &self,
+                    table: &str,
+                    variable: &str,
+                ) -> Result<Vec<String>, ReplicaError> {
+                    self.inner.granted(table, variable)
+                }
+                fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                    self.inner.revoked_units(base)
+                }
+                fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                    self.inner.upload_refusals()
+                }
+                fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                    self.inner.blob_cache_bytes()
+                }
+                fn mutate_superseding(
+                    &self,
+                    ops: Vec<RowOp>,
+                    earlier: Vec<String>,
+                ) -> Result<String, ReplicaError> {
+                    self.inner.mutate_superseding(ops, earlier)
+                }
+                fn remote_query(
+                    &self,
+                    operation_id: &str,
+                    params: Value,
+                ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                    self.inner.remote_query(operation_id, params)
+                }
+                fn remote_command(
+                    &self,
+                    operation_id: &str,
+                    request_id: &str,
+                    params: Value,
+                ) -> Result<CommandResult, ReplicaError> {
+                    self.inner.remote_command(operation_id, request_id, params)
+                }
+                fn sync_now(&self) {
+                    self.inner.sync_now()
+                }
+                fn state(&self) -> ReplicaState {
+                    self.inner.state()
+                }
+                fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                    self.inner.watch()
+                }
+                fn close(&self) {
+                    self.inner.close()
+                }
+                fn join(&self) -> bool {
+                    self.inner.join()
+                }
+            }
+
+            let head_tables = Arc::new(Tables::new());
+            head_tables.put(
+                "files_head",
+                json!({
+                    "id": domain,
+                    "drives": json!([{"name": "notes", "root_id": "r1"}]).to_string(),
+                }),
+            );
+            let off = Arc::new(AtomicBool::new(false));
+            let drives_seen = Arc::new(AtomicUsize::new(0));
+            let after_cancel = Arc::new(AtomicUsize::new(0));
+            let subscribes = Arc::new(AtomicUsize::new(0));
+            let set_windows = Arc::new(AtomicUsize::new(0));
+            let source = Source {
+                database: domain.to_owned(),
+                replica: Arc::new(SubscribeTrackingReplica {
+                    inner: Arc::clone(&head_tables),
+                    off: Arc::clone(&off),
+                    drives_seen: Arc::clone(&drives_seen),
+                    after_cancel: Arc::clone(&after_cancel),
+                    subscribes: Arc::clone(&subscribes),
+                    set_windows: Arc::clone(&set_windows),
+                }),
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let files = Files::new(server, source, None, &layout).expect("files");
+            let err = keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                Arc::clone(&off),
+                || files.subscribe_drives(),
+            )
+            .expect_err("subscribe_drives must abort on cancellation during drives lookup");
+            assert!(
+                matches!(
+                    err,
+                    FilesError::Replica(ReplicaError::Client(ref msg)) if msg == "search_too_long"
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(drives_seen.load(Ordering::SeqCst), 1);
+            assert_eq!(after_cancel.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                subscribes.load(Ordering::SeqCst),
+                0,
+                "subscribe_drives must not subscribe units after cancel"
+            );
+            assert_eq!(
+                set_windows.load(Ordering::SeqCst),
+                0,
+                "subscribe_drives must not update window after cancel"
+            );
         }
     }
 }

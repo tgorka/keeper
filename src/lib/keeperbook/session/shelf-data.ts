@@ -6,9 +6,11 @@
  * those of the account at work: signed out there are none, and no drive.
  */
 import type { CoreClient } from "@/lib/core";
+import type { GraphNoteVm } from "@/lib/core/gen/modules/graph";
 import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
+import { latestFirst } from "@/lib/notes/one/latest";
 import { newElementId, parsePage, readLines, writeTitle } from "../format";
 import { isConflictCopy, isPageName, pageTitle } from "../page-name";
 import { foldName, safeName } from "../page-naming";
@@ -33,7 +35,8 @@ import {
   type KeptJournal,
   ownerOf,
 } from "./journal-store";
-import type { FollowLink } from "./link";
+import { adoptLegacyWork, discardLegacyWork, listLegacyWork } from "./legacy-work";
+import { type FollowLink, followStatus } from "./link";
 import { pageMap } from "./on-the-map";
 import {
   editedHere,
@@ -54,7 +57,14 @@ import {
 } from "./page-files";
 import { newLocalId, type OpenedPage, orNull } from "./page-session";
 import { pictureFile } from "./pictures";
-import { type Owner, onPrincipal, ownerNow } from "./principal";
+import {
+  type Owner,
+  onPrincipal,
+  onPrincipalMirrorStatus,
+  ownerNow,
+  principalMirrorStatus,
+  retryPrincipalMirrors,
+} from "./principal";
 import { type FileText, recovered } from "./recover";
 
 export const FIRST_NOTEBOOK = "My notebook";
@@ -87,6 +97,11 @@ export interface ShelfOptions {
   /** Where the last notebook and ruling are remembered; `null` for nowhere. */
   readonly memory?: Pick<Storage, "getItem" | "setItem"> | null;
   readonly follow?: FollowLink;
+  /** Tags those of a drive's notes that the notes index knows to be private; the map does not know of all (`withPrivacy`). */
+  readonly markPrivate?: (
+    notes: readonly OrdinaryNote[],
+    place: ShelfPlace,
+  ) => Promise<readonly OrdinaryNote[]>;
 }
 
 async function shellRoots(): Promise<readonly DriveRoot[]> {
@@ -129,8 +144,6 @@ function numbered(title: string, names: ReadonlySet<string>): string {
 }
 
 const parentOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
-const latestFirst = <T extends { changedMs: number; id: string }>(rows: T[]): T[] =>
-  rows.sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 /** What a refused act is told as. */
 function failure(error: unknown): ShelfFailure {
@@ -200,6 +213,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       store,
       locks,
       principal: own.principal,
+      epoch: options.principal === undefined ? own.epoch : null,
       still: own.still,
       reads: options.reads,
       createModel: options.createModel,
@@ -390,10 +404,16 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     }
   }
 
-  const noteOf = (place: ShelfPlace, id: string, path: string, changedMs: number): OrdinaryNote => {
-    const { server, domain, drive } = place;
+  const noteOf = (
+    { server, domain, drive }: ShelfPlace,
+    id: string,
+    path: string,
+    changedMs: number,
+    node?: GraphNoteVm["node"],
+  ): OrdinaryNote => {
     const title = path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/i, "");
-    return { server, domain, drive, id, title, path, changedMs };
+    const note = { server, domain, drive, id, title, path, changedMs };
+    return node == null ? note : { ...note, tags: node.tags, nodeId: node.id };
   };
 
   /** The domains this device has no map of (a phone, a tablet): asked once. */
@@ -411,7 +431,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           notes,
           next,
         }: {
-          notes: { entry: string; path: string; changed_ms?: number | null }[];
+          notes: Pick<GraphNoteVm, "entry" | "path" | "changed_ms" | "node">[];
           next?: string | null;
         } = await client.call("graph.notes", {
           target,
@@ -419,8 +439,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           limit: 2000,
           ...(after === null ? {} : { after }),
         });
-        for (const one of notes) {
-          found.push(noteOf(place, one.entry, one.path, one.changed_ms ?? 0));
+        for (const { entry, path, changed_ms, node } of notes) {
+          found.push(noteOf(place, entry, path, changed_ms ?? 0, node));
         }
         after = next ?? null;
       } while (after !== null);
@@ -449,7 +469,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
 
   async function notes(own: Own, place: ShelfPlace): Promise<readonly OrdinaryNote[]> {
     try {
-      return latestFirst((await mapped(place)) ?? (await walked(own, place)));
+      const found = (await mapped(place)) ?? (await walked(own, place));
+      return latestFirst((await options.markPrivate?.(found, place)) ?? found);
     } catch (error: unknown) {
       throw failure(error);
     }
@@ -789,6 +810,21 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       });
       return session;
     },
+    watchLink: ({ domain }, told) =>
+      (options.follow ?? followStatus)((linked) => told(linked(domain) !== false)),
+    legacyWork: () =>
+      listLegacyWork(store, begun().principal).catch((error: unknown) => {
+        logShelf(error);
+        return [];
+      }),
+    adoptLegacy: (owner) => adoptLegacyWork(store, locks, owner, options.principal),
+    discardLegacy: (owner) => discardLegacyWork(store, locks, owner, options.principal),
+    ...(options.principal === undefined
+      ? {
+          mirrorStatus: principalMirrorStatus,
+          retryMirrors: retryPrincipalMirrors,
+        }
+      : {}),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;
@@ -800,11 +836,14 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const stopDomains = onDomainsMoved(listener);
       // Another account has another shelf.
       const stopPrincipal = onPrincipal(listener);
+      const stopMirror =
+        options.principal === undefined ? onPrincipalMirrorStatus(() => listener()) : () => {};
       document.addEventListener("visibilitychange", look);
       return () => {
         clearInterval(timer);
         stop();
         stopPrincipal();
+        stopMirror();
         stopDomains();
         document.removeEventListener("visibilitychange", look);
       };

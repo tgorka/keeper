@@ -44,16 +44,25 @@ const STAYED: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stands {
     path: String,
+    /// Rises on every distinct non-empty path transition so a coalesced A → B → A
+    /// bounce cannot be mistaken for still standing on the original visit A.
+    visit: u64,
     since: Option<Instant>,
     /// How often it arrived at the sign-in page.
     arrivals: u64,
     /// Where it stood before it arrived there last, when it had stayed.
     from: Option<String>,
+    /// The page loaded, and there is something to see.
+    pub(crate) drawn: bool,
+    /// It ended, hangs or did not load.
+    pub(crate) failed: bool,
 }
 
 impl Stands {
-    /// It stands at `path` of the window's origin from `now` on.
+    /// It stands at `path` of the window's origin from `now` on. A page that
+    /// failed says so only once it is there again, a moment before it is drawn.
     pub(crate) fn at(&mut self, path: String, now: Instant) {
+        self.failed = false;
         if path == PAIR && self.path != PAIR {
             self.arrivals += 1;
             let stayed = self
@@ -62,6 +71,9 @@ impl Stands {
             self.from = stayed.then(|| self.path.clone());
         }
         if path != self.path {
+            if !path.is_empty() {
+                self.visit = self.visit.wrapping_add(1);
+            }
             self.since = Some(now);
             self.path = path;
         }
@@ -70,6 +82,16 @@ impl Stands {
     /// Whether it is the sign-in page.
     pub(crate) fn is_pair(&self) -> bool {
         self.path == PAIR
+    }
+
+    /// The page loaded.
+    pub(crate) fn drew(&mut self) {
+        (self.drawn, self.failed) = (true, false);
+    }
+
+    /// The page ended, hangs or did not load.
+    pub(crate) fn fails(&mut self) {
+        (self.drawn, self.failed) = (false, true);
     }
 }
 
@@ -96,6 +118,15 @@ pub(crate) struct Pairing {
     asked: bool,
     /// A code was loaded; the place is due once the page leaves `/pair`.
     signed: bool,
+    /// When that was.
+    loaded: Option<Instant>,
+    /// The companion module, or the person, is being asked for one.
+    minting: bool,
+    /// The page was sent on from this visit after it was signed in.
+    leaving: Option<u64>,
+    /// The person did not say yes to signing it in: they are not asked again
+    /// until they take it somewhere, however often its page comes back.
+    unwanted: bool,
 }
 
 impl Pairing {
@@ -107,6 +138,28 @@ impl Pairing {
             arrival: 0,
             asked: false,
             signed: false,
+            loaded: None,
+            minting: false,
+            leaving: None,
+            unwanted: false,
+        }
+    }
+
+    /// Whether the page is where the person is: signed in, and not on its way
+    /// from the sign-in to their place.
+    pub(crate) fn settled(&self, stands: &Stands) -> bool {
+        !stands.path.is_empty()
+            && !stands.is_pair()
+            && !self.signed
+            && self.leaving != Some(stands.visit)
+    }
+
+    /// Where the person is, for a page that stands so.
+    pub(crate) fn is_at(&self, stands: &Stands) -> Url {
+        let there = self.settled(stands).then(|| self.origin.join(&stands.path));
+        match there {
+            Some(Ok(there)) if there.path() != self.place.path() => there,
+            _ => self.place.clone(),
         }
     }
 
@@ -115,14 +168,39 @@ impl Pairing {
     pub(crate) fn want(&mut self, place: Url) {
         self.place = place;
         self.asked = false;
+        self.unwanted = false;
+    }
+
+    /// Whether a code is on its way to the page, one loaded no longer than
+    /// `within` ago: the page is not to be sent anywhere, which would take the
+    /// code's place and leave it signed out. Once signed in it goes where the
+    /// person asked for last ([`Pairing::wants_after`]).
+    pub(crate) fn signs(&self, within: Duration) -> bool {
+        let on_its_way = self.loaded.is_some_and(|at| at.elapsed() < within);
+        self.minting || (self.signed && on_its_way)
+    }
+
+    /// Whether the page is being signed in ([`Pairing::signs`]): then nothing is
+    /// asked for again, and it goes to `place` after, if the person named one.
+    pub(crate) fn wants_after(&mut self, within: Duration, place: Option<Url>) -> bool {
+        let signs = self.signs(within);
+        if let Some(place) = place.filter(|_| signs) {
+            self.place = place;
+        }
+        signs
     }
 
     /// The page stands there.
     pub(crate) fn seen(&mut self, stands: &Stands) -> Step {
+        if stands.path.is_empty() {
+            // It said something of itself, and not yet where it is.
+            return Step::Nothing;
+        }
         if stands.is_pair() {
             if stands.arrivals != self.arrival {
                 self.arrival = stands.arrivals;
                 (self.asked, self.signed) = (false, false);
+                self.leaving = None;
                 let from = stands.from.as_deref();
                 if let Some(from) = from.filter(|from| *from != self.place.path()) {
                     if let Ok(place) = self.origin.join(from) {
@@ -141,7 +219,12 @@ impl Pairing {
             self.arrival = stands.arrivals;
         }
         if std::mem::take(&mut self.signed) {
+            let moves = self.place.path() != stands.path;
+            self.leaving = moves.then_some(stands.visit);
             return Step::Go(self.place.clone());
+        }
+        if self.leaving != Some(stands.visit) {
+            self.leaving = None;
         }
         Step::Nothing
     }
@@ -166,6 +249,7 @@ impl Pairing {
             return None;
         }
         self.signed = true;
+        self.loaded = Some(Instant::now());
         Some(at)
     }
 }
@@ -193,25 +277,57 @@ pub(crate) fn lock(pairing: &Mutex<Pairing>) -> std::sync::MutexGuard<'_, Pairin
     pairing.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What the page standing there calls for, done.
-pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl Page) {
-    let step = lock(pairing).seen(stands);
+/// A code is being asked for, for as long as this is there.
+struct Minting<'a>(&'a Mutex<Pairing>);
+
+impl Drop for Minting<'_> {
+    fn drop(&mut self) {
+        lock(self.0).minting = false;
+    }
+}
+
+/// What the page standing there calls for, done. `false` when the page is to
+/// be signed in and was not.
+pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl Page) -> bool {
+    let step = {
+        let mut pairing = lock(pairing);
+        let step = pairing.seen(stands);
+        // Under the same lock: a place asked for from here on waits for the code.
+        pairing.minting |= step == Step::SignIn;
+        step
+    };
     match step {
-        Step::Nothing => {}
+        Step::Nothing => true,
         Step::Go(place) => {
             tracing::debug!("companion: signed in, going where the person was");
             page.load(&place);
+            true
         }
         Step::SignIn => {
+            let _minting = Minting(pairing);
             let answer = match page.sign_in(false).await {
                 Ok(SignIn::AskFirst) => {
-                    if !page.ask().await {
-                        tracing::debug!("companion: the person did not sign the window in");
-                        return;
-                    }
+                    let place = {
+                        let pairing = lock(pairing);
+                        if pairing.unwanted {
+                            return false;
+                        }
+                        pairing.place.clone()
+                    };
+                    let yes = page.ask().await;
                     if !page.waits() {
                         tracing::debug!("companion: the window was signed in meanwhile");
-                        return;
+                        let now = lock(pairing).place.clone();
+                        if now != place {
+                            // Chosen while the question stood: only noted until now.
+                            page.load(&now);
+                        }
+                        return true;
+                    }
+                    if !yes {
+                        lock(pairing).unwanted = true;
+                        tracing::debug!("companion: the person did not sign the window in");
+                        return false;
                     }
                     page.sign_in(true).await
                 }
@@ -220,13 +336,15 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
             match answer {
                 Ok(SignIn::At(code)) => {
                     let url = lock(pairing).code(&code);
-                    if let Some(url) = url {
+                    if let Some(url) = &url {
                         tracing::debug!("companion: signing the window in");
-                        page.load(&url);
+                        page.load(url);
                     }
+                    url.is_some()
                 }
                 Ok(SignIn::AskFirst) => {
                     tracing::debug!("companion: no sign-in after the person's yes");
+                    false
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -234,6 +352,7 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
                         reason = %error.reason,
                         "companion: the window could not be signed in"
                     );
+                    false
                 }
             }
         }

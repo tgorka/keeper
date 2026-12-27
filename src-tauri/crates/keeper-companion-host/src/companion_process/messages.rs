@@ -1,6 +1,8 @@
 //! What keeper and the companion window's process say to each other
 //! (CO/AD-8): two closed lists of messages, one JSON object a line, over the
-//! process's standard input and output. Nothing else passes between them.
+//! process's standard input and output. Nothing else passes between them. The
+//! view inside keeper's own window (AA/AD-2) takes and says the same lists, in
+//! one process.
 //!
 //! An address travels to the window whole (a one-time code sits in the
 //! fragment of one) and comes back as a path alone. No `Debug` prints one.
@@ -40,6 +42,12 @@ pub(crate) enum ToWindow {
     Theme {
         look: Look,
     },
+    /// Stand inside keeper's own window, or in a window of one's own. Only the
+    /// view in keeper's process can do either: a window of a process of its
+    /// own stands where it does.
+    Stand {
+        inside: bool,
+    },
     /// Close, and end.
     Close {},
 }
@@ -50,6 +58,7 @@ impl std::fmt::Debug for ToWindow {
             Self::Go { .. } => "Go",
             Self::Raise {} => "Raise",
             Self::Theme { .. } => "Theme",
+            Self::Stand { .. } => "Stand",
             Self::Close {} => "Close",
         })
     }
@@ -77,6 +86,20 @@ pub(crate) enum FromWindow {
     /// The page stands at this path of the window's origin. Never the query
     /// or the fragment.
     At { path: String },
+    /// The page loaded: there is something to see.
+    Drawn {},
+    /// The page ended, hangs or did not load. Taken somewhere, it is made
+    /// again.
+    Failed {},
+    /// The person pressed a key that leaves the view inside keeper's window,
+    /// whose page has the focus by now: to what comes before the view
+    /// (`back`), or with the view made smaller (`shrink`).
+    Leave { back: bool, shrink: bool },
+    /// The person pressed the key for full screen in it.
+    FullScreen {},
+    /// The window has the focus now, or not. Of the view in keeper's own
+    /// process keeper knows it.
+    Focus { on: bool },
     /// Open this http(s) address in the browser: the person clicked it, or
     /// said yes to it.
     External { url: String },
@@ -94,6 +117,11 @@ impl std::fmt::Debug for FromWindow {
             Self::Ready {} => "Ready",
             Self::Raised {} => "Raised",
             Self::At { .. } => "At",
+            Self::Drawn {} => "Drawn",
+            Self::Failed {} => "Failed",
+            Self::Leave { .. } => "Leave",
+            Self::FullScreen {} => "FullScreen",
+            Self::Focus { .. } => "Focus",
             Self::External { .. } => "External",
             Self::Geometry(_) => "Geometry",
             Self::Hidden {} => "Hidden",
@@ -160,6 +188,7 @@ mod tests {
             &go,
             &ToWindow::Raise {},
             &ToWindow::Theme { look: Look::Dark },
+            &ToWindow::Stand { inside: true },
             &ToWindow::Close {},
         ]
         .into_iter()
@@ -171,6 +200,7 @@ mod tests {
                 "{\"do\":\"go\",\"url\":\"http://127.0.0.1:1/pair#token=SECRET\"}\n",
                 "{\"do\":\"raise\"}\n",
                 "{\"do\":\"theme\",\"look\":\"dark\"}\n",
+                "{\"do\":\"stand\",\"inside\":true}\n",
                 "{\"do\":\"close\"}\n",
             ]
         );
@@ -190,6 +220,20 @@ mod tests {
                     path: "/pair".to_owned(),
                 },
                 r#"{"is":"at","path":"/pair"}"#,
+            ),
+            (FromWindow::Drawn {}, r#"{"is":"drawn"}"#),
+            (FromWindow::Failed {}, r#"{"is":"failed"}"#),
+            (
+                FromWindow::Leave {
+                    back: true,
+                    shrink: false,
+                },
+                r#"{"is":"leave","back":true,"shrink":false}"#,
+            ),
+            (FromWindow::FullScreen {}, r#"{"is":"full_screen"}"#),
+            (
+                FromWindow::Focus { on: true },
+                r#"{"is":"focus","on":true}"#,
             ),
             (
                 FromWindow::External {

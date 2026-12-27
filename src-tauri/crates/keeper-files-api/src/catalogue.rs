@@ -34,7 +34,7 @@
 
 use keeper_runtime_api::{
     CliHint, Effect, ErrorCode, Facts, FileAt, Fixed, Gate, Kind, OpError, OperationSpec, PageSpec,
-    ProposalForm, Schema, Scope,
+    Private, ProposalForm, Schema, Scope,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -377,6 +377,11 @@ answer!(
         /// Total live entries in the folder when paginated (`next` or `after` is set).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total: Option<u32>,
+        /// How many of its files are not listed because keeper has not read them
+        /// yet, so that it cannot tell whether they are marked private. Asking
+        /// again reads a few more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unread: Option<u32>,
     }
 );
 
@@ -1356,6 +1361,7 @@ const fn op(
         effect,
         summary,
         scope: Scope::Domain("/target"),
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -1395,7 +1401,8 @@ pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
             positional: &[],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     // The sender may only propose. A live desktop independently decides
     // whether its current consent permits this one ephemeral highlight.
     OperationSpec {
@@ -1425,7 +1432,8 @@ pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
             positional: &[],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "files.context_release",
         (Kind::Query, Effect::Read),
@@ -1436,7 +1444,8 @@ pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
             positional: &[],
         },
         &[],
-    ),
+    )
+    .treats(Private::CarriesNone),
     OperationSpec {
         proposal: ProposalForm::Itself,
         ..op(
@@ -1521,7 +1530,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &[],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "files.context_read",
         (Kind::Query, Effect::Read),
@@ -1532,7 +1542,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &[],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "files.drives",
         (Kind::Query, Effect::Read),
@@ -1543,7 +1554,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &[],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     OperationSpec {
         page: OLD,
         ..op(
@@ -1558,6 +1570,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             },
             &[],
         )
+        .treats(Private::LeavesOut)
     },
     op(
         "files.get",
@@ -1571,7 +1584,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         },
         // Where a copy is written on this device is the person's to say.
         &["/out"],
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "files.text",
         (Kind::Query, Effect::Read),
@@ -1583,7 +1597,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &["/path"],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     OperationSpec {
         proposal: ProposalForm::Via("files.propose"),
         to_proposal: Some(put_to_proposal),
@@ -1721,6 +1736,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             },
             &[],
         )
+        .treats(Private::LeavesOut)
     },
     OperationSpec {
         page: VERSIONS,
@@ -1736,6 +1752,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             },
             &[],
         )
+        .treats(Private::LeavesOut)
     },
     op(
         "files.compare",
@@ -1747,7 +1764,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &["/path"],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "files.restore",
         (Kind::Command, Effect::Write),
@@ -1774,6 +1792,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             },
             &[],
         )
+        .treats(Private::LeavesOut)
     },
     op(
         "files.start_removal",
@@ -1809,7 +1828,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &[],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "files.proposal",
         (Kind::Query, Effect::Read),
@@ -1820,7 +1840,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &["/id"],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     OperationSpec {
         page: EVENTS,
         ..op(
@@ -1834,6 +1855,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             },
             &[],
         )
+        .treats(Private::LeavesOut)
     },
     op(
         "files.preview_reversal",
@@ -1845,7 +1867,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             positional: &["/event_id"],
         },
         &[],
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "files.decide",
         (Kind::Command, Effect::Decide),
@@ -1972,5 +1995,6 @@ pub static OPERATIONS: &[OperationSpec] = &[
             },
             &[],
         )
+        .treats(Private::LeavesOut)
     },
 ];

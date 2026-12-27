@@ -148,21 +148,25 @@ describe("a press on a row", () => {
       { id: "archive", label: "Archive", run: archive },
     ],
   };
-  function Rows() {
+  function Rows({ chosen = false }) {
+    const acts = useActs();
     return (
-      <PlaceRows
-        label="Rows"
-        rows={[row]}
-        width={600}
-        returnedTo={null}
-        selected={null}
-        openAt={0}
-        onTop={() => {}}
-        acts={useActs()}
-        driveOf={() => undefined}
-        onSelect={onSelect}
-        onTarget={(target) => target.to === "elsewhere" && target.run()}
-      />
+      <>
+        {acts.refusal && <p role="alert">{acts.refusal.text}</p>}
+        <PlaceRows
+          label="Rows"
+          rows={[row]}
+          width={600}
+          returnedTo={null}
+          selected={chosen ? row.id : null}
+          openAt={0}
+          onTop={() => {}}
+          acts={acts}
+          driveOf={() => undefined}
+          onSelect={onSelect}
+          onTarget={(target) => target.to === "elsewhere" && target.run()}
+        />
+      </>
     );
   }
   const name = () => screen.getByRole("link", { name: "Berths" });
@@ -187,14 +191,40 @@ describe("a press on a row", () => {
     await act(async () => {});
   };
 
+  /** How long ago the hand made what the page hears now. */
+  let late = 0;
   beforeEach(() => {
     vi.useFakeTimers();
+    // React takes an event of the time 0 for one without a time.
+    vi.advanceTimersByTime(1_000);
+    late = 0;
+    vi.spyOn(Event.prototype, "timeStamp", "get").mockImplementation(
+      () => performance.now() - late,
+    );
     for (const one of [archive, open, onSelect]) one.mockClear();
     render(<Rows />);
   });
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("is the row's when a busy map hears it long after the hand made it", async () => {
+    comes(name(), 20);
+    await wait(50);
+    moves(button(), 200);
+    await wait(500);
+    late = 500;
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledOnce();
+    // The second of a double click 200 ms on, heard later still.
+    await wait(700);
+    late = 1_000;
+    await press(button(), { detail: 2 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -215,29 +245,162 @@ describe("a press on a row", () => {
     expect(archive).not.toHaveBeenCalled();
   });
 
-  it("is an act's once the pointer went to it and stayed a moment", async () => {
+  it.each([
+    false,
+    true,
+  ])("is an act's the first time, once they were in sight a moment (chosen: %s)", async (chosen) => {
+    cleanup();
+    render(<Rows chosen={chosen} />);
+    comes(name(), 20);
+    await wait(400);
+    moves(button(), 200);
+    await wait(50);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    expect(onSelect).not.toHaveBeenCalled();
+    await wait(1_000);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["behind", 4_294_967_296],
+    ["ahead", -4_294_967_296],
+  ])("is an act's the first time by a clock far %s of the page's, too", async (_, by) => {
+    late = by;
+    comes(name(), 20);
+    await wait(400);
+    moves(button(), 200);
+    await wait(50);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    // And one that came too soon is the row's still.
+    comes(name(), 20);
+    await wait(50);
+    moves(button(), 200);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    expect(onSelect).toHaveBeenCalledOnce();
+  });
+
+  it("is an act's as soon as the pointer comes from another act", async () => {
     comes(name(), 20);
     await wait(1_000);
     moves(button("Settle"), 120);
     await wait(400);
-    // Another act is another one to go to.
     moves(button(), 200);
     await wait(150);
     await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("is the row's while they have only come, though the pointer went to one", async () => {
+    comes(name(), 20);
+    moves(button(), 200);
+    await wait(290);
+    await press(button());
     expect(archive).not.toHaveBeenCalled();
-    expect(onSelect).toHaveBeenCalledTimes(1);
-    // The second press of a double click comes later, and is no other.
+    expect(onSelect).toHaveBeenCalledOnce();
+    // The second of a double click comes when they were in sight long enough, and is the row's all the same.
     await wait(200);
     await press(button(), { detail: 2 });
     expect(archive).not.toHaveBeenCalled();
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledOnce();
+  });
 
-    moves(button(), 215);
-    await wait(350);
-    onSelect.mockClear();
-    await press(button(), { x: 215 });
-    expect(archive).toHaveBeenCalledTimes(1);
-    expect(onSelect).not.toHaveBeenCalled();
+  it("is the row's when a double click began on its words and ends on an act", async () => {
+    comes(name(), 20);
+    await wait(1_000);
+    moves(name(), 160);
+    await press(name(), { x: 160 });
+    moves(button(), 163);
+    await wait(150);
+    await press(button(), { x: 163, detail: 2 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledOnce();
+    // Further off it is another press.
+    moves(button(), 200);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
+  it("cancels the aim reminder when the pointer leaves before it fires", async () => {
+    cleanup();
+    render(<Rows chosen />);
+    comes(button(), 200);
+    await press(button(), { x: 200 });
+    expect(archive).not.toHaveBeenCalled();
+    // Leave at 450 ms before the 500 ms reminder fires, then re-enter and press stationary at 510 ms.
+    await wait(450);
+    fireEvent.pointerLeave(button(), { pointerType: "mouse", clientX: 200, clientY: 20 });
+    comes(button(), 200);
+    await wait(60);
+    await press(button(), { x: 200 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("is the row's when the row came under a pointer that rests, as by scrolling", async () => {
+    comes(name(), 20);
+    await wait(1_000);
+    moves(button(), 200);
+    comes(button(), 200);
+    await wait(400);
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledOnce();
+  });
+
+  it("is an act's the next time, when it only came too soon", async () => {
+    comes(name(), 20);
+    await wait(50);
+    moves(button(), 200);
+    await wait(50);
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledOnce();
+    // The hand rests where it is: no move tells of it.
+    await wait(1_000);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
+  it("is an act's when the pointer went away and back to where it was pressed", async () => {
+    comes(name(), 20);
+    moves(button(), 200);
+    await press(button());
+    fireEvent.pointerOut(button(), { relatedTarget: name(), pointerType: "mouse" });
+    moves(name(), 60);
+    await wait(1_000);
+    moves(button(), 200);
+    await wait(400);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
+  it("says so when it changes nothing, and is the act's from then on", async () => {
+    cleanup();
+    render(<Rows chosen />);
+    comes(button(), 200);
+    await wait(2_000);
+    await press(button());
+    // It may be the first of a double click, which opens the row.
+    expect(screen.queryByRole("alert")).toBeNull();
+    await wait(200);
+    await press(button(), { detail: 2 });
+    expect(open).toHaveBeenCalledOnce();
+    await wait(2_000);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await press(button());
+    await wait(600);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "“Archive” was not pressed yet. Press it once more.",
+    );
+    expect(archive).not.toHaveBeenCalled();
+    await wait(400);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
   });
 
   it("is an act's that was drawn before the pointer came, for the focus in the row", async () => {
@@ -252,29 +415,6 @@ describe("a press on a row", () => {
     comes(button(), 200);
     await wait(350);
     await press(button());
-    expect(archive).toHaveBeenCalledTimes(1);
-  });
-
-  it("is the row's when the pointer left the act and came straight back to it", async () => {
-    comes(name(), 20);
-    moves(button(), 200);
-    await wait(1_000);
-    fireEvent.pointerOut(button(), { relatedTarget: name(), pointerType: "mouse" });
-    moves(name(), 100);
-    moves(button(), 200);
-    await wait(100);
-    await press(button());
-    expect(archive).not.toHaveBeenCalled();
-    expect(onSelect).toHaveBeenLastCalledWith(row.id);
-
-    // From its label to its icon it is still on it.
-    moves(button(), 215);
-    await wait(200);
-    const label = screen.getByText("Archive");
-    fireEvent.pointerOut(label, { relatedTarget: button(), pointerType: "mouse" });
-    moves(button(), 216);
-    await wait(150);
-    await press(button(), { x: 216 });
     expect(archive).toHaveBeenCalledTimes(1);
   });
 
@@ -375,5 +515,29 @@ describe("a row that one press opens", () => {
     twice(screen.getByText("Berths"));
     expect(open).not.toHaveBeenCalled();
     expect(onSelect).toHaveBeenCalledWith("pin:a");
+  });
+
+  it("does not double Open on a row whose title already begins with Open", () => {
+    function OpenRow() {
+      return (
+        <PlaceRows
+          label="Rows"
+          rows={[{ id: "open:account", title: "Open Account", opens: true, target: to }]}
+          width={600}
+          returnedTo={null}
+          selected={null}
+          openAt={0}
+          onTop={() => {}}
+          acts={useActs()}
+          driveOf={() => undefined}
+          onSelect={onSelect}
+          onTarget={open}
+        />
+      );
+    }
+    render(<OpenRow />);
+    const detach = screen.getByRole("button", { name: "Open Account" });
+    expect(detach).toHaveAttribute("title", "Open Account");
+    expect(screen.queryByRole("button", { name: "Open Open Account" })).toBeNull();
   });
 });

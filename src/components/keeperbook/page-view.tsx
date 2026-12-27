@@ -30,6 +30,8 @@ import { usePageSession } from "./use-page-session";
 export type PageViewProps = {
   /** Back to where the page was opened from; absent where the surface around it has a way out. */
   readonly onBack?: () => void;
+  /** That is the river map, and not the shelf. */
+  readonly fromRiver?: boolean;
   /** Shows another page: a new one, or a copy. Without it this host shows it itself. */
   readonly onOpen?: (place: PagePlace) => void;
   /** Said by the place `location` was opened from: this person may not write there. */
@@ -70,6 +72,7 @@ export function PageView(props: PageViewProps) {
         location={location}
         reading={props.shown}
         onBack={props.onBack}
+        fromRiver={props.fromRiver}
         onOpen={props.onOpen ?? setOther}
         fileFrame={props.fileFrame}
         onHolds={props.onHolds}
@@ -96,7 +99,7 @@ export function PageView(props: PageViewProps) {
         )}
         {props.onBack !== undefined && (
           <Button type="button" variant="ghost" className="min-h-11" onClick={props.onBack}>
-            Shelf
+            {props.fromRiver ? "River" : "Shelf"}
           </Button>
         )}
       </div>
@@ -118,6 +121,7 @@ function Page({
   location,
   reading = false,
   onBack,
+  fromRiver,
   onOpen,
   fileFrame,
   onHolds,
@@ -128,6 +132,7 @@ function Page({
   /** It is only shown, here or because it is an older version: it has no tools, and nothing is made of it. */
   reading?: boolean;
   onBack?: () => void;
+  fromRiver?: boolean;
   onOpen: (place: PagePlace) => void;
   fileFrame?: FileFrame;
   onHolds?: ViewerProps["onHolds"];
@@ -202,6 +207,7 @@ function Page({
           notebookName={at === null ? null : notebookOf(at.path)}
           account={account ?? undefined}
           onClose={onBack}
+          fromRiver={fromRiver}
           fileFrame={fileFrame}
           reading={reading}
           onHolds={onHolds}

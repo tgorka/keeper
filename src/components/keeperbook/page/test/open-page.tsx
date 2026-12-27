@@ -5,6 +5,8 @@ import { StrictMode } from "react";
 import { vi } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import type { PageElement, PagePeer } from "@/lib/keeperbook/types";
+import { forgetPreferencesForTest } from "@/lib/keeperbook/ui/preferences";
+import { forgetPenOnlyForTest } from "@/lib/pen-only";
 import { KeeperbookPage, type KeeperbookPageProps } from "../index";
 import { type FakeSession, fakeSession } from "./fake-session";
 import { callsOf, resetSurface, surface } from "./fake-surface";
@@ -72,4 +74,6 @@ export function freshDevice(): void {
   for (const pair of document.cookie.split(";")) {
     writeCookie(`${pair.split("=")[0].trim()}=; path=/; max-age=0`);
   }
+  forgetPenOnlyForTest();
+  forgetPreferencesForTest();
 }

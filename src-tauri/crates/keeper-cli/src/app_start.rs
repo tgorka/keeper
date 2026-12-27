@@ -97,6 +97,22 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
+    // 0. Never touch the app's own data directory or a locked/recovery root.
+    // Check vault/latch filenames before taking the lock so a second process
+    // never opens any database while another holder owns `keeper.lock`.
+    if let Some(refusal) =
+        crate::modes::Refusal::protection(crate::state::closed_vault_only(&args.data))
+    {
+        return refusal.print(printer);
+    }
+    if let Err(detail) = crate::state::check_debug_dir(&args.data) {
+        emit(
+            printer,
+            &json!({"ok": false, "error": "state_not_ours", "detail": detail}),
+        );
+        return EXIT_PREREQUISITE;
+    }
+
     // 1. Lock before opening any data.
     let holder = format!("keeper-cli debug app-start, pid {}", std::process::id());
     let lock =
@@ -125,6 +141,14 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                 return EXIT_FAILURE;
             }
         };
+
+    // 1b. Under the acquired lock (before opening any database), also scan
+    // known encrypted stores so a partial restore without envelope/latch
+    // enters recovery instead of opening plain (B1, INV-6).
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&args.data)) {
+        drop(lock);
+        return refusal.print(printer);
+    }
 
     // 2. Settings table.
     let settings = match Settings::open(&args.data) {
@@ -269,6 +293,7 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                     .join(LOCAL_SERVER)
                     .join("domains.json");
                 let kept_groups = kept.clone();
+                let door = crate::shut::door_over(&data_dir, LOCAL_SERVER, &compose_sources, None);
                 let host = GraphWireHost::new(
                     Box::new(policy),
                     held,
@@ -278,7 +303,8 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                 )
                 .with_groups(move |d: &DomainRef| {
                     keeper_accounts::group_listable_in(&kept_groups, &d.domain)
-                });
+                })
+                .behind(door.clone());
                 let bindings = compose_sources
                     .iter()
                     .map(|source| DomainBinding {
@@ -289,12 +315,14 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                         source: Ok(source.clone()),
                     })
                     .collect();
-                let (runtime, _) = crate::compose::build(
+                let (runtime, _) = crate::compose::build_searching(
                     crate::graph::serve_config(&data_dir),
                     Some(LOCAL_SERVER),
                     bindings,
                     Vec::new(),
                     Vec::new(),
+                    None,
+                    Some(&door),
                 )
                 .map_err(|error| error.to_string())?;
                 Ok(Arc::new(runtime.wire_dispatcher(Arc::new(host))) as Arc<dyn Dispatch>)

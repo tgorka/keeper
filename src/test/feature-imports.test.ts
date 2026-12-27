@@ -71,6 +71,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the one editor: quick capture mounts it so there are not two (G2 §4.6); its title rule with it",
   "graph/entry-node-button":
     "a drive entry's way into its graph node, mounted by every Files listing row",
+  "graph-journey/places/contract":
+    "what a place gives the map and is given by it, types alone: a face its feature draws is written to them (D-122)",
   "graph/note-graph-panel": "a note's node on its drive, the Graph tab the note editor mounts",
   "tags/tag-match": "the tag matching rule every tag filter applies",
   "tags/tag-vocabulary-input": "the tag input every tagged surface offers",
@@ -280,7 +282,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(55);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(56);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

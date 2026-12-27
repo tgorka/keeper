@@ -408,6 +408,20 @@ async fn the_answer_says_whose_text_it_is() {
     ] {
         world.put(path, b"Any.");
     }
+    // Saved panels: the person's own files, every condition of D-59 fulfilled in
+    // the inbox, and still an agent's words.
+    let saved = world.put("inbox/new/trip.panel.md", b"A panel.");
+    world.written(&saved);
+    for path in [
+        "files/panels/Trip/before.panel.json",
+        "files/panels/Trip/After.Panel.JSON",
+        "files/panels/Trip/Trip.panel.md",
+        "files/panels/Trip/Trip.panel.sync-conflict-1-laptop.md",
+        "files/panels/Trip/solar.panels.md",
+        "files/panels/Trip/packing.md",
+    ] {
+        world.put(path, b"{}");
+    }
     world.written(&mine);
     world.written(&touched);
     world.saves("ben", &touched, b"Ben's now.");
@@ -436,6 +450,16 @@ async fn the_answer_says_whose_text_it_is() {
         ("messages/chats/a.md", true),
         ("clippings/a.md", true),
         ("wiki/a.md", false),
+        ("inbox/new/trip.panel.md", true),
+        ("files/panels/Trip/before.panel.json", true),
+        ("files/panels/Trip/After.Panel.JSON", true),
+        ("files/panels/Trip/Trip.panel.md", true),
+        (
+            "files/panels/Trip/Trip.panel.sync-conflict-1-laptop.md",
+            true,
+        ),
+        ("files/panels/Trip/solar.panels.md", false),
+        ("files/panels/Trip/packing.md", false),
     ] {
         let told = dev.read(path).await;
         assert!(told.text.is_some(), "{path}");

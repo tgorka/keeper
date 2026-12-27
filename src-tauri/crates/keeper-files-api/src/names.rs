@@ -67,6 +67,29 @@ pub fn conflict_copy_name(
     None
 }
 
+/// `name` as long as a conflict copy of it made on `device` leaves it room, whatever its number: so
+/// long a name is shortened before its ending, for words without a place are found by nobody.
+#[must_use]
+pub fn with_room_for_a_copy<'a>(name: &'a str, device: &str) -> std::borrow::Cow<'a, str> {
+    let longest = "00000000-000000";
+    let marked =
+        keeper_paths::conflict::conflict_name_numbered(Path::new("a"), longest, device, 1000);
+    // All of it but the `a`.
+    let room = MAX_NAME_BYTES.saturating_sub(marked.len() - 1);
+    if name.len() <= room {
+        return name.into();
+    }
+    let (stem, ending) = split_ending(name);
+    // An ending that alone is too long is none.
+    let (stem, ending) = if ending.len() < room {
+        (stem, ending)
+    } else {
+        (name, "")
+    };
+    let end = stem.floor_char_boundary(room - ending.len());
+    format!("{}{ending}", stem[..end].trim_end()).into()
+}
+
 /// The ending of a page of Keeperbook: two dots, and one ending.
 const PAGE: &str = ".page.html";
 /// What stands for it in the name of a conflict copy of one
@@ -219,6 +242,38 @@ impl FileMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_of_the_longest_name_has_one() {
+        let device = "a-device-with-quite-a-long-name-indeed";
+        let stamp = "20261226-184000";
+        let taken: Vec<String> = Vec::new();
+        for (letter, ending) in [("a", ".md"), ("ż", ".page.html"), ("🙂", ""), ("a", ".gz")] {
+            let room = MAX_NAME_BYTES - ending.len();
+            let name = format!("{}{ending}", letter.repeat(room / letter.len()));
+            admit_name(&name).expect("a name");
+            let short = with_room_for_a_copy(&name, device);
+            assert!(
+                short.ends_with(ending) && short.starts_with(letter),
+                "{short}"
+            );
+            let mut taken = taken.clone();
+            for _ in 0..3 {
+                let copy = conflict_copy_name(&short, stamp, device, &taken).expect("a name");
+                admit_name(&copy).expect("a name");
+                assert_eq!(is_page(&copy), is_page(&name), "{copy}");
+                taken.push(fold(&copy));
+            }
+        }
+        // The thousandth fits as well.
+        let name = "a".repeat(MAX_NAME_BYTES);
+        let short = with_room_for_a_copy(&name, device);
+        let last =
+            keeper_paths::conflict::conflict_name_numbered(Path::new(&*short), stamp, device, 1000);
+        assert_eq!(last.len(), MAX_NAME_BYTES);
+        // One that has room is as it was.
+        assert_eq!(with_room_for_a_copy("plan.md", device), "plan.md");
+    }
 
     /// The window's `page-name.test.ts` holds the same names.
     #[test]

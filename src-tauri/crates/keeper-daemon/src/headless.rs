@@ -30,15 +30,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use keeper_daemon_api::{DaemonMode, HeldDomain, HostState};
 use keeper_ports::companion::CompanionServer;
-use keeper_runtime::{LocalDispatcher, Runtime, StartError, WireDispatcher};
+use keeper_runtime::{LocalDispatcher, Runtime, StartError, WeakLocalDispatcher, WireDispatcher};
 use keeper_runtime_api::{
     BoxFuture, Contributions, DomainRef, Facts, Listener, Module, OpError, OpenProposals,
     OperationSpec, ProposalMade, Reply, WireHost, WirePolicy,
 };
-use keeper_wire::{Dispatch, Hooks, Launcher, Limits, ServeError, Server};
+use keeper_wire::{Dispatch, Hooks, Launcher, Limits, LockState, ServeError, Server};
 use keeper_wire_api::DataLock;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use crate::bound::DaemonBound;
 use crate::daemon_hq::DaemonHq;
@@ -51,7 +52,7 @@ use crate::settings::{HostView, Manifests, StateSource, WireModule};
 use crate::shell::{window_cooling_down, window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
 use crate::window::{Subscriptions, WindowHost, WindowModule};
-use crate::{store, A2uiSlot, Core, Start, StateSlot};
+use crate::{store, Core};
 
 /// The doors `keeperd` serves while the wire is on.
 pub const DOORS: &str = "cli,mcp";
@@ -67,9 +68,11 @@ pub const START_WITHIN: Duration = Duration::from_secs(30);
 /// How long [`Headless::stop`] waits, after ending the pair, for the windows
 /// it started to exit on their own (story E03 S1): under a service manager
 /// they live in keeperd's unit, and what is left when keeperd exits is
-/// killed (`KillMode=mixed`), so keeperd outlives them when it can. Well
-/// inside the unit's `TimeoutStopSec=45`.
-pub const WINDOW_EXIT_WITHIN: Duration = Duration::from_secs(10);
+/// killed (`KillMode=mixed`), so keeperd outlives them when it can. More
+/// than the window's own bound for such a stop (`quitting.rs` in the shell),
+/// in which a recording may take 12 seconds to be finished. The stores close
+/// meanwhile.
+pub const WINDOW_EXIT_WITHIN: Duration = Duration::from_secs(15);
 
 /// The reapers of the windows keeperd started: each ends when its window
 /// has exited.
@@ -133,6 +136,8 @@ fn contributions(module: &str) -> &'static Contributions {
 pub enum HeadlessError {
     /// `daemon.mode` is not `daemon` for this data directory (exit 3).
     Embedded,
+    /// This data directory is locked by protection; use [`LockedHeadless`] (D-118).
+    Locked,
     State(StateError),
     /// `a2ui/a2ui.db` did not open.
     A2ui(String),
@@ -146,11 +151,180 @@ impl std::fmt::Display for HeadlessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Embedded => f.write_str("daemon mode is off for this data directory"),
+            Self::Locked => f.write_str("keeper's data on this device is locked"),
             Self::State(error) => write!(f, "wire/state.db: {error}"),
             Self::A2ui(error) => write!(f, "{A2UI_DB}: {error}"),
             Self::Start(error) => write!(f, "keeper's modules did not start: {error}"),
             Self::NoCatalogue(module) => write!(f, "no catalogue for module {module}"),
             Self::Serve(error) => write!(f, "keeper's socket did not start: {error}"),
+        }
+    }
+}
+
+/// Why `keeperd` runs its small locked service instead of opening stores
+/// (D-118, AD-13, E02-REQ-16, INV-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockedState {
+    /// Protected and locked: no key held yet.
+    Locked,
+    /// Protected and needing recovery before opening.
+    Recovery,
+}
+
+impl LockedState {
+    /// The `ServerHello.state` / systemd `STATUS=` word for this state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Locked => keeper_wire_api::STATE_LOCKED,
+            Self::Recovery => keeper_wire_api::STATE_RECOVERY,
+        }
+    }
+
+    const fn wire(self) -> LockState {
+        match self {
+            Self::Locked => LockState::Locked,
+            Self::Recovery => LockState::Recovery,
+        }
+    }
+}
+
+/// Optional `open_window` handler for [`LockedHeadless`] (seam for Story 2.5's
+/// standalone unlock window; defaults to answering `locked` or `recovery`).
+pub type LockedOpenWindow = Arc<dyn Fn(Option<String>) -> BoxFuture<'static, Reply> + Send + Sync>;
+
+/// Supplies the encoded derived-key bundle (`WindowKeysBundle`) for each
+/// `keeper` window spawned by a protected `keeperd` (`E02-REQ-25`, `E02-REQ-26`).
+///
+/// The `bool` argument is `fresh_unlock`: `false` for every ordinary
+/// `open_window` or `window.show` (so the window opens behind the lock screen),
+/// and `true` ONLY for the single explicit [`Headless::open_window_fresh`]
+/// continuation right after `unlock_mode` verified `P`/`R`.
+pub type WindowKeySource =
+    Arc<dyn Fn(bool) -> BoxFuture<'static, Result<Zeroizing<Vec<u8>>, OpError>> + Send + Sync>;
+
+struct LockedLauncher {
+    version: String,
+    state: LockedState,
+    on_open: Option<LockedOpenWindow>,
+}
+
+impl Launcher for LockedLauncher {
+    fn app_version(&self) -> String {
+        self.version.clone()
+    }
+
+    fn has_window(&self) -> bool {
+        false
+    }
+
+    fn switch(&self) -> Option<u64> {
+        None
+    }
+
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply> {
+        if let Some(on_open) = &self.on_open {
+            return on_open(link);
+        }
+        let error = match self.state {
+            LockedState::Locked => crate::shell::device_locked(),
+            LockedState::Recovery => crate::shell::device_recovery(),
+        };
+        Box::pin(async move { Err(error) })
+    }
+}
+
+/// `keeperd`'s small locked service (D-118, AD-13, E02-REQ-16): holds
+/// `keeper.lock`, serves `wire.sock` answering only `open_window` and
+/// `"locked"` / `"recovery"`, opens zero databases, touches zero credentials,
+/// and starts zero network or background tasks.
+pub struct LockedHeadless {
+    server: Server,
+    lock: Arc<DataLock>,
+    state: LockedState,
+}
+
+impl LockedHeadless {
+    /// Start the locked service under `lock` with default wire limits. Must
+    /// run inside a tokio runtime.
+    pub fn start(lock: Arc<DataLock>, state: LockedState) -> Result<Self, HeadlessError> {
+        Self::start_with_open_window(lock, state, None)
+    }
+
+    /// [`Self::start`] with an optional `open_window` handler (Story 2.5 seam).
+    pub fn start_with_open_window(
+        lock: Arc<DataLock>,
+        state: LockedState,
+        on_open: Option<LockedOpenWindow>,
+    ) -> Result<Self, HeadlessError> {
+        let launcher = Arc::new(LockedLauncher {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            state,
+            on_open,
+        });
+        let server = Server::start_locked(
+            Arc::clone(&lock),
+            launcher,
+            state.wire(),
+            Limits::default(),
+            Hooks::default(),
+        )
+        .map_err(HeadlessError::Serve)?;
+        tracing::info!(
+            target: "keeper::daemon",
+            listener = "daemon",
+            state = state.as_str(),
+            doors = "",
+            socket = %server.socket().display(),
+            "daemon.ready"
+        );
+        tracing::info!(
+            target: "keeper::daemon",
+            stores = "",
+            "daemon.stores"
+        );
+        Ok(Self {
+            server,
+            lock,
+            state,
+        })
+    }
+
+    /// Whether this service is locked or in recovery.
+    #[must_use]
+    pub const fn state(&self) -> LockedState {
+        self.state
+    }
+
+    /// The socket's path.
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        self.server.socket()
+    }
+
+    /// Stop draining `wire.sock`, unlink the socket, and hand back the lock.
+    pub async fn stop(self) -> Arc<DataLock> {
+        self.stop_reporting().await.lock
+    }
+
+    /// [`Self::stop`], reporting whether the lock must stay held until exit.
+    pub async fn stop_reporting(self) -> Stopped {
+        let Self { server, lock, .. } = self;
+        let drained = tokio::time::timeout(FRONT_WITHIN, server.drain())
+            .await
+            .is_ok();
+        if drained {
+            tracing::info!(target: "keeper::daemon", "keeper's locked socket drained");
+        } else {
+            tracing::warn!(
+                target: "keeper::daemon",
+                "keeper's locked socket did not drain within the stop's bound; keeperd keeps the data directory's lock until it exits"
+            );
+            std::mem::forget(Arc::clone(&lock));
+        }
+        Stopped {
+            lock,
+            lock_kept: !drained,
         }
     }
 }
@@ -222,6 +396,36 @@ impl WireHost for DaemonHost {
         })
     }
 
+    fn names_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        input: &serde_json::Value,
+        changes: bool,
+    ) -> bool {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            // Plain local-only vaults (not backed by a synced drive) have no
+            // graph nodes or drive folders; the shell's OpenVaults enforces
+            // all property/text/tag rules on them. Synced drive vaults
+            // (`files-*`) always go through the live host and fail closed if
+            // unbound or unreadable.
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return false;
+            }
+        }
+        self.live().names_private(place, input, changes)
+    }
+    fn without_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return Some(answer);
+            }
+        }
+        self.live().without_private(place, answer)
+    }
     fn actor(&self, domain: &DomainRef) -> Option<String> {
         self.live().actor(domain)
     }
@@ -298,13 +502,13 @@ impl CloseWindow {
                     transcription: Some(false),
                     unsaved_files: Some(0),
                     unsaved_drafts: Some(0),
-                    waiting_uploads: None,
+                    uploads: None,
                 }
             } else {
                 crate::shell::WindowFacts::default()
             }
         };
-        facts.waiting_uploads = u32::try_from(self.uploads.running()).ok();
+        facts.uploads = u32::try_from(self.uploads.running()).ok();
         facts
     }
 }
@@ -395,6 +599,8 @@ fn clear_start(
 /// What `open_window` needs to start keeper's window and serve its pair.
 struct Starts {
     starter: Option<ShellStarter>,
+    /// Optional derived-key bundle supplier on a protected device.
+    window_keys: Option<WindowKeySource>,
     /// How long a started window has to attach ([`START_WITHIN`]).
     within: Duration,
     local: Arc<dyn Dispatch>,
@@ -445,21 +651,24 @@ impl Launcher for DaemonLauncher {
                 shell.open_window(link).await?;
                 return Ok(serde_json::json!({"window": "focused"}));
             }
-            start_window(&starts, &shell, link, None)?;
+            // Ordinary `open_window` always passes `fresh_unlock = false` so a
+            // protected window starts locked (`E02-REQ-26`).
+            start_window(&starts, &shell, link, None, false).await?;
             Ok(serde_json::json!({"window": "started"}))
         })
     }
 }
 
 /// Start keeper's window once, unless a start is in progress (then keep the
-/// newest link or `window.show` event for it). `Err`: no starter, the start
-/// failed, or the last one failed and its cooldown has not passed
-/// ([`Starting::failed`]).
-fn start_window(
+/// newest link or `window.show` event for it). `Err`: no starter, the key
+/// bundle could not be obtained, the start failed, or the last one failed and
+/// its cooldown has not passed ([`Starting::failed`]).
+async fn start_window(
     starts: &Arc<Starts>,
     shell: &ShellLink,
     link: Option<String>,
     show: Option<keeper_daemon_api::WindowShowEvent>,
+    fresh_unlock: bool,
 ) -> Result<(), OpError> {
     let Some(starter) = starts.starter.clone() else {
         return Err(window_unstarted());
@@ -470,6 +679,9 @@ fn start_window(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if starting.active {
+            if fresh_unlock {
+                return Err(window_unstarted());
+            }
             if link.is_some() {
                 starting.link = link;
             }
@@ -490,7 +702,18 @@ fn start_window(
         starting: Arc::clone(&starts.starting),
         finished: false,
     };
-    let started = match spawn(&starter, &starts.windows) {
+    let key_bytes = match &starts.window_keys {
+        Some(source) => match source(fresh_unlock).await {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                guard.finish(false);
+                tracing::warn!(target: "keeper::daemon", reason = %error.reason, "keeper's window keys could not be fetched");
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let started = match spawn(&starter, &starts.windows, key_bytes) {
         Ok(started) => started,
         Err(error) => {
             guard.finish(false);
@@ -543,8 +766,12 @@ fn installed_starter() -> Option<ShellStarter> {
 
 /// Start the shell and hand back `keeperd`'s end of its pair; its process is
 /// reaped in a task, kept in `windows`.
-fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStream> {
-    let started = starter.start()?;
+fn spawn(
+    starter: &ShellStarter,
+    windows: &Windows,
+    key_bytes: Option<Zeroizing<Vec<u8>>>,
+) -> std::io::Result<UnixStream> {
+    let started = starter.start_with_key_bytes(key_bytes)?;
     let reaper = crate::start::reap(started.child);
     let mut windows = windows.lock().unwrap_or_else(PoisonError::into_inner);
     windows.retain(|reaper| !reaper.is_finished());
@@ -566,10 +793,11 @@ pub fn companion_binding_free(operation: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn modules(
     store: &Arc<StateStore>,
-    a2ui: A2uiSlot,
+    a2ui_store: Arc<OnceLock<Arc<keeper_a2ui::Store>>>,
+    a2ui_failed: Arc<AtomicBool>,
     link: &ShellLink,
     inner: &Arc<Core>,
-    local: &Arc<OnceLock<LocalDispatcher>>,
+    local: &Arc<OnceLock<WeakLocalDispatcher>>,
     manifests: Option<Manifests>,
     view: HostView,
     window: WindowModule,
@@ -608,7 +836,9 @@ fn modules(
             )
             .with_view(view),
         ),
-        crate::desktop::a2ui_module(a2ui),
+        Arc::new(
+            keeper_a2ui::A2uiModule::opening_shared(a2ui_store).with_shared_failure(a2ui_failed),
+        ),
         // Story E05 S2 (D-1): the window's Hq-backed features, the person's
         // over the pair alone (every operation `decide` or `secret`).
         Arc::new(window),
@@ -694,8 +924,11 @@ fn domain_stores(data_dir: &Path, hq: &keeper_hq_client::Hq) -> Vec<String> {
 }
 
 /// The data directory's one A2UI store, `keeperd`'s, and what runs it.
+/// Held via ref-counted `Arc`s (never `Box::leak`) so returning to
+/// `LockedHeadless` in the same process drops `a2ui.db` and closes its FD.
 struct A2uiOwned {
-    slot: A2uiSlot,
+    store: Arc<OnceLock<Arc<keeper_a2ui::Store>>>,
+    failed: Arc<AtomicBool>,
     /// Set once a sync backend runs (agent panels sync, E05-REQ-11).
     synced: Arc<AtomicBool>,
     /// The opening's task, then the backend's run loop, stopped at
@@ -710,19 +943,19 @@ struct A2uiOwned {
     stopping: watch::Sender<bool>,
 }
 
-/// The whole stop's bound (the re-check of story E05 S2): the socket's
-/// drain, the window's wait ([`WINDOW_EXIT_WITHIN`]), the inner core and
-/// the A2UI opening ([`A2UI_STOP_WAIT`]), [`A2UI_FLUSH`], the window's
-/// uploads with the drives' drivers ([`UPLOAD_STOP_WAIT`]) and
-/// [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`] each wait for their own bound or what is left of
-/// this one, first come. Inside the unit's `TimeoutStopSec=45` (story E03
-/// S1), with room to exit: a stage cut short only keeps the lock.
+/// The whole stop's bound (the re-check of story E05 S2), inside the unit's
+/// `TimeoutStopSec=45` (story E03 S1) with room to exit. Three parts, and none can eat
+/// into another: what is asked of keeperd ends within [`FRONT_WITHIN`]; then, side by
+/// side, the windows keeperd started have [`WINDOW_EXIT_WITHIN`], and the stores close.
+/// Of those the inner core and the A2UI opening ([`A2UI_STOP_WAIT`]) with
+/// [`A2UI_FLUSH`] behind them go beside the uploads, the drives and the index
+/// ([`UPLOAD_STOP_WAIT`]); then come [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`]. A stage
+/// cut short only keeps the lock.
 pub const STOP_WITHIN: Duration = Duration::from_secs(40);
 
-/// The socket's drain's share of [`STOP_WITHIN`] (Neon round 3): what a
-/// stalled wire command may hold the stop for, leaving the rest to the
-/// stages that close the stores.
-const DRAIN_WITHIN: Duration = Duration::from_secs(15);
+/// What a switch being followed and a stalled wire command may hold the stop for
+/// together (Neon round 3): the stages that close the stores have the rest.
+const FRONT_WITHIN: Duration = Duration::from_secs(12);
 
 /// How the stop's A2UI flush ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -776,15 +1009,7 @@ const UPLOAD_STOP_WAIT: Duration = Duration::from_secs(10);
 /// sent by the next start's catch-up.
 const A2UI_FLUSH: Duration = Duration::from_secs(2);
 
-/// A slot of its own for this `keeperd`: leaked, as the app's static one.
-fn a2ui_slot() -> A2uiSlot {
-    A2uiSlot {
-        store: Box::leak(Box::new(OnceLock::new())),
-        failed: Box::leak(Box::new(AtomicBool::new(false))),
-    }
-}
-
-/// Open the A2UI store into `owned.slot` (KD/AD-11): at once, local only,
+/// Open the A2UI store into `owned.store` (KD/AD-11): at once, local only,
 /// with no `a2ui.sync_target` set (`Err` fails the start); with one set, in
 /// the background, through the target's domain once keeperd's `Hq` links it
 /// within [`crate::a2ui_sync::LINK_WAIT`], else local only with one warning
@@ -800,7 +1025,7 @@ fn open_a2ui(
         store::opened(A2UI_DB);
         let composed = keeper_a2ui::compose(data_dir, Arc::new(keeper_a2ui::SystemClock), None)
             .map_err(|error| HeadlessError::A2ui(error.to_string()))?;
-        let _ = owned.slot.store.set(composed.store);
+        let _ = owned.store.set(composed.store);
         return Ok(());
     }
     let (dir, state, running) = (data_dir.to_path_buf(), Arc::clone(store), Arc::clone(owned));
@@ -850,17 +1075,17 @@ fn open_a2ui(
             Ok(Some(Ok(composed))) => composed,
             Ok(None) => return,
             Ok(Some(Err(error))) => {
-                running.slot.failed.store(true, Ordering::Release);
+                running.failed.store(true, Ordering::Release);
                 tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
                 return;
             }
             Err(error) => {
-                running.slot.failed.store(true, Ordering::Release);
+                running.failed.store(true, Ordering::Release);
                 tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store's opening did not finish");
                 return;
             }
         };
-        let _ = running.slot.store.set(composed.store);
+        let _ = running.store.set(composed.store);
         let Some(backend) = composed.sync else {
             return;
         };
@@ -896,6 +1121,8 @@ struct Owned {
     /// The person's own companion server (CO/AD-3): none, unless `keeperd`'s
     /// own start or a test names one.
     companion: Option<Arc<dyn CompanionServer>>,
+    /// Derived-key bundle supplier for spawned windows on a protected device.
+    window_keys: Option<WindowKeySource>,
 }
 
 impl Owned {
@@ -904,6 +1131,7 @@ impl Owned {
             require_mode: true,
             hq,
             companion: None,
+            window_keys: None,
         }
     }
 
@@ -912,11 +1140,17 @@ impl Owned {
             require_mode: false,
             hq,
             companion: None,
+            window_keys: None,
         }
     }
 
     fn with_companion(mut self, companion: Option<Arc<dyn CompanionServer>>) -> Self {
         self.companion = companion;
+        self
+    }
+
+    fn with_window_keys(mut self, window_keys: Option<WindowKeySource>) -> Self {
+        self.window_keys = window_keys;
         self
     }
 }
@@ -929,6 +1163,7 @@ pub struct Headless {
     local: LocalDispatcher,
     wire: WireDispatcher,
     link: ShellLink,
+    starts: Arc<Starts>,
     store: Arc<StateStore>,
     a2ui: Arc<A2uiOwned>,
     /// The modules bound over keeperd's `Hq` (story E05 S1).
@@ -941,6 +1176,8 @@ pub struct Headless {
     subscriptions: Arc<Subscriptions>,
     /// What the window's commands run over (its uploads among them).
     window_host: Arc<WindowHost>,
+    /// `window.show` host whose delivery closure is cleared on stop.
+    show_host: Arc<crate::window::ShowHost>,
     /// Ends the inner core's binding and the stores' log.
     inner_quit: watch::Sender<bool>,
     /// The inner core's binding, the listed domains' follower and the
@@ -1146,6 +1383,41 @@ impl Headless {
         )
     }
 
+    /// [`Self::start_service`] for a protected installation once `keeper-key`
+    /// has opened and `keeperd` has unlocked `keeper-keyed` and `keeper-sealed`:
+    /// supplies `window_keys` to every spawned window (`E02-REQ-25`, `E02-REQ-26`).
+    pub fn start_protected(
+        lock: Arc<DataLock>,
+        build: String,
+        hq: Option<DaemonHq>,
+        window_keys: WindowKeySource,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(
+            lock,
+            build,
+            Limits::default(),
+            installed_starter(),
+            START_WITHIN,
+            Manifests::this_install(),
+            Owned::service(hq)
+                .with_companion(crate::companion::this_install())
+                .with_window_keys(Some(window_keys)),
+        )
+    }
+
+    /// Directly spawn (or focus) keeper's window as the immediate continuation
+    /// of a fresh `P`/`R` unlock (`fresh_unlock = true`).
+    ///
+    /// This flag is NEVER stored on [`Headless`] or [`Starts`]: only this one
+    /// call passes `fresh_unlock = true`, so any subsequent `open_window` or
+    /// `window.show` spawns a window with `starts_locked = true` (`E02-REQ-26`).
+    pub async fn open_window_fresh(&self, link: Option<String>) -> Result<(), OpError> {
+        if self.link.attached() {
+            return Err(window_unstarted());
+        }
+        start_window(&self.starts, &self.link, link, None, true).await
+    }
+
     fn start_inner(
         lock: Arc<DataLock>,
         build: String,
@@ -1159,8 +1431,12 @@ impl Headless {
             require_mode,
             hq,
             companion,
+            window_keys,
         } = owned;
         let data_dir = lock.data_dir().to_path_buf();
+        if keeper_keyed::is_dir_shut(&data_dir) {
+            return Err(HeadlessError::Locked);
+        }
         // A refused start creates nothing and leaves the one-time migration
         // to the first start in daemon mode or the first `--service` start
         // (which skips the refusal and runs the migration as it opens the
@@ -1197,25 +1473,22 @@ impl Headless {
         // module (over keeperd's store) is listed and never reached: the
         // switch, the policy and the reach list read keeperd's `state.db`
         // with no second path.
-        let state_slot: &'static OnceLock<Arc<StateStore>> = Box::leak(Box::new(OnceLock::new()));
-        let _ = state_slot.set(Arc::clone(&store));
         let inner = Arc::new(
-            Core::start(Start {
-                build: build.clone(),
-                reserved_actions: Vec::new(),
-                a2ui: None,
-                state: Some(StateSlot {
-                    store: state_slot,
-                    host: HostState::Daemon,
-                }),
+            Core::start_with_open_state(
+                build.clone(),
+                Vec::new(),
+                Arc::clone(&store),
+                HostState::Daemon,
                 companion,
-            })
+            )
             .map_err(HeadlessError::Start)?,
         );
         // KD/AD-11, E05-REQ-11: the one A2UI store, synced through keeperd's
-        // own replica of the target's domain when one is set.
+        // own replica of the target's domain when one is set. Owned by `Headless`
+        // (no `Box::leak`) so returning to `LockedHeadless` drops `a2ui.db`.
         let a2ui = Arc::new(A2uiOwned {
-            slot: a2ui_slot(),
+            store: Arc::new(OnceLock::new()),
+            failed: Arc::new(AtomicBool::new(false)),
             synced: Arc::new(AtomicBool::new(false)),
             task: Mutex::new(None),
             backend: Mutex::new(None),
@@ -1265,7 +1538,8 @@ impl Headless {
         let starting = Arc::new(Mutex::new(Starting::default()));
         let composed = modules(
             &store,
-            a2ui.slot,
+            Arc::clone(&a2ui.store),
+            Arc::clone(&a2ui.failed),
             &link,
             &inner,
             &local_slot,
@@ -1281,7 +1555,7 @@ impl Headless {
             hq.as_ref().map(DaemonHq::hq),
         )?;
         let (runtime, local) = Runtime::build(info, composed).map_err(HeadlessError::Start)?;
-        let _ = local_slot.set(local.clone());
+        let _ = local_slot.set(local.downgrade());
         let channel: Arc<dyn Dispatch> =
             Arc::new(LocalChannel::new(local.clone(), version.clone(), digest));
         let host: Arc<dyn WireHost> = Arc::new(DaemonHost::new(
@@ -1295,6 +1569,7 @@ impl Headless {
         let windows: Windows = Arc::default();
         let starts = Arc::new(Starts {
             starter,
+            window_keys,
             within: start_within,
             local: Arc::clone(&channel),
             limits: limits.clone(),
@@ -1304,16 +1579,18 @@ impl Headless {
         });
         {
             let show_shell = link.clone();
-            let show_starts = Arc::clone(&starts);
+            let show_starts = Arc::downgrade(&starts);
             show_host.set_deliver(Some(Arc::new(move |event| {
                 let shell = show_shell.clone();
-                let starts = Arc::clone(&show_starts);
+                let starts = show_starts.upgrade();
                 Box::pin(async move {
                     if shell.attached() {
                         return shell.window_show(&event).await;
                     }
-                    if event.bring_forward && starts.starter.is_some() {
-                        return start_window(&starts, &shell, None, Some(event));
+                    if let Some(starts) = starts {
+                        if event.bring_forward && starts.starter.is_some() {
+                            return start_window(&starts, &shell, None, Some(event), false).await;
+                        }
                     }
                     Err(crate::shell::window_closed())
                 })
@@ -1323,7 +1600,7 @@ impl Headless {
             store: Arc::clone(&store),
             link: link.clone(),
             version,
-            starts,
+            starts: Arc::clone(&starts),
         });
         // The first read of the switch before the socket is bound: its first
         // connection meets the state the setting says, and so does the
@@ -1419,6 +1696,7 @@ impl Headless {
             let ds_hq = hq.hq();
             let ds_host = Arc::clone(&window_host);
             let ds_reconcile = hq.hq();
+            let mut quit = inner_quit.subscribe();
             inner_tasks.push(tokio::spawn(keeper_hq_client::drive_settings::follow(
                 ds_hq,
                 keeper_core::org_account::layout::DeviceClass::Desktop,
@@ -1426,12 +1704,16 @@ impl Headless {
                 Arc::new(crate::ports::open_files_here),
                 move |layers| {
                     ds_host.set_drive_settings(layers.clone());
+                    // The follower's own, so that it ends with keeperd's stop.
                     let reconcile = Arc::clone(&ds_reconcile);
-                    tokio::spawn(async move {
+                    async move {
                         if let Err(error) = reconcile.reconcile().await {
                             tracing::warn!(target: "keeper::daemon", %error, "the agents server did not follow drive settings");
                         }
-                    });
+                    }
+                },
+                async move {
+                    let _ = quit.wait_for(|quit| *quit).await;
                 },
             )));
         }
@@ -1442,6 +1724,7 @@ impl Headless {
             local,
             wire,
             link,
+            starts,
             store,
             a2ui,
             inner,
@@ -1449,6 +1732,7 @@ impl Headless {
             drives,
             subscriptions,
             window_host,
+            show_host,
             inner_quit,
             inner_tasks,
             channel,
@@ -1508,7 +1792,7 @@ impl Headless {
     /// The data directory's one A2UI store (KD/AD-11), once it opened.
     #[must_use]
     pub fn a2ui(&self) -> Option<Arc<keeper_a2ui::Store>> {
-        self.a2ui.slot.store.get().cloned()
+        self.a2ui.store.get().cloned()
     }
 
     /// The inner core over keeperd's `Hq` (story E05 S1).
@@ -1570,14 +1854,35 @@ impl Headless {
     /// process. The whole stop runs under one deadline, [`STOP_WITHIN`]:
     /// each stage waits for its own bound or what is left of it.
     pub async fn stop_reporting(self) -> Stopped {
-        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
-        let within = |bound: Duration| deadline.min(tokio::time::Instant::now() + bound);
+        self.stop_reporting_with(
+            STOP_WITHIN,
+            UPLOAD_STOP_WAIT,
+            |inner| tokio::task::spawn_blocking(move || inner.stop_search()),
+            |deadline, hq| async move { close_replicas(deadline, &hq).await },
+        )
+        .await
+    }
+
+    async fn stop_reporting_with<S, C, CFut>(
+        self,
+        stop_within: Duration,
+        driver_wait: Duration,
+        stop_search: S,
+        close_hq: C,
+    ) -> Stopped
+    where
+        S: FnOnce(Arc<Core>) -> tokio::task::JoinHandle<()>,
+        C: FnOnce(tokio::time::Instant, DaemonHq) -> CFut,
+        CFut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + stop_within;
+        let within = |bound| until(deadline, bound);
         let Self {
             server,
             lock,
             quit,
             pair_quit,
-            follow,
+            mut follow,
             inner,
             inner_quit,
             inner_tasks,
@@ -1588,140 +1893,85 @@ impl Headless {
             windows,
             subscriptions,
             window_host,
+            show_host,
+            runtime,
+            local,
+            wire,
+            starts,
+            store,
+            channel,
             ..
         } = self;
         quit.send_replace(true);
-        let _ = tokio::time::timeout_at(deadline, follow).await;
-        // The drain has its own share of the deadline (Neon round 3): a
-        // stalled wire command never eats the stages that close the stores.
-        if tokio::time::timeout_at(within(DRAIN_WITHIN), server.drain())
-            .await
-            .is_ok()
-        {
+        let front = within(FRONT_WITHIN);
+        if tokio::time::timeout_at(front, &mut follow).await.is_err() {
+            follow.abort();
+        }
+        let drained = tokio::time::timeout_at(front, server.drain()).await.is_ok();
+        if drained {
             tracing::info!(target: "keeper::daemon", "keeper's socket drained");
         } else {
-            tracing::warn!(target: "keeper::daemon", "keeper's socket did not drain within the stop's bound");
+            tracing::warn!(target: "keeper::daemon", "keeper's socket did not drain within the stop's bound; keeperd keeps the data directory's lock until it exits");
         }
         // Relayed calls have been answered; a stream still relayed from the
         // window (one keeperd's own code opened, not a socket's) ends
         // `stopping`, and the window is told `cancel` for it. The shell's
-        // pair ends now, and keeper's window exits with it. keeperd waits
-        // for the windows it started (story E03 S1): under the service
-        // manager they share its unit, and whatever outlives keeperd there
-        // is killed, not closed.
+        // pair ends now, and keeper's window exits with it: from here on
+        // neither asks the other for anything, so keeperd closes its stores
+        // while it waits for the windows it started (story E03 S1). Under the
+        // service manager they share its unit, and whatever outlives keeperd
+        // there is killed, not closed.
         link.end_streams(stopping());
         pair_quit.send_replace(true);
-        let started: Vec<_> =
-            std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
-        if !started.is_empty() {
-            let exited = tokio::time::timeout_at(within(WINDOW_EXIT_WITHIN), async {
-                for reaper in started {
-                    let _ = reaper.await;
+        let stores = async {
+            // Story E05 S1: the inner core stops binding, the A2UI store's sync
+            // loop ends, and the `Hq` closes every replica before the lock goes.
+            // Something cut short, here or in the drain, may still run over a store on
+            // a thread the runtime cannot stop: the lock is then kept until keeperd
+            // exits (INV-1), and keeperd lets its runtime go at once.
+            inner_quit.send_replace(true);
+            let panels = stop_panels(deadline, inner_tasks, &a2ui);
+            let drivers = stop_drivers_with(
+                deadline,
+                driver_wait,
+                drives,
+                &window_host,
+                &subscriptions,
+                || stop_search(inner),
+            );
+            let (panels_run, drivers_stop) = tokio::join!(panels, drivers);
+            let replicas_run = match hq {
+                Some(hq) if drivers_stop.search_joined => close_hq(deadline, hq).await,
+                Some(_hq) => {
+                    // Do not race replica teardown against a still-running
+                    // search / private warmer worker thread: leave replicas
+                    // unclosed and keep the data lock until process exit.
+                    tracing::warn!(
+                        target: "keeper::daemon",
+                        "skipping replica close because search and private warmer stop did not confirm join; keeperd keeps the data directory's lock until it exits"
+                    );
+                    true
                 }
-            })
-            .await;
-            if exited.is_err() {
-                tracing::warn!(
-                    target: "keeper::daemon",
-                    within_s = WINDOW_EXIT_WITHIN.as_secs(),
-                    "keeper's window did not exit after its channel closed; keeperd stops without it"
-                );
-            }
-        }
-        // Story E05 S1: the inner core stops binding, the A2UI store's sync
-        // loop ends, and the `Hq` closes every replica before the lock goes.
-        inner_quit.send_replace(true);
-        let task = a2ui
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        a2ui.stopping.send_replace(true);
-        // One bound for the inner tasks and the A2UI opening together.
-        let until = within(A2UI_STOP_WAIT);
-        for mut task in inner_tasks {
-            if tokio::time::timeout_at(until, &mut task).await.is_err() {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        if let Some(mut task) = task {
-            if tokio::time::timeout_at(until, &mut task).await.is_err() {
-                tracing::warn!(target: "keeper::daemon", "a2ui: the store's opening did not end within the stop's bound");
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        let backend = a2ui
-            .backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        // Something cut short past here may still run over a store on a
-        // thread the runtime cannot stop: the lock is then kept until keeperd
-        // exits (INV-1), and keeperd lets its runtime go at once.
-        let mut keep_lock = false;
-        if let Some(backend) = backend {
-            match flush_a2ui(deadline, within(A2UI_FLUSH), move || backend.flush_all()).await {
-                Flushed::Written => {}
-                Flushed::NotWritten => {
-                    tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
-                }
-                Flushed::StillRunning => {
-                    keep_lock = true;
-                    tracing::warn!(target: "keeper::daemon", "a2ui: the flush was still running at the stop's bound; keeperd keeps the data directory's lock until it exits");
-                }
-            }
-        }
-        // Story E05 S2 (the security review): the window's subscriptions end,
-        // every upload is asked to stop before its next file, and keeperd
-        // waits for them before the replicas close. One still running past
-        // the bound keeps the data directory's lock until keeperd exits.
-        // The drives' drivers and the search index end alongside, within the
-        // same bound. What the index has not written it reads again at the
-        // next start, so it never keeps the lock.
-        subscriptions.end_all();
-        window_host.uploads().cancel_all();
-        let search = tokio::task::spawn_blocking(move || inner.stop_search());
-        let (uploads_stopped, drives_stopped, _) =
-            tokio::time::timeout_at(within(UPLOAD_STOP_WAIT), async {
-                tokio::join!(
-                    window_host.uploads().wait(UPLOAD_STOP_WAIT),
-                    drives.stop(),
-                    search
-                )
-            })
-            .await
-            .unwrap_or((false, false, Ok(())));
-        if !uploads_stopped {
-            tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
-        }
-        if !drives_stopped {
-            tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
-        }
-        keep_lock |= !uploads_stopped || !drives_stopped;
-        if let Some(hq) = hq {
-            if tokio::time::timeout_at(within(HQ_STOP_WITHIN), hq.shutdown())
-                .await
-                .is_ok()
-            {
-                tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
-            } else {
-                // A replica's owner may still hold its SQLite file on a
-                // thread of its own that keeperd's runtime does not wait
-                // for: the lock is kept until this process exits (the
-                // kernel lets go of it with the descriptor), never handed
-                // back while a replica may be open (INV-1).
-                keep_lock = true;
-                tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
-            }
-            if tokio::time::timeout_at(within(SETTLE_WITHIN), hq.settle())
-                .await
-                .is_err()
-            {
-                tracing::warn!(target: "keeper::daemon", within_s = SETTLE_WITHIN.as_secs(), "what was sent to sign this device in was not answered within the stop's bound; the person may have to sign in again");
-            }
-        }
+                None => false,
+            };
+            panels_run || drivers_stop.still_running || replicas_run
+        };
+        let (stores_run, ()) = tokio::join!(stores, windows_exit(deadline, &windows));
+        // Explicitly release every store-bearing handle before handing the lock
+        // back so relocking within the same `keeperd` process closes all SQLite FDs.
+        show_host.set_deliver(None);
+        drop(starts);
+        drop(local);
+        drop(wire);
+        drop(channel);
+        drop(runtime);
+        drop(window_host);
+        drop(link);
+        drop(subscriptions);
+        drop(show_host);
+        drop(a2ui);
+        drop(store);
+        let keep_lock = stores_run || !drained;
         if keep_lock {
             std::mem::forget(Arc::clone(&lock));
         }
@@ -1730,6 +1980,188 @@ impl Headless {
             lock_kept: keep_lock,
         }
     }
+}
+
+fn until(deadline: tokio::time::Instant, bound: Duration) -> tokio::time::Instant {
+    deadline.min(tokio::time::Instant::now() + bound)
+}
+
+/// Wait for the windows keeperd started to exit on their own.
+async fn windows_exit(deadline: tokio::time::Instant, windows: &Windows) {
+    let started: Vec<_> =
+        std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
+    let exited = tokio::time::timeout_at(until(deadline, WINDOW_EXIT_WITHIN), async {
+        for reaper in started {
+            let _ = reaper.await;
+        }
+    });
+    if exited.await.is_err() {
+        tracing::warn!(
+            target: "keeper::daemon",
+            within_s = WINDOW_EXIT_WITHIN.as_secs(),
+            "keeper's window did not exit after its channel closed; keeperd stops without it"
+        );
+    }
+}
+
+/// Wait for `task` until `by`, else cut it off. Whether something of it may still run:
+/// one that is cut off ends where it waits next, which may be never, and what it began on
+/// a thread goes on. So nobody waits for that.
+async fn cut_off_at(by: tokio::time::Instant, mut task: tokio::task::JoinHandle<()>) -> bool {
+    let ended = tokio::time::timeout_at(by, &mut task).await.is_ok();
+    if !ended {
+        task.abort();
+    }
+    !ended
+}
+
+/// End the inner core's tasks and the A2UI store's, and write the store's last rows.
+/// Whether something still runs over it.
+async fn stop_panels(
+    deadline: tokio::time::Instant,
+    inner_tasks: Vec<tokio::task::JoinHandle<()>>,
+    a2ui: &A2uiOwned,
+) -> bool {
+    let task = a2ui
+        .task
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    a2ui.stopping.send_replace(true);
+    // One bound for the inner tasks and the A2UI opening together.
+    let by = until(deadline, A2UI_STOP_WAIT);
+    let mut runs = false;
+    for task in inner_tasks {
+        runs |= cut_off_at(by, task).await;
+    }
+    if let Some(task) = task {
+        if cut_off_at(by, task).await {
+            runs = true;
+            tracing::warn!(target: "keeper::daemon", "a2ui: the store's opening did not end within the stop's bound");
+        }
+    }
+    let backend = a2ui
+        .backend
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(backend) = backend else {
+        return runs;
+    };
+    let by = until(deadline, A2UI_FLUSH);
+    match flush_a2ui(deadline, by, move || backend.flush_all()).await {
+        Flushed::Written => runs,
+        Flushed::NotWritten => {
+            tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
+            runs
+        }
+        Flushed::StillRunning => {
+            tracing::warn!(target: "keeper::daemon", "a2ui: the flush was still running at the stop's bound; keeperd keeps the data directory's lock until it exits");
+            true
+        }
+    }
+}
+
+/// Outcome of stopping uploads, drive drivers, and search / private warmer
+/// before closing HQ replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DriversStop {
+    /// Whether any upload, drive pass, or search/warmer stop failed to confirm
+    /// completion within the bound (so the data lock must stay held until exit).
+    still_running: bool,
+    /// Whether `Core::stop_search` (which stops both search and the private
+    /// warmer worker) confirmed completion (`Ok(Ok(()))`). When `false`,
+    /// replica closure is skipped so it cannot race a still-running worker.
+    search_joined: bool,
+}
+
+/// Story E05 S2 (the security review): the window's subscriptions end, every upload is
+/// asked to stop before its next file, and keeperd waits for them before the replicas
+/// close. One still running past the bound keeps the data directory's lock until keeperd
+/// exits. The drives' drivers and `Core::stop_search` (search index + private warmer)
+/// end alongside within the same bound; if `stop_search` does not confirm join, replica
+/// teardown is skipped and the lock stays held until keeperd exits.
+async fn stop_drivers_with<S>(
+    deadline: tokio::time::Instant,
+    bound: Duration,
+    drives: Arc<Drives>,
+    window_host: &WindowHost,
+    subscriptions: &Subscriptions,
+    stop_search: S,
+) -> DriversStop
+where
+    S: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    subscriptions.end_all();
+    window_host.uploads().cancel_all();
+    let by = until(deadline, bound);
+    let search = stop_search();
+    let (uploads_stopped, drives_stopped, search_result) = tokio::join!(
+        async {
+            tokio::time::timeout_at(by, window_host.uploads().wait(bound))
+                .await
+                .unwrap_or(false)
+        },
+        async {
+            tokio::time::timeout_at(by, drives.stop())
+                .await
+                .unwrap_or(false)
+        },
+        tokio::time::timeout_at(by, search),
+    );
+    let search_joined = match search_result {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                %error,
+                "search and private warmer stop did not join cleanly; keeperd keeps the data directory's lock until it exits"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                within_s = bound.as_secs(),
+                "search and private warmer stop did not join within the stop's bound; keeperd keeps the data directory's lock until it exits"
+            );
+            false
+        }
+    };
+    if !uploads_stopped {
+        tracing::warn!(target: "keeper::daemon", within_s = bound.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
+    }
+    if !drives_stopped {
+        tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
+    }
+    DriversStop {
+        still_running: !uploads_stopped || !drives_stopped || !search_joined,
+        search_joined,
+    }
+}
+
+/// Close every replica, then wait for what was sent to sign this device in. Whether a
+/// replica may still be open.
+async fn close_replicas(deadline: tokio::time::Instant, hq: &DaemonHq) -> bool {
+    let closed = tokio::time::timeout_at(until(deadline, HQ_STOP_WITHIN), hq.shutdown())
+        .await
+        .is_ok();
+    if closed {
+        tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
+    } else {
+        // A replica's owner may still hold its SQLite file on a thread of its own that
+        // keeperd's runtime does not wait for: the lock is kept until this process exits
+        // (the kernel lets go of it with the descriptor), never handed back while a
+        // replica may be open (INV-1).
+        tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
+    }
+    if tokio::time::timeout_at(until(deadline, SETTLE_WITHIN), hq.settle())
+        .await
+        .is_err()
+    {
+        tracing::warn!(target: "keeper::daemon", within_s = SETTLE_WITHIN.as_secs(), "what was sent to sign this device in was not answered within the stop's bound; the person may have to sign in again");
+    }
+    !closed
 }
 
 /// What [`Headless::stop_reporting`] hands back.
@@ -1878,11 +2310,21 @@ fn stopping() -> OpError {
 /// The stores the manifest gives `keeperd`.
 #[must_use]
 pub fn owned_stores() -> Vec<&'static str> {
-    STORES
+    // Keep the diagnostic concise. domain_stores adds the actual held
+    // paths, so list their common root once instead of every pattern.
+    let mut stores: Vec<_> = STORES
         .iter()
         .filter(|store| store.owner == Owner::Daemon)
-        .map(|store| store.path)
-        .collect()
+        .map(|store| {
+            if store.path.starts_with("hq/") {
+                "hq"
+            } else {
+                store.path
+            }
+        })
+        .collect();
+    stores.dedup();
+    stores
 }
 
 #[cfg(test)]
@@ -2060,6 +2502,207 @@ mod stop_tests {
             started.elapsed()
         );
     }
+
+    /// A window that never goes, two of the inner core's tasks and the opening of the
+    /// panels' store that cannot be cut off, all in one stop: each has its own time and
+    /// takes none of the others', the stop ends, and the lock stays with this process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_stages_neither_add_up_nor_give_the_lock_away() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
+        let mut headless =
+            Headless::start_service_with(lock, "test".into(), Limits::default(), None, None)
+                .unwrap();
+        // Work on a thread: nothing but its own end stops it.
+        let (over, _) = tokio::sync::broadcast::channel::<()>(1);
+        let work = || {
+            let mut over = over.subscribe();
+            tokio::task::spawn_blocking(move || drop(over.blocking_recv()))
+        };
+        headless.inner_tasks.extend([work(), work()]);
+        *headless.a2ui.task.lock().unwrap() = Some(work());
+        headless.windows.lock().unwrap().push(work());
+        let began = Instant::now();
+        let stopped = headless.stop_reporting().await;
+        let took = began.elapsed();
+        assert!(stopped.lock_kept);
+        // The slowest stage there is, and a little: not one after the other.
+        let slowest = super::WINDOW_EXIT_WITHIN;
+        assert!(took >= slowest && took < slowest * 2, "{took:?}");
+        assert!(took < super::STOP_WITHIN);
+        drop(stopped);
+        DataLock::acquire(dir.path(), "the next keeperd").expect_err("still held");
+        drop(over);
+    }
+
+    struct EmptySecrets;
+
+    impl crate::secrets::Secrets for EmptySecrets {
+        fn get(&self, _: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+            Ok(None)
+        }
+
+        fn set(&self, _: &str, _: &str) -> Result<(), crate::secrets::SecretError> {
+            Ok(())
+        }
+
+        fn delete(&self, _: &str) -> Result<(), crate::secrets::SecretError> {
+            Ok(())
+        }
+    }
+
+    /// Regression test: when `stop_search` (which joins both the search index
+    /// and the private warmer worker) times out or fails to join,
+    /// `stop_reporting` skips `close_replicas` (never racing replica teardown
+    /// against an unjoined warmer/search thread) and returns `lock_kept == true`
+    /// (unconfirmed stop; lock kept until process exit). When `stop_search`
+    /// joins cleanly, `close_replicas` runs and `lock_kept == false`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconfirmed_stop_search_skips_close_replicas_and_keeps_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::daemon_hq::DaemonHq;
+
+        // 1. Timeout path: stop_search blocks past the short driver bound.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
+        let hq = DaemonHq::open_with(
+            dir.path(),
+            Arc::new(EmptySecrets),
+            dir.path().join("no-account.toml"),
+        );
+        let headless =
+            Headless::start_service_with(lock, "test".into(), Limits::default(), None, Some(hq))
+                .unwrap();
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let close_called = Arc::new(AtomicBool::new(false));
+        let close_flag = Arc::clone(&close_called);
+        let began = Instant::now();
+        let stopped = headless
+            .stop_reporting_with(
+                Duration::from_secs(2),
+                Duration::from_millis(50),
+                move |inner| {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = release_rx.blocking_recv();
+                        inner.stop_search();
+                    })
+                },
+                move |_deadline, _hq| async move {
+                    close_flag.store(true, Ordering::SeqCst);
+                    false
+                },
+            )
+            .await;
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "timeout seam should return in milliseconds: {:?}",
+            began.elapsed()
+        );
+        assert!(
+            !close_called.load(Ordering::SeqCst),
+            "close_replicas must be skipped when stop_search times out"
+        );
+        assert!(
+            stopped.lock_kept,
+            "unconfirmed stop_search must mark lock_kept = true (unconfirmed stop)"
+        );
+        drop(stopped);
+        DataLock::acquire(dir.path(), "next keeperd")
+            .expect_err("lock must stay held until exit when stop_search did not join");
+        let _ = release_tx.send(());
+
+        // 2. JoinError (panic) path: stop_search fails to join cleanly.
+        let dir_panic = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir_panic.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_panic = Arc::new(DataLock::acquire(dir_panic.path(), "keeperd test").unwrap());
+        let hq_panic = DaemonHq::open_with(
+            dir_panic.path(),
+            Arc::new(EmptySecrets),
+            dir_panic.path().join("no-account.toml"),
+        );
+        let headless_panic = Headless::start_service_with(
+            lock_panic,
+            "test".into(),
+            Limits::default(),
+            None,
+            Some(hq_panic),
+        )
+        .unwrap();
+        let panic_close_called = Arc::new(AtomicBool::new(false));
+        let panic_close_flag = Arc::clone(&panic_close_called);
+        let stopped_panic = headless_panic
+            .stop_reporting_with(
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                |_inner| {
+                    tokio::task::spawn_blocking(|| {
+                        panic!("simulated stop_search join failure");
+                    })
+                },
+                move |_deadline, _hq| async move {
+                    panic_close_flag.store(true, Ordering::SeqCst);
+                    false
+                },
+            )
+            .await;
+        assert!(
+            !panic_close_called.load(Ordering::SeqCst),
+            "close_replicas must be skipped when stop_search fails with JoinError"
+        );
+        assert!(
+            stopped_panic.lock_kept,
+            "JoinError in stop_search must mark lock_kept = true (unconfirmed stop)"
+        );
+        drop(stopped_panic);
+        DataLock::acquire(dir_panic.path(), "next keeperd")
+            .expect_err("lock must stay held until exit on stop_search JoinError");
+
+        // 3. Confirmed join path: stop_search completes -> close_replicas runs and lock is released.
+        let dir_clean = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir_clean.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_clean = Arc::new(DataLock::acquire(dir_clean.path(), "keeperd test").unwrap());
+        let hq_clean = DaemonHq::open_with(
+            dir_clean.path(),
+            Arc::new(EmptySecrets),
+            dir_clean.path().join("no-account.toml"),
+        );
+        let headless_clean = Headless::start_service_with(
+            lock_clean,
+            "test".into(),
+            Limits::default(),
+            None,
+            Some(hq_clean),
+        )
+        .unwrap();
+        let clean_close_called = Arc::new(AtomicBool::new(false));
+        let clean_close_flag = Arc::clone(&clean_close_called);
+        let stopped_clean = headless_clean
+            .stop_reporting_with(
+                Duration::from_secs(2),
+                Duration::from_millis(500),
+                |inner| tokio::task::spawn_blocking(move || inner.stop_search()),
+                move |_deadline, _hq| async move {
+                    clean_close_flag.store(true, Ordering::SeqCst);
+                    false
+                },
+            )
+            .await;
+        assert!(
+            clean_close_called.load(Ordering::SeqCst),
+            "close_replicas must run when stop_search confirms join"
+        );
+        assert!(
+            !stopped_clean.lock_kept,
+            "confirmed stop_search + replica close must mark lock_kept = false"
+        );
+        drop(stopped_clean);
+        DataLock::acquire(dir_clean.path(), "next keeperd")
+            .expect("lock must be cleanly released after confirmed stop");
+    }
 }
 
 #[cfg(test)]
@@ -2071,15 +2714,17 @@ mod flush_tests {
     use std::time::Duration;
 
     use super::{
-        flush_a2ui, Flushed, DRAIN_WITHIN, HQ_STOP_WITHIN, SETTLE_WITHIN, STOP_WITHIN,
-        UPLOAD_STOP_WAIT,
+        flush_a2ui, Flushed, A2UI_FLUSH, A2UI_STOP_WAIT, FRONT_WITHIN, HQ_STOP_WITHIN,
+        SETTLE_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT, WINDOW_EXIT_WITHIN,
     };
 
-    /// Neon round 3: a drain that uses all of its share still leaves the
-    /// stop the time to wait for the uploads and to close the replicas.
+    /// Every stage at its longest, in the order the stop runs them, is inside the whole
+    /// bound: none is left without its time because another took all of its own.
     #[test]
-    fn a_stalled_drain_leaves_the_stores_their_stages() {
-        assert!(STOP_WITHIN - DRAIN_WITHIN >= UPLOAD_STOP_WAIT + HQ_STOP_WITHIN + SETTLE_WITHIN);
+    fn every_stage_of_a_stop_has_its_time_whatever_the_others_take() {
+        let before_the_replicas = (A2UI_STOP_WAIT + A2UI_FLUSH).max(UPLOAD_STOP_WAIT);
+        let stores = before_the_replicas + HQ_STOP_WITHIN + SETTLE_WITHIN;
+        assert!(FRONT_WITHIN + stores.max(WINDOW_EXIT_WITHIN) <= STOP_WITHIN);
     }
 
     /// Neon round 3: the stop's A2UI flush. Written; ended without writing;

@@ -3,6 +3,7 @@
  * computer comes here with its pins and its command, so each way to it says why there is no answer.
  */
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { phoneJourneyShell } from "@/lib/contributions/journey-shell";
 import { resetCoreClientForTest } from "@/lib/core";
@@ -211,8 +212,10 @@ describe("what a phone's map is pressed with", () => {
 describe("what the shell's corner is told", () => {
   it("is the folder one stands on in each drive on the map, and none on All drives", async () => {
     let at: MapCornerProps["at"] = [];
+    let drives: readonly string[] = [];
     const Corner = (props: MapCornerProps) => {
       at = props.at;
+      drives = props.drives;
       return null;
     };
     expect(PHONE.Corner).toBeDefined();
@@ -225,8 +228,11 @@ describe("what the shell's corner is told", () => {
     const [first, ...others] = domains();
     // A drive that is switched off on the map is not written to from it.
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    expect(drives).toContain(first);
     fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: new RegExp(first) }));
     await waitFor(() => expect(domains()).toEqual(others));
+    // Nor is anything said of its server.
+    expect(drives).not.toContain(first);
   });
 });
 
@@ -248,6 +254,35 @@ describe("the keys on the shell's corner", () => {
     // Not taken by the map: `false` is what a prevented event answers.
     expect(fireEvent.keyDown(corner, { key: "Escape" })).toBe(true);
     expect(corner).toHaveFocus();
+  });
+});
+
+describe("a map that something of the shell's covers", () => {
+  it("stands still and asks nothing by itself, and goes on after", async () => {
+    let cover = (_: boolean) => {};
+    const useCovered = () => {
+      const [covered, set] = useState(false);
+      cover = set;
+      return covered;
+    };
+    const transport = rig();
+    await opened({ doc: DOC, shell: { ...PHONE, useCovered } });
+    await waitFor(() => expect(flag(3)).toHaveTextContent(/result|new/));
+    const ambient = () => document.querySelector(".journey-view")?.getAttribute("data-ambient");
+    const before = ambient();
+    act(() => cover(true));
+    expect(ambient()).not.toBe("running");
+    const searched = () =>
+      transport.calls.filter(({ operation }) => operation === "graph.search").length;
+    const asked = searched();
+    // A key that nothing on the screen has the focus for is not the hidden map's.
+    expect(fireEvent.keyDown(document.body, { key: "Home" })).toBe(true);
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await settle(200);
+    expect(searched()).toBe(asked);
+    act(() => cover(false));
+    expect(ambient()).toBe(before);
+    expect(fireEvent.keyDown(document.body, { key: "Home" })).toBe(false);
   });
 });
 

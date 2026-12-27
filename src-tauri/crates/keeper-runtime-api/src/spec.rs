@@ -54,6 +54,53 @@ pub enum Scope {
     Vault(&'static str),
 }
 
+/// What an operation does, for whoever calls over the wire, about what its owner
+/// marked private. Every operation names its own; one that does not is refused
+/// to every such caller, and the registry's test fails for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Private {
+    /// Nothing was said yet.
+    Undeclared,
+    /// Neither what it is asked nor what it answers is of a note, a file or a
+    /// node of the map.
+    CarriesNone,
+    /// Its answer is without them. Asked for one of them by its path or id, it
+    /// refuses with one sentence.
+    LeavesOut,
+    /// A change that touches one of them becomes a proposal for the person,
+    /// whatever the write mode, and is refused where it has no such form.
+    Proposes,
+    /// Refused whole: what it reads cannot be told apart.
+    Refuses,
+    /// No such caller reaches it: a `decide` or a `secret`.
+    NotReached,
+}
+
+impl Private {
+    /// What an operation of class `effect` does unless it says otherwise. A read
+    /// has to say.
+    #[must_use]
+    pub const fn of(effect: Effect) -> Self {
+        match effect {
+            Effect::Write => Self::Proposes,
+            Effect::Decide | Effect::Secret => Self::NotReached,
+            Effect::Read | Effect::Present => Self::Undeclared,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Undeclared => "undeclared",
+            Self::CarriesNone => "carries_none",
+            Self::LeavesOut => "leaves_out",
+            Self::Proposes => "proposes",
+            Self::Refuses => "refuses",
+            Self::NotReached => "not_reached",
+        }
+    }
+}
+
 /// How a `write` the wire may not make directly becomes a proposal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProposalForm {
@@ -156,6 +203,8 @@ pub struct OperationSpec {
     pub effect: Effect,
     pub summary: &'static str,
     pub scope: Scope,
+    /// What it does about what is marked private.
+    pub private: Private,
     pub proposal: ProposalForm,
     /// The input's JSON Schema (2020-12).
     pub input: fn() -> schemars::Schema,
@@ -186,6 +235,13 @@ impl OperationSpec {
         self.id
             .split_once('.')
             .map_or(self.id, |(module, _)| module)
+    }
+
+    /// The same operation, saying what it does about what is marked private.
+    #[must_use]
+    pub const fn treats(mut self, private: Private) -> Self {
+        self.private = private;
+        self
     }
 }
 

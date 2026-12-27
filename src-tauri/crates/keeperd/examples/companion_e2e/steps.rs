@@ -249,6 +249,7 @@ impl Run<'_> {
             "companion.organize" => json!({"threadId": "t", "change": "pin"}),
             "companion.save" => json!({"threadId": "t"}),
             "companion.keep" => json!({"scope": "all", "drive": "d", "readersSeen": []}),
+            "companion.other_machines" => json!({"on": true}),
             "companion.window_sign_in" => json!({"confirmed": true}),
             _ => json!({}),
         };

@@ -1,0 +1,10 @@
+/* Layout polish for Settings sections rendered on the Settings stone (all-in-river E02-REQ-02).
+ * Shared dark surface tokens live on `.place-stone-surface` in `places.css` (mirroring
+ * `.room-river` in `room.css`), so this file stays strictly Settings-specific. */
+
+/* The stone subhead already separates the category header from the first visible section. */
+.settings-stone-sections > [data-settings-section][data-first-visible] > :first-child {
+  margin-top: 0;
+  border-top-width: 0;
+  padding-top: 0;
+}

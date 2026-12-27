@@ -22,7 +22,9 @@ export type Stand =
   /** A place's own stone, with the row chosen on it and where its list was. */
   | { at: "place"; id: string; onlyFresh: boolean; kept?: KeptPlace | null }
   /** The search stone, with this question's answer. */
-  | { at: "answer"; question: SearchQuestion; saved: string | null };
+  | { at: "answer"; question: SearchQuestion; saved: string | null }
+  /** A view of keeper's standing in a room over the river (D-123): view id and id-only inner place. */
+  | { at: "room"; view: string; place?: unknown };
 
 /** The current stone's own filter, as plain data. */
 export interface KeptFilter {
@@ -108,6 +110,7 @@ export function asks(question: SearchQuestion): string {
 
 /** Whether both stood on one stone, however they had it. */
 export function sameStone(a: Visit, b: Visit): boolean {
+  if (a.stand.at === "room") return b.stand.at === "room" && a.stand.view === b.stand.view;
   if (a.stand.at === "place") return b.stand.at === "place" && a.stand.id === b.stand.id;
   if (a.stand.at === "answer")
     return b.stand.at === "answer" && asks(a.stand.question) === asks(b.stand.question);
@@ -118,14 +121,20 @@ export function sameStone(a: Visit, b: Visit): boolean {
 export const sameFile = (a: Visit, b: Visit): boolean =>
   (a.file?.node.id ?? null) === (b.file?.node.id ?? null);
 
+/** Which conversation stood on a drawn face: `null` for one without a name, `undefined` on any other stone. */
+export const drawnAt = (visit: Visit) =>
+  (visit.stand as { kept?: KeptPlace | null }).kept?.at?.threadId;
+
 /**
  * Whether going from one to the other goes nowhere: the same stone with the same row. Another row is
  * somewhere else, since a flag or a link may lead to a second file of the folder one stands on. So is a
- * file that is open.
+ * file that is open. For a room, only the view id decides.
  */
 export function sameVisit(a: Visit, b: Visit): boolean {
+  if (a.stand.at === "room" || b.stand.at === "room") return sameStone(a, b);
   return (
     sameStone(a, b) &&
+    drawnAt(a) === drawnAt(b) &&
     sameFile(a, b) &&
     !!a.row?.connections === !!b.row?.connections &&
     (a.row?.id ?? null) === (b.row?.id ?? null)

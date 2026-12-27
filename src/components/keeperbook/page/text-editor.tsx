@@ -77,6 +77,7 @@ export interface TextEditorProps {
   readonly chrome: HTMLElement;
   /** Height below which the bar may stand, in pixels of `chrome`. */
   readonly clearTop: number;
+  readonly clearFoot?: number;
   /** Holds, while the box is open, what ends the writing in it. */
   readonly commit: { current: (() => void) | null };
   /** The words go on in a box with another id. */
@@ -87,7 +88,7 @@ export interface TextEditorProps {
 }
 
 export function TextEditor(props: TextEditorProps) {
-  const { box, model, chrome, clearTop, view, commit } = props;
+  const { box, model, chrome, clearTop, clearFoot, view, commit } = props;
   const ref = useRef<HTMLDivElement>(null);
   const bar = useRef<HTMLDivElement>(null);
   const [element, setElement] = useState(box.element);
@@ -403,6 +404,7 @@ export function TextEditor(props: TextEditorProps) {
           label="Text box"
           target={ref}
           clearTop={clearTop}
+          clearFoot={clearFoot}
           follow={[view, doc, element, empty]}
           data-text-bar=""
           ref={bar}

@@ -40,7 +40,7 @@ vi.mock("@/lib/ipc/client", () => ({
 import { CommandPalette } from "@/components/command-palette/command-palette";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { homeStore } from "@/lib/stores/home";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { homeVm } from "@/test/home-vm";
 
@@ -255,5 +255,31 @@ describe("CommandPalette", () => {
     });
     // Peek keeps the palette open.
     expect(commandPaletteStore.getState().isOpen).toBe(true);
+  });
+
+  it("opens the River, Settings, and rooms from palette actions and filters hidden views (E01-REQ-10)", async () => {
+    // Outside an organisation, Home is hidden by default so Open Home is filtered out.
+    paletteQuery.mockResolvedValue({
+      contacts: [],
+      chats: [],
+      actions: [
+        action({ id: "open-river", title: "Open River" }),
+        action({ id: "open-home", title: "Open Home" }),
+        action({ id: "open-settings", title: "Open Settings" }),
+      ],
+    });
+    render(<CommandPalette />);
+    open();
+    typeQuery(">open");
+
+    const riverItem = await screen.findByText("Open River");
+    expect(screen.getByText("Open Settings")).toBeInTheDocument();
+    expect(screen.queryByText("Open Home")).not.toBeInTheDocument();
+
+    fireEvent.click(riverItem);
+    await waitFor(() => {
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    });
+    expect(commandPaletteStore.getState().isOpen).toBe(false);
   });
 });

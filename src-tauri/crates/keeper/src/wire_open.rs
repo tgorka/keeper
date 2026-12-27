@@ -34,6 +34,9 @@ async fn forward(
 /// desktop's own links by this frame.
 pub(crate) async fn show(app: AppHandle, link: Option<String>) -> Result<(), ()> {
     forward(app, |app| {
+        if crate::window_lock::is_locked() {
+            return;
+        }
         if let Some(link) = link {
             crate::voice_reach::deliver_link(app, &link);
         }
@@ -55,7 +58,9 @@ pub(crate) async fn show_event(
             return Err(());
         };
         let bring_forward = event.bring_forward;
-        crate::window_show_ipc::arrive(event);
+        if !crate::window_lock::is_locked() {
+            crate::window_show_ipc::arrive(event);
+        }
         if bring_forward && !window.is_focused().unwrap_or(false) {
             crate::tray::show_main_window(&app);
         }

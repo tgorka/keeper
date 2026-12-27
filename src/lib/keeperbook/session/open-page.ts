@@ -13,7 +13,7 @@ import {
   type PageSessionOptions,
   type Trouble,
 } from "./page-session";
-import { onPrincipal, ownerNow, principalNow } from "./principal";
+import { onOwnerChange, ownerNow, principalEpoch, principalNow } from "./principal";
 import { type FileText, goneSince, recovered, unlanded } from "./recover";
 import { type OpenFailureKind, PageOpenFailure } from "./sentences";
 import { readingModel } from "./watched-model";
@@ -25,6 +25,10 @@ const HELD_MS = 5_000;
 
 interface Shared {
   readonly principal: string;
+  /** Ownership generation when opened with the app's own principal; `null` for explicit test overrides. */
+  readonly epoch: number | null;
+  /** Whether the owner that opened this shared session is still current. */
+  readonly still: () => boolean;
   readonly target: DomainTarget;
   readonly opening: Promise<Page>;
   /** Once it is open. */
@@ -34,6 +38,8 @@ interface Shared {
   ending: Promise<void> | null;
   /** The close that waits for somebody who comes right back; called, it goes on. */
   linger: (() => void) | null;
+  /** Retired because the principal changed or the HQ credential rotated. */
+  retired: boolean;
 }
 
 /** The pages open here, by whose they are and what they are: a page opened twice is one session. */
@@ -88,6 +94,8 @@ const TROUBLE: Partial<Record<FileRefusal["kind"], Trouble>> = {
 export interface PageAsked extends PageSessionOptions {
   /** Whether `principal` is at work still, without having left meanwhile; the app's own account tells, unless given. */
   readonly still?: () => boolean;
+  /** Ownership generation captured by the caller's `ownerNow()`, when passing `principal`/`still` explicitly. */
+  readonly epoch?: number | null;
   /** Opened to send what waits, not to be looked at: it is closed at once, nobody comes right back to it. */
   readonly passing?: boolean;
 }
@@ -128,7 +136,8 @@ async function openPage(
     // What this device named itself is on no drive.
     if (begun === undefined || !entryId.startsWith("new-")) {
       try {
-        await files.bring(entryId);
+        // Its refusal names no reason; the drive's own answer, which also needs the file here, does.
+        await files.bring(entryId).catch(logPage);
         stat = await files.stat(entryId);
         const { revision, contentId } = stat;
         const text = await files.text(entryId);
@@ -192,6 +201,8 @@ async function openPage(
 
 /** Pages whose person left before any disk took their work: in memory, for the same person alone (INV-1, INV-2). */
 const aside = new Map<string, Page>();
+/** In-flight retirements by page key so a replacement opener waits for old orphan locks to release. */
+const retiring = new Map<string, Promise<void>>();
 
 function setAside(page: Page): void {
   const { owner } = page.journal.head;
@@ -204,22 +215,60 @@ function setAside(page: Page): void {
   void look().catch(logPage);
 }
 
-let watching = false;
-/** Nobody sees or sends another account's pages: whatever is open ends here, its journal stays. */
-function watchPrincipal(): void {
-  if (watching) return;
-  watching = true;
-  onPrincipal((principal) => {
-    for (const [key, shared] of [...open]) {
-      if (shared.principal === principal) continue;
-      open.delete(key);
-      void shared.opening
-        .then((page) => {
+function retireShared(key: string, shared: Shared): void {
+  if (shared.retired) return;
+  shared.retired = true;
+  shared.linger?.();
+  if (open.get(key) === shared) open.delete(key);
+  else forget(shared);
+  let done: Promise<void>;
+  if (shared.page !== null) {
+    const page = shared.page;
+    // Put the suspended page in `aside` synchronously so an immediate reopen after credential
+    // rotation always awaits `page.keep()` and releases its lock before `orphansOf`.
+    const ended = page.suspend();
+    setAside(page);
+    done = ended.catch(logPage);
+  } else {
+    done = shared.opening
+      .then(
+        (page) => {
           const ended = page.suspend();
           setAside(page);
           return ended;
-        })
-        .catch(logPage);
+        },
+        () => {
+          // The superseded open threw and released its own writer and orphan locks.
+        },
+      )
+      .catch(logPage);
+  }
+  const previous = retiring.get(key);
+  const settled = (previous ? previous.then(() => done) : done).finally(() => {
+    if (retiring.get(key) === settled) retiring.delete(key);
+  });
+  retiring.set(key, settled);
+}
+
+let watching = false;
+/**
+ * Nobody sees or sends another account's pages, and a credential rotation retires open sessions so
+ * they reopen cleanly under the new `Owner` generation: whatever is open suspends here while its
+ * journal stays intact under the same key.
+ */
+function watchPrincipal(): void {
+  if (watching) return;
+  watching = true;
+  onOwnerChange(() => {
+    const principal = principalNow();
+    const epoch = principalEpoch();
+    for (const [key, shared] of [...open]) {
+      const current =
+        shared.principal === principal &&
+        (shared.epoch === null || shared.epoch === epoch) &&
+        shared.still();
+      if (current) continue;
+      retireShared(key, shared);
     }
     pagesChanged();
   });
@@ -228,6 +277,7 @@ function watchPrincipal(): void {
 function begin(
   options: PageSessionOptions & { still: () => boolean },
   principal: string,
+  epoch: number | null,
   key: string,
 ): Shared {
   const moved = (entryId: string) => {
@@ -242,12 +292,15 @@ function begin(
   };
   const mine: Shared = {
     principal,
+    epoch,
+    still: options.still,
     target: options.target,
     opening: openPage(options, principal, moved),
     page: null,
     users: 0,
     ending: null,
     linger: null,
+    retired: false,
   };
   open.set(key, mine);
   mine.opening.then(
@@ -306,20 +359,39 @@ export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
   watchPrincipal();
   const owner = ownerNow();
   const principal = asked.principal === undefined ? owner.principal : asked.principal;
+  const epoch =
+    asked.epoch !== undefined ? asked.epoch : asked.principal === undefined ? owner.epoch : null;
   const still = asked.still ?? (asked.principal === undefined ? owner.still : () => true);
   // Nobody is signed in: nothing is read, shown or sent.
   if (principal === null || !still()) throw new PageOpenFailure("not_held");
   const entryId = presentId(asked.target, asked.entryId, principal);
   const options = { ...asked, entryId, still };
   const key = keyOf(principal, options.target, options.entryId);
-  let shared = open.get(key);
-  while (shared?.ending != null) {
-    // Its last strokes go to the journal first: two sessions never write one page at once.
-    await shared.ending;
-    if (!still()) throw new PageOpenFailure("not_held");
+  const isStale = (one: Shared): boolean =>
+    !one.still() || (one.epoch !== null && epoch !== null && one.epoch !== epoch);
+  let shared: Shared | undefined;
+  for (;;) {
+    const pendingRetirement = retiring.get(key);
+    if (pendingRetirement !== undefined) {
+      // Wait for any superseded in-flight opening to settle and release its orphan writer locks.
+      await pendingRetirement;
+      if (!still()) throw new PageOpenFailure("not_held");
+      continue;
+    }
     shared = open.get(key);
+    if (shared !== undefined && isStale(shared)) {
+      retireShared(key, shared);
+      continue;
+    }
+    if (shared?.ending != null) {
+      // Its last strokes go to the journal first: two sessions never write one page at once.
+      await shared.ending;
+      if (!still()) throw new PageOpenFailure("not_held");
+      continue;
+    }
+    break;
   }
-  const mine = shared ?? begin(options, principal, key);
+  const mine = shared ?? begin(options, principal, epoch, key);
   mine.users += 1;
   // Whoever left it is not kept waiting for the end that does not come now.
   mine.linger?.();
@@ -371,7 +443,7 @@ export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
       leaving ??= (async () => {
         mine.users -= 1;
         await page.flush();
-        if (mine.users > 0) return;
+        if (mine.users > 0 || mine.retired) return;
         if (asked.passing === true) return void (await (mine.ending ?? endSoon(mine)));
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, LINGER_MS);

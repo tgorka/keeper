@@ -1,143 +1,22 @@
 //! The store ownership manifest (KD/AD-4, story E02 S2; E02-REQ-09): which
-//! process owns each store of a data directory, `daemon` (`keeperd`, or the
-//! embedded app as the core's host) or `shell` (keeper's window), and where
-//! each module's handlers run. Moving a store is one line here plus its
-//! module, in one rung (KD/AD-15).
+//! process owns each store of the app data directory, what it can contain,
+//! how it is written and where each module's handlers run.
+//!
+//! Pure store declarations ([`STORES`], [`OTHER_ROOTS`], [`Store`] and its
+//! policy enums) live in `keeper-daemon-api::manifest` and are re-exported here
+//! so `keeper-daemon` and `keeper-migrate` share one source of truth.
 //!
 //! [`violations`] is the test that holds the shell to it: shell-crate code
 //! that names a `daemon` store, or calls one of its openers, is a violation,
 //! unless [`EMBEDDED_ONLY`] allows that file the store until a named rung
 //! removes the allowance.
 
-/// Which process owns a store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner {
-    /// The core's host: `keeperd` in daemon mode, the embedded app under
-    /// `keeper.lock` otherwise.
-    Daemon,
-    /// keeper's window (under `shell.lock` in daemon mode).
-    Shell,
-}
+pub(crate) use keeper_daemon_api::manifest::HQ_REPLICA;
+pub use keeper_daemon_api::manifest::{
+    Close, Kind, Owner, Recovery, Store, Write, OTHER_ROOTS, STORES,
+};
 
-/// One store of the data directory.
-#[derive(Clone, Copy, Debug)]
-pub struct Store {
-    /// Its path under the data directory.
-    pub path: &'static str,
-    pub owner: Owner,
-    /// The module that owns it; `None` for the shell's legacy stores, which
-    /// no module of the catalogue owns yet.
-    pub module: Option<&'static str>,
-    /// The functions and types that open it: a call to one from the shell
-    /// crate is an open.
-    pub openers: &'static [&'static str],
-    /// A directory of stores (`hq/`: the replicas, their `.jobs` queues and
-    /// `.files` state, the graph's state), reached only through its openers:
-    /// its name is never scanned for, since a short directory name (`hq`) is
-    /// also every identifier of that name.
-    pub directory: bool,
-}
-
-/// Every store of a data directory.
-pub static STORES: &[Store] = &[
-    Store {
-        path: crate::state::STATE_DB,
-        owner: Owner::Daemon,
-        module: Some(keeper_daemon_api::MODULE),
-        openers: &["StateStore"],
-        directory: false,
-    },
-    Store {
-        path: "wire/proposals.jsonl",
-        owner: Owner::Daemon,
-        module: Some(keeper_daemon_api::MODULE),
-        openers: &[
-            "record_path",
-            "read_record",
-            "record_proposal",
-            "note_approval",
-            "wire_proposals",
-        ],
-        directory: false,
-    },
-    Store {
-        path: "a2ui/a2ui.db",
-        owner: Owner::Daemon,
-        module: Some("a2ui"),
-        openers: &[
-            "a2ui_store::open",
-            "keeper_a2ui::compose",
-            "LocalSqliteBackend",
-        ],
-        directory: false,
-    },
-    Store {
-        path: "keeper.db",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    Store {
-        path: "archive.db",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    Store {
-        path: "matrix",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: true,
-    },
-    // CO/AD-8: the companion window's own web data (its sign-in), a directory a
-    // connection, which keeper's window makes for that window's process and
-    // removes when the person disconnects; which of them is in use; and how
-    // that window stood last.
-    Store {
-        path: "companion/window",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: true,
-    },
-    Store {
-        path: "companion/window.current",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    Store {
-        path: "companion/window.json",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    // Story E05 S1 (D-1): keeper-core's one `Hq` — every replica, its
-    // Syncular link and the device credential — is `keeperd`'s in daemon
-    // mode; the embedded app builds it under `keeper.lock` otherwise.
-    Store {
-        path: "hq",
-        owner: Owner::Daemon,
-        module: Some("hq"),
-        // The `Hq`, its opener, a replica opened or named directly
-        // (security review, finding 4), and the search index beside it.
-        openers: &[
-            "SyncularOpener",
-            "Hq::new",
-            "SyncularReplica::open",
-            "open_pull_only",
-            "databases::replica",
-            "local_replica",
-            "Indexes::open",
-        ],
-        directory: true,
-    },
-];
+use Kind::{Lock, Socket};
 
 /// Where a module's handlers run (KD/AD-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,7 +130,7 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
     },
     Allowance {
         file: "hq_ipc.rs",
-        store: "hq",
+        store: HQ_REPLICA,
         why: "`hq_ipc::ensure` builds the embedded app's one `Hq` under keeper.lock; in daemon \
               mode `init` builds none (`builds_here`), every Hq-backed command answers \
               DAEMON_REFUSAL, and the window's fd table holds no file under hq/: \
@@ -259,7 +138,7 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
     },
     Allowance {
         file: "files_readonly_ipc.rs",
-        store: "hq",
+        store: HQ_REPLICA,
         why: "its tests build an `Hq` of their own over a temporary directory, as the embedded \
               app does; the window in daemon mode builds none: keeperd/tests/shell_e2e.rs \
               `the_shell_attaches_and_opens_no_daemon_store`",
@@ -303,25 +182,26 @@ pub fn violations_with(
     shell_src: &[(String, String)],
 ) -> Vec<Violation> {
     let mut found = Vec::new();
-    for store in stores.iter().filter(|store| store.owner == Owner::Daemon) {
-        let name = store.path.rsplit('/').next().unwrap_or(store.path);
-        let name = (!store.directory).then_some(name);
-        let tokens = name.into_iter().chain(store.openers.iter().copied());
-        let tokens: Vec<&str> = tokens.collect();
-        for (file, source) in shell_src {
+    for (file, source) in shell_src {
+        let code = without_comments(source);
+        for store in stores.iter().filter(|store| store.owner == Owner::Daemon) {
+            // The launcher also takes the lock and talks to the socket.
+            // Directories and varying names are checked by their openers.
+            let name = store.path.rsplit('/').next().filter(|name| {
+                name.contains('.') && !name.contains('*') && !matches!(store.kind, Lock | Socket)
+            });
             let skip = allowed
                 .iter()
                 .any(|allowance| allowance.file == file && allowance.store == store.path);
             if skip {
                 continue;
             }
-            let code = without_comments(source);
-            for token in &tokens {
+            for token in name.into_iter().chain(store.openers.iter().copied()) {
                 if names(&code, token) {
                     found.push(Violation {
                         file: file.clone(),
                         store: store.path,
-                        token: (*token).to_owned(),
+                        token: token.to_owned(),
                     });
                 }
             }

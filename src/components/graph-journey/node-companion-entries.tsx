@@ -6,13 +6,16 @@
  *   `t3_thread` in `okf:extra`, never by title): leads back to the conversation — opening keeper's
  *   own chat view when reachable on this device, else T3's window via `companion_open`. A
  *   conversation of another machine's T3 is labelled as such and opened as a linked conversation.
+ * - On any node, while the companion answers: a new conversation with one line in its draft that names the
+ *   node (A3-REQ-05). It is not sent, and holds nothing of what is in the node.
  * - On a session folder's node, and on a saved conversation's node when it lies in a session
  *   folder: offers "Promote…" to open `PromotePanel` lazily for that session.
  */
-import { ArrowUpRight, ExternalLink, MessageSquare } from "lucide-react";
+import { ArrowUpRight, ExternalLink, MessageCirclePlus, MessageSquare } from "lucide-react";
 import { type CoreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { nodeLink } from "@/lib/links/keeper-link";
 import {
   conversationOriginNote,
   conversationRefOf,
@@ -22,7 +25,12 @@ import {
 import type { Place } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
 import { sentenceOf } from "./core-sentence";
-import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
+import type {
+  JourneyConversationShell,
+  JourneyPromoteShell,
+  PromoteTarget,
+  TalkSubject,
+} from "./shell-port";
 
 const logCompanionNode = logFailure("journey.nodeCompanion");
 
@@ -180,6 +188,50 @@ export function openSavedConversation(
   );
 }
 
+/** What it is called wherever it stands: no conversation is begun before the person sends it. */
+export const ASK_ABOUT = "Ask about this…";
+
+/** Whether a conversation about a node can be begun from here now. */
+export const canAskAbout = (conversation: JourneyConversationShell | undefined): boolean =>
+  conversation?.ask !== undefined && conversation.canChat();
+
+/** Longer than keeper waits for T3 Code in all that begins one: what has not answered then may never. */
+export const ASKS_WITHIN_MS = 60_000;
+
+/** The press that is on its way: a second one would begin a second conversation. */
+let asking: object | null = null;
+
+export function askAbout(
+  { title, link }: TalkSubject,
+  conversation: JourneyConversationShell | undefined,
+  refuse: (sentence: string) => void,
+): void {
+  if (asking !== null || conversation?.ask === undefined) return;
+  const mine = {};
+  asking = mine;
+  const over = () => {
+    clearTimeout(late);
+    if (asking === mine) asking = null;
+  };
+  const why = "The conversation did not open.";
+  const late = setTimeout(() => {
+    over();
+    refuse("The conversation has not opened yet. Look at Companion before you ask again.");
+  }, ASKS_WITHIN_MS);
+  conversation
+    .ask({ title, link })
+    .then(
+      (opened) => {
+        if (!opened) refuse(why);
+      },
+      (raw: unknown) => {
+        logCompanionNode(raw);
+        refuse(openRefusal(raw, why));
+      },
+    )
+    .finally(over);
+}
+
 /** Context-menu entries for a stone or row: saved conversation opener and session promotion door. */
 export async function nodeCompanionEntries(
   client: Pick<CoreClient, "call">,
@@ -191,6 +243,19 @@ export async function nodeCompanionEntries(
 ): Promise<RiverMenuEntry[]> {
   if (places.length === 0 || (conversation === undefined && promote === undefined)) return [];
   const place = places[0];
+  // In the first of the drives that have it, as the menu's other acts are.
+  const link = nodeLink(place.drive.domain, place.id);
+  const about: RiverMenuEntry[] = canAskAbout(conversation)
+    ? [
+        {
+          kind: "item",
+          id: "ask-about",
+          label: ASK_ABOUT,
+          icon: <MessageCirclePlus className="size-3.5" />,
+          onSelect: () => askAbout({ title: node.title, link }, conversation, acts.refuse),
+        },
+      ]
+    : [];
   let view: GraphViewNodeOutput;
   try {
     view = await client.call("graph.view_node", {
@@ -199,11 +264,11 @@ export async function nodeCompanionEntries(
     });
   } catch (raw) {
     logCompanionNode(raw);
-    return [];
+    return about;
   }
 
   const ref = node.kind === "Collection" ? null : conversationRefOf(view);
-  const items: RiverMenuEntry[] = [];
+  const items: RiverMenuEntry[] = [...about];
 
   if (ref !== null) {
     const localEnv = conversation?.localEnvironment() ?? null;
@@ -235,6 +300,7 @@ export async function nodeCompanionEntries(
         ),
         onSelect: () => openSavedConversation(node, ref, conversation, acts),
       });
+      items.push(...(conversation.elsewhere?.(ref, opensChat) ?? []));
     }
   }
 

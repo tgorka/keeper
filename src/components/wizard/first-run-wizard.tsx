@@ -175,12 +175,12 @@ export function FirstRunWizard() {
 
   return (
     <section
-      className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-background text-foreground"
+      className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-background pt-(--safe-top) pr-(--safe-right) pb-(--safe-bottom) pl-(--safe-left) text-foreground"
       aria-label="First-run setup"
     >
       <ProgressDots step={step} />
 
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         {step === "welcome" && <WelcomeStep />}
         {step === "orgAccount" && <OrgAccountStep />}
         {step === "addAccount" && <AddAccountStep />}
@@ -188,10 +188,9 @@ export function FirstRunWizard() {
         {step === "done" && <DoneStep onFinish={finish} />}
       </div>
 
-      {/* Persistent Skip control in the wizard chrome (not per-step): the
-          Add-Account step composes LoginScreen, which owns a full-viewport
-          `h-screen` layout, so an in-flow Skip would sit below the fold. A
-          footer keeps Skip reachable on every non-terminal step. */}
+      {/* Persistent Skip control in the wizard chrome (not per-step): a step
+          higher than the screen scrolls above it, and Skip stays reachable on
+          every non-terminal step. */}
       {step !== "done" && (
         <footer className="flex shrink-0 justify-center border-border border-t px-6 py-3">
           <Button type="button" variant="ghost" size="sm" onClick={skip}>
@@ -353,14 +352,12 @@ function AddAccountStep() {
     }
   };
 
-  // The no-homeserver fork renders as a slim banner ABOVE the login card: the
-  // composed LoginScreen owns a full-viewport `h-screen` centered layout, so
-  // anything placed after it would fall below the fold. A compact banner on top
-  // stays visible without scrolling.
+  // The no-homeserver fork renders as a slim banner ABOVE the login card, where
+  // it is seen without scrolling. A low screen scrolls the step, not the footer.
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex shrink-0 grow flex-col">
       <NoHomeserverFork />
-      <LoginScreen addMode onDone={handleAddDone} />
+      <LoginScreen addMode inSetup onDone={handleAddDone} />
     </div>
   );
 }

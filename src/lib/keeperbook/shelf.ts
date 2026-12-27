@@ -45,9 +45,28 @@ export interface OrdinaryNote extends ShelfPlace {
   readonly title: string;
   readonly path: string;
   readonly changedMs: number;
+  /** As the map has them; left out where it has none of the note, or this device no map. */
+  readonly tags?: readonly string[];
+  /** Its node on the map; left out as `tags` is. */
+  readonly nodeId?: string;
 }
 
 export type ShelfError = "name_taken" | "name_invalid" | "no_drive" | "offline" | "failed";
+
+/** Unsent pre-upgrade Keeperbook work preserved on this device until the person chooses to keep or discard it. */
+export interface LegacyWork {
+  /** Legacy IndexedDB owner key (`legacyPrincipal\nserver\ndomain\nentryId`). */
+  readonly owner: string;
+  readonly legacyPrincipal: string;
+  readonly server: string;
+  readonly domain: string;
+  readonly entryId: string;
+  readonly title: string;
+  readonly changedMs: number;
+  readonly pictureCount: number;
+  /** `true` for pre-upgrade `"device"` records where keeper cannot tell who wrote them. */
+  readonly unattributed: boolean;
+}
 
 /** The shelf's data. Implemented in `session/`, drawn by `src/components/keeperbook/shelf/`. */
 export interface Shelf {
@@ -98,6 +117,18 @@ export interface Shelf {
   open(page: PageEntry): Promise<PageSession>;
   /** Something on the shelf changed: read again. */
   subscribe(listener: () => void): () => void;
+  /** Tells `false` while the drive's server does not answer, and again whenever that may have changed. */
+  watchLink?(place: ShelfPlace, told: (answers: boolean) => void): () => void;
+  /** Preserved pre-upgrade unsent pages/pictures eligible for explicit user-confirmed recovery. */
+  legacyWork?(): Promise<readonly LegacyWork[]>;
+  /** Explicitly bring one preserved pre-upgrade item into the current account/pairing. */
+  adoptLegacy?(owner: string): Promise<boolean>;
+  /** Permanently discard one preserved pre-upgrade item on explicit user confirmation. */
+  discardLegacy?(owner: string): Promise<boolean>;
+  /** Live Rust identity mirror state when backed by app mirrors; omitted on custom/fake shelves. */
+  mirrorStatus?(): "pending" | "ready" | "failed";
+  /** Restart failed or pending Rust identity mirrors. */
+  retryMirrors?(): void;
 }
 
 /** Thrown by the shelf's acts. */

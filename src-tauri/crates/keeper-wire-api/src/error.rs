@@ -20,6 +20,12 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Refused, "group_read_only") => {
             "a group's domain is only read through this device's wire, never changed"
         }
+        (Code::Refused, "private") => {
+            "this is marked private, or could not be read to tell: keeper gives it to no program"
+        }
+        (Code::Refused, "reads_private") => {
+            "this operation cannot leave out what is marked private, so no program runs it"
+        }
         (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
         // A result handed in (D-80). Every link that names nothing here is
         // refused alike, a node of another domain among them.
@@ -82,6 +88,10 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         }
         (Code::Unavailable, "window_cooling_down") => {
             "keeper's window failed to start recently; keeper tries again within a minute"
+        }
+        (Code::Unavailable, "locked") => "keeper is locked: open keeper to unlock this device",
+        (Code::Unavailable, "recovery") => {
+            "keeper's data on this device needs recovery before it can open"
         }
         (Code::Unavailable, "stopping") => "keeper is stopping",
         (Code::Unavailable, "not_running") => "keeper is not running, or its wire is off",
@@ -194,5 +204,24 @@ mod tests {
         );
         assert_eq!(error.reason.as_deref(), Some("searches_running"));
         assert!(error.retryable);
+    }
+
+    #[test]
+    fn locked_and_recovery_have_named_reasons_and_fixed_sentences() {
+        let locked = WireError::fixed(Code::Unavailable, "locked");
+        assert_eq!(locked.reason.as_deref(), Some("locked"));
+        assert_eq!(
+            locked.message,
+            "keeper is locked: open keeper to unlock this device"
+        );
+        assert!(locked.retryable);
+
+        let recovery = WireError::fixed(Code::Unavailable, "recovery").retryable(false);
+        assert_eq!(recovery.reason.as_deref(), Some("recovery"));
+        assert_eq!(
+            recovery.message,
+            "keeper's data on this device needs recovery before it can open"
+        );
+        assert!(!recovery.retryable);
     }
 }

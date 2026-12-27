@@ -18,10 +18,11 @@ keeper ships no server URL).
 | `syncular.ir.json` | the neutral schema IR a native client loads at runtime (generated) |
 | `syncular.generated.ts` | `schema`, a `ServerSchema`, and the row types (generated) |
 | `syncular.queries.ir.json`, `syncular.queries.ts` | the analysed queries and their descriptors, with the relation plans a server registers (generated) |
-| `limits.json` | the bounds both sides read: `attachmentMaxBytes` (26,214,400), the most bytes one attachment's blob may have; `filePartThresholdBytes` (67,108,864), the largest file that goes in one presigned `PUT`; `filePartBytes` (67,108,864), the size of every part but the last, grown to `ceil(size / 10000)` rounded up to a MiB when needed (no file size bound); `graphMaxEvents` (100,000), the longest accepted graph prefix one generation may hold; `graphMaxEntities` (1,000,000), the most graph entities one generation may hold; `graphExportMaxBytes` (1,073,741,824), the most bytes one graph export may have; `settingValueMaxBytes` (16,384), the longest `value` a `settings_values` or `config_values` row holds before it must be a blob (*Settings*); the river journey's bounds (keeper's `keeper-graph-api` reads them for `graph.river` and `graph.find`, RJ/AD-3): `graphRiverMaxStones` (16), the most stones one journey frame draws, `graphRiverMaxRows` (8), the most rows one stone lists, and `graphFindPage` (100), the most hits one `graph.find` page answers; `modelFileMaxBytes` (5,368,709,120), the most bytes one file of a published model set may have, sent in one presigned `PUT` on the admin path (*Model sets*); and the generic job bounds (*Jobs*): `jobRowMaxBytes` (65,536), the most bytes an encoded `jobs.*` command, and so a row it writes, may have; `jobInlineMaxBytes` (16,384), the most canonical bytes of an inline `input` or `result`; `jobNoteMaxBytes` (1,024), the most bytes of a progress note or a failure's sentence; `jobRefsMax` (64), the most references one job's input may name; `jobEffectsMax` (256), the most effects one completion or failure may report; `jobPlanMaxBytes` (1,048,576), the most bytes of a plan blob; `jobOpenMaxPerDomain` (10,000), the most jobs not yet ended one domain may hold; `jobAttemptsMax` (10), the highest `max_attempts`; `jobLeaseMinMs` (10,000) and `jobLeaseMaxMs` (600,000), the shortest and longest lease a claim may ask for; and the A2UI bounds (keeper's `keeper-a2ui-api` reads them as `LIMITS`; E01 story 2 may retune them): `a2uiMaxSurfaces` (16), the most surfaces one device's store holds; `a2uiBatchMaxBytes` (65,536), the most bytes of one batch's JSON (an upsert's or a patch's input); `a2uiBatchMaxMessages` (16), the most messages one batch may carry; `a2uiMaxComponents` (128), the most components one surface's definition may have; `a2uiStringMaxBytes` (8,192), the most bytes of one string in a definition or in state; `a2uiTemplateMaxItems` (500), the most items one `List` template may render; `a2uiStateMaxBytes` (1,048,576), the most bytes of one surface's `/state` as JSON; `a2uiMaxRetainedActions` (100), the most actions one surface's log keeps; `a2uiCompactAfterDeltas` (64), the deltas after which a surface's state is compacted into a new snapshot; `a2uiSurfaceIdleTtlMs` (3,600,000), how long a surface with no upsert, patch, action or dismissal stays before a create may evict it; `a2uiPresentMaxPerMinute` (600), the most `present` calls one device takes in a minute; `a2uiCoalesceWindowMs` (250), the window within which a replica coalesces one surface's deltas before it writes; `a2uiBlobMaxBytes` (4,194,304), the most bytes of one surface's snapshot or delta blob, header included (*A2UI*): a store refuses a larger one before decoding it and never writes one to a replica; `a2uiJsonMaxDepth` (64), the most nested containers (objects and arrays) of one stored definition (its envelope and `components` array included) or one action's `context`, the JSON cells syncular takes at most that deep: a store refuses a deeper one with `a2ui_json_depth` rather than hold what can never sync; the rooms bounds (*Rooms*): `roomTitleMaxBytes` (200), the longest `rooms.title` in UTF-8 bytes; `roomMaxMembers` (64), the most current members a room may hold (and the most addressees in `to_actors`); `roomMessageMaxBytes` (65,536), the most UTF-8 bytes of one `room_messages.body`; `roomMetadataMaxBytes` (8,192), the most canonical UTF-8 bytes of `room_messages.metadata`; `roomJsonMaxDepth` (16), the most nested containers in `room_messages.metadata`; `roomUnusedIdsWindow` (16), the unused `<clientId>.<n>` room ids pre-granted per person's device client; and the live-file bounds (*Live files*): `filesLiveMaxBytes` (524,288 — 512 KiB), the most bytes of a file opened live and of its materialized UTF-8 text; `filesLiveCrdtMaxBytes` (4,194,304 — 4 MiB), the most bytes of an incoming or merged `files_live.crdt` column, which grows with every edit, deletions included, while the text need not; `filesLiveMaxOpenPerDomain` (64), the most concurrently open `files_live` rows in one domain; `filesLiveCheckpointIntervalMs` (30,000), the periodic checkpoint interval while dirty; `filesLiveIdleTtlMs` (300,000), how long an idle live row stays before the server checkpoints and closes it; and `filesLivePresenceMaxBytes` (8,192), Syncular's per-connection presence cap for live cursors; hand-written, never generated |
+| `limits.json` | the bounds both sides read: `attachmentMaxBytes` (26,214,400), the most bytes one attachment's blob may have; `filePartThresholdBytes` (67,108,864), the largest file that goes in one presigned `PUT`; `filePartBytes` (67,108,864), the size of every part but the last, grown to `ceil(size / 10000)` rounded up to a MiB when needed (no file size bound); `graphMaxEvents` (100,000), the longest accepted graph prefix one generation may hold; `graphMaxEntities` (1,000,000), the most graph entities one generation may hold; `graphExportMaxBytes` (1,073,741,824), the most bytes one graph export may have; `settingValueMaxBytes` (16,384), the longest `value` a `settings_values` or `config_values` row holds before it must be a blob (*Settings*); the river journey's bounds (keeper's `keeper-graph-api` reads them for `graph.river` and `graph.find`, RJ/AD-3): `graphRiverMaxStones` (16), the most stones one journey frame draws, `graphRiverMaxRows` (8), the most rows one stone lists, and `graphFindPage` (100), the most hits one `graph.find` page answers; `modelFileMaxBytes` (5,368,709,120), the most bytes one file of a published model set may have, sent in one presigned `PUT` on the admin path (*Model sets*); and the generic job bounds (*Jobs*): `jobRowMaxBytes` (65,536), the most bytes an encoded `jobs.*` command, and so a row it writes, may have; `jobInlineMaxBytes` (16,384), the most canonical bytes of an inline `input` or `result`; `jobNoteMaxBytes` (1,024), the most bytes of a progress note or a failure's sentence; `jobRefsMax` (64), the most references one job's input may name; `jobEffectsMax` (256), the most effects one completion or failure may report; `jobPlanMaxBytes` (1,048,576), the most bytes of a plan blob; `jobOpenMaxPerDomain` (10,000), the most jobs not yet ended one domain may hold; `jobAttemptsMax` (10), the highest `max_attempts`; `jobLeaseMinMs` (10,000) and `jobLeaseMaxMs` (600,000), the shortest and longest lease a claim may ask for; and the A2UI bounds (keeper's `keeper-a2ui-api` reads them as `LIMITS`; E01 story 2 may retune them): `a2uiMaxSurfaces` (16), the most surfaces one device's store holds; `a2uiBatchMaxBytes` (65,536), the most bytes of one batch's JSON (an upsert's or a patch's input); `a2uiBatchMaxMessages` (16), the most messages one batch may carry; `a2uiMaxComponents` (128), the most components one surface's definition may have; `a2uiStringMaxBytes` (8,192), the most bytes of one string in a definition or in state; `a2uiTemplateMaxItems` (500), the most items one `List` template may render; `a2uiStateMaxBytes` (1,048,576), the most bytes of one surface's `/state` as JSON; `a2uiMaxRetainedActions` (100), the most actions one surface's log keeps; `a2uiCompactAfterDeltas` (64), the deltas after which a surface's state is compacted into a new snapshot; `a2uiSurfaceIdleTtlMs` (3,600,000), how long a surface with no upsert, patch, action or dismissal stays before a create may evict it; `a2uiPresentMaxPerMinute` (600), the most `present` calls one device takes in a minute; `a2uiCoalesceWindowMs` (250), the window within which a replica coalesces one surface's deltas before it writes; `a2uiBlobMaxBytes` (4,194,304), the most bytes of one surface's snapshot or delta blob, header included (*A2UI*): a store refuses a larger one before decoding it and never writes one to a replica; `a2uiJsonMaxDepth` (64), the most nested containers (objects and arrays) of one stored definition (its envelope and `components` array included) or one action's `context`, the JSON cells syncular takes at most that deep: a store refuses a deeper one with `a2ui_json_depth` rather than hold what can never sync; `a2uiKeptFileMaxBytes` (2,097,152), the most bytes of one saved state's file (*A2UI*, *Saved states*): a larger one is neither written nor read; `a2uiKeptFileMaxTags` (16), the most tags such a file has; `a2uiKeptMaxPanels` (20), `a2uiKeptMaxStates` (10), `a2uiKeptMaxBytes` (33,554,432) and `a2uiKeptTtlMs` (2,592,000,000, thirty days), how many panels, how many states of each, how many bytes together and how long a device keeps last states of panels by itself (*Kept states*), and `a2uiKeptReplacedEveryMs` (3,600,000), how often at most it keeps one of a panel that is only changed. No server reads these; the rooms bounds (*Rooms*): `roomTitleMaxBytes` (200), the longest `rooms.title` in UTF-8 bytes; `roomMaxMembers` (64), the most current members a room may hold (and the most addressees in `to_actors`); `roomMessageMaxBytes` (65,536), the most UTF-8 bytes of one `room_messages.body`; `roomMetadataMaxBytes` (8,192), the most canonical UTF-8 bytes of `room_messages.metadata`; `roomJsonMaxDepth` (16), the most nested containers in `room_messages.metadata`; `roomUnusedIdsWindow` (16), the unused `<clientId>.<n>` room ids pre-granted per person's device client; and the live-file bounds (*Live files*): `filesLiveMaxBytes` (524,288 — 512 KiB), the most bytes of a file opened live and of its materialized UTF-8 text; `filesLiveCrdtMaxBytes` (4,194,304 — 4 MiB), the most bytes of an incoming or merged `files_live.crdt` column, which grows with every edit, deletions included, while the text need not; `filesLiveMaxOpenPerDomain` (64), the most concurrently open `files_live` rows in one domain; `filesLiveCheckpointIntervalMs` (30,000), the periodic checkpoint interval while dirty; `filesLiveIdleTtlMs` (300,000), how long an idle live row stays before the server checkpoints and closes it; and `filesLivePresenceMaxBytes` (8,192), Syncular's per-connection presence cap for live cursors; hand-written, never generated |
 | `a2ui-catalog-v1.json` | the `keeper:a2ui/v1` catalog (A2UI/AD-7): its twelve components and the functions a surface may call, `inputBindings` (the property of each input component that binds the person's value, under `/draft`, never `/state`), the renderer capabilities `@a2ui/web_core` emits for v1.0 and the catalog's self-contained validation schema; generated from keeper's `src/components/a2ui/catalog-api.ts` by `bun run gen:a2ui-catalog`, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, and no `Image`, `Video`, `AudioPlayer`, `openUrl` or other entry outside the allowlist); within v1 it changes only by addition |
 | `a2ui-catalog-graph-v1.json` | the `keeper:graph/v1` catalog (RJ/AD-6): every `keeper:a2ui/v1` component unchanged plus the reference components `NodeRef`, `NodeList` (at most 50 nodes, its schema's `maxItems`) and `PathTrail`, which carry only node links (`keeper://d/<domain>/node/<id>`) and no label, title or action: keeper renders their titles, kinds and paths from its replica; its own `digest` and `digests` history; generated from keeper's `src/components/a2ui/graph-catalog-api.ts` by `bun run gen:a2ui-catalog` beside the v1 file, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, the allowlist, and no component or function that opens a window, saves or reveals); within v1 it changes only by addition |
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
+| `a2ui-saved.vectors.json` | the file of a saved state of a panel, `*.panel.json` (*A2UI*, *Saved states*): one as keeper writes it (`base`), what each case changes of it, and whether the result may be drawn, why not, and whether it is another text than keeper wrote; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`) |
 | `vocabulary.json` | the closed word sets both sides read: `efforts` (the reasoning efforts a session may name), `grantTiers` (the tiers a standing grant may cover), `roles` (the four roles a membership of a domain may carry, *Domains and the map*), `handle` (the word lists a session's handle is made of, with examples) and `personAgentKey` (examples of the person-agent key); hand-written, never generated |
 | `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), the text `okf:resource` takes (*What a page says*), the bounds of `keeper:versions`, the six metadata properties of version 6 (`keeper:mime`, `keeper:created_at`, `keeper:modified_at`, `keeper:size`, `keeper:author`, `keeper:meta`; *File and node metadata*), and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
 | `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind, written, versions, resource, mime, timestamp, size, author and meta values, nodes and edges admitted or refused with `invalid_change` by the rules of the `keeper:` names and of `okf:resource` (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), what the members of a folder say as a digest (`memberDigests[]`) and whether a text is stale by its source (`sources[]`, `null` where that is not known), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*) and who may take a version's name away (`versionNames.changes[]`), the names of versions 2, 3, 4 and 5 in order with the digest of their definitions (`version2`–`version5`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2, 3, 4 or 5), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
@@ -34,7 +35,8 @@ keeper ships no server URL).
 | `files.media-types.json` | the closed extension-to-media-type table (*The drive*, decision 9) both sides read, with `default` (`application/octet-stream`) and `extensions`; hand-written, never generated |
 | `files-facts.json` | the extractors' data file (*What a file says about itself*, story 122.6): per extractor and version its media types by signature, budget family and closed keys with type and bound, the marker, and the bounds (sniff bytes, budgets, time, concurrency, rows a call, text and facts sizes); hand-written, never generated; a version is never edited, only added |
 | `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
-| `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), a saved panel `outside` by its name, what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `private.vectors.json` | whether a note is marked `private` (*Marked private*): which tags are the mark (`tags[]`), and what a text says of itself, `private`, `open` or `unknown` (`texts[]`); hand-written, never generated, and reproduced by every implementation |
 | `files-retention.vectors.json` | which old versions of a file may go (*Which old versions may go*): the facts of a content that is due (`base`), what each case changes of them, the setting or the time, and its answer, `kept`, `due` or `removed`, with the line of the keep list that keeps it (`cases[]`); what a file's operations tell of its versions (`histories[]`); what is left of an owner's start as the setting changes (`starts[]`); `files.start_removal` taken or refused (`start_removal[]`), the params and answers of `files.old_versions`, and what a refusal says of a removed content (`refusals[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, the setting for old versions that a domain's documents make (`versionsLayers[]`), adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
@@ -805,8 +807,11 @@ server's own list of people, agents and the databases of each, and of who may re
 rule broken refuses the whole commit.
 
 1. **V1 — authorship.** `author_actor` is the commit's actor and `author_client` is the commit's
-   client, on every row written. The server also refuses a commit whose client is not the client
-   the caller's credential was issued to.
+   client, on every row written. The one exception is the server's own: a files command that moves
+   an entry to another drive first moves the stored row, its `drive_key` alone changed and its last
+   author with it, and in the same commit writes the row in the mover's name. No client can send
+   that row. The server also refuses a commit whose client is not the client the caller's credential
+   was issued to.
 2. **V2 — the directory.** `actors` and `clients` are written only by the service client. An
    `agent_profiles` row is written only by the instance it describes: its `id` is the commit's
    client and its `actor_id` the commit's actor. Its `models`, `efforts` and `drives` are each
@@ -2550,6 +2555,25 @@ there again. What a backup holds lives as long as the backup does.
   removed. The others are brought back one by one.
 - A server whose clock runs ahead calls versions due too early.
 
+### Marked private
+
+A note is marked by the tag `private`, or one below it (`private/client`), after a tag's normal form: in its
+properties, in its text, or on its node. `keeper-graph-protocol::private` is the one rule, and
+`private.vectors.json` pins it.
+
+- **In the properties:** `tags` and `tag`, a list or one line; a line is taken apart at commas and spaces. The
+  whole block may stand further in. A comment (`# so`) says nothing; a tag written with its sign (`#private`)
+  counts also where YAML would take it for one.
+- **In the text:** `#private` where a tag may begin, also after a bracket, a quote or a sign of markup. Not in a
+  code span, nor in a block of code that is closed; not in an address (`page#private`, `[x](#private)`), and not
+  escaped (`\#private`).
+- **`unknown`** is the answer when the properties cannot be read as far as the tags go: a block, a list or a
+  quote that never ends, a line that stands less far in than the first, a reference, a merged key, a block of
+  text, an escape in a quoted tag or key. A text that is no UTF-8 or was not read whole is
+  `unknown` as well; that is for the reader to say, not for the rule.
+
+A window shows the mark for `private`. Whoever hands a text on does so for `open` alone.
+
 ### Whose text in `inbox` an agent may read
 
 **Zones.** What comes from outside a drive's readers is outside content by the folder it lies in, whoever
@@ -2558,6 +2582,33 @@ wrote it. Seven globs are zones in every drive (`DEFAULT_UNTRUSTED` in `keeper-f
 `messages/contacts/**` and `messages/archive/**`. `messages/agents/**` is none. A drive's `_drive.toml`
 adds globs of its own under `[integrity]` and never takes a zone away. Vectors: `untrusted[]` in
 `files-facts.vectors.json`.
+
+**A saved panel is outside content by its name.** An agent's panel a person saved is the person's file and the
+agent's text, so its author says nothing of it. It is outside content for every agent: in every folder, in every
+domain, whoever wrote it and whatever its node says. The name alone tells one, in three steps:
+
+1. Take the file's own name, what stands after the last `/` of its path, and fold it as the drive does
+   (`name_fold`).
+2. It ends in `.json` or in `.md`.
+3. Somewhere in it stands `.panel`, and the character right after that is not one of `a` to `z` or `0` to `9`.
+
+So one saved state (`Trip.panel.json`), the page keeper writes about a panel (`Trip.panel.md`) and every copy of
+either are told, whoever made the copy: `Trip.panel.sync-conflict-….md`, `Trip.panel.outside.md`,
+`Trip.panel (2).md`, `Trip.panel evening.md`, `before.panel.json.md`. `panel.md`, `side-panel.md`,
+`solar.panels.md`, `graph.panel.tsx` and `Trip.panel.txt` are ordinary files, and so is what lies beside a saved
+panel or in a folder of such a name.
+
+- **Where it is asked.** Inside the question of a path and a drive's globs (`keeper-files-api::drive_file::is_untrusted`),
+  whatever globs that is given, so whoever asks it needs no second one. In `inbox` such a file is outside content
+  with all four conditions below fulfilled. `untrusted[]` in `files-facts.vectors.json`, and `cases[]` and
+  `outside_content[]` in `outside-content.vectors.json`, hold every name above.
+- **Its node.** Where keeper puts such a file on the map, the node has the file's name for a title, is marked
+  `okf:integrity` `untrusted`, and has no description, tag or link from the text. The node is keeper's to make at
+  the save, as the person's own change; the import goes on giving one that has no node its fixed title and no
+  links. Which title and links the page of a panel gives its node is settled by a later decision. A variant of such
+  a file has the mark, whatever it is called.
+- *Known limits.* A person who gives the file quite another name (`Trip.md`) takes the rule away. Until keeper
+  makes those nodes, whose mark stays through a rename, nothing else says whose text it is.
 
 **In `inbox` trust follows the author (D-59).** `00-inbox/**` and `inbox/**` are one zone until every drive is
 reshaped. A file in it is **the person's own text** when all four hold. In every other case, and whenever
@@ -2602,10 +2653,10 @@ condition that fails, so a reader that cannot read one leaves it out and never g
 - It speaks of the file's text. A node's title, description and tags are taken as those of a note elsewhere.
 
 **A file anywhere in a drive.** For an agent's download grant one question covers every folder:
-`outside::outside_for_an_agent` asks `judge` for a file in a zone or under a glob of the drive, and calls no
-other file outside content. The names of every zone's folders are compared by their fold, and a path or a
-list that could not be read is outside content. `outside_content[]` pins it. What a connection says of its
-folder the function does not know: the server adds it (`keeper-settings-api::connections::untrusted`).
+`outside::outside_for_an_agent` asks `judge` for a saved panel and for a file in a zone or under a glob of the
+drive, and calls no other file outside content. The names of every zone's folders are compared by their fold,
+and a path or a list that could not be read is outside content. `outside_content[]` pins it. What a connection
+says of its folder the function does not know: the server adds it (`keeper-settings-api::connections::untrusted`).
 
 *Known limits.* A program that writes into the person's own folder on their computer acts as that person, as
 in every other folder. What a person pastes into a note of their own is theirs, as if they had typed it.
@@ -2957,8 +3008,9 @@ definition or title read as empty: the greater wins on every device. A deletion 
 person's dismissal) writes a tombstone over a new `epoch`, so it outlives anything any device wrote
 of the old document offline; a device that deleted a surface keeps its tombstone's key, takes no
 definition ordered at or below it, and writes the tombstone again over one the domain holds lower.
-A device that only adopted a surface drops it under a tombstone; the device that created it keeps it
-dismissed (its owner token and action log) until it is evicted.
+A device that only adopted a surface drops it under a tombstone, and at its person's own dismissal; the device
+that created it keeps it dismissed (its owner token and action log) until it is evicted. A surface restored from
+a saved state has no owner token, so its dismissal removes it at once, with a tombstone.
 
 **What a writer guarantees.** keeper refuses, and never takes again until the row changes, a row
 another actor wrote, an `a2ui_surfaces` row that breaks its id, tombstone or size rule, and a blob
@@ -2985,6 +3037,57 @@ than the one the server holds (it was offline), and the next pull settles it, so
 not, and should not, refuse a row for its key. If it does, it compares `(epoch, definition_rev)`
 only, never the hash, and knows that the commit's state rows belong to that same older document,
 which every device ignores once the greater one arrives.
+
+**Saved states (D-125).** A person may keep a panel's state as one file of a drive, `*.panel.json`, and have it
+drawn again. keeper makes the file's text (`a2ui.state_export`), and the files module writes it as any other
+file; nothing about it is a row of these tables. It is one JSON object with these members and no other:
+
+| member | what it is |
+| --- | --- |
+| `format` | `1` |
+| `panel_id` | the panel's own id, 32 lowercase hex characters. It names a panel and not a surface: a copy restored from the file has it too, so more than one surface may. Each device gives its own to a surface that arrives there, and it is in no row of the tables above |
+| `title` | the panel's title; absent when it has none |
+| `tags` | optional, a list of at most `a2uiKeptFileMaxTags` strings: the tags the person gave this file. Absent when there are none |
+| `saved_at_ms` | when it was saved |
+| `catalog_id`, `catalog_digest` | the catalog it was drawn from. Without the digest it is the first of that catalog's history |
+| `slot` | the slot it stood in; absent when it had none |
+| `components`, `state` | its components and its whole `/state`, as `a2ui.state_snapshot` answers them |
+| `origin` | optional, an object: who drew the panel, as it was told. keeper writes none yet |
+| `typed` | optional, an object: what the person had typed and not sent. keeper writes none yet |
+| `digest` | the SHA-256, lowercase hex, of the canonical JSON (keys sorted, no whitespace) of all other members |
+
+- A file is at most `a2uiKeptFileMaxBytes`. keeper writes it in readable lines, or without them where those would
+  pass the bound. It never holds an owner token, an action, a surface's id or its counters.
+- A higher `format`, a member that is not in the table, and a catalog of keeper's own that the reader does not
+  hold mean that a newer keeper wrote it: `a2ui_saved_newer`. It is not drawn, and what can be read of it is shown.
+- What does not parse, or lacks a member or has one of another shape (including `"tags": null` or a `/state`
+  value that cannot round-trip unchanged, such as a `null` object member or an integer outside `i64`), is
+  `a2ui_saved_damaged`; what is too large `a2ui_saved_bytes`. Everything else is held against the rules of a
+  drawn definition and its `/state`, with their reasons: the definition within `a2uiBatchMaxBytes`, the state
+  within `a2uiStateMaxBytes`, for patches may have made it larger than a batch.
+- A `digest` that does not match, or none, says that somebody changed the file. That is a notice and no refusal:
+  a digest anybody can compute vouches for nothing, and the checks above are what keeps a file harmless.
+- `origin` and `typed` are ignored where the panel is drawn.
+- **A file's tags are its top-level `tags` and nothing else.** That is where a server looks for `private`. A `tags` anywhere in
+  `state` or `components` is an agent's text and means nothing. Each is a tag by the drives' one policy (`tags` in
+  `knowledge-graph.vectors.json`), of at most two levels, and compared by its canonical text; keeper writes that
+  text. What is no list of such tags, or too long a one, is `a2ui_saved_damaged`. Only the person gives tags (`a2ui.state_export`), they count into the digest, and neither a panel nor a
+  kept state has any.
+- One byte order mark before the text is passed over. Of two members of one name the last counts.
+
+**Restored here.** A saved state may take the place of its own panel. To every other device that is a newer document like
+any other: a higher `epoch`, the next `definition_rev`, a whole snapshot, written by the restoring device; no tombstone
+stands between, and deltas of the `epoch` before enter nothing. Where `a2ui.sync_actions` is on, and an agent on that device
+holds the surface's token, its log gains an `a2ui_actions` row with `event` `surface_restored`, `source_component_id`
+`$keeper_chrome` and an empty `context`, as `surface_dismissed` is written. A device that takes a newer document over a
+live surface whose token it holds writes the same event into its own log, and no row.
+
+**Kept states.** Before a panel goes, by a dismissal, a delete, a tombstone from another device or an eviction, or is replaced by a
+newer document, keeper keeps its last state for a while in the device's own store (D-125). A tombstone takes the panel from
+every device and not what each of them kept. Such a state is no row, no column and no value of these tables, and no server ever sees that there is one.
+
+To an agent the text of such a file is outside content wherever it lies (*Whose text in `inbox` an agent may
+read*). `a2ui-saved.vectors.json` pins all of this but the bounds of a drawing, which `a2ui.vectors.json` has.
 
 ## Scoped section vectors (experimental, version 1)
 

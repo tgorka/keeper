@@ -19,7 +19,8 @@ use keeper_accounts_api::DomainKind;
 use keeper_files::{Files, Layout};
 use keeper_ports::Source;
 use keeper_settings::publish::{
-    publication, save, send_waiting, NotPublished, SettingsPublicationVm, Target,
+    drop_waiting_under, publication, save, send_waiting, NotPublished, SettingsPublicationVm,
+    Target,
 };
 use keeper_settings::SettingsError;
 use keeper_settings_api::publish::{document_at, renamed};
@@ -42,7 +43,7 @@ pub enum DriveFile {
 }
 
 /// Where a settings file goes: a domain the person is in and this device holds.
-struct Destination {
+pub(super) struct Destination {
     key: &'static str,
     source: Source,
     kind: DomainKind,
@@ -63,7 +64,7 @@ impl Hq {
         file: &DriveFile,
         text: &str,
     ) -> Option<SettingsPublicationVm> {
-        self.settings_file(domain, file, |target, key| {
+        self.settings_file(domain, file, true, |target, key| {
             save(target, key, text, sessions::now_ms())?;
             publication(target, key, text)
         })
@@ -78,19 +79,31 @@ impl Hq {
         file: &DriveFile,
         text: &str,
     ) -> Option<SettingsPublicationVm> {
-        self.settings_file(domain, file, |target, key| publication(target, key, text))
+        self.settings_file(domain, file, false, |target, key| {
+            publication(target, key, text)
+        })
     }
 
     fn settings_file(
         &self,
         domain: &str,
         file: &DriveFile,
+        writes: bool,
         act: impl FnOnce(&Target<'_>, &'static str) -> Result<SettingsPublicationVm, SettingsError>,
     ) -> Option<SettingsPublicationVm> {
         let to = match self.destination(domain, file)? {
             Ok(to) => to,
             Err(why) => return Some(why.into()),
         };
+        Some(self.act_on_destination(to, writes, act))
+    }
+
+    pub(super) fn act_on_destination(
+        &self,
+        to: Destination,
+        writes: bool,
+        act: impl FnOnce(&Target<'_>, &'static str) -> Result<SettingsPublicationVm, SettingsError>,
+    ) -> SettingsPublicationVm {
         let domains: Vec<&str> = to.domains.iter().map(String::as_str).collect();
         let target = Target {
             source: &to.source,
@@ -101,15 +114,24 @@ impl Hq {
             waiting: &to.waiting,
         };
         let _one = lock(&self.publishing);
-        Some(act(&target, to.key).unwrap_or_else(|error| {
+        if writes
+            && !self.waiting_write_allowed(
+                &to.source.database,
+                &to.source.actor,
+                &to.source.replica,
+            )
+        {
+            return NotPublished::NotHere.into();
+        }
+        act(&target, to.key).unwrap_or_else(|error| {
             tracing::warn!(domain = %to.source.database, key = to.key, %error, "a settings document was not published");
             NotPublished::Failed.into()
-        }))
+        })
     }
 
     /// The domain and the key `file` is a document of; `None` when it is
     /// none, or lies in a domain that is not the person's own.
-    fn destination(
+    pub(super) fn destination(
         &self,
         domain: &str,
         file: &DriveFile,
@@ -202,6 +224,9 @@ impl Hq {
         };
         let sent = {
             let _one = lock(&self.publishing);
+            if !self.waiting_write_allowed(&source.database, &source.actor, &source.replica) {
+                return;
+            }
             send_waiting(&source, &waiting, sessions::now_ms())
         };
         match sent {
@@ -214,17 +239,19 @@ impl Hq {
     }
 
     /// Forget what waits in `waiting`, and the domain's directory if nothing
-    /// else is in it: its name is not this person's to keep.
-    pub(super) fn drop_waiting_settings(&self, waiting: &Path) {
+    /// else is in it: its name is not this person's to keep. Returns `false`
+    /// when guarded cleanup failed and the waiting directory could not be
+    /// dropped safely.
+    pub(super) fn drop_waiting_settings(&self, data_dir: &Path, waiting: &Path) -> bool {
         let _one = lock(&self.publishing);
-        if let Err(error) = std::fs::remove_dir_all(waiting) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%error, "a left domain's waiting settings could not be deleted");
-            }
+        if let Err(error) = drop_waiting_under(data_dir, waiting) {
+            tracing::warn!(%error, "a left domain's waiting settings could not be deleted");
+            return false;
         }
         if let Some(directory) = waiting.parent() {
             // A copy that is kept, or another actor's, is still there.
             let _ = std::fs::remove_dir(directory);
         }
+        true
     }
 }

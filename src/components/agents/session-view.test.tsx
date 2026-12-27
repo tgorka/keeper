@@ -3,15 +3,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionView } from "@/components/agents/session-view";
 import { FILE_READ_TIMEOUT_MS } from "@/components/chat/composer";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { editCounts } from "@/lib/close-edits";
 import type * as Ipc from "@/lib/ipc/client";
 import type { AgentChildSessionVm, AgentSessionViewVm } from "@/lib/ipc/client";
-import { keepDraft, leaveKeepingDrafts, takeDraft } from "@/lib/kept-drafts";
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 
 const mock = vi.hoisted(() => ({
   view: null as ((vm: AgentSessionViewVm) => void) | null,
-  drop: null as ((event: { payload: { type: string; paths: string[] } }) => void) | null,
+  drop: null as
+    | ((event: {
+        payload: { type: string; paths: string[]; position?: { x: number; y: number } };
+      }) => void)
+    | null,
   release: vi.fn(),
   path: vi.fn(),
   bytes: vi.fn(),
@@ -162,15 +165,12 @@ it("has the message being written again when a link took the person away", async
   const message = () => screen.getByRole("textbox", { name: "Message" });
   const { unmount } = await draw();
   fireEvent.change(message(), { target: { value: "Look at the tide tables, then" } });
-  expect(editCounts().drafts).toBe(1);
   leaveKeepingDrafts(unmount);
-  expect(editCounts().drafts).toBe(1);
   const back = await draw();
   expect(message()).toHaveValue("Look at the tide tables, then");
   // Sent, there is nothing to have again.
   fireEvent.keyDown(message(), { key: "Enter" });
   await waitFor(() => expect(message()).toHaveValue(""));
-  expect(editCounts().drafts).toBe(0);
   leaveKeepingDrafts(back.unmount);
   await draw();
   expect(message()).toHaveValue("");
@@ -339,20 +339,6 @@ describe("the composer's bar (owner ruling 2026-10-27)", () => {
     expect(screen.getByRole("button", { name: "Effort: Medium" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Model: beta-small" }));
     expect(await screen.findByRole("dialog", { name: "Choose a model" })).toBeInTheDocument();
-  });
-
-  it("leaves an archived session's text available for recovery", async () => {
-    const key = JSON.stringify(["session", "beta", "same.1"]);
-    keepDraft({ key, text: "unfinished reply" });
-    render(
-      <TooltipProvider>
-        <SessionView target={{ database: "beta", sessionId: "same.1" }} />
-      </TooltipProvider>,
-    );
-    await waitFor(() => expect(mock.view).not.toBeNull());
-    await act(async () => mock.view?.({ ...vm, archived: true, readOnly: true }));
-    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
-    expect(takeDraft(key)?.text).toBe("unfinished reply");
   });
 
   it("keeps the reading on an archived session, and its untrusted chip offers no fresh chat (R598-03)", async () => {
@@ -592,6 +578,90 @@ describe("session composer attachments", () => {
     );
     expect(mock.send).not.toHaveBeenCalled();
     expect(mock.releaseHandles).not.toHaveBeenCalled();
+  });
+
+  it("ignores a file dropped outside the session box and attaches one dropped inside (census [12])", async () => {
+    await draw();
+    const session = screen.getByRole("region", { name: "Agent session" });
+    const rectSpy = vi.spyOn(session, "getBoundingClientRect").mockReturnValue({
+      x: 420,
+      y: 140,
+      left: 420,
+      top: 140,
+      right: 920,
+      bottom: 640,
+      width: 500,
+      height: 500,
+      toJSON: () => ({}),
+    } as DOMRect);
+    try {
+      // Dropped on the River beside the Agents stone (x = 90 < 420): ignored.
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/on-river.md"], position: { x: 90, y: 300 } },
+        }),
+      );
+      expect(screen.queryByRole("button", { name: "Remove on-river.md" })).not.toBeInTheDocument();
+
+      // Dropped inside the SessionView box: attached.
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/in-session.md"], position: { x: 600, y: 300 } },
+        }),
+      );
+      expect(await screen.findByRole("button", { name: "Remove in-session.md" })).toBeVisible();
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it("ignores drops while the room is hidden (makesWay) or when hit-testing hits an ancestor", async () => {
+    const viewTree = (hidden: boolean) => (
+      <TooltipProvider>
+        <div data-slot="ground">
+          <div data-hidden={hidden ? "" : undefined} inert={hidden}>
+            <SessionView target={{ database: "beta", sessionId: "same.1" }} />
+          </div>
+        </div>
+      </TooltipProvider>
+    );
+    const { rerender, container } = render(viewTree(true));
+    await waitFor(() => expect(mock.view).not.toBeNull());
+    act(() => mock.view?.(vm));
+    await waitFor(() => expect(mock.drop).not.toBeNull());
+
+    const groundEl = container.querySelector('[data-slot="ground"]') as HTMLElement;
+    const hit = vi.fn<() => Element | null>(() => groundEl);
+    document.elementFromPoint = hit as unknown as typeof document.elementFromPoint;
+    try {
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/hidden.md"], position: { x: 200, y: 200 } },
+        }),
+      );
+      act(() => mock.drop?.({ payload: { type: "drop", paths: ["/tmp/hidden-no-pos.md"] } }));
+      expect(screen.queryByRole("button", { name: /Remove hidden/ })).not.toBeInTheDocument();
+
+      rerender(viewTree(false));
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/over-ground.md"], position: { x: 200, y: 200 } },
+        }),
+      );
+      expect(
+        screen.queryByRole("button", { name: "Remove over-ground.md" }),
+      ).not.toBeInTheDocument();
+
+      hit.mockReturnValue(screen.getByRole("textbox", { name: "Message" }));
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/inside-box.md"], position: { x: 200, y: 200 } },
+        }),
+      );
+      expect(await screen.findByRole("button", { name: "Remove inside-box.md" })).toBeVisible();
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
   });
 
   it("commits nothing when a later file is refused at staging, releases what was staged, and retries whole", async () => {

@@ -1,10 +1,12 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
+import { AddAccountOverlay } from "@/components/auth/add-account-overlay";
 import { LoginScreen } from "@/components/auth/login-screen";
 import { KeptText } from "@/components/kept-text";
 import { AppShell } from "@/components/layout/app-shell";
+import { AppToaster } from "@/components/layout/app-toaster";
+import { LockGate } from "@/components/lock/lock-gate";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
-import { Toaster } from "@/components/ui/sonner";
 import { FirstRunWizard } from "@/components/wizard/first-run-wizard";
 import { useA2uiSurfaces } from "@/hooks/use-a2ui-surfaces";
 import { useAccountMirror } from "@/hooks/use-account-mirror";
@@ -15,6 +17,7 @@ import { useCapabilitiesHydrate } from "@/hooks/use-capabilities-hydrate";
 import { useCloseReport } from "@/hooks/use-close-report";
 import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sync";
 import { useHomeSubscription } from "@/hooks/use-home";
+import { useHqHolderMirror } from "@/hooks/use-hq-holder-mirror";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useKeeperbookWaiting } from "@/hooks/use-keeperbook-waiting";
@@ -29,15 +32,22 @@ import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useTelemetryReadiness } from "@/hooks/use-telemetry";
 import { useWebviewGuard } from "@/hooks/use-webview-guard";
 import { logFailure } from "@/lib/failure";
-import { encryptionPosture, firstRunSetupDone, telemetryStudyStop } from "@/lib/ipc/client";
+import {
+  encryptionPosture,
+  firstRunSetupDone,
+  listenWindowLockChanged,
+  lockStateGet,
+  telemetryStudyStop,
+  type WindowLockStateVm,
+} from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { hostReaders, readersStore } from "@/lib/people/readers";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
-import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { useHomeStore } from "@/lib/stores/home";
+import { useHqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { followShellRegistry } from "@/lib/stores/shell-registry-follow";
 import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
@@ -45,6 +55,11 @@ import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
 const LazyAccountSetupSheet = lazy(() =>
   import("@/components/account/account-setup-sheet").then((module) => ({
     default: module.AccountSetupSheet,
+  })),
+);
+const LazyHqPairOfferDialog = lazy(() =>
+  import("@/components/settings/hq-pair-offer-dialog").then((module) => ({
+    default: module.HqPairOfferDialog,
   })),
 );
 const LazyKeeperAccountDialog = lazy(() =>
@@ -79,7 +94,77 @@ export const SHELL_REGISTRY_FAILED_SENTENCE =
  */
 const SETUP_ANSWER_DEADLINE_MS = 3_000;
 
+declare global {
+  interface Window {
+    /** Written synchronously by `ipc::platform_plugin` before the bundle runs. */
+    __KEEPER_WINDOW_LOCKED__?: boolean;
+  }
+}
+
+function initialWindowLockState(): WindowLockStateVm {
+  const locked = typeof window !== "undefined" && window.__KEEPER_WINDOW_LOCKED__ === true;
+  return {
+    locked,
+    reason: locked ? "started_locked" : null,
+    unlockAvailable: false,
+  };
+}
+
+/**
+ * Root application gate (Story 2.5, `E02-REQ-26`): when Rust boots the window
+ * locked (`window.__KEEPER_WINDOW_LOCKED__ === true`), `<LockGate />` mounts on
+ * frame 0 and `UnlockedApp` never mounts — zero app stores, hooks, or IPC
+ * commands fire behind the lock.
+ */
 function App() {
+  const [lockState, setLockState] = useState<WindowLockStateVm>(initialWindowLockState);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    if (lockState.locked) {
+      void lockStateGet()
+        .then((next) => {
+          if (active) setLockState(next);
+        })
+        .catch(() => {
+          // Stay locked on read failure (fail closed).
+          if (active) {
+            setLockState((prev) => ({ ...prev, locked: true }));
+          }
+        });
+    }
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void listenWindowLockChanged((next) => {
+        if (active) setLockState(next);
+      })
+        .then((stop) => {
+          if (active) unlisten = stop;
+          else stop();
+        })
+        .catch(logFailure("app.windowLockListen"));
+    }
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [lockState.locked]);
+
+  if (lockState.locked) {
+    return (
+      <LockGate
+        state={lockState}
+        onUnlocked={() =>
+          setLockState({ locked: false, reason: null, unlockAvailable: lockState.unlockAvailable })
+        }
+      />
+    );
+  }
+
+  return <UnlockedApp />;
+}
+
+function UnlockedApp() {
   useCloseReport();
   useEffect(() => {
     // App is a different document: any former study recorder and its transport are gone.
@@ -169,7 +254,8 @@ function App() {
   // `keeper://setup` link, and ask for an unforced sync whenever keeper comes
   // back into focus — Rust runs no timer, so focus is the cadence.
   useAccountMirror();
-  // A scanned agents-server pairing QR: open Settings on its confirmation.
+  useHqHolderMirror();
+  // A scanned agents-server pairing QR: open the confirmation dialog over whatever is on screen.
   const pairingAsked = useHqPairOffer();
   // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.
   useKeeperLink();
@@ -180,11 +266,10 @@ function App() {
   useA2uiSurfaces();
   const hydrated = useAccountsStore((s) => s.hydrated);
   const hasAccount = useAccountsStore((s) => s.accounts.length > 0);
-  const addAccountOpen = useAddAccountStore((s) => s.open);
-  const closeAddAccount = useAddAccountStore((s) => s.closeAddAccount);
   const reducedPlatform = useIsReducedCapabilityPlatform();
   const setupLinkOpen = useAccountStore((s) => s.setupLink !== null);
   const accountEntryOpen = useAccountStore((s) => s.entryOpen);
+  const pairOfferOpen = useHqPairOfferStore((s) => s.open);
   useEffect(hostReaders, []);
   const readersQuestionOpen = useStore(readersStore, (s) => s.question !== null);
   // First-run wizard (Story 6.8). `active` takes precedence over the `hasAccount`
@@ -368,7 +453,7 @@ function App() {
 
   return (
     <>
-      <Toaster />
+      <AppToaster />
       <KeptText />
       {/* The one-time iOS lifecycle-honesty card (Story 14.2, FR-61). Mounted above
           the content gate, like the Toaster, only when reduced-tier gates open so
@@ -386,6 +471,13 @@ function App() {
       {setupLinkOpen && (
         <Suspense fallback={null}>
           <LazyAccountSetupSheet />
+        </Suspense>
+      )}
+      {/* A scanned agents-server pairing QR confirmation (E01-REQ-12), above the content gate so
+          pairing works over the River, a failed map, a room, Settings, login or first-run setup. */}
+      {pairOfferOpen && (
+        <Suspense fallback={null}>
+          <LazyHqPairOfferDialog />
         </Suspense>
       )}
       {accountEntryOpen && (
@@ -480,11 +572,7 @@ function App() {
     return (
       <>
         <AppShell />
-        {addAccountOpen && (
-          <div className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm">
-            <LoginScreen addMode onDone={closeAddAccount} />
-          </div>
-        )}
+        <AddAccountOverlay />
       </>
     );
   }

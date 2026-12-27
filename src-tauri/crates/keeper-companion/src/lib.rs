@@ -23,6 +23,7 @@
 //! [`history`] the saved conversations'; the rest is the contract both stand
 //! on.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use keeper_companion_api::CompanionReason;
@@ -36,6 +37,8 @@ pub mod health;
 pub mod history;
 pub mod index;
 pub mod listing;
+pub mod machines;
+pub mod neighbours;
 pub mod notices;
 pub mod organize;
 pub mod run;
@@ -84,6 +87,18 @@ pub enum Fault {
     LinkNotPaired,
     /// The linked environment's machine did not answer (asleep or offline; `UNAVAILABLE`).
     PeerUnreachable,
+    /// The link to that environment has run out (`UNAVAILABLE`).
+    LinkExpired,
+    /// The linked environment does not take the link any more (`UNAVAILABLE`).
+    LinkRefused,
+    /// The linked environment's server does not give this (`UNAVAILABLE`).
+    LinkTooOld,
+    /// The conversation is on another machine, which keeper changes nothing on
+    /// (`REFUSED`).
+    OtherMachine,
+    /// A neighbour lookup missed cache during the cooldown window or while
+    /// another lookup is already in flight (`REFUSED`).
+    Busy,
     /// Local speech dictation failed or was refused (CV/AD-14, C2-REQ-21).
     Speech {
         kind: speech::SpeechRefusal,
@@ -106,6 +121,11 @@ impl Fault {
             Self::UnknownThread => keeper_companion_api::UNKNOWN_THREAD,
             Self::LinkNotPaired => keeper_companion_api::LINK_NOT_PAIRED,
             Self::PeerUnreachable => keeper_companion_api::PEER_UNREACHABLE,
+            Self::LinkExpired => keeper_companion_api::LINK_EXPIRED,
+            Self::LinkRefused => keeper_companion_api::LINK_REFUSED,
+            Self::LinkTooOld => keeper_companion_api::LINK_TOO_OLD,
+            Self::OtherMachine => keeper_companion_api::OTHER_MACHINE,
+            Self::Busy => keeper_companion_api::NEIGHBOURS_BUSY,
             Self::Speech { kind, .. } => kind.as_str(),
             Self::Invalid { field, .. } => field,
         }
@@ -115,15 +135,21 @@ impl Fault {
 /// The module's state, one per data directory.
 pub struct Companion {
     lent: Lent,
+    /// Serializes `connect`, `disconnect`, and `other_machines` across their
+    /// credential and state transitions so concurrent calls cannot interleave
+    /// a list switch-on between list and primary revocation (Core-B1).
+    access_gate: tokio::sync::Mutex<()>,
     /// What the server said of itself last, since the switch went on.
-    facts: Mutex<Option<ServerFacts>>,
-    listing: Mutex<Listing>,
+    facts: Arc<Mutex<Option<ServerFacts>>>,
+    listing: Arc<Mutex<Listing>>,
     notices: Notices,
     health: Health,
-    index: index::Slot,
+    index: Arc<index::Slot>,
     history: history::Slot,
     transcripts: transcript::Slot,
     workflows: workflows::Slot,
+    neighbours: Arc<neighbours::Slot>,
+    connection_gen: Arc<AtomicU64>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -135,14 +161,17 @@ impl Companion {
     pub fn new(lent: Lent) -> Arc<Self> {
         Arc::new(Self {
             lent,
-            facts: Mutex::default(),
-            listing: Mutex::default(),
+            access_gate: tokio::sync::Mutex::new(()),
+            facts: Arc::new(Mutex::default()),
+            listing: Arc::new(Mutex::default()),
             notices: Notices::default(),
             health: Health::default(),
-            index: index::Slot::default(),
+            index: Arc::new(index::Slot::default()),
             history: history::Slot::default(),
             transcripts: transcript::Slot::default(),
             workflows: workflows::Slot::default(),
+            neighbours: Arc::new(neighbours::Slot::default()),
+            connection_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -152,18 +181,23 @@ impl Companion {
         self.lent.switch.on()
     }
 
+    /// Resolves the next time this device's companion switch changes.
+    pub fn switch_changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+        self.lent.switch.changed()
+    }
+
     /// The home of the server found since the switch went on: what history
     /// remembers is kept under it.
     #[must_use]
     pub fn environment(&self) -> Option<String> {
-        lock(&self.facts)
+        lock(self.facts.as_ref())
             .as_ref()
             .map(|facts| facts.environment_id.clone())
     }
 
     /// `f` over what the server last listed. Never held across an await.
     pub fn listing<T>(&self, f: impl FnOnce(&mut Listing) -> T) -> T {
-        f(&mut lock(&self.listing))
+        f(&mut lock(self.listing.as_ref()))
     }
 
     /// Where the index and history tell each other, and the pages waiting,
@@ -182,7 +216,7 @@ impl Companion {
     /// The index's own state.
     #[must_use]
     pub fn index(&self) -> &index::Slot {
-        &self.index
+        self.index.as_ref()
     }
 
     /// History's own state.
@@ -201,6 +235,31 @@ impl Companion {
     #[must_use]
     pub fn workflows(&self) -> &workflows::Slot {
         &self.workflows
+    }
+
+    /// Cached neighbour resolutions, in-flight coalescing, and cooldown state.
+    #[must_use]
+    pub fn neighbours(&self) -> &neighbours::Slot {
+        self.neighbours.as_ref()
+    }
+
+    /// Invalidate cached and in-flight neighbour lookups when this device's
+    /// drive bindings or shell change (Story 3.3, B2).
+    pub fn neighbours_rebound(&self) {
+        self.neighbours.rebound();
+    }
+
+    /// Monotonic connection generation; bumped whenever the companion connects,
+    /// disconnects, stops, or switches server environment.
+    #[must_use]
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.connection_gen.load(Ordering::SeqCst)
+    }
+
+    /// Bump the connection generation and discard any in-memory neighbour state.
+    pub(crate) fn bump_connection_generation(&self) {
+        self.connection_gen.fetch_add(1, Ordering::SeqCst);
+        self.neighbours.clear();
     }
 
     /// History's memory across restarts. It reads this device's store on the

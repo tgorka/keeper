@@ -28,6 +28,10 @@ use crate::{limits, refused, Environment};
 pub(crate) const SCOPES: [&str; 2] = ["orchestration:read", "orchestration:operate"];
 /// keeper's own session's label in T3.
 pub(crate) const LABEL: &str = "keeper";
+/// What the list of the other machines is read with, and nothing else (AA/AD-11).
+pub(crate) const LIST_SCOPE: &str = "orchestration:read";
+/// The label of its session in T3.
+pub(crate) const LIST_LABEL: &str = "keeper list";
 /// The companion window's sessions' label in T3 (CO/AD-8).
 pub(crate) const WINDOW_LABEL: &str = "keeper window";
 
@@ -69,13 +73,15 @@ pub(crate) struct Cli {
     limit: Duration,
 }
 
-/// A session T3 issued.
+/// A session T3 issued. Missing or malformed `token`, `scopes` or
+/// `expires_at_ms` are carried through with `session_id` so the caller can
+/// retire the issued session (or record debt) rather than losing it.
 #[derive(Debug)]
 pub(crate) struct Issued {
-    pub token: Token,
+    pub token: Option<Token>,
     pub session_id: String,
-    pub scopes: Vec<String>,
-    pub expires_at_ms: u64,
+    pub scopes: Option<Vec<String>>,
+    pub expires_at_ms: Option<u64>,
 }
 
 /// A one-time code T3 issued, and the id that takes it back.
@@ -83,6 +89,8 @@ pub(crate) struct Issued {
 pub(crate) struct Pairing {
     pub id: String,
     pub code: Token,
+    /// What it grants, as T3 says it.
+    pub scopes: Vec<String>,
 }
 
 /// Whether `path` is a program at all, whoever owns it.
@@ -201,6 +209,28 @@ fn text(value: &Value, field: &str) -> Result<String, CompanionError> {
         .ok_or(CompanionError::Protocol)
 }
 
+fn scopes(value: &Value) -> Result<Vec<String>, CompanionError> {
+    let Some(items) = value.get("scopes").and_then(Value::as_array) else {
+        return Err(CompanionError::Protocol);
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or(CompanionError::Protocol)
+        })
+        .collect()
+}
+
+fn pairing_of(value: &Value) -> Result<Pairing, CompanionError> {
+    Ok(Pairing {
+        id: text(value, "id")?,
+        code: Token::new(text(value, "credential")?),
+        scopes: scopes(value)?,
+    })
+}
+
 impl Cli {
     pub fn new(program: Program, home: PathBuf, limit: Duration) -> Self {
         Self {
@@ -267,26 +297,16 @@ impl Cli {
                 "--label", LABEL, "--json",
             ])
             .await?;
-        let scopes = value
-            .get("scopes")
-            .and_then(Value::as_array)
-            .map(|scopes| {
-                scopes
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let session_id = text(&value, "sessionId")?;
         let expires_at_ms = value
             .get("expiresAt")
             .and_then(Value::as_str)
             .and_then(|at| ms(Some(at)))
-            .ok_or(CompanionError::Protocol)?;
+            .filter(|&at| at > 0);
         Ok(Issued {
-            token: Token::new(text(&value, "token")?),
-            session_id: text(&value, "sessionId")?,
-            scopes,
+            token: text(&value, "token").ok().map(Token::new),
+            session_id,
+            scopes: scopes(&value).ok(),
             expires_at_ms,
         })
     }
@@ -362,10 +382,35 @@ impl Cli {
                 "--json",
             ])
             .await?;
-        Ok(Pairing {
-            id: text(&value, "id")?,
-            code: Token::new(text(&value, "credential")?),
-        })
+        let parsed = pairing_of(&value);
+        if parsed.is_err() {
+            if let Ok(id) = text(&value, "id") {
+                if self.unpair(&id).await.is_err() {
+                    tracing::warn!("companion: a malformed one-time code could not be ended");
+                }
+            }
+        }
+        parsed
+    }
+
+    /// `auth pairing create`: a one-time code for the list's token, for reading
+    /// alone and for five minutes.
+    pub async fn list_pairing(&self) -> Result<Pairing, CompanionError> {
+        let value = self
+            .json(&[
+                "auth", "pairing", "create", "--scope", LIST_SCOPE, "--ttl", "5m", "--label",
+                LIST_LABEL, "--json",
+            ])
+            .await?;
+        let parsed = pairing_of(&value);
+        if parsed.is_err() {
+            if let Ok(id) = text(&value, "id") {
+                if self.unpair(&id).await.is_err() {
+                    tracing::warn!("companion: a malformed one-time code could not be ended");
+                }
+            }
+        }
+        parsed
     }
 
     /// `auth pairing revoke <id>`: a code nobody used is worth nothing.

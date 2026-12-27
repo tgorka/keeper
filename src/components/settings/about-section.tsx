@@ -1,6 +1,5 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import { type MouseEvent, useEffect, useRef, useState } from "react";
 import { FileControlled } from "@/components/settings/config-source-section";
@@ -32,6 +31,7 @@ import {
   logUploadSet,
   type ReleaseCheckVm,
   releaseCheck,
+  windowRelaunch,
 } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
@@ -145,6 +145,31 @@ export function autoUpdateSentence(plan: AutoUpdateVm | undefined): string {
   const cadence =
     hours >= 1 ? `about every ${hours} hour${hours === 1 ? "" : "s"}` : "on a cadence";
   return `keeper looks for a new version ${cadence} and installs it in the background. If you have not restarted into it, keeper restarts itself once you have stopped using it — overnight, or after a few hours away — and never while a recording is running.`;
+}
+
+/**
+ * Read-only summary sentence for the current update phase, shared by `AboutSection` and the
+ * `Updates & about` summary on the Settings stone so the two surfaces never drift in wording.
+ */
+export function updateStatusSentence(phase: UpdatePhase): string | null {
+  switch (phase.kind) {
+    case "idle":
+      return null;
+    case "checking":
+      return "Checking for updates…";
+    case "upToDate":
+      return "keeper is up to date.";
+    case "available":
+      return `Update ${phase.version} available.`;
+    case "downloading":
+      return `Downloading and verifying ${phase.version}…`;
+    case "installedNeedsRestart":
+      return phase.version === null
+        ? "Update installed. Restart keeper to finish."
+        : `Update ${phase.version} installed. Restart keeper to finish.`;
+    case "error":
+      return `Update failed: ${phase.message}`;
+  }
 }
 
 /**
@@ -446,7 +471,7 @@ export function AboutSection({ open }: { open: boolean }) {
       .downloadAndInstall()
       .then(async () => {
         try {
-          await relaunch();
+          await windowRelaunch();
           // A real relaunch exits the process, so this never renders. If relaunch
           // resolves without actually restarting, never leave the flow stuck on
           // "downloading" — the update is already on disk, so ask for a restart.
@@ -468,7 +493,7 @@ export function AboutSection({ open }: { open: boolean }) {
   // so and leaves the "restart to finish" sentence standing — the install is
   // not undone by a relaunch that did not happen.
   const onRestart = () => {
-    void relaunch().catch((raw: unknown) => {
+    void windowRelaunch().catch((raw: unknown) => {
       logFailure("update.restart")(raw);
       setUpdateSafe({ kind: "error", message: updateErrorMessage(raw) });
     });

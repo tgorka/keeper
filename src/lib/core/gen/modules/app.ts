@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/app.json` these types were generated from. */
-export const MODULE_DIGEST = "fef32e3c2bd45ea40c0db2404ffeef81b58786d1c6a21fd0d02eb01e12cca3d9";
+export const MODULE_DIGEST = "f6efff76da149dc4806664728d6badb3646c87aa3698dd9107897c40e21902a9";
 
 export type AppCapabilitiesVm = {
   operations: Array<OperationAvailabilityVm>;
@@ -69,19 +69,6 @@ export type AppHomeVm = {
  */
 export type AppNoInput = Record<string, never>;
 
-/**
- * Work in memory, or work that closing keeper interrupts.
- */
-export type CloseBlockers = {
-  device_fetch?: boolean | null;
-  recording?: boolean | null;
-  transcription?: boolean | null;
-  unsaved_drafts?: number | null;
-  unsaved_files?: number | null;
-};
-
-export type CloseStatus = "safe" | "blocked" | "unknown";
-
 export type DomainVm = {
   domain: string;
   server: string;
@@ -121,20 +108,6 @@ export type OperationAvailabilityVm = {
   reason?: string | null;
 };
 
-/**
- * A snapshot, never a reservation. A missing fact is unknown, including
- * the entire domain list when the host cannot establish it.
- */
-export type SafeToCloseVm = {
-  blocks: CloseBlockers;
-  status: CloseStatus;
-  /**
-   * Files pane uploads in progress, across all domains.
-   */
-  waiting_uploads?: number | null;
-  waits?: Array<WaitingChanges> | null;
-};
-
 export type VersionVm = {
   build: string;
   /**
@@ -146,17 +119,6 @@ export type VersionVm = {
    */
   snapshot_digest: string;
   version: string;
-};
-
-/**
- * Durable work for one anonymous domain. Counts can overlap.
- */
-export type WaitingChanges = {
-  files?: number | null;
-  graph?: number | null;
-  jobs?: number | null;
-  live_drafts?: number | null;
-  outbox?: number | null;
 };
 
 /** Every `app.*` operation of the catalogue, by id: its kind, effect, input and output. */
@@ -190,12 +152,6 @@ export interface AppOperations {
     effect: "read";
     input: AppNoInput;
     output: ModulesVm;
-  };
-  "app.safe_to_close": {
-    kind: "query";
-    effect: "read";
-    input: AppNoInput;
-    output: SafeToCloseVm;
   };
   "app.version": {
     kind: "query";

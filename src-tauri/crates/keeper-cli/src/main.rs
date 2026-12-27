@@ -27,11 +27,14 @@
 //!
 //! # Exit codes
 //!
-//! keeper-syncd's five, followed without depending on it: `0` success · `1`
-//! operational failure · `2` configuration error · `3` a prerequisite is
-//! missing · `4` the work did not run, and that is not a failure. `2` and `3`
-//! will never succeed on retry, `1` might, `4` has nothing to alert about.
-//! Each module says which of its answers earns which code.
+//! keeper-syncd's five, followed without depending on it, plus two closed
+//! protection states (D-118, E02-REQ-17, INV-6): `0` success · `1` operational
+//! failure · `2` configuration error · `3` a prerequisite is missing · `4` the
+//! work did not run, and that is not a failure · `5` keeper's data is locked ·
+//! `6` keeper's data needs recovery before opening. `2`, `3` and `6` will
+//! never succeed on plain retry, `1` or `5` might (after unlocking for `5`),
+//! `4` has nothing to alert about. Each module says which of its answers earns
+//! which code; `app safe-to-close` alone has `10` to `15` besides ([`close`]).
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accounts;
@@ -74,6 +77,8 @@ mod search;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod shut;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod state;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod thin;
@@ -97,6 +102,12 @@ const EXIT_PREREQUISITE: u8 = 3;
 /// The work did not run, and that is not a failure (it waits for an approval).
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 const EXIT_DEFERRED: u8 = 4;
+/// keeper's data on this device is locked (D-118, E02-REQ-17).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const EXIT_LOCKED: u8 = 5;
+/// keeper's data on this device needs recovery before opening (D-118, INV-6).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const EXIT_RECOVERY: u8 = 6;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cli {
@@ -337,8 +348,8 @@ fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
 /// verb on a named data directory reads it in-process, whatever listens.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
-    // A close check is socket-only, even with --state. Never claim a
-    // directory, start a runtime or retry a dial to answer it.
+    // The close check only asks a running keeper, also with `--state`: it claims no
+    // directory, starts nothing and dials once.
     if scan.first.as_deref() == Some(keeper_app_api::MODULE) && !scan.help {
         if let Some(code) = close::run(args, scan.state.as_deref(), printer).await {
             return code;
@@ -346,6 +357,37 @@ async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::P
     }
     if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
         if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
+            // I2 / INV-2: if a daemon socket exists on `state`, query its
+            // authoritative `ServerHello.state` (`keeperd` links `keeper-vault`
+            // and catches corrupt or rolled-back envelopes). When no socket
+            // stands (including paths exceeding `sun_path` or dirs without
+            // `wire/`), stay strictly offline and check protection without
+            // linking `keeper-vault`.
+            let checked_online = if keeper_wire_api::socket_path(state).exists() {
+                match modes::dial(state).await {
+                    modes::Dialled::Connected(client) => {
+                        if let Some(refusal) = modes::Refusal::protection_from_hello(
+                            client.server_hello().state.as_deref(),
+                        ) {
+                            client.close().await;
+                            return refusal.print(printer);
+                        }
+                        client.close().await;
+                        true
+                    }
+                    modes::Dialled::Refused(refusal) if refusal.is_protection() => {
+                        return refusal.print(printer);
+                    }
+                    modes::Dialled::Absent | modes::Dialled::Refused(_) => false,
+                }
+            } else {
+                false
+            };
+            if !checked_online {
+                if let Some(refusal) = modes::Refusal::protection(state::closed(state)) {
+                    return refusal.print(printer);
+                }
+            }
             return local(state, args, printer).await;
         }
     }
@@ -532,6 +574,14 @@ fn main() -> std::process::ExitCode {
         return print_version();
     }
     let printer = output::Printer::new(scan.json);
+    if let Err(error) = state::tell(&args) {
+        let detail = error.to_string();
+        printer.answer(
+            &serde_json::json!({"ok": false, "error": "data", "detail": detail}),
+            |_| detail.clone(),
+        );
+        return std::process::ExitCode::from(EXIT_FAILURE);
+    }
     let code = if scan
         .first
         .as_deref()

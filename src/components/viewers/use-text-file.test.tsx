@@ -14,10 +14,8 @@
  * DW-162 names and an assertion on `syncWriteEntry` alone cannot tell "declined
  * for a reason" from "forgot to call it".
  */
-
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { editCounts } from "@/lib/close-edits";
 import type { TextFileVm } from "@/lib/ipc/client";
 
 const syncReadText = vi.fn<(id: string, subpath: string) => Promise<TextFileVm>>();
@@ -29,7 +27,8 @@ vi.mock("@/lib/ipc/client", () => ({
     syncWriteEntry(id, subpath, content),
 }));
 
-import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { keepDraft, leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import { CHANGED_MEANWHILE, useTextFile } from "./use-text-file";
 
 /** An ordinary, editable text file. */
@@ -82,9 +81,7 @@ describe("useTextFile, left with unsaved text", () => {
   it("has it again, unsaved, when a link took the person away and they come back", async () => {
     syncReadText.mockResolvedValue(opened("on disk"));
     const { unmount } = await typed("on disk, and more");
-    expect(editCounts().kinds).toContain("file");
     leaveKeepingDrafts(unmount);
-    expect(editCounts().files).toBe(1);
 
     const other = await mounted("p1", "notes/b.md");
     expect(other.result.current.content).toBe("on disk");
@@ -531,5 +528,522 @@ describe("useTextFile, reloading", () => {
     });
 
     expect(hook.result.current.content).toBe("second file");
+  });
+
+  it("persists edits of an embedded/text file on an owned recovery value and settles saved version (Blocker 7)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("a,b\n1,2\n"));
+    let finishSave: () => void = () => {};
+    syncWriteEntry.mockImplementationOnce(() => new Promise<void>((done) => (finishSave = done)));
+
+    const { result, unmount } = await mounted("vault-1", "data/table.csv");
+    act(() => result.current.setContent("a,b\n1,9\n"));
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [
+          expect.objectContaining({
+            domain: "file:vault-1",
+            entryId: "data/table.csv",
+            text: "a,b\n1,9\n",
+            version: 1,
+          }),
+        ],
+      },
+    ]);
+    const id = untold()[0].texts[0].id;
+
+    // Start saving v1, then type v2 while save is in flight: v1 save must NOT clear v2!
+    let savePromise: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      savePromise = result.current.save();
+    });
+    act(() => result.current.setContent("a,b\n1,99\n"));
+    await act(async () => {
+      finishSave();
+      await savePromise;
+    });
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ id, text: "a,b\n1,99\n", version: 2 })],
+      },
+    ]);
+
+    // Saving v2 settles it cleanly.
+    syncWriteEntry.mockResolvedValueOnce(undefined);
+    await act(async () => {
+      expect(await result.current.save()).toBe(true);
+    });
+    expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id, version: 2 }] }]);
+
+    // Unmounting while dirty loosens the text so it is offered for recovery.
+    act(() => result.current.setContent("a,b\n1,777\n"));
+    unmount();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        loose: [expect.any(String)],
+        texts: [expect.objectContaining({ text: "a,b\n1,777\n" })],
+      },
+    ]);
+  });
+
+  it("keeps undo back to old base A during pending save of B dirty and recoverable on unmount (B7b)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let finishSaveB = () => {};
+    syncWriteEntry.mockImplementationOnce(() => new Promise<void>((done) => (finishSaveB = done)));
+
+    const { result, unmount } = await mounted("vault-1", "undo.txt");
+    act(() => result.current.setContent("B"));
+    let saveB: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveB = result.current.save();
+    });
+    await waitFor(() => expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "undo.txt", "B"));
+
+    // Undo back to old base "A" while IPC save of "B" is still pending!
+    act(() => result.current.setContent("A"));
+    expect(result.current.dirty).toBe(true);
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ text: "A", version: 2 })],
+      },
+    ]);
+
+    // Save B lands -> persisted is now "B", final "A" stays dirty and kept!
+    await act(async () => {
+      finishSaveB();
+      await saveB;
+    });
+    expect(result.current.persisted).toBe("B");
+    expect(result.current.content).toBe("A");
+    expect(result.current.dirty).toBe(true);
+    expect(untold()).toMatchObject([
+      { turn: 3, ended: [], texts: [expect.objectContaining({ text: "A" })] },
+    ]);
+
+    // Unmount loosens "A" so it survives cleanly.
+    unmount();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        loose: [expect.any(String)],
+        texts: [expect.objectContaining({ text: "A" })],
+      },
+    ]);
+
+    // Also verify unmount BEFORE save B resolves keeps undone "A" even after B acks late!
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let finishLateB = () => {};
+    syncWriteEntry.mockImplementationOnce(() => new Promise<void>((done) => (finishLateB = done)));
+    const second = await mounted("vault-1", "undo-before-ack.txt");
+    act(() => second.result.current.setContent("B"));
+    let lateSaveB: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      lateSaveB = second.result.current.save();
+    });
+    act(() => second.result.current.setContent("A"));
+    second.unmount();
+    await act(async () => {
+      finishLateB();
+      await lateSaveB;
+    });
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        loose: [expect.any(String)],
+        texts: [expect.objectContaining({ text: "A", version: 2 })],
+      },
+    ]);
+  });
+
+  it("serializes overlapping saves in order (B7b)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let finishFirst = () => {};
+    syncWriteEntry
+      .mockImplementationOnce(() => new Promise<void>((done) => (finishFirst = done)))
+      .mockResolvedValueOnce(undefined);
+
+    const { result } = await mounted("vault-1", "serial.txt");
+    act(() => result.current.setContent("B"));
+    let p1: Promise<boolean> = Promise.resolve(false);
+    let p2: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      p1 = result.current.save();
+    });
+    await waitFor(() => expect(syncWriteEntry).toHaveBeenCalledTimes(1));
+    act(() => {
+      result.current.setContent("C");
+      p2 = result.current.save();
+    });
+    expect(syncWriteEntry).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      finishFirst();
+      expect(await p1).toBe(true);
+      expect(await p2).toBe(true);
+    });
+    expect(syncWriteEntry.mock.calls).toEqual([
+      ["vault-1", "serial.txt", "B"],
+      ["vault-1", "serial.txt", "C"],
+    ]);
+  });
+
+  it("keeps words from two same-tick reopens over one kept draft independent (B7c)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const key = JSON.stringify(["file", "p1", "shared.txt"]);
+    keepDraft({ key, kind: "file", text: "kept-draft", base: "disk", name: "shared.txt" });
+
+    let resolve1: (vm: TextFileVm) => void = () => {};
+    let resolve2: (vm: TextFileVm) => void = () => {};
+    syncReadText
+      .mockImplementationOnce(() => new Promise((done) => (resolve1 = done)))
+      .mockImplementationOnce(() => new Promise((done) => (resolve2 = done)));
+
+    const first = renderHook(() => useTextFile({ profileId: "p1", subpath: "shared.txt" }));
+    const second = renderHook(() => useTextFile({ profileId: "p1", subpath: "shared.txt" }));
+
+    await act(async () => {
+      resolve1(opened("disk"));
+      resolve2(opened("disk"));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(first.result.current.loading).toBe(false);
+      expect(second.result.current.loading).toBe(false);
+    });
+
+    // Both editors type in the same turn: they MUST own distinct HeldWords so neither drops the other!
+    act(() => first.result.current.setContent("one"));
+    act(() => second.result.current.setContent("two"));
+
+    const savedTexts = untold()[0]?.texts ?? [];
+    expect(savedTexts.map((t) => t.text).sort()).toEqual(["one", "two"]);
+    expect(new Set(savedTexts.map((t) => t.id)).size).toBe(2);
+    first.unmount();
+    second.unmount();
+  });
+
+  it("loosens the dirty predecessor holder on reload instead of orphaning it (Important #7)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("original"));
+    const { result } = await mounted("vault-1", "embed.md");
+    act(() => result.current.setContent("dirty before reload"));
+    const prevId = untold()[0].texts[0].id;
+    expect(keptTextsStore.getState().offers).toEqual([]);
+
+    // Outside write triggers reload: previous dirty holder MUST be loosened (offered for recovery).
+    syncReadText.mockResolvedValueOnce(opened("outside update"));
+    await act(async () => {
+      await result.current.reload();
+    });
+
+    expect(result.current.content).toBe("outside update");
+    expect(untold()[0]?.loose).toContain(prevId);
+    expect(keptTextsStore.getState().offers).toContainEqual(
+      expect.objectContaining({ id: prevId, text: "dirty before reload" }),
+    );
+  });
+
+  it("does not let clean save(true) for A settle a subsequent edit B (B7)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let finishSaveA = () => {};
+    syncWriteEntry.mockImplementationOnce(() => new Promise<void>((done) => (finishSaveA = done)));
+
+    const { result, unmount } = await mounted("vault-1", "clean-retry.txt");
+    expect(result.current.dirty).toBe(false);
+
+    // Retry clean publish `save(true)` for A (version 0), then type B (version 1) and unmount.
+    let saveA: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveA = result.current.save(true);
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "clean-retry.txt", "A"),
+    );
+    act(() => result.current.setContent("B"));
+    unmount();
+
+    // Clean A save resolves: MUST NOT settle/delete user edit B (version 1)!
+    await act(async () => {
+      finishSaveA();
+      expect(await saveA).toBe(true);
+    });
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ text: "B", version: 1 })],
+      },
+    ]);
+  });
+
+  it("does not let a hung save on an earlier file block saving a newly opened file (Important #3)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText
+      .mockResolvedValueOnce(opened("file 1 base"))
+      .mockResolvedValueOnce(opened("file 2 base"));
+    // First file's save hangs forever; second file's save succeeds immediately.
+    syncWriteEntry.mockImplementation(async (_profile, subpath) => {
+      if (subpath === "hung.txt") return await new Promise<void>(() => {});
+    });
+
+    const hook = renderHook(({ subpath }) => useTextFile({ profileId: "p1", subpath }), {
+      initialProps: { subpath: "hung.txt" },
+    });
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => hook.result.current.setContent("file 1 edit"));
+    act(() => {
+      void hook.result.current.save();
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("p1", "hung.txt", "file 1 edit"),
+    );
+
+    // Switch to a new file and save: MUST succeed immediately without blocking on `hung.txt`!
+    hook.rerender({ subpath: "fresh.txt" });
+    await waitFor(() => expect(hook.result.current.content).toBe("file 2 base"));
+    act(() => hook.result.current.setContent("file 2 edit"));
+    await act(async () => {
+      expect(await hook.result.current.save()).toBe(true);
+    });
+    expect(syncWriteEntry).toHaveBeenCalledWith("p1", "fresh.txt", "file 2 edit");
+    expect(hook.result.current.dirty).toBe(false);
+    hook.unmount();
+  });
+
+  it("writes the exact snapshot requested at save() time and leaves later typing dirty (Important #5)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let finishB = () => {};
+    syncWriteEntry
+      .mockImplementationOnce(() => new Promise<void>((done) => (finishB = done)))
+      .mockResolvedValueOnce(undefined);
+
+    const { result, unmount } = await mounted("vault-1", "snapshot.txt");
+    act(() => result.current.setContent("B"));
+    let saveB: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveB = result.current.save();
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "snapshot.txt", "B"),
+    );
+
+    // While save B is in flight: type C, request save C, then type unrequested D before B finishes!
+    let saveC: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      result.current.setContent("C");
+      saveC = result.current.save();
+    });
+    act(() => result.current.setContent("D"));
+
+    await act(async () => {
+      finishB();
+      expect(await saveB).toBe(true);
+      expect(await saveC).toBe(true);
+    });
+
+    // Queued save MUST have written C (NOT unrequested D!), leaving D dirty and rescued!
+    expect(syncWriteEntry.mock.calls).toEqual([
+      ["vault-1", "snapshot.txt", "B"],
+      ["vault-1", "snapshot.txt", "C"],
+    ]);
+    expect(result.current.persisted).toBe("C");
+    expect(result.current.content).toBe("D");
+    expect(result.current.dirty).toBe(true);
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ text: "D", version: 3 })],
+      },
+    ]);
+    unmount();
+  });
+
+  it("does not let a failed save settle an undo to A before a queued save of C finishes (B7 queue count)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let rejectB = (_err: unknown) => {};
+    let resolveC = () => {};
+    syncWriteEntry
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_done, fail) => {
+            rejectB = fail;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((done) => {
+            resolveC = done;
+          }),
+      );
+
+    const { result, unmount } = await mounted("vault-1", "queue-fail-then-succeed.txt");
+    // 1. Edit B (v1) and start save B.
+    act(() => result.current.setContent("B"));
+    let saveB: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveB = result.current.save();
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "queue-fail-then-succeed.txt", "B"),
+    );
+
+    // 2. Edit C (v2) and queue save C behind B.
+    let saveC: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      result.current.setContent("C");
+      saveC = result.current.save();
+    });
+
+    // 3. Undo back to A (v3) while B is in flight and C is queued.
+    act(() => result.current.setContent("A"));
+
+    // 4. Reject B: C is still queued, so B's finally MUST NOT settle v3!
+    await act(async () => {
+      rejectB({ code: "internal", message: "transient write failure", retriable: true });
+      expect(await saveB).toBe(false);
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "queue-fail-then-succeed.txt", "C"),
+    );
+
+    // 5. Accept C: persisted is now C while buffer is A -> dirty A (v3) MUST survive unmount!
+    await act(async () => {
+      resolveC();
+      expect(await saveC).toBe(true);
+    });
+    expect(result.current.persisted).toBe("C");
+    expect(result.current.content).toBe("A");
+    expect(result.current.dirty).toBe(true);
+    unmount();
+
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ text: "A", version: 3 })],
+      },
+    ]);
+  });
+
+  it("settles a clean buffer undone back to A when a clean save(true) succeeds (B7 ghost recovery)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let resolveA = () => {};
+    syncWriteEntry.mockImplementationOnce(
+      () =>
+        new Promise<void>((done) => {
+          resolveA = done;
+        }),
+    );
+
+    const { result, unmount } = await mounted("vault-1", "clean-retry-undo.txt");
+    expect(result.current.dirty).toBe(false);
+
+    // Start clean retry `save(true)` on A (v0), type B (v1), undo back to A (v2).
+    let saveA: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveA = result.current.save(true);
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "clean-retry-undo.txt", "A"),
+    );
+    act(() => result.current.setContent("B"));
+    act(() => result.current.setContent("A"));
+
+    // Clean `save(true)` succeeds: queue drains to 0 with buffer === persisted ("A") -> settle v2!
+    await act(async () => {
+      resolveA();
+      expect(await saveA).toBe(true);
+    });
+    expect(result.current.dirty).toBe(false);
+    unmount();
+
+    // No ghost recovery copy left in untold().texts!
+    const allTexts = untold().flatMap((u) => u.texts);
+    expect(allTexts).toEqual([]);
+  });
+
+  it("does not let a declined save while switching files settle the previous file's undone draft", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let finishReadFile2: (vm: TextFileVm) => void = () => {};
+    syncReadText.mockResolvedValueOnce(opened("A")).mockImplementationOnce(
+      () =>
+        new Promise<TextFileVm>((resolve) => {
+          finishReadFile2 = resolve;
+        }),
+    );
+    let resolveSaveB = () => {};
+    syncWriteEntry.mockImplementationOnce(
+      () =>
+        new Promise<void>((done) => {
+          resolveSaveB = done;
+        }),
+    );
+
+    const hook = renderHook(({ subpath }) => useTextFile({ profileId: "p1", subpath }), {
+      initialProps: { subpath: "first.txt" },
+    });
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+
+    // 1. Open file A, start save B (v1), undo back to A (v2) while B is still pending.
+    act(() => hook.result.current.setContent("B"));
+    let saveB: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveB = hook.result.current.save();
+    });
+    await waitFor(() => expect(syncWriteEntry).toHaveBeenCalledWith("p1", "first.txt", "B"));
+    act(() => hook.result.current.setContent("A"));
+
+    // 2. Switch to another file and call save() while it is still loading (`loading` / mismatched `loadedKey`).
+    hook.rerender({ subpath: "second.txt" });
+    expect(hook.result.current.loading).toBe(true);
+    await act(async () => {
+      expect(await hook.result.current.save()).toBe(false);
+    });
+    expect(declines().join()).toContain("not saving second.txt — it has not finished opening.");
+
+    // 3. Pending save B resolves late -> previous file's undone A (v2) MUST still be in recovery!
+    await act(async () => {
+      resolveSaveB();
+      expect(await saveB).toBe(true);
+    });
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ text: "A", version: 2 })],
+      },
+    ]);
+
+    await act(async () => {
+      finishReadFile2(opened("second base"));
+    });
+    hook.unmount();
   });
 });

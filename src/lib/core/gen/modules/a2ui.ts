@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "5461911441c1e11843f9917a23ea9b492f32b09023123485389c5b94c612df47";
+export const MODULE_DIGEST = "ef138a3fe52323b614837de6ffea92a27d26098477dc1db1444cd0e855fb325e";
 
 export type { A2uiBatchVm };
 
@@ -81,6 +81,294 @@ export type ActionPollOutput = {
    */
   next?: string | null;
   surface_id: string;
+};
+
+/**
+ * `a2ui.kept_list`'s input.
+ */
+export type KeptListInput = {
+  /**
+   * One panel's alone.
+   */
+  panel_id?: string | null;
+};
+
+/**
+ * `a2ui.kept_list`'s answer.
+ */
+export type KeptListOutput = {
+  /**
+   * Newest first.
+   */
+  kept: Array<KeptPanel>;
+  /**
+   * Panels of this device that can neither be drawn nor kept, by their ids.
+   * Each stays where it lies, and its id with it, until it can be kept or the
+   * person removes it.
+   */
+  left: Array<LeftPanel>;
+};
+
+/**
+ * A state keeper kept by itself, on this device alone.
+ */
+export type KeptPanel = {
+  bytes: number;
+  /**
+   * The surfaces of its `panel_id` it can be put in the place of, a dismissed
+   * one that still has its row among them.
+   */
+  here: Array<string>;
+  /**
+   * When it was kept, in ms since the epoch.
+   */
+  kept_at_ms: number;
+  kept_id: string;
+  panel_id: string;
+  /**
+   * It was kept as it lay in the store, not as JSON. `a2ui.state_check` says
+   * whether it can be drawn.
+   */
+  raw: boolean;
+  /**
+   * The surface it was.
+   */
+  surface_id: string;
+  title?: string | null;
+  why: KeptWhy;
+};
+
+/**
+ * `a2ui.kept_remove`'s input: one of the three.
+ */
+export type KeptRemoveInput = {
+  /**
+   * One kept state.
+   */
+  kept_id?: string | null;
+  /**
+   * Every kept state of one panel, in one act.
+   */
+  panel_id?: string | null;
+  /**
+   * A panel `a2ui.kept_list` names under `left`.
+   */
+  surface_id?: string | null;
+};
+
+/**
+ * `a2ui.kept_remove`'s answer: what was named is gone, and nothing brings it back.
+ * A panel that is still there may hold the same values in its history.
+ */
+export type KeptRemoveOutput = {
+  /**
+   * True when the removed bytes could not be rewritten off the disk yet
+   * because another reader held the database open; the rewrite stays owed
+   * and runs once readers release it. Omitted once disk erasure finishes.
+   */
+  erasure_pending?: boolean;
+  /**
+   * How many there were.
+   */
+  removed: number;
+};
+
+/**
+ * Why keeper kept a panel's state by itself.
+ */
+export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "replaced_by_person" | "restored_over" | "dismissed" | "deleted";
+
+/**
+ * A stored panel keeper can neither draw nor keep.
+ */
+export type LeftPanel = {
+  /**
+   * The bytes of its texts and its state.
+   */
+  bytes: number;
+  surface_id: string;
+  title?: string | null;
+  why: LeftWhy;
+};
+
+/**
+ * Why a panel that cannot be drawn was not kept.
+ */
+export type LeftWhy = "too_large" | "not_written";
+
+/**
+ * A panel as it is now, beside a saved state of it.
+ */
+export type PanelNow = {
+  /**
+   * Its catalog or its components are others.
+   */
+  drawing_differs: boolean;
+  /**
+   * It is a restored copy.
+   */
+  restored: boolean;
+  surface_id: string;
+  title_differs: boolean;
+  /**
+   * The first of them, in the order of their paths.
+   */
+  values: Array<ValueDifference>;
+  /**
+   * How many values under `/state` differ.
+   */
+  values_differ: number;
+};
+
+/**
+ * What a saved state holds, in the order the file has it. It never holds an
+ * owner token, an action, or a surface's id or counters on this device.
+ */
+export type SavedPanel = {
+  /**
+   * The digest of the catalog it was drawn from; absent, that catalog's
+   * first.
+   */
+  catalog_digest?: string | null;
+  catalog_id: string;
+  components: Array<Record<string, unknown>>;
+  /**
+   * The SHA-256, lowercase hex, of the canonical JSON (keys sorted, no
+   * whitespace) of every other member.
+   */
+  digest?: string | null;
+  /**
+   * The file's format, 1.
+   */
+  format: number;
+  /**
+   * Who drew the panel, as it was told. keeper writes none yet.
+   */
+  origin?: Record<string, unknown> | null;
+  /**
+   * The panel's own id, 32 lowercase hex characters, which a copy restored
+   * from this file keeps. More than one panel may have it.
+   */
+  panel_id: string;
+  /**
+   * When it was saved, in ms since the epoch.
+   */
+  saved_at_ms: number;
+  /**
+   * The slot the panel stood in, if any.
+   */
+  slot?: string | null;
+  /**
+   * The whole `/state`.
+   */
+  state: Record<string, unknown>;
+  /**
+   * The tags the person gave the file, each in its canonical text; absent when
+   * there are none. They are the file's and no panel's: a kept state has none,
+   * and a panel restored from the file gets none. What an agent writes under
+   * `/state/tags` is no tag.
+   */
+  tags?: Array<string> | null;
+  title?: string | null;
+  /**
+   * What the person had typed and not sent. keeper writes none yet.
+   */
+  typed?: Record<string, unknown> | null;
+};
+
+/**
+ * A part of a kept state that cannot be read.
+ */
+export type SavedPart = "title" | "definition" | "state" | "last_changes";
+
+/**
+ * The parts of a kept state something of is lost.
+ */
+export type SavedParts = {
+  catalog_id?: string | null;
+  components?: Array<Record<string, unknown>> | null;
+  lost: Array<SavedPart>;
+  /**
+   * `/state`, as far as it can be read.
+   */
+  state?: Record<string, unknown> | null;
+  title?: string | null;
+};
+
+/**
+ * `a2ui.state_check`'s input: one of the two.
+ */
+export type StateCheckInput = {
+  /**
+   * A state keeper kept by itself, as `a2ui.kept_list` names it.
+   */
+  kept_id?: string | null;
+  /**
+   * The text of a `*.panel.json` file.
+   */
+  text?: string | null;
+};
+
+/**
+ * `a2ui.state_check`'s answer.
+ */
+export type StateCheckOutput = {
+  /**
+   * The file is not as keeper wrote it. It may be drawn all the same.
+   */
+  changed: boolean;
+  /**
+   * `a2ui.surface_restore` would draw it.
+   */
+  drawable: boolean;
+  /**
+   * The surfaces of its `panel_id` it can be put in the place of, a dismissed
+   * one that still has its row among them.
+   */
+  here: Array<string>;
+  /**
+   * How each panel of its `panel_id` that is shown now differs from it.
+   */
+  now: Array<PanelNow>;
+  /**
+   * Of a kept state that was damaged when it was kept: what of it can still
+   * be read, and what cannot.
+   */
+  parts?: SavedParts | null;
+  /**
+   * Why not: the reason it would be refused with.
+   */
+  reason?: string | null;
+  /**
+   * What is in it, wherever that could be read.
+   */
+  saved?: SavedPanel | null;
+};
+
+/**
+ * `a2ui.state_export`'s input.
+ */
+export type StateExportInput = {
+  owner_token?: string | null;
+  surface_id: string;
+  /**
+   * The tags the file gets, the person's alone to say: at most
+   * `a2uiKeptFileMaxTags`, each a tag as the drives have it. They are written in
+   * their canonical text, each once.
+   */
+  tags?: Array<string> | null;
+};
+
+/**
+ * `a2ui.state_export`'s answer.
+ */
+export type StateExportOutput = {
+  revision: number;
+  surface_id: string;
+  /**
+   * The whole text of one `*.panel.json` file.
+   */
+  text: string;
 };
 
 /**
@@ -184,6 +472,42 @@ export type SurfaceInput = {
 };
 
 /**
+ * `a2ui.surface_restore`'s input: `text` or `kept_id`, and perhaps `here`.
+ */
+export type SurfaceRestoreInput = {
+  /**
+   * The surface whose place it takes, of the same `panel_id`. Without it a
+   * new surface is drawn beside the others.
+   */
+  here?: string | null;
+  /**
+   * A state keeper kept by itself, as `a2ui.kept_list` names it.
+   */
+  kept_id?: string | null;
+  /**
+   * The text of a `*.panel.json` file.
+   */
+  text?: string | null;
+};
+
+/**
+ * `a2ui.surface_restore`'s answer. There is no owner token: no agent reaches a
+ * new surface, and one restored `here` keeps the token it had.
+ */
+export type SurfaceRestoreOutput = {
+  /**
+   * The file is not as keeper wrote it.
+   */
+  changed: boolean;
+  revision: number;
+  surface_id: string;
+  /**
+   * The state that stood `here` before, kept: restoring it `here` undoes this.
+   */
+  undo?: string | null;
+};
+
+/**
  * `a2ui.surface_upsert`'s input: create the surface, or replace its
  * definition.
  */
@@ -244,6 +568,22 @@ export type SurfaceUpsertOutput = {
   surface_id: string;
 };
 
+/**
+ * What became of a saved value since.
+ */
+export type ValueChange = "added" | "removed" | "changed";
+
+/**
+ * One value that differs.
+ */
+export type ValueDifference = {
+  change: ValueChange;
+  /**
+   * An RFC 6901 pointer under `/state`.
+   */
+  path: string;
+};
+
 /** Every `a2ui.*` operation of the catalogue, by id: its kind, effect, input and output. */
 export interface A2uiOperations {
   "a2ui.action_emit": {
@@ -257,6 +597,30 @@ export interface A2uiOperations {
     effect: "read";
     input: ActionPollInput;
     output: ActionPollOutput;
+  };
+  "a2ui.kept_list": {
+    kind: "query";
+    effect: "decide";
+    input: KeptListInput;
+    output: KeptListOutput;
+  };
+  "a2ui.kept_remove": {
+    kind: "command";
+    effect: "decide";
+    input: KeptRemoveInput;
+    output: KeptRemoveOutput;
+  };
+  "a2ui.state_check": {
+    kind: "query";
+    effect: "decide";
+    input: StateCheckInput;
+    output: StateCheckOutput;
+  };
+  "a2ui.state_export": {
+    kind: "query";
+    effect: "read";
+    input: StateExportInput;
+    output: StateExportOutput;
   };
   "a2ui.state_get": {
     kind: "query";
@@ -287,6 +651,12 @@ export interface A2uiOperations {
     effect: "present";
     input: SurfaceInput;
     output: SurfaceDeleteOutput;
+  };
+  "a2ui.surface_restore": {
+    kind: "command";
+    effect: "decide";
+    input: SurfaceRestoreInput;
+    output: SurfaceRestoreOutput;
   };
   "a2ui.surface_upsert": {
     kind: "command";

@@ -348,6 +348,28 @@ fn keeper_db(dir: &Path) -> (Vec<u8>, std::time::SystemTime) {
     )
 }
 
+/// The server a setup link names, beside keeperd: stored and followed only where none
+/// is by now, and never one a link may not name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offered_server_never_takes_the_place_of_one() {
+    let (_dir, headless, server, channel) = attached(report()).await;
+    let offer = |url: &'static str| call(&channel, "hq_server_offer", json!({"url": url}));
+    let stored_now = || stored(&headless, "agents.server_url");
+    assert_eq!(offer("https://other.example.org").await, Ok(json!(false)));
+    assert_eq!(stored_now().as_deref(), Some(server.as_str()));
+
+    call(&channel, "hq_server_set", json!({"url": ""}))
+        .await
+        .expect("cleared");
+    assert_eq!(offer("http://192.168.1.5:8790").await, Ok(json!(false)));
+    assert_eq!(stored_now(), None);
+    let named = "http://127.0.0.1:8";
+    assert_eq!(offer(named).await, Ok(json!(true)));
+    assert_eq!(stored_now().as_deref(), Some(named));
+    assert_eq!(offer("https://other.example.org").await, Ok(json!(false)));
+    assert_eq!(stored_now().as_deref(), Some(named));
+}
+
 /// D-3: each setting the window changes is written to `wire/state.db` and
 /// read by keeper-core at once — the agents server follows its address, its
 /// view preference and the device's name — and keeperd never writes
@@ -1718,64 +1740,6 @@ async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings
     drop(headless.stop().await);
 }
 
-/// Unrelated row changes in a domain's replica must not push duplicate
-/// unchanged `JobsVm` payloads over `window.next`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jobs_stream_suppresses_duplicate_snapshots_when_unrelated_rows_change() {
-    let dir = crate::tests_replicas::private_dir();
-    let hq = crate::test_support::holding_linked(dir.path(), "alpha", |_| {}).await;
-    let headless = crate::test_support::keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
-    let channel = attach(&headless, report()).await;
-    headless.subscriptions().set_bounds(Bounds {
-        wait: Duration::from_millis(300),
-        ..Bounds::default()
-    });
-    let subscription = subscribe(&channel, "jobs", json!({})).await;
-    let (seq, _first) = next_home(&channel, &subscription, 0).await;
-
-    // Mutate an unrelated table so `replica.state().rows` advances without
-    // changing any job row.
-    let replica = hq.replica("alpha").expect("held");
-    let before_rows = replica.state().rows;
-    let Value::Object(values) = json!({
-        "id": "m-jobs-dedup-1",
-        "session_id": "alpha.1",
-        "page_key": "alpha.1/2026-10",
-        "role": "person",
-        "body": "unrelated message",
-        "created_at_ms": 1_792_000_000_000_i64,
-        "author_actor": "ana",
-        "author_client": "ana.dev",
-    }) else {
-        unreachable!("object");
-    };
-    replica
-        .mutate(vec![keeper_ports::RowOp::Upsert {
-            table: "messages".to_owned(),
-            values,
-            base_version: None,
-        }])
-        .expect("mutates unrelated table");
-    assert!(
-        eventually(Duration::from_secs(5), || replica.state().rows
-            > before_rows)
-        .await,
-        "unrelated mutation advances replica rows"
-    );
-
-    let quiet = next(&channel, &subscription, seq)
-        .await
-        .expect("a quiet poll");
-    assert_eq!(
-        quiet["items"],
-        json!([]),
-        "unchanged jobs list must not re-emit on unrelated row changes: {quiet}"
-    );
-    drop(channel);
-    drop(headless.stop().await);
-    drop(dir);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     use crate::shell::WindowFacts;
@@ -1869,7 +1833,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
         recording: Some(false),
         transcription: Some(false),
         unsaved_drafts: Some(0),
-        waiting_uploads: None,
+        uploads: None,
         unsaved_files: Some(0),
     }));
     let channel = attach_window(
@@ -1885,7 +1849,9 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     assert_eq!(
         idle,
         json!({
-            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,"unsaved_drafts":0,"transcription":false},"waiting_uploads":0,
+            "status":"safe",
+            "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
+                "unsaved_drafts":0,"transcription":false,"uploads":0},
             "waits":[{"files":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]
         })
     );
@@ -1895,8 +1861,8 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
         .register("private")
         .unwrap();
     let upload = check().await.unwrap();
-    assert_eq!(upload["waiting_uploads"], 1);
-    assert_eq!(upload["status"], "safe");
+    assert_eq!(upload["blocks"]["uploads"], 1);
+    assert_eq!(upload["status"], "blocked");
     drop(ticket);
     facts.lock().unwrap().transcription = Some(true);
     assert_eq!(check().await.unwrap()["status"], "blocked");
@@ -1912,7 +1878,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
         recording: Some(false),
         transcription: Some(false),
         unsaved_drafts: Some(0),
-        waiting_uploads: None,
+        uploads: None,
         unsaved_files: Some(2),
     };
     let edits = check().await.unwrap();
@@ -1943,6 +1909,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     fs::write(drafts.join("private.json"), "private draft").unwrap();
     fs::write(drafts.join("private.tmp"), "in progress").unwrap();
     fs::write(drafts.join("private.lock"), "").unwrap();
+    fs::write(drafts.join("sealed.json.kseal"), "sealed draft").unwrap();
     let puts = keeper_files::Layout::under(&files).queue_file;
     fs::write(
         &puts,
@@ -1986,24 +1953,84 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
             (request_id,server,domain,actor,client,descriptor,version,request_digest,state,enqueued_at,updated_at)
             VALUES (?1,'private','tgdrive','ana','dev1','private',1,'private',?1,1,1)", [state]).unwrap();
     }
+    drop(db);
+    // What the check reads, by name and content. The replica is its owner's.
+    let beside = || {
+        let mut files = std::collections::BTreeMap::new();
+        let mut folders = vec![replica.parent().unwrap().to_owned()];
+        while let Some(folder) = folders.pop() {
+            for item in fs::read_dir(folder).unwrap() {
+                let path = item.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if !path.to_string_lossy().contains(".sqlite") {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    };
+    let before = beside();
     let waiting = check().await.unwrap();
     assert_eq!(
         waiting,
         json!({
-            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,"unsaved_drafts":0,"transcription":false},"waiting_uploads":0,
-            "waits":[{"files":1,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":1}]
+            "status":"blocked",
+            "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
+                "unsaved_drafts":0,"transcription":false,"uploads":0},
+            "waits":[{"files":1,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":2}]
         })
     );
+    assert_eq!(beside(), before, "asking changes no file");
     fs::write(&puts, "unreadable").unwrap();
     let partial = check().await.unwrap();
-    assert_eq!(partial["status"], "safe");
+    assert_eq!(partial["status"], "blocked");
     assert!(partial["waits"][0]["files"].is_null());
     assert_eq!(partial["waits"][0]["jobs"], 2);
     facts.lock().unwrap().recording = Some(true);
-    assert_eq!(check().await.unwrap()["status"], "blocked");
+    assert_eq!(check().await.unwrap()["blocks"]["recording"], true);
     drop(channel);
     assert!(eventually(Duration::from_secs(2), || !headless.link().attached()).await);
+    assert_eq!(check().await.unwrap()["blocks"]["recording"], false);
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+/// A queue that waits, or one that cannot be read, with nothing else in the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_is_not_safe_over_a_queue_that_waits_or_cannot_be_read() {
+    let mut replica = std::path::PathBuf::new();
+    let (dir, headless, _) = keeperd_holding_seeded(&[], |path| {
+        with_an_agent(path);
+        replica = path.to_owned();
+    })
+    .await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    assert!(
+        eventually(Duration::from_secs(5), || crate::device_source::here()
+            .is_some())
+        .await
+    );
     assert_eq!(check().await.unwrap()["status"], "safe");
+
+    let files = replica.with_extension("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let queue = keeper_files::Layout::under(&files).queue_file;
+    let put = |landed: bool| {
+        json!([{"request_id":"put","drive":"private",
+            "op":{"op":"create","entry_id":"entry","parent_id":"root","name":"private"},
+            "content_id":"id","size":1,"mtime_ms":null,"body":null,"landed":landed}])
+        .to_string()
+    };
+    for (content, status) in [
+        (put(false), "blocked"),
+        (put(true), "safe"),
+        ("cut off in the mid".to_owned(), "unknown"),
+    ] {
+        std::fs::write(&queue, content).unwrap();
+        assert_eq!(check().await.unwrap()["status"], status);
+    }
     wire.close().await;
     drop(headless.stop().await);
 }
@@ -2026,7 +2053,7 @@ async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
         recording: Some(false),
         transcription: Some(false),
         unsaved_drafts: Some(0),
-        waiting_uploads: None,
+        uploads: None,
         unsaved_files: Some(0),
     };
     let channel = attach_window(&headless, report(), Window(Box::new(move || facts))).await;
@@ -2035,7 +2062,7 @@ async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
         .call("app.safe_to_close", json!({}), door(Door::Cli))
         .await
         .unwrap();
-    assert_eq!(answer["status"], "safe", "{answer}");
+    assert_eq!(answer["status"], "unknown", "{answer}");
     assert_eq!(
         answer["waits"],
         json!([
@@ -2091,4 +2118,62 @@ async fn safe_to_close_bounds_a_silent_window_without_stalling_its_reader() {
     drop(channel);
     wire.close().await;
     drop(headless.stop().await);
+}
+
+/// Unrelated row changes in a domain's replica must not push duplicate
+/// unchanged `JobsVm` payloads over `window.next`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_stream_suppresses_duplicate_snapshots_when_unrelated_rows_change() {
+    let dir = crate::tests_replicas::private_dir();
+    let hq = crate::test_support::holding_linked(dir.path(), "alpha", |_| {}).await;
+    let headless = crate::test_support::keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
+    let channel = attach(&headless, report()).await;
+    headless.subscriptions().set_bounds(Bounds {
+        wait: Duration::from_millis(300),
+        ..Bounds::default()
+    });
+    let subscription = subscribe(&channel, "jobs", json!({})).await;
+    let (seq, _first) = next_home(&channel, &subscription, 0).await;
+
+    // Mutate an unrelated table so `replica.state().rows` advances without
+    // changing any job row.
+    let replica = hq.replica("alpha").expect("held");
+    let before_rows = replica.state().rows;
+    let Value::Object(values) = json!({
+        "id": "m-jobs-dedup-1",
+        "session_id": "alpha.1",
+        "page_key": "alpha.1/2026-10",
+        "role": "person",
+        "body": "unrelated message",
+        "created_at_ms": 1_792_000_000_000_i64,
+        "author_actor": "ana",
+        "author_client": "ana.dev",
+    }) else {
+        unreachable!("object");
+    };
+    replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "messages".to_owned(),
+            values,
+            base_version: None,
+        }])
+        .expect("mutates unrelated table");
+    assert!(
+        eventually(Duration::from_secs(5), || replica.state().rows
+            > before_rows)
+        .await,
+        "unrelated mutation advances replica rows"
+    );
+
+    let quiet = next(&channel, &subscription, seq)
+        .await
+        .expect("a quiet poll");
+    assert_eq!(
+        quiet["items"],
+        json!([]),
+        "unchanged jobs list must not re-emit on unrelated row changes: {quiet}"
+    );
+    drop(channel);
+    drop(headless.stop().await);
+    drop(dir);
 }

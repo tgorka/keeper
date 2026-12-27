@@ -16,6 +16,8 @@ struct FakeRoutes {
     /// The next discovery waits until this is notified.
     discovery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     redeemed: Mutex<Vec<String>>,
+    /// Custom discovery returned by `redeem` (defaults to `found(&["alpha", "beta"])`).
+    redeem_discovery: Mutex<Option<Discovery>>,
     /// The next redeem waits until this is notified.
     redeem_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Every push target request: the server, the token and the body (`None`
@@ -57,13 +59,14 @@ impl Routes for FakeRoutes {
     ) -> Answer<'a, Redeemed> {
         lock(&self.redeemed).push(server.as_str().to_owned());
         let gate = lock(&self.redeem_gate).take();
+        let custom = lock(&self.redeem_discovery).clone();
         Box::pin(async move {
             if let Some(gate) = gate {
                 gate.notified().await;
             }
             Ok(Redeemed {
                 token: "0123456789abcdef".to_owned(),
-                discovery: found(&["alpha", "beta"]),
+                discovery: custom.unwrap_or_else(|| found(&["alpha", "beta"])),
             })
         })
     }
@@ -277,10 +280,21 @@ async fn pairing_registers_the_host_not_the_display_name() {
 
 async fn status_until(hq: &Hq, what: &str, ok: impl Fn(&HqStatusVm) -> bool) -> HqStatusVm {
     let mut watch = hq.status();
-    let reached = tokio::time::timeout(Duration::from_secs(3), watch.wait_for(|s| ok(s))).await;
-    let status = hq.status().borrow().clone();
-    assert!(reached.is_ok(), "{what}: {status:#?}");
-    status
+    // Clone and release `watch::Ref` immediately: holding a `RwLockReadGuard`
+    // while borrowing `hq.status()` a second time deadlocks under Linux's
+    // writer-preferring `std::sync::RwLock` whenever a background `publish()`
+    // / `say_figures()` waits for the write lock in between.
+    let reached = tokio::time::timeout(Duration::from_secs(3), watch.wait_for(|s| ok(s)))
+        .await
+        .ok()
+        .and_then(|res| res.ok().map(|status| status.clone()));
+    match reached {
+        Some(status) => status,
+        None => {
+            let status = hq.status().borrow().clone();
+            panic!("{what}: {status:#?}");
+        }
+    }
 }
 
 fn generation(hq: &Hq) -> u64 {
@@ -331,6 +345,33 @@ async fn a_refused_address_is_not_stored_and_an_unpaired_one_contacts_nothing() 
     assert!(world.opener.all().iter().all(|r| r.spec.link.is_none()));
     assert_eq!(world.routes.discovered.load(Ordering::SeqCst), 0);
     assert!(hq.contacting().is_empty());
+}
+
+/// The server a setup link names: taken by a device that has none, a cleared one too,
+/// and by no other.
+#[tokio::test]
+async fn an_offered_server_is_followed_only_where_none_is_set() {
+    let world = World::new();
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    let offered = ServerUrl::parse("https://agents.example.org")
+        .expect("parses")
+        .expect("an address");
+    hq.set_server("https://mine.example.org")
+        .await
+        .expect("mine");
+    assert!(!hq.offer_server(&offered).await.expect("answers"));
+    assert_eq!(
+        hq.status().borrow().server.as_deref(),
+        Some("https://mine.example.org")
+    );
+    hq.set_server("").await.expect("cleared");
+    assert!(hq.offer_server(&offered).await.expect("answers"));
+    assert_eq!(
+        hq.status().borrow().server.as_deref(),
+        Some("https://agents.example.org"),
+        "followed at once"
+    );
 }
 
 #[tokio::test]
@@ -388,6 +429,11 @@ async fn a_removed_device_stays_removed_across_a_restart_and_asks_nothing() {
     again.start().await.expect("restarts");
     let status = again.status().borrow().clone();
     assert_eq!(status.phase, HqPhase::Removed);
+    assert_eq!(
+        status.databases.len(),
+        2,
+        "114.5-AC4: a removed device keeps its held replicas readable across restart"
+    );
     assert!(status
         .databases
         .iter()
@@ -400,6 +446,101 @@ async fn a_removed_device_stays_removed_across_a_restart_and_asks_nothing() {
     );
     assert!(world.opener.live().iter().all(|r| r.spec.link.is_none()));
     assert!(again.contacting().is_empty());
+}
+
+/// The server's word before `hq` acts on it: `alpha` and `beta` are open, and
+/// from now on the server says what `then` is.
+async fn told(world: &World, then: Result<Discovery, RouteError>) -> (Arc<Hq>, ServerUrl) {
+    let server = world.paired("https://hq.example.org", &["alpha", "beta"]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+    let hq = world.hq();
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "alpha") && linked(&hq, "beta")
+    })
+    .await;
+    *lock(&world.routes.discovery) = Some(then);
+    (hq, server)
+}
+
+/// Which of the two a start without the server opens by what the disk holds.
+async fn opens_after_a_kill(world: &World) -> Vec<&'static str> {
+    *lock(&world.routes.discovery) = None;
+    let again = world.hq();
+    again.start().await.expect("restarts");
+    let open = ["alpha", "beta"]
+        .into_iter()
+        .filter(|name| again.domain_here(name).is_some())
+        .collect();
+    again.shutdown().await;
+    open
+}
+
+/// The write of the server's word stands still in a pipe nobody reads: until it
+/// is on the disk nothing here goes by it, so no kill leaves an older word behind
+/// a newer deed. The pipe then refuses to be put on a disk, and the word is
+/// written once more by itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_is_on_the_disk_before_it_is_acted_upon() {
+    for (then, open) in [
+        (Err(RouteError::Unauthorized), &[][..]),
+        (Ok(found(&["alpha"])), &["alpha"][..]),
+    ] {
+        let world = World::new();
+        let (hq, server) = told(&world, then).await;
+        let dir = databases::server_dir(&world.data_dir(), &server);
+        let staged = dir.join("authorization.json.new");
+        // Between two answers the name is free.
+        until("a pipe in its way", || {
+            let made = std::process::Command::new("mkfifo").arg(&staged).output();
+            made.expect("mkfifo").status.success()
+        })
+        .await;
+        let asked = world.routes.discovered.load(Ordering::SeqCst);
+        until("the server said it", || {
+            world.routes.discovered.load(Ordering::SeqCst) > asked
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(hq.domain_here("beta").is_some(), "acted upon, and not kept");
+        assert!(world.live("beta").iter().any(|r| r.spec.link.is_some()));
+
+        let pipe = staged.clone();
+        tokio::task::spawn_blocking(move || std::fs::read(pipe))
+            .await
+            .expect("joins")
+            .expect("read");
+        until("acted upon", || hq.domain_here("beta").is_none()).await;
+        until("written at last", || {
+            Authorization::load(&world.data_dir(), &server) == lock(&hq.inner).authorization
+        })
+        .await;
+        hq.shutdown().await;
+        assert_eq!(opens_after_a_kill(&world).await, open);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_that_cannot_be_written_holds_here_and_after_a_kill_and_is_written_later() {
+    for then in [Err(RouteError::Unauthorized), Ok(found(&["alpha"]))] {
+        let world = World::new();
+        let (hq, server) = told(&world, then.clone()).await;
+        let dir = databases::server_dir(&world.data_dir(), &server);
+        let in_its_way = dir.join("authorization.json.new");
+        until("in its way", || std::fs::create_dir(&in_its_way).is_ok()).await;
+        until("refused in this run", || hq.domain_here("beta").is_none()).await;
+        assert_eq!(hq.domain_here("alpha").is_some(), then.is_ok());
+        assert!(!dir.join("authorization.json").exists());
+
+        std::fs::remove_dir(&in_its_way).expect("out of its way");
+        until("written", || {
+            Authorization::load(&world.data_dir(), &server) == lock(&hq.inner).authorization
+        })
+        .await;
+        hq.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -4576,7 +4717,7 @@ async fn the_search_index_of_a_left_domain_goes_though_its_copy_is_kept() {
     }
     let other = databases::search_index(&world.data_dir(), &server, "makidrive", "ana");
     std::fs::write(&other, "of the domain that stays").expect("an index");
-    let cache = replica.with_extension("files").join("cache");
+    let cache = databases::files_state(&world.data_dir(), &server, "crew", "ana").join("cache");
     std::fs::create_dir_all(&cache).expect("a cache");
     std::fs::write(cache.join("x"), "a body").expect("a body");
 
@@ -4748,5 +4889,138 @@ async fn claims_only_heartbeats_skip_changes_and_wake_live_only_when_session_ope
         "claims-only heartbeat after T4 resolved must not tick Hq::changes()"
     );
 
+    hq.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() {
+    use std::sync::atomic::AtomicBool;
+
+    struct FlakyKeychain {
+        inner: Arc<FakePlatform>,
+        fail_read: Arc<AtomicBool>,
+    }
+
+    impl Platform for FlakyKeychain {
+        fn data_dir(&self) -> Result<PathBuf, keeper_core::error::CoreError> {
+            self.inner.data_dir()
+        }
+        fn keychain_set(
+            &self,
+            key: &str,
+            value: &str,
+        ) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.keychain_set(key, value)
+        }
+        fn keychain_get(&self, key: &str) -> Result<Option<String>, keeper_core::error::CoreError> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err(keeper_core::error::CoreError::Platform(
+                    keeper_core::error::PlatformError::Keychain("keychain locked".to_owned()),
+                ));
+            }
+            self.inner.keychain_get(key)
+        }
+        fn keychain_delete(&self, key: &str) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.keychain_delete(key)
+        }
+        fn open_url(&self, url: &str) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.open_url(url)
+        }
+        fn notify(
+            &self,
+            title: &str,
+            body: &str,
+            target: &keeper_core::vm::NotifyTarget,
+        ) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.notify(title, body, target)
+        }
+        fn sidecar_path(&self, name: &str) -> Result<PathBuf, keeper_core::error::CoreError> {
+            self.inner.sidecar_path(name)
+        }
+        fn exclude_from_backup(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.exclude_from_backup(path)
+        }
+        fn set_badge_count(&self, count: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.set_badge_count(count)
+        }
+    }
+
+    let w = World::new();
+    let server = ServerUrl::parse("https://hq.example")
+        .expect("valid")
+        .expect("some");
+    keeper_core::registry::set_agents_server_url(&w.data_dir(), Some(&server))
+        .expect("store server");
+    let pairing = Pairing {
+        token: "tok-1".to_owned(),
+        actor_id: "ana".to_owned(),
+        client_id: "ana.1".to_owned(),
+        name: "keeper on test".to_owned(),
+        host: Some("test".to_owned()),
+        enrolled_host: None,
+        bound: None,
+    };
+    w.platform
+        .keychain_set(
+            &keychain_key(&server),
+            &serde_json::to_string(&pairing).expect("json"),
+        )
+        .expect("seed pairing");
+
+    let fail_read = Arc::new(AtomicBool::new(true));
+    let platform = Arc::new(FlakyKeychain {
+        inner: Arc::clone(&w.platform),
+        fail_read: Arc::clone(&fail_read),
+    });
+    let hq = Hq::new(
+        platform as Arc<dyn Platform>,
+        Arc::clone(&w.opener) as Arc<dyn Opener>,
+        Arc::clone(&w.routes) as Arc<dyn Routes>,
+        Arc::new(signin::NoAccount),
+        "keeper on test".to_owned(),
+        || DeviceHosts::same("test"),
+    );
+
+    assert!(
+        hq.start().await.is_err(),
+        "keychain error fails initial start"
+    );
+    assert_eq!(
+        hq.status().borrow().holder,
+        Some(HqHolderVm::Failed),
+        "startup failure before reading holder must publish Failed instead of staying None"
+    );
+
+    // Clear the keychain fault and trigger retry_failed() (as a resubscribing window does).
+    fail_read.store(false, Ordering::SeqCst);
+    hq.retry_failed();
+    until("holder recovered after retry_failed", || {
+        matches!(
+            hq.status().borrow().holder,
+            Some(HqHolderVm::Person { ref actor_id, ref client_id, .. })
+                if actor_id == "ana" && client_id == "ana.1"
+        )
+    })
+    .await;
+
+    hq.shutdown().await;
+}
+
+#[tokio::test]
+async fn mark_holder_failed_publishes_failed_before_start_and_recovers_on_start() {
+    let w = World::new();
+    let hq = w.hq();
+    assert_eq!(hq.status().borrow().holder, None);
+
+    hq.mark_holder_failed();
+    assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Failed));
+
+    hq.start()
+        .await
+        .expect("start succeeds once preflight finishes");
+    assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Nobody));
     hq.shutdown().await;
 }

@@ -116,6 +116,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -222,6 +223,13 @@
           "note": {
             "type": "string"
           },
+          "path": {
+            "description": "The note's vault-relative path, told to a program on the socket.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revisions": {
             "items": {
               "$ref": "#/$defs/Revision"
@@ -241,6 +249,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -396,6 +405,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -406,7 +416,7 @@
       "wire_fix": [],
       "wire_forbid": [],
       "wire_gate": false,
-      "wire_refuse": false
+      "wire_refuse": true
     },
     {
       "cli": {
@@ -555,6 +565,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -565,7 +576,7 @@
       "wire_fix": [],
       "wire_forbid": [],
       "wire_gate": false,
-      "wire_refuse": false
+      "wire_refuse": true
     },
     {
       "cli": {
@@ -632,6 +643,13 @@
           "note": {
             "type": "string"
           },
+          "path": {
+            "description": "The note's vault-relative path, told to a program on the socket.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "rev": {
             "description": "The file's revision; a page read under another one is of another body.",
             "type": "string"
@@ -655,6 +673,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -737,6 +756,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -855,6 +875,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -942,6 +963,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -1015,6 +1037,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "vault": "/vault"
@@ -1094,6 +1117,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": "app",
       "summary": "the vaults ticked for the socket that this device holds, with each one's name and note count",

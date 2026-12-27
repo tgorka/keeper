@@ -39,6 +39,8 @@ keeper-core = { path = "../keeper-core" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
+keeper-private = { path = "../keeper-private" }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 tracing = { workspace = true }
 
@@ -93,6 +95,8 @@ keeper-daemon-api = { path = "../keeper-daemon-api" }
 keeper-graph-api = { path = "../keeper-graph-api" }
 # The search index of the held domains (JS/AD-2), handed to the graph module.
 keeper-search = { path = "../keeper-search" }
+# Whether this device's data is protected, for its own stores and the indexes (D-118).
+keeper-keyed = { path = "../keeper-keyed" }
 keeper-files-api = { path = "../keeper-files-api", features = ["catalogue"] }
 keeper-accounts-api = { path = "../keeper-accounts-api", features = ["catalogue"] }
 keeper-jobs-api = { path = "../keeper-jobs-api", features = ["catalogue"] }
@@ -104,8 +108,10 @@ rusqlite = { workspace = true }
 # `wire/state.db` is opened `O_NOFOLLOW`, as the data directory's lock is.
 rustix = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 ulid = { workspace = true }
+# Opaque zeroizing key-bundle bytes handed over the window key pipe (`start.rs`,
+# `headless.rs`) while keeping `keeper-daemon` 100% `vault-free`. Already in lock.
+zeroize = "1.8"
 # keeperd starts keeper's window with one end of a socket pair (KD/AD-7,
 # story E02 S3): `command-fds` passes the shell's end at its own number,
 # inheritable only in the forked child (`preserved_fds`, an `fcntl` in

@@ -796,6 +796,18 @@
   --place-line: color-mix(in srgb, var(--journey-ink) 33%, transparent);
 }
 
+/* A face the feature draws itself (D-122): its edges are what `stone-room.ts` counts with. */
+.place-drawn .journey-face,
+[data-writing] .place-drawn .journey-face {
+  inset: 12% 10% 10% 13%;
+  pointer-events: auto;
+}
+
+/* The stone they came from is a narrower one there, and has to hold a name as `Companion` whole. */
+[data-writing]:has(.place-drawn) [data-place="parent"] .journey-stone-button {
+  font-size: 15px;
+}
+
 /* Where the current stone's red flag stands. */
 .place-stone-cloth {
   position: absolute;
@@ -862,6 +874,89 @@
 
 .place-stone-body > :last-child {
   margin-bottom: auto;
+}
+
+/* Drilled into a sub-view (e.g. Settings › Notifications & dock): the path, back control and
+ * heading sit fixed outside the scrolling body, and content flows from the top. */
+.place-stone-subhead {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: clamp(4px, 1cqw, 8px);
+  padding: 0 var(--face-side) clamp(6px, 1.4cqw, 10px);
+  border-bottom: 1px solid var(--face-rule);
+  pointer-events: auto;
+}
+
+.place-stone-back-bar {
+  display: flex;
+  align-items: center;
+}
+
+.place-stone-back {
+  margin-left: -0.5em;
+  padding-inline: 0.5em 0.7em;
+  color: var(--river-lantern);
+}
+
+.place-stone-back:hover {
+  color: var(--journey-ink);
+}
+
+.place-stone-body-drilled {
+  padding-top: clamp(8px, 1.8cqw, 14px);
+}
+
+.place-stone-body-drilled > :first-child {
+  margin-top: 0;
+}
+
+.place-stone-body-drilled > :last-child {
+  margin-bottom: 0;
+}
+
+/* Dark surface tokens for lazy inline bodies rendered on the stone (mirrors `.room-river` in
+ * `room.css` so Tailwind/shadcn controls stay crisp in both Light and Dark themes). */
+.place-stone-surface {
+  color-scheme: dark;
+  color: var(--foreground);
+  --background: color-mix(in srgb, var(--river-jade-deep) 16%, black);
+  --foreground: var(--river-edge-contains);
+  --card: transparent;
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --muted: color-mix(in srgb, var(--foreground) 9%, transparent);
+  --muted-foreground: color-mix(in srgb, var(--foreground) 86%, var(--river-jade));
+  --secondary: color-mix(in srgb, var(--foreground) 10%, var(--background));
+  --secondary-foreground: var(--foreground);
+  --accent: color-mix(in srgb, var(--foreground) 14%, var(--background));
+  --accent-foreground: var(--foreground);
+  --primary: var(--river-lantern);
+  --primary-foreground: var(--river-on-lantern);
+  --border: color-mix(in srgb, var(--foreground) 52%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 52%, transparent);
+  --ring: var(--river-lantern-pane);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--foreground));
+  --held: var(--river-lantern);
+  --held-foreground: var(--river-on-lantern);
+}
+
+.place-stone-surface ::placeholder {
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+
+.place-stone-surface:empty,
+.place-stone-surface:has(> [hidden]:only-child) {
+  display: none;
+}
+
+.place-stone-body-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 
 /* A long answer to the pin control (which flag gives its place) takes a line of its own. */
@@ -1419,6 +1514,11 @@
   padding-inline: 0;
 }
 
+/* When a visible inline body stands above "Open …" rows, let the whole category scroll as one column. */
+.place-stone-body-drilled:has(.place-stone-surface > :not([hidden])) .place-rows {
+  flex-shrink: 0;
+}
+
 :is(.place-rows, .place-stone-empty)::before {
   content: "";
   position: absolute;
@@ -1901,7 +2001,7 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 17em), 1fr));
   gap: 1px 14px;
   min-width: 0;
-  /* On a low map they give way to the folder's own list, and scroll: two and a half are in sight. */
+  /* On a low map they give way to the folder's own list, and scroll: two and a half short ones are in sight. */
   max-height: max(68px, 40cqh - 184px);
   overflow-y: auto;
   margin: 0;
@@ -1912,11 +2012,12 @@
 
 .place-strip-part {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.5em;
   width: 100%;
   min-width: 0;
   min-height: 27px;
+  padding-block: calc((27px - 1.35em) / 2);
   border-radius: 4px;
   color: var(--journey-ink);
   line-height: 1.35;
@@ -1924,16 +2025,26 @@
   cursor: pointer;
 }
 
-.place-strip-part-name {
-  flex: none;
+.place-strip-part > .place-stone-act-icon {
+  margin-top: 1.5px;
 }
 
+/* A long name, as a model's, leaves its words their room. */
+.place-strip-part-name {
+  flex: none;
+  max-width: 60%;
+  overflow-wrap: anywhere;
+}
+
+/* Two abreast, half of a sentence has room: it goes on below. Nobody is to guess what was cut off. */
 .place-strip-part-says {
+  display: -webkit-box;
   min-width: 0;
   overflow: hidden;
   color: var(--face-mist);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 .place-strip-part[data-tone="warn"] :is(.place-stone-act-icon, .place-strip-part-says) {
@@ -1956,6 +2067,11 @@
   align-items: center;
   justify-content: center;
   gap: 0.4em;
+}
+
+.place-link .journey-title-text,
+.place-link-said {
+  unicode-bidi: isolate;
 }
 
 .place-link-said {

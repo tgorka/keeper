@@ -55,6 +55,18 @@ def main() -> None:
         # 1. Allowed UnixListener::bind in keeper-wire and TcpListener::bind in loopback.rs -> GREEN.
         run_check(tree, True, "one listener: passed", "baseline GREEN")
 
+        #    The private line of the program that keeps the key too, and no third file there.
+        key_line = tree / "src-tauri/crates/keeper-wire/src/key_line.rs"
+        third = tree / "src-tauri/crates/keeper-wire/src/third.rs"
+        bind = "pub fn bind(p: &str) { let _ = tokio::net::UnixListener::bind(p); }\n"
+        write_file(key_line, bind)
+        run_check(tree, True, "one listener: passed", "the key's line GREEN")
+        write_file(third, bind)
+        run_check(
+            tree, False, "src-tauri/crates/keeper-wire/src/third.rs:1", "a third listener RED"
+        )
+        third.unlink()
+
         # 2. Second UnixListener::bind in another crate's src -> RED naming the file.
         write_file(
             other_src,

@@ -430,6 +430,12 @@ describe("windows and disks", () => {
     expect(session.state).toMatchObject({ save: "offline", notice: null });
   });
 
+  it("says of a page whose content never came to this device that it is not here", async () => {
+    drive.offline = true;
+    drive.forget("p1");
+    await expect(window.open()).rejects.toMatchObject({ kind: "not_here" });
+  });
+
   it("F14: nor is a page said not to be here when its journal cannot be read", async () => {
     write(await window.open(), "mine");
     await pass(1_000);

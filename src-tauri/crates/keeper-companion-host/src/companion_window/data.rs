@@ -25,8 +25,19 @@ const STORES: &str = "companion/window";
 const FOLDER: &str = "companion";
 /// The name of the one in use.
 const CURRENT: &str = "companion/window.current";
+/// The conversation that stood in the window last, in its web data: it goes with it.
+const LAST: &str = "last";
+/// The longest it is kept or read: two ids and no more.
+const LAST_MOST: u64 = 1024;
+/// The longest `window.current` is read (a 32-char hex store id plus newline).
+const CURRENT_MOST: u64 = 128;
 /// How the window stood last.
 const GEOMETRY: &str = "companion/window.json";
+/// The longest `window.json` is read.
+const GEOMETRY_MOST: u64 = 4096;
+
+/// Sequence for unique same-directory staging files in [`whole`].
+static TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One connection's web data, by its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,14 +99,55 @@ fn private(at: &Path) -> io::Result<()> {
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
 }
 
+/// Read a regular file (never following a symlink or blocking on a FIFO) up to
+/// `limit` bytes; `Ok(None)` when it is not a regular file or exceeds `limit`.
+fn read_bounded(at: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = match rustix::fs::open(
+        at,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => {
+            return Ok(None);
+        }
+        Err(error) => {
+            let io_err = io::Error::from(error);
+            // Special files such as Unix sockets fail open() with ENXIO/EOPNOTSUPP
+            // before handle metadata is available; classify confirmed non-regular
+            // leaves as absent while preserving regular-file errors.
+            if std::fs::symlink_metadata(at).is_ok_and(|meta| !meta.file_type().is_file()) {
+                return Ok(None);
+            }
+            return Err(io_err);
+        }
+    };
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut text = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut text)?;
+    Ok((text.len() as u64 <= limit).then_some(text))
+}
+
 /// The web data in use, private; `None` when there is none.
 pub fn current(data_dir: &Path) -> io::Result<Option<Store>> {
     if stores(data_dir)?.is_none() {
         return Ok(None);
     }
-    let name = match std::fs::read_to_string(data_dir.join(CURRENT)) {
+    let bytes = match read_bounded(&data_dir.join(CURRENT), CURRENT_MOST) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        name => name?,
+        Ok(None) => return Ok(None),
+        Ok(Some(bytes)) => bytes,
+        Err(error) => return Err(error),
+    };
+    let Ok(name) = String::from_utf8(bytes) else {
+        return Ok(None);
     };
     let Some(store) = Store::named(name.trim_end()) else {
         return Ok(None);
@@ -174,27 +226,73 @@ fn gone(removed: io::Result<()>) -> io::Result<()> {
 
 /// How the window stood last, if it ever did.
 pub(crate) fn geometry(data_dir: &Path) -> Option<Geometry> {
-    let text = std::fs::read(data_dir.join(GEOMETRY)).ok()?;
+    if !folder(data_dir).ok()? {
+        return None;
+    }
+    let text = read_bounded(&data_dir.join(GEOMETRY), GEOMETRY_MOST).ok()??;
     serde_json::from_slice(&text).ok()
 }
 
 /// Remember how the window stands.
 pub(crate) fn remember(data_dir: &Path, geometry: &Geometry) -> io::Result<()> {
+    write(data_dir, GEOMETRY, &serde_json::to_vec(geometry)?)
+}
+
+/// The ids of the conversation that stood in the window of this web data last,
+/// its environment's first.
+pub(super) fn last(web_data: &Path) -> Option<(String, String)> {
+    let text = read_bounded(&web_data.join(LAST), LAST_MOST).ok()??;
+    serde_json::from_slice(&text).ok()
+}
+
+/// Remember which conversation stands there now, or that none does.
+pub(super) fn stands(web_data: &Path, now: Option<&(String, String)>) -> io::Result<()> {
+    let at = web_data.join(LAST);
+    let text = now.map(serde_json::to_vec).transpose()?;
+    match text.filter(|text| text.len() as u64 <= LAST_MOST) {
+        Some(text) => whole(&at, &text),
+        None => gone(std::fs::remove_file(at)),
+    }
+}
+
+/// `text` at `to`: whole, or what was there. Uses a unique same-directory
+/// staging name so overlapping writers never clobber each other's temp file;
+/// retries on collision and only unlinks a file this call created.
+fn whole(to: &Path, text: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    let (new, mut file) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut candidate = to.as_os_str().to_owned();
+            candidate.push(format!(".{}.{seq}.new", std::process::id()));
+            match std::fs::File::create_new(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        created.ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?
+    };
+    let written = file
+        .write_all(text)
+        .and_then(|()| std::fs::rename(&new, to));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
+}
+
+/// `text` at `name` of the folder all of it is in, when that is the person's
+/// own: whole, or what was there.
+pub(crate) fn write(data_dir: &Path, name: &str, text: &[u8]) -> io::Result<()> {
     if !folder(data_dir)? {
         return Err(io::ErrorKind::NotFound.into());
     }
-    whole(&data_dir.join(GEOMETRY), &serde_json::to_vec(geometry)?)
-}
-
-/// `text` at `to`: whole, or what was there.
-fn whole(to: &Path, text: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-    let mut new = to.as_os_str().to_owned();
-    new.push(".new");
-    // What an earlier one left, or a link in its place, is not written to.
-    gone(std::fs::remove_file(&new))?;
-    std::fs::File::create_new(&new)?.write_all(text)?;
-    std::fs::rename(&new, to)
+    whole(&data_dir.join(name), text)
 }
 
 #[cfg(test)]
@@ -296,6 +394,32 @@ mod tests {
         assert!(second.at(dir.path()).exists() && beside.exists());
     }
 
+    /// Which conversation stood there is kept by its ids in the web data, and
+    /// goes with it; anything else there is none.
+    #[test]
+    fn the_last_conversation_is_the_web_datas() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = make(dir.path()).expect("made");
+        let at = store.at(dir.path());
+        assert_eq!(last(&at), None);
+        let one = ("env-1".to_owned(), "t1".to_owned());
+        stands(&at, Some(&one)).expect("kept");
+        assert_eq!(last(&at), Some(one.clone()));
+        stands(&at, None).expect("forgotten");
+        stands(&at, None).expect("twice is once");
+        assert_eq!(last(&at), None);
+        let long = ("env-1".to_owned(), "t".repeat(2_000));
+        stands(&at, Some(&one)).expect("kept");
+        stands(&at, Some(&long)).expect("not kept");
+        assert_eq!(last(&at), None, "nor what was there before it");
+        for text in ["", "{", "[1,2]", "[\"a\"]"] {
+            std::fs::write(at.join(LAST), text).expect("written");
+            assert_eq!(last(&at), None, "{text}");
+        }
+        remove(dir.path(), &at).expect("removed");
+        assert!(stands(&at, Some(&one)).is_err(), "nothing is made again");
+    }
+
     /// How the window stood is read back; nothing, or anything else, is a
     /// window that never stood.
     #[test]
@@ -313,5 +437,109 @@ mod tests {
         assert_eq!(geometry(dir.path()), Some(stood));
         std::fs::write(dir.path().join(GEOMETRY), "{").expect("written");
         assert_eq!(geometry(dir.path()), None);
+
+        // Overflow past the size limit and symlinked files are rejected cleanly.
+        let store = make(dir.path()).expect("store");
+        let at = store.at(dir.path());
+        let mut padded = br#"["env-1","t1"]"#.to_vec();
+        padded.resize(usize::try_from(LAST_MOST).expect("usize"), b' ');
+        padded.extend_from_slice(b"trailing-garbage");
+        std::fs::write(at.join(LAST), &padded).expect("padded");
+        assert_eq!(last(&at), None, "overflow past LAST_MOST rejected");
+
+        // Core-M1: leaf symlinks pointing to valid files are never followed.
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_last = outside.path().join("last");
+        std::fs::write(&outside_last, br#"["env-1","t9"]"#).expect("write");
+        let _ = std::fs::remove_file(at.join(LAST));
+        std::os::unix::fs::symlink(&outside_last, at.join(LAST)).expect("symlink last");
+        assert_eq!(last(&at), None, "leaf symlink for LAST rejected");
+
+        let outside_geom = outside.path().join("geometry");
+        std::fs::write(
+            &outside_geom,
+            serde_json::to_vec(&stood).expect("geom json"),
+        )
+        .expect("write");
+        let _ = std::fs::remove_file(dir.path().join(GEOMETRY));
+        std::os::unix::fs::symlink(&outside_geom, dir.path().join(GEOMETRY)).expect("symlink geom");
+        assert_eq!(
+            geometry(dir.path()),
+            None,
+            "leaf symlink for GEOMETRY rejected"
+        );
+        let _ = std::fs::remove_file(dir.path().join(GEOMETRY));
+
+        let outside_current = outside.path().join("current");
+        std::fs::write(&outside_current, store.name()).expect("write");
+        let _ = std::fs::remove_file(dir.path().join(CURRENT));
+        std::os::unix::fs::symlink(&outside_current, dir.path().join(CURRENT))
+            .expect("symlink current");
+        assert_eq!(
+            current(dir.path()).expect("current"),
+            None,
+            "leaf symlink for CURRENT rejected"
+        );
+        let _ = std::fs::remove_file(dir.path().join(CURRENT));
+        let _ = std::fs::remove_file(at.join(LAST));
+
+        // Core-M1: a Unix-domain socket marker and a writerless FIFO are treated
+        // as absent (`Ok(None)` / `None`), never blocking or aborting startup.
+        let sock_path = dir.path().join(CURRENT);
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("unix socket");
+        assert_eq!(
+            current(dir.path()).expect("socket current must not fail startup"),
+            None,
+            "unix socket for CURRENT treated as absent"
+        );
+        drop(_listener);
+        let _ = std::fs::remove_file(&sock_path);
+
+        let fifo_path = at.join(LAST);
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo");
+        assert!(mkfifo.success(), "mkfifo succeeded");
+        assert_eq!(
+            last(&at),
+            None,
+            "writerless FIFO for LAST returns None without blocking"
+        );
+        let _ = std::fs::remove_file(&fifo_path);
+
+        // Core-S9: a pre-existing staging path collision is skipped, not deleted.
+        let next_seq = TEMP.load(std::sync::atomic::Ordering::Relaxed);
+        let mut collide = at.join(LAST).into_os_string();
+        collide.push(format!(".{}.{next_seq}.new", std::process::id()));
+        let collide = PathBuf::from(collide);
+        std::fs::write(&collide, b"keep-me").expect("sentinel");
+        stands(&at, Some(&("env-1".into(), "t3".into()))).expect("write past collision");
+        assert_eq!(last(&at), Some(("env-1".into(), "t3".into())));
+        assert_eq!(
+            std::fs::read(&collide).expect("pre-existing file preserved"),
+            b"keep-me"
+        );
+        let _ = std::fs::remove_file(&collide);
+
+        // Concurrent writers use unique staging names and leave no temp files behind.
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let at = &at;
+                s.spawn(move || {
+                    for j in 0..5 {
+                        let pair = (format!("env-{i}"), format!("t-{j}"));
+                        stands(at, Some(&pair)).expect("write");
+                    }
+                });
+            }
+        });
+        assert!(last(&at).is_some());
+        let leftover: Vec<_> = std::fs::read_dir(&at)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".new"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover staging files: {leftover:?}");
     }
 }

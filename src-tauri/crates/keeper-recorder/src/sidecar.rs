@@ -19,7 +19,6 @@
 //! non-test build sees the port as dead code — an intentional, allowed seam.
 #![allow(dead_code)]
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::Arc;
 
 use keeper_core::error::CoreError;
@@ -35,6 +34,8 @@ use keeper_recordings::recording::{
     response_protocol_version, start_recording_request, stop_recording_request,
     verify_protocol_version, RecordingEvent, SessionParams, SidecarLogLevel,
 };
+
+use keeper_recordings::session_lock::SessionLock;
 
 /// The logical sidecar name for the first-party Swift capture sidecar (Story 16.1).
 /// Resolved per-arch next to the executable via [`Platform::sidecar_path`]
@@ -407,13 +408,51 @@ async fn fetch_request_camera(
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct DesktopRecorder {
     platform: Arc<dyn Platform>,
+    /// What says that a session is still written ([`keeper_recordings::session_lock`]): the sidecar
+    /// inherits it, and may outlive this process.
+    lock: Option<Arc<SessionLock>>,
+    waits: Waits,
+}
+
+/// How long the sidecar is waited for, before it has captured anything.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[derive(Clone, Copy, Debug)]
+struct Waits {
+    /// From the request to the first sound or picture: a microphone may open and never
+    /// give one, and the sidecar says nothing of that.
+    first: std::time::Duration,
+    /// From the word to stop to its end; and then from its kill to the end of its words.
+    end: std::time::Duration,
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            first: std::time::Duration::from_secs(15),
+            end: std::time::Duration::from_secs(4),
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl DesktopRecorder {
     /// Construct a recorder sharing the app's platform port (for sidecar resolution).
     pub fn new(platform: Arc<dyn Platform>) -> Self {
-        Self { platform }
+        Self {
+            platform,
+            lock: None,
+            waits: Waits::default(),
+        }
+    }
+
+    /// The same recorder, for the one session that `lock` is of.
+    pub fn for_session(&self, lock: Option<Arc<SessionLock>>) -> Self {
+        Self {
+            platform: Arc::clone(&self.platform),
+            lock,
+            waits: self.waits,
+        }
     }
 }
 
@@ -437,7 +476,8 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
         // new variant, never a spawn, never a panic.
         let path = self.platform.sidecar_path(KEEPER_REC_SIDECAR_NAME)?;
 
-        let mut child = tokio::process::Command::new(&path)
+        let mut command = tokio::process::Command::new(&path);
+        command
             // Piped stdin carries the `startRecording` request and, when `stop`
             // resolves, the graceful `stop` request (Story 16.6). Held open for
             // the whole session — the sidecar exits on its own after finalizing.
@@ -445,13 +485,12 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
             .stdout(std::process::Stdio::piped())
             // Kill the capture daemon if this future is dropped before EOF (driver
             // cancel / app quit) — never orphan a live screen-capture process.
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                CoreError::Recording(RecordingError::SidecarFailed(format!(
-                    "could not launch keeper-rec: {e}"
-                )))
-            })?;
+            .kill_on_drop(true);
+        let mut child = launch(&mut command, self.lock.as_deref()).map_err(|e| {
+            CoreError::Recording(RecordingError::SidecarFailed(format!(
+                "could not launch keeper-rec: {e}"
+            )))
+        })?;
 
         let mut stdin = child.stdin.take().ok_or_else(|| {
             CoreError::Recording(RecordingError::SidecarFailed(
@@ -464,6 +503,17 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
                 "could not capture keeper-rec stdout".to_owned(),
             ))
         })?;
+
+        // The last look before anything is captured. Nothing was asked of the sidecar, so
+        // it ends with this, and the session never began: whoever began it takes it back.
+        let mut stop = Box::pin(stop);
+        let has_come = |context: &mut std::task::Context<'_>| {
+            let asked = std::future::Future::poll(stop.as_mut(), context);
+            std::task::Poll::Ready(asked.is_ready())
+        };
+        if std::future::poll_fn(has_come).await {
+            return Ok(());
+        }
 
         // Fire the start request. A write failure here means the sidecar died at
         // spawn — surface it as the honest sidecar failure it is.
@@ -481,20 +531,6 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
                 "could not flush startRecording to keeper-rec: {e}"
             )))
         })?;
-
-        // Forward the caller's stop intent as the graceful `stop` request. The
-        // task owns stdin (kept open — closing it would EOF the sidecar's request
-        // loop early); it is aborted on drop with the rest of the session.
-        let _stopper = AbortOnDrop(tokio::spawn(async move {
-            stop.await;
-            let stop_line = format!("{}\n", stop_recording_request(STOP_RECORDING_REQUEST_ID));
-            // Best-effort: if the sidecar already exited (failed/finalized), the
-            // pipe is broken and the session is ending anyway.
-            let _ = stdin.write_all(stop_line.as_bytes()).await;
-            let _ = stdin.flush().await;
-            // Keep stdin open until the sidecar exits on its own.
-            std::future::pending::<()>().await;
-        }));
 
         // Stream `Vec<u8>` lines byte-level so a non-UTF-8 line is skipped (decoded
         // lossily below), never treated as a false EOF. Wrapped in `AbortOnDrop` so
@@ -524,7 +560,46 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
         // own `log` lines (which microphone it opened, what it switched to)
         // go only there: a recording that went wrong has to leave evidence
         // behind, not just a sticky banner that ends with the session.
-        while let Some(raw) = rx.recv().await {
+        //
+        // `stdin` stays open until the sidecar exits on its own: closing it would EOF its
+        // request loop early. The caller's stop goes there as the graceful `stop` request.
+        let mut heard = false;
+        let mut stopped = false;
+        let mut gave_up = false;
+        let mut killed = false;
+        // Only for as long as nothing was captured: a session that records has no end but
+        // its own and the caller's.
+        let mut by = tokio::time::Instant::now() + self.waits.first;
+        loop {
+            // What came is heard before a time that is over: the first sound that arrives
+            // in the moment of giving up makes it a recording, and then it is only that.
+            let raw = tokio::select! {
+                biased;
+                raw = rx.recv() => raw,
+                () = &mut stop, if !stopped => {
+                    stopped = true;
+                    by = by.min(tokio::time::Instant::now() + self.waits.end);
+                    ask_to_stop(&mut stdin).await;
+                    continue;
+                }
+                () = tokio::time::sleep_until(by), if !heard => {
+                    by = tokio::time::Instant::now() + self.waits.end;
+                    if !stopped {
+                        tracing::warn!(target: "keeper::recording", "keeper-rec captured nothing in its time; it is stopped");
+                        (stopped, gave_up) = (true, true);
+                        ask_to_stop(&mut stdin).await;
+                    } else if !killed {
+                        tracing::warn!(target: "keeper::recording", "keeper-rec does not end; it is killed");
+                        killed = true;
+                        let _ = child.start_kill();
+                    } else {
+                        // Somebody else holds its output open: nothing more is heard.
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Some(raw) = raw else { break };
             let line = String::from_utf8_lossy(&raw);
             let trimmed = line.trim_end_matches(['\n', '\r']);
             if trimmed.is_empty() {
@@ -553,19 +628,55 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
                     }
                     _ => {}
                 }
-                on_event(event);
+                heard |= matches!(event, RecordingEvent::CaptureStarted);
+                // It may say why it could not begin; how a session ended that never began
+                // is nobody's news.
+                let is_news = heard
+                    || match &event {
+                        RecordingEvent::PreflightStarted | RecordingEvent::Warning { .. } => true,
+                        RecordingEvent::Failed { .. } => !gave_up,
+                        _ => false,
+                    };
+                if is_news {
+                    on_event(event);
+                }
             }
         }
 
         // The stream reached EOF (the sidecar is exiting) — reap AND inspect the
         // status. A reap failure or a non-success exit is a sidecar failure surfaced
         // honestly: a `keeper-rec` that crashes/exits non-zero without having emitted
-        // an `error` line must NOT resolve as a clean success. Never a panic.
-        let status = child.wait().await.map_err(|e| {
-            CoreError::Recording(RecordingError::SidecarFailed(format!(
-                "keeper-rec did not exit cleanly: {e}"
-            )))
-        })?;
+        // an `error` line must NOT resolve as a clean success. Never a panic. One that
+        // was given up is killed with this where it still is.
+        let ended = if heard {
+            Ok(child.wait().await)
+        } else {
+            match tokio::time::timeout(self.waits.end, child.wait()).await {
+                // It says nothing more and is still there.
+                Err(_) => {
+                    gave_up |= !stopped;
+                    stopped = true;
+                    let _ = child.start_kill();
+                    tokio::time::timeout(self.waits.end, child.wait()).await
+                }
+                ended => ended,
+            }
+        };
+        if stopped && !heard {
+            if gave_up {
+                on_event(RecordingEvent::Failed {
+                    message: nothing_came(&params).to_owned(),
+                });
+            }
+            return Ok(());
+        }
+        let status = ended
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            .map_err(|e| {
+                CoreError::Recording(RecordingError::SidecarFailed(format!(
+                    "keeper-rec did not exit cleanly: {e}"
+                )))
+            })?;
         if !status.success() {
             return Err(CoreError::Recording(RecordingError::SidecarFailed(
                 format!("keeper-rec exited with failure status: {status}"),
@@ -604,6 +715,41 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
     }
 }
 
+/// The graceful `stop` request. Best-effort: if the sidecar already exited, the pipe is
+/// broken and the session is ending anyway.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn ask_to_stop(stdin: &mut tokio::process::ChildStdin) {
+    use tokio::io::AsyncWriteExt as _;
+    let stop_line = format!("{}\n", stop_recording_request(STOP_RECORDING_REQUEST_ID));
+    let _ = stdin.write_all(stop_line.as_bytes()).await;
+    let _ = stdin.flush().await;
+}
+
+/// What a person is told where nothing was captured for as long as a start may take.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn nothing_came(params: &SessionParams) -> &'static str {
+    if params.audio_only && params.microphone.is_some() {
+        "The microphone gave no sound. Look whether it is connected, or choose another one."
+    } else {
+        "Nothing came to record: neither a picture nor a sound."
+    }
+}
+
+/// Start the sidecar with the session's lock, where there is one.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn launch(
+    command: &mut tokio::process::Command,
+    lock: Option<&SessionLock>,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(unix)]
+    if let Some(lock) = lock {
+        return lock.hand_over(|| command.spawn())?;
+    }
+    #[cfg(not(unix))]
+    let _ = lock;
+    command.spawn()
+}
+
 /// The phone and tablet [`Recorder`](keeper_recordings::recording::Recorder) impl (Story
 /// 16.2, AD-27; Android since Epic 98, story 98.3). Recording is desktop-macOS-only —
 /// an iPhone or an Android device never records, so this is honest about its
@@ -612,6 +758,11 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
 pub struct MobileRecorder;
 
 impl MobileRecorder {
+    /// As the desktop's: there is no session to lock here.
+    pub fn for_session(&self, _lock: Option<Arc<SessionLock>>) -> Self {
+        Self
+    }
+
     /// The one refusal every phone and tablet gives for recording — this
     /// recorder's and `ipc::device_ulid`'s mobile twin's alike.
     pub fn refused() -> CoreError {
@@ -660,9 +811,10 @@ mod tests {
     use keeper_core::vm::NotifyTarget;
     use keeper_recordings::recording::Recorder;
 
-    struct NoSidecarPlatform;
+    /// Where the sidecar is, if there is one.
+    struct TestPlatform(Option<std::path::PathBuf>);
 
-    impl Platform for NoSidecarPlatform {
+    impl Platform for TestPlatform {
         fn data_dir(&self) -> Result<std::path::PathBuf, CoreError> {
             Err(CoreError::Unsupported("test".to_owned()))
         }
@@ -687,9 +839,11 @@ mod tests {
             Ok(())
         }
         fn sidecar_path(&self, name: &str) -> Result<std::path::PathBuf, CoreError> {
-            Err(CoreError::Unsupported(format!(
-                "sidecar {name:?} not found next to the executable"
-            )))
+            // As a slow lookup: a stop may come while it lasts.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.0.clone().ok_or_else(|| {
+                CoreError::Unsupported(format!("sidecar {name:?} not found next to the executable"))
+            })
         }
         fn exclude_from_backup(&self, _path: &std::path::Path) -> Result<(), CoreError> {
             Ok(())
@@ -706,11 +860,186 @@ mod tests {
     /// same env is covered by the AC; it is not spawned here.)
     #[test]
     fn desktop_recorder_is_unavailable_without_bundled_sidecar() {
-        let recorder = DesktopRecorder::new(Arc::new(NoSidecarPlatform));
+        let recorder = DesktopRecorder::new(Arc::new(TestPlatform(None)));
         assert!(
             !recorder.is_available(),
             "no bundled keeper-rec in the test env → is_available() must be false"
         );
+    }
+
+    /// The stop came while the start still looked for what to record with: the sidecar is
+    /// asked for nothing, and the session says nothing of itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_before_the_request_captures_nothing() {
+        let place = tempfile::tempdir().expect("place");
+        let asked = place.path().join("asked");
+        let script = format!(
+            "#!/bin/sh\nread line && echo \"$line\" > {}\necho '{{\"event\":\"state\",\"state\":\"recording\"}}'\n",
+            asked.display()
+        );
+        let sidecar = FakeSidecar::write("stopped-at-once", &script);
+        let recorder = DesktopRecorder::new(Arc::new(TestPlatform(Some(sidecar.0.clone()))));
+        let params = || audio_from_a_microphone(place.path());
+        for stopped in [true, false] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let told = Arc::clone(&events);
+            let stop = async move {
+                if !stopped {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let tell = Box::new(move |event| told.lock().expect("events").push(event));
+            recorder
+                .run_session(params(), stop, tell)
+                .await
+                .expect("ended");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(events.lock().expect("events").is_empty(), stopped);
+            assert_eq!(asked.exists(), !stopped);
+        }
+    }
+
+    #[cfg(unix)]
+    fn audio_from_a_microphone(folder: &std::path::Path) -> SessionParams {
+        SessionParams {
+            output_path: folder.join("audio-0000.m4a").display().to_string(),
+            display_id: None,
+            application: None,
+            system_audio: false,
+            microphone: Some(keeper_recordings::recording::MicSelection {
+                device_id: None,
+                echo_cancellation: false,
+            }),
+            camera: None,
+            segment_mb: 500,
+            max_segment_seconds: 0,
+            fps: 30,
+            codec: "h264".to_owned(),
+            scale_percent: 100,
+            audio_only: true,
+        }
+    }
+
+    /// A sidecar that opens its microphone and hears nothing, by what it does then: it is
+    /// waited for so long and no longer, whether it listens to the stop or not, and it is
+    /// gone after that. One whose first sound comes as it is given up records, and that is
+    /// all that is said of it. One that hears in time has all the time there is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_microphone_that_gives_no_sound_is_waited_for_so_long() {
+        use std::time::{Duration, Instant};
+        const SAYS: &str =
+            "says() { echo \"{\\\"event\\\":\\\"state\\\",\\\"state\\\":\\\"$1\\\"}\"; }";
+        let nothing = Some(
+            "The microphone gave no sound. Look whether it is connected, or choose another one.",
+        );
+        for (name, does, stops_after, came) in [
+            ("deaf", "exec sleep 60", None, nothing),
+            ("deaf-with-a-child", "sleep 60 & wait", None, nothing),
+            (
+                "ends",
+                "read stop; says stopping; says finalized",
+                None,
+                nothing,
+            ),
+            (
+                "fails",
+                "read stop; echo '{\"event\":\"error\",\"message\":\"no\"}'",
+                None,
+                nothing,
+            ),
+            ("silent", "exec sleep 60 > /dev/null", None, nothing),
+            ("stopped", "exec sleep 60", Some(100), None),
+            (
+                "late",
+                "read stop; says recording; says stopping; says finalized",
+                None,
+                Some("recorded"),
+            ),
+            (
+                "in-time",
+                "says recording; sleep 1.2; read stop; says stopping; says finalized",
+                Some(1_400),
+                Some("recorded"),
+            ),
+        ] {
+            let place = tempfile::tempdir().expect("place");
+            let pid = place.path().join("pid");
+            let script = format!(
+                "#!/bin/sh\n{SAYS}\necho $$ > {}\nread start\nsays preflight\n{does}\n",
+                pid.display()
+            );
+            let sidecar = FakeSidecar::write(name, &script);
+            let mut recorder =
+                DesktopRecorder::new(Arc::new(TestPlatform(Some(sidecar.0.clone()))));
+            recorder.waits = Waits {
+                first: Duration::from_millis(500),
+                end: Duration::from_millis(400),
+            };
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let told = Arc::clone(&events);
+            let tell = Box::new(move |event| told.lock().expect("events").push(event));
+            let stop = async move {
+                match stops_after {
+                    Some(after) => tokio::time::sleep(Duration::from_millis(after)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let began = Instant::now();
+            let params = audio_from_a_microphone(place.path());
+            recorder
+                .run_session(params, stop, tell)
+                .await
+                .expect("ended");
+            let took = began.elapsed();
+            assert!(took < Duration::from_secs(3), "{name}: {took:?}");
+            let events = events.lock().expect("events").clone();
+            assert_eq!(events[0], RecordingEvent::PreflightStarted, "{name}");
+            match came {
+                Some("recorded") => assert_eq!(
+                    events[1..],
+                    [
+                        RecordingEvent::CaptureStarted,
+                        RecordingEvent::Stopping,
+                        RecordingEvent::Finalized
+                    ],
+                    "{name}"
+                ),
+                Some(message) => assert_eq!(
+                    events[1..],
+                    [RecordingEvent::Failed {
+                        message: message.to_owned()
+                    }],
+                    "{name}"
+                ),
+                None => assert_eq!(events.len(), 1, "{name}: {events:?}"),
+            }
+            let pid = std::fs::read_to_string(&pid).expect("it ran");
+            let is_there = std::path::Path::new("/proc").join(pid.trim()).exists();
+            assert!(!is_there, "{name} is still there");
+        }
+    }
+
+    /// The sidecar has the session's lock for as long as it lives, whatever became of the
+    /// keeper that began it; without one it starts as ever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_sidecar_inherits_the_lock_of_its_session() {
+        use keeper_recordings::session_lock::Taken;
+        let place = tempfile::tempdir().expect("place");
+        let at = place.path().join("one.lock");
+        let lock = SessionLock::take(&at).expect("free");
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30").kill_on_drop(true);
+        let other = launch(&mut command, None).expect("started");
+        let mut sidecar = launch(&mut command, Some(&lock)).expect("started");
+        drop(lock);
+        let is_held = || matches!(SessionLock::take_there(&at), Taken::Held);
+        assert!(is_held());
+        sidecar.kill().await.expect("killed");
+        assert!(!is_held(), "the other one has it");
+        drop(other);
     }
 
     // --- fake-executable NDJSON harness (Story 16.4) ------------------------

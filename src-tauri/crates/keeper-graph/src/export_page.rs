@@ -25,8 +25,7 @@ use super::super::notes::written_at;
 use super::super::{object, text, EXTRA};
 use super::port::{Block, Key};
 use super::{
-    is_private, Bundle, DocumentRules, Graph, Known, Member, Of, ReadError, Tie, What, CONTAINS,
-    VERSION,
+    Bundle, DocumentRules, Graph, Known, Member, Of, ReadError, Tie, What, CONTAINS, VERSION,
 };
 use crate::protocol::assertion;
 use crate::protocol::change::ChangeOp;
@@ -36,6 +35,7 @@ use crate::protocol::generated::{
 };
 use crate::protocol::locator;
 use crate::protocol::okf::{PRIORITY, RESOURCE, STALE_AFTER, SUPERSEDED_BY, VERSIONS, WRITTEN};
+use crate::protocol::private::{self, is_private, Judged};
 use crate::protocol::tag::normalise;
 use crate::protocol::walk::GeneratedField;
 
@@ -150,6 +150,14 @@ impl Content {
 }
 
 impl Bundle<'_> {
+    /// Whether a text the map holds of node `id` has the mark in it.
+    pub(super) fn holds_a_marked_text(&self, id: &str) -> Result<bool, ReadError> {
+        let contents = self.contents(id)?;
+        Ok(contents
+            .iter()
+            .any(|content| private::judge(&content.text) != Judged::Open))
+    }
+
     /// The text of the page that is item `at`; `text` is its file's.
     pub(super) fn page(&mut self, at: usize, text: Option<&str>) -> Result<String, ReadError> {
         let (what, known, folder) = {
@@ -344,7 +352,8 @@ impl Bundle<'_> {
         }
     }
 
-    /// Whether the file `entry` says in its own block that its `text` is private.
+    /// Whether the file `entry` says that its `text` is private: in its own block or
+    /// in its words. A text that cannot be read to tell is kept back as well.
     pub(super) fn says_private(&mut self, entry: &str, text: &str) -> Result<bool, ReadError> {
         let lies = self.lies(entry)?;
         let drive = match &lies {
@@ -354,7 +363,7 @@ impl Bundle<'_> {
         let path = lies.as_ref().map_or("", |lies| lies.path.as_str());
         let version = drive.rules.okf_version.as_deref();
         let said = self.asked.okf.block(path, text, version);
-        Ok(said.tags.iter().any(|tag| is_private(tag)))
+        Ok(private::judge(text) != Judged::Open || said.tags.iter().any(|tag| is_private(tag)))
     }
 
     /// `resource`, and the node's own where another one takes the key.

@@ -36,7 +36,7 @@ import {
 } from "../types";
 import { Journal, type Orphan, orphansOf, type Told } from "./journal";
 import type { JournalLocks, JournalStore, PageLies, Stand } from "./journal-store";
-import { type FollowLink, followStatus, OFFLINE_AFTER_MS } from "./link";
+import { type FollowLink, followStatus, type Link, OFFLINE_AFTER_MS } from "./link";
 import { pageMap } from "./on-the-map";
 import {
   type CacheReads,
@@ -244,7 +244,7 @@ export class Page {
   private offline = false;
   private wasOffline = false;
   /** Whether this device is linked with the page's server, as keeper says; `null` while nobody knows. */
-  private linked: boolean | null = null;
+  private linked: Link = null;
   private unfollow: (() => void) | null = null;
   private linkGone: ReturnType<typeof setTimeout> | null = null;
   private overLive = false;
@@ -471,6 +471,7 @@ export class Page {
       late:
         this.live === null &&
         (this.noPlace || (!this.liveHere && performance.now() - this.othersMs < TIMES.others)),
+      waits: this.waits,
     };
   }
 
@@ -523,6 +524,7 @@ export class Page {
       next.notice === was.notice &&
       next.message === was.message &&
       next.late === was.late &&
+      next.waits === was.waits &&
       JSON.stringify(next.peers) === JSON.stringify(was.peers);
     if (same) return;
     this.told = next;
@@ -1529,17 +1531,27 @@ export class Page {
     });
   }
 
-  private hearLink(now: boolean | null): void {
+  private hearLink(now: Link): void {
     if (now === this.linked || this.closed) return;
-    const back = this.linked === false && now === true;
+    const was = this.linked;
+    // The server answers again, or all of the drive is here now.
+    const back =
+      (now === true && was !== null) || (now === "reading" && (was === false || was === "apart"));
     this.linked = now;
     if (now === false && this.hasUnsent) this.wasOffline = true;
     this.tell();
     if (back) void this.look();
   }
 
+  /** Whether the page is with this device alone for now, whatever the reason. */
   private get isOffline(): boolean {
-    return this.offline || this.linked === false;
+    if (this.offline || this.linked === false) return true;
+    return this.waits && this.live === null && this.hasUnsent;
+  }
+
+  /** The drive is still being read here, or no server is asked: what this device's core calls offline then is not. */
+  private get waits(): boolean {
+    return this.linked === "reading" || this.linked === "apart";
   }
 
   private readonly onOnline = (): void => {
@@ -1732,15 +1744,22 @@ export class Page {
 
   /** A page that ended before a disk took it, for the same person's next opening of it. */
   get left(): Orphan {
-    const { head, unsent, latest } = this.journal;
+    const { head, unsent, latest, pendingCleanup } = this.journal;
+    let releasedInherited = false;
     return {
       head: { ...head, within: latest, erased: {} },
       text: { ...this.stand(this.inner.text), id: head.id },
       acts: unsent.map((one) => ({ journal: head.id, ...one })),
-      // Called once somebody has all of it.
+      gone: pendingCleanup.gone,
+      move: pendingCleanup.move,
+      // Called once somebody has all of it on disk (releasing this lock and every inherited ancestor lock).
       release: () => {
         if (!this.released) this.parts.release();
         this.released = true;
+        if (!releasedInherited) {
+          releasedInherited = true;
+          for (const done of pendingCleanup.written) done();
+        }
       },
     };
   }

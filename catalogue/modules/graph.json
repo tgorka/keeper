@@ -90,6 +90,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -210,6 +211,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -868,6 +870,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "graph.propose"
       },
@@ -959,6 +962,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1249,6 +1253,7 @@
         "limit": "/limit",
         "next": "/continuation"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1481,6 +1486,7 @@
         "limit": "/limit",
         "next": "/continuation"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1755,6 +1761,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -1844,6 +1853,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1953,6 +1963,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2039,6 +2050,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2820,6 +2832,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "graph.propose"
       },
@@ -2986,6 +2999,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3637,6 +3651,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3804,6 +3819,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3929,7 +3945,7 @@
             "x-cli-flag": "property"
           },
           "sort": {
-            "description": "`title`, `order` (the drive's own order), `date` (newest first) or a\nproperty key (ascending), always after priority: lower first, and what\nhas none last. When absent, `title` in a search; a collection's own\nmembers stand as `graph.river` lists them: by the sort saved on it,\nelse `title`, but `order` while none of them has a priority.",
+            "description": "`updated` (default, D-126), `date`, `title`, `order` or a property key, after priority.",
             "type": [
               "string",
               "null"
@@ -4090,6 +4106,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -4159,6 +4178,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4248,6 +4268,7 @@
         "limit": "/limit",
         "next": "/page/scanned_through"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4371,6 +4392,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4618,6 +4640,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4755,6 +4778,7 @@
         "limit": "/limit",
         "next": "/page/after"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4981,6 +5005,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5091,6 +5116,7 @@
         "limit": "/limit",
         "next": "/page/after"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5172,6 +5198,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5253,6 +5280,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5334,6 +5362,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5428,6 +5457,7 @@
         "limit": "/limit",
         "next": "/page/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6135,6 +6165,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "itself",
       "scope": {
         "domain": "/target"
@@ -6265,6 +6296,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "refuses",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6346,6 +6378,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6453,6 +6486,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6525,11 +6559,11 @@
         "properties": {
           "budget": {
             "default": 9,
-            "description": "The most stones: 1 to `graphRiverMaxStones`.",
+            "description": "Max stones: 1 to `graphRiverMaxStones`.",
             "type": "integer"
           },
           "focus": {
-            "description": "The collection to frame (a member: its collection); else the root.",
+            "description": "Collection to frame (member: its collection); else root.",
             "type": [
               "string",
               "null"
@@ -6538,12 +6572,12 @@
           "layout": {
             "$ref": "#/$defs/GraphRiverLayout",
             "default": "journey",
-            "description": "`journey` (one level) or `chart` (unfolded banks)."
+            "description": "`journey` (one level) or `chart` (unfolded)."
           },
           "min_priority": {
             "$ref": "#/$defs/GraphRiverPriority",
             "default": "normal",
-            "description": "The lowest priority drawn."
+            "description": "Lowest priority drawn."
           },
           "mode": {
             "anyOf": [
@@ -6554,15 +6588,15 @@
                 "type": "null"
               }
             ],
-            "description": "A display mode for every stone, over its stored view."
+            "description": "Display mode for every stone, over stored view."
           },
           "page": {
             "default": 0,
-            "description": "Journey's page, from 0.",
+            "description": "Journey page, from 0.",
             "type": "integer"
           },
           "page_size": {
-            "description": "Journey's child stones per page: 1 to 5; 4 when absent.",
+            "description": "Child stones per page: 1 to 5 (default 4).",
             "type": [
               "integer",
               "null"
@@ -6576,14 +6610,14 @@
             ]
           },
           "selected": {
-            "description": "The row whose incoming links are drawn.",
+            "description": "Row whose incoming links are drawn.",
             "type": [
               "string",
               "null"
             ]
           },
           "sort": {
-            "description": "A sort for every stone, after priority: `title`, `order`, `date` or a\nproperty key.",
+            "description": "Sort after priority: `updated`, `date`, `title`, `order` or property.",
             "type": [
               "string",
               "null"
@@ -6594,7 +6628,7 @@
           },
           "unfold": {
             "default": [],
-            "description": "Chart: collections drawn unfolded.",
+            "description": "Chart: unfolded collections.",
             "items": {
               "type": "string"
             },
@@ -6776,6 +6810,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -7040,6 +7077,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7211,6 +7249,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7452,6 +7491,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -7553,6 +7595,12 @@
               },
               "meaning": {
                 "$ref": "#/$defs/GraphSearchState"
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "total": {
                 "type": "integer"
@@ -7662,6 +7710,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7784,6 +7833,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "graph.propose"
       },
@@ -7870,6 +7920,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7956,6 +8007,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8045,6 +8097,7 @@
         "limit": "/limit",
         "next": "/page/scanned_through"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8328,6 +8381,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -8578,6 +8634,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8827,6 +8884,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8915,6 +8973,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"

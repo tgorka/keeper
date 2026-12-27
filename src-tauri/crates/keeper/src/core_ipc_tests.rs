@@ -448,10 +448,12 @@ async fn companion_operations_other_than_keep_do_not_wait_for_binding() {
         "companion.organize",
         "companion.connect",
         "companion.disconnect",
+        "companion.other_machines",
         "companion.save",
         "companion.settings",
         "companion.transcript",
         "companion.workflows",
+        "companion.neighbours",
     ] {
         assert!(super::binding_free(free), "{free} should be binding-free");
     }
@@ -1202,6 +1204,7 @@ mod daemon_mode {
                 .collect(),
             domains: Vec::new(),
             vaults: Vec::new(),
+            vault_default_templates: Default::default(),
             server_url: None,
         };
         let digest = keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
@@ -1237,6 +1240,11 @@ mod daemon_mode {
             // A decide of the agent surfaces' module, and a real `present`.
             ("a2ui.action_emit", false),
             ("a2ui.surface_upsert", false),
+            // Saved and kept states of a panel are the main window's alone.
+            ("a2ui.state_check", false),
+            ("a2ui.surface_restore", false),
+            ("a2ui.kept_list", false),
+            ("a2ui.kept_remove", false),
             ("graph.annotate", false),
             // The person's own work on the drive's files there, and where a
             // file is; none of the files module's other reads or writes.
@@ -1277,8 +1285,11 @@ mod daemon_mode {
             ("companion.disconnect", false),
             ("companion.keep", false),
             ("companion.settings", false),
+            ("companion.other_machines", false),
+            ("companion.neighbours", false),
             ("companion.window", false),
             ("companion.window_sign_in", false),
+            ("companion.needs", false),
         ] {
             let effect = listed_effect(&transport, id)
                 .await
@@ -1310,6 +1321,9 @@ mod daemon_mode {
         assert_eq!(effect_of("graph.edit"), Some(Effect::Write));
         assert_eq!(effect_of("a2ui.action_emit"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.surface_upsert"), Some(Effect::Present));
+        assert_eq!(effect_of("a2ui.surface_restore"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.kept_list"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.kept_remove"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.status"), Some(Effect::Read));
         assert_eq!(effect_of("companion.threads"), Some(Effect::Secret));
         assert_eq!(effect_of("companion.save"), Some(Effect::Decide));
@@ -1322,6 +1336,7 @@ mod daemon_mode {
         assert_eq!(effect_of("companion.workflow_answer"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.workflow_cancel"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.workflow_start"), Some(Effect::Decide));
+        assert_eq!(effect_of("companion.neighbours"), Some(Effect::Secret));
         assert_eq!(effect_of("companion.window"), Some(Effect::Secret));
         // keeper's window refuses `companion.window` at `person_call`,
         // before it travels.

@@ -143,6 +143,25 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   agent panels under `wire.surfaces`) and still accepts `open_window`. A switch either way closes the connections of
   the other mode (`UNAVAILABLE`, `switched_off` / `switched_on`); the next connection meets the new state within one
   poll, and the socket stays bound.
+- **Locked and recovery starts** (D-118, story 2.3): when local encryption at rest stands on the data directory and
+  `keeperd` has no key yet, it inspects protection before opening any database, replica, or network connection. It
+  still takes `keeper.lock` and binds `wire.sock` as a small closed service with no catalogue: `hello` carries
+  `"state": "locked"` (healthy protection awaiting unlock) or `"state": "recovery"` (damaged, unreadable, rolled-back,
+  or incomplete protection files, or any surviving encrypted store without an envelope; never falls back to plain) and
+  an empty `catalogue_digest`. Every `call`, `watch` and `describe` is answered `UNAVAILABLE` with reason `"locked"`
+  (`retryable: true`, "keeper is locked: open keeper to unlock this device") or `"recovery"` (`retryable: false`,
+  "keeper's data on this device needs recovery before it can open"), and `open_window` answers cleanly on the same
+  socket without falling back to embedding. `keeper-cli` exits `5` for `locked` and `6` for `recovery` across its
+  command families (including `mcp`, `context-review`, `serve`, `accounts domains`, `files`, `connections`,
+  `transcripts`, `workflows`, `rooms bridge`, and `debug app-start`; `--json` carries `"reason": "locked"` or
+  `"reason": "recovery"`, while unrelated wire errors omit `"reason"` to preserve `INV-2`). When `keeperd` is
+  listening, its status is authoritative (`keeperd` links `keeper-vault` and validates envelope/latch syntax, format
+  versions, header match, and `envelope.seq >= latch.seq`). When no listener answers, `keeper-cli` stays `vault-free`
+  and inspects protection by vault/latch filenames alone on the app's data directory (never opening any app database)
+  and by filenames plus known encrypted-store headers on explicit standalone `--state` directories outside the app's
+  directory — so a syntactically corrupt or rolled-back envelope whose filename still stands reports `locked` offline
+  and `recovery` once `keeperd` is listening. When the data directory itself is missing while a sibling `.latch`
+  survives, neither `keeperd` (nor `keeperd --keep-key`) nor `keeper-cli` creates the directory.
 - **No window**: `keeperd` runs modules `app`, `wire` and `a2ui` itself; every other module runs in keeper's window and is listed in
   `describe` with `"hosted": "shell"`. With no window attached, such an operation answers `UNAVAILABLE` "keeper's
   window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
@@ -174,11 +193,11 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   read nor written: it serves whatever `daemon.mode` says. The lock still comes first, so a running embedded keeper
   makes it exit `3`.
 - **Readiness**: under systemd (`$NOTIFY_SOCKET` set, a path or an `@abstract` name; Linux only) `keeperd` sends one
-  datagram `READY=1` with `STATUS=launcher` or `STATUS=catalogue` once it holds the lock and `wire.sock` is bound, and
-  `STOPPING=1` when a signal stops it. A held lock exits `3` before any `READY=1`. A send that fails is logged and
-  `keeperd` keeps serving. It reads `$NOTIFY_SOCKET` once at start, before any thread exists, and removes it from its
-  environment, so nothing it starts inherits it; it sends non-blocking from an unbound socket and listens on nothing
-  new (an empty `@` name is refused).
+  datagram `READY=1` with `STATUS=launcher`, `STATUS=catalogue`, `STATUS=locked`, or `STATUS=recovery` once it holds
+  the lock and `wire.sock` is bound, and `STOPPING=1` when a signal stops it. A held lock exits `3` before any
+  `READY=1`. A send that fails is logged and `keeperd` keeps serving. It reads `$NOTIFY_SOCKET` once at start, before
+  any thread exists, and removes it from its environment, so nothing it starts inherits it; it sends non-blocking from
+  an unbound socket and listens on nothing new (an empty `@` name is refused).
 - **At login on macOS** (story E03 S2): the bundle carries `Contents/MacOS/keeperd` and the agent template
   `Contents/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`deploy/macos/dev.tgorka.keeperd.plist`). Settings ›
   Background & dock › Background service renders it for the `keeperd` beside the running `keeper`, writes it to
@@ -202,7 +221,7 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   launch embeds.
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
-  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 10 s for
+  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 15 s for
   the windows it started to exit (story E03 S1: under the service manager they share its unit, and what outlives
   keeperd there is killed), unlinks the socket, releases the lock and exits `0`.
 
@@ -229,9 +248,9 @@ pair carries `keeper.wire.v1` both ways, told apart by `type`:
    of `agents.server_url` (`null` removes it).
 5. On a close check keeperd sends `{"type":"close_facts","call_id":"…"}` on the attached pair. The
    window answers off its frame reader with recording and transcription flags and counts of unsaved
-   files, drafts and uploads. Keeperd uses its own upload registry in daemon mode.
+   files, drafts and uploads, and with no name. keeperd counts its own uploads in daemon mode.
    No window is launched or focused. A detach, a missing reply after one second or an unreadable reply
-   leaves those facts unknown. Keeperd keeps no previous answer.
+   leaves those facts unknown. keeperd keeps no previous answer.
 
 ## The browser door, `keeper-web-host` (story E04 S1)
 
@@ -418,7 +437,9 @@ starts beside it.
   gets a new one, so nothing an earlier connection left is met again. `companion.disconnect` ends the window, waits until
   its process and the browser engine's are known to be over, and removes it; what could not be removed is the error
   `window_data_left`, and it is tried again when keeper starts and when a window opens. The window's size and place are in
-  `companion/window.json`.
+  `companion/window.json`. In the web data itself the file `last` names the conversation that stood in the window last, by its
+  environment's id and its own: opened as it was by a keeper that runs again, the window begins there, with its first load.
+  A page of `/linked/…` is not noted.
 - **Saving a file.** It arrives in the window's own web data first; then the window asks where it goes, in the desktop's own
   dialog, and moves it there. One that did not arrive whole or could not be written is said, and nothing of it stays.
 - **What it leaves nobody.** Neither it nor the browser engine's processes leave a core dump, and on Linux no other
@@ -429,7 +450,7 @@ starts beside it.
   dialog; then it loads the place the person was at.
 - **Its look** is keeper's: a document-start script stores a `keeper` theme, made from `src/index.css`'s tokens in
   light and dark (`src/companion-theme/`), among the person's own themes in that window's storage and picks it,
-  following the system's appearance. It replaces only what it wrote: a `keeper` theme the person edited there stays, and
+  following the system's appearance: once, and again when keeper's theme changed. In between the theme is the person's to choose there. It replaces only what it wrote: a `keeper` theme the person edited there stays, and
   so does a list it cannot read. The same script folds T3 Code's list of threads once, where that window's storage says
   nothing of it yet: the window's 1200 pixels then hold the chat and its docked details, which T3 Code draws unfolded
   and folds for each conversation by itself. keeper writes nothing into T3 Code's home and changes nothing of any other
@@ -511,74 +532,57 @@ lists them.
   `KEEPER_GRAPH_TOKEN`, issued for that state outside `keeper-cli` (never on the command line).
 
 Exit codes: `0` success (a proposal made too), `1` operational, `2` configuration or usage, `3` a prerequisite is
-missing (the wire off, the lock held, no listener and no state of its own), `4` it did not run.
+missing (the wire off, the lock held, no listener and no state of its own), `4` it did not run, `5` keeper's data is
+locked, `6` it needs recovery. `app safe-to-close` has [codes of its own](#can-keeper-close-now) besides.
 
 ### Can keeper close now?
 
-Run `keeper-cli app safe-to-close` for text or `keeper-cli app safe-to-close --json` for one JSON
-line. Both ask the read-only operation `app.safe_to_close` with `{}` once on the existing socket.
-Only the CLI door exposes this operation. MCP and Web omit it from `describe` and `app.capabilities` and answer
-`NOT_FOUND`. Even with `--state <dir>` the command only dials the listener. It never claims the
-directory or opens a replica. The default timeout is five seconds, including the dial.
-Use `--deadline <seconds>` to change it.
+`keeper-cli app safe-to-close` says whether keeper may be closed now and what stands in the way, by kind and count and
+with no name of a file, a domain or a person; `--json` says it in one line. It asks a running keeper
+`app.safe_to_close` once and only reads: it starts nothing, opens no window, keeps no lock and writes no file, with
+`--state <dir>` too. While no window is attached keeperd asks the system whether somebody holds `shell.lock`; it does
+that only while it starts no window itself, and lets go at once. The whole takes five seconds at most
+(`--deadline <seconds>` changes that). MCP and the browser do not have this operation: it is about the whole device.
 
-```json
-{"status":"safe","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":0,"unsaved_drafts":0},"waits":[{"files":2,"graph":0,"jobs":1,"outbox":3,"live_drafts":1}],"waiting_uploads":0}
-```
-
-| Exit | Status | What an installer should do |
+| Exit | `status` | What it means |
 | --- | --- | --- |
-| 0 | `safe` | All blockers are known and clear. Request a normal shutdown promptly. |
-| 1 | `blocked` | Let active work finish and ask the person to save or discard edits. Any known blocker wins. |
-| 3 | `unknown` | Defer automatic replacement. At least one blocker is unknown and none is known to be active. |
+| `0` | `safe` | Everything is known, and nothing is in the way. |
+| `3` | `unknown` | It cannot be told: no keeper answered in time, its socket is off, it is too old for the question, a window did not say, or a queue could not be read. Never taken for safe. |
+| `5` | `locked` | keeper's data is locked. A locked keeper has nothing open: closing it cuts nothing. |
+| `6` | `recovery` | The same, of data that needs recovery. |
+| `10` | `blocked` | A recording runs, or its files are still being written. |
+| `11` | `blocked` | A sound device is being read. |
+| `12` | `blocked` | Somebody typed text that is not saved, in any window. |
+| `13` | `blocked` | A transcription a person asked for runs or waits its turn. |
+| `14` | `blocked` | An upload from the Files pane runs. |
+| `15` | `blocked` | Changes wait to be sent, and none of the others is there. |
 
-`recording` covers start through the driver's final manifest and note writes. `device_fetch` covers
-a sound-device sync. `transcription` covers jobs the person requested, including those queued only
-in memory. `unsaved_files` counts work in file editors, Keeperbook pages, graph nodes, recording
-notes and details, and transcripts across windows. A file with both text and passage comments
-counts once in that window. Text received from another person through the live replica alone
-does not block closing. `unsaved_drafts` includes agent session text, thread text and attachments,
-message edits and approval edits. This includes work in the separate Messages window and drafts
-held in memory when the person leaves an editor.
-
-The quit question names the kinds of work at risk inside keeper. Only counts leave on the socket.
-Open **Unsaved text** in the main window to read, copy or discard text left behind when an editor
-closed, even if the original session or recording can no longer be opened.
-
-An unknown fact is `null`. A starting, unresponsive or detaching window can leave blockers unknown.
-With no window attached, keeperd can rule out window work only when no start is in progress and
-`shell.lock` is free. It checks under the launch mutex and rechecks the attachment.
-
-Only `blocks` determines the exit status. Each entry in `waits` describes durable work in one
-domain. The counts cover file puts still to send, unresolved graph intents, queued or sent jobs
-commands, commits in the replica's outbox and saved live drafts. A draft can also have commits in the
-outbox, so do not sum the counts. An unmounted domain has five null counts. An unknown domain list is
-`null`, and a known empty list is `[]`. This device-wide check includes domains outside the socket's
-reach list. It reveals the number of domains and their counts, with no names, paths, identifiers or
-content. Array positions identify domains only within this answer.
-
-`waiting_uploads` counts active Files pane upload runs across domains. These are waits. Queued
-files resume and a retried transfer can reuse completed parts. **Let uploads finish before forcing
-an exit.** The folder plan lives in memory. A cut during staging, before the file enters the queue,
-can require picking the source again for that file and the remaining files.
-
-#### Installing an upgrade
-
-The local socket catalogue is off by default. Turn it on in Settings → Agents → Local socket for
-unattended checks. A stopped keeper, disabled socket, first upgrade from a version without this
-operation, or timeout gives exit 3 and the same unknown shape.
+The code is that of the first kind in this order that is under way; the document has all of them. `10` to `14` are work
+that closing cuts or loses. The changes of `15` are on this device's disk and are sent after the next start, and `15`
+promises that nothing else is in the way: where a change waits and one of the others is unknown, the answer is `3`.
 
 ```json
-{"status":"unknown","blocks":{"recording":null,"device_fetch":null,"transcription":null,"unsaved_files":null,"unsaved_drafts":null},"waits":null,"waiting_uploads":null}
+{"status":"blocked","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":2,"unsaved_drafts":0,"uploads":0},"waits":[{"files":3,"graph":0,"jobs":0,"outbox":1,"live_drafts":0}]}
 ```
 
-The command cannot safely test for a stopped installation by taking the locks itself. It cannot
-exclude a concurrent launch, and a starting window exits if it meets another holder of `shell.lock`.
-For a first upgrade or a stopped installation, prevent relaunch through the service manager and
-launcher, have the person quit normally if needed, then verify both the app and keeperd have exited
-before replacing either. If starts cannot be excluded or shutdown cannot be verified, defer the
-upgrade. Never infer liveness from lock-file existence or read SQLite to decide. A successful check
-is a snapshot and does not stop new work from starting.
+- A fact that is not known is `null`.
+- `unsaved_files` are texts of files, pages, graph nodes, recordings and transcripts that nobody saved;
+  `unsaved_drafts` are session texts, threads, message edits, files not sent with a message and approval edits. They
+  are the counts the quit question goes by. A normal stop puts texts on the disk and offers them at the next start; a
+  kill may not.
+- `waits` has one entry for each domain this device works in, without its name: file changes, graph changes, jobs,
+  commits, and live files that owe their server something. One change can be in two of these counts. Domains that are
+  not in the socket's reach are in it too. A domain that should be open and is not has five `null`s. A domain the person
+  left has no entry: nothing is sent from its copy any more.
+- Behind the window's lock page nothing can be typed, so such a window holds nothing, but for a text the disk refused.
+- The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
+
+#### Before an installation
+
+The socket is off until it is switched on in Settings → Agents → Local socket, and without it the answer is always `3`.
+A stopped keeper gives `3` too: the command cannot tell it from one that hangs. Then ask the service manager, and make
+sure that nothing starts keeper meanwhile. Never read keeper's databases or lock files to decide. The answer is of one
+moment, and does not keep new work from beginning: stop keeper right after it.
 
 ## What a caller may do
 
@@ -595,6 +599,8 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - The MCP door caps writes at `propose`, and on `keeper-cli serve` at `refuse`. `keeper-cli serve`
   has no `propose` mode.
 - Verification (`verify_assertion`) is refused in every mode.
+- A note marked private is left out of every answer, and no change to one happens at once
+  ([below](#notes-marked-private)).
 - A change that creates or names a `Guidance` or `Vocabulary` node, a `guidance_scope` edge, or an
   id the replica does not know becomes a proposal even under `apply`. On `keeper-cli serve` it is
   refused.
@@ -640,6 +646,64 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - The browser door (`web`) takes the MCP door's caps under its own switch `wire.web`, and draws no
   agent panel (see The browser door above).
 
+## Notes marked private
+
+A note is marked with the tag `private`, or one below it (`private/client`): in its properties, in its
+text, or on its node on the map. The rule is the contract's (`syncular/private.vectors.json`). A
+program on the socket and the person's own command line cannot be told apart, so both are answered the
+same, and so is `keeper-cli --state`, which runs in its own process. keeper's window shows everything.
+
+- **What goes with a mark.** The file and its node, whichever has it; a node that was merged with
+  one; all that lies in a folder or a collection that has it; a recording whole, its sound and its
+  transcript; and every older version of the file. An older version that had the mark itself stays
+  out also when the file has lost it (judged under every taggable filename its content held across
+  moves and mode changes), and `notes.history` omits revisions whose bytes are private, unreadable,
+  or invalid UTF-8.
+- **A list, a search, a walk or a count is without them**, and says nothing of it. The words a model
+  wrote about a folder are left out while something private lies in it, for they were made of its
+  members' words.
+- **Asked for one by its path, entry, node, or historical revision** (including either side of a
+  cross-entry `files.compare`), keeper answers `REFUSED` (`private`) with one sentence, and neither
+  a title nor a size or a date.
+- **A file keeper has not read yet counts as private**, for it cannot tell. It reads names that end
+  in `md`, `markdown`, `txt`, `org`, `rst`, `html` or `htm` under the shared text rule, recording
+  metadata documents (`manifest.json`, `recording.json`, inspecting `tags`/`tag` up to depth 4 and
+  the text rule), and saved panels (`*.panel.json`, inspecting top-level `tags` only up to 2 MiB;
+  unparseable or oversized JSON documents count as private). Each content id stores separate
+  verdicts per filename role in `private.db` in the data directory, which holds no text and no
+  name. Of any other file its node and its folders decide. What is on this device is read from
+  there; a folder that is listed, a file or a version that is asked for has a few more brought from
+  the server. `files.ls` says in `unread` how many files of the folder it does not list for that,
+  never which.
+- **A change that touches a private note** (writing, moving, merging, untagging, deleting, restoring
+  a private historical revision, creating a note inside a private vault role folder or destination
+  folder or from a private explicit or default template, or moving a folder it lies in) is a
+  proposal for the person in every write mode, and `REFUSED` (`private`) where the operation has no
+  such form. Of such a request only what became of it is told.
+- `graph.query` reads a graph whole and cannot leave anything out: through the socket it is `REFUSED`
+  (`reads_private`), and with `--state` it runs where nothing is left out. `graph.cypher` answers.
+- `keeper_context` answers from a snapshot that is written without these notes.
+
+Every operation, `kce.*` endpoint and MCP tool says what it does about them (`private`:
+`carries_none`, `leaves_out`, `proposes`, `refuses` or `not_reached`); one that says nothing is
+refused at runtime before execution, and `keeper-daemon`'s `tests_private` and `keeper-cli`'s MCP
+guard test fail for it.
+
+In embedded mode (where keeper's window holds the domain replicas), `notes.vaults`, `notes.list`,
+`notes.query`, `notes.tags`, `notes.search`, `notes.read`, `notes.history`, `notes.create`,
+`notes.rename` and `notes.trash` enforce every property, text, folder and graph-node mark before
+computing rows, counts, tag lists or writes. In daemon mode (`keeperd` proxying `notes.*` to the
+window, which holds no domain replica), the window omits notes private by properties, text or
+invalid/unreadable bytes before counting and checks its configured `default_template`; `keeperd`
+resolves each synced drive vault's `notes` role subfolder to block reads, history, creates (at the
+vault root, `dest`, or named `template`), renames and trashes that touch a private graph node or
+drive folder and adjusts `notes.list`/`notes.query` `total` for rows stripped from the page, while
+`notes.vaults` counts, off-page totals and node-only tags in `notes.tags` still reflect the
+window's index until the notes index carries those marks.
+
+Not covered: what somebody wrote into a conversation or a room is that person's message, whatever it
+quotes; and a program that can read the person's files on the disk needs no keeper for it.
+
 ## Agent sessions and notes, by name (story 123.8)
 
 keeper's app serves two more modules on the socket, through one adapter beside a frozen
@@ -667,9 +731,8 @@ keeper's app serves two more modules on the socket, through one adapter beside a
 - `notes.search` and `notes.read` reach only a notes vault you ticked in Settings (`wire.vaults`)
   that this device holds. A folder's own files, its `_drive.toml` included, never decide it; any
   other vault answers `NOT_FOUND` with the bytes of an unknown domain. A search is the notes view's
-  own scan and stops at 200 hits; `notes.read` pages a body by 16 KiB. Both serve every note in
-  the vault's index, including the private notes the notes view hides while `notes.include_private`
-  is off. Anyone who can push to a ticked vault's sync remote can change what a program reads from
+  own scan and stops at 200 hits; `notes.read` pages a body by 16 KiB. Neither serves a
+  [note marked private](#notes-marked-private). Anyone who can push to a ticked vault's sync remote can change what a program reads from
   it.
 
 ## More of the Agents window (socket rung B)
@@ -711,11 +774,12 @@ holds; an unticked or unknown vault answers `NOT_FOUND`.
 
 - Reads: `notes.vaults` (the vaults ticked for the socket in Settings that this device holds, with
   name and note count), `notes.list` (the view's plain list: pinned first, then latest; archived,
-  conflict copies and private notes left out unless `include_private`; pages of at most 500,
+  conflict copies and private notes left out; pages of at most 500,
   default 60, `offset`/`next`), `notes.query` (the view's query language, e.g.
-  `tag:project is:pinned`; private notes only with `include_private`), `notes.history` (a note's
+  `tag:project is:pinned`), `notes.history` (a note's
   revisions from commit trailers, newest first, at most 200) and `notes.tags` (tag paths with
-  counts). None writes, marks a note read, or rebuilds an index.
+  counts). None writes, marks a note read, or rebuilds an index. `include_private: true` is keeper's
+  window's alone: from the socket it is `INVALID_ARGUMENT` (omitted or `false` is accepted).
 - Writes: `notes.create` (title, body ≤ 256 KiB, folder `dest`, `template`, tags), `notes.trash`
   (to the vault's own trash, recoverable in keeper) and `notes.rename` (retitles the file in the
   same folder). Under the socket's write mode (`wire.writes`): refused under `refuse`; under
@@ -914,7 +978,8 @@ it asks for the text itself ([D-98](decisions.md)):
   Every program reaching that node's socket gets this text, not one workflow alone; everything else in the group's domain, and every
   other host or door, stays refused. The logs of your devices are not found, as everywhere.
 - `outside_content` is true for what came from outside: a file in `inbox` that is not a note you wrote in keeper yourself, one in the
-  other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted. Then
+  other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted; and a
+  saved panel (`Trip.panel.json`, `Trip.panel.md` and their copies) in any folder, for you saved it and an agent wrote what is in it. Then
   `read_as` says so in words. What cannot be judged on this device counts as such.
 - It sends nothing, proposes nothing and is the same in every write mode. `keeper-cli files text` does it on the command line.
 - Through the MCP door a `concise` page holds 7,000 bytes. Where a page of yours is longer, `next_cursor` gives the rest of it first,
@@ -1048,6 +1113,20 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
   approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
   device share one rate: one looping agent can hold the others back for a minute.
+  An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
+  `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
+  person typed and has not sent. It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
+  again (`a2ui.surface_restore`), and the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
+  `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
+  and retries until both succeed) are the person's alone, in keeper's window: to every door they are unknown operations.
+  A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
+  (`a2uiKeptTtlMs`), for the person alone.
+  A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.
+  When the person restores an earlier state in the place of your panel, here or on another of their devices, your token stays good, but `a2ui.state_patch`,
+  `a2ui.surface_upsert` and `a2ui.surface_delete` of it answer `CONFLICT` (`a2ui_restored_since`, not retryable) until you have
+  polled `a2ui.action_poll` up to the event `surface_restored`, or to the end of the log. Read the panel then and go on from what it
+  shows; after a restart of keeper you may have to poll once more
+  ([D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md)).
   Callers that relay the socket across hosts or drive keeper's UI are outside the boundary and are
   listed under Not defended below.
 

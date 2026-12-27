@@ -34,6 +34,8 @@ import { mayBeRead } from "./readers";
 
 /** A session as its drive holds it. */
 export interface SessionHere extends SessionLinks {
+  /** The server holding this session's drive, when known. */
+  server?: string;
   /** The drive's name in its domain: the root its `people` are written from. */
   drive: string;
   /** Its folder's name: `2026-08-10-keeper`. */
@@ -355,10 +357,11 @@ async function sessionOf(one: Candidate, inZone: Zones): Promise<SessionHere | n
   const readme = folder?.entries.find(({ node }) => node?.id === one.node);
   const place = sessionIn(folder?.path ?? "");
   if (!folder || readme?.name !== RECORD || place === null) return null;
-  const { domain } = one.target;
+  const { server, domain } = one.target;
   const { zone, active, name } = place;
   if (!(await inZone(domain, folder.drive, zone))) return null;
   return {
+    server,
     domain,
     node: one.node,
     // A README with no title of its own is called after its file.

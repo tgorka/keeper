@@ -5,7 +5,6 @@
  * iframe, no request), PDF in the document viewer, TOML as text; a row with no file, a failed read
  * with Retry and a body that is not text; the breadcrumb from the root to the row; Esc and Back.
  */
-
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +18,6 @@ import {
   MEDIA_VIEWER_TESTID,
 } from "@/components/viewers/media-viewer";
 import { HTML_PANE_TESTID } from "@/components/viewers/raw-rendered-view";
-import { editCounts } from "@/lib/close-edits";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
 import {
@@ -34,6 +32,9 @@ import {
 } from "@/lib/ipc/client";
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import { MayChange } from "@/lib/viewers/may-change";
 import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
@@ -160,6 +161,24 @@ const crumbs = () =>
 let fetchSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  accountStore.getState().setSubscribedVm({
+    ...NO_ACCOUNT,
+    configured: false,
+    state: "none",
+    revision: 1,
+  });
+  hqHolderStore.getState().setHolder({
+    kind: "person",
+    server: RIVER_DOMAIN.server,
+    actorId: "me",
+    clientId: "c1",
+  });
   fakeClient();
   vi.mocked(connectionKeep).mockReset().mockResolvedValue(null);
   vi.mocked(connectionOrigin).mockReset().mockResolvedValue(null);
@@ -178,6 +197,13 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   resetCoreClientForTest();
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
 });
 
 describe("which viewer (E02-REQ-33)", () => {
@@ -455,7 +481,9 @@ describe("which viewer (E02-REQ-33)", () => {
       view?.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
     });
     await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledTimes(1));
-    expect(editCounts().files).toBe(1);
+    // keeper hears of the text (`kept-texts.ts`): it keeps it when the system ends it.
+    const [kept] = leafDraftsStore.getState().listDrafts();
+    expect(kept.draft).toBe(`# unsaved\n${kept.baseText}`);
     // The person closes the window: the page asks, and the window is still there.
     const asked = vi.mocked(journeyHoldClose).mock.lastCall?.[0];
     act(() => asked?.());
@@ -466,7 +494,6 @@ describe("which viewer (E02-REQ-33)", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     // Nothing is held for a page that has nothing to lose, or is gone.
     unmount();
-    expect(editCounts().files).toBe(0);
     expect(vi.mocked(journeyHoldClose).mock.lastCall).toEqual([null]);
     vi.unstubAllGlobals();
   });

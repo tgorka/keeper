@@ -68,6 +68,7 @@ pub struct Notices {
     connection: watch::Sender<Connection>,
     well: watch::Sender<()>,
     revision: watch::Sender<u64>,
+    drives_revision: watch::Sender<u64>,
 }
 
 impl Default for Notices {
@@ -77,6 +78,7 @@ impl Default for Notices {
             connection: watch::Sender::default(),
             well: watch::Sender::new(()),
             revision: watch::Sender::new(0),
+            drives_revision: watch::Sender::new(0),
         }
     }
 }
@@ -134,6 +136,25 @@ impl Notices {
         *self.revision.borrow()
     }
 
+    /// The drives/visibility revision last announced by [`Notices::drives_moved`].
+    #[must_use]
+    pub fn drives_revision(&self) -> u64 {
+        *self.drives_revision.borrow()
+    }
+
+    /// Drive bindings, held domains, or file visibility changed: raise the
+    /// distinct drives revision FIRST, then raise the page revision so every
+    /// long-polling `companion.next` waiter wakes with the new drives revision.
+    pub fn drives_moved(&self) -> u64 {
+        let mut next = 0;
+        self.drives_revision.send_modify(|revision| {
+            *revision = revision.saturating_add(1);
+            next = *revision;
+        });
+        let _ = self.moved();
+        next
+    }
+
     /// Wait until the revision passes `seen`, and answer it: at once when it
     /// already has, or when `seen` is from before this process.
     pub async fn passes(&self, seen: u64) -> u64 {
@@ -158,5 +179,47 @@ impl Subscriber {
             // The module's state is gone, and the run with it.
             Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::Notices;
+
+    #[tokio::test]
+    async fn drives_moved_advances_drives_revision_before_waking_page_waiters() {
+        let notices = Arc::new(Notices::default());
+        assert_eq!(notices.revision(), 0);
+        assert_eq!(notices.drives_revision(), 0);
+
+        assert_eq!(notices.moved(), 1);
+        assert_eq!(notices.revision(), 1);
+        assert_eq!(notices.drives_revision(), 0);
+
+        let waiting = Arc::clone(&notices);
+        let waiter = tokio::spawn(async move {
+            let revision = waiting.passes(1).await;
+            (revision, waiting.drives_revision())
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            notices.revision.receiver_count(),
+            1,
+            "page waiter must subscribe before drives_moved"
+        );
+        assert!(
+            !waiter.is_finished(),
+            "page waiter must remain parked before drives_moved"
+        );
+
+        assert_eq!(notices.drives_moved(), 1);
+        let (woke_revision, observed_drives_revision) = waiter.await.expect("waiter join");
+        assert_eq!(woke_revision, 2);
+        assert_eq!(observed_drives_revision, 1);
+        assert_eq!(notices.revision(), 2);
+        assert_eq!(notices.drives_revision(), 1);
     }
 }

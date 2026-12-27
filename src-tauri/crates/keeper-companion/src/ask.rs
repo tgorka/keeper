@@ -64,7 +64,20 @@ impl Companion {
     /// read is remembered by nobody.
     pub async fn probe(&self) -> Result<ServerFacts, Fault> {
         let facts = self.ask(|server| server.probe()).await?;
-        *lock(&self.facts) = (facts.protocol == PROTOCOL).then(|| facts.clone());
+        let next = (facts.protocol == PROTOCOL).then(|| facts.clone());
+        let switched = {
+            let mut slot = lock(self.facts.as_ref());
+            let switched = match (&*slot, &next) {
+                (Some(prev), Some(curr)) => prev.environment_id != curr.environment_id,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            *slot = next;
+            switched
+        };
+        if switched {
+            self.bump_connection_generation();
+        }
         Ok(facts)
     }
 
@@ -77,6 +90,9 @@ impl Companion {
             CompanionError::ThreadNotFound => Fault::UnknownThread,
             CompanionError::LinkNotPaired => Fault::LinkNotPaired,
             CompanionError::PeerUnreachable => Fault::PeerUnreachable,
+            CompanionError::LinkExpired => Fault::LinkExpired,
+            CompanionError::LinkRefused => Fault::LinkRefused,
+            CompanionError::LinkTooOld => Fault::LinkTooOld,
             other => Fault::Unavailable(reason_of(&other)),
         }
     }

@@ -5,11 +5,14 @@
  * `recordings`, Settings on `settings`), else a stone of its own (Messages, Notifications, Sync…).
  * A feature is *data*: it publishes a {@link PlaceVm} and the map draws it. Nothing here holds a
  * component, a store or a shell command, so the journey chunk bundles no feature's code and a new
- * feature adds a feed (`src/lib/places/feeds.tsx`), never an edit to the map.
+ * feature adds a feed (`src/lib/places/feeds.tsx`), never an edit to the map. A face that no data can
+ * say names what *loads* its component ({@link PlaceFace.draw}, D-122): the stone asks for it once the
+ * person stands there, and the map still knows none of it.
  *
  * What a person pins keeps its flag on the bank wherever they walk. A pin is a shortcut: it opens
  * nothing by itself, and taking it down leaves what it leads to alone.
  */
+import type { ComponentType } from "react";
 import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────
@@ -169,6 +172,8 @@ export type PlaceTarget =
   | { to: "search"; id: string }
   /** Keeper's own viewer over the map, which stays as it is under it. */
   | { to: "open"; what: Opened }
+  /** Off this stone to the map under it, as Escape leads. */
+  | { to: "under" }
   /** Somewhere the map does not draw: a chat, a settings section, another window. */
   | { to: "elsewhere"; run(): void };
 
@@ -205,6 +210,8 @@ export interface PlaceReading {
   act?: PlaceAct;
   /** Opens the stone on its fresh rows alone. */
   onlyFresh?: boolean;
+  /** What a press anywhere on the flag does instead of leading to its stone; its menu still leads there. */
+  press?(): void;
   /** What is so now is not known: `yet` while nobody answered, `now` where nobody can. A sum of it is not quiet. */
   unknown?: "yet" | "now";
 }
@@ -306,8 +313,60 @@ export interface PlaceLink {
   target: PlaceTarget;
 }
 
+/** Which conversation stood on a drawn face. */
+export interface ThreadAt {
+  environmentId: string | null;
+  threadId: string;
+}
+
+/** What a drawn face is given by the stone it is drawn on. */
+export interface DrawnFaceProps {
+  /** The place's own title, which may change while the person stands there. */
+  title: string;
+  links: readonly PlaceLink[];
+  /** A quiet note about what could not be checked, shown even when there are no links. */
+  note?: string | null;
+  /** Draws a link's icon as the map does. Given, for a face that imports it splits the map's first load. */
+  Glyph: ComponentType<{ icon: PlaceIcon; className?: string }>;
+  onTarget(target: PlaceTarget): void;
+  /** What stood there when the person left it, as a step back or the end of an answer brings them again. */
+  kept: ThreadAt | null;
+  /** What stands there now, `null` for one that is no conversation yet: kept with the visit, in memory alone. */
+  onKept(at: ThreadAt | null): void;
+}
+
+/** What a lazy stone body is given by the ordinary `Stone` it stands inside. */
+export interface PlaceBodyProps {
+  /** Identifies what the body renders (for example, a Settings category id). */
+  bodyKey?: string;
+}
+
+/** Restores a row's focus and scroll offset when returning from a stone sub-view (`crumb`). */
+export interface PlaceReturn {
+  readonly row: string;
+  readonly top: number;
+  /** Outer `.place-stone-body` scroll offset to restore alongside the row list's `top`. */
+  readonly bodyTop?: number;
+  /** Monotonic counter so each return applies once. */
+  readonly seq: number;
+}
+
 /** What the stone says and does when the person stands on it. */
 export interface PlaceFace {
+  /**
+   * Loads what is drawn in place of all below but `links` (D-122), on a wider rock where there is room for
+   * one. Such a stone has no pin, the map's own conversation gives way to it, and it is in no kept history.
+   */
+  draw?(): Promise<ComponentType<DrawnFaceProps>>;
+  /**
+   * Loads an inline body inside the ordinary `Stone` (keeping constant stone width, Pin, Ask beside,
+   * and visit history — unlike `draw`, which stays reserved for D-122 conversations).
+   */
+  body?(): Promise<ComponentType<PlaceBodyProps>>;
+  /** Identifies what `body` renders without replacing the loader reference. */
+  bodyKey?: string;
+  /** Sub-view title shown as `<Place> › <crumb>` in the stone's header while drilled in. */
+  crumb?: string;
   /** One sentence under the title, or nothing. */
   lead?: string | null;
   fields?: PlaceField[];
@@ -317,8 +376,17 @@ export interface PlaceFace {
   acts: PlaceAct[];
   /** While something is asked in place: Escape takes the question back before it leaves the stone. */
   cancel?: () => void;
+  /** Label for the `cancel` button (defaults to `"Done"` when `done` is true, else `"Cancel"`). */
+  cancelLabel?: string;
   /** Nothing is taken back by `cancel`: what was changed counts already, and its button says `Done`. */
   done?: boolean;
+  /** Restores a row's focus and scroll position after returning from a `crumb` sub-view. */
+  returnTo?: PlaceReturn | null;
+  /**
+   * Called when the ordinary `Stone` unmounts (leaving this place for another stone, folder, or
+   * flag — never while a room opens over the River and keeps this stone mounted underneath).
+   */
+  onLeave?(): void;
   /** How loud it is now, 0 to 1, beside the running clock; absent when nobody can say. */
   level?: number | null;
   rows: PlaceRow[];

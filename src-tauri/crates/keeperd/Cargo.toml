@@ -20,8 +20,25 @@ workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-daemon = { path = "../keeper-daemon" }
 keeper-wire-api = { path = "../keeper-wire-api" }
+# SQLCipher in place of plain SQLite, and how this device's data stands (D-118).
+keeper-keyed = { path = "../keeper-keyed" }
+# Pre-unlock read-only inspection of envelope and latch (D-118, vault format 48).
+keeper-paths = { path = "../keeper-paths" }
+keeper-ports = { path = "../keeper-ports" }
+keeper-sealed = { path = "../keeper-sealed" }
+keeper-vault = { path = "../keeper-vault" }
 dirs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
+
+# `keeperd --keep-key` (D-118, AD-12): the keeper of the key, and the socket it
+# listens on. Linux alone.
+[target.'cfg(target_os = "linux")'.dependencies]
+keeper-key = { path = "../keeper-key" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+keeper-wire = { path = "../keeper-wire" }
+rustix = { workspace = true }
+serde_json = { workspace = true }
+zeroize = "1.8"
 
 [dependencies]
 tracing = { workspace = true }
@@ -34,6 +51,8 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+# Parse production store path expressions in the store inventory test.
+syn = { version = "2", features = ["full", "visit"] }
 keeper-wire-api = { path = "../keeper-wire-api" }
 rusqlite = { workspace = true }
 # `examples/companion_e2e`: the companion on a real T3 Code server
@@ -53,6 +72,18 @@ keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-matrix = { path = "../keeper-matrix" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
+# `tests/closed_stores.rs`: every store by its own code on protected data, and the
+# image a server sends, over syncular's own messages (both in the lock already).
+keeper-a2ui = { path = "../keeper-a2ui" }
+keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+keeper-files = { path = "../keeper-files" }
+keeper-graph = { path = "../keeper-graph" }
+keeper-graph-api = { path = "../keeper-graph-api" }
+keeper-notes = { path = "../keeper-notes" }
+keeper-search = { path = "../keeper-search" }
+keeper-testkit = { path = "../keeper-testkit" }
+syncular-client = { workspace = true }
+ssp2 = { package = "syncular-ssp2", version = "=0.97.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
 # `examples/messages_e2e` (`scripts/messages-e2e.sh`): an account as a client left it
 # that kept keeper's store and never asked for a bridge's state.
@@ -61,3 +92,8 @@ matrix-sdk = { workspace = true }
 keeper-logfile = { path = "../keeper-logfile" }
 # epic-daemon-pure-client S5: the real-server run's host, parsed before a token is sent.
 url = { workspace = true }
+
+# `tests/shell_e2e/stop.rs` and `tests/unlock_e2e.rs` (private D-Bus systemd1/login1 mock).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = "0.13"
+zbus = { workspace = true }

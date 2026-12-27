@@ -1,6 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { editCounts } from "@/lib/close-edits";
 
 // Mock the typed IPC client so the surface never touches Tauri.
 vi.mock("@/lib/ipc/client", () => ({
@@ -21,6 +20,7 @@ import {
   NOTE_STUB_TAKE_THEIRS,
   RecordingNoteStub,
 } from "@/components/recording/recording-note-stub";
+import { writeAllNow } from "@/lib/draft-writes";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
 import {
   recordingNoteStub,
@@ -28,6 +28,7 @@ import {
   recordingNoteStubSave,
 } from "@/lib/ipc/client";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 
 const mockResolve = vi.mocked(recordingNoteStub);
 const mockSave = vi.mocked(recordingNoteStubSave);
@@ -419,7 +420,6 @@ describe("RecordingNoteStub", () => {
     const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
 
     fireEvent.change(field, { target: { value: `${BODY}Ship date moved.` } });
-    expect(editCounts().kinds).toContain("note");
     fireEvent.blur(field);
 
     await waitFor(() =>
@@ -559,5 +559,166 @@ describe("RecordingNoteStub", () => {
         "Kept in your notes as recordings/2026-08-08-quarterly-review.md",
       ),
     );
+  });
+
+  it("rescues exact failed version on blur failure, settles on success, and flushes on writeAllNow (Blocker 7)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    mockSave.mockRejectedValueOnce({ code: "io", message: "disk full" });
+    const { unmount } = render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    fireEvent.change(field, { target: { value: `${BODY}Meeting action items.` } });
+    fireEvent.blur(field);
+    await waitFor(() =>
+      expect(screen.getByTestId(NOTE_STUB_FAULT_TESTID)).toHaveTextContent("disk full"),
+    );
+    // Rescued immediately to Rust recovery storage on blur failure!
+    expect(untold()).toMatchObject([
+      { turn: 3, texts: [expect.objectContaining({ text: `${BODY}Meeting action items.` })] },
+    ]);
+    const rescuedId = untold()[0].texts[0].id;
+
+    // Quit and lock flushes are rescue-only: never write unfinished notes into the recording file (Q2=A, E01-REQ-23).
+    mockSave.mockClear();
+    await act(async () => {
+      await writeAllNow("lock");
+      await writeAllNow("quit");
+    });
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [expect.objectContaining({ id: rescuedId, text: `${BODY}Meeting action items.` })],
+      },
+    ]);
+
+    // Explicit blur save retries writing to disk and settles the rescued copy on success!
+    mockSave.mockResolvedValueOnce(undefined);
+    fireEvent.blur(field);
+    await waitFor(() =>
+      expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: rescuedId }] }]),
+    );
+
+    // Type new words and unmount in the same turn: immediately persisted to Rust recovery storage!
+    fireEvent.change(field, { target: { value: `${BODY}Typed before unmount.` } });
+    unmount();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [expect.objectContaining({ text: `${BODY}Typed before unmount.` })],
+      },
+    ]);
+    const unmountedId = untold()[0].texts[0].id;
+
+    // Reopen over a changed note on disk and choose "Take the changed note" -> settles rescued draft!
+    mockResolve.mockResolvedValueOnce(stub({ contents: `${FRONT}${BODY}Changed outside.` }));
+    render(<RecordingNoteStub folder={FOLDER} />);
+    const takeTheirs = await screen.findByRole("button", { name: "Take the changed note" });
+    fireEvent.click(takeTheirs);
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [],
+        ended: expect.arrayContaining([expect.objectContaining({ id: unmountedId })]),
+      },
+    ]);
+  });
+
+  it("rescues dirty recording note synchronously on writeAllNow before a hung save resolves (B4)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    mockSave.mockReturnValueOnce(new Promise(() => {}));
+    render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    fireEvent.change(field, { target: { value: `${BODY}Hung shutdown note.` } });
+    // Invoke writeAllNow WITHOUT awaiting: the hung save must NOT delay synchronous rescue!
+    void writeAllNow();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [expect.objectContaining({ text: `${BODY}Hung shutdown note.` })],
+      },
+    ]);
+  });
+
+  it("aborts slow Escape dismissal when v2 arrives and preserves v2 on unmount (B7a)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let finishSave = () => {};
+    let finishDismiss = (_deleted: boolean) => {};
+    mockSave.mockImplementationOnce(() => new Promise<void>((done) => (finishSave = done)));
+    mockDismiss.mockImplementationOnce(
+      () => new Promise<boolean>((done) => (finishDismiss = done)),
+    );
+
+    const { unmount } = render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    // Type v1 -> press Escape -> save is in flight.
+    fireEvent.change(field, { target: { value: `${BODY}v1` } });
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(field).toHaveAttribute("readonly");
+
+    // Concurrent edit v2 arrives while save is still in flight.
+    fireEvent.change(field, { target: { value: `${BODY}v2` } });
+    await act(async () => {
+      finishSave();
+      await Promise.resolve();
+    });
+
+    // Dismissal MUST abort (never calling recordingNoteStubDismiss), keeping v2 visible and rescued!
+    expect(mockDismiss).not.toHaveBeenCalled();
+    expect(screen.getByTestId(NOTE_STUB_BODY_TESTID)).toHaveValue(`${BODY}v2`);
+    expect(untold()).toMatchObject([
+      { turn: 3, texts: [expect.objectContaining({ text: `${BODY}v2` })] },
+    ]);
+
+    // Also test v2 arriving specifically while recordingNoteStubDismiss itself is in flight.
+    mockSave.mockResolvedValueOnce(undefined);
+    fireEvent.keyDown(screen.getByTestId(NOTE_STUB_BODY_TESTID), { key: "Escape" });
+    await waitFor(() => expect(mockDismiss).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByTestId(NOTE_STUB_BODY_TESTID), { target: { value: `${BODY}v3` } });
+    await act(async () => {
+      finishDismiss(false);
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId(NOTE_STUB_KEPT_TESTID)).toBeNull();
+    expect(screen.getByTestId(NOTE_STUB_BODY_TESTID)).toHaveValue(`${BODY}v3`);
+
+    unmount();
+    expect(untold()).toMatchObject([
+      { turn: 3, texts: [expect.objectContaining({ text: `${BODY}v3` })] },
+    ]);
+  });
+
+  it("commits v2 typed during an in-flight blur save followed by another blur (B7a)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let finishFirstSave = () => {};
+    mockSave
+      .mockImplementationOnce(() => new Promise<void>((done) => (finishFirstSave = done)))
+      .mockResolvedValueOnce(undefined);
+
+    render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    fireEvent.change(field, { target: { value: `${BODY}v1` } });
+    fireEvent.blur(field);
+    expect(mockSave).toHaveBeenCalledTimes(1);
+
+    // While v1 save is in flight, type v2 and blur again.
+    fireEvent.change(field, { target: { value: `${BODY}v2` } });
+    fireEvent.blur(field);
+    expect(mockSave).toHaveBeenCalledTimes(1);
+
+    // Once v1 save lands, the queued blur MUST automatically save v2!
+    await act(async () => {
+      finishFirstSave();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mockSave).toHaveBeenCalledTimes(2));
+    expect(mockSave.mock.calls[1]).toEqual([FOLDER, `${FRONT}${BODY}v2`]);
   });
 });

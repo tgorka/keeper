@@ -20,8 +20,10 @@ use std::task::{Context, Poll};
 
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Change, Clock, CompanionError, CompanionServer, Consent,
-    ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, Organize,
-    Page, ProjectRecord, Refusal, RunPhase, SecretError, Secrets, ServerFacts, SessionFile,
+    ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, LinkState,
+    LinkedThreads, ListAccess, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts,
+    NeighbourFileRequest, NeighbourNoteRequest, Organize, Page, ProjectRecord, Refusal,
+    ResolvedNeighbourNode, RunPhase, SecretError, Secrets, ServerFacts, ServerLink, SessionFile,
     Snapshot, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta,
     ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
     WindowPlace, WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot,
@@ -70,12 +72,20 @@ pub struct Script {
     pub transcripts_loop: bool,
     /// Per-environment errors for `WindowTarget::LinkedThread` and `LinkedWorkflow` (C2-REQ-08, C5-REQ-11).
     pub linked_errors: BTreeMap<String, CompanionError>,
+    /// The machines linked in this server (AA/AD-11), by environment id.
+    pub machines: BTreeMap<String, FakeMachine>,
+    /// Whether keeper holds the credential that lists them.
+    pub list: ListAccess,
+    /// What `links` answers instead of [`Script::machines`].
+    pub links_error: Option<CompanionError>,
     /// What `speech_status` answers (CV/AD-14).
     pub speech_status: Result<SpeechStatus, SpeechFault>,
     /// What `transcribe_local` answers (CV/AD-14).
     pub speech_result: Result<String, SpeechFault>,
     /// Local workflows snapshot for `watch_workflows` (C5-REQ-10, C5-REQ-11, C5-REQ-12).
     pub workflows: WorkflowsSnapshot,
+    /// Per-thread neighbour facts for `neighbour_facts` (Story 3.3), keyed by thread id.
+    pub neighbour_facts: BTreeMap<String, NeighbourFacts>,
     /// When set, every call answers this error.
     pub error: Option<CompanionError>,
 }
@@ -101,6 +111,9 @@ impl Default for Script {
             thread_snapshots: BTreeMap::new(),
             transcripts_loop: false,
             linked_errors: BTreeMap::new(),
+            machines: BTreeMap::new(),
+            list: ListAccess::None,
+            links_error: None,
             speech_status: Ok(SpeechStatus {
                 supported: true,
                 unsupported_reason: None,
@@ -115,6 +128,7 @@ impl Default for Script {
                 environment_id: ENVIRONMENT.to_owned(),
                 ..WorkflowsSnapshot::default()
             },
+            neighbour_facts: BTreeMap::new(),
             error: None,
         }
     }
@@ -129,6 +143,38 @@ impl Script {
                 expires_at_ms: HOLDS_UNTIL_MS,
             },
             ..Self::default()
+        }
+    }
+}
+
+/// A machine linked in the fake server.
+#[derive(Clone, Debug)]
+pub struct FakeMachine {
+    pub label: String,
+    /// What `links` says of it.
+    pub state: LinkState,
+    pub expires_at_ms: Option<u64>,
+    pub projects: Vec<ProjectRecord>,
+    /// Its conversations, subagents' among them.
+    pub threads: Vec<ThreadRecord>,
+    /// Whether its whole list is all there is.
+    pub complete: bool,
+    /// What `linked_threads` answers instead of its rows.
+    pub error: Option<CompanionError>,
+}
+
+impl FakeMachine {
+    /// One that answers, with `threads`.
+    #[must_use]
+    pub fn answering(label: &str, threads: Vec<ThreadRecord>) -> Self {
+        Self {
+            label: label.to_owned(),
+            state: LinkState::Answers,
+            expires_at_ms: Some(HOLDS_UNTIL_MS),
+            projects: Vec::new(),
+            threads,
+            complete: true,
+            error: None,
         }
     }
 }
@@ -171,6 +217,8 @@ pub enum Command {
     },
     Issue,
     Revoke,
+    IssueList,
+    RevokeList,
     WindowCode,
     WindowRevoke,
 }
@@ -197,11 +245,18 @@ struct WorkflowsFeed {
     ended_at: usize,
 }
 
+/// What was asked of the linked machines: the method, and for one machine's rows
+/// which it is, and whether only what goes on was asked for.
+pub type LinkedCall = (&'static str, Option<(String, bool)>);
+
 struct Inner {
     script: Mutex<Script>,
     calls: Mutex<Vec<&'static str>>,
+    linked: Mutex<Vec<LinkedCall>>,
+    neighbour_calls: Mutex<Vec<(String, String, String)>>,
     commands: Mutex<Vec<Command>>,
     failures: Mutex<HashMap<&'static str, VecDeque<CompanionError>>>,
+    linked_replies: Mutex<HashMap<String, VecDeque<Result<LinkedThreads, CompanionError>>>>,
     held: Mutex<HashMap<&'static str, watch::Sender<bool>>>,
     feed: Mutex<Feed>,
     /// Moves with every event sent, so an open stream wakes.
@@ -236,8 +291,11 @@ impl FakeCompanionServer {
             Arc::new(Inner {
                 script: Mutex::new(script),
                 calls: Mutex::default(),
+                linked: Mutex::default(),
+                neighbour_calls: Mutex::default(),
                 commands: Mutex::default(),
                 failures: Mutex::default(),
+                linked_replies: Mutex::default(),
                 held: Mutex::default(),
                 feed: Mutex::default(),
                 moved: watch::Sender::new(0),
@@ -267,6 +325,14 @@ impl FakeCompanionServer {
         lock(&self.0.calls).clone()
     }
 
+    /// What was asked of the linked machines, in order: `list_access`,
+    /// `other_machines`, `links` and `linked_threads`. They are no part of
+    /// [`FakeCompanionServer::calls`]: keeper asks for them beside all else.
+    #[must_use]
+    pub fn linked_calls(&self) -> Vec<LinkedCall> {
+        lock(&self.0.linked).clone()
+    }
+
     /// The commands received, in order, refused ones included.
     #[must_use]
     pub fn commands(&self) -> Vec<Command> {
@@ -292,6 +358,19 @@ impl FakeCompanionServer {
             .push_back(error);
     }
 
+    /// The next `linked_threads` call for `environment_id` returns `reply`
+    /// verbatim (even if the script changes while that call is held).
+    pub fn linked_reply_next(
+        &self,
+        environment_id: &str,
+        reply: Result<LinkedThreads, CompanionError>,
+    ) {
+        lock(&self.0.linked_replies)
+            .entry(environment_id.to_owned())
+            .or_default()
+            .push_back(reply);
+    }
+
     /// Calls of `method` wait until the [`Hold`] is released or dropped: how
     /// a test stands in the middle of one.
     pub fn hold(&self, method: &'static str) -> Hold {
@@ -305,6 +384,12 @@ impl FakeCompanionServer {
         while self.calls().iter().filter(|call| **call == method).count() < times {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Every `(expected_environment_id, thread_id, expected_project_id)` passed to `neighbour_facts`.
+    #[must_use]
+    pub fn neighbour_calls(&self) -> Vec<(String, String, String)> {
+        lock(&self.0.neighbour_calls).clone()
     }
 
     /// Apply `change` to the script's rows and send it to every open watch,
@@ -363,6 +448,15 @@ impl FakeCompanionServer {
         ok: impl FnOnce(&mut Script) -> Result<T, CompanionError> + Send + 'static,
     ) -> BoxFuture<'_, Result<T, CompanionError>> {
         lock(&self.0.calls).push(method);
+        self.quietly(method, ok)
+    }
+
+    /// [`FakeCompanionServer::answer`], recorded by its caller.
+    fn quietly<T: Send + 'static>(
+        &self,
+        method: &'static str,
+        ok: impl FnOnce(&mut Script) -> Result<T, CompanionError> + Send + 'static,
+    ) -> BoxFuture<'_, Result<T, CompanionError>> {
         let held = lock(&self.0.held).get(method).map(watch::Sender::subscribe);
         Box::pin(async move {
             if let Some(mut held) = held {
@@ -892,6 +986,7 @@ impl CompanionServer for FakeCompanionServer {
                 },
                 last_error: row.last_error.clone(),
                 pending: None,
+                waiting: Vec::new(),
                 items,
             }
         } else {
@@ -1180,6 +1275,115 @@ impl CompanionServer for FakeCompanionServer {
         })
     }
 
+    fn list_access(&self) -> BoxFuture<'_, Result<ListAccess, CompanionError>> {
+        lock(&self.0.linked).push(("list_access", None));
+        self.quietly("list_access", |script| Ok(script.list))
+    }
+
+    fn issue_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        self.command(Command::IssueList);
+        self.quietly("issue_list", |script| {
+            if !matches!(script.grant, GrantState::Valid { .. }) {
+                return Err(CompanionError::NotConnected);
+            }
+            script.list = ListAccess::Holds {
+                expires_at_ms: HOLDS_UNTIL_MS,
+            };
+            Ok(())
+        })
+    }
+
+    fn revoke_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        // Where none is held there is nothing to tell the server.
+        if lock(&self.0.script).list != ListAccess::None {
+            self.command(Command::RevokeList);
+        }
+        self.quietly("revoke_list", |script| {
+            script.list = ListAccess::None;
+            Ok(())
+        })
+    }
+
+    fn other_machines(&self) -> BoxFuture<'_, Result<u32, CompanionError>> {
+        lock(&self.0.linked).push(("other_machines", None));
+        self.quietly("other_machines", |script| {
+            Ok(u32::try_from(script.machines.len()).unwrap_or(u32::MAX))
+        })
+    }
+
+    fn links(&self) -> BoxFuture<'_, Result<Vec<ServerLink>, CompanionError>> {
+        lock(&self.0.linked).push(("links", None));
+        self.quietly("links", |script| {
+            reads(script)?;
+            if let Some(error) = &script.links_error {
+                return Err(error.clone());
+            }
+            let link = |(id, machine): (&String, &FakeMachine)| ServerLink {
+                environment_id: id.clone(),
+                label: machine.label.clone(),
+                state: machine.state,
+                expires_at_ms: machine.expires_at_ms,
+            };
+            Ok(script.machines.iter().map(link).collect())
+        })
+    }
+
+    fn linked_threads(
+        &self,
+        environment_id: &str,
+        live_only: bool,
+    ) -> BoxFuture<'_, Result<LinkedThreads, CompanionError>> {
+        let id = environment_id.to_owned();
+        let of = Some((id.clone(), live_only));
+        lock(&self.0.linked).push(("linked_threads", of));
+        // One machine is held by its own id, so another answers meanwhile.
+        let held = lock(&self.0.held).iter().find_map(|(name, held)| {
+            let mine = name.strip_prefix("linked_threads:") == Some(environment_id);
+            mine.then(|| held.subscribe())
+        });
+        let id_for_reply = id.clone();
+        let inner = Arc::clone(&self.0);
+        let answer = self.quietly("linked_threads", move |script| {
+            reads(script)?;
+            let machine = script
+                .machines
+                .get(&id)
+                .ok_or(CompanionError::LinkNotPaired)?;
+            if let Some(error) = &machine.error {
+                return Err(error.clone());
+            }
+            let wanted = |row: &&ThreadRecord| {
+                if live_only {
+                    row.active
+                } else {
+                    !row.settled && row.subagent_of.is_none()
+                }
+            };
+            Ok(LinkedThreads {
+                projects: if live_only {
+                    Vec::new()
+                } else {
+                    machine.projects.clone()
+                },
+                threads: machine.threads.iter().filter(wanted).cloned().collect(),
+                // What goes on is few: it is the whole list that is cut.
+                complete: live_only || machine.complete,
+            })
+        });
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !held).await;
+            }
+            if let Some(reply) = lock(&inner.linked_replies)
+                .get_mut(&id_for_reply)
+                .and_then(VecDeque::pop_front)
+            {
+                return reply;
+            }
+            answer.await
+        })
+    }
+
     fn window_place(
         &self,
         target: WindowTarget,
@@ -1318,6 +1522,59 @@ impl CompanionServer for FakeCompanionServer {
             }
         })
     }
+
+    fn neighbour_facts(
+        &self,
+        expected_environment_id: &str,
+        thread_id: &str,
+        expected_project_id: &str,
+        _deadline: std::time::Duration,
+        still_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
+        let env = expected_environment_id.to_owned();
+        let tid = thread_id.to_owned();
+        let pid = expected_project_id.to_owned();
+        lock(&self.0.neighbour_calls).push((env.clone(), tid.clone(), pid.clone()));
+        self.answer("neighbour_facts", move |script| {
+            let actual_env = script
+                .facts
+                .as_ref()
+                .map_err(Clone::clone)?
+                .environment_id
+                .as_str();
+            if actual_env != env {
+                return Err(CompanionError::Protocol);
+            }
+            if !still_eligible() {
+                return Err(CompanionError::ThreadNotFound);
+            }
+            if let Some(row) = script
+                .threads
+                .iter()
+                .chain(script.older_settled.iter())
+                .chain(script.archived.iter())
+                .find(|row| row.id == tid)
+            {
+                if row.project_id != pid {
+                    return Err(CompanionError::Protocol);
+                }
+            }
+            script
+                .neighbour_facts
+                .get(&tid)
+                .cloned()
+                .ok_or(CompanionError::ThreadNotFound)
+        })
+    }
+}
+
+/// The list's credential, as a call that needs it is answered.
+fn reads(script: &Script) -> Result<(), CompanionError> {
+    match script.list {
+        ListAccess::Holds { .. } => Ok(()),
+        ListAccess::Revoked => Err(CompanionError::Revoked),
+        ListAccess::None => Err(CompanionError::NotConnected),
+    }
 }
 
 fn offset(cursor: Option<&Cursor>) -> Result<usize, CompanionError> {
@@ -1373,6 +1630,10 @@ impl FakeClock {
 
     pub fn set(&self, now_ms: u64) {
         self.0.store(now_ms, Ordering::SeqCst);
+    }
+
+    pub fn advance(&self, by_ms: u64) {
+        self.0.fetch_add(by_ms, Ordering::SeqCst);
     }
 }
 
@@ -1522,6 +1783,8 @@ impl History for MemoryHistory {
     }
 }
 
+type ResolveGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
 /// The drives a test says this device holds, and the folders of them it says
 /// this device keeps: none until [`FixedDrives::keep`].
 #[derive(Default)]
@@ -1530,12 +1793,76 @@ pub struct FixedDrives {
     kept: Mutex<Vec<(String, String)>>,
     unread: AtomicBool,
     opening: AtomicBool,
+    neighbour_files: Mutex<HashMap<NeighbourFileRequest, ResolvedNeighbourNode>>,
+    neighbour_notes: Mutex<HashMap<NeighbourNoteRequest, ResolvedNeighbourNode>>,
+    neighbours_partial: AtomicBool,
+    neighbours_stamp: Mutex<String>,
+    binding_rev: std::sync::atomic::AtomicU64,
+    resolve_gate: Mutex<Option<ResolveGate>>,
+    resolve_entered: Mutex<Option<Arc<Notify>>>,
+    stamp_gate: Mutex<Option<ResolveGate>>,
+    stamp_entered: Mutex<Option<Arc<Notify>>>,
 }
 
 impl FixedDrives {
     /// From now on this device holds `drives`.
     pub fn set(&self, drives: Vec<DriveFacts>) {
         *lock(&self.drives) = drives;
+    }
+
+    /// Block `resolve_neighbours` until the returned closure is invoked (for
+    /// testing concurrent invalidation / cancellation during blocking drive work).
+    pub fn hold_resolve_neighbours(&self) -> (Arc<Notify>, impl FnOnce()) {
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *lock(&self.resolve_entered) = Some(Arc::clone(&entered));
+        *lock(&self.resolve_gate) = Some(Arc::clone(&gate));
+        let release = move || {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        };
+        (entered, release)
+    }
+
+    /// Map one `(base, relative_path)` lookup to `node` for `resolve_neighbours`.
+    pub fn resolve_file(&self, request: NeighbourFileRequest, node: ResolvedNeighbourNode) {
+        lock(&self.neighbour_files).insert(request, node);
+    }
+
+    /// Map one `(domain, target)` lookup to `node` for `resolve_neighbours`.
+    pub fn resolve_note(&self, request: NeighbourNoteRequest, node: ResolvedNeighbourNode) {
+        lock(&self.neighbour_notes).insert(request, node);
+    }
+
+    /// Whether `resolve_neighbours` reports `partial: true`.
+    pub fn set_neighbours_partial(&self, partial: bool) {
+        self.neighbours_partial.store(partial, Ordering::SeqCst);
+    }
+
+    /// Change the drive/graph state stamp returned by `neighbours_stamp`.
+    pub fn set_neighbours_stamp(&self, stamp: impl Into<String>) {
+        *lock(&self.neighbours_stamp) = stamp.into();
+    }
+
+    /// Increment the non-blocking drive binding revision returned by `binding_revision`.
+    pub fn bump_binding_revision(&self) -> u64 {
+        self.binding_rev.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Block `neighbours_stamp` until the returned closure is invoked (for
+    /// testing concurrent rebind or cancellation during blocking stamp reads).
+    pub fn hold_neighbours_stamp(&self) -> (Arc<Notify>, impl FnOnce()) {
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *lock(&self.stamp_entered) = Some(Arc::clone(&entered));
+        *lock(&self.stamp_gate) = Some(Arc::clone(&gate));
+        let release = move || {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        };
+        (entered, release)
     }
 
     /// This device keeps what is under `folder` of the drive `id`.
@@ -1599,6 +1926,116 @@ impl Drives for FixedDrives {
             directory("artifacts"),
             directory("workspace"),
         ]
+    }
+
+    fn resolve_neighbours(
+        &self,
+        query: &NeighbourDriveQuery,
+        expected_stamp: &str,
+        cancelled: &AtomicBool,
+    ) -> NeighbourDriveReply {
+        let Some(stamp_before) = self.neighbours_stamp(cancelled) else {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: String::new(),
+            };
+        };
+        if !expected_stamp.is_empty() && stamp_before != expected_stamp {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: stamp_before,
+            };
+        }
+        let entered = lock(&self.resolve_entered).take();
+        let gate = lock(&self.resolve_gate).take();
+        if let Some(entered) = entered {
+            entered.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            let (m, cv) = &*gate;
+            let mut released = lock(m);
+            while !*released && !cancelled.load(Ordering::Acquire) {
+                let (next, _) = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(PoisonError::into_inner);
+                released = next;
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: String::new(),
+            };
+        }
+        let files_map = lock(&self.neighbour_files);
+        let notes_map = lock(&self.neighbour_notes);
+        let files = query
+            .files
+            .iter()
+            .map(|req| files_map.get(req).cloned())
+            .collect();
+        let notes = query
+            .notes
+            .iter()
+            .map(|req| notes_map.get(req).cloned())
+            .collect();
+        drop(files_map);
+        drop(notes_map);
+        let Some(stamp_after) = self.neighbours_stamp(cancelled) else {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: String::new(),
+            };
+        };
+        let stale = !expected_stamp.is_empty() && stamp_after != expected_stamp;
+        NeighbourDriveReply {
+            files,
+            notes,
+            partial: self.neighbours_partial.load(Ordering::SeqCst),
+            stale,
+            stamp_after,
+        }
+    }
+
+    fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let entered = lock(&self.stamp_entered).take();
+        let gate = lock(&self.stamp_gate).take();
+        if let Some(entered) = entered {
+            entered.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            let (m, cv) = &*gate;
+            let mut released = lock(m);
+            while !*released && !cancelled.load(Ordering::Acquire) {
+                let (next, _) = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(PoisonError::into_inner);
+                released = next;
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(lock(&self.neighbours_stamp).clone())
+    }
+
+    fn binding_revision(&self) -> u64 {
+        self.binding_rev.load(Ordering::SeqCst)
     }
 }
 

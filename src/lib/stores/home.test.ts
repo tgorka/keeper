@@ -2,11 +2,18 @@
  * The home mirror (makidrive home, E01-REQ-04, INV-3): the hidden views, and leaving one whoever
  * set it, in the same step.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { hiddenViews, homeSettled, homeStore } from "@/lib/stores/home";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import {
+  COMPANION_VIEW,
+  holdViewDoor,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm, noOrganisation } from "@/test/home-vm";
 
@@ -122,6 +129,115 @@ describe("homeSettled", () => {
       settle();
       await waiting;
       await homeSettled();
+    }
+  });
+});
+
+describe("the companion's own view, which no module contributes (D-120)", () => {
+  const stands = (companionInside: boolean) => {
+    resetCompanionInsideForTest({ main: true });
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true, companionInside });
+  };
+  afterEach(() => resetCompanionInsideForTest());
+
+  it("stands with Chats hidden while the shell can lay its client, and is left when it cannot", () => {
+    stands(true);
+    hide("inbox");
+    setView("notes");
+    setView(COMPANION_VIEW);
+    expect(view()).toBe(COMPANION_VIEW);
+    setView("inbox");
+    expect(view()).toBe(COMPANION_VIEW);
+    stands(false);
+    expect(view()).not.toBe(COMPANION_VIEW);
+    setView(COMPANION_VIEW);
+    expect(view()).not.toBe(COMPANION_VIEW);
+  });
+});
+
+describe("desktop hidden view returns to the River when present (E01-REQ-08)", () => {
+  beforeEach(() => {
+    riverFailureStore.getState().setFailed(false);
+    capabilitiesStore.getState().applySnapshot({
+      ...DEFAULT_CAPABILITIES,
+      trayIcon: true,
+      notes: true,
+    });
+    setView("inbox");
+  });
+
+  afterEach(() => {
+    riverFailureStore.getState().setFailed(false);
+  });
+
+  it("closes a hidden room back to the River map when River is present and healthy", () => {
+    setView("notes");
+    hide("notes");
+    expect(view()).toBe(RIVER_VIEW);
+
+    setView("files");
+    hide("files");
+    expect(view()).toBe(RIVER_VIEW);
+  });
+
+  it("keeps the person on a non-hidden view when a hidden view is requested", () => {
+    hide("graph");
+    setView("settings");
+    setView("graph");
+    expect(view()).toBe("settings");
+
+    // Once the current view itself is hidden, returns to the River.
+    hide("graph", "settings");
+    expect(view()).toBe(RIVER_VIEW);
+  });
+
+  it("falls back to the first present view when River is hidden, absent, or failed", () => {
+    setView("notes");
+    hide("notes", RIVER_VIEW);
+    expect(view()).toBe("home");
+
+    hide();
+    setView("notes");
+    riverFailureStore.getState().setFailed(true);
+    hide("notes");
+    expect(view()).toBe("home");
+
+    riverFailureStore.getState().setFailed(false);
+    hide();
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.setState({
+      registry: { ...full, views: full.views.filter((v) => v.id !== RIVER_VIEW) },
+      failed: false,
+    });
+    setView("notes");
+    hide("notes");
+    expect(view()).toBe("home");
+  });
+
+  it("forcibly evicts a hidden room synchronously to the River even with a pending/refusing holdViewDoor, flushing drafts (R3)", () => {
+    setView("notes");
+    const field = document.createElement("textarea");
+    const blurredAt: string[] = [];
+    field.addEventListener("blur", () => blurredAt.push(primaryViewStore.getState().view));
+    document.body.append(field);
+    field.focus();
+
+    // A refusing/pending door (simulating an async beforeLeave guard) must NOT block
+    // forced eviction when the home hides the standing room.
+    let doorCalls = 0;
+    const release = holdViewDoor(() => {
+      doorCalls += 1;
+    });
+    try {
+      hide("notes");
+      expect(view()).toBe(RIVER_VIEW);
+      expect(doorCalls).toBe(0);
+      expect(blurredAt).toEqual(["notes"]);
+    } finally {
+      release();
+      field.remove();
     }
   });
 });

@@ -47,6 +47,8 @@ mod account_move;
 // providers and Matrix accounts as portable records, and where a pulled
 // setting is written. Every target, like the account itself.
 mod account_settings;
+#[cfg(target_os = "linux")]
+mod activation;
 // The app's side of `keeper_agent`'s vault port (AD-367): the sessions
 // board's writes into a notes vault, desktop-only.
 mod agent_ports;
@@ -56,6 +58,11 @@ mod debug_log;
 // (Lane L): every target, `None`/no-op off the desktop.
 mod desktop_facts;
 mod failure_notice;
+// What closing keeper costs a person, window by window, and the texts of files nobody
+// saved, which it does not cost them; and whose they are. Every target.
+mod authors;
+mod close_work;
+mod kept_texts;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
@@ -79,8 +86,6 @@ mod files_sync_ipc;
 // An open drive's writes from the Files pane: upload, rename, delete, a new
 // folder, a file opened or shown from its folder. Every target.
 mod files_organise_ipc;
-// Counts the local socket can ask this window for on a close check.
-mod close_work;
 // keeper's path readers over a keeper-files drive's folder (119.4).
 mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
@@ -108,6 +113,8 @@ mod menu;
 // The `keeper-note://` asset scheme (AD-59). Every target since Epic 66: a
 // vault is a synced folder, and the phone has folder sync now (AD-198).
 mod note_protocol;
+#[cfg(all(test, target_os = "linux"))]
+mod playback_tests;
 // The notes surface. The module links everywhere; what needs a window, the
 // tray or a file manager is `#[cfg(desktop)]` inside it, with `Unsupported`
 // twins in `ipc` so the handler list is identical on every target. Whether
@@ -117,6 +124,7 @@ mod notes_nodes;
 mod notes_vault;
 #[cfg(desktop)]
 mod notes_window;
+mod notify_permission;
 // The organisation's model set from the general domain (story 121.3): the
 // fetch's composition, outside the scanned `transcribe*.rs`/`voice*.rs`.
 mod org_models;
@@ -162,6 +170,7 @@ mod transcribe_ipc;
 mod transcribe_macos;
 #[cfg(desktop)]
 mod tray;
+mod unfinished_recordings;
 // The voice port's platform implementations: iOS (Story 62.4, AD-165–AD-167),
 // macOS (Story 63.4, AD-175) and Android (Epic 98, story 98.4, AD-414) — the
 // only places the speech frameworks are reached, and the only voice code that
@@ -198,6 +207,10 @@ mod voice_android;
 #[cfg(target_os = "ios")]
 mod voice_ios;
 mod wet_ink_ipc;
+// What the page asks of the Android around it, and the commands it asks with.
+#[cfg(target_os = "android")]
+mod page_android;
+mod page_ipc;
 // The island (Story 65.5, AD-194): the Live Activity that shows the phone's
 // ear on the lock screen and in the Dynamic Island. iOS-only, like the port
 // it mirrors; the decision is `keeper_recordings::voice::island`.
@@ -285,6 +298,7 @@ mod journey_window;
 // only whether it opened, and what keeps the window (CO/AD-8), on macOS and
 // Linux, where keeper's core hosts the companion.
 mod companion_ipc;
+mod companion_needs;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companion_window;
 mod pinned_companion;
@@ -343,6 +357,11 @@ mod daemon_service;
 // one audited `unsafe` function of that concern, first in `main`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod shell_fd;
+// Standalone unlock window process on Linux (Story 2.5, E02-REQ-23..26).
+#[cfg(target_os = "linux")]
+pub mod unlock_mode;
+// Window-local lock state and Story 2.6 polkit seam (E02-REQ-26, Q3 Option B).
+mod window_lock;
 // keeper's window as keeperd's client, and the launcher path before the app
 // is built (story E02 S3).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -364,27 +383,9 @@ mod texts_ipc;
 #[cfg(desktop)]
 mod graph_ipc;
 
-#[cfg(desktop)]
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use tauri::Manager;
 #[cfg(desktop)]
 use tauri::WindowEvent;
-#[cfg(desktop)]
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-
-/// Whether the quit-while-recording confirm was accepted (Story 18.2). Set by
-/// the dialog callback right before it re-requests the exit, so the second
-/// `ExitRequested` pass skips the confirm and runs the stop→finalize→kill-
-/// timeout path. Never reset — the process is exiting once it is set.
-#[cfg(desktop)]
-static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
-
-/// Whether a quit-while-recording confirm sheet is currently up (Story 18.2),
-/// so repeated ⌘Q presses never stack a second sheet. Cleared by the dialog
-/// callback (on cancel the next ⌘Q asks again).
-#[cfg(desktop)]
-static QUIT_CONFIRM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Refuse a git `lfs` filter invocation, if that is what this process was
 /// started for (121.4).
@@ -467,16 +468,56 @@ pub fn run() {
     run_with(Mode::Launch);
 }
 
-/// How this process was started (story E02 S3, KD/AD-7).
+/// Whether anything of protection stands in the data directory (D-118). keeper
+/// has no key yet: what is closed stays closed, and nothing is made anew. Built
+/// with another SQLite, or where the directory cannot be read, keeper does not
+/// start.
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
+pub(crate) fn tell_how_the_data_stands(
+    untold: Result<keeper_keyed::Untold, keeper_keyed::Failed>,
+    data_dir: Option<std::path::PathBuf>,
+) -> keeper_keyed::ProtectionStanding {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const CORE: &[&str] = keeper_daemon::state::CORE;
+    // A phone has no socket and no store beside it.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const CORE: &[&str] = &["keeper.db"];
+    // Without a data directory no store of keeper's opens at all.
+    let device = data_dir.map(|dir| keeper_keyed::Device::new(dir, CORE).with_store_scan());
+    match untold.and_then(|untold| untold.without_a_key(device.as_slice())) {
+        Ok(keeper_keyed::Standing::Nothing) => keeper_keyed::ProtectionStanding::Never,
+        Ok(_) => match device.as_ref().map(keeper_keyed::inspect) {
+            Some(keeper_keyed::ProtectionStanding::Locked) => {
+                keeper_keyed::ProtectionStanding::Locked
+            }
+            _ => keeper_keyed::ProtectionStanding::Recovery,
+        },
+        Err(error) => {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                launch::say(|| tracing::error!("{error}"));
+                std::process::exit(1);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            panic!("{error}");
+        }
+    }
+}
+
+/// How this process was started (story E02 S3, KD/AD-7, story 2.5).
 pub enum Mode {
     /// From a launcher, the Dock or a link: the launcher path decides
     /// whether `keeperd` opens keeper's window or this app hosts keeper's
     /// core.
     Launch,
-    /// By `keeperd`, with one end of a socket pair (`shell_fd::adopt`):
-    /// keeper's window, `keeperd`'s client.
+    /// By `keeperd`, with one end of a socket pair (`shell_fd::adopt_mode`)
+    /// and, on a protected installation, the one-shot derived-key pipe
+    /// (`KEEPER_SHELL_KEY_FD`).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Shell(std::os::fd::OwnedFd),
+    Shell {
+        pair: std::os::fd::OwnedFd,
+        keys: Option<std::os::fd::OwnedFd>,
+    },
 }
 
 /// What [`hosting`] decided before the app is built.
@@ -519,33 +560,243 @@ fn embed_launch(
     }
 }
 
+/// Decide protection standing, unlock `keeper-keyed` + `keeper-sealed` for a
+/// protected `Mode::Shell` (BEFORE `AppState::new()`), install the sealed port
+/// side once per process, and resolve hosting (`E02-REQ-14`, `E02-REQ-25`,
+/// `E02-REQ-26`, `INV-2`, `INV-6`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn boot_desktop_protection_and_host(
+    untold: Result<keeper_keyed::Untold, keeper_keyed::Failed>,
+    mode: Mode,
+) -> Hosted {
+    use keeper_core::platform::Platform as _;
+
+    let data_dir = ipc::DesktopPlatform.data_dir().ok();
+    let device = data_dir
+        .as_ref()
+        .map(|dir| keeper_keyed::Device::new(dir, keeper_daemon::state::CORE).with_store_scan());
+    let standing = device.as_ref().map_or(
+        keeper_keyed::ProtectionStanding::Never,
+        keeper_keyed::inspect,
+    );
+
+    if standing == keeper_keyed::ProtectionStanding::Never {
+        // Hard requirement #2: fail closed if an unexpected key pipe arrived in `Never` mode.
+        if matches!(&mode, Mode::Shell { keys: Some(_), .. }) {
+            launch::say(|| {
+                tracing::error!(
+                    "KEEPER_SHELL_KEY_FD was handed to an unprotected installation; refusing to start"
+                );
+            });
+            return Hosted::Exit(1);
+        }
+        match untold.and_then(|u| u.never_protected()) {
+            Ok(()) => {}
+            Err(error) => {
+                launch::say(|| tracing::error!("{error}"));
+                return Hosted::Exit(1);
+            }
+        }
+        keeper_ports::sealed::install_plain();
+        wire::prepare_data_dir();
+        return hosting(mode, standing);
+    }
+
+    // Protected installation (`Locked` or `Recovery`).
+    match mode {
+        Mode::Shell { pair, keys } => {
+            let Some(data_dir) = data_dir else {
+                launch::say(|| tracing::error!("keeper's window cannot name its data directory"));
+                return Hosted::Exit(1);
+            };
+            let Some(device) = device else {
+                return Hosted::Exit(1);
+            };
+            #[cfg(target_os = "linux")]
+            {
+                if standing != keeper_keyed::ProtectionStanding::Locked {
+                    let sentence = keeper_wire_api::sentence(
+                        keeper_wire_api::Code::Unavailable,
+                        keeper_wire_api::STATE_RECOVERY,
+                    );
+                    launch::say(|| {
+                        tracing::error!(
+                            reason = keeper_wire_api::STATE_RECOVERY,
+                            "keeper's window cannot open in recovery state: {sentence}"
+                        );
+                    });
+                    return Hosted::Exit(1);
+                }
+                let Some(key_fd) = keys else {
+                    let sentence = keeper_wire_api::sentence(
+                        keeper_wire_api::Code::Unavailable,
+                        keeper_wire_api::STATE_LOCKED,
+                    );
+                    launch::say(|| {
+                        tracing::error!(
+                            reason = keeper_wire_api::STATE_LOCKED,
+                            "keeper's window cannot open without derived keys: {sentence}"
+                        );
+                    });
+                    return Hosted::Exit(1);
+                };
+                let keyed = match untold.and_then(|u| u.locked(&device)) {
+                    Ok(keyed) => keyed,
+                    Err(error) => {
+                        launch::say(|| tracing::error!("{error}"));
+                        return Hosted::Exit(1);
+                    }
+                };
+                let sealed = std::sync::Arc::new(keeper_sealed::SealedPort::locked());
+                keeper_ports::sealed::install_side(std::sync::Arc::clone(&sealed)
+                    as std::sync::Arc<dyn keeper_ports::sealed::SmallFiles>);
+
+                // Decode `WindowKeysBundle` and unlock SQLite + SealedPort BEFORE
+                // `AppState::new()` (`E02-REQ-25`).
+                let mut pipe = std::fs::File::from(key_fd);
+                let bundle = match keeper_key::WindowKeysBundle::read_from(&mut pipe) {
+                    Ok(bundle) => bundle,
+                    Err(error) => {
+                        launch::say(|| {
+                            tracing::error!(%error, "keeper's window key bundle was invalid");
+                        });
+                        return Hosted::Exit(1);
+                    }
+                };
+                drop(pipe);
+                let (starts_locked, db_key, sealing_keys) = match bundle.into_keys() {
+                    Ok(parts) => parts,
+                    Err(error) => {
+                        launch::say(|| {
+                            tracing::error!(%error, "keeper's window key bundle keys were invalid");
+                        });
+                        return Hosted::Exit(1);
+                    }
+                };
+                let sql_key = match keeper_keyed::Key::raw(db_key.raw()) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        launch::say(|| {
+                            tracing::error!(%error, "keeper's window database key was invalid");
+                        });
+                        return Hosted::Exit(1);
+                    }
+                };
+                if let Err(error) = keyed.unlock(sql_key, keeper_keyed::Core::MustBeThere) {
+                    launch::say(|| {
+                        tracing::error!(%error, "keeper's window could not unlock its databases");
+                    });
+                    return Hosted::Exit(1);
+                }
+                if let Err(error) = sealed.unlock_keys(sealing_keys) {
+                    keyed.lock();
+                    launch::say(|| {
+                        tracing::error!(%error, "keeper's window could not unlock its sealed files");
+                    });
+                    return Hosted::Exit(1);
+                }
+                shell_mode::store_protection_handles(keyed, sealed);
+                if starts_locked {
+                    window_lock::set_locked(
+                        true,
+                        Some(window_lock::WindowLockReason::StartedLocked),
+                    );
+                }
+                match shell_mode::enter(&data_dir, pair) {
+                    Ok(()) => Hosted::Build,
+                    Err(shell_mode::EnterError::Held(sentence)) => {
+                        shell_mode::wipe_protection_keys();
+                        launch::say(|| {
+                            tracing::error!("keeper's window is open already: {sentence}");
+                        });
+                        Hosted::Exit(3)
+                    }
+                    Err(shell_mode::EnterError::Other(sentence)) => {
+                        shell_mode::wipe_protection_keys();
+                        launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
+                        Hosted::Exit(1)
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (pair, keys, device, untold, data_dir);
+                let reason = match standing {
+                    keeper_keyed::ProtectionStanding::Locked => keeper_wire_api::STATE_LOCKED,
+                    keeper_keyed::ProtectionStanding::Recovery => keeper_wire_api::STATE_RECOVERY,
+                    keeper_keyed::ProtectionStanding::Never => keeper_wire_api::STATE_LOCKED,
+                };
+                let sentence =
+                    keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, reason);
+                launch::say(|| {
+                    tracing::error!(
+                        reason,
+                        "keeper's window cannot open without a key: {sentence}"
+                    );
+                });
+                Hosted::Exit(1)
+            }
+        }
+        Mode::Launch => {
+            if let Err(error) = untold.and_then(|u| u.without_a_key(device.as_slice())) {
+                launch::say(|| tracing::error!("{error}"));
+                return Hosted::Exit(1);
+            }
+            keeper_ports::sealed::install_side(std::sync::Arc::new(
+                keeper_sealed::SealedPort::locked(),
+            ));
+            hosting(Mode::Launch, standing)
+        }
+    }
+}
+
 /// Decide who hosts keeper's core, before anything opens the data
 /// directory: `keeperd`'s window takes `shell.lock`; a launch runs the
-/// launcher path (`launch::decide`).
+/// launcher path (`launch::decide_for`). When protection stands (`Locked` or
+/// `Recovery`), neither path embeds or opens a protected store without a key
+/// (D-118, E02-REQ-14, E02-REQ-15, INV-6).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn hosting(mode: Mode) -> Hosted {
+fn hosting(mode: Mode, standing: keeper_keyed::ProtectionStanding) -> Hosted {
     use keeper_core::platform::Platform as _;
     let Ok(data_dir) = ipc::DesktopPlatform.data_dir() else {
         // A window keeperd started never becomes the core's host.
-        if matches!(mode, Mode::Shell(_)) {
+        if matches!(mode, Mode::Shell { .. }) {
             launch::say(|| tracing::error!("keeper's window cannot name its data directory"));
             return Hosted::Exit(1);
         }
         return Hosted::Build;
     };
     match mode {
-        Mode::Shell(pair) => match shell_mode::enter(&data_dir, pair) {
-            Ok(()) => Hosted::Build,
-            Err(shell_mode::EnterError::Held(sentence)) => {
-                launch::say(|| tracing::error!("keeper's window is open already: {sentence}"));
-                Hosted::Exit(3)
+        Mode::Shell { pair, .. } => {
+            if standing != keeper_keyed::ProtectionStanding::Never {
+                let reason = match standing {
+                    keeper_keyed::ProtectionStanding::Locked => keeper_wire_api::STATE_LOCKED,
+                    keeper_keyed::ProtectionStanding::Recovery => keeper_wire_api::STATE_RECOVERY,
+                    keeper_keyed::ProtectionStanding::Never => keeper_wire_api::STATE_LOCKED,
+                };
+                let sentence =
+                    keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, reason);
+                launch::say(|| {
+                    tracing::error!(
+                        reason,
+                        "keeper's window cannot open without a key: {sentence}"
+                    );
+                });
+                return Hosted::Exit(1);
             }
-            Err(shell_mode::EnterError::Other(sentence)) => {
-                launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
-                Hosted::Exit(1)
+            match shell_mode::enter(&data_dir, pair) {
+                Ok(()) => Hosted::Build,
+                Err(shell_mode::EnterError::Held(sentence)) => {
+                    launch::say(|| tracing::error!("keeper's window is open already: {sentence}"));
+                    Hosted::Exit(3)
+                }
+                Err(shell_mode::EnterError::Other(sentence)) => {
+                    launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
+                    Hosted::Exit(1)
+                }
             }
-        },
-        Mode::Launch => match launch::decide(&data_dir) {
+        }
+        Mode::Launch => match launch::decide_for(&data_dir, standing) {
             launch::Launch::Embed(host, lock) => match embed_launch(&data_dir, host, lock) {
                 Ok(()) => Hosted::Build,
                 Err(sentence) => {
@@ -563,27 +814,17 @@ fn hosting(mode: Mode) -> Hosted {
 /// [`run`], for a process `main` started as `mode`.
 pub fn run_with(mode: Mode) {
     refuse_lfs_filter_invocation();
+    // No database file opens until `tell_how_the_data_stands` (D-118). A phone
+    // begins and tells in `AppState::new`, which decides its data directory.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let untold = keeper_keyed::begin();
     let context = tauri::generate_context!();
-    // The data directory's lock, before anything opens the data (story 123.3,
-    // A-2, SR-4): before `ipc::AppState::new` opens `archive.db` and the
-    // settings, and before Tauri builds the config windows, whose webviews
-    // start (and may call IPC) ahead of `setup`. Held for the whole run,
-    // whether the local socket is on or off. Held elsewhere: run a keeper with
-    // no window, no webview and no app state that only names the holder and
-    // offers to try again.
-    //
-    // Linux asks for the lock later, in `setup` (`wire::start`), but its data
-    // directory is made private here, before anything creates it under the
-    // process's umask: the lock refuses one others may write (E02.2).
-    // macOS too since story E02 S3 (security review MED 3): a fresh
-    // install's directory exists, private, before the launcher asks for its
-    // locks.
+    // Protection + daemon hosting first (D-118, E02-REQ-14, E02-REQ-25, INV-6):
+    // inspect latch, envelope and stores, adopt & verify `WindowKeysBundle`
+    // (when `Mode::Shell` on protected Linux) and unlock `keeper-keyed` +
+    // `keeper-sealed` BEFORE creating `AppState::new()` or `tauri::Builder`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    wire::prepare_data_dir();
-    // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
-    // answers, never takes `keeper.lock`.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    match hosting(mode) {
+    match boot_desktop_protection_and_host(untold, mode) {
         Hosted::Build => {}
         Hosted::Exit(code) => std::process::exit(code),
         Hosted::Unavailable(sentence) => {
@@ -700,6 +941,9 @@ pub fn run_with(mode: Mode) {
     // The wet stroke's layer in front of a Keeperbook page (story 4.2).
     #[cfg(target_os = "android")]
     let builder = builder.plugin(ink_android::plugin());
+    // What the page asks of the Android around it.
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(page_android::plugin());
     // Opt-in launch-at-login (Story 10.3, FR-53, AD-25). The autostart plugin owns
     // the LaunchAgent state authoritatively; it is off by default and only ever
     // toggled by an explicit user action via the `launch_at_login_set` command.
@@ -724,6 +968,10 @@ pub fn run_with(mode: Mode) {
         // protocol, served from the SDK media cache — never as base64/JSON over
         // IPC. The handler runs the async SDK fetch off-thread.
         .register_asynchronous_uri_scheme_protocol("keeper-media", |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             media_protocol::handle(ctx.app_handle().clone(), &request, responder);
         });
     // Vault-local assets — pasted images, embedded attachments, linked files —
@@ -735,6 +983,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         "keeper-note",
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             note_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -747,6 +999,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         recording_protocol::SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             recording_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -761,6 +1017,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         file_protocol::SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             file_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -771,6 +1031,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         keeper_hq_client::attachments::SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             hq_blob_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -781,6 +1045,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         keeper_files::readonly::FILE_SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             hq_file_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -811,6 +1079,11 @@ pub fn run_with(mode: Mode) {
     });
     let builder = builder
         .setup(|app| {
+            // Before the main window is drawn, and so before anything else.
+            #[cfg(target_os = "linux")]
+            companion_window::prepare(app.handle());
+            #[cfg(all(desktop, unix))]
+            quitting::follow_signals(app.handle());
             telemetry_ipc::init(app);
             // The one account-layer transition (consent, then the default
             // agent; R488 × R496), before any layer is installed.
@@ -943,6 +1216,11 @@ pub fn run_with(mode: Mode) {
             } else {
                 hq_ipc::init_shell();
             }
+            // Whose texts the windows hold, and may be offered.
+            match app.state::<ipc::AppState>().platform.data_dir() {
+                Ok(dir) => hq_ipc::follow_who(dir),
+                Err(error) => tracing::error!(%error, "nobody can be told whose texts are whose"),
+            }
             // Its files answer keeper's window as on a laptop (D-108).
             #[cfg(not(desktop))]
             phone_core::start(app.handle());
@@ -1020,6 +1298,7 @@ pub fn run_with(mode: Mode) {
                 app.on_menu_event(|app, event| {
                     menu::handle_menu_event(app, event.id().as_ref());
                 });
+                menu::watch_menu(app.handle().clone());
             }
 
             // The Linux session's window (Lane L): no toolkit title bar under a
@@ -1154,8 +1433,7 @@ pub fn run_with(mode: Mode) {
 
             // Store the app handle for the desktop notifier port (Story 10.1) so
             // `Platform::notify` can post native notifications from the sync loop, and
-            // request notification permission best-effort. A permission failure only
-            // means the OS will drop notifications — it never blocks startup.
+            // keeper can ask for the permission to (`notify_permission`).
             ipc::set_notify_app_handle(app.handle().clone());
             // Every transcript write is announced on `keeper://transcript-written`
             // (AD-357), so open media blocks and viewers read it again.
@@ -1245,35 +1523,7 @@ pub fn run_with(mode: Mode) {
                 });
             }
 
-            // Check + request notification permission OFF the main thread. On iOS
-            // both calls round-trip through `run_mobile_plugin`, which parks the
-            // calling thread on a channel until the Swift side responds — and
-            // `request_permission()` only responds once the user answers the OS
-            // permission dialog. Running it inline here (setup runs on the UIKit
-            // main thread) starved the main run loop, so the WKWebView custom-
-            // protocol handler could never serve index.html: the app sat on a
-            // white screen until the dialog was answered (first-boot hang).
-            // A detached thread keeps boot non-blocking on every platform; the
-            // request stays best-effort exactly as before — a failure only means
-            // the OS drops notifications, it never blocks startup.
-            {
-                use tauri_plugin_notification::NotificationExt;
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    let notifier = handle.notification();
-                    match notifier.permission_state() {
-                        Ok(tauri_plugin_notification::PermissionState::Granted) => {}
-                        Ok(_) => {
-                            if let Err(e) = notifier.request_permission() {
-                                tracing::warn!(error = %e, "could not request notification permission");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not read notification permission state");
-                        }
-                    }
-                });
-            }
+            notify_permission::at_start(app.handle());
 
             // What earlier connections' companion windows left on disk, where
             // it could not go when it was to (CO/AD-8): nothing uses it, and it
@@ -1284,6 +1534,8 @@ pub fn run_with(mode: Mode) {
                 tauri::async_runtime::spawn(async move {
                     companion_window::tidy(&handle).await;
                 });
+                // An agent that needs the person says so.
+                companion_needs::start(app.handle().clone());
             }
 
             // Startup recovery of orphaned segments (Story 17.3, FR-73, AD-37).
@@ -1357,7 +1609,6 @@ pub fn run_with(mode: Mode) {
         if window.label() == "main" {
             match event {
                 WindowEvent::Destroyed => {
-                    window_launch::clear_unsaved_files();
                     let _ = window
                         .state::<std::sync::Arc<keeper_telemetry::Telemetry>>()
                         .study_stop();
@@ -1446,90 +1697,19 @@ pub fn run_with(mode: Mode) {
     #[cfg(target_os = "ios")]
     push_ios::install(app.handle());
     app.run(|app_handle, event| match event {
-        // App-quit (⌘Q / native Quit): gracefully stop every account's sync with a
-        // bounded wait, then let the process exit. This is the honest-quit
-        // guarantee made mechanical — no hidden background process survives a
-        // quit. If shutdown exceeds the bound, still exit (log at warn).
-        //
-        // Quit-while-recording (Story 18.2) warns FIRST: a live session shows a
-        // modal OkCancel confirm before anything stops. The plugin's
-        // `blocking_show` must never run on this (main) thread — the sheet's
-        // completion needs the main runloop the block would freeze — so the
-        // confirm is the async twin of blocking: prevent this exit, show the
-        // sheet, and have the callback re-request the exit with
-        // `QUIT_CONFIRMED` set; the second pass then runs stop → bounded
-        // finalize (→ force-kill on timeout) BEFORE the bounded sync shutdown.
-        // Cancel simply leaves the app (and recording) running.
+        // A desktop's quit is `quitting`'s, whole: this exit waits until everything was
+        // put away, off this thread, and is asked for again.
+        #[cfg(desktop)]
         tauri::RunEvent::ExitRequested { code, api, .. } => {
-            // iOS never records (the recorder is honestly `Unsupported`), and no
-            // phone's page waits to write: the desktop alone holds an exit.
-            #[cfg(not(desktop))]
-            let _ = (code, api);
-            // What the person typed a moment ago is written first.
-            #[cfg(desktop)]
-            if quitting::hold(app_handle, code) {
-                api.prevent_exit();
-                return;
-            }
+            quitting::exit_requested(app_handle, code, &api);
+        }
+        // A phone asks nobody and records nothing; its accounts' syncs end, bounded.
+        #[cfg(not(desktop))]
+        tauri::RunEvent::ExitRequested { .. } => {
             let state = app_handle.state::<ipc::AppState>();
-            #[cfg(desktop)]
-            {
-                let recording_live = ipc::recording_snapshot(&state).state.is_live();
-                if let Some(message) = window_launch::quit_confirm_message(recording_live) {
-                    if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
-                        api.prevent_exit();
-                        if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
-                            // A confirm sheet is already up — never stack a second.
-                            return;
-                        }
-                        // The confirm attaches to the main window as a sheet — raise
-                        // the window first so a quit from the tray (window hidden)
-                        // shows a visible dialog, never an invisible stuck quit.
-                        tray::show_main_window(app_handle);
-                        let handle = app_handle.clone();
-                        app_handle
-                            .dialog()
-                            .message(message)
-                            .title("Quit keeper?")
-                            .buttons(MessageDialogButtons::OkCancel)
-                            .show(move |confirmed| {
-                                QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
-                                if confirmed {
-                                    QUIT_CONFIRMED.store(true, Ordering::Relaxed);
-                                    handle.exit(0);
-                                }
-                            });
-                        return;
-                    }
-                    if recording_live {
-                        // Confirmed quit: graceful stop → await finalize under the
-                        // kill-timeout → abort the driver (sidecar force-killed via
-                        // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
-                        ipc::finalize_recording_for_quit(&state);
-                    }
-                }
-            }
-            // The A2UI surfaces' rows still inside a coalescing window reach
-            // the sync target's replica outbox, bounded; its run loop stops
-            // (E04 story 1). A store on this device alone has nothing to do.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            a2ui_store::stop_for_quit();
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            wire::stop_search_for_quit();
-            // The program of a recording device is told to put away what it has: it
-            // may be at hours of sound, so it ends by itself after this process.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            keeper_daemon::device_source::stop_for_quit();
-            // A short, bounded graceful shutdown: `shutdown_all` awaits each
-            // account's `sync.stop()`. Bounding it keeps quit responsive even if a
-            // network teardown hangs.
-            let shutdown = async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    state.accounts.shutdown_all(),
-                )
-                .await
-            };
+            let within = std::time::Duration::from_secs(3);
+            let shutdown =
+                async { tokio::time::timeout(within, state.accounts.shutdown_all()).await };
             if tauri::async_runtime::block_on(shutdown).is_err() {
                 tracing::warn!("shutdown_all exceeded the quit bound; exiting anyway");
             }
@@ -1537,7 +1717,11 @@ pub fn run_with(mode: Mode) {
         // The last of every end: after the exit above, and by itself for a
         // Mac's own Quit (⌘Q, the menu, the dock), which asks for no exit.
         tauri::RunEvent::Exit => {
+            #[cfg(desktop)]
+            quitting::exiting(app_handle);
             hq_ipc::settle_for_quit();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            shell_mode::wipe_protection_keys();
             // Android's own libraries do not survive an ordinary exit beside
             // the UI thread that still runs in them.
             #[cfg(target_os = "android")]

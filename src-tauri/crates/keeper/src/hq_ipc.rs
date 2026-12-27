@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
+use crate::authors::{Person, Who};
 use keeper_accounts::DomainsVm;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceAgentTargetVm};
 use keeper_hq_client::approvals::{AgentApprovalVm, AgentDecisionOutcomeVm, ShownApprovalVm};
@@ -28,7 +29,7 @@ use keeper_hq_client::sessions::{
 use keeper_hq_client::signin::OrgAccount;
 use keeper_hq_client::spoken::{FollowSlot, SpokenStep};
 use keeper_hq_client::timeline::AgentSessionViewVm;
-use keeper_hq_client::vm::{HqEnrolmentVm, HqPairCodeVm, HqStatusVm};
+use keeper_hq_client::vm::{HqEnrolmentVm, HqHolderVm, HqPairCodeVm, HqStatusVm};
 use keeper_hq_client::{Hq, HqError};
 use keeper_replica::SyncularOpener;
 use keeper_settings::home::HomeVm;
@@ -304,7 +305,10 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         std::sync::Arc::new(crate::files_readonly_ipc::open_here),
         move |_| {
             let _ = ds_app.emit(CONFIG_LAYERS_CHANGED_EVENT, ());
+            std::future::ready(())
         },
+        // As long as keeper runs.
+        std::future::pending(),
     ));
     let started = Arc::clone(&hq);
     let pending = PUSH_TARGET
@@ -413,24 +417,111 @@ const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// answered and kept first, bounded, and nothing more is sent (D-102). A lost
 /// answer costs a sign-in, or this device its place at the agents server.
 pub fn settle_for_quit() {
+    tauri::async_runtime::block_on(settle());
+}
+
+/// [`settle_for_quit`], for whoever ends keeper off its event loop.
+pub(crate) async fn settle() {
     use keeper_core::org_account::session;
 
-    let settled = async {
-        if in_daemon_mode() {
-            // The device's sign-in is keeperd's, which waits for its own.
-            tokio::time::timeout(SETTLE_WITHIN, session::settle()).await
-        } else {
-            tokio::time::timeout(SETTLE_WITHIN, async {
-                match service() {
-                    Some(hq) => hq.settle().await,
-                    None => session::settle().await,
-                }
-            })
-            .await
-        }
+    let within = SETTLE_WITHIN;
+    #[cfg(desktop)]
+    let within = crate::quitting::left(within);
+    let settled = if in_daemon_mode() {
+        // The device's sign-in is keeperd's, which waits for its own.
+        tokio::time::timeout(within, session::settle()).await
+    } else {
+        tokio::time::timeout(within, async {
+            match service() {
+                Some(hq) => hq.settle().await,
+                None => session::settle().await,
+            }
+        })
+        .await
     };
-    if tauri::async_runtime::block_on(settled).is_err() {
+    if settled.is_err() {
         tracing::warn!("what keeper sent to sign in was not answered within the quit's bound; the person may have to sign in again");
+    }
+}
+
+/// Keep [`crate::close_work`] told of who works here: the person whose domains this
+/// device holds, on their server. In daemon mode keeperd knows, and the window asks it
+/// again whenever its answer ends. Whom the disk remembers is read before this answers,
+/// and so before any page is there.
+pub(crate) fn follow_who(data_dir: std::path::PathBuf) {
+    crate::kept_texts::begin(&data_dir);
+    const AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+    #[cfg(debug_assertions)]
+    if let Some(told) = std::env::var_os("KEEPER_TEST_WHO") {
+        // A debug build's seam (`keeperd/tests/shell_e2e/stop.rs`): whoever this file
+        // names works here, by the credential in its last line; nobody does where it is
+        // empty, and as long as it is not there nobody knows. It is read again and again.
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if let Ok(who) = std::fs::read_to_string(&told) {
+                    let who = match who.rsplit_once('\n') {
+                        Some((author, credential)) => Who::Person(Person {
+                            author: author.to_owned(),
+                            credential: credential.to_owned(),
+                        }),
+                        None => Who::Nobody,
+                    };
+                    crate::close_work::works_here(&data_dir, who);
+                }
+                tokio::time::sleep(AGAIN / 5).await;
+            }
+        });
+        return;
+    }
+    if in_daemon_mode() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let dir = data_dir.clone();
+                let told = move |status: serde_json::Value| {
+                    match serde_json::from_value::<HqStatusVm>(status) {
+                        Ok(status) => crate::close_work::works_here(&dir, who(&status)),
+                        Err(error) => {
+                            tracing::warn!(%error, "keeper's background service did not say who works here");
+                        }
+                    }
+                    true
+                };
+                let _ = crate::relay::run("hq_status", serde_json::json!({}), told).await;
+                tokio::time::sleep(AGAIN).await;
+            }
+        });
+    } else {
+        tauri::async_runtime::spawn(async move {
+            let mut status = loop {
+                match service() {
+                    Some(hq) => break hq.status(),
+                    None => tokio::time::sleep(AGAIN).await,
+                }
+            };
+            loop {
+                let now = who(&status.borrow_and_update());
+                crate::close_work::works_here(&data_dir, now);
+                if status.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+fn who(status: &HqStatusVm) -> Who {
+    match &status.holder {
+        None | Some(HqHolderVm::Failed) => Who::NotYet,
+        Some(HqHolderVm::Nobody) => Who::Nobody,
+        Some(HqHolderVm::Person {
+            server,
+            actor_id,
+            client_id,
+        }) => Who::Person(Person {
+            author: crate::authors::author(server, actor_id),
+            credential: client_id.clone(),
+        }),
     }
 }
 
@@ -499,8 +590,12 @@ pub async fn hq_status_subscribe(
     channel: Channel<Relayed<HqStatusVm>>,
 ) -> Result<String, IpcError> {
     relayed_stream!("hq_status", serde_json::json!({}), channel);
-    let mut status = hq()?.status();
+    let service = hq()?;
+    let mut status = service.status();
     let current = status.borrow_and_update().clone();
+    if matches!(current.holder, Some(HqHolderVm::Failed)) {
+        service.retry_failed();
+    }
     if let Err(error) = channel.send(Relayed::Here(current)) {
         tracing::warn!(%error, "the agents server status subscription could not start");
     }
@@ -587,7 +682,7 @@ pub(crate) async fn wait_service() -> Option<Arc<Hq>> {
 
 /// [`home_subscribe`]'s stream, until `send` answers `false`: from the moment
 /// the service is there, for before it nothing is known.
-async fn follow_home(send: impl FnMut(&HomeVm) -> bool) {
+pub(crate) async fn follow_home(send: impl FnMut(&HomeVm) -> bool) {
     let Some(hq) = wait_service().await else {
         return;
     };
@@ -621,7 +716,33 @@ pub async fn hq_server_set(url: String) -> Result<Relayed<HqStatusVm>, IpcError>
     }
     let status = hq()?.set_server(&url).await.map_err(error)?;
     mirror_server_url();
+    // This device may hold a pairing with that server from before.
+    crate::notify_permission::look();
     Ok(Relayed::Here(status))
+}
+
+/// Set the agents server a setup link named, unless this device has one by now
+/// (it may have got one while the setup's sheet was open). Whether it was set.
+pub(crate) async fn server_offered(
+    server: &keeper_ports::server::ServerUrl,
+) -> Result<bool, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let args = serde_json::json!({"url": server.as_str()});
+        let set: bool = crate::relay::call_as("hq_server_offer", args).await?;
+        if set {
+            keep_here("agents.server_url", |dir| {
+                keeper_core::registry::set_agents_server_url(dir, Some(server))
+                    .map_err(|error| error.to_string())
+            });
+        }
+        return Ok(set);
+    }
+    let set = hq()?.offer_server(server).await.map_err(error)?;
+    if set {
+        mirror_server_url();
+    }
+    Ok(set)
 }
 
 /// `agents.server_url` may have changed: `keeperd`'s mirror follows when
@@ -671,7 +792,10 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.pair_redeem(&code).await.map_err(error)?;
+    let paired = hq()?.pair_redeem(&code).await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }
@@ -682,7 +806,10 @@ pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.accept_offer().await.map_err(error)?;
+    let paired = hq()?.accept_offer().await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }

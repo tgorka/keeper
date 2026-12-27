@@ -230,7 +230,35 @@ pub struct LocalDispatcher {
     runtime: Runtime,
 }
 
+/// Non-owning handle to a [`LocalDispatcher`], for modules held inside the
+/// same [`Runtime`]. Breaks the `Module -> LocalDispatcher -> RuntimeInner ->
+/// Module` strong-reference cycle so dropping a `Runtime` releases every
+/// module and its open stores cleanly.
+#[derive(Clone)]
+pub struct WeakLocalDispatcher {
+    inner: std::sync::Weak<RuntimeInner>,
+}
+
+impl WeakLocalDispatcher {
+    /// Upgrade back to a [`LocalDispatcher`] while its [`Runtime`] is alive.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<LocalDispatcher> {
+        self.inner.upgrade().map(|inner| LocalDispatcher {
+            runtime: Runtime { inner },
+        })
+    }
+}
+
 impl LocalDispatcher {
+    /// Downgrade to a non-owning [`WeakLocalDispatcher`] for modules owned by
+    /// the same [`Runtime`].
+    #[must_use]
+    pub fn downgrade(&self) -> WeakLocalDispatcher {
+        WeakLocalDispatcher {
+            inner: Arc::downgrade(&self.runtime.inner),
+        }
+    }
+
     /// Dispatch an operation by id as a local caller.
     pub async fn call(&self, id: &str, input: Value) -> Reply {
         self.runtime

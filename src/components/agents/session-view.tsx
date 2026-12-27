@@ -43,7 +43,8 @@ import {
   hqStatusSubscribe,
   hqStatusUnsubscribe,
 } from "@/lib/ipc/client";
-import { takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { HeldWords } from "@/lib/kept-texts";
 import { runAgentCommand } from "@/lib/stores/agent-commands";
 import { agentSessionsStore, useAgentSessionsStore } from "@/lib/stores/agent-sessions";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -52,6 +53,26 @@ import {
   createConversationStores,
 } from "@/lib/stores/conversation-stores";
 import { syncErrorMessage } from "@/lib/stores/sync";
+
+/**
+ * Whether a native file drop at `at` (the page's own points, as wry hands over on macOS and Linux)
+ * landed inside `box`. A drop without coordinates is kept; a drop outside `box`'s rectangle or over
+ * an unrelated element (such as the River beside an Agents stone) is ignored (census [12]).
+ */
+function droppedInside(box: HTMLElement | null, at: { x: number; y: number } | undefined): boolean {
+  if (box === null || box.closest("[inert], [data-hidden]") !== null) return false;
+  if (at === undefined) return true;
+  const rect = box.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  if (at.x < rect.left || at.x > rect.right || at.y < rect.top || at.y > rect.bottom) {
+    return false;
+  }
+  const under = document.elementFromPoint?.(at.x, at.y);
+  if (under == null || under === document.body || under === document.documentElement) {
+    return true;
+  }
+  return box.contains(under);
+}
 
 /**
  * Mount keyed by (database, sessionId): no old page, draft or action can leak across databases.
@@ -89,6 +110,7 @@ export function SessionView({
   const [decidedFromBanner, setDecidedFromBanner] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [stores] = useState(createConversationStores);
+  const rootRef = useRef<HTMLElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   /** The archived session's read-only bar, folded as the composer's is (R601-01). */
@@ -109,21 +131,53 @@ export function SessionView({
       sending.current -= 1;
     }
   };
-  useKeptDraft(() =>
-    sending.current > 0 || written.current === "" ? null : { key: draftKey, text: written.current },
+  const openingToken = useRef({});
+  const vmNameRef = useRef<string | undefined>(undefined);
+  vmNameRef.current = vm?.displayName || vm?.title || undefined;
+  const draftWords = useRef<HeldWords | null>(null);
+  const draftVersion = useRef(0);
+  const submittedVersion = useRef<number | null>(null);
+  const sendingVersion = useRef(0);
+  const ensureDraftWords = () => {
+    draftWords.current ??= new HeldWords("session", draftKey, () =>
+      vmNameRef.current ? `Agent session: ${vmNameRef.current}` : "Agent session draft",
+    );
+    return draftWords.current;
+  };
+  const settleSessionDraft = (version = draftVersion.current) => {
+    if (draftWords.current !== null && version > 0) {
+      settleDraft(draftWords.current, version);
+    }
+  };
+  const bindDraft = useKeptDraft(() =>
+    (sending.current > 0 && draftVersion.current <= sendingVersion.current) ||
+    written.current === ""
+      ? null
+      : {
+          key: draftKey,
+          kind: "session",
+          text: written.current,
+          name: vmNameRef.current ? `Agent session: ${vmNameRef.current}` : "Agent session draft",
+          words: ensureDraftWords(),
+          version: draftVersion.current || 1,
+        },
   );
-  // An unavailable or archived session must leave the kept text readable.
-  const editable = vm?.complete === true && !vm.readOnly;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a session is keyed by database and id
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, into the composer just mounted
   useEffect(() => {
-    if (!editable) return;
-    const kept = takeDraft(draftKey);
+    const kept = takeDraft(draftKey, openingToken.current);
     if (kept !== null) {
+      draftWords.current = kept.words;
+      draftVersion.current = kept.version;
       written.current = kept.text;
       reportDraft(kept.text !== "");
       stores.composer.getState().restore(database, sessionId, kept.text);
     }
-  }, [editable]);
+    return () => {
+      if (draftWords.current !== null && !isHeldInDrafts(draftWords.current)) {
+        draftWords.current.loosen();
+      }
+    };
+  }, []);
   // Drives… in the list's right-click menu asks for this view's menu. Rust's first view of this
   // session answers it: with drives the menu opens; without (the role or the agent's profile
   // changed since the row was drawn) the request is dropped, so it never opens later on its own.
@@ -254,6 +308,7 @@ export function SessionView({
       .then(({ getCurrentWebview }) =>
         getCurrentWebview().onDragDropEvent((event) => {
           if (!active || event.payload.type !== "drop") return;
+          if (!droppedInside(rootRef.current, event.payload.position)) return;
           stores.attachments.getState().addMany(
             event.payload.paths.map((path) => ({
               id: attachmentId(),
@@ -510,6 +565,7 @@ export function SessionView({
 
   return (
     <section
+      ref={rootRef}
       aria-label="Agent session"
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
@@ -775,17 +831,39 @@ export function SessionView({
                 accountId={database}
                 roomId={sessionId}
                 disabled={!vm?.complete}
+                onSubmitStart={() => {
+                  submittedVersion.current = draftVersion.current;
+                }}
                 onDraftChange={(body) => {
+                  if (body === written.current) return;
                   written.current = body;
                   reportDraft(body !== "");
+                  if (body !== "") {
+                    const holder = ensureDraftWords();
+                    draftVersion.current += 1;
+                    void holder.turn;
+                    bindDraft();
+                  } else if (sending.current === 0) {
+                    settleSessionDraft();
+                  }
                 }}
                 // A session's files carry the words as their caption, so none ever follow.
-                onSendAttachments={(files, caption) => whileSending(attach(files, caption))}
+                onSendAttachments={async (files, caption) => {
+                  const sentVersion = submittedVersion.current ?? draftVersion.current;
+                  submittedVersion.current = null;
+                  sendingVersion.current = sentVersion;
+                  await whileSending(attach(files, caption));
+                  settleSessionDraft(sentVersion);
+                }}
                 resolveCommand={(draft) => agentCommandPreview(target, draft)}
                 onCommand={async ({ name, args }) => {
+                  const sentVersion = submittedVersion.current ?? draftVersion.current;
+                  submittedVersion.current = null;
+                  sendingVersion.current = sentVersion;
                   try {
                     const line = `/${name}${args === null ? "" : ` ${args}`}`;
                     const result = await whileSending(runCommand(name, line));
+                    settleSessionDraft(sentVersion);
                     return result.message ? { tone: "done", message: result.message } : null;
                   } catch (raw) {
                     // A refused `/stop` from under the banner is said there, once.
@@ -798,9 +876,13 @@ export function SessionView({
                 }}
                 resolveMention={resolveMention}
                 onSend={async (body) => {
+                  const sentVersion = submittedVersion.current ?? draftVersion.current;
+                  submittedVersion.current = null;
+                  sendingVersion.current = sentVersion;
                   await whileSending(
                     fromUnderBanner(() => agentSendLine(target, body, declines, ...noted())),
                   );
+                  settleSessionDraft(sentVersion);
                 }}
                 attachmentPreview={attachmentDraft.preview}
                 sendAccessory={vm && <SessionContextTrigger context={vm.context} />}

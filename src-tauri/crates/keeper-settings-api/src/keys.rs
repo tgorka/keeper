@@ -731,10 +731,12 @@ pub const KEYS: &[KeySpec] = &[
         family: false,
         scope: Scope::UserGlobal,
         travel: TravelClass::EveryDevice,
-        settable: Settable::Never("the model is chosen from the configured providers in Settings"),
+        settable: Settable::Never(
+            "Notes currently searches by words only; any saved embedding model is retained inactive",
+        ),
         shape: Shape::Json,
         default: "",
-        summary: "The provider and model chosen for meaning search; blank keeps search words-only.",
+        summary: "Retained inactive provider and model entry from earlier meaning search; Notes currently searches by words only.",
         example: "",
     },
     KeySpec {
@@ -1316,7 +1318,7 @@ pub const KEYS: &[KeySpec] = &[
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["journey", "inbox", "home", "agents"]),
         default: "journey",
-        summary: "Which primary view keeper starts on when the person has not moved yet on desktops (epic-open-and-read, C1-REQ-08, C1-REQ-10). Absent means the river (`journey`).",
+        summary: "Which primary view keeper starts on when the person has not moved yet, on a desktop and on a tablet (epic-open-and-read, C1-REQ-08, C1-REQ-10, D-116). A phone starts on its chats. Absent means the river (`journey`).",
         example: "\"inbox\"",
     },
     KeySpec {
@@ -1458,6 +1460,20 @@ pub const KEYS: &[KeySpec] = &[
         shape: Shape::Json,
         default: "",
         summary: "The pinned companion conversation on this device (its display name, thread id, and optional linked environment id); empty means none.",
+        example: "",
+    },
+    // AA A4-REQ-01: the shell reads it with keeper's other notices' settings.
+    KeySpec {
+        key: "companion.tell_needs",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "whether this device tells you when an agent needs you is chosen on it, in Settings; no file can set it",
+        ),
+        shape: Shape::Flag01,
+        default: "1",
+        summary: "Whether keeper shows a notice when an agent in the companion asks you a question or for approval. It says which conversation waits, never what is asked, and nothing is shown under Do-Not-Disturb.",
         example: "",
     },
     // D-91 (graph-modules E05 S3): the person's switch for sharing what this

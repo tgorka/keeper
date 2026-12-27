@@ -365,6 +365,7 @@ import {
   NotesPane,
 } from "@/components/notes/notes-pane";
 import { RESTORE_DEFAULTS } from "@/components/notes/space-list";
+import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
 import { COLUMN_RESIZER_LABEL } from "@/components/ui/resizable-columns";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { WINDOW_ROW_ATTR } from "@/components/ui/window-list";
@@ -377,7 +378,16 @@ import {
   notesHideServiceFilesSet,
   notesSubscribeChanges,
 } from "@/lib/ipc/client";
-import { COLUMN_FOLD_COOKIE, resetColumnFoldForTest } from "@/lib/stores/column-fold";
+import { STONE_BAR_PX } from "@/lib/places/stone-room";
+import { PaneWidthContext } from "@/lib/room/pane-width";
+import type { Rect } from "@/lib/room/room";
+import {
+  COLUMN_FOLD_COOKIE,
+  columnFoldStore,
+  columnsAtFirstRun,
+  readColumnFold,
+  resetColumnFoldForTest,
+} from "@/lib/stores/column-fold";
 import { notesFiltersStore, resetNotesFiltersStoreForTest } from "@/lib/stores/notes-filters";
 import { notesListStore, resetNotesListStoreForTest } from "@/lib/stores/notes-list";
 import {
@@ -580,6 +590,23 @@ describe("NotesPane rail fold", () => {
 describe("NotesPane columns", () => {
   const railFold = `${COLUMN_COLLAPSE_PREFIX} ${SURFACE_COLUMNS["notes-rail"].label}`;
   const listFold = `${COLUMN_COLLAPSE_PREFIX} ${SURFACE_COLUMNS["notes-list"].label}`;
+
+  it("stands in a narrow box of its own with the rail put away", async () => {
+    const at = (width: number) => (
+      <TooltipProvider>
+        <PaneWidthContext value={width}>
+          <NotesPane />
+        </PaneWidthContext>
+      </TooltipProvider>
+    );
+    const { rerender } = render(at(900));
+    await waitForRows("Pricing");
+    expect(screen.queryByRole("button", { name: railFold })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: listFold })).toBeInTheDocument();
+
+    rerender(at(980));
+    expect(screen.getByRole("button", { name: railFold })).toBeInTheDocument();
+  });
 
   it("folds the rail without taking the list with it", async () => {
     renderPane();
@@ -1455,5 +1482,121 @@ describe("service visibility in the mounted pane", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show service files" }));
     expect(notesFiltersStore.getState().hideServiceFiles).toBe(false);
     expect(notesFiltersStore.getState().text).toBe("Pricing");
+  });
+
+  it("positions Notes across 3 stones, 2 stones, 1 stone and full screen without ever remounting PanelStrip or NoteEditor", async () => {
+    columnFoldStore.setState({ columns: columnsAtFirstRun(), away: [], opened: null });
+    const threeFaces: Record<string, Rect> = {
+      rail: { left: 0, top: 0, width: 197, height: 543 },
+      list: { left: 249, top: 0, width: 257, height: 543 },
+      editor: { left: 558, top: 0, width: 518, height: 543 },
+    };
+    const twoFaces: Record<string, Rect> = {
+      list: { left: 0, top: 0, width: 307, height: 470 },
+      editor: { left: 365, top: 0, width: 523, height: 470 },
+    };
+    const bounds: Rect = { left: 251, top: 182, width: 1076, height: 543 };
+    const handle = { current: null as RoomHandle | null };
+    const element = (face: Rect | null, faces: Record<string, Rect> | null) => (
+      <TooltipProvider>
+        <RoomOverRiver
+          view="notes"
+          title="Notes"
+          face={face}
+          faces={faces}
+          makesWay={false}
+          handle={handle}
+          onLeave={() => {}}
+          onSize={() => {}}
+          onNeed={() => {}}
+        >
+          <NotesPane />
+        </RoomOverRiver>
+      </TooltipProvider>
+    );
+
+    const { rerender } = render(element(bounds, threeFaces));
+    await waitForRows("Pricing");
+    fireEvent.click(screen.getByText("Pricing"));
+    const editorEl = await screen.findByTestId("note-editor");
+    const stripEl = screen.getByRole("region", { name: "Open panels" });
+    const railEl = document.getElementById("column-notes-rail") as HTMLElement;
+    const listEl = document.getElementById("column-notes-list") as HTMLElement;
+    const dockEl = document.getElementById("column-notes-agent") as HTMLElement;
+
+    // 1. 3-stone layout: each column sits on its own stone face; editor starts below STONE_BAR_PX.
+    expect(railEl).toHaveAttribute("data-face", "rail");
+    expect(railEl).toHaveStyle({ left: "0px", top: "0px", width: "197px", height: "543px" });
+    expect(listEl).toHaveAttribute("data-face", "list");
+    expect(listEl).toHaveStyle({ left: "249px", top: "0px", width: "257px", height: "543px" });
+    expect(stripEl).toHaveAttribute("data-face", "editor");
+    expect(stripEl).toHaveStyle({
+      left: "558px",
+      top: `${STONE_BAR_PX}px`,
+      width: `${518 - 48}px`,
+      height: `${543 - STONE_BAR_PX}px`,
+    });
+    expect(dockEl).toHaveAttribute("data-face", "editor");
+    expect(dockEl).toHaveStyle({
+      left: `${558 + 518 - 48}px`,
+      top: `${STONE_BAR_PX}px`,
+      width: "48px",
+      height: `${543 - STONE_BAR_PX}px`,
+    });
+    expect(screen.queryAllByRole("separator")).toHaveLength(0);
+
+    // Manually folding notes-rail or notes-list on 3 stones clamps the folded strip to 48 px
+    // without remounting PanelStrip or NoteEditor.
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_COLLAPSE_PREFIX} notes rail` }));
+    expect(railEl).toHaveAttribute("data-folded", "true");
+    expect(railEl).toHaveStyle({ width: "48px" });
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_COLLAPSE_PREFIX} note list` }));
+    expect(listEl).toHaveAttribute("data-folded", "true");
+    expect(listEl).toHaveStyle({ width: "48px" });
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_EXPAND_PREFIX} notes rail` }));
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_EXPAND_PREFIX} note list` }));
+    expect(railEl).toHaveStyle({ width: "197px" });
+    expect(listEl).toHaveStyle({ width: "257px" });
+    // Clear the cookie writes from the manual toggles above before checking 2-stone auto-fold.
+    // biome-ignore lint/suspicious/noDocumentCookie: clearing cookie state before asserting 2-stone auto-fold does not mutate it
+    document.cookie = `${COLUMN_FOLD_COOKIE}=; path=/; max-age=0`;
+    columnFoldStore.setState({ columns: columnsAtFirstRun(), away: [], opened: null });
+
+    // 2. 3 stones -> 2 stones: rail auto-folds to 48 px on the list rock without writing the cookie.
+    rerender(element({ left: 212, top: 158, width: 888, height: 470 }, twoFaces));
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    expect(screen.getByRole("region", { name: "Open panels" })).toBe(stripEl);
+    expect(railEl).toHaveAttribute("data-face", "list");
+    expect(railEl).toHaveAttribute("data-folded", "true");
+    expect(railEl).toHaveStyle({ left: "0px", width: "48px", height: "470px" });
+    expect(listEl).toHaveStyle({ left: "48px", width: `${307 - 48}px`, height: "470px" });
+    expect(readColumnFold(document.cookie)["notes-rail"]).toBe(false);
+
+    // Clicking "Expand notes rail" on 2 stones unfolds the rail onto the list rock and folds list,
+    // without remounting the editor.
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_EXPAND_PREFIX} notes rail` }));
+    expect(railEl).not.toHaveAttribute("data-folded");
+    expect(listEl).toHaveAttribute("data-folded", "true");
+    expect(railEl).toHaveStyle({ left: "0px", width: `${307 - 48}px` });
+    expect(listEl).toHaveStyle({ left: `${307 - 48}px`, width: "48px" });
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+
+    // 3. 2 stones -> 1 stone -> full screen -> back to 3 stones: editor and PanelStrip stay ONE mount!
+    rerender(element({ left: 200, top: 158, width: 648, height: 470 }, null));
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    expect(screen.getByRole("region", { name: "Open panels" })).toBe(stripEl);
+    expect(stripEl).not.toHaveAttribute("data-face");
+
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    expect(screen.getByRole("region", { name: "Open panels" })).toBe(stripEl);
+
+    rerender(element(bounds, threeFaces));
+    fireEvent.click(screen.getByRole("button", { name: "Back to the stone" }));
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    expect(screen.getByRole("region", { name: "Open panels" })).toBe(stripEl);
+    expect(railEl).toHaveAttribute("data-face", "rail");
   });
 });

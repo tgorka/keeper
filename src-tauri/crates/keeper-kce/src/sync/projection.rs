@@ -5,12 +5,14 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use keeper_graph_protocol::private::{judge, Judged};
 use regex::Regex;
 use rusqlite::{params, Connection};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::private::Left;
 use super::{decimal, digest, rules, state, Meta, Query, INVALID, PROFILE, RULED};
 
 const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
@@ -33,6 +35,7 @@ CREATE TABLE edges(id TEXT PRIMARY KEY,from_id TEXT REFERENCES nodes,to_id TEXT 
 CREATE INDEX outbound ON edges(from_id);
 CREATE INDEX inbound ON edges(to_id);
 CREATE INDEX by_node ON files(node_id);
+CREATE TABLE withheld(content_id TEXT PRIMARY KEY) WITHOUT ROWID;
 ";
 
 pub(super) fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
@@ -41,37 +44,37 @@ pub(super) fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
 }
 
 #[derive(Deserialize, PartialEq)]
-struct Pin {
-    entry_id: String,
+pub(super) struct Pin {
+    pub(super) entry_id: String,
     revision: String,
-    content_id: String,
+    pub(super) content_id: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    node_id: Option<String>,
+    pub(super) node_id: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Entry {
+pub(super) struct Entry {
     #[serde(flatten)]
-    pin: Pin,
+    pub(super) pin: Pin,
     size: usize,
 }
 
 #[derive(Deserialize)]
-struct Node {
-    id: String,
-    kind: String,
+pub(super) struct Node {
+    pub(super) id: String,
+    pub(super) kind: String,
     title: String,
     revision: String,
-    tags: Vec<String>,
+    pub(super) tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct Edge {
+pub(super) struct Edge {
     id: String,
-    from_id: String,
-    to_id: String,
+    pub(super) from_id: String,
+    pub(super) to_id: String,
     #[serde(rename = "type")]
-    kind: String,
+    pub(super) kind: String,
     revision: String,
 }
 
@@ -104,14 +107,14 @@ pub(super) struct Manifest {
     pub generation: String,
     pub unchanged: bool,
     pub expires_ms: u64,
-    files: Vec<Entry>,
-    nodes: Vec<Node>,
-    edges: Vec<Edge>,
+    pub(super) files: Vec<Entry>,
+    pub(super) nodes: Vec<Node>,
+    pub(super) edges: Vec<Edge>,
     #[serde(default)]
-    memories: Vec<Value>,
+    pub(super) memories: Vec<Value>,
     /// In version 3 alone, and there also when there are none.
     #[serde(default)]
-    rules: Option<Vec<Value>>,
+    pub(super) rules: Option<Vec<Value>>,
 }
 
 impl Manifest {
@@ -181,7 +184,7 @@ struct Binding {
 pub(super) fn apply(
     db: &mut Connection,
     meta: &Meta,
-    doc: Manifest,
+    mut doc: Manifest,
     initialize: bool,
     query: &mut Query<'_>,
 ) -> Result<()> {
@@ -190,26 +193,30 @@ pub(super) fn apply(
         tx.execute_batch(SCHEMA)?;
     }
     meta.write(&tx)?;
+    // What is marked private is no part of it: whatever the marks of the map and the
+    // texts judged before tell is not even asked for.
+    let mut left = Left::of(&doc, &withheld(&tx)?);
+    left.take_from(&mut doc);
     tx.execute_batch("DELETE FROM edges; DELETE FROM nodes;")?;
     {
         let mut nodes = tx.prepare("INSERT INTO nodes VALUES (?,?,?,?,?)")?;
-        for node in doc.nodes {
+        for node in &doc.nodes {
             nodes.execute(params![
-                node.id,
-                node.kind,
-                node.title,
-                node.revision,
+                &node.id,
+                &node.kind,
+                &node.title,
+                &node.revision,
                 serde_json::to_string(&node.tags)?
             ])?;
         }
         let mut edges = tx.prepare("INSERT INTO edges VALUES (?,?,?,?,?)")?;
-        for edge in doc.edges {
+        for edge in &doc.edges {
             edges.execute(params![
-                edge.id,
-                edge.from_id,
-                edge.to_id,
-                edge.kind,
-                edge.revision
+                &edge.id,
+                &edge.from_id,
+                &edge.to_id,
+                &edge.kind,
+                &edge.revision
             ])?;
         }
     }
@@ -233,6 +240,17 @@ pub(super) fn apply(
         pending = rest;
     }
     let tx = db.transaction()?;
+    // And what a text that came now says of itself.
+    left.add_texts(&doc, &withheld(&tx)?);
+    left.take_from(&mut doc);
+    for entry in &left.entries {
+        tx.execute("DELETE FROM bindings WHERE entry_id=?", [entry])?;
+        tx.execute("DELETE FROM files WHERE entry_id=?", [entry])?;
+    }
+    for node in &left.nodes {
+        tx.execute("DELETE FROM edges WHERE from_id=?1 OR to_id=?1", [node])?;
+        tx.execute("DELETE FROM nodes WHERE id=?", [node])?;
+    }
     replace_memories(&tx, doc.memories)?;
     rules::replace(&tx, doc.rules)?;
     tx.execute(
@@ -252,6 +270,13 @@ pub(super) fn apply(
     ensure!(check == "ok", INVALID);
     tx.commit()?;
     Ok(())
+}
+
+/// The contents whose texts were judged and are not open, by their ids alone.
+fn withheld(db: &Connection) -> Result<HashSet<String>> {
+    let mut rows = db.prepare("SELECT content_id FROM withheld")?;
+    let rows = rows.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn replace_memories(db: &Connection, rows: Vec<Value>) -> Result<()> {
@@ -400,6 +425,13 @@ impl Document {
                     ),
             INVALID
         );
+        if judge(&self.text) != Judged::Open {
+            db.execute(
+                "INSERT OR IGNORE INTO withheld VALUES (?)",
+                [&pin.content_id],
+            )?;
+            return Ok(());
+        }
         db.execute(
             "INSERT INTO files VALUES (?,?,?,?,?,?)",
             params![

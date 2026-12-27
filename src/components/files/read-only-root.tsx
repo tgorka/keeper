@@ -52,6 +52,7 @@ import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
 import { openInKeeperbook } from "@/lib/keeperbook/open-in-keeperbook";
 import { isPageName } from "@/lib/keeperbook/page-name";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { useRoom } from "@/lib/room/room";
 import { filesTargetStore, useFilesTarget } from "@/lib/stores/files-target";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
@@ -249,6 +250,23 @@ export function ReadOnlyRootBrowser({
   const [opening, setOpening] = useState<string | null>(null);
   const [open, setOpen] = useState<ReadOnlyEntryVm | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const room = useRoom();
+  // Inside a room, Escape/Back closes versions first, then the inline file viewer, before leaving Files.
+  useEffect(() => {
+    if (!versionsOpen && open === null) return;
+    return room.within(() => {
+      if (versionsOpen) {
+        setVersionsOpen(false);
+        return true;
+      }
+      if (open !== null) {
+        pendingFocusRef.current = { to: "row", path: open.path };
+        setOpen(null);
+        return true;
+      }
+      return false;
+    });
+  }, [room, versionsOpen, open]);
   // Counts the times it holds something else beside the list: each is another file to the viewer.
   const [reread, setReread] = useState(0);
   const listTokenRef = useRef(0);
@@ -289,7 +307,13 @@ export function ReadOnlyRootBrowser({
   // The entry "Open in Files" asked for, marked until the folder changes.
   const [selected, setSelected] = useState<string | null>(null);
   // The entry still to select once its folder lists; dropped when the person goes elsewhere.
-  const [seeking, setSeeking] = useState<{ folder: string; entryId: string } | null>(null);
+  const [seeking, setSeeking] = useState<{
+    folder: string;
+    entryId: string;
+    open: boolean;
+  } | null>(null);
+  /** The file that was found and is to be open, until it is asked for. */
+  const [found, setFound] = useState<ReadOnlyEntryVm | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new folder clears the selection.
   useEffect(() => {
     setSelected(null);
@@ -380,7 +404,8 @@ export function ReadOnlyRootBrowser({
     setOpen(null);
     setPath(target.folder);
     seekingPagesRef.current = 0;
-    setSeeking({ folder: target.folder, entryId: target.entryId });
+    setFound(null);
+    setSeeking({ folder: target.folder, entryId: target.entryId, open: target.open === true });
     filesTargetStore.getState().take(target.seq);
   }, [target]);
 
@@ -437,6 +462,7 @@ export function ReadOnlyRootBrowser({
     if (entry) {
       setSelected(entry.id);
       pendingFocusRef.current = { to: "row", path: entry.path };
+      if (seeking.open && entry.kind !== "folder") setFound(entry);
       setSeeking(null);
       return;
     }
@@ -530,6 +556,15 @@ export function ReadOnlyRootBrowser({
   }, [phone, dropUpload, queueUpload]);
 
   async function handleOpenFile(entry: ReadOnlyEntryVm): Promise<void> {
+    if (
+      room.leadToOpen({
+        domain: root.domain,
+        node: entry.node?.id,
+        entryId: entry.id,
+      })
+    ) {
+      return;
+    }
     const token = ++openTokenRef.current;
     setNotice(null);
     setOpening(entry.id);
@@ -555,6 +590,13 @@ export function ReadOnlyRootBrowser({
       }
     }
   }
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: opened once, as a press on its row would.
+  useEffect(() => {
+    if (found === null) return;
+    setFound(null);
+    void handleOpenFile(found);
+  }, [found]);
 
   return (
     <section

@@ -106,6 +106,8 @@ is read from the file and written into it as ever, and the `#tags` in the text s
   was closed, if another device wrote in the file before keeper was open again.
 - **`private` counts wherever it is said.** A note its file calls private is hidden though its node does
   not say so, and such a tag comes off in the file alone: keeper writes no file for a tag.
+  Keeperbook's shelf leaves such notes out as well, but a device without a notes vault knows only what the
+  map says: there it still names a note that only its text calls private, and without a map any private note.
 - **Without a node everything is as before**: a vault in no drive, a drive that is not on the map, a
   phone, which has no graph, a note the import has not placed yet, and a saved space, whose name and
   query its own editor writes into its file.
@@ -414,17 +416,20 @@ from that list. The marks go when the query goes, when you switch notes, or on `
 editor. Folding is keeper's own, so `łódź` finds `Łódź` and `notatke` finds `notatkę`; the
 last word you typed matches as a prefix, so the list narrows as you type.
 
-**Meaning, if you have a model.** Settings → Notes search lets you pick an embedding model
-from a provider you already configured (Ollama today; a model that advertises `embedding`).
-With one chosen, every chunk is embedded through that provider's `/v1/embeddings` — paced in
-the background, never blocking the list — and a query is answered by words and by meaning
-together: a note that says *taxes* can answer `podatki`. Such a row says *matched by meaning*
-and carries no marks, because there is no word to mark. With no model chosen search is words
-only and the bar says so. keeper ships no model and downloads none (D-4, D-21).
+**Words only — meaning search is off.** Notes currently runs lexical (word) search only and
+sends no note text and no search queries to any embedding provider, even if a provider or
+embedding model was previously saved in Settings (saved settings are kept inactive). When
+`.keeper/search.db` is opened for writing, keeper enables `PRAGMA secure_delete = ON` and
+attempts to scrub any previously stored vectors, SQLite free pages (`VACUUM`), and pre-scrub WAL
+frames (`PRAGMA wal_checkpoint(TRUNCATE)`), while keeping FTS5 word search intact; if `VACUUM`
+or WAL truncation fails or encounters a busy concurrent reader, the pending scrub state is
+persisted and retried on subsequent writable opens and writes. keeper ships no model and
+downloads none (D-4, D-21).
 
 **What a drive leaves out of the search is left out here too** (D-60,
-[search.md](search.md#what-is-left-out)): a note in such a folder, or with such a tag, is found by its
-words alone or by its title alone, and is given to no model. It stays in the list and in its spaces.
+[search.md](search.md#what-is-left-out)): a note in such a folder, or with such a tag, is found by
+its words alone or by its title alone, and is given to no model. It stays in the list and in its
+spaces.
 
 **Service files.** The eye toggle in the bar hides `index.md`, `agents.md`, `claude.md` and
 `log.md` from the list, and the space definitions in each drive's spaces folder

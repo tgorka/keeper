@@ -26,8 +26,9 @@ mod history;
 mod lent;
 
 pub use history::{
-    Consent, ConsentScope, DriveError, DriveFacts, Drives, History, Reader, SessionFile,
-    StoreError, Written,
+    Consent, ConsentScope, DriveError, DriveFacts, Drives, History, NeighbourDriveQuery,
+    NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, Reader,
+    ResolvedNeighbourKind, ResolvedNeighbourNode, SessionFile, StoreError, Written,
 };
 pub use lent::{Clock, Redacted, Redactor, SecretError, Secrets, Switch};
 
@@ -67,6 +68,16 @@ pub enum CompanionError {
     /// The linked environment's machine did not answer (asleep or offline).
     #[error("the linked environment's machine did not answer")]
     PeerUnreachable,
+    /// The link to that environment has run out.
+    #[error("the link to that environment has expired")]
+    LinkExpired,
+    /// That environment does not take the link any more: it was taken back
+    /// there, or links are switched off there.
+    #[error("the linked environment refused the link")]
+    LinkRefused,
+    /// That environment answers, and its server does not give what was asked.
+    #[error("the linked environment's server does not give this")]
+    LinkTooOld,
     /// The server refused a command (an archived thread settled, a running
     /// one archived), or keeper refused what it answered: one sentence.
     #[error("{0}")]
@@ -195,6 +206,9 @@ pub struct ServerFacts {
 pub enum Pending {
     Question,
     Approval,
+    /// The server says that it waits, and not for what: all a linked machine's
+    /// list tells.
+    Unsaid,
 }
 
 /// One project, as the server lists it.
@@ -234,6 +248,9 @@ pub struct ThreadRecord {
     /// Whether a run is active (an active run id, or a run status).
     pub active: bool,
     pub pending: Option<Pending>,
+    /// Which request `pending` is: another one is another id. It names a
+    /// request and answers none: nothing of keeper's sends it back.
+    pub request_id: Option<String>,
     pub last_error: Option<String>,
     pub archived_at_ms: Option<u64>,
     /// Settled by hand or by the server (`settledOverride == "settled"`).
@@ -438,6 +455,9 @@ pub struct ThreadSnapshot {
     pub run_phase: RunPhase,
     pub last_error: Option<String>,
     pub pending: Option<PendingApproval>,
+    /// The ids of every request that waits for the person, of which a row names
+    /// one ([`ThreadRecord::request_id`]) and `pending` one.
+    pub waiting: Vec<String>,
     pub items: Vec<ThreadItem>,
 }
 
@@ -620,6 +640,53 @@ pub enum GrantState {
     None,
 }
 
+/// How a linked environment stands, as this device's server says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Answers,
+    /// It did not answer. The server cannot tell asleep from switched off.
+    Silent,
+    /// The link has run out.
+    Expired,
+    /// The link was taken back there, or links are off there.
+    Refused,
+    /// It answers, and its server gives no list of its conversations.
+    TooOld,
+}
+
+/// An environment the person linked in this device's server: never one of its
+/// addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerLink {
+    pub environment_id: String,
+    /// What the server calls it.
+    pub label: String,
+    pub state: LinkState,
+    pub expires_at_ms: Option<u64>,
+}
+
+/// The conversations of one linked environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkedThreads {
+    pub projects: Vec<ProjectRecord>,
+    pub threads: Vec<ThreadRecord>,
+    /// Whether these are all that were asked for: keeper stops at a limit.
+    pub complete: bool,
+}
+
+/// Whether keeper holds the credential that lists linked environments. The
+/// token itself never leaves the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListAccess {
+    /// The person did not switch the list on, or switched it off.
+    None,
+    Holds {
+        expires_at_ms: u64,
+    },
+    /// The person took it back in the server.
+    Revoked,
+}
+
 /// The most characters of a conversation's id: as many as the server's own
 /// router takes in one segment of an address.
 pub const THREAD_ID_MAX: usize = 512;
@@ -709,6 +776,107 @@ pub enum WindowSession {
     Holds { expires_at_ms: u64 },
     /// Its time has passed.
     Expired,
+}
+
+/// One recorded file change from a `ready`, non-conversation-only checkpoint
+/// of a local conversation, paired with its `root_run` scope directory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NeighbourCheckpointFile {
+    pub scope_cwd: String,
+    pub path: String,
+    pub at_ms: u64,
+}
+
+impl std::fmt::Debug for NeighbourCheckpointFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourCheckpointFile")
+            .field("at_ms", &self.at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One explicit pull-request association carried on a conversation's projection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NeighbourPull {
+    pub host: Option<String>,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub at_ms: u64,
+}
+
+impl std::fmt::Debug for NeighbourPull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourPull")
+            .field("number", &self.number)
+            .field("at_ms", &self.at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One candidate `keeper://d/…` token taken from a completed local user message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NeighbourNoteToken {
+    pub token: String,
+    pub at_ms: u64,
+}
+
+impl std::fmt::Debug for NeighbourNoteToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourNoteToken")
+            .field("at_ms", &self.at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a conversation ran in an explicit worktree, no worktree, or an
+/// explicit worktree whose wire value was invalid/oversized (never falls back
+/// to the project's main checkout).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum WorktreeBase {
+    #[default]
+    Absent,
+    Explicit(String),
+    Invalid,
+}
+
+impl std::fmt::Debug for WorktreeBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("Absent"),
+            Self::Explicit(_) => f.write_str("Explicit(<path>)"),
+            Self::Invalid => f.write_str("Invalid"),
+        }
+    }
+}
+
+/// Typed, bounded neighbour evidence extracted from one opening snapshot of a
+/// local conversation (`CompanionServer::neighbour_facts`, Story 3.3). Never
+/// carries raw frames, message prose, diffs, authors or credentials.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NeighbourFacts {
+    /// The thread's explicit worktree state (`Absent`, `Explicit(root)`, or `Invalid`).
+    pub worktree: WorktreeBase,
+    /// Checkpoint file paths with their `root_run` scope `cwd`, newest first.
+    pub checkpoint_files: Vec<NeighbourCheckpointFile>,
+    /// Explicit pull-request associations (excluding `stack-dismissed`), newest first.
+    pub pulls: Vec<NeighbourPull>,
+    /// Candidate `keeper://d/…` tokens from completed local user messages, newest first.
+    pub note_tokens: Vec<NeighbourNoteToken>,
+    /// `true` when any snapshot bound cut entries or the server reported omitted text/files.
+    pub partial: bool,
+}
+
+impl std::fmt::Debug for NeighbourFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourFacts")
+            .field("worktree", &self.worktree)
+            .field("checkpoint_files", &self.checkpoint_files.len())
+            .field("pulls", &self.pulls.len())
+            .field("note_tokens", &self.note_tokens.len())
+            .field("partial", &self.partial)
+            .finish()
+    }
 }
 
 /// Local speech transcriber status on this device's companion server
@@ -895,6 +1063,45 @@ pub trait CompanionServer: Send + Sync {
     /// End the window's session on the server and forget it here, as
     /// [`CompanionServer::revoke`] does keeper's.
     fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Whether keeper holds the credential that lists linked environments
+    /// (AA/AD-11), taking it anew in its last days.
+    fn list_access(&self) -> BoxFuture<'_, Result<ListAccess, CompanionError>> {
+        Box::pin(async { Ok(ListAccess::None) })
+    }
+    /// Take that credential: only at the person's own word, and only while keeper
+    /// holds its first. One granted other than asked, or not kept, is given back.
+    fn issue_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(async {
+            Err(CompanionError::Refused(Refusal::new(
+                "This companion server gives no list of other machines",
+            )))
+        })
+    }
+    /// Give it back, as [`CompanionServer::revoke`] does the first.
+    fn revoke_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// How many environments the person linked in this device's server, which
+    /// keeper's first credential may count.
+    fn other_machines(&self) -> BoxFuture<'_, Result<u32, CompanionError>> {
+        Box::pin(async { Ok(0) })
+    }
+    /// The environments linked in this device's server, and how each stands.
+    /// Asked of this device's server alone, as all that follows; with the list's
+    /// credential.
+    fn links(&self) -> BoxFuture<'_, Result<Vec<ServerLink>, CompanionError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// The conversations of the linked environment `environment_id`: those in
+    /// which something goes on, subagents' among them, when `live_only`; else
+    /// every one that is not settled, with the projects, and no subagent's.
+    fn linked_threads(
+        &self,
+        _environment_id: &str,
+        _live_only: bool,
+    ) -> BoxFuture<'_, Result<LinkedThreads, CompanionError>> {
+        Box::pin(async { Err(CompanionError::LinkNotPaired) })
+    }
     /// Local speech transcriber status on this device's companion server
     /// (`GET /api/voice/status`, CV/AD-14). Never calls any cloud route.
     fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
@@ -908,6 +1115,21 @@ pub trait CompanionServer: Send + Sync {
         _request: SpeechRequest,
     ) -> BoxFuture<'_, Result<String, SpeechFault>> {
         Box::pin(async { Err(SpeechFault::Unsupported(None)) })
+    }
+    /// Read one opening snapshot of `thread_id` on this device's companion server,
+    /// verifying that the discovered server matches `expected_environment_id` and
+    /// `still_eligible()` holds immediately before subscribing, bounded by `deadline`,
+    /// and that the snapshot matches `(thread_id, expected_project_id)`, then closing
+    /// the socket immediately (Story 3.3).
+    fn neighbour_facts(
+        &self,
+        _expected_environment_id: &str,
+        _thread_id: &str,
+        _expected_project_id: &str,
+        _deadline: std::time::Duration,
+        _still_eligible: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
+        Box::pin(async { Ok(NeighbourFacts::default()) })
     }
 }
 
@@ -983,6 +1205,34 @@ mod tests {
         let printed = format!("{req:?}");
         assert!(!printed.contains("SENTINEL"), "{printed}");
         assert!(printed.contains("pcm16_bytes: 20"), "{printed}");
+    }
+
+    /// Neighbour facts never print paths, URLs, or candidate tokens in `Debug`.
+    #[test]
+    fn neighbour_facts_debug_omits_sensitive_fields() {
+        let facts = NeighbourFacts {
+            worktree: WorktreeBase::Explicit("/SENTINEL/worktree".to_owned()),
+            checkpoint_files: vec![NeighbourCheckpointFile {
+                scope_cwd: "/SENTINEL/cwd".to_owned(),
+                path: "SENTINEL/file.rs".to_owned(),
+                at_ms: 10,
+            }],
+            pulls: vec![NeighbourPull {
+                host: Some("github.com".to_owned()),
+                repository: "SENTINEL/repo".to_owned(),
+                number: 42,
+                url: "https://github.com/SENTINEL/repo/pull/42".to_owned(),
+                at_ms: 20,
+            }],
+            note_tokens: vec![NeighbourNoteToken {
+                token: "keeper://d/work/node/SENTINEL".to_owned(),
+                at_ms: 30,
+            }],
+            partial: true,
+        };
+        let printed = format!("{facts:?}");
+        assert!(!printed.contains("SENTINEL"), "{printed}");
+        assert!(printed.contains("checkpoint_files: 1"), "{printed}");
     }
 
     /// Only what the person alone can mend ends a watch.

@@ -158,13 +158,18 @@ async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     assert_eq!(page.loaded(), ["/pair", "/thread/t1"]);
 
     // Taken back again, and this time the person says no: nothing is issued,
-    // nobody is asked again until the page leaves and comes back.
+    // and nobody is asked again however often the page comes back by itself,
+    // until the person takes it somewhere.
     page.will(false);
     through(&pairing, &page, &["/pair", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (2, 2));
+    through(&pairing, &page, &["/", "/pair", "/", "/pair", "/", "/pair"]).await;
+    assert_eq!((codes(&server), page.asked()), (2, 2));
+    lock(&pairing).want(at("/thread/t1"));
     page.will(false);
     through(&pairing, &page, &["/", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (2, 3));
+    lock(&pairing).want(at("/thread/t1"));
 
     // Signed in by hand while the person was being asked: their yes then
     // issues nothing and takes the page nowhere.
@@ -173,6 +178,56 @@ async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     through(&pairing, &page, &["/", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (2, 4));
     assert_eq!(page.codes_loaded(), 1);
+}
+
+/// The person chooses a conversation while keeper asks them whether to sign the
+/// page in, and the page signs itself in meanwhile: it goes to what they chose,
+/// whatever they answer then, and nowhere when they chose nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_chosen_while_the_person_is_asked_is_gone_to() {
+    /// Chooses, and signs in elsewhere, while the question stands.
+    struct Meanwhile<'a> {
+        pairing: &'a Mutex<Pairing>,
+        chosen: Option<Url>,
+        yes: bool,
+        loaded: Mutex<Vec<Url>>,
+    }
+    impl Page for Meanwhile<'_> {
+        fn load(&self, url: &Url) {
+            self.loaded.lock().expect("page").push(url.clone());
+        }
+        fn waits(&self) -> bool {
+            false
+        }
+        async fn ask(&self) -> bool {
+            let within = Duration::from_secs(60);
+            assert!(lock(self.pairing).wants_after(within, self.chosen.clone()));
+            self.yes
+        }
+        async fn sign_in(&self, confirmed: bool) -> Result<SignIn, OpError> {
+            assert!(!confirmed, "no code is asked for");
+            Ok(SignIn::AskFirst)
+        }
+    }
+    for (chosen, yes) in [
+        (Some("/env/t2"), true),
+        (Some("/env/t2"), false),
+        (None, true),
+    ] {
+        let pairing = window("/env/t1");
+        let page = Meanwhile {
+            pairing: &pairing,
+            chosen: chosen.map(at),
+            yes,
+            loaded: Mutex::default(),
+        };
+        let mut stands = Stands::default();
+        stands.at(PAIR.to_owned(), Instant::now());
+        assert!(step(&pairing, &stands, &page).await, "it is signed in");
+        let went: Vec<_> = chosen.map(at).into_iter().collect();
+        assert_eq!(*page.loaded.lock().expect("page"), went, "{chosen:?} {yes}");
+        assert!(!lock(&pairing).unwanted);
+    }
 }
 
 /// keeper is not connected: no code, no dialog, and nothing loaded.
@@ -344,4 +399,148 @@ fn pre_signed_first_open_skips_second_code_and_navigates_to_target() {
     assert!(fast.code(&good).is_some());
     fast_stands.at("/".to_owned(), after(10_200));
     assert_eq!(fast.seen(&fast_stands), Step::Go(at("/thread/t4")));
+}
+
+/// The person chooses a conversation while the page is being signed in: it is
+/// not sent away from the code, no second code is asked for, and it ends at
+/// what was chosen last.
+#[test]
+fn a_place_chosen_while_signing_in_waits_for_it() {
+    let start = Instant::now();
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    let long = Duration::from_secs(60);
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/"));
+    assert!(!pairing.signs(long), "nothing is on its way");
+    assert!(pairing.pre_sign(&good).is_some());
+    assert!(pairing.signs(long));
+    assert!(pairing.wants_after(long, Some(at("/thread/t1"))));
+    assert!(pairing.wants_after(long, Some(at("/thread/t2"))));
+    assert!(pairing.wants_after(long, None), "as it was");
+    let mut stands = Stands::default();
+    stands.at(PAIR.to_owned(), start);
+    assert_eq!(pairing.seen(&stands), Step::Nothing, "no second code");
+    assert!(pairing.signs(long), "still on its way");
+    stands.at("/".to_owned(), start);
+    assert_eq!(pairing.seen(&stands), Step::Go(at("/thread/t2")));
+    assert!(
+        !pairing.wants_after(long, Some(at("/thread/t3"))),
+        "signed in"
+    );
+    assert_eq!(
+        pairing.is_at(&stands),
+        at("/thread/t2"),
+        "and nothing noted"
+    );
+
+    // One that came to nothing does not hold the page for ever.
+    assert!(pairing.code(&good).is_some());
+    assert!(!pairing.signs(Duration::ZERO));
+}
+
+/// A page that is there and did not say where has not left the sign-in page: it
+/// is not taken off its code.
+#[test]
+fn a_page_that_stands_nowhere_yet_is_let_be() {
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/thread/t1"));
+    assert!(pairing.pre_sign(&good).is_some());
+    let mut stands = Stands::default();
+    stands.drew();
+    assert_eq!(pairing.seen(&stands), Step::Nothing);
+    stands.at(PAIR.to_owned(), Instant::now());
+    assert_eq!(pairing.seen(&stands), Step::Nothing, "no second code");
+    stands.at("/".to_owned(), Instant::now());
+    assert_eq!(pairing.seen(&stands), Step::Go(at("/thread/t1")));
+}
+
+/// So it is while the companion module is still asked for the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_chosen_while_a_code_is_asked_for_waits_for_it() {
+    struct Slow<'a>(&'a Mutex<Pairing>, Mutex<Vec<bool>>);
+    impl Page for Slow<'_> {
+        fn load(&self, _: &Url) {}
+        fn waits(&self) -> bool {
+            true
+        }
+        async fn ask(&self) -> bool {
+            false
+        }
+        async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
+            let signs = lock(self.0).signs(Duration::from_secs(60));
+            self.1.lock().expect("noted").push(signs);
+            Ok(SignIn::AskFirst)
+        }
+    }
+    let pairing = Mutex::new(Pairing::new(Url::parse(ORIGIN).expect("o"), at("/")));
+    let page = Slow(&pairing, Mutex::default());
+    let mut stands = Stands::default();
+    stands.at(PAIR.to_owned(), Instant::now());
+    assert!(!step(&pairing, &stands, &page).await);
+    assert_eq!(*page.1.lock().expect("noted"), [true]);
+    let after = lock(&pairing).signs(Duration::from_secs(60));
+    assert!(!after, "the person said no: the next open tries again");
+}
+
+/// After sign-in passes briefly through `A` on its way to `B`, reaching `B`
+/// clears the transition marker so a later return to `A` settles normally.
+#[test]
+fn leaving_marker_clears_once_another_path_is_reached() {
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    for first in ["/draft/d1", "/env-1/t1"] {
+        let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/env-1/t2"));
+        assert!(pairing.pre_sign(&good).is_some());
+        let mut stands = Stands::default();
+        stands.at(first.to_owned(), Instant::now());
+        stands.drew();
+        assert_eq!(pairing.seen(&stands), Step::Go(at("/env-1/t2")));
+        assert!(!pairing.settled(&stands), "{first}: still leaving");
+
+        stands.at("/env-1/t2".to_owned(), Instant::now());
+        assert_eq!(pairing.seen(&stands), Step::Nothing);
+        assert!(pairing.settled(&stands), "{first}: reached target");
+
+        stands.at(first.to_owned(), Instant::now());
+        assert_eq!(pairing.seen(&stands), Step::Nothing);
+        assert!(pairing.settled(&stands), "{first}: genuine return settles");
+        assert_eq!(pairing.is_at(&stands), at(first));
+    }
+}
+
+/// Core-S6: when a watch channel coalesces `B` and a genuine return to `A`
+/// before the worker samples again, the visit counter clears `leaving` on the
+/// single `seen(A)` call (including when `A` is a draft).
+#[test]
+fn coalesced_round_trip_clears_leaving_marker() {
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    for first in ["/draft/d1", "/env-1/t1"] {
+        let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/env-1/t2"));
+        assert!(pairing.pre_sign(&good).is_some());
+        let mut stands = Stands::default();
+        stands.at(first.to_owned(), Instant::now());
+        stands.drew();
+        assert_eq!(pairing.seen(&stands), Step::Go(at("/env-1/t2")));
+        assert!(!pairing.settled(&stands), "{first}: still leaving");
+
+        // Coalesced A -> B -> A before `seen` runs again.
+        stands.at("/env-1/t2".to_owned(), Instant::now());
+        stands.at(first.to_owned(), Instant::now());
+        assert_eq!(pairing.seen(&stands), Step::Nothing);
+        assert!(
+            pairing.settled(&stands),
+            "{first}: coalesced round-trip must settle"
+        );
+        assert_eq!(pairing.is_at(&stands), at(first));
+    }
 }

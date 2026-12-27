@@ -35,7 +35,7 @@ fn app_start_cmd(
     wait_ms: Option<u64>,
     for_ms: u64,
 ) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+    let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
     cmd.args(["--json", "debug", "app-start", "--data"])
         .arg(data);
     for db in dbs {
@@ -548,5 +548,95 @@ fn ac12_unsafe_directory_is_refused_before_the_lock() {
     assert!(
         !dir.path().join("hq").exists(),
         "hq/ must not be created for unsafe dir"
+    );
+}
+
+/// D-118: `debug app-start` must never open, lock, or create databases inside
+/// the app's own data directory (directly, under a subdirectory, or through a
+/// symlink) or inside a missing root with a surviving sibling `.latch`.
+#[test]
+fn debug_app_start_refuses_app_data_dir_and_locked_missing_root() {
+    let fake_root = tempfile::tempdir().expect("tempdir");
+    let fake_home = fake_root.path().join("home");
+    let fake_xdg = fake_root.path().join("xdg");
+    fs::create_dir_all(&fake_home).expect("mkdir home");
+    fs::create_dir_all(&fake_xdg).expect("mkdir xdg");
+    let app_dir = fake_xdg.join("dev.tgorka.keeper");
+    fs::create_dir_all(&app_dir).expect("mkdir app_dir");
+    fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let app_sub = app_dir.join("sub");
+    let app_link = fake_root.path().join("link-to-app");
+    std::os::unix::fs::symlink(&app_dir, &app_link).expect("symlink");
+
+    // A missing root with a surviving sibling `.latch`.
+    let gone = fake_root.path().join("gone");
+    let gone_latch = fake_root.path().join("gone.latch");
+    fs::create_dir(&gone_latch).expect("mkdir latch");
+    fs::write(gone_latch.join("latch"), b"").expect("write latch");
+
+    for target in [&app_dir, &app_sub, &app_link] {
+        let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
+        cmd.env("HOME", &fake_home)
+            .env("XDG_DATA_HOME", &fake_xdg)
+            .args(["--json", "debug", "app-start", "--data"])
+            .arg(target)
+            .args(["--database", "alpha", "--for-ms", "500"]);
+        let out = cmd.output().expect("run debug app-start");
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "expected exit 3 for {}; stdout={:?} stderr={:?}",
+            target.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(r#""error":"state_not_ours""#),
+            "expected state_not_ours for {}, got: {stdout}",
+            target.display()
+        );
+    }
+
+    // Story 2.3 (E02-REQ-17, INV-6, I1): a missing root with a surviving `.latch`
+    // refuses with dedicated recovery exit code 6 and `"reason":"recovery"`,
+    // without creating the missing directory.
+    {
+        let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
+        cmd.env("HOME", &fake_home)
+            .env("XDG_DATA_HOME", &fake_xdg)
+            .args(["--json", "debug", "app-start", "--data"])
+            .arg(&gone)
+            .args(["--database", "alpha", "--for-ms", "500"]);
+        let out = cmd.output().expect("run debug app-start");
+        assert_eq!(
+            out.status.code(),
+            Some(6),
+            "expected exit 6 for {}; stdout={:?} stderr={:?}",
+            gone.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(r#""reason":"recovery""#),
+            "expected recovery reason for {}, got: {stdout}",
+            gone.display()
+        );
+    }
+
+    assert!(
+        !app_dir.join("keeper.lock").exists(),
+        "app keeper.lock must not be created"
+    );
+    assert!(
+        !app_dir.join("keeper.db").exists(),
+        "app keeper.db must not be created"
+    );
+    assert!(!app_dir.join("hq").exists(), "app hq/ must not be created");
+    assert!(!app_sub.exists(), "app subdir must not be created");
+    assert!(
+        !gone.exists(),
+        "missing root with surviving latch must not be recreated"
     );
 }

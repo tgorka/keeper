@@ -4,13 +4,16 @@
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use keeper_ports::companion::{
-    Archived, CompanionError, Cursor, FinishedRun, Message, Page, Pending, PendingApproval,
-    ProjectRecord, Role, RunPhase, Snapshot, ThreadDelta, ThreadGroup, ThreadItem, ThreadRecord,
-    ThreadSnapshot, ToolCallRecord, ToolCallStatus, Transcript, WorkflowAskKindRecord,
-    WorkflowQuestionChoiceRecord, WorkflowQuestionLinkRecord, WorkflowQuestionRecord,
-    WorkflowRunRecord, WorkflowRunStepRecord, WorkflowSummaryRecord, WorkflowsSnapshot,
+    Archived, CompanionError, Cursor, FinishedRun, LinkState, Message, Page, Pending,
+    PendingApproval, ProjectRecord, Role, RunPhase, ServerLink, Snapshot, ThreadDelta, ThreadGroup,
+    ThreadItem, ThreadRecord, ThreadSnapshot, ToolCallRecord, ToolCallStatus, Transcript,
+    WorkflowAskKindRecord, WorkflowQuestionChoiceRecord, WorkflowQuestionLinkRecord,
+    WorkflowQuestionRecord, WorkflowRunRecord, WorkflowRunStepRecord, WorkflowSummaryRecord,
+    WorkflowsSnapshot, THREAD_ID_MAX,
 };
 use serde_json::{json, Value};
+
+use crate::{discover, limits};
 
 /// The most rows of one page of older settled conversations.
 pub(crate) const OLDER_MAX: u32 = 50;
@@ -48,7 +51,7 @@ pub(crate) fn iso(ms: u64) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value.get(field).and_then(Value::as_str)
 }
 
@@ -56,7 +59,7 @@ fn owned(value: &Value, field: &str) -> Option<String> {
     text(value, field).map(str::to_owned)
 }
 
-fn time(value: &Value, field: &str) -> Option<u64> {
+pub(crate) fn time(value: &Value, field: &str) -> Option<u64> {
     ms(text(value, field))
 }
 
@@ -120,13 +123,16 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
     let active = text(value, "activeRunId").is_some()
         || text(value, "activityRunStatus").is_some()
         || ACTIVE.contains(&status.as_str());
-    let pending = value
+    let request = value
         .get("pendingRuntimeRequest")
-        .filter(|request| request.is_object())
-        .map(|request| match text(request, "kind") {
-            Some("user_input") => Pending::Question,
-            _ => Pending::Approval,
-        });
+        .filter(|request| request.is_object());
+    let pending = request.map(|request| match text(request, "kind") {
+        Some("user_input") => Pending::Question,
+        _ => Pending::Approval,
+    });
+    let request_id = request
+        .and_then(|request| owned(request, "id"))
+        .filter(|id| !id.is_empty());
     let finished = match (
         owned(value, "latestRunId"),
         time(value, "latestRunCompletedAt"),
@@ -152,6 +158,7 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
         status,
         active,
         pending,
+        request_id,
         last_error: owned(value, "lastError"),
         archived_at_ms: time(value, "archivedAt"),
         settled: text(value, "settledOverride") == Some("settled"),
@@ -239,6 +246,134 @@ pub(crate) fn older(value: &Value, limit: u32) -> Result<Page, CompanionError> {
         threads: rows.into_iter().filter_map(thread).collect(),
         next,
     })
+}
+
+/// What another machine calls something: no longer than a line of it is shown.
+fn called(value: &Value, field: &str) -> String {
+    text(value, field)
+        .unwrap_or_default()
+        .chars()
+        .take(limits::LINKED_TEXT)
+        .collect()
+}
+
+/// An id another machine names a thing by: none longer than an id may be, since
+/// each is kept and copied with every page.
+fn named_by(value: &Value, field: &str) -> Option<String> {
+    owned(value, field).filter(|id| !id.is_empty() && id.chars().count() <= THREAD_ID_MAX)
+}
+
+fn next_page(value: &Value) -> Option<u64> {
+    value.get("nextCursor").and_then(Value::as_u64)
+}
+
+/// `t3_environment_links`' answer: every machine linked in the server whose own
+/// id is `here`. Its addresses, access and last error are not read.
+pub(crate) fn links(
+    value: &Value,
+    here: &Option<String>,
+) -> Result<Vec<ServerLink>, CompanionError> {
+    if !value.get("links").is_some_and(Value::is_array) {
+        return Err(CompanionError::Protocol);
+    }
+    Ok(rows(value, "links")
+        .filter_map(|link| {
+            // It becomes a segment of an address.
+            let environment_id = owned(link, "environmentId")
+                .filter(|id| discover::plain_id(id) && Some(id) != here.as_ref())?;
+            let state = match text(link, "status") {
+                Some("unreachable") => LinkState::Silent,
+                Some("expired") => LinkState::Expired,
+                // Also one keeper does not know: the machine's list says how it is.
+                _ => LinkState::Answers,
+            };
+            Some(ServerLink {
+                label: called(link, "label"),
+                state,
+                expires_at_ms: time(link, "expiresAt"),
+                environment_id,
+            })
+        })
+        .collect())
+}
+
+/// One row of `t3_thread_list`: only what a page of keeper's shows. It says that
+/// a conversation waits for the person, and not for what.
+fn linked_thread(value: &Value) -> Option<ThreadRecord> {
+    let id = owned(value, "threadId").filter(|id| discover::thread_id(id))?;
+    let status: String = text(value, "status")
+        .unwrap_or_default()
+        .chars()
+        .take(limits::LINKED_STATUS)
+        .collect();
+    let updated_at_ms = time(value, "updatedAt").unwrap_or_default();
+    let is = |field: &str| value.get(field).and_then(Value::as_bool) == Some(true);
+    let subagent_of = (text(value, "relationshipToParent") == Some("subagent"))
+        .then(|| named_by(value, "parentThreadId"))
+        .flatten();
+    let group = thread_group(value)
+        .filter(|group| group.id.chars().count() <= THREAD_ID_MAX)
+        .map(|group| ThreadGroup {
+            name: group.name.chars().take(limits::LINKED_TEXT).collect(),
+            ..group
+        });
+    Some(ThreadRecord {
+        project_id: named_by(value, "projectId").unwrap_or_default(),
+        title: called(value, "title"),
+        active: ACTIVE.contains(&status.as_str()),
+        pending: is("waitingForInput").then_some(Pending::Unsaid),
+        settled: is("settled"),
+        settled_at_ms: time(value, "settledAt"),
+        snoozed_until_ms: time(value, "snoozedUntil"),
+        // When it was pinned the row does not say, and no order either.
+        pinned_at_ms: is("pinned").then_some(updated_at_ms),
+        group,
+        updated_at_ms,
+        created_at_ms: time(value, "createdAt").unwrap_or_default(),
+        model: Some(called(value, "model")).filter(|model| !model.is_empty()),
+        subagent_of,
+        id,
+        status,
+        ..ThreadRecord::default()
+    })
+}
+
+/// A page of `t3_thread_list`, and the cursor of the next.
+pub(crate) fn linked_threads(
+    value: &Value,
+) -> Result<(Vec<ThreadRecord>, Option<u64>), CompanionError> {
+    if !value.get("threads").is_some_and(Value::is_array) {
+        return Err(CompanionError::Protocol);
+    }
+    let threads = rows(value, "threads").filter_map(linked_thread).collect();
+    Ok((threads, next_page(value)))
+}
+
+/// A page of `t3_project_list`, and the cursor of the next. Of a project's folder
+/// its last name alone is kept: where it lies is that machine's.
+pub(crate) fn linked_projects(
+    value: &Value,
+) -> Result<(Vec<ProjectRecord>, Option<u64>), CompanionError> {
+    if !value.get("projects").is_some_and(Value::is_array) {
+        return Err(CompanionError::Protocol);
+    }
+    let projects = rows(value, "projects")
+        .filter_map(|row| {
+            named_by(row, "id")?;
+            let project = project(row)?;
+            let folder = project.workspace_root.as_deref().and_then(|root| {
+                root.split(['/', '\\'])
+                    .rfind(|name| !name.is_empty())
+                    .map(|name| name.chars().take(limits::LINKED_TEXT).collect())
+            });
+            Some(ProjectRecord {
+                title: called(row, "title"),
+                workspace_root: folder,
+                ..project
+            })
+        })
+        .collect();
+    Ok((projects, next_page(value)))
 }
 
 fn attachment_names(item: &Value) -> Vec<String> {
@@ -335,7 +470,7 @@ fn tool_status(status: Option<&str>) -> ToolCallStatus {
     }
 }
 
-fn item_time(item: &Value) -> u64 {
+pub(crate) fn item_time(item: &Value) -> u64 {
     ["createdAt", "startedAt", "completedAt", "updatedAt"]
         .iter()
         .find_map(|field| time(item, field))
@@ -439,6 +574,27 @@ fn pending_approval_from_request(request: &Value) -> Option<PendingApproval> {
         prompt,
         at_ms: item_time(request),
     })
+}
+
+/// The ids of what waits for the person in a thread's projection, as its row
+/// names one of them: the requests that are pending, and the cards that ask for
+/// a secret or a link, which are turn items.
+fn waiting(projection: &Value) -> Vec<String> {
+    let requests = rows(projection, "runtimeRequests")
+        .filter(|request| text(request, "status") == Some("pending"));
+    let shown = rows(projection, "visibleTurnItems").filter_map(|entry| entry.get("item"));
+    let cards = shown.chain(rows(projection, "turnItems")).filter(|item| {
+        text(item, "status") == Some("waiting")
+            && matches!(text(item, "type"), Some("secret_request" | "link_request"))
+    });
+    let mut ids: Vec<String> = requests
+        .chain(cards)
+        .filter_map(|one| owned(one, "id"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Decode a single turn item into a [`ThreadItem`], ignoring unknown kinds (CO/AD-6).
@@ -601,6 +757,7 @@ pub(crate) fn thread_snapshot(
         run_phase: run_phase(raw_status, pending.is_some()),
         last_error,
         pending,
+        waiting: waiting(projection),
         items,
     })
 }

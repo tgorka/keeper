@@ -21,7 +21,12 @@ import {
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { filesTargetStore } from "@/lib/stores/files-target";
 import { homeStore } from "@/lib/stores/home";
-import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  holdViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import { openedLinkStore, openKeeperLink, openLinkTarget } from "./open-link";
@@ -31,7 +36,9 @@ describe("openLinkTarget", () => {
     resetRequestedPlaceForTest();
     primaryViewStore.setState({ view: "inbox" });
     openedLinkStore.setState({ latest: null, count: 0, held: null });
-    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: true });
   });
 
   it("redirects legacy keeper://view/sessions links to the Companion place on the river (C2-REQ-16)", () => {
@@ -81,10 +88,44 @@ describe("openLinkTarget", () => {
     info.mockRestore();
   });
 
-  it("only logs a view this device's home hides", () => {
+  it("routes keeper://view/graph to the River map when Graph is not linked on this build", () => {
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: false });
+    expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+  });
+
+  it("only logs keeper://view/graph when neither Graph nor River is present", () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: false });
+    homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] }));
+    expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(info).toHaveBeenCalledTimes(1);
+    homeStore.getState().reset();
+    info.mockRestore();
+  });
+
+  it("refuses keeper://view/graph without routing to River when Graph is linked (macOS) but hidden in home", () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: true });
     homeStore.getState().applyHome(homeVm({ hiddenViews: ["graph"] }));
     expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(info).toHaveBeenCalledTimes(1);
+    homeStore.getState().reset();
+    info.mockRestore();
+  });
+
+  it("only logs a view this device's home hides", () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] }));
+    expect(openLinkTarget({ kind: "view", view: "files" })).toBe(false);
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(info).toHaveBeenCalledTimes(1);
     homeStore.getState().reset();
@@ -186,6 +227,7 @@ describe("openKeeperLink", () => {
       drive: "tgdrive",
       folder: "reports",
       entryId: "E1",
+      open: true,
     });
   });
 
@@ -218,9 +260,154 @@ describe("openKeeperLink", () => {
   });
 
   it("hands any other target to openLinkTarget", async () => {
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, graphView: true });
     ipc.call.mockResolvedValue({ kind: "view", view: "graph" });
     expect(await openKeeperLink("keeper://view/graph")).toBe(true);
     expect(primaryViewStore.getState().view).toBe("graph");
     expect(ipc.roots).not.toHaveBeenCalled();
+
+    // Without Graph linked (Linux), keeper://view/graph lands on the River map.
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, graphView: false });
+    expect(await openKeeperLink("keeper://view/graph")).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+  });
+
+  it("opens keeper://view/<id> for every room, the River, and Settings through holdViewDoor (E01-REQ-09)", () => {
+    homeStore.getState().applyHome(homeVm());
+    capabilitiesStore.getState().applySnapshot({
+      ...DEFAULT_CAPABILITIES,
+      trayIcon: true,
+      recording: true,
+      notes: true,
+      graphView: true,
+    });
+    const transitions: PrimaryView[] = [];
+    const release = holdViewDoor((go, view) => {
+      transitions.push(view);
+      go();
+    });
+    try {
+      const targets = [
+        "home",
+        "inbox",
+        "archive",
+        "agents",
+        "approval",
+        "bridges",
+        "recording",
+        "recordings",
+        "sync",
+        "files",
+        "notes",
+        "keeperbook",
+        "graph",
+        RIVER_VIEW,
+        "settings",
+      ] as const;
+      primaryViewStore.setState({ view: "settings" });
+      for (const target of targets) {
+        expect(openLinkTarget({ kind: "view", view: target }), target).toBe(true);
+        expect(primaryViewStore.getState().view).toBe(target);
+      }
+      expect(transitions).toEqual([...targets]);
+    } finally {
+      release();
+    }
+  });
+
+  it("routes keeper://d/... path links through holdViewDoor and keeps drafts while a room is open", async () => {
+    const pathLink = "keeper://d/alpha/path/docs/guide.md";
+    ipc.call.mockResolvedValueOnce({
+      kind: "path",
+      server: "https://hq.example",
+      domain: "alpha",
+      path: "docs/guide.md",
+    });
+    ipc.roots.mockResolvedValueOnce([{ domain: "alpha", drive: "notes" }]);
+    ipc.list.mockResolvedValueOnce(listing("docs", [{ id: "E9", path: "docs/guide.md" }]));
+
+    primaryViewStore.setState({ view: "agents" });
+    const doorTargets: PrimaryView[] = [];
+    const { leaveKeepingDrafts } = await import("@/lib/kept-drafts");
+    const release = holdViewDoor((go, view) => {
+      doorTargets.push(view);
+      leaveKeepingDrafts(go);
+    });
+    const field = document.createElement("textarea");
+    const blurredAt: string[] = [];
+    field.addEventListener("blur", () => blurredAt.push(primaryViewStore.getState().view));
+    document.body.append(field);
+    field.focus();
+    try {
+      expect(await openKeeperLink(pathLink)).toBe(true);
+      expect(doorTargets).toEqual(["files"]);
+      expect(blurredAt).toEqual(["agents"]);
+      expect(primaryViewStore.getState().view).toBe("files");
+      expect(filesTargetStore.getState().target).toMatchObject({
+        domain: "alpha",
+        drive: "notes",
+        folder: "docs",
+        entryId: "E9",
+        open: true,
+      });
+    } finally {
+      field.remove();
+      release();
+    }
+  });
+
+  it("neither blurs activeElement nor parks a stale FilesTarget when holdViewDoor vetoes leaving (R4/M8)", async () => {
+    const pathLink = "keeper://d/alpha/path/docs/veto.md";
+    ipc.call.mockResolvedValueOnce({
+      kind: "path",
+      server: "https://hq.example",
+      domain: "alpha",
+      path: "docs/veto.md",
+    });
+    ipc.roots.mockResolvedValueOnce([{ domain: "alpha", drive: "notes" }]);
+    ipc.list.mockResolvedValueOnce(listing("docs", [{ id: "E10", path: "docs/veto.md" }]));
+
+    primaryViewStore.setState({ view: "agents" });
+    let pendingCommit: (() => void) | null = null;
+    const release = holdViewDoor((go) => {
+      pendingCommit = go;
+    });
+    const field = document.createElement("textarea");
+    let blurs = 0;
+    field.addEventListener("blur", () => {
+      blurs += 1;
+    });
+    document.body.append(field);
+    field.focus();
+    try {
+      // View link while door vetoes/holds: must NOT blur the active field prematurely.
+      expect(openLinkTarget({ kind: "view", view: "sync" })).toBe(true);
+      expect(primaryViewStore.getState().view).toBe("agents");
+      expect(blurs).toBe(0);
+      expect(document.activeElement).toBe(field);
+
+      // Path link while door vetoes/holds: must NOT blur OR park a stale FilesTarget.
+      pendingCommit = null;
+      expect(await openKeeperLink(pathLink)).toBe(true);
+      expect(primaryViewStore.getState().view).toBe("agents");
+      expect(filesTargetStore.getState().target).toBeNull();
+      expect(blurs).toBe(0);
+      expect(document.activeElement).toBe(field);
+
+      // Once the door approves, both view switch and FilesTarget commit together.
+      expect(pendingCommit).not.toBeNull();
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe("files");
+      expect(filesTargetStore.getState().target).toMatchObject({
+        domain: "alpha",
+        drive: "notes",
+        folder: "docs",
+        entryId: "E10",
+        open: true,
+      });
+    } finally {
+      field.remove();
+      release();
+    }
   });
 });

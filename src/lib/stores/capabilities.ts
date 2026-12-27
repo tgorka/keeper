@@ -34,6 +34,8 @@ export const DEFAULT_CAPABILITIES: CapabilitiesVm = Object.freeze({
   transcription: false,
   notes: false,
   overlayTitleBar: false,
+  companionInside: false,
+  graphView: false,
 });
 
 export interface CapabilitiesState {

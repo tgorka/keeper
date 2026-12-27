@@ -54,6 +54,30 @@ static PAIR: Mutex<Option<OwnedFd>> = Mutex::new(None);
 /// The channel to `keeperd`, once attached.
 static CHANNEL: OnceLock<Arc<ShellChannel>> = OnceLock::new();
 
+/// Derived-key handles held by a protected `Mode::Shell` window so they are
+/// wiped immediately when `keeperd`'s pair closes or the window exits.
+static PROTECTION_HANDLES: OnceLock<(keeper_keyed::Keyed, Arc<keeper_sealed::SealedPort>)> =
+    OnceLock::new();
+
+/// Record the unlocked `keeper-keyed` and `keeper-sealed` handles for this
+/// protected shell process so [`wipe_protection_keys`] locks both on exit.
+#[cfg(target_os = "linux")]
+pub(crate) fn store_protection_handles(
+    keyed: keeper_keyed::Keyed,
+    sealed: Arc<keeper_sealed::SealedPort>,
+) {
+    let _ = PROTECTION_HANDLES.set((keyed, sealed));
+}
+
+/// Wipe derived database and sealing keys held by this shell process
+/// (idempotent; no-op in `Never` mode).
+pub(crate) fn wipe_protection_keys() {
+    if let Some((keyed, sealed)) = PROTECTION_HANDLES.get() {
+        let _ = sealed.lock(Duration::from_secs(5));
+        keyed.lock();
+    }
+}
+
 /// Set once the attach has settled (attached or refused).
 static SETTLED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
@@ -78,6 +102,9 @@ pub(crate) fn notify_report() {
 /// How long the attach waits for the first binding to this device's domains
 /// (the agents server's start), so the first report names them.
 const BIND_WAIT: Duration = Duration::from_secs(30);
+
+/// How often a window that waits for its domains looks whether keeperd is still there.
+const CLOSED_LOOK: Duration = Duration::from_millis(200);
 
 /// This process's hosting: `Embedded(Embedded)` unless `run` said
 /// otherwise.
@@ -315,13 +342,24 @@ fn hosted_modules(runtime: &keeper_runtime::Runtime) -> Vec<String> {
 /// `agents.server_url`, and the agents server's settings (story E05 S2). No domain: `keeperd` holds them since story E05 S1
 /// (D-1), and the window opens no replica.
 fn report(data_dir: &Path, runtime: &keeper_runtime::Runtime) -> AttachReport {
+    let all_vaults = crate::notes_vault::vaults();
+    let vault_default_templates = all_vaults
+        .iter()
+        .filter_map(|vault| {
+            let tpl = vault
+                .config
+                .default_template
+                .as_deref()
+                .map(str::trim)
+                .filter(|tpl| !tpl.is_empty())?;
+            Some((vault.id.clone(), tpl.to_owned()))
+        })
+        .collect();
     AttachReport {
         modules: hosted_modules(runtime),
         domains: Vec::new(),
-        vaults: crate::notes_vault::vaults()
-            .into_iter()
-            .map(|vault| vault.id)
-            .collect(),
+        vaults: all_vaults.into_iter().map(|vault| vault.id).collect(),
+        vault_default_templates,
         server_url: server_url(data_dir),
     }
 }
@@ -422,22 +460,120 @@ pub(crate) fn attach(app: AppHandle, data_dir: PathBuf) {
         match attached {
             Ok(channel) => {
                 channel.closed().await;
-                tracing::info!(target: "keeper::shell", "keeper's background service closed the window's channel; keeper's window exits");
-                app.exit(0);
+                wipe_protection_keys();
+                // Said in the log by the stop itself, once its deadline stands.
+                crate::quitting::by_system(&app, "the background service stopped");
             }
             Err(AttachRefusal::Digest { ours, theirs }) => {
+                wipe_protection_keys();
                 tracing::warn!(target: "keeper::shell", %ours, %theirs, "keeper's background service runs a different version of keeper; the window does not attach");
                 crate::launch::offer_restart(
                     &app,
                     "keeper's background service runs a different version of keeper.",
+                    // Only once keeper really goes: the person may be asked, and stay.
+                    crate::quitting::then_restart_service,
                 );
             }
             Err(error) => {
+                wipe_protection_keys();
+                crate::quitting::by_system(
+                    &app,
+                    "the background service does not take this window",
+                );
                 tracing::error!(target: "keeper::shell", %error, "keeper's window could not attach to keeper's background service");
-                app.exit(1);
             }
         }
     });
+}
+
+/// Whether the window's domains are bound in time.
+async fn binds(core: &Arc<keeper_daemon::Core>) -> bool {
+    #[cfg(debug_assertions)]
+    if crate::quitting::stalls("bind") {
+        tokio::time::sleep(BIND_WAIT).await;
+    }
+    core.bound(BIND_WAIT).await
+}
+
+/// The other end of `stream` is closed. keeperd may stop while its window still starts,
+/// and waits for it then.
+async fn closed(stream: &tokio::net::UnixStream) {
+    while !is_closed(stream) {
+        tokio::time::sleep(CLOSED_LOOK).await;
+    }
+}
+
+/// Asked of the channel and not read from it: what keeperd wrote last may still lie there
+/// before its end, and nobody reads it any more.
+#[cfg(not(target_os = "macos"))]
+fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // A hang-up is told whether it is asked for or not.
+    let mut end = [PollFd::new(&stream, PollFlags::empty())];
+    match poll(&mut end, Some(&now)) {
+        Ok(_) => end[0]
+            .revents()
+            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL),
+        Err(error) => error != rustix::io::Errno::INTR,
+    }
+}
+
+/// Asked of the channel and not read from it: what keeperd wrote last may still lie there
+/// before its end, and nobody reads it any more.
+///
+/// On macOS, `poll` with an empty event mask misses `POLLHUP` when unread bytes remain
+/// in the receive buffer; `kqueue`'s `EVFILT_READ` reports `EV_EOF` as soon as the peer
+/// has closed (`SS_CANTRCVMORE`), even behind unread bytes, without consuming them.
+/// Audited function-level `#[allow(unsafe_code)]`
+/// (`docs/constraints-and-limitations.md`, *Audited unsafe FFI*).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd as _;
+
+    use rustix::event::kqueue::{kevent, kqueue, Event, EventFilter, EventFlags};
+    use rustix::io::Errno;
+
+    fn is_transient(error: Errno) -> bool {
+        matches!(error, Errno::INTR | Errno::NOMEM | Errno::AGAIN)
+    }
+
+    // Do not report the peer closed when allocating the probe kqueue fails under
+    // transient fd/memory pressure (e.g. EMFILE/ENFILE/ENOMEM/EINTR).
+    let Ok(kq) = kqueue() else {
+        return false;
+    };
+    let change = [Event::new(
+        EventFilter::Read(stream.as_fd().as_raw_fd()),
+        EventFlags::ADD | EventFlags::ONESHOT,
+        std::ptr::null_mut(),
+    )];
+    let mut out = [MaybeUninit::<Event>::uninit(); 1];
+    // SAFETY: `kevent` requires every file descriptor named in `change` to remain valid
+    // for the lifetime of `kq`. `stream` is borrowed via `AsFd` for this whole call, and
+    // `kq` is a local `OwnedFd` dropped before `is_closed` returns.
+    match unsafe { kevent(&kq, &change, &mut out, Some(Duration::ZERO)) } {
+        Ok((ready, _)) => ready.iter().any(|event| {
+            let flags = event.flags();
+            if flags.contains(EventFlags::EOF) {
+                return true;
+            }
+            if flags.contains(EventFlags::ERROR) {
+                return match i32::try_from(event.data()) {
+                    Ok(0) => false,
+                    Ok(raw) => !is_transient(Errno::from_raw_os_error(raw)),
+                    Err(_) => true,
+                };
+            }
+            false
+        }),
+        Err(error) => !is_transient(error),
+    }
 }
 
 async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel>, AttachRefusal> {
@@ -462,7 +598,13 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
         crate::daemon_shell::ports(),
         watching,
     ));
-    if !core.bound(BIND_WAIT).await {
+    let bound = tokio::select! {
+        bound = binds(&core) => bound,
+        () = closed(&stream) => {
+            return Err(AttachRefusal::Protocol("the pair closed before the window attached".into()));
+        }
+    };
+    if !bound {
         tracing::warn!(target: "keeper::shell", "keeper's window attaches before its domains were bound");
     }
     let first = report(data_dir, &core.runtime());
@@ -627,7 +769,10 @@ fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachRep
             mirror_server_url();
             core.set_ticked_vaults(keeperds_vaults(&channel).await);
             let current = report(&data_dir, &core.runtime());
-            if current.vaults != last.vaults || current.modules != last.modules {
+            if current.vaults != last.vaults
+                || current.vault_default_templates != last.vault_default_templates
+                || current.modules != last.modules
+            {
                 channel.domains(&current);
                 last = current;
             }
@@ -770,6 +915,30 @@ mod tests {
             assert!(matches!(answer, Ok(None)), "{data_lock}: {answer:?}");
             assert!(!dir.path().join("elsewhere").exists(), "never followed");
         }
+    }
+
+    /// The end of the channel is seen also behind words nobody read, without reading them.
+    #[test]
+    fn a_closed_channel_is_seen_behind_what_was_written_last() {
+        use std::io::{Read as _, Write as _};
+        let (mut ours, mut keeperds) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!super::is_closed(&ours));
+        keeperds.write_all(b"{}\n").unwrap();
+        assert!(!super::is_closed(&ours));
+        drop(keeperds);
+        assert!(super::is_closed(&ours));
+        let mut unread = Vec::new();
+        ours.read_to_end(&mut unread).unwrap();
+        assert_eq!(unread, b"{}\n");
+    }
+
+    /// An empty closed channel is seen at once.
+    #[test]
+    fn an_empty_closed_channel_is_seen() {
+        let (ours, keeperds) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!super::is_closed(&ours));
+        drop(keeperds);
+        assert!(super::is_closed(&ours));
     }
 
     /// An unsafe data directory fails closed with a sentence.

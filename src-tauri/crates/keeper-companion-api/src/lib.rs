@@ -20,15 +20,17 @@
 //! | `companion.keep` | decide | no |
 //! | `companion.save` | decide | yes |
 //! | `companion.settings` | secret | no |
-//! | `companion.window`, `companion.window_sign_in` | secret | never, and not the main window either |
+//! | `companion.other_machines` | decide | no |
+//! | `companion.window`, `companion.window_sign_in`, `companion.needs` | secret | never, and not the main window either |
 //!
 //! A `secret` or `decide` operation is never reachable from a door (the
 //! command line, MCP, the browser): it answers there as an unknown id does.
-//! The last two are keeper's own native opener's, in its own process
+//! The last three are keeper's own native code's, in its own process
 //! ([`NATIVE_ONLY`]): where the companion window goes, which issues nothing,
-//! and the one-time code that signs it in. No webview ever receives either.
+//! the one-time code that signs it in, and which conversations wait for the
+//! person, for the notices keeper shows. No webview ever receives any.
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
+use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -74,6 +76,10 @@ pub const WORKFLOW_ANSWER: &str = "companion.workflow_answer";
 pub const WORKFLOW_CANCEL: &str = "companion.workflow_cancel";
 /// Start a local workflow run with an idempotency key and JSON object input.
 pub const WORKFLOW_START: &str = "companion.workflow_start";
+/// Show the conversations of the other machines the person linked in the
+/// companion, or show them no more: takes a second credential, for reading alone,
+/// or gives it back (AA/AD-11).
+pub const OTHER_MACHINES: &str = "companion.other_machines";
 /// What Settings shows: what was found, the projects known, what the person
 /// chose to keep, and the drives with their readers.
 pub const SETTINGS: &str = "companion.settings";
@@ -83,6 +89,12 @@ pub const WINDOW: &str = "companion.window";
 /// The address with the one-time code that signs the companion window in:
 /// keeper's own native opener's.
 pub const WINDOW_SIGN_IN: &str = "companion.window_sign_in";
+/// Which conversations wait for the person now, a long poll: for the notices
+/// keeper's own native code shows.
+pub const NEEDS: &str = "companion.needs";
+/// Files, pull requests, notes and people linked to one conversation on this
+/// device, resolved in memory for keeper's main window alone (Story 3.3).
+pub const NEIGHBOURS: &str = "companion.neighbours";
 
 /// The operations the detached Atlas window (`journey-*`) may dispatch, by
 /// name (CO/AD-4, CV/AD-3, CV/AD-14): every other `companion.*` is refused to it.
@@ -105,7 +117,7 @@ pub const DETACHED_ATLAS: &[&str] = &[
 
 /// The operations no webview may dispatch, keeper's main window included:
 /// their answers stay in keeper's own process (CO/AD-4, CO/AD-8).
-pub const NATIVE_ONLY: &[&str] = &[WINDOW, WINDOW_SIGN_IN];
+pub const NATIVE_ONLY: &[&str] = &[WINDOW, WINDOW_SIGN_IN, NEEDS];
 
 /// The reason of the refusal of a sign-in the person was not asked about
 /// ([`WINDOW_SIGN_IN`], CO/AD-8): ask, then send `confirmed`.
@@ -121,6 +133,18 @@ pub const LINK_NOT_PAIRED: &str = "link_not_paired";
 /// The reason when a linked environment's machine did not answer (asleep or
 /// offline; CV/AD-5, C2-REQ-08).
 pub const PEER_UNREACHABLE: &str = "peer_unreachable";
+/// The reason when the link to an environment has run out.
+pub const LINK_EXPIRED: &str = "link_expired";
+/// The reason when a linked environment does not take the link any more.
+pub const LINK_REFUSED: &str = "link_refused";
+/// The reason when a linked environment's server does not give what was asked.
+pub const LINK_TOO_OLD: &str = "link_too_old";
+/// The reason of the refusal to change, save, write to or stop another machine's
+/// conversation: keeper speaks to this device's server alone (AA/AD-11).
+pub const OTHER_MACHINE: &str = "other_machine";
+/// The reason when a neighbour lookup misses cache during the cooldown window
+/// (Story 3.3).
+pub const NEIGHBOURS_BUSY: &str = "neighbours_busy";
 /// The reason when T3's local transcriber is busy (C2-REQ-21).
 pub const SPEECH_BUSY: &str = "speech_busy";
 /// The reason when no local speech model is installed in T3 yet (C2-REQ-21).
@@ -377,16 +401,147 @@ pub struct ThreadGroupVm {
     pub name: String,
 }
 
+/// Which machine a conversation is on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadMachineVm {
+    /// Its companion server's environment id. Two machines may hold a conversation
+    /// of the same id: compare both.
+    pub environment_id: String,
+    /// What the companion calls it; empty for this device.
+    pub label: String,
+    /// This device: only its conversations may be changed.
+    pub here: bool,
+    /// When this row is from, once its machine does not answer for it; `null`
+    /// while it does. A row with a time says how it was, not how it is.
+    #[ts(type = "number | null")]
+    pub old_ms: Option<u64>,
+}
+
+/// How a linked machine stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MachineState {
+    Answers,
+    /// It does not answer: nobody can tell asleep from switched off.
+    Silent,
+    /// The link to it has run out.
+    Expired,
+    /// It does not take the link any more.
+    Refused,
+    /// It answers, and gives no list.
+    TooOld,
+}
+
+/// A machine the person linked in the companion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LinkedMachineVm {
+    pub environment_id: String,
+    pub label: String,
+    pub state: MachineState,
+    /// When it gave its list last; `null` before the first.
+    #[ts(type = "number | null")]
+    pub heard_at_ms: Option<u64>,
+    /// Whether its rows are all it has: keeper stops at a limit.
+    pub complete: bool,
+    /// Why it gives no list, and what to do; `null` while it answers.
+    pub sentence: Option<String>,
+}
+
+/// Whether the conversations of the other machines are shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum OtherMachinesAccess {
+    #[default]
+    Off,
+    On,
+    /// The person took keeper's access to them back in the companion.
+    TakenBack,
+    /// keeper could not tell whether it holds its access: it may be given back.
+    Unknown,
+}
+
+/// The list of the other machines as a whole: what the person switched, and
+/// what is left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OtherMachinesVm {
+    pub access: OtherMachinesAccess,
+    /// That other machines are left out, and why; `null` where none is.
+    pub sentence: Option<String>,
+}
+
+/// Why the machine called `label` gives no list, in one sentence.
+#[must_use]
+pub fn machine_sentence(state: MachineState, label: &str) -> Option<String> {
+    let name = if label.trim().is_empty() {
+        "A linked machine"
+    } else {
+        label
+    };
+    Some(match state {
+        MachineState::Answers => return None,
+        MachineState::Silent => format!("{name} does not answer."),
+        MachineState::Expired => {
+            format!("The link to {name} has expired. Link it again in T3 Code.")
+        }
+        MachineState::Refused => {
+            format!("{name} does not accept the link any more. Link it again in T3 Code.")
+        }
+        MachineState::TooOld => {
+            format!("{name} answers, but gave no list. If that stays so, update T3 Code there.")
+        }
+    })
+}
+
+/// That other machines are left out, in one sentence: `unreadable` when the
+/// companion answers in a way keeper does not read, `left_out` how many it links.
+#[must_use]
+pub fn others_sentence(
+    access: OtherMachinesAccess,
+    unreadable: bool,
+    left_out: u32,
+) -> Option<String> {
+    match access {
+        OtherMachinesAccess::On if unreadable => Some(
+            "T3 Code gave no list of your other machines that keeper can read, so only this device is shown."
+                .to_owned(),
+        ),
+        OtherMachinesAccess::On => None,
+        OtherMachinesAccess::TakenBack => Some(
+            "You took keeper's access to your other machines back in T3 Code, so only this device is shown."
+                .to_owned(),
+        ),
+        OtherMachinesAccess::Unknown => Some(
+            "keeper could not check its access to your other machines now. Switch this off to give it back."
+                .to_owned(),
+        ),
+        OtherMachinesAccess::Off => match left_out {
+            0 => None,
+            1 => Some("The conversations of 1 other machine are left out.".to_owned()),
+            many => Some(format!("The conversations of {many} other machines are left out.")),
+        },
+    }
+}
+
 /// One conversation of a shelf. Every text has passed the redactor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ThreadRowVm {
     pub id: String,
+    pub machine: ThreadMachineVm,
     pub title: String,
     pub project: ThreadProjectVm,
     pub state: ThreadState,
-    /// What a conversation waiting for the person asks for; `null` otherwise.
+    /// What a conversation waiting for the person asks for; `null` otherwise, and
+    /// where the server says only that it waits.
     pub needs: Option<ThreadNeeds>,
     pub pinned: bool,
     /// The companion's own sort key among pinned conversations; `null` when
@@ -437,6 +592,11 @@ pub struct ThreadsInput {
     #[serde(default)]
     #[ts(optional)]
     pub limit: Option<u32>,
+    /// Also the active conversations of linked machines, among this device's.
+    /// Who does not ask for them gets this device's alone.
+    #[serde(default)]
+    #[ts(optional)]
+    pub machines: Option<bool>,
 }
 
 /// One page of a shelf.
@@ -447,14 +607,25 @@ pub struct ThreadsPageVm {
     /// The index's revision this page was read at.
     #[ts(type = "number")]
     pub revision: u64,
+    /// Monotonic revision of local drive bindings, held domains, and file
+    /// visibility observed by this daemon. Rises only on drive/domain/file
+    /// visibility changes, never on ordinary conversation churn.
+    #[serde(default)]
+    #[ts(type = "number", optional)]
+    pub drives_revision: u64,
     /// The companion server's environment id: lets keeper tell a saved
     /// conversation of this machine's T3 from another machine's even when this
     /// shelf is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub environment_id: Option<String>,
+    /// `active` counts the rows of linked machines where they were asked for;
+    /// the other two are this device's alone.
     pub counts: ShelfCountsVm,
     pub rows: Vec<ThreadRowVm>,
+    /// The linked machines whose rows were asked for, by name.
+    pub machines: Vec<LinkedMachineVm>,
+    pub others: OtherMachinesVm,
     /// The cursor of the next page; `null` on the last.
     pub next_cursor: Option<String>,
     #[ts(type = "number")]
@@ -474,6 +645,10 @@ pub struct NextInput {
     #[serde(default)]
     #[ts(optional)]
     pub limit: Option<u32>,
+    /// As [`ThreadsInput::machines`].
+    #[serde(default)]
+    #[ts(optional)]
+    pub machines: Option<bool>,
 }
 
 /// What `companion.organize` does to a conversation.
@@ -498,6 +673,11 @@ pub enum OrganizeChange {
 #[ts(export)]
 pub struct OrganizeInput {
     pub thread_id: String,
+    /// The environment that holds the conversation: another than this device's
+    /// own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+    #[serde(default)]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     pub change: OrganizeChange,
     /// Until when a snooze lasts; only with `snooze`.
     #[serde(default)]
@@ -547,6 +727,11 @@ pub struct KeepInput {
 #[ts(export)]
 pub struct SaveInput {
     pub thread_id: String,
+    /// The environment that holds the conversation: another than this device's
+    /// own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+    #[serde(default)]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
 }
 
 /// `companion.save`'s answer.
@@ -566,6 +751,11 @@ pub struct SavedVm {
 #[ts(export)]
 pub struct SendInput {
     pub thread_id: String,
+    /// The environment that holds the conversation: another than this device's
+    /// own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+    #[serde(default)]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     pub text: String,
     /// Idempotency id for this send (UUID); retries reuse the same value.
     pub command_id: String,
@@ -602,6 +792,11 @@ pub struct SentVm {
 #[ts(export)]
 pub struct StopInput {
     pub thread_id: String,
+    /// The environment that holds the conversation: another than this device's
+    /// own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+    #[serde(default)]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     /// Optional idempotency id; keeper chooses one when omitted.
     #[serde(default)]
     #[ts(optional)]
@@ -677,6 +872,11 @@ impl std::fmt::Debug for TranscriptTextVm {
 #[ts(export)]
 pub struct TranscriptInput {
     pub thread_id: String,
+    /// The environment that holds the conversation: another than this device's
+    /// own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+    #[serde(default)]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     /// When omitted, returns the full current transcript snapshot. When set,
     /// waits for live protocol updates past this sequence (long poll).
     #[serde(default)]
@@ -839,6 +1039,14 @@ pub struct CompanionTranscriptVm {
     pub events: Vec<TranscriptEventVm>,
 }
 
+/// `companion.other_machines`' input: what the person switched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct OtherMachinesInput {
+    pub on: bool,
+}
+
 /// `companion.settings`' answer (E01-REQ-16), for keeper's main window
 /// alone. Every text that came from the server has passed the redactor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -849,6 +1057,8 @@ pub struct CompanionSettingsVm {
     /// The server found on this device; `null` while there is none, or the
     /// switch is off.
     pub server: Option<CompanionServerVm>,
+    /// Whether the other machines' conversations are shown.
+    pub other_machines: OtherMachinesVm,
     /// The projects the server lists, by title.
     pub projects: Vec<ThreadProjectVm>,
     /// What the person chose to keep: for this server's home, and while none
@@ -1201,6 +1411,60 @@ impl std::fmt::Debug for WindowPlaceVm {
     }
 }
 
+/// How the companion server's page inside keeper's own window is (AA/AD-7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CompanionInsideState {
+    /// There is no page.
+    #[default]
+    None,
+    /// It loads, or is being signed in: there is nothing to see yet.
+    Starting,
+    /// It is there.
+    Ready,
+    /// It ended, hangs, did not load or is not signed in. Opened again, it
+    /// comes back to the same conversation.
+    Failed,
+}
+
+/// Where that page is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CompanionInsidePlace {
+    /// Over keeper's page, where it says.
+    #[default]
+    Inside,
+    /// In a window of its own.
+    Window,
+}
+
+/// The companion server's page inside keeper's own window, for keeper's page
+/// (AA/AD-7): never an address, a code, an origin, a query or a title.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionInsideVm {
+    pub state: CompanionInsideState,
+    pub place: CompanionInsidePlace,
+    /// The conversation it shows, or goes to; `null` when it is on none.
+    pub thread_id: Option<String>,
+    /// The environment that holds `threadId`, this device's own among them.
+    pub environment_id: Option<String>,
+}
+
+/// The person left that page by a key: keeper's page has the focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionInsideLeaveVm {
+    /// To what comes before the page, not after it.
+    pub back: bool,
+    /// The page is to be made smaller.
+    pub shrink: bool,
+}
+
 /// `companion.window_sign_in`'s input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1232,6 +1496,142 @@ impl std::fmt::Debug for WindowSignInVm {
     }
 }
 
+/// `companion.needs`' input: answer once what waits is not what `seen` names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct NeedsInput {
+    /// The last answer's `seen`; without it the answer comes at once.
+    #[serde(default)]
+    #[ts(optional)]
+    pub seen: Option<String>,
+}
+
+/// One request of an agent's that waits for the person, in keeper's own
+/// process only. It says that something is asked, never what: the companion
+/// is where the person reads and answers it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeedVm {
+    /// This request of this conversation in this environment, and no other:
+    /// a digest, from which none of the three can be read.
+    pub key: String,
+    /// The environment that holds the conversation: this device's own.
+    pub environment_id: String,
+    pub thread_id: String,
+    /// The conversation's title. It has passed the redactor.
+    pub title: String,
+    pub needs: ThreadNeeds,
+}
+
+impl std::fmt::Debug for CompanionNeedVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A title is the person's.
+        f.debug_struct("CompanionNeedVm")
+            .field("key", &self.key)
+            .field("needs", &self.needs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `companion.needs`' answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeedsVm {
+    /// Names this answer: `companion.needs` waits until another one is due.
+    pub seen: String,
+    /// Whether keeper follows the server now. Without it `needs` is what
+    /// waited when it was last heard, and may have been answered since.
+    pub live: bool,
+    pub needs: Vec<CompanionNeedVm>,
+}
+
+/// The person pressed a notice of keeper's: which conversation it was of, for
+/// keeper's page to open. Of several it names none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeedPressVm {
+    pub thread_id: Option<String>,
+    pub environment_id: Option<String>,
+}
+
+/// `companion.neighbours`'s input (Story 3.3): names one local conversation by
+/// environment and thread id alone. Never takes a path, URL, query or prose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct NeighboursInput {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+/// Which kind of neighbour node [`NeighbourNodeVm`] represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NeighbourNodeKind {
+    Changed,
+    Note,
+    Person,
+}
+
+/// One existing, readable graph node linked to a conversation on this device.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NeighbourNodeVm {
+    pub server: String,
+    pub domain: String,
+    pub node_id: String,
+    pub title: String,
+    pub kind: NeighbourNodeKind,
+}
+
+impl std::fmt::Debug for NeighbourNodeVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourNodeVm")
+            .field("server", &self.server)
+            .field("domain", &self.domain)
+            .field("node_id", &self.node_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One validated GitHub pull request explicitly associated with a conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NeighbourPullVm {
+    pub repository: String,
+    #[ts(type = "number")]
+    pub number: u64,
+}
+
+/// `companion.neighbours`'s answer (Story 3.3): resolved in memory for the main
+/// keeper window alone; never persisted to any graph or synced table.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeighboursVm {
+    pub nodes: Vec<NeighbourNodeVm>,
+    pub pulls: Vec<NeighbourPullVm>,
+    pub partial: bool,
+}
+
+impl std::fmt::Debug for CompanionNeighboursVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompanionNeighboursVm")
+            .field("nodes", &self.nodes.len())
+            .field("pulls", &self.pulls.len())
+            .field("partial", &self.partial)
+            .finish()
+    }
+}
+
 fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)
 }
@@ -1251,6 +1651,7 @@ const fn op(
         effect,
         summary,
         scope: Scope::App,
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -1281,7 +1682,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<CompanionNoInput>,
         schema::<CompanionStatusVm>,
         &["companion", "status"],
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         THREADS,
         Kind::Query,
@@ -1434,6 +1836,17 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["companion", "workflow-start"],
     ),
     op(
+        OTHER_MACHINES,
+        Kind::Command,
+        Effect::Decide,
+        "show the conversations of the machines linked in the companion, or show them no more: \
+         takes a second credential of the companion server on this device, for reading alone, or \
+         gives it back",
+        schema::<OtherMachinesInput>,
+        schema::<OtherMachinesVm>,
+        &["companion", "other-machines"],
+    ),
+    op(
         SETTINGS,
         Kind::Query,
         Effect::Secret,
@@ -1460,6 +1873,26 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<WindowSignInInput>,
         schema::<WindowSignInVm>,
         &["companion", "window-sign-in"],
+    ),
+    op(
+        NEEDS,
+        Kind::Query,
+        Effect::Secret,
+        "which conversations wait for the person now, or a long poll for a change, for the \
+         notices keeper's own native code shows; never what is asked",
+        schema::<NeedsInput>,
+        schema::<CompanionNeedsVm>,
+        &["companion", "needs"],
+    ),
+    op(
+        NEIGHBOURS,
+        Kind::Query,
+        Effect::Secret,
+        "files, pull requests, notes and people linked to one conversation on this device, \
+         resolved in memory for keeper's main window alone",
+        schema::<NeighboursInput>,
+        schema::<CompanionNeighboursVm>,
+        &["companion", "neighbours"],
     ),
 ];
 

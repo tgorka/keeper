@@ -8,7 +8,15 @@
  *   lists' offsets, the row, the place or the answer) once that frame is on screen.
  * - A place's stone stays until the map it is left for has come, so nothing flashes between.
  */
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { AtlasFrame } from "../atlas";
 import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
@@ -17,11 +25,13 @@ import type { River } from "../use-river";
 import type { KeptPlace } from "./place-stone";
 import { type UseVisits, useVisits } from "./use-visits";
 import {
+  drawnAt,
   type KeptFile,
   type KeptRow,
   leave as leaveFrom,
   type Stand,
   sameStone,
+  sameVisit,
   type Visit,
   type Visits,
 } from "./visits";
@@ -53,8 +63,8 @@ export interface WalkView {
   file(under: boolean): KeptFile | null;
   /** Opens the file a visit had, and closes the one it had not. */
   openFile(file: KeptFile | null): void;
-  /** Goes once the open file may be left. */
-  away(go: () => void): void;
+  /** Goes once the open file may be left; `stays` when the person chooses to keep editing. */
+  away(go: () => void, stays?: () => void): void;
   /** Something is asked and has not answered, or stands. */
   searching: boolean;
   ask(question: SearchQuestion): void;
@@ -72,6 +82,20 @@ export interface WalkView {
   placeIsHere(id: string): boolean;
   /** The drives the map is of, so what was visited over others is not offered. */
   drives: string;
+  /** Active room standing over the river, if any (D-123). */
+  room?: { readonly view: string; readonly title: string } | null;
+  /** Positive while the map is leaving a room on its way to a map destination (e.g. a flag, stone, or agent show). */
+  leavingRoomForMap?: RefObject<number>;
+  /** Whether `view` can open as a room here right now. */
+  isRoomHere?(view: string): boolean;
+  /** Ask the current room's `beforeLeave` guard before committing a history step. */
+  leaveRoom?(commit: () => void, stays?: () => void): void;
+  /** Temporarily hide the active room while an open-file save prompt awaits on the map underneath. */
+  makeRoomWay?(unfolded: boolean): void;
+  /** Switch to a room view id (or `null` for the river map) once approved. */
+  showRoom?(view: string | null): void;
+  /** Latest id-only inner place reported by room `view`, if any. */
+  roomPlace?(view: string): unknown;
 }
 
 /** One stone, though a drive may have come to it or gone from it since. */
@@ -163,9 +187,19 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     return kept !== null && kept.client === keep?.client ? kept : null;
   });
   const [resume] = useState(keep?.resume ?? false);
-  const visits: UseVisits = useVisits(
-    before === null ? undefined : resume ? before.visits : leaveFrom(before.visits, before.here),
-  );
+  const initialVisits =
+    before === null
+      ? undefined
+      : !resume
+        ? leaveFrom(before.visits, before.here)
+        : view.room == null
+          ? before.here.stand.at === "room"
+            ? leaveFrom(before.visits, before.here)
+            : before.visits
+          : before.here.stand.at === "room" && before.here.stand.view === view.room.view
+            ? before.visits
+            : leaveFrom(before.visits, before.here);
+  const visits: UseVisits = useVisits(initialVisits);
   const [standing, setStanding] = useState<Standing | null>(null);
   const [returnedTo, setReturnedTo] = useState<string | null>(null);
   const now = useRef({ view, standing, visits });
@@ -174,59 +208,141 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   const landing = useRef<Visit | null>(null);
   /** The place's stone goes with the next frame. */
   const leavingPlace = useRef(false);
+  /** The room view last committed, so view changes push visits while stone <-> full resizes do not. */
+  const prevRoom = useRef<{ view: string; title: string } | null>(
+    view.room == null ? null : { view: view.room.view, title: view.room.title },
+  );
+  /** Expected room view (`null` = river) for an in-flight history step so it never triggers `leave()`. */
+  const stepping = useRef<{ expected: string | null } | null>(null);
+  /** Set when a room closed directly into a map navigation so the map's own `leave()` does not push the underlying stone. */
+  const roomPushedOnLeave = useRef(false);
   const turn = useRef(0);
   // A map opened at something is a going there; one that is put back is none.
   const came = useRef<Came | null>(resume ? null : "going");
 
-  const capture = useCallback((through: string | null = null, under = false): Visit | null => {
-    const { view, standing } = now.current;
-    const { frame, river, finder } = view;
-    const answer = under ? null : (view.answer ?? view.asking());
-    if (frame === null) return null;
-    const stand: Stand =
-      answer !== null
-        ? { at: "answer", question: answer.question, saved: answer.saved }
-        : standing !== null
-          ? { at: "place", ...standing, kept: view.placeKept.current }
-          : { at: "map" };
-    const current = frame.path[frame.path.length - 1];
-    const file = view.file(under);
-    return {
-      stand,
-      file,
-      request: { ...river.shown, focus: frame.focus, selected: null },
-      title:
-        file !== null
-          ? file.node.title
-          : answer !== null
-            ? answer.title
-            : standing !== null
-              ? view.placeTitle(standing.id)
-              : view.row?.connections && view.row.node
-                ? `Connections of ${view.row.node.title}`
-                : (current?.title ?? "the map"),
-      filter:
-        view.filterOpen || finder.searching
-          ? {
-              open: view.filterOpen,
-              text: finder.text,
-              scope: finder.scope,
-              filters: finder.filters,
-            }
-          : null,
-      row:
+  const captureAt = useCallback(
+    (
+      activeRoom: { readonly view: string; readonly title: string } | null,
+      through: string | null = null,
+      under = false,
+    ): Visit | null => {
+      const { view, standing } = now.current;
+      const { frame, river, finder } = view;
+      if (!under && activeRoom !== null) {
+        const place = view.roomPlace?.(activeRoom.view);
+        return {
+          stand: {
+            at: "room",
+            view: activeRoom.view,
+            ...(place === undefined ? {} : { place }),
+          },
+          file: null,
+          request: { ...river.shown, focus: frame?.focus ?? river.shown.focus, selected: null },
+          title: activeRoom.title,
+          filter: null,
+          row: null,
+          through: null,
+          tops: view.tops.current,
+          bankOffset: river.bankOffset,
+        };
+      }
+      const answer = under ? null : (view.answer ?? view.asking());
+      if (frame === null) return null;
+      const stand: Stand =
         answer !== null
-          ? answer.picked === null
-            ? null
-            : { id: answer.picked, holder: null }
-          : view.row,
-      through,
-      tops: view.tops.current,
-      bankOffset: river.bankOffset,
-    };
-  }, []);
+          ? { at: "answer", question: answer.question, saved: answer.saved }
+          : standing !== null
+            ? { at: "place", ...standing, kept: view.placeKept.current }
+            : { at: "map" };
+      const current = frame.path[frame.path.length - 1];
+      const file = view.file(under);
+      return {
+        stand,
+        file,
+        request: { ...river.shown, focus: frame.focus, selected: null },
+        title:
+          file !== null
+            ? file.node.title
+            : answer !== null
+              ? answer.title
+              : standing !== null
+                ? view.placeTitle(standing.id)
+                : view.row?.connections && view.row.node
+                  ? `Connections of ${view.row.node.title}`
+                  : (current?.title ?? "the map"),
+        filter:
+          view.filterOpen || finder.searching
+            ? {
+                open: view.filterOpen,
+                text: finder.text,
+                scope: finder.scope,
+                filters: finder.filters,
+              }
+            : null,
+        row:
+          answer !== null
+            ? answer.picked === null
+              ? null
+              : { id: answer.picked, holder: null }
+            : view.row,
+        through,
+        tops: view.tops.current,
+        bankOffset: river.bankOffset,
+      };
+    },
+    [],
+  );
+
+  const capture = useCallback(
+    (through: string | null = null, under = false): Visit | null =>
+      captureAt(under ? null : (now.current.view.room ?? null), through, under),
+    [captureAt],
+  );
+
+  // Record a visit when the active room view commits a non-step transition (sidebar, shortcut, link,
+  // Back to river, Escape). Resizing (stone <-> full) keeps `roomView` unchanged and never alters visits.
+  const roomView = view.room?.view ?? null;
+  const roomTitle = view.room?.title ?? null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: react only to committed room view changes.
+  useLayoutEffect(() => {
+    const prev = prevRoom.current;
+    const prevView = prev?.view ?? null;
+    if (prevView === roomView) {
+      if (stepping.current?.expected === roomView) stepping.current = null;
+      if (prev !== null && roomTitle !== null && prev.title !== roomTitle) {
+        prevRoom.current = { view: prev.view, title: roomTitle };
+      }
+      return;
+    }
+    prevRoom.current =
+      roomView === null || roomTitle === null ? null : { view: roomView, title: roomTitle };
+    if (roomView !== null) roomPushedOnLeave.current = false;
+    if (stepping.current !== null && stepping.current.expected === roomView) {
+      stepping.current = null;
+      roomPushedOnLeave.current = false;
+      return;
+    }
+    stepping.current = null;
+    const from = captureAt(prev);
+    if (from !== null) {
+      landing.current = null;
+      turn.current += 1;
+      came.current = "going";
+      setReturnedTo(null);
+      now.current.visits.leave(from);
+      if (
+        prev !== null &&
+        roomView === null &&
+        (now.current.view.leavingRoomForMap?.current ?? 0) > 0
+      ) {
+        roomPushedOnLeave.current = true;
+      }
+    }
+  }, [roomView, roomTitle]);
 
   const putBack = useCallback((visit: Visit) => {
+    // Stepping to a room must never disturb the stones or any open file mounted underneath it.
+    if (visit.stand.at === "room") return;
     const { view } = now.current;
     const { finder } = view;
     view.tops.current = visit.tops;
@@ -240,7 +356,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     view.setFilterOpen(visit.filter?.open ?? false);
     leavingPlace.current = false;
     const { stand } = visit;
-    if (stand.at === "place") {
+    // Another place comes a moment after the map. What a drawn face showed is there now, or has gone.
+    if (stand.at === "place" && (drawnAt(visit) === undefined || view.placeIsHere(stand.id))) {
       const { id, onlyFresh, kept = null } = stand;
       view.placeKept.current = kept;
       setStanding({ id, onlyFresh });
@@ -278,10 +395,24 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         // They stay: what stands next was not stepped to.
         else came.current = null;
       };
+      if (stand.at === "room") {
+        if (!view.isRoomHere?.(stand.view)) {
+          passOver(`${visit.title} is not here now.`);
+          return;
+        }
+        landing.current = null;
+        stepping.current = { expected: stand.view };
+        view.showRoom?.(stand.view);
+        return;
+      }
       // One just mounted has not heard its features yet: they are waited for on their stone.
       if (stand.at === "place" && !resumed && !view.placeIsHere(stand.id)) {
         passOver(`${visit.title} is not here now.`);
         return;
+      }
+      if (view.room != null) {
+        stepping.current = { expected: null };
+        view.showRoom?.(null);
       }
       const there =
         view.river.settled() &&
@@ -328,7 +459,9 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     if (before === null) return;
     // Another person's drives, or fewer: their titles are not offered here.
     if (before.drives !== now.current.view.drives) now.current.visits.clear();
-    else if (resume) void go(before.here, true);
+    else if (resume && now.current.view.room == null && before.here.stand.at !== "room") {
+      void go(before.here, true);
+    }
   }, [before, resume, frame, go]);
   const at = keep?.at;
   const client = keep?.client;
@@ -343,6 +476,16 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
 
   const actions = useMemo(() => {
     const leave = (through: string | null = null, row?: KeptRow) => {
+      if (roomPushedOnLeave.current && (now.current.view.leavingRoomForMap?.current ?? 0) > 0) {
+        roomPushedOnLeave.current = false;
+        landing.current = null;
+        turn.current += 1;
+        came.current = "going";
+        setReturnedTo(null);
+        return;
+      }
+      roomPushedOnLeave.current = false;
+      stepping.current = null;
       const here = capture(through);
       const from = here !== null && row !== undefined ? { ...here, row } : here;
       landing.current = null;
@@ -364,16 +507,65 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     const step = (way: "goBack" | "goForward", chosen?: Visit) => {
       const { view, visits } = now.current;
       const next = chosen ?? (way === "goBack" ? visits.back : visits.forward);
-      const open = view.file(true)?.node.id;
-      // Off an answer to the file it hides, that file is not left.
-      if (open === undefined || next?.file?.node.id === open) take(way, chosen);
-      else if (next !== null) view.away(() => take(way, chosen));
+      if (next === null) return;
+      const run = () => {
+        const cur = now.current;
+        const here = capture();
+        const open = cur.view.file(true)?.node.id;
+        const stack = way === "goBack" ? cur.visits.all().back : cur.visits.all().forward;
+        const start = chosen === undefined ? stack.length - 1 : stack.indexOf(chosen);
+        let target: Visit | null = null;
+        for (let i = start; i >= 0; i -= 1) {
+          const candidate = stack[i];
+          if (here !== null && sameVisit(candidate, here)) continue;
+          if (candidate.stand.at === "room" && !cur.view.isRoomHere?.(candidate.stand.view)) {
+            continue;
+          }
+          if (candidate.stand.at === "place" && !cur.view.placeIsHere(candidate.stand.id)) {
+            continue;
+          }
+          target = candidate;
+          break;
+        }
+        // To a room, or off an answer/room to the file already open underneath, that file is not left.
+        const needAway =
+          open !== undefined &&
+          target !== null &&
+          target.stand.at !== "room" &&
+          target.file?.node.id !== open;
+        if (!needAway) {
+          take(way, chosen);
+          return;
+        }
+        const hiding = cur.view.room != null ? cur.view.makeRoomWay : undefined;
+        hiding?.(true);
+        let done = false;
+        const restoreRoom = () => {
+          if (done) return;
+          done = true;
+          hiding?.(false);
+        };
+        try {
+          cur.view.away(() => {
+            restoreRoom();
+            take(way, chosen);
+          }, restoreRoom);
+        } catch (err) {
+          restoreRoom();
+          throw err;
+        }
+      };
+      if (view.room != null && view.leaveRoom !== undefined) {
+        view.leaveRoom(run);
+      } else {
+        run();
+      }
     };
     const back = () => take("goBack");
     return {
       leave,
       leaveUnder: () => {
-        const from = capture(null, true);
+        const from = capture(null, now.current.view.room == null);
         turn.current += 1;
         came.current = "going";
         setReturnedTo(null);

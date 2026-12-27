@@ -2,6 +2,7 @@
 import type { DeviceProgressVm } from "./DeviceProgressVm";
 import type { DeviceRoomVm } from "./DeviceRoomVm";
 import type { DeviceRunVm } from "./DeviceRunVm";
+import type { DeviceSaidVm } from "./DeviceSaidVm";
 import type { DeviceWarningVm } from "./DeviceWarningVm";
 
 /**
@@ -11,7 +12,19 @@ export type DeviceSourceVm = { name: string,
 /**
  * Its page's path in its drive.
  */
-page: string, automatic: boolean, everyMinutes: number, running: DeviceProgressVm | null, last: DeviceRunVm | null, 
+page: string, automatic: boolean, everyMinutes: number, 
+/**
+ * Whether a run may take recordings off it; else a run only looks.
+ */
+take: boolean, running: DeviceProgressVm | null, last: DeviceRunVm | null, 
+/**
+ * The last run that took something off it, or could have.
+ */
+fetched: DeviceRunVm | null, 
+/**
+ * `null` until it was connected once.
+ */
+said: DeviceSaidVm | null, 
 /**
  * When the next run by itself is due; `null` while automatic is off.
  */

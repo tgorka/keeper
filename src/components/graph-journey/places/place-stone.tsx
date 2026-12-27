@@ -7,7 +7,9 @@
  * the feature's own cloth where the red flag stands, and a column that keeps to the middle of the
  * rock while it is short.
  */
+import { ChevronLeft } from "lucide-react";
 import {
+  type ComponentType,
   type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
@@ -21,16 +23,32 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { underDialog } from "@/lib/chord";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import {
+  DRAWN_FACE,
+  MULTI_STONE_FACE,
+  type MultiStoneSpec,
+  multiStoneRoom,
+  OF_A_CONVERSATION,
+  ofAView,
+  roomAskWater,
+  STONE_BAR_PX,
+  type StoneNeeds,
+  stoneRoom,
+} from "@/lib/places/stone-room";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
 import { edgeMiddle, edgePath, type Point, type Rect, uprightPath } from "../layout";
 import type { DrawnEdge } from "../river-edges";
+import type { PlacedRoomStone, WritingLayout } from "../writing-layout";
 import { PlaceClothArt } from "./cloth";
 import type {
+  DrawnFaceProps,
+  PlaceBodyProps,
   PlaceChoice,
   PlaceControl,
   PlaceFace,
@@ -41,6 +59,7 @@ import type {
   PlaceSetting,
   PlaceTarget,
   PlaceVm,
+  ThreadAt,
 } from "./contract";
 import { PlaceGlyph } from "./icons";
 import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } from "./place-row";
@@ -49,6 +68,7 @@ import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } 
 export { historyRows } from "./history-rows";
 export { searchesFace, settingsFace } from "./own-faces";
 export { pinsFace } from "./pins-stone";
+export { standRoom } from "./room-stone";
 
 interface FromPlace {
   onTarget(target: PlaceTarget): void;
@@ -380,12 +400,14 @@ function Asked({
 
 /**
  * While a feature asks something in place, the question can be taken back: `null` when none is, else
- * what does it. The focus then goes back to the act that asked, or to the stone.
+ * what does it. The focus then goes back to the act that asked, or to the stone — unless a `crumb`
+ * sub-view owns its own row/scroll focus restoration (`skipFocusRestore`).
  */
 function useQuestion(
   root: RefObject<HTMLElement | null>,
   cancel: PlaceFace["cancel"],
   acts: Acts,
+  skipFocusRestore = false,
 ): (() => void) | null {
   const asked = useRef<string | null>(null);
   const open = useRef(false);
@@ -397,7 +419,7 @@ function useQuestion(
     if (asks) {
       asked.current = acts.last.current;
       taken.current = false;
-    } else if (taken.current) {
+    } else if (taken.current && !skipFocusRestore) {
       const by = CSS.escape(asked.current ?? "");
       const act = root.current?.querySelector<HTMLElement>(`[data-act="${by}"]`);
       (act ?? root.current?.querySelector<HTMLElement>("[data-focus-home]"))?.focus();
@@ -503,7 +525,7 @@ function ActsOf({
             onCancel();
           }}
         >
-          {place.face.done ? "Done" : "Cancel"}
+          {place.face.cancelLabel ?? (place.face.done ? "Done" : "Cancel")}
         </button>
       )}
       {[...all.filter((act) => !act.main), ...main].map((act) => (
@@ -601,17 +623,120 @@ export interface PlaceStoneProps extends FromPlace {
 export interface KeptPlace {
   row: string | null;
   top: number;
+  /** What stood on a drawn face, though it had no name yet. Absent on every other stone. */
+  at?: ThreadAt | typeof NAMELESS;
 }
 
 /** Escape, and not the one that ends a composed letter. */
 const isEscape = (event: KeyboardEvent) =>
   event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing;
 
+const NON_TYPING_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset"]);
+
+/** Whether `target` is a typing/select field whose first Escape blurs it rather than leaving the view. */
+const isTypingField = (target: EventTarget | null): target is HTMLElement => {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target.matches("textarea, select")) return true;
+  if (target instanceof HTMLInputElement) {
+    return !NON_TYPING_INPUT_TYPES.has(target.type.toLowerCase());
+  }
+  return false;
+};
+
 /** A press on the rock or its words, on nothing that does something of its own. */
 const isBare = ({ target, currentTarget }: MouseEvent) =>
   target instanceof Element &&
   currentTarget.contains(target) &&
-  target.closest("button, input, label, .place-row, .place-stone-pin") === null;
+  target.closest(
+    "button, input, textarea, select, label, a, .place-row, .place-stone-pin, .place-stone-surface",
+  ) === null;
+
+/** Loaded `PlaceFace.body` components cached by loader function so reopening a category has no flash. */
+const BODY_CACHE = new WeakMap<NonNullable<PlaceFace["body"]>, ComponentType<PlaceBodyProps>>();
+
+/** Lazy inline body rendered inside the ordinary `Stone` (never `DrawnStone`). */
+function StoneBody({
+  load,
+  bodyKey,
+  title,
+}: {
+  load: NonNullable<PlaceFace["body"]>;
+  bodyKey?: string;
+  title: string;
+}) {
+  const [loaded, setLoaded] = useState<{
+    loader: NonNullable<PlaceFace["body"]>;
+    Component: ComponentType<PlaceBodyProps>;
+  } | null>(() => {
+    const cached = BODY_CACHE.get(load);
+    return cached === undefined ? null : { loader: load, Component: cached };
+  });
+  const [failedLoader, setFailedLoader] = useState<NonNullable<PlaceFace["body"]> | null>(null);
+  const failed = failedLoader === load;
+
+  useEffect(() => {
+    if (loaded?.loader === load) return;
+    const cached = BODY_CACHE.get(load);
+    if (cached !== undefined) {
+      setLoaded({ loader: load, Component: cached });
+      setFailedLoader((prev) => (prev === load ? null : prev));
+      return;
+    }
+    if (failed) return;
+    let live = true;
+    load().then(
+      (Component) => {
+        BODY_CACHE.set(load, Component);
+        if (live) {
+          setLoaded({ loader: load, Component });
+          setFailedLoader((prev) => (prev === load ? null : prev));
+        }
+      },
+      (raw: unknown) => {
+        logFailure("river.place-body")(raw);
+        if (live) setFailedLoader(() => load);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [load, loaded, failed]);
+
+  if (loaded !== null && loaded.loader === load) {
+    const Body = loaded.Component;
+    return (
+      // biome-ignore lint/a11y/noStaticElementInteractions: suppresses single-key map shortcuts bubbling from inline form controls
+      <div
+        className="dark room-river place-stone-surface"
+        onKeyDown={(event) => {
+          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target))
+            return;
+          if (event.key === "Escape" || event.key === "Tab") return;
+          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          event.stopPropagation();
+        }}
+      >
+        <Body bodyKey={bodyKey} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="place-stone-body-state">
+      <p className="place-stone-empty" role="status">
+        {failed ? "This could not be loaded." : `Opening ${title}…`}
+      </p>
+      {failed && (
+        <div className="place-stone-acts">
+          <button type="button" className="place-stone-act" onClick={() => setFailedLoader(null)}>
+            Try again
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** `All` only of all there is: a list of the newest is called that, and what belongs to one of them is none. */
 const allLabel = ({ rows, total }: PlaceFace): string => {
@@ -621,7 +746,313 @@ const allLabel = ({ rows, total }: PlaceFace): string => {
 
 /** Another place is another stone: nothing of one's selection, scroll or acts reaches the next. */
 export function PlaceStone(props: PlaceStoneProps) {
-  return <Stone key={props.place.id} {...props} />;
+  const { id, face } = props.place;
+  return face.draw === undefined ? (
+    <Stone key={id} {...props} />
+  ) : (
+    <DrawnStone key={id} {...props} draw={face.draw} />
+  );
+}
+
+/** Around a drawn face: nothing on it scrolls, is chosen or is pinned by the map. */
+const NEITHER = { row: null, top: 0 } as const;
+const NAMELESS = { environmentId: null, threadId: null } as const;
+
+/**
+ * The stone of a face the feature draws itself (D-122). Until that has come the stone says so under the
+ * place's title, and where it did not, that, with a way to try again; Escape leads off it all the while.
+ */
+function DrawnStone({
+  place,
+  bounds,
+  cutout,
+  onTarget,
+  kept = null,
+  onKept,
+  draw,
+}: PlaceStoneProps & { draw: NonNullable<PlaceFace["draw"]> }) {
+  const { face, title } = place;
+  const [Face, setFace] = useState<ComponentType<DrawnFaceProps> | null>(null);
+  const [failed, setFailed] = useState(false);
+  const stone = useRef<HTMLLIElement>(null);
+  // Also of one that is left before its face came, a visit knows that it was a drawn one.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: as it comes to stand.
+  useEffect(() => onKept?.({ ...NEITHER, at: kept?.at ?? NAMELESS }), []);
+  /** The title that goes as the face comes had the keyboard: the face's own has it then. */
+  const had = useRef(false);
+  useLayoutEffect(() => {
+    if (Face !== null && had.current) {
+      stone.current
+        ?.querySelector<HTMLElement>("[data-focus-home]")
+        ?.focus({ preventScroll: true });
+    }
+  }, [Face]);
+  useEffect(() => {
+    if (Face !== null || failed) return;
+    let here = true;
+    draw().then(
+      (came) => {
+        if (!here) return;
+        had.current = stone.current?.contains(document.activeElement) === true;
+        setFace(() => came);
+      },
+      (raw: unknown) => {
+        logFailure("river.place-face")(raw);
+        if (here) setFailed(true);
+      },
+    );
+    return () => {
+      here = false;
+    };
+  }, [draw, Face, failed]);
+  return (
+    <li
+      ref={stone}
+      className="journey-stone journey-stone-expanded place-stone place-drawn"
+      data-place="river"
+      data-place-stone={place.id}
+      data-placed=""
+      style={bounds}
+    >
+      <CutOut name={cutout} className="journey-expanded-boulder" sizes="65vw" />
+      <PlaceClothArt icon={place.icon} cloth={place.cloth} className="place-stone-cloth" />
+      {/* biome-ignore lint/a11y/useSemanticElements: the place's name over all it says, not a form's fieldset. */}
+      <div className="journey-face" role="group" aria-label={title}>
+        {Face !== null ? (
+          <Face
+            title={title}
+            links={face.links}
+            note={face.note}
+            Glyph={PlaceGlyph}
+            onTarget={onTarget}
+            kept={kept?.at?.threadId ? kept.at : null}
+            onKept={(at) => onKept?.({ ...NEITHER, at: at ?? NAMELESS })}
+          />
+        ) : (
+          <div className="place-stone-body">
+            <h3 className="place-stone-title" title={title} tabIndex={-1} data-focus-home="">
+              {title}
+            </h3>
+            <p className="place-stone-empty" role="status">
+              {failed ? "This could not be loaded." : `Opening ${title}…`}
+            </p>
+            {failed && (
+              <div className="place-stone-acts">
+                <button type="button" className="place-stone-act" onClick={() => setFailed(false)}>
+                  Try again
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </li>
+  );
+}
+
+/** Half of the light switch at the house, whose middle is `house.left`, and some air beside it. */
+const LIGHT_PX = 65;
+
+/**
+ * The layout of a map a drawn face stands on: a wider rock, and between it and the edges of the map what
+ * is left for the bank and for the stone they came from. The flags, the house and its light stay where
+ * they are, whole and in reach. Without the room for it the layout is handed back as it was.
+ */
+export function wide(
+  layout: WritingLayout | null,
+  size: { width: number; height: number },
+  { face }: Pick<PlaceVm, "face">,
+): WritingLayout | null {
+  if (layout === null || face.draw === undefined) return layout;
+  return widened(layout, size, OF_A_CONVERSATION);
+}
+
+/**
+ * The same rock for a view of keeper's own that asks for `width` (and optional `height` floor,
+ * preferred face width `prefer`, and multi-stone tiers `stones`, D-123). The bank is folded away
+ * under it, so what stands there keeps the room it had. When `stones` is given, the widest fitting
+ * multi-stone tier is tried first before falling back to a single rock. The layout comes back as
+ * it was where the map has no such stone.
+ */
+export const forRoom = (
+  layout: WritingLayout | null,
+  size: { width: number; height: number },
+  width: number,
+  height?: number,
+  prefer?: number,
+  stones?: MultiStoneSpec,
+): WritingLayout | null => {
+  if (layout === null) return null;
+  if (stones !== undefined) {
+    const multi = widenedMulti(layout, size, stones);
+    if (multi !== null) return multi;
+  }
+  return widened(layout, size, ofAView(width, height, prefer));
+};
+
+/**
+ * Decorative rocks rendered under a multi-stone room (`D-123`): reuses the landscape's rock cutout
+ * art with the same feathered face scrim as a single room stone, strictly `aria-hidden` and `inert`
+ * so the River's water gaps remain live between stones.
+ */
+export function RoomStones({
+  stones,
+  cutout,
+}: {
+  stones: readonly PlacedRoomStone[];
+  cutout: string;
+}) {
+  return (
+    <ul className="journey-stones room-multi-stones" aria-hidden="true" inert>
+      {stones.map((stone) => (
+        <li
+          key={stone.id}
+          className="journey-stone journey-stone-expanded room-multi-stone"
+          data-room-stone={stone.id}
+          data-placed=""
+          style={stone.rect}
+        >
+          <CutOut name={cutout} className="journey-expanded-boulder" sizes="33vw" />
+          <div className="room-multi-face" />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * One for each layout and what needs the room: a layout is another one with each size, and the map asks at every drawing. What
+ * needs it is a part of the key, or a view would have a conversation's rock.
+ */
+const WIDE = new WeakMap<WritingLayout, Map<string, WritingLayout>>();
+const WIDE_MULTI = new WeakMap<WritingLayout, WeakMap<MultiStoneSpec, WritingLayout | null>>();
+
+function widenedMulti(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  spec: MultiStoneSpec,
+): WritingLayout | null {
+  let made = WIDE_MULTI.get(layout);
+  if (made === undefined) {
+    made = new WeakMap();
+    WIDE_MULTI.set(layout, made);
+  }
+  if (made.has(spec)) return made.get(spec) ?? null;
+  const next = widenMulti(layout, size, spec);
+  made.set(spec, next);
+  return next;
+}
+
+/** Minimum width of the unfolded Ask conversation (`talk-bounds.ts`), for face clearance. */
+const TALK_MIN_WIDTH = 300;
+const TALK_MIN_GAP_PX = 6;
+
+function widenMulti(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  spec: MultiStoneSpec,
+): WritingLayout | null {
+  const { river, side, ask, house } = layout;
+  if (river.height * MULTI_STONE_FACE.height < spec.height + STONE_BAR_PX) return null;
+  const multi = multiStoneRoom(size, house.left + LIGHT_PX, spec);
+  if (multi === null) return null;
+  const placed: PlacedRoomStone[] = multi.rocks.map(({ id, left, width }) => ({
+    id,
+    rect: { left, top: river.top, width, height: river.height },
+  }));
+  const minLeft = Math.min(...multi.rocks.map((rock) => rock.left));
+  const maxRight = Math.max(...multi.rocks.map((rock) => rock.left + rock.width));
+  const bounds: Rect = {
+    left: minLeft,
+    top: river.top,
+    width: maxRight - minLeft,
+    height: river.height,
+  };
+  const water = roomAskWater(size.width, {
+    left: minLeft,
+    width: maxRight - minLeft,
+    channel: multi.channel,
+  });
+  const last = multi.rocks[multi.rocks.length - 1];
+  const lastFaceRight = last.left + last.width * (MULTI_STONE_FACE.left + MULTI_STONE_FACE.width);
+  const talkClear =
+    water !== null &&
+    water.left + water.width - Math.max(TALK_MIN_WIDTH, water.width) - lastFaceRight >=
+      TALK_MIN_GAP_PX;
+  if (!talkClear || water === null) {
+    return { ...layout, river: bounds, stones: placed, askBeside: false };
+  }
+  const askWidth = Math.min(310, water.width * 0.9);
+  return {
+    ...layout,
+    river: bounds,
+    stones: placed,
+    side: { ...side, left: water.left, width: water.width },
+    ask: {
+      left: water.left + (water.width - askWidth) / 2,
+      top: river.top + river.height - 64,
+      width: askWidth,
+      height: ask.height,
+    },
+    askBeside: true,
+  };
+}
+
+function widened(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  needs: StoneNeeds,
+): WritingLayout {
+  const made = WIDE.get(layout) ?? new Map<string, WritingLayout>();
+  WIDE.set(layout, made);
+  const key = [needs.width, needs.prefer ?? "", needs.height, needs.map, needs.bank].join();
+  const known = made.get(key) ?? widen(layout, size, needs);
+  made.set(key, known);
+  return known;
+}
+
+function widen(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  needs: StoneNeeds,
+): WritingLayout {
+  const { river, side, ask, parent, house } = layout;
+  const room = stoneRoom(size, house.left + LIGHT_PX, needs);
+  // An Inspector takes of the height too.
+  const low = river.height * DRAWN_FACE.height < needs.height + STONE_BAR_PX;
+  if (room === null || low) return layout;
+  const { left, width, channel, bank } = room;
+  if (needs.bank === 0) {
+    const water = roomAskWater(size.width, room);
+    if (water === null) {
+      return { ...layout, river: { ...river, left, width }, askBeside: false };
+    }
+    const askWidth = Math.min(310, water.width * 0.9);
+    return {
+      ...layout,
+      river: { ...river, left, width },
+      side: { ...side, left: water.left, width: water.width },
+      ask: {
+        left: water.left + (water.width - askWidth) / 2,
+        top: river.top + river.height - 64,
+        width: askWidth,
+        height: ask.height,
+      },
+      askBeside: true,
+    };
+  }
+  const back = Math.min(255, left - 12);
+  return {
+    ...layout,
+    river: { ...river, left, width },
+    side: { ...side, left: left + width + channel, width: bank },
+    parent: {
+      ...parent,
+      left: (left - back) / 2,
+      width: back,
+      height: Math.min(back * 0.79, river.height * 0.34),
+    },
+  };
 }
 
 function Stone({
@@ -669,10 +1100,85 @@ function Stone({
     onRow(row);
   };
 
+  const stone = useRef<HTMLLIElement>(null);
   const body = useRef<HTMLDivElement>(null);
-  const takeBack = useQuestion(body, face.cancel, acts);
+  const latestFace = useRef(face);
+  latestFace.current = face;
+  // Defer onLeave by one microtask so React StrictMode's synchronous mount→cleanup→remount
+  // never wipes a pre-selected state (e.g. direct reveal onto a Settings stone category).
+  const stoneMounted = useRef(true);
+  useEffect(() => {
+    stoneMounted.current = true;
+    return () => {
+      stoneMounted.current = false;
+      queueMicrotask(() => {
+        if (!stoneMounted.current) latestFace.current.onLeave?.();
+      });
+    };
+  }, []);
+  const wasCrumb = useRef<string | undefined>(undefined);
+  const appliedReturnSeq = useRef<number>(face.returnTo?.seq ?? 0);
+  const [announcement, setAnnouncement] = useState("");
+  const [restoredRow, setRestoredRow] = useState<string | null>(null);
+  const pendingReturn =
+    face.crumb === undefined &&
+    face.returnTo != null &&
+    face.returnTo.seq !== appliedReturnSeq.current
+      ? face.returnTo
+      : null;
+
+  const takeBack = useQuestion(
+    body,
+    face.cancel,
+    acts,
+    face.crumb !== undefined || wasCrumb.current !== undefined,
+  );
+
+  // Entry into a `crumb` sub-view focuses its back control ("All settings") and announces it;
+  // returning to the top-level list restores the saved scroll offset and category row focus.
+  useLayoutEffect(() => {
+    const prevCrumb = wasCrumb.current;
+    wasCrumb.current = face.crumb;
+    if (face.crumb !== undefined && face.crumb !== prevCrumb) {
+      if (body.current !== null) body.current.scrollTop = 0;
+      stone.current
+        ?.querySelector<HTMLElement>("[data-place-back], [data-focus-home]")
+        ?.focus({ preventScroll: true });
+      setAnnouncement(`${title}, ${face.crumb}`);
+      return;
+    }
+    if (
+      face.crumb === undefined &&
+      face.returnTo != null &&
+      face.returnTo.seq !== appliedReturnSeq.current
+    ) {
+      appliedReturnSeq.current = face.returnTo.seq;
+      const { row: targetRow, top, bodyTop = 0 } = face.returnTo;
+      at.current = { ...at.current, row: null, top };
+      setChosen(null);
+      setTouched(false);
+      setRestoredRow(targetRow);
+      const scroller = stone.current?.querySelector<HTMLElement>(".journey-face-scroller");
+      if (scroller != null) scroller.scrollTop = top;
+      if (body.current !== null) body.current.scrollTop = bodyTop;
+      const by = CSS.escape(targetRow);
+      const rowEl = stone.current?.querySelector<HTMLElement>(`[data-place-row="${by}"]`);
+      if (rowEl != null) {
+        rowEl.focus({ preventScroll: true });
+      } else {
+        stone.current
+          ?.querySelector<HTMLElement>("[data-focus-home]")
+          ?.focus({ preventScroll: true });
+      }
+      const restoredTitle =
+        face.rows.find((candidate) => candidate.id === targetRow)?.title ?? prevCrumb ?? title;
+      setAnnouncement(restoredTitle);
+    }
+  }, [face.crumb, face.returnTo, face.rows, title]);
+
   const focus = useKeptFocus(body, rows);
-  const steers = face.acts.length > 0 || takeBack !== null;
+  const drilled = face.crumb !== undefined;
+  const steers = face.acts.length > 0 || (!drilled && takeBack !== null);
   const [view, readView] = useScrolled(body);
   // While it asks, the acts stay in sight: whether something of the question is behind them now.
   const [covers, setCovers] = useState(false);
@@ -687,6 +1193,7 @@ function Stone({
 
   return (
     <li
+      ref={stone}
       className="journey-stone journey-stone-expanded place-stone"
       data-place="river"
       data-place-stone={place.id}
@@ -694,6 +1201,31 @@ function Stone({
       style={bounds}
       onKeyDown={(event) => {
         if (!isEscape(event)) return;
+        if (
+          !(event.target instanceof Node) ||
+          stone.current?.contains(event.target) !== true ||
+          underDialog()
+        ) {
+          return;
+        }
+        if (event.repeat) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        if (
+          event.target instanceof HTMLElement &&
+          event.target.closest(".place-stone-surface") !== null &&
+          isTypingField(event.target)
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.target.blur();
+          stone.current
+            ?.querySelector<HTMLElement>("[data-focus-home]")
+            ?.focus({ preventScroll: true });
+          return;
+        }
         if (takeBack !== null) takeBack();
         else if (picked !== null) choose(null);
         else return;
@@ -708,39 +1240,86 @@ function Stone({
       <PlaceClothArt icon={place.icon} cloth={place.cloth} className="place-stone-cloth" />
       {/* biome-ignore lint/a11y/useSemanticElements: the place's name over all it says, not a form's fieldset. */}
       <div className="journey-face" role="group" aria-labelledby={name}>
+        {drilled && (
+          <div className="place-stone-subhead">
+            <div className="place-stone-head">
+              <p className="journey-face-kicker place-stone-kicker">
+                <PlaceGlyph icon={place.icon} className="place-stone-kicker-icon" />
+                <span>
+                  {title} › {face.crumb}
+                </span>
+              </p>
+              <div className="place-stone-pin">{pin}</div>
+            </div>
+            {takeBack !== null && (
+              <div className="place-stone-back-bar">
+                <button
+                  type="button"
+                  data-place-back=""
+                  className="place-stone-act place-stone-act-quiet place-stone-back"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    takeBack();
+                  }}
+                >
+                  <ChevronLeft className="place-stone-act-icon" aria-hidden />
+                  <span className="place-stone-act-label">
+                    {face.cancelLabel ?? (face.done ? "Done" : "Cancel")}
+                  </span>
+                </button>
+              </div>
+            )}
+            <h3
+              id={name}
+              className="place-stone-title"
+              title={face.crumb}
+              tabIndex={-1}
+              data-focus-home=""
+            >
+              {face.crumb}
+            </h3>
+          </div>
+        )}
         <div
           ref={body}
           className={cn(
             "place-stone-body",
-            asksFor(face) && takeBack !== null && "place-stone-asks",
+            drilled && "place-stone-body-drilled",
+            asksFor(face) && takeBack !== null && !drilled && "place-stone-asks",
             fades(view),
           )}
           onScroll={read}
           {...focus}
         >
-          <div className="place-stone-head">
-            <p className="journey-face-kicker place-stone-kicker">
-              <PlaceGlyph icon={place.icon} className="place-stone-kicker-icon" />
-              <span>On this device</span>
-            </p>
-            <div className="place-stone-pin">{pin}</div>
-          </div>
-          {/* The map puts the focus here when nothing on the stone had it. */}
-          <h3
-            id={name}
-            className="place-stone-title"
-            title={title}
-            tabIndex={-1}
-            data-focus-home=""
-          >
-            {title}
-          </h3>
-          {face.lead && (
+          {!drilled && (
+            <>
+              <div className="place-stone-head">
+                <p className="journey-face-kicker place-stone-kicker">
+                  <PlaceGlyph icon={place.icon} className="place-stone-kicker-icon" />
+                  <span>On this device</span>
+                </p>
+                <div className="place-stone-pin">{pin}</div>
+              </div>
+              {/* The map puts the focus here when nothing on the stone had it. */}
+              <h3
+                id={name}
+                className="place-stone-title"
+                title={title}
+                tabIndex={-1}
+                data-focus-home=""
+              >
+                {title}
+              </h3>
+            </>
+          )}
+          {!drilled && face.lead && (
             <p className="place-stone-lead" title={face.lead}>
               {face.lead}
             </p>
           )}
-          {speaks(place.reading) && <State reading={place.reading} level={face.level} />}
+          {!drilled && speaks(place.reading) && (
+            <State reading={place.reading} level={face.level} />
+          )}
           <Asked face={face} driveOf={driveOf} onOff={acts.refuse} />
           {(fresh.length > 0 || steers) && (
             <div className="place-stone-steer" data-covers={covers ? "" : undefined}>
@@ -761,22 +1340,35 @@ function Stone({
                   }}
                 />
               )}
-              <ActsOf place={place} acts={acts} onCancel={takeBack} />
+              <ActsOf place={place} acts={acts} onCancel={drilled ? null : takeBack} />
             </div>
           )}
           <Refusal acts={acts} />
+          {face.body !== undefined && (
+            <StoneBody load={face.body} bodyKey={face.bodyKey} title={face.crumb ?? title} />
+          )}
           {rows.length > 0 ? (
             <PlaceRows
               // Another list, from its top.
-              key={only ? "new" : "all"}
-              label={`${title} entries`}
+              key={`${face.crumb ?? ""}:${only ? "new" : "all"}`}
+              label={`${face.crumb ?? title} entries`}
               rows={rows}
               width={bounds.width}
               touch={touch}
-              returnedTo={touched ? null : returnedTo}
+              returnedTo={touched ? null : (pendingReturn?.row ?? restoredRow ?? returnedTo)}
               selected={picked}
-              openAt={at.current.onlyFresh === onlyFresh ? at.current.top : 0}
-              onTop={(top) => keep(at.current.row, top)}
+              openAt={
+                drilled
+                  ? 0
+                  : pendingReturn !== null
+                    ? pendingReturn.top
+                    : at.current.onlyFresh === onlyFresh
+                      ? at.current.top
+                      : 0
+              }
+              onTop={(top) => {
+                if (!drilled) keep(at.current.row, top);
+              }}
               acts={acts}
               driveOf={driveOf}
               onTarget={onTarget}
@@ -798,6 +1390,11 @@ function Stone({
           >
             {face.note}
           </p>
+          {(drilled || announcement !== "") && (
+            <p role="status" className="sr-only">
+              {announcement}
+            </p>
+          )}
         </div>
       </div>
     </li>
@@ -822,7 +1419,7 @@ export function PlaceStrip({
   const acts = useActs();
   const { face, reading } = place;
   const strip = useRef<HTMLDivElement>(null);
-  const takeBack = useQuestion(strip, face.cancel, acts);
+  const takeBack = useQuestion(strip, face.crumb === undefined ? face.cancel : undefined, acts);
   const focus = useKeptFocus(strip, NO_ROWS);
   const parts = face.rows.filter(({ part }) => part !== undefined);
   return (
@@ -1000,7 +1597,7 @@ export function PlaceBank({
             >
               <span className="sr-only">{link.verb}: </span>
               <PlaceGlyph icon={link.icon} className="journey-kind" />
-              <span className="journey-title-text" title={link.title}>
+              <span className="journey-title-text" dir="auto" title={link.title}>
                 {link.title}
               </span>
             </button>
@@ -1017,7 +1614,7 @@ export function PlaceBank({
                 </>
               )}
               {link.detail && (
-                <span className="place-link-said" title={link.detail}>
+                <span className="place-link-said" dir="auto" title={link.detail}>
                   {link.detail}
                 </span>
               )}

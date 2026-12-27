@@ -244,6 +244,14 @@ pub struct CapabilitiesVm {
     /// at runtime in the shell like `recording`. Says nothing about the
     /// models; `transcription_status` does.
     pub transcription: bool,
+    /// The companion's page can stand inside keeper's main window (AA/AD-7,
+    /// D-120): `true` only on desktop Linux, where the shell made room for it
+    /// when the window was made. Elsewhere it has the separate window.
+    pub companion_inside: bool,
+    /// The Graph view's commands are linked on this build (`graph_ipc.rs`):
+    /// `true` only on desktop macOS, `false` elsewhere so Graph is hidden from
+    /// the menu, Places and palette where its commands would only refuse.
+    pub graph_view: bool,
 }
 
 /// What this build tells the webview about itself beyond what it offers

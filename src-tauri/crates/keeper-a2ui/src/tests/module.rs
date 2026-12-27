@@ -71,6 +71,22 @@ impl WireHost for Host {
     fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(NoFacts)
     }
+    // Nothing here is marked private.
+    fn names_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        _: &serde_json::Value,
+        _: bool,
+    ) -> bool {
+        false
+    }
+    fn without_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        Some(answer)
+    }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         None
     }
@@ -226,6 +242,140 @@ async fn the_person_draws_and_an_agent_needs_the_token() {
         .await
         .expect_err("decide is not on the wire");
     assert_eq!(emit.code, ErrorCode::NotFound);
+}
+
+/// D-125: an agent's door knows no `state_check` and no `surface_restore`: it
+/// is told what it is told of an operation nobody has, whatever it sends and
+/// with the surfaces switch on. It saves its own panel with its token alone.
+/// The person does all three.
+#[tokio::test]
+async fn an_agents_door_finds_no_check_and_no_restore() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (_, local, wire) = compose(&store(dir.path()), true);
+    let created = wire
+        .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("an agent draws");
+    let token = created["owner_token"].clone();
+    let saved = json!({"surface_id": "orders", "owner_token": token});
+    let exported = wire
+        .call(Door::Mcp, "x1", "a2ui.state_export", saved)
+        .await
+        .expect("its own panel");
+    let text = json!({"text": exported["text"]});
+    // Tags are the person's word: a door refuses them as it does every input that
+    // is keeper's to set, also where they say nothing.
+    for (call, tags) in [("t1", json!(["private"])), ("t2", json!(null))] {
+        let named = json!({"surface_id": "orders", "owner_token": token, "tags": tags});
+        for door in [Door::Mcp, Door::Cli] {
+            let refused = wire
+                .call(door, call, "a2ui.state_export", named.clone())
+                .await
+                .expect_err("not an agent's to say");
+            assert_eq!(refused.code, ErrorCode::InvalidArgument);
+            assert_eq!(refused.reason, "/tags");
+        }
+    }
+    let tagged = json!({"surface_id": "orders", "tags": ["private"]});
+    let tagged = local.call("a2ui.state_export", tagged).await;
+    let tagged = tagged.expect("the person says it")["text"].clone();
+    assert!(tagged.as_str().expect("text").contains("\"tags\""));
+    for door in [Door::Mcp, Door::Cli] {
+        let unknown = wire
+            .call(door, "n1", "a2ui.nope", text.clone())
+            .await
+            .expect_err("nobody has it");
+        assert_eq!(unknown.code, ErrorCode::NotFound);
+        for operation in [
+            "a2ui.state_check",
+            "a2ui.surface_restore",
+            "a2ui.kept_list",
+            "a2ui.kept_remove",
+        ] {
+            for input in [text.clone(), json!({}), json!({"kept_id": "0"})] {
+                let refused = wire
+                    .call(door, "d1", operation, input)
+                    .await
+                    .expect_err("the person's alone");
+                assert_eq!(refused, unknown, "{operation} over {door:?}");
+            }
+        }
+        let none = wire
+            .call(
+                door,
+                "x2",
+                "a2ui.state_export",
+                json!({"surface_id": "orders"}),
+            )
+            .await
+            .expect_err("no token");
+        assert_eq!(none.code, ErrorCode::NotFound);
+        assert_eq!(none.reason, keeper_a2ui_api::reason::UNKNOWN_SURFACE);
+    }
+
+    let checked = local
+        .call("a2ui.state_check", text.clone())
+        .await
+        .expect("the person looks");
+    assert_eq!(checked["drawable"], true);
+    let restored = local
+        .call("a2ui.surface_restore", text)
+        .await
+        .expect("the person restores");
+    let click = local
+        .call(
+            "a2ui.action_emit",
+            json!({"surface_id": restored["surface_id"],
+                   "action_id": "01J00000000000000000000001",
+                   "source_component_id": "root", "event": "send", "context": {}}),
+        )
+        .await
+        .expect_err("nobody listens");
+    assert_eq!(click.code, ErrorCode::InvalidArgument);
+    assert_eq!(click.reason, keeper_a2ui_api::reason::RESTORED);
+
+    // The person puts it here, looks at what was kept and undoes it; the agent is
+    // told `CONFLICT` until it has polled.
+    let here = json!({"text": exported["text"], "here": "orders"});
+    let restored = local
+        .call("a2ui.surface_restore", here)
+        .await
+        .expect("here");
+    let list = local
+        .call("a2ui.kept_list", json!({}))
+        .await
+        .expect("a list");
+    assert_eq!(list["kept"][0]["kept_id"], restored["undo"]);
+    assert_eq!(list["kept"][0]["why"], "restored_over");
+    let patch = json!({"surface_id": "orders", "owner_token": token,
+                       "patches": [{"path": "/state/n", "value": 1}]});
+    let stale = wire
+        .call(Door::Mcp, "p1", "a2ui.state_patch", patch.clone())
+        .await
+        .expect_err("not heard yet");
+    assert_eq!(stale.code, ErrorCode::Conflict);
+    assert_eq!(stale.reason, keeper_a2ui_api::reason::RESTORED_SINCE);
+    assert!(!stale.retryable, "again would be refused again");
+    let poll = json!({"surface_id": "orders", "owner_token": token});
+    let heard = wire
+        .call(Door::Mcp, "p2", "a2ui.action_poll", poll)
+        .await
+        .expect("polled");
+    assert_eq!(heard["actions"][0]["event"], "surface_restored");
+    wire.call(Door::Mcp, "p3", "a2ui.state_patch", patch)
+        .await
+        .expect("heard");
+    let one = json!({"kept_id": restored["undo"]});
+    local
+        .call("a2ui.kept_remove", one.clone())
+        .await
+        .expect("removed");
+    let gone = local
+        .call("a2ui.kept_remove", one)
+        .await
+        .expect_err("gone for good");
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    assert_eq!(gone.reason, keeper_a2ui_api::reason::UNKNOWN_KEPT);
 }
 
 /// The store's refusals reach a wire caller with their code and `a2ui_`
@@ -710,4 +860,158 @@ async fn a_surface_asks_only_for_a_declared_slot() {
         .await
         .expect_err("no slot is declared");
     assert_eq!(refused.reason, keeper_a2ui_api::reason::SLOT);
+}
+
+/// LOW 3 (module path): after a concurrent SQLite reader blocks `kept_remove`
+/// and closes, opening `a2ui.state_watch` through `A2uiModule` retries deferred
+/// erasure off the async runtime without blocking watch registration, clears
+/// `kept_wipe_owed`, and removes all plaintext bytes from disk.
+#[tokio::test]
+async fn state_watch_over_module_completes_deferred_erasure() {
+    const MARKER: &str = "ASTRA-L3-MODULE-WATCH-ERASE-5519";
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, local, wire) = compose(&shared, true);
+
+    local
+        .call("a2ui.surface_upsert", upsert("live_other"))
+        .await
+        .expect("live surface");
+    let created = wire
+        .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("orders");
+    let token = created["owner_token"].clone();
+    let many: Vec<String> = (0..300).map(|n| format!("{MARKER}-{n}")).collect();
+    local
+        .call(
+            "a2ui.state_patch",
+            json!({"surface_id": "orders", "patches": [{"path": "/state/many", "value": many}]}),
+        )
+        .await
+        .expect("patched");
+    local
+        .call("a2ui.surface_delete", json!({"surface_id": "orders"}))
+        .await
+        .expect("dismissed");
+    wire.call(
+        Door::Mcp,
+        "d1",
+        "a2ui.surface_delete",
+        json!({"surface_id": "orders", "owner_token": token}),
+    )
+    .await
+    .expect("deleted");
+    let list = local
+        .call("a2ui.kept_list", json!({}))
+        .await
+        .expect("kept_list");
+    let kept_id = list["kept"][0]["kept_id"]
+        .as_str()
+        .expect("kept_id")
+        .to_owned();
+
+    let reader = rusqlite::Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM surface;")
+        .expect("reader snapshot");
+
+    let removed = local
+        .call("a2ui.kept_remove", json!({"kept_id": kept_id}))
+        .await
+        .expect("removed");
+    assert_eq!(removed["erasure_pending"], json!(true));
+    drop(reader);
+
+    // Opening `a2ui.state_watch` and consuming through the opening boundary
+    // completes deferred erasure cleanly.
+    let mut stream = local.watch("a2ui.state_watch", json!({}));
+    let first = next(&mut stream).await.expect("opening batch").expect("ok");
+    assert_eq!(first["surfaceId"], "live_other");
+    let boundary = next(&mut stream).await.expect("boundary").expect("ok");
+    assert_eq!(boundary, keeper_runtime_api::opening_complete(1));
+
+    let owed: bool = rusqlite::Connection::open(dir.path().join("a2ui/a2ui.db"))
+        .expect("db")
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'kept_wipe_owed')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("meta");
+    assert!(!owed, "durable wipe marker must clear after state_watch");
+    for file in ["a2ui.db", "a2ui.db-wal", "a2ui.db-shm"] {
+        let bytes = std::fs::read(dir.path().join("a2ui").join(file)).unwrap_or_default();
+        assert!(
+            !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+            "{file} must contain zero plaintext bytes"
+        );
+    }
+}
+
+/// Wire callers cannot export a panel restored from a saved file carrying the
+/// `private` tag (restored surfaces hold no owner token), and wire callers may
+/// not pass `/tags` to `a2ui.state_export`.
+#[tokio::test]
+async fn wire_state_export_cannot_read_private_restored_panel_or_set_tags() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, local, wire) = compose(&shared, true);
+
+    // Agent creates its own surface and receives an owner token.
+    let created = wire
+        .call(Door::Mcp, "e1", "a2ui.surface_upsert", upsert("mine"))
+        .await
+        .expect("mine");
+    let token = created["owner_token"]
+        .as_str()
+        .expect("owner_token")
+        .to_owned();
+
+    // Wire caller cannot supply tags on state_export.
+    let tagged_err = wire
+        .call(
+            Door::Mcp,
+            "e2",
+            "a2ui.state_export",
+            json!({
+                "surface_id": "mine",
+                "owner_token": token,
+                "tags": ["private"],
+            }),
+        )
+        .await
+        .expect_err("wire must not pass tags");
+    assert_eq!(tagged_err.code, ErrorCode::InvalidArgument);
+
+    // Person exports the panel with the `private` tag and restores it beside.
+    let exported = local
+        .call(
+            "a2ui.state_export",
+            json!({"surface_id": "mine", "tags": ["private"]}),
+        )
+        .await
+        .expect("person export");
+    let saved_text = exported["text"].as_str().expect("saved text").to_owned();
+    let restored = local
+        .call("a2ui.surface_restore", json!({"text": saved_text}))
+        .await
+        .expect("person restore");
+    let restored_id = restored["surface_id"]
+        .as_str()
+        .expect("restored surface_id")
+        .to_owned();
+
+    // Wire caller cannot reach the restored private panel via state_export,
+    // even when presenting another surface's valid owner token.
+    let err = wire
+        .call(
+            Door::Mcp,
+            "e3",
+            "a2ui.state_export",
+            json!({"surface_id": restored_id, "owner_token": token}),
+        )
+        .await
+        .expect_err("restored panel must not be reachable over wire");
+    assert_eq!(err.code, ErrorCode::NotFound);
 }

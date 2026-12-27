@@ -26,12 +26,15 @@ export function ZoomStrip({
   view,
   hidden,
   side,
+  bar = null,
   onZoom,
   onFit,
 }: {
   readonly view: PageView | null;
   readonly hidden: boolean;
   readonly side: "left" | "right";
+  /** The writing bar lies at the foot: this stands above it, or beside it where there is room. */
+  readonly bar?: "above" | "beside" | null;
   onZoom(out: boolean): void;
   onFit(): void;
 }) {
@@ -46,7 +49,12 @@ export function ZoomStrip({
       data-keeperbook-chrome=""
       onKeyDown={onKeyDown}
       className={cn(
-        "absolute bottom-[calc(12px+var(--safe-bottom))] z-10 flex rounded-xl border border-border bg-card p-[3px] transition-opacity duration-[120ms] ease-out motion-reduce:transition-none",
+        "absolute z-10 flex rounded-xl border border-border bg-card p-[3px] transition-opacity duration-[120ms] ease-out motion-reduce:transition-none",
+        bar === "above"
+          ? "bottom-[calc(68px+var(--safe-bottom))]"
+          : bar === "beside"
+            ? "bottom-[calc(4px+var(--safe-bottom))]"
+            : "bottom-[calc(12px+var(--safe-bottom))]",
         side === "right"
           ? "right-[calc(12px+var(--safe-right))]"
           : "left-[calc(12px+var(--safe-left))]",

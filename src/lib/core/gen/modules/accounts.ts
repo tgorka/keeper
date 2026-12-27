@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/accounts.json` these types were generated from. */
-export const MODULE_DIGEST = "0c053e8cabb5c87fdbd145e94266286321c05afdd37b58bc6d1acfef843c5a09";
+export const MODULE_DIGEST = "3130f226a4d2bc5dbf625a17142e9bb2d018ca6d1982c2d2c157b2f7ec94acc3";
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { MENU_TARGET_RING, useMenuTarget } from "@/components/ui/menu-target";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { formatRoomTimestamp } from "@/lib/format-time";
+import { useRoom } from "@/lib/room/room";
 import {
   agentSessionsStore,
   useAgentSessionsStore,
@@ -64,6 +65,16 @@ export function AgentsWindow() {
     agentSessionsStore.getState().keepNewDraft(null);
     back();
   }, [back]);
+  const room = useRoom();
+  // Inside a room, Escape/Back cancels New session before closing the whole Agents room.
+  useEffect(() => {
+    if (!newOpen) return;
+    return room.within(() => {
+      cancel();
+      if (!phone) newButton.current?.focus();
+      return true;
+    });
+  }, [room, newOpen, cancel, phone]);
   useEffect(() => {
     if (!phone || !showingDetail) return;
     const onKey = (event: KeyboardEvent) => {
@@ -97,7 +108,9 @@ export function AgentsWindow() {
           aria-label="Agent sessions"
           className={cn(
             "flex min-h-0 min-w-0 flex-col border-border border-r last:border-r-0",
-            phone ? "flex-1" : "w-80 shrink-0",
+            // In a narrow box of its own the list is 240px, the chat list's floor: the session
+            // beside it needs more than the 328px that would be left.
+            phone ? "flex-1" : "w-80 shrink-0 @max-[768px]/pane:w-60",
           )}
         >
           <header className="flex items-center justify-between gap-2 border-border border-b px-3 py-2">

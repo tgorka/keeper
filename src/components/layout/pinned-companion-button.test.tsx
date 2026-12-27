@@ -18,6 +18,8 @@ vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { error: toastError }),
 }));
 
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { resetPinnedCompanionForTest } from "@/lib/stores/pinned-companion";
 import { PinnedCompanionButton } from "./pinned-companion-button";
 
@@ -59,6 +61,28 @@ describe("PinnedCompanionButton (Story 2.3)", () => {
       </TooltipProvider>,
     );
     expect(screen.getByRole("button", { name: "Harbor guide" })).toBeInTheDocument();
+  });
+
+  it("offers the other place in its menu, where the companion can stand in this window", async () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, companionInside: true },
+    });
+    resetCompanionInsideForTest({ main: true });
+    resetPinnedCompanionForTest(
+      { label: "Harbor guide", threadId: "t-berths", environmentId: null },
+      true,
+    );
+    openPinned.mockResolvedValue(true);
+    render(
+      <TooltipProvider>
+        <PinnedCompanionButton collapsed={false} />
+      </TooltipProvider>,
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Harbor guide" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open in a separate window" }));
+    await waitFor(() => expect(openPinned).toHaveBeenCalledOnce());
+    resetCompanionInsideForTest();
+    capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES });
   });
 
   it("surfaces a refusal toast when the other machine is asleep", async () => {

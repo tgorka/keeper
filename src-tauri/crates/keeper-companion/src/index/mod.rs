@@ -6,21 +6,27 @@
 //! from the listing; settled conversations older than the snapshot's, and the
 //! archive, are read from the server only when a page asks for them, and kept
 //! in the [`Slot`] until the run stops. No conversation's text is held here.
+//!
+//! The conversations of linked machines stand beside all that ([`linked`]), and
+//! are in a page only where it is asked for them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_companion_api::{CompanionReason, NextInput, Shelf, ThreadsInput, ThreadsPageVm};
-use keeper_ports::companion::{Cursor, ThreadRecord};
+use keeper_ports::companion::{Cursor, ProjectRecord, ThreadRecord};
 
 use crate::{lock, Companion, Fault};
 
+pub mod linked;
+mod needs;
 mod place;
 mod run;
 mod shelf;
 pub mod state;
 
+pub use needs::needs;
 use place::Mark;
 pub use run::run;
 
@@ -53,6 +59,19 @@ struct Archive {
     behind: bool,
 }
 
+/// Outcome of attempting to store an archive response in [`Slot`] (B4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveSet {
+    /// Stored as the current archive (at or after this epoch's `archive_floor`).
+    Kept,
+    /// Discarded because the listing epoch advanced since the RPC began.
+    EpochChanged,
+    /// Discarded because `sequence` is older than this epoch's monotonic
+    /// `archive_floor` (or a non-behind cached archive at a higher sequence);
+    /// cached rows, project metadata, and `behind` remain untouched.
+    Stale,
+}
+
 /// What was read of the server beside the listing, for a page that asked.
 #[derive(Default)]
 struct Cached {
@@ -60,6 +79,10 @@ struct Cached {
     /// kept beside it.
     epoch: u64,
     archive: Option<Archive>,
+    /// Highest archive or removal sequence observed in this listing epoch,
+    /// independent of [`Archive::behind`] (B4). Reset to `0` only in
+    /// [`Cached::renew`] when `epoch` increments.
+    archive_floor: u64,
     /// The settled conversations older than the snapshot's, as far as read.
     older: Vec<ThreadRecord>,
     more: More,
@@ -68,6 +91,10 @@ struct Cached {
     /// The conversations that left the list since it was taken: a page asked
     /// for before one left may still name it.
     gone: HashSet<String>,
+    /// Conversations removed at `sequence` whose cached archive copy was
+    /// evicted synchronously; an archive response older than `sequence`
+    /// cannot resurrect them (B4).
+    archive_fenced: HashMap<String, u64>,
 }
 
 impl Cached {
@@ -97,9 +124,18 @@ pub struct Slot {
     cached: Mutex<Cached>,
     /// Why the run has no list, or lost the server, last.
     reason: Mutex<Option<CompanionReason>>,
+    /// The requests that wait, for `companion.needs`.
+    asks: Mutex<needs::Asks>,
+    linked: linked::Linked,
 }
 
 impl Slot {
+    /// The linked machines and their rows.
+    #[must_use]
+    pub fn linked(&self) -> &linked::Linked {
+        &self.linked
+    }
+
     fn cached(&self) -> MutexGuard<'_, Cached> {
         lock(&self.cached)
     }
@@ -109,37 +145,107 @@ impl Slot {
         std::mem::replace(&mut *lock(&self.reason), reason) != reason
     }
 
-    fn reason(&self) -> Option<CompanionReason> {
+    pub(crate) fn reason(&self) -> Option<CompanionReason> {
         *lock(&self.reason)
     }
 
-    fn epoch(&self) -> u64 {
+    /// Read-only lookup of a local conversation across the active listing,
+    /// cached older settled pages (excluding removed rows), and the current
+    /// archive (when not behind). Subagents (`subagent_of.is_some()`) are
+    /// never returned.
+    ///
+    /// Lock order: caller holds `listing` first; this locks `self.cached`.
+    #[must_use]
+    pub(crate) fn lookup_local(
+        &self,
+        listing: &crate::Listing,
+        thread_id: &str,
+    ) -> Option<(ThreadRecord, Option<ProjectRecord>)> {
+        if let Some(row) = listing.thread(thread_id) {
+            if row.subagent_of.is_some() {
+                return None;
+            }
+            return Some((row.clone(), listing.project(&row.project_id).cloned()));
+        }
+        let cached = self.cached();
+        if !cached.gone.contains(thread_id) {
+            if let Some(row) = cached.older.iter().find(|row| row.id == thread_id) {
+                if row.subagent_of.is_some() {
+                    return None;
+                }
+                return Some((row.clone(), listing.project(&row.project_id).cloned()));
+            }
+        }
+        if !cached.archive_fenced.contains_key(thread_id) {
+            if let Some(row) = cached
+                .archive
+                .as_ref()
+                .filter(|archive| !archive.behind)
+                .and_then(|archive| archive.rows.iter().find(|row| row.id == thread_id))
+            {
+                if row.subagent_of.is_some() {
+                    return None;
+                }
+                return Some((row.clone(), listing.project(&row.project_id).cloned()));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
         self.cached().epoch
     }
 
     /// Whether the archive was read, and whether it may have changed since.
-    fn archive_read(&self) -> (bool, bool) {
+    pub(crate) fn archive_read(&self) -> (bool, bool) {
         let cached = self.cached();
         let archive = cached.archive.as_ref();
         (archive.is_some(), archive.is_some_and(|had| had.behind))
     }
 
-    /// Keep the archive as read at `sequence`, unless a later one is kept;
-    /// `false` when it was asked for before the list there is now.
-    fn set_archive(&self, epoch: u64, sequence: u64, rows: Vec<ThreadRecord>) -> bool {
+    /// Keep the archive as read at `sequence`, discarding responses from an
+    /// earlier epoch or below this epoch's monotonic `archive_floor` without
+    /// clearing `behind` (B4).
+    pub(crate) fn set_archive_checked(
+        &self,
+        epoch: u64,
+        sequence: u64,
+        mut rows: Vec<ThreadRecord>,
+    ) -> ArchiveSet {
         let mut cached = self.cached();
         if cached.epoch != epoch {
-            return false;
+            return ArchiveSet::EpochChanged;
+        }
+        if sequence < cached.archive_floor {
+            return ArchiveSet::Stale;
         }
         let later = |had: &Archive| !had.behind && had.sequence > sequence;
-        if !cached.archive.as_ref().is_some_and(later) {
-            cached.archive = Some(Archive {
-                rows,
-                sequence,
-                behind: false,
-            });
+        if cached.archive.as_ref().is_some_and(later) {
+            return ArchiveSet::Stale;
         }
-        true
+        cached.archive_floor = cached.archive_floor.max(sequence);
+        rows.retain(|row| {
+            cached
+                .archive_fenced
+                .get(&row.id)
+                .is_none_or(|&fenced_seq| fenced_seq <= sequence)
+        });
+        cached
+            .archive_fenced
+            .retain(|_, fenced_seq| *fenced_seq > sequence);
+        cached.archive = Some(Archive {
+            rows,
+            sequence,
+            behind: false,
+        });
+        ArchiveSet::Kept
+    }
+
+    /// Keep the archive as read at `sequence`, unless a later one is kept;
+    /// `false` when it was asked for before the list there is now.
+    #[cfg(test)]
+    pub(crate) fn set_archive(&self, epoch: u64, sequence: u64, rows: Vec<ThreadRecord>) -> bool {
+        self.set_archive_checked(epoch, sequence, rows) != ArchiveSet::EpochChanged
     }
 
     /// The archive changed and could not be read again.
@@ -154,6 +260,9 @@ impl Slot {
     #[must_use]
     pub fn archived(&self, id: &str) -> Option<ThreadRecord> {
         let cached = self.cached();
+        if cached.archive_fenced.contains_key(id) {
+            return None;
+        }
         let archive = cached.archive.as_ref().filter(|archive| !archive.behind)?;
         archive.rows.iter().find(|row| row.id == id).cloned()
     }
@@ -191,6 +300,7 @@ impl Slot {
     fn listed(&self, id: &str) -> Option<ThreadRecord> {
         let mut cached = self.cached();
         cached.gone.remove(id);
+        cached.archive_fenced.remove(id);
         let archived = cached
             .archive
             .as_mut()
@@ -198,12 +308,24 @@ impl Slot {
         take_out(&mut cached.older, id).or(archived)
     }
 
-    /// The row `id` left the server's list. What was known of it past the
-    /// snapshot.
-    fn gone(&self, id: &str) -> Option<ThreadRecord> {
+    /// The row `id` left the server's list at `sequence`. Advances this
+    /// epoch's monotonic `archive_floor`, evicts any cached older-page or
+    /// archive copy synchronously, and fences `id` against archive responses
+    /// older than `sequence`.
+    pub(crate) fn gone(&self, id: &str, sequence: u64) -> Option<ThreadRecord> {
         let mut cached = self.cached();
+        cached.archive_floor = cached.archive_floor.max(sequence);
         cached.gone.insert(id.to_owned());
-        take_out(&mut cached.older, id)
+        cached
+            .archive_fenced
+            .entry(id.to_owned())
+            .and_modify(|seq| *seq = (*seq).max(sequence))
+            .or_insert(sequence);
+        let archived = cached
+            .archive
+            .as_mut()
+            .and_then(|archive| take_out(&mut archive.rows, id));
+        take_out(&mut cached.older, id).or(archived)
     }
 
     fn renew(&self) {
@@ -215,6 +337,8 @@ impl Slot {
         cached.renew();
         cached.archive = None;
         drop(cached);
+        *lock(&self.asks) = needs::Asks::default();
+        self.linked.forget();
         self.set_reason(None);
     }
 }
@@ -234,7 +358,8 @@ pub async fn threads(companion: &Companion, input: ThreadsInput) -> Result<Threa
     companion.server().map_err(Fault::Unavailable)?;
     let limit = limit(input.limit)?;
     let after = mark(input.shelf, input.cursor.as_deref())?;
-    shelf::page(companion, input.shelf, after.as_ref(), limit).await
+    let machines = input.machines == Some(true);
+    shelf::page(companion, input.shelf, after.as_ref(), limit, machines).await
 }
 
 /// `companion.next` (`secret`): a shelf's first page once the index's
@@ -242,13 +367,20 @@ pub async fn threads(companion: &Companion, input: ThreadsInput) -> Result<Threa
 pub async fn next(companion: &Companion, input: NextInput) -> Result<ThreadsPageVm, Fault> {
     companion.server().map_err(Fault::Unavailable)?;
     let limit = limit(input.limit)?;
+    let machines = input.machines == Some(true);
+    if machines {
+        companion.index().linked.seen();
+    }
     let passes = companion.notices().passes(input.revision);
     // A wait that ran out answers the page as it is.
     let _ = companion
         .until_off(tokio::time::timeout(NEXT_WAIT, passes))
         .await
         .map_err(Fault::Unavailable)?;
-    shelf::page(companion, input.shelf, None, limit).await
+    if machines {
+        companion.index().linked.seen();
+    }
+    shelf::page(companion, input.shelf, None, limit, machines).await
 }
 
 fn limit(limit: Option<u32>) -> Result<usize, Fault> {

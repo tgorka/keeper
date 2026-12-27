@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "abce33a1eb7fd6ec267ec6f6ced615df001313bd263d92b0f62a7fe9901bee4d";
+export const MODULE_DIGEST = "4166344d7cd8cc954e7d5a9d78a74a290053bcad94e7e49bef189971d5c56ebc";
 
 /**
  * `graph.acknowledge`.
@@ -645,11 +645,7 @@ export type GraphFindInput = {
    */
   properties?: Array<string>;
   /**
-   * `title`, `order` (the drive's own order), `date` (newest first) or a
-   * property key (ascending), always after priority: lower first, and what
-   * has none last. When absent, `title` in a search; a collection's own
-   * members stand as `graph.river` lists them: by the sort saved on it,
-   * else `title`, but `order` while none of them has a priority.
+   * `updated` (default, D-126), `date`, `title`, `order` or a property key, after priority.
    */
   sort?: string | null;
   /**
@@ -1043,31 +1039,31 @@ export type GraphRiverEdgeVm = {
  */
 export type GraphRiverInput = {
   /**
-   * The most stones: 1 to `graphRiverMaxStones`.
+   * Max stones: 1 to `graphRiverMaxStones`.
    */
   budget?: number;
   /**
-   * The collection to frame (a member: its collection); else the root.
+   * Collection to frame (member: its collection); else root.
    */
   focus?: string | null;
   /**
-   * `journey` (one level) or `chart` (unfolded banks).
+   * `journey` (one level) or `chart` (unfolded).
    */
   layout?: GraphRiverLayout;
   /**
-   * The lowest priority drawn.
+   * Lowest priority drawn.
    */
   min_priority?: GraphRiverPriority;
   /**
-   * A display mode for every stone, over its stored view.
+   * Display mode for every stone, over stored view.
    */
   mode?: GraphStoneMode | null;
   /**
-   * Journey's page, from 0.
+   * Journey page, from 0.
    */
   page?: number;
   /**
-   * Journey's child stones per page: 1 to 5; 4 when absent.
+   * Child stones per page: 1 to 5 (default 4).
    */
   page_size?: number | null;
   /**
@@ -1075,17 +1071,16 @@ export type GraphRiverInput = {
    */
   rows_per_stone?: number | null;
   /**
-   * The row whose incoming links are drawn.
+   * Row whose incoming links are drawn.
    */
   selected?: string | null;
   /**
-   * A sort for every stone, after priority: `title`, `order`, `date` or a
-   * property key.
+   * Sort after priority: `updated`, `date`, `title`, `order` or property.
    */
   sort?: string | null;
   target: GraphEditTarget;
   /**
-   * Chart: collections drawn unfolded.
+   * Chart: unfolded collections.
    */
   unfold?: Array<string>;
 };
@@ -1112,6 +1107,7 @@ export type GraphRiverNodeVm = {
   stands_for?: GraphStandsFor;
   tag?: string | null;
   title: string;
+  updated_ms?: number;
 };
 
 export type GraphRiverOutput = {
@@ -1221,6 +1217,7 @@ export type GraphSearchHitVm = {
 export type GraphSearchIndexVm = {
   indexed: number;
   meaning: GraphSearchState;
+  problem?: string | null;
   total: number;
   words: GraphSearchState;
 };

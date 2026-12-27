@@ -14,7 +14,7 @@
 //! - `app.home`: the channel and the features resolved for this device, in
 //!   keeper's own words alone: [`AppHomeVm`] has no field that could name a
 //!   domain or quote a document.
-//! - `app.safe_to_close`: work a quit interrupts and counts that survive it.
+//! - `app.safe_to_close`: what closing keeper now would cut, lose or leave unsent, in counts.
 //!
 //! **Contributions (epic 124).** Under the `catalogue` feature, the
 //! `app` module declares today's interface — 13 views, 10 settings
@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
+use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -188,7 +188,7 @@ pub struct AppHomeVm {
     pub unused_documents: u32,
 }
 
-/// Work in memory, or work that closing keeper interrupts.
+/// Work that closing keeper would cut or lose. A missing fact is unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct CloseBlockers {
@@ -197,9 +197,28 @@ pub struct CloseBlockers {
     pub unsaved_files: Option<u32>,
     pub unsaved_drafts: Option<u32>,
     pub transcription: Option<bool>,
+    /// Files pane uploads under way, across all domains.
+    pub uploads: Option<u32>,
 }
 
-/// Durable work for one anonymous domain. Counts can overlap.
+impl CloseBlockers {
+    /// Whether any of it is there; `None` while none is known to be and something is unknown.
+    #[must_use]
+    pub fn any(&self) -> Option<bool> {
+        let some = |count: Option<u32>| count.map(|count| count > 0);
+        either([
+            self.recording,
+            self.device_fetch,
+            some(self.unsaved_files),
+            some(self.unsaved_drafts),
+            self.transcription,
+            some(self.uploads),
+        ])
+    }
+}
+
+/// What one anonymous domain has not sent yet. It is on this device's disk and is sent after
+/// the next start. One change can be in two of these counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct WaitingChanges {
@@ -210,6 +229,34 @@ pub struct WaitingChanges {
     pub live_drafts: Option<u32>,
 }
 
+impl WaitingChanges {
+    /// As [`CloseBlockers::any`].
+    #[must_use]
+    pub fn any(&self) -> Option<bool> {
+        let counts = [
+            self.files,
+            self.graph,
+            self.jobs,
+            self.outbox,
+            self.live_drafts,
+        ];
+        either(counts.map(|count| count.map(|count| count > 0)))
+    }
+}
+
+/// One that is so decides, whatever is unknown beside it.
+fn either(facts: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut all = Some(false);
+    for fact in facts {
+        match fact {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => all = None,
+        }
+    }
+    all
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseStatus {
@@ -217,6 +264,11 @@ pub enum CloseStatus {
     Blocked,
     #[default]
     Unknown,
+    /// keeper's data is locked: a locked keeper has nothing open and serves no operation, so
+    /// `keeper-cli` says this of it.
+    Locked,
+    /// As `locked`, of data that needs recovery first.
+    Recovery,
 }
 
 /// A snapshot, never a reservation. A missing fact is unknown, including
@@ -227,31 +279,25 @@ pub struct SafeToCloseVm {
     pub status: CloseStatus,
     pub blocks: CloseBlockers,
     pub waits: Option<Vec<WaitingChanges>>,
-    /// Files pane uploads in progress, across all domains.
-    pub waiting_uploads: Option<u32>,
 }
 
 impl SafeToCloseVm {
+    /// Safe only where every fact is known and nothing is there. What would be lost comes before
+    /// what waits: a known wait never hides that the rest is unknown.
     #[must_use]
-    pub fn new(
-        blocks: CloseBlockers,
-        waits: Option<Vec<WaitingChanges>>,
-        waiting_uploads: Option<u32>,
-    ) -> Self {
-        let activity = [blocks.recording, blocks.device_fetch, blocks.transcription];
-        let edits = [blocks.unsaved_files, blocks.unsaved_drafts];
-        let status = if activity.contains(&Some(true)) || edits.iter().flatten().any(|&n| n > 0) {
-            CloseStatus::Blocked
-        } else if activity.contains(&None) || edits.contains(&None) {
-            CloseStatus::Unknown
-        } else {
-            CloseStatus::Safe
+    pub fn new(blocks: CloseBlockers, waits: Option<Vec<WaitingChanges>>) -> Self {
+        let waiting = waits
+            .as_ref()
+            .and_then(|domains| either(domains.iter().map(WaitingChanges::any)));
+        let status = match (blocks.any(), waiting) {
+            (Some(true), _) | (Some(false), Some(true)) => CloseStatus::Blocked,
+            (None, _) | (_, None) => CloseStatus::Unknown,
+            (Some(false), Some(false)) => CloseStatus::Safe,
         };
         Self {
             status,
             blocks,
             waits,
-            waiting_uploads,
         }
     }
 }
@@ -274,6 +320,7 @@ const fn op(
         effect: Effect::Read,
         summary,
         scope: Scope::App,
+        private: Private::Undeclared,
         proposal: ProposalForm::None,
         input: schema::<NoInput>,
         output,
@@ -299,22 +346,25 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "keeper's version, build and catalogue snapshot digest",
         &["app", "version"],
         schema::<VersionVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.modules",
         "each module of this build: ready, absent or failed",
         &["app", "modules"],
         schema::<ModulesVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.health",
         "whether keeper is serving, degraded or stopped",
         &["app", "health"],
         schema::<HealthVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         SAFE_TO_CLOSE,
-        "whether keeper can close now (exit 0 safe, 1 blocked, 3 unknown). Requires the local socket. Waiting changes do not block closing",
+        "whether keeper may be closed now, and what stands in the way, in counts; it reads only",
         &["app", "safe-to-close"],
         schema::<SafeToCloseVm>,
     ),
@@ -323,17 +373,20 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "the platform, and which operations are available here and why not",
         &["app", "capabilities"],
         schema::<AppCapabilitiesVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.domains",
         "the caller's visible domains",
         &["app", "domains"],
         schema::<DomainsVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.home",
         "the channel and the features resolved for this device; no domain is named",
         &["app", "home"],
         schema::<AppHomeVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
 ];

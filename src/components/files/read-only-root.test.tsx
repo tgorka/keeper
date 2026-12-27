@@ -14,6 +14,7 @@ import {
   readOnlyAsOfText,
   TWO_TEXTS_LABEL,
 } from "@/components/files/read-only-root";
+import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import type { ReadOnlyEntryVm, ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
@@ -21,6 +22,7 @@ import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { GraphDomainsVm } from "@/lib/ipc/gen/GraphDomainsVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import { filesTargetStore } from "@/lib/stores/files-target";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 
 const REASON =
   "This drive is a read-only copy of its git repository. " +
@@ -640,6 +642,30 @@ describe("the graph in Files: a row's node, and Open in Files", () => {
     expect(filesTargetStore.getState().target).toBeNull();
   });
 
+  it("opens the file a target asks to be open, and a folder it only selects", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`);
+    const show = (folder: string, entryId: string) =>
+      act(() =>
+        filesTargetStore
+          .getState()
+          .show({ domain: "tgdrive", drive: "tgdrive", folder, entryId, open: true }),
+      );
+    show("", "e-photos");
+    await waitFor(() =>
+      expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`).closest("li")).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    expect(filesReadonlyGet).not.toHaveBeenCalled();
+    show("Photos", "e-beach");
+    await waitFor(() => expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", "e-beach"));
+    expect(filesReadonlyGet).toHaveBeenCalledTimes(1);
+  });
+
   it("lets a target go at once, so a folder that no longer lists never holds the browser", async () => {
     filesReadonlyList.mockImplementation(async (domain: string, drive: string, path: string) => {
       if (path === "Moved")
@@ -746,5 +772,99 @@ describe("the graph in Files: a row's node, and Open in Files", () => {
     expect(filesReadonlyList).toHaveBeenNthCalledWith(2, "tgdrive", "tgdrive", "", {
       after: "c-1",
     });
+  });
+
+  it("leads back to a file already open on the River stone instead of opening a second viewer", async () => {
+    filesReadonlyGet.mockClear();
+    const onLeave = vi.fn();
+    const handle = { current: null as RoomHandle | null };
+    const drive = { server: "https://hq.example.org", domain: "harbor", drive: "harbor" };
+    leafDraftsStore.setState({
+      openLeaf: {
+        node: { id: "node-notes" } as never,
+        place: { drive, id: "node-notes" },
+        path: [],
+        entryId: "e-notes",
+      },
+    });
+    render(
+      <RoomOverRiver
+        view="files"
+        title="Files"
+        face={{ left: 200, top: 120, width: 648, height: 500 }}
+        makesWay={false}
+        handle={handle}
+        onLeave={onLeave}
+        onSize={() => {}}
+        onNeed={() => {}}
+      >
+        <ReadOnlyRootBrowser
+          root={{
+            ...root({ asOfMs: AS_OF_MS, state: "current", sentence: null }),
+            domain: "harbor",
+            drive: "harbor",
+            label: "Harbor",
+          }}
+        />
+      </RoomOverRiver>,
+    );
+    const notesRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`);
+    // Entry has node: null (e.g. Linux without graph_node_of_entry), matched synchronously by entryId.
+    fireEvent.click(notesRow);
+    expect(onLeave).toHaveBeenCalledExactlyOnceWith("elsewhere");
+    expect(filesReadonlyGet).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("files-read-only-viewer")).toBeNull();
+  });
+
+  it("steps back on Escape from versions to the inline viewer and then to the Files room", async () => {
+    const onLeave = vi.fn();
+    const handle = { current: null as RoomHandle | null };
+    filesReadonlyGet.mockResolvedValue(undefined);
+    render(
+      <RoomOverRiver
+        view="files"
+        title="Files"
+        face={{ left: 200, top: 120, width: 648, height: 500 }}
+        makesWay={false}
+        handle={handle}
+        onLeave={onLeave}
+        onSize={() => {}}
+        onNeed={() => {}}
+      >
+        <ReadOnlyRootBrowser
+          root={{
+            ...root({ asOfMs: AS_OF_MS, state: "current", sentence: null }),
+            domain: "harbor",
+            drive: "harbor",
+            label: "Harbor",
+          }}
+        />
+      </RoomOverRiver>,
+    );
+    fireEvent.click(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`));
+    expect(await screen.findByTestId("files-read-only-viewer")).toBeInTheDocument();
+
+    const versionsButton = screen.getByRole("button", { name: READ_ONLY_VERSIONS_LABEL });
+    fireEvent.click(versionsButton);
+    expect(versionsButton).toHaveAttribute("aria-expanded", "true");
+
+    const heading = screen.getByRole("heading", { name: "Files" });
+    heading.focus();
+
+    // First Escape closes Versions while keeping the inline viewer open.
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(versionsButton).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("files-read-only-viewer")).toBeInTheDocument();
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Second Escape closes the inline viewer and returns focus to the file's row.
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(screen.queryByTestId("files-read-only-viewer")).toBeNull();
+    expect(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`)).toHaveFocus();
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Third Escape leaves the Files room.
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(onLeave).toHaveBeenCalledOnce();
   });
 });

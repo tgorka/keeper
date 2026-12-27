@@ -115,7 +115,8 @@ export function ThreadPanel({
             }
           }}
           data-thread=""
-          className="gap-0 bg-background data-[side=right]:w-full data-[side=right]:border-l-0 data-[side=right]:sm:max-w-none"
+          // Its header and its composer keep off the system's bars themselves.
+          className="gap-0 bg-background pt-0 pb-0 data-[side=right]:w-full data-[side=right]:border-l-0 data-[side=right]:sm:max-w-none"
         >
           <PhoneBackBar backLabel="Back to the chat" backTitle="Back" onBack={onClose}>
             <SheetTitle className="min-w-0 flex-1 truncate">Thread</SheetTitle>

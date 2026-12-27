@@ -34,17 +34,27 @@ pub fn main(verb: Args, printer: &Printer) -> u8 {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
-    match runtime.ok().and_then(|rt| rt.block_on(verb.call(input))) {
-        Some(reply) => {
+    match runtime.ok().map(|rt| rt.block_on(verb.call(input))) {
+        Some(CallOutcome::Answered(reply)) => {
             printer.line(&reply);
             EXIT_OK
         }
-        None => {
+        Some(CallOutcome::Protection(refusal)) => {
+            printer.line(&refusal.document());
+            refusal.exit
+        }
+        Some(CallOutcome::Unavailable) | None => {
             // Keep local paths, request contents and transport diagnostics private.
             printer.line(&json!({"error":"context_unavailable"}));
             EXIT_FAILURE
         }
     }
+}
+
+enum CallOutcome {
+    Answered(Value),
+    Protection(crate::modes::Refusal),
+    Unavailable,
 }
 
 impl Args {
@@ -66,26 +76,58 @@ impl Args {
         (valid && identifier("execution_id")).then_some(input)
     }
 
-    async fn call(self, input: Value) -> Option<Value> {
+    async fn call(self, input: Value) -> CallOutcome {
         let operation = match self {
             Self::Pending => "kce.pending",
             Self::Inspect => "kce.inspect",
             Self::Decide => "kce.decide",
         };
-        let client = Client::connect(&state::app_data_dir()?, "keeper-cli context-review")
-            .await
-            .ok()?;
+        let Some(data_dir) = state::app_data_dir() else {
+            return CallOutcome::Unavailable;
+        };
+        let client = match Client::connect(&data_dir, "keeper-cli context-review").await {
+            Ok(client) => client,
+            Err(_) => {
+                if let Some(refusal) = crate::modes::Refusal::protection(state::closed(&data_dir)) {
+                    return CallOutcome::Protection(refusal);
+                }
+                return CallOutcome::Unavailable;
+            }
+        };
+        if let Some(refusal) =
+            crate::modes::Refusal::protection_from_hello(client.server_hello().state.as_deref())
+        {
+            client.close().await;
+            return CallOutcome::Protection(refusal);
+        }
         let options = CallOptions {
             door: Some(Door::Cli),
             ..CallOptions::default()
         };
-        let reply = client.call(operation, input, options).await.ok()?;
+        let reply = match client.call(operation, input, options).await {
+            Ok(reply) => reply,
+            Err(error)
+                if matches!(
+                    error.reason.as_deref(),
+                    Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+                ) =>
+            {
+                return CallOutcome::Protection(crate::modes::Refusal::from_wire(error));
+            }
+            Err(_) => return CallOutcome::Unavailable,
+        };
         let valid = match self {
-            Self::Pending => reply["ids"].as_array()?.iter().all(Value::is_string),
+            Self::Pending => reply["ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().all(Value::is_string)),
             Self::Inspect => reply.is_object(),
             Self::Decide => matches!(reply["status"].as_str(), Some("applied" | "cached")),
         };
-        valid.then_some(reply)
+        if valid {
+            CallOutcome::Answered(reply)
+        } else {
+            CallOutcome::Unavailable
+        }
     }
 }
 

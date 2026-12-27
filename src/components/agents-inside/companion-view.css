@@ -1,0 +1,55 @@
+@import "../graph-journey/bridge.css";
+
+/* The menu beside the companion wears the river's ground, as it does beside the map
+ * (`graph-journey/writing-stone.css`, which the map's own chunk brings and this view cannot count on). */
+nav[data-companion-menu] {
+  --foreground: var(--river-edge-contains);
+  --muted-foreground: color-mix(in srgb, var(--foreground) 80%, var(--river-jade));
+  --background: color-mix(in srgb, var(--river-jade-deep) 25%, black);
+  --accent: color-mix(in srgb, var(--river-jade-deep) 58%, var(--river-pill));
+  --accent-foreground: var(--river-lantern-pane);
+  /* What a button of the menu wears under the pointer. */
+  --secondary: var(--accent);
+  --secondary-foreground: var(--accent-foreground);
+  --border: color-mix(in srgb, var(--foreground) 18%, transparent);
+  --sidebar: var(--background);
+  --sidebar-foreground: var(--foreground);
+  --ring: var(--river-lantern-pane);
+  color: var(--foreground);
+  background: linear-gradient(
+    color-mix(in srgb, var(--river-jade-deep) 42%, black),
+    var(--background)
+  );
+}
+nav[data-companion-menu] [aria-current="page"] {
+  color: var(--river-lantern-pane);
+  background: var(--accent);
+  box-shadow: inset 2px 0 var(--river-lantern);
+}
+nav[data-companion-menu] [data-slot="companion-count"] {
+  color: var(--river-on-lantern);
+  background: var(--river-lantern-pane);
+}
+/* A low window has room for the rail's buttons, not for its name (design.md, state 6). */
+@media (max-height: 785px) {
+  nav[data-companion-menu] [data-slot="fold-name"] {
+    display: none;
+  }
+}
+
+/* The painting is the same in both themes, and so is what is written on it. */
+.agents-banner {
+  color: var(--river-edge-contains);
+  background: var(--place-dark);
+}
+.agents-banner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    0deg,
+    var(--place-dark) 0%,
+    var(--river-scrim-strong) 27%,
+    transparent 71%
+  );
+}
