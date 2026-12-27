@@ -267,9 +267,9 @@ fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
 }
 
 /// Founding `(vector, solo_seconds)` pairs from `windows`, normalizing each
-/// frame's solo time by the actual number of evaluated windows covering that
-/// frame so speakers at recording boundaries are not penalized relative to
-/// speakers in the middle.
+/// solo frame by the number of eligible founding voices covering that frame so
+/// total solo duration is conserved regardless of placement at the beginning,
+/// middle, or end of a recording.
 fn founding_voices(windows: &[Window], least_alone: f32) -> Vec<(&[f32], f32)> {
     let total_frames = windows
         .iter()
@@ -279,21 +279,25 @@ fn founding_voices(windows: &[Window], least_alone: f32) -> Vec<(&[f32], f32)> {
     if total_frames == 0 {
         return Vec::new();
     }
+    let eligible = |voice: &Voice| voice.alone >= least_alone && voice.vector.is_some();
     let mut coverage = vec![0_u16; total_frames];
     for window in windows {
         let first = window.start / FRAME;
-        for at in 0..window.frames {
-            coverage[first + at] = coverage[first + at].saturating_add(1);
+        for voice in window.voices.iter().filter(|v| eligible(v)) {
+            for (at, &on) in voice.solo.iter().enumerate() {
+                if on {
+                    if let Some(slot) = coverage.get_mut(first + at) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
         }
     }
     let frame_s = FRAME as f64 / RATE as f64;
     let mut out = Vec::new();
     for window in windows {
         let first = window.start / FRAME;
-        for voice in &window.voices {
-            if voice.alone < least_alone {
-                continue;
-            }
+        for voice in window.voices.iter().filter(|v| eligible(v)) {
             let Some(vector) = voice.vector.as_deref() else {
                 continue;
             };
@@ -880,32 +884,102 @@ mod tests {
                 .collect()
         };
 
-        // 10 s of speech (~593 frames) must be kept identically at beginning, middle, and end.
-        let ten_s = 10 * RATE / FRAME;
+        // 8.20125 s of speech (486 frames, just above the 8 s cap) must be kept identically
+        // at beginning, middle, and end; 7.7625 s (460 frames, just below) must be dropped.
+        let just_above_cap = 486;
         for range in [
-            0..ten_s,
-            (end_frame / 2 - ten_s / 2)..(end_frame / 2 + ten_s / 2),
-            (end_frame - ten_s)..end_frame,
+            0..just_above_cap,
+            (end_frame / 2 - just_above_cap / 2)..(end_frame / 2 + just_above_cap / 2),
+            (end_frame - just_above_cap)..end_frame,
         ] {
             let windows = build(range.clone());
             let founding = founding_voices(&windows, FOUNDS);
+            let s1_s: f32 = founding
+                .iter()
+                .filter(|(v, _)| *v == v1.as_slice())
+                .map(|(_, s)| *s)
+                .sum();
+            assert!(
+                (s1_s - (just_above_cap * FRAME) as f32 / RATE as f32).abs() < 1e-3,
+                "expected exact 8.201 s at {range:?}, got {s1_s}"
+            );
             assert_eq!(
                 people(&founding, SAME).len(),
                 2,
-                "10 s speaker at {range:?}"
+                "8.2 s speaker at {range:?}"
             );
         }
 
-        // 5 s blip (~296 frames, below the 8 s cap) must be dropped at beginning, middle, and end.
-        let five_s = 5 * RATE / FRAME;
+        let just_below_cap = 460;
         for range in [
-            0..five_s,
-            (end_frame / 2 - five_s / 2)..(end_frame / 2 + five_s / 2),
-            (end_frame - five_s)..end_frame,
+            0..just_below_cap,
+            (end_frame / 2 - just_below_cap / 2)..(end_frame / 2 + just_below_cap / 2),
+            (end_frame - just_below_cap)..end_frame,
         ] {
             let windows = build(range.clone());
             let founding = founding_voices(&windows, FOUNDS);
-            assert_eq!(people(&founding, SAME).len(), 1, "5 s blip at {range:?}");
+            assert_eq!(people(&founding, SAME).len(), 1, "7.76 s blip at {range:?}");
+        }
+
+        // Short two-window recording (10.11375 s -> 598 in-bounds frames): 95 consecutive solo
+        // frames (1.603 s, above FOUNDS = 1.5 s and LEAST = 1.25 s) must keep exact duration at
+        // beginning, middle, and end even when the neighboring overlapping window falls below FOUNDS.
+        let short_samples: usize = 161_820;
+        let short_last = short_samples.saturating_sub(WINDOW).div_ceil(STEP);
+        let short_starts: Vec<usize> = (0..=short_last).map(|i| i * STEP / FRAME * FRAME).collect();
+        let short_end = (short_samples - LATER).div_ceil(FRAME);
+        let build_short = |s1_range: std::ops::Range<usize>| -> Vec<Window> {
+            short_starts
+                .iter()
+                .map(|&start| {
+                    let first = start / FRAME;
+                    let mut voices = Vec::new();
+                    for (who, vec) in [(false, &v0), (true, &v1)] {
+                        let solo: Vec<bool> = (0..win_frames)
+                            .map(|at| {
+                                let g = first + at;
+                                g < short_end && s1_range.contains(&g) == who
+                            })
+                            .collect();
+                        let count = solo.iter().filter(|&&on| on).count();
+                        if count == 0 {
+                            continue;
+                        }
+                        let alone = (count * FRAME) as f32 / RATE as f32;
+                        voices.push(Voice {
+                            active: solo.clone(),
+                            solo,
+                            alone,
+                            vector: (alone >= MAKES).then(|| vec.clone()),
+                        });
+                    }
+                    Window {
+                        start,
+                        frames: win_frames,
+                        voices,
+                    }
+                })
+                .collect()
+        };
+        let n95 = 95;
+        let mid95 = short_end / 2 - n95 / 2;
+        for range in [0..n95, mid95..(mid95 + n95), (short_end - n95)..short_end] {
+            let windows = build_short(range.clone());
+            let founding = founding_voices(&windows, FOUNDS);
+            let s1_s: f32 = founding
+                .iter()
+                .filter(|(v, _)| *v == v1.as_slice())
+                .map(|(_, s)| *s)
+                .sum();
+            assert!(
+                (s1_s - (n95 * FRAME) as f32 / RATE as f32).abs() < 1e-3,
+                "expected exact 1.603 s at {range:?}, got {s1_s}"
+            );
+            assert_eq!(
+                people(&founding, SAME).len(),
+                2,
+                "1.6 s speaker at {range:?}"
+            );
         }
     }
 
