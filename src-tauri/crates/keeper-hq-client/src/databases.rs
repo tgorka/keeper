@@ -110,38 +110,6 @@ pub fn projection(data_dir: &Path, server: &ServerUrl, database: &str, actor: &s
         .join(format!("{actor}.projection"))
 }
 
-/// The actors that have a held replica or waiting settings directory for
-/// `database` under `server`, by actor id. Fails closed (`Err`) on I/O errors
-/// other than `NotFound`.
-pub fn held_actors(
-    data_dir: &Path,
-    server: &ServerUrl,
-    database: &str,
-) -> std::io::Result<Vec<String>> {
-    let dir = server_dir(data_dir, server).join(database);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut actors = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let ext = path.extension().and_then(|ext| ext.to_str());
-        if matches!(ext, Some("sqlite" | "settings")) {
-            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                if !stem.is_empty() {
-                    actors.push(stem.to_owned());
-                }
-            }
-        }
-    }
-    actors.sort();
-    actors.dedup();
-    Ok(actors)
-}
-
 /// The databases of `server` this device already holds a replica of for
 /// `actor`, by name.
 pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
@@ -528,6 +496,48 @@ impl Authorization {
         match std::fs::remove_file(authorization_file(data_dir, server)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
             _ => {}
+        }
+        sync_server_dir(data_dir, server)
+    }
+
+    /// Snapshot raw `authorization.json` bytes if present (`Ok(None)` when
+    /// absent; `Err` on real I/O errors) so rollback on a partial `save`
+    /// failure (such as post-rename directory sync error) restores the exact
+    /// previous file without ever deleting an unreadable existing file.
+    pub fn read_raw(data_dir: &Path, server: &ServerUrl) -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::read(authorization_file(data_dir, server)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Restore raw `authorization.json` bytes (or remove the file when `None`).
+    /// No-ops if the file on disk already matches `raw`.
+    pub fn restore_raw(
+        data_dir: &Path,
+        server: &ServerUrl,
+        raw: Option<&[u8]>,
+    ) -> std::io::Result<()> {
+        if let Ok(current) = Self::read_raw(data_dir, server) {
+            if current.as_deref() == raw {
+                return Ok(());
+            }
+        }
+        let Some(bytes) = raw else {
+            return Self::forget(data_dir, server);
+        };
+        use std::io::Write as _;
+        let path = authorization_file(data_dir, server);
+        std::fs::create_dir_all(server_dir(data_dir, server))?;
+        let staged = path.with_extension("json.new");
+        let written = std::fs::File::create(&staged)
+            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+            .and_then(|()| std::fs::rename(&staged, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+            // Best-effort direct write fallback if `.json.new` itself failed.
+            std::fs::write(&path, bytes)?;
         }
         sync_server_dir(data_dir, server)
     }
