@@ -4433,25 +4433,30 @@ fn two_people_on_one_folder_have_a_draft_each() {
 }
 
 /// The disk takes no draft: the person hears so, and not that their edits stay here.
+#[cfg(unix)]
 #[test]
 fn a_draft_that_cannot_be_written_is_told() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let server = world();
     let tablet = Tablet::new(&server, "person-a", "tab-1");
     let files = tablet.start(&server);
     let page = open(&files);
     away(&server, &tablet, &page);
     append(&page, "ONE");
-    let first = std::fs::read_dir(tablet.dir.path().join("files/live-drafts"))
+    let drafts_dir = tablet.dir.path().join("files/live-drafts");
+    let first = std::fs::read_dir(&drafts_dir)
         .expect("dir")
         .flatten()
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|e| e == "json"))
         .expect("first");
     let old = std::fs::read(&first).expect("read");
-    std::fs::create_dir(first.with_extension("tmp")).expect("block staging");
+    std::fs::set_permissions(&drafts_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("block staging");
     let mut session = page.lock().expect("session");
     let answer = session.edit(&[splice_at(0, "TWO")], true);
-    assert_eq!(std::fs::read(first).expect("read"), old);
+    assert_eq!(std::fs::read(&first).expect("read"), old);
     assert!(answer.accepted && answer.flushed && answer.outbox_pending > 0);
     assert_eq!(answer.message.as_deref(), Some(DRAFT_NOT_KEPT_LIVE_MESSAGE));
     let told = |open: &mut LiveSession| open.sync_from_replica(now_ms()).message;
@@ -4460,8 +4465,8 @@ fn a_draft_that_cannot_be_written_is_told() {
         Some(DRAFT_NOT_KEPT_LIVE_MESSAGE)
     );
     // It is over once one is written.
-    let tmp = tablet.drafts("tmp").pop().expect("in the way");
-    std::fs::remove_dir(tmp).expect("out of the way");
+    std::fs::set_permissions(&drafts_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore staging");
     session.suspend();
     assert_ne!(
         told(&mut session).as_deref(),
@@ -5721,7 +5726,10 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
 
     assert!(!keeper_files::local::has_left(&layout, SERVER, "alpha"));
     assert!(!layout.queue_file.exists(), "legacy queue was not purged");
-    assert!(!stale_plan.exists(), "legacy plan was not purged");
+    assert!(
+        stale_plan.exists(),
+        "legacy domain-scoped upgrade preserves shared plans/"
+    );
     assert!(
         drive.drafts("json").is_empty(),
         "legacy draft was not purged"
@@ -5814,110 +5822,136 @@ fn same_actor_recovery_never_deletes_an_active_writers_newer_draft() {
     );
 }
 
-/// Blocker 4A (re-check): A draft written with `membership_unverified = true` when the store was
-/// unreadable at `held_again` is NOT cached in `draft_kept`, so once the store is readable at
-/// `departures == 0`, a plain `sync_from_replica` tick (with NO new user keystroke) automatically
-/// promotes it to verified `Some(0)` and makes it recoverable.
+/// Blocker 3 (re-check #2): A session whose store is briefly unreadable during `move_to` keeps
+/// its known baseline generation `0`: if the domain stays at generation `0`, its draft recovers
+/// cleanly; it never forgets its baseline generation.
 #[test]
-fn unverified_draft_promotes_automatically_on_tick_at_generation_zero() {
+fn rebind_while_store_unreadable_keeps_baseline_generation_zero() {
     let server = world();
     let tablet = Tablet::new(&server, "person-a", "tab-1");
     let files = tablet.start(&server);
     let page = open(&files);
     away(&server, &tablet, &page);
 
-    // Hide `meta` and rebind (`move_to` -> `held_again`), putting `drafts` in `Unknown` state.
     let conn = rusqlite::Connection::open(&tablet.layout().local_db).expect("db");
     conn.execute_batch("ALTER TABLE meta RENAME TO away")
         .expect("hide meta");
     let rebound_source = page.lock().expect("session").source().clone();
     page.lock().expect("session").move_to(rebound_source);
-    append(&page, "PROMOTE_ON_TICK");
+    append(&page, "KEEPS_GEN_ZERO");
     page.lock().expect("session").suspend();
     let drafts = tablet.drafts("json");
     assert_eq!(drafts.len(), 1);
-    let before: Value =
+    let saved: Value =
         serde_json::from_slice(&std::fs::read(&drafts[0]).expect("read")).expect("json");
-    assert_eq!(before["membership_unverified"], true);
-    assert!(before.get("membership").is_none());
+    assert!(!saved["membership_unverified"].as_bool().unwrap_or(false));
+    assert_eq!(saved["membership"], json!(0));
+    assert_eq!(saved["domain"], json!("alpha"));
 
-    // Restore `meta` (still `departures == 0`) and tick with NO new keystroke.
     conn.execute_batch("ALTER TABLE away RENAME TO meta")
         .expect("restore meta");
     drop(conn);
-    tick(&page);
 
-    let after: Value =
-        serde_json::from_slice(&std::fs::read(&drafts[0]).expect("read")).expect("json");
-    assert!(
-        !after["membership_unverified"].as_bool().unwrap_or(false),
-        "tick should have promoted unverified draft: {after}"
-    );
-    assert_eq!(after["membership"], json!(0));
-
-    // Kill offline and reopen online: the promoted draft must recover intact!
+    // Kill offline and reopen online: the generation-0 draft recovers intact!
     kill(page, files);
     server.set_offline(&tablet.token, false);
     let fresh = tablet.start(&server);
     let reopened = open(&fresh);
-    until("promoted draft recovered", || {
+    until("generation-0 draft recovered", || {
         tick(&reopened);
-        text(&reopened).contains("PROMOTE_ON_TICK")
+        text(&reopened).contains("KEEPS_GEN_ZERO")
     });
 }
 
-/// Blocker 4B (re-check): While a session's membership is `Unknown`, another process leaves and
-/// rejoins (`departures` becomes `1`). Once the store is readable, the session MUST NOT adopt
-/// generation `1`, discards its unverified draft, and never resurrects departed edits.
-#[test]
-fn unknown_membership_never_adopts_rejoined_generation_or_resurrects_departed_edits() {
+/// Blocker 3 (re-check #2): Calling `LiveRegistry::hold` (rebind -> `move_to` -> `held_again`)
+/// after another process left and rejoined the domain (`departures` becomes `1`) MUST close and
+/// evict the pre-departure `Known(0)` session, discard its draft, and refuse to write its
+/// departed in-memory edits as verified generation-1 work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_keeps_no_draft() {
     let server = world();
     let tablet = Tablet::new(&server, "person-a", "tab-1");
-    let files = tablet.start(&server);
-    let page = open(&files);
-    away(&server, &tablet, &page);
+    let source0 = tablet.source(&server);
+    let live: Arc<LiveRegistry> = Arc::default();
+    let reg_files = Files::new(SERVER, source0.clone(), None, &tablet.layout()).expect("rf");
+    let at = json!({"server": SERVER, "domain": "alpha"});
+    let local = bound(&source0, &live, tablet.layout());
+    let answer = local
+        .call("files.live_join", json!({"target": at, "entry_id": PAGE}))
+        .await
+        .expect("join");
+    assert_eq!(answer["status"], "live", "{answer}");
+    let mut follow = local.watch("files.live_follow", json!({"target": at, "entry_id": PAGE}));
+    let first_event = next_event(&mut follow).await.expect("first event");
+    assert_eq!(first_event["text"], TEXT);
 
-    let conn = rusqlite::Connection::open(&tablet.layout().local_db).expect("db");
-    conn.execute_batch("ALTER TABLE meta RENAME TO away")
-        .expect("hide meta");
-    let rebound_source = page.lock().expect("session").source().clone();
-    page.lock().expect("session").move_to(rebound_source);
-    append(&page, "MUST_NOT_RESURRECT");
-    page.lock().expect("session").suspend();
+    server.set_offline(&tablet.token, true);
+    tokio::task::block_in_place(|| {
+        until("replica is offline", || {
+            source0.replica.sync_now();
+            source0.replica.state().link != LinkState::Connected
+        });
+    });
+    let end = TEXT.encode_utf16().count();
+    let edited = local
+        .call(
+            "files.live_edit",
+            json!({
+                "target": at,
+                "entry_id": PAGE,
+                "client_edit_id": 1,
+                "flush": true,
+                "splices": [{"from": end, "to": end, "insert": "DEPARTED_IN_MEMORY\n"}]
+            }),
+        )
+        .await
+        .expect("edit offline");
+    assert_eq!(edited["accepted"], true, "{edited}");
+    tokio::task::block_in_place(|| live.suspend());
     assert_eq!(tablet.drafts("json").len(), 1);
+    assert_eq!(live.open(), 1);
 
-    // Restore `meta`, then another process leaves & rejoins (`departures` becomes 1) and wipes the
-    // old replica copy.
-    conn.execute_batch("ALTER TABLE away RENAME TO meta")
-        .expect("restore meta");
-    drop(conn);
-    let replica = Arc::clone(&page.lock().expect("session").source().replica);
-    replica.close();
-    replica.join();
-    files.leave().expect("leave");
-    for ext in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
-    }
-    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("rejoin gen 1");
+    // Another process leaves and rejoins the domain (`departures` becomes 1) and wipes the old
+    // replica copy.
+    tokio::task::block_in_place(|| {
+        source0.replica.close();
+        source0.replica.join();
+        reg_files.leave().expect("leave");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
+        }
+        keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("rejoin gen 1");
+    });
+    server.set_offline(&tablet.token, false);
 
-    // Now the old `Unknown` session ticks and ends: it sees `departures == 1 > 0`, refuses
-    // continuity, and leaves NO draft on disk.
-    tick(&page);
-    page.lock().expect("session").end();
+    // Now `LiveRegistry::hold` rebinds the same actor onto a fresh replica for generation 1:
+    // the pre-departure session MUST close and be evicted rather than stamping departed in-memory
+    // edits as verified generation-1 work!
+    let source1 = tablet.source(&server);
+    tokio::task::block_in_place(|| {
+        live.hold(SERVER, std::slice::from_ref(&source1));
+    });
+    assert_eq!(
+        live.open(),
+        0,
+        "pre-departure session must be evicted from LiveRegistry after leave+rejoin"
+    );
+    tokio::task::block_in_place(|| live.suspend());
     assert!(
         tablet.drafts("json").is_empty(),
-        "unknown session adopted generation 1 and kept a draft"
+        "departed session must not write a generation-1 draft"
     );
-    drop(page);
-    drop(files);
+    drop(follow);
+    drop(reg_files);
 
-    server.set_offline(&tablet.token, false);
-    let fresh = tablet.start(&server);
-    let reopened = open(&fresh);
-    assert!(!text(&reopened).contains("MUST_NOT_RESURRECT"));
-    assert!(server
-        .live_text(PAGE)
-        .is_none_or(|t| !t.contains("MUST_NOT_RESURRECT")));
+    tokio::task::block_in_place(|| {
+        let fresh = tablet.over(source1);
+        let reopened = open(&fresh);
+        assert!(!text(&reopened).contains("DEPARTED_IN_MEMORY"));
+        assert!(server
+            .live_text(PAGE)
+            .is_none_or(|t| !t.contains("DEPARTED_IN_MEMORY")));
+    });
 }
 
 /// Blocker 6 (re-check): When two concurrent flushers observe `Outcome::Conflict` on the same
@@ -5941,7 +5975,9 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
     drive.replica.pull();
 
     let orig = drive.files.pending().expect("pending").remove(0);
-    let orig_id = orig.request_id.clone();
+    // By the time Flusher 1 hits `Outcome::Conflict` -> `conflict_copy`, `orig.body` is `None`.
+    let mut expected_at_conflict = orig.clone();
+    expected_at_conflict.body = None;
     let mut winner = orig.clone();
     winner.request_id = ulid::Ulid::new().to_string();
     winner.conflict_of = Some(drive.page.clone());
@@ -5958,7 +5994,7 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
     winner.body = None;
 
     // Hook `probes.clock` (called inside `conflict_copy` after Flusher 1 receives
-    // `Outcome::Conflict` and right before Flusher 1 calls `queue.settle(orig_id, Some(&copy))`)
+    // `Outcome::Conflict` and right before Flusher 1 calls `queue.settle(&pending, Some(&copy))`)
     // to simulate Flusher 2 winning the settlement race first.
     let q_file = layout.queue_file.clone();
     let winner_for_hook = winner.clone();
@@ -5968,7 +6004,7 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
     probes.clock = Arc::new(move || {
         if !raced_flag.swap(true, Ordering::SeqCst) {
             let settled = keeper_files::queue::Queue::new(q_file.clone())
-                .settle(&orig_id, Some(&winner_for_hook))
+                .settle(&expected_at_conflict, Some(&winner_for_hook))
                 .expect("winner settles first");
             assert!(settled);
         }
@@ -6011,4 +6047,66 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
         1,
         "expected exactly 1 conflict copy: {copies:?}"
     );
+}
+
+/// Blocker 4 (re-check #2): End-to-end verification that a stale `Source` snapshot cannot discard
+/// a request already advanced to `Placement` by another flusher, even after the original source
+/// file has been deleted from disk; the staged `Placement` still completes cleanly.
+#[test]
+fn stale_source_snapshot_cannot_discard_staged_placement_before_confirmation() {
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let big = drive.state.path().join("staged-big.bin");
+    let bytes: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&big, &bytes).expect("write big");
+    offline
+        .put(
+            &big,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "staged-big.bin".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue source");
+    drop(offline);
+    let stale_source = drive.files.pending().expect("pending").remove(0);
+    assert!(matches!(
+        stale_source.body,
+        Some(keeper_files::queue::PendingBody::Source(_))
+    ));
+
+    // Flusher A stages the multipart upload into `Placement` (placement deferred on store).
+    drive.world.store.defer_placement(true);
+    let staged = drive.files.flush().expect("stage multipart");
+    assert_eq!(staged[0].outcome, PutOutcome::Queued);
+    let placed = drive.files.pending().expect("placed").remove(0);
+    assert!(matches!(
+        placed.body,
+        Some(keeper_files::queue::PendingBody::Placement { .. })
+    ));
+
+    // Original source disappears; Flusher B holding `stale_source` tries to drop it (`SourceGone`).
+    std::fs::remove_file(&big).expect("remove source");
+    let stale_dropped = keeper_files::queue::Queue::new(layout.queue_file.clone())
+        .settle(&stale_source, None)
+        .expect("stale settle");
+    assert!(
+        !stale_dropped,
+        "stale Source flusher must not drop Flusher A's staged Placement"
+    );
+
+    // Placement completes on store and the file lands cleanly despite missing original source.
+    drive.world.store.defer_placement(false);
+    let final_reports = drive.files.flush().expect("confirm placement");
+    assert_eq!(final_reports.len(), 1);
+    assert_eq!(final_reports[0].outcome, PutOutcome::Accepted);
+    assert!(drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .any(|e| e.name == "staged-big.bin"));
 }

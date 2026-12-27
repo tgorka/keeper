@@ -956,8 +956,9 @@ impl Files {
         match transfer.recover_put(&handoff, &pending.content_id, pending.size) {
             Ok(Some(staged)) => {
                 // Historic send counters belong to the handoff, not to this replay call.
+                let before = pending.clone();
                 pending.body = PendingBody::after_stage(staged).2;
-                if !self.queue.settle(&pending.request_id, Some(pending))? {
+                if !self.queue.settle(&before, Some(pending))? {
                     return Ok(Recovered::Held);
                 }
                 Ok(Recovered::Done)
@@ -1014,13 +1015,14 @@ impl Files {
                     .entry(pending.entry_id())?
                     .is_some_and(|entry| entry.lifecycle != Lifecycle::Live)
             {
+                let before = pending.clone();
                 let mut copy = self.conflict_copy(&pending)?;
                 copy.body = pending.body.take();
-                if !self.queue.settle(&pending.request_id, Some(&copy))? {
+                if !self.queue.settle(&before, Some(&copy))? {
                     report.held = true;
                     return Ok(report);
                 }
-                crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
+                crate::queue::Queue::release_handoff(&self.queue.handoff(&before.request_id))?;
                 pending = copy;
             }
             // Asked before a folder is brought back for it: nothing is made
@@ -1038,12 +1040,14 @@ impl Files {
                     }
                 }
                 if matches!(pending.body, Some(PendingBody::Source(_))) {
-                    if self.queue.settle(&pending.request_id, None)? {
+                    if self.queue.settle(&pending, None)? {
                         crate::queue::Queue::release_handoff(
                             &self.queue.handoff(&pending.request_id),
                         )?;
+                        report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
+                    } else {
+                        report.held = true;
                     }
-                    report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
                     return Ok(report);
                 }
             }
@@ -1058,12 +1062,14 @@ impl Files {
                     return self.keep_refused(pending, report, reason, false);
                 }
                 Parent::Dropped(why) => {
-                    if self.queue.settle(&pending.request_id, None)? {
+                    if self.queue.settle(&pending, None)? {
                         crate::queue::Queue::release_handoff(
                             &self.queue.handoff(&pending.request_id),
                         )?;
+                        report.outcome = PutOutcome::Dropped(why);
+                    } else {
+                        report.held = true;
                     }
-                    report.outcome = PutOutcome::Dropped(why);
                     return Ok(report);
                 }
             }
@@ -1099,17 +1105,21 @@ impl Files {
                 match crate::cache::digest_file(body) {
                     Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id => {}
                     Ok(_) => {
-                        if self.queue.settle(&pending.request_id, None)? {
+                        if self.queue.settle(&pending, None)? {
                             crate::queue::Queue::release_handoff(&handoff)?;
+                            report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                        } else {
+                            report.held = true;
                         }
-                        report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                         return Ok(report);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if self.queue.settle(&pending.request_id, None)? {
+                        if self.queue.settle(&pending, None)? {
                             crate::queue::Queue::release_handoff(&handoff)?;
+                            report.outcome = PutOutcome::Dropped(Dropped::SourceGone);
+                        } else {
+                            report.held = true;
                         }
-                        report.outcome = PutOutcome::Dropped(Dropped::SourceGone);
                         return Ok(report);
                     }
                     Err(error) => return Err(FilesError::storage("put", &error)),
@@ -1123,17 +1133,20 @@ impl Files {
                 ) {
                     Ok(stage) => {
                         if stage.upload.content_id != pending.content_id {
-                            if self.queue.settle(&pending.request_id, None)? {
+                            if self.queue.settle(&pending, None)? {
                                 crate::queue::Queue::release_handoff(&handoff)?;
+                                report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                            } else {
+                                report.held = true;
                             }
-                            report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                             return Ok(report);
                         }
                         report.bytes_sent += stage.upload.bytes_sent;
                         report.parts_sent += stage.upload.parts_sent;
                         report.parts_skipped += stage.upload.parts_skipped;
+                        let before = pending.clone();
                         pending.body = PendingBody::after_stage(stage).2;
-                        if !self.queue.settle(&pending.request_id, Some(&pending))? {
+                        if !self.queue.settle(&before, Some(&pending))? {
                             report.held = true;
                             return Ok(report);
                         }
@@ -1158,31 +1171,35 @@ impl Files {
             // Source is no longer authoritative on disk. A crash before this unlink
             // leaves a harmless receipt; replay of Placement/ready retires it too.
             crate::queue::Queue::release_handoff(&handoff)?;
-            if let Some(PendingBody::Placement { plan, .. }) = pending.body.as_mut() {
+            if matches!(pending.body, Some(PendingBody::Placement { .. })) {
+                let before = pending.clone();
                 let Some(transfer) = &self.transfer else {
                     return Ok(report);
                 };
-                let was_unconfirmed = plan.presence_unconfirmed;
                 let target = pending.op.upload_target();
-                let result = transfer.confirm_put(
-                    plan,
-                    &pending.content_id,
-                    pending.size,
-                    Some(keeper_files_api::names::media_type(place(&pending.op).1)),
-                    target,
-                );
-                let probe_changed = was_unconfirmed != plan.presence_unconfirmed;
+                let content_id = pending.content_id.clone();
+                let size = pending.size;
+                let media = keeper_files_api::names::media_type(place(&pending.op).1);
+                let (result, probe_changed) = match pending.body.as_mut() {
+                    Some(PendingBody::Placement { plan, .. }) => {
+                        let was_unconfirmed = plan.presence_unconfirmed;
+                        let res =
+                            transfer.confirm_put(plan, &content_id, size, Some(media), target);
+                        (res, was_unconfirmed != plan.presence_unconfirmed)
+                    }
+                    _ => return Ok(report),
+                };
                 match result {
                     Ok(()) => {
                         pending.body = None;
-                        if !self.queue.settle(&pending.request_id, Some(&pending))? {
+                        if !self.queue.settle(&before, Some(&pending))? {
                             report.held = true;
                             return Ok(report);
                         }
                     }
                     Err(error) => {
                         if probe_changed {
-                            let _ = self.queue.settle(&pending.request_id, Some(&pending))?;
+                            let _ = self.queue.settle(&before, Some(&pending))?;
                         }
                         return match StoreSays::of(error) {
                             StoreSays::Nothing => Ok(report),
@@ -1216,12 +1233,13 @@ impl Files {
                         // since it was asked. Until that is seen to, the put
                         // stays, and is sent no more.
                         if !matches!(self.unmark_for(&pending), Ok(Unmarked::Done)) {
+                            let before = pending.clone();
                             pending.landed = true;
-                            self.queue.settle(&pending.request_id, Some(&pending))?;
+                            let _ = self.queue.settle(&before, Some(&pending))?;
                             report.outcome = PutOutcome::Sent;
                             return Ok(report);
                         }
-                        self.queue.settle(&pending.request_id, None)?;
+                        let _ = self.queue.settle(&pending, None)?;
                         report.request_id.clone_from(&pending.request_id);
                         report.entry_id = pending.entry_id().to_owned();
                         report.revision = self
@@ -1255,11 +1273,11 @@ impl Files {
                         return self.keep_refused(pending, report, reason, true);
                     }
                     Outcome::Rejected => {
-                        self.queue.settle(&pending.request_id, None)?;
+                        let _ = self.queue.settle(&pending, None)?;
                         return Err(refusal(receipt.reason.as_deref(), receipt.detail));
                     }
                     Outcome::Conflict if relies != Relies::Nothing => {
-                        self.queue.settle(&pending.request_id, None)?;
+                        let _ = self.queue.settle(&pending, None)?;
                         return Err(match relies {
                             Relies::On(expected) => self.changed_there(
                                 pending.entry_id(),
@@ -1272,13 +1290,13 @@ impl Files {
                     // Somebody edits the file live: the bytes go into what
                     // they edit, and the file they conflict with is no more.
                     Outcome::Conflict if self.merged_live(&pending) => {
-                        self.queue.settle(&pending.request_id, None)?;
+                        let _ = self.queue.settle(&pending, None)?;
                         report.outcome = PutOutcome::Accepted;
                         return Ok(report);
                     }
                     Outcome::Conflict => {
                         let copy = self.conflict_copy(&pending)?;
-                        if !self.queue.settle(&pending.request_id, Some(&copy))? {
+                        if !self.queue.settle(&pending, Some(&copy))? {
                             report.outcome = PutOutcome::Queued;
                             report.held = true;
                             return Ok(report);
@@ -1309,7 +1327,7 @@ impl Files {
     ) -> Result<PutReport, FilesError> {
         report.outcome = match self.unmark_for(pending) {
             Ok(Unmarked::Done) => {
-                self.queue.settle(&pending.request_id, None)?;
+                let _ = self.queue.settle(pending, None)?;
                 PutOutcome::Accepted
             }
             Ok(Unmarked::Waiting) | Err(_) => PutOutcome::Sent,
@@ -1494,10 +1512,11 @@ impl Files {
                 ChangeSent::Failed(reason) => return Ok(Parent::Refused(reason)),
             }
         }
+        let before = pending.clone();
         if let PendingOp::Create { parent_id, .. } = &mut pending.op {
             *parent_id = parent;
         }
-        if !self.queue.settle(&pending.request_id, Some(pending))? {
+        if !self.queue.settle(&before, Some(pending))? {
             return Ok(Parent::Held);
         }
         Ok(Parent::Ready)
@@ -1517,15 +1536,14 @@ impl Files {
         rotate_request: bool,
     ) -> Result<PutReport, FilesError> {
         tracing::warn!(%reason, "files: a put that keeps a person's bytes was refused; it waits");
-        let previous = if rotate_request {
-            std::mem::replace(&mut pending.request_id, ulid::Ulid::new().to_string())
-        } else {
-            pending.request_id.clone()
-        };
+        let before = pending.clone();
+        if rotate_request {
+            pending.request_id = ulid::Ulid::new().to_string();
+        }
         pending.refused = Some(reason.clone());
-        let settled = self.queue.settle(&previous, Some(&pending))?;
+        let settled = self.queue.settle(&before, Some(&pending))?;
         if rotate_request && settled {
-            crate::queue::Queue::release_handoff(&self.queue.handoff(&previous))?;
+            crate::queue::Queue::release_handoff(&self.queue.handoff(&before.request_id))?;
         }
         if !settled {
             report.outcome = PutOutcome::Queued;

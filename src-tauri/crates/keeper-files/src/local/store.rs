@@ -410,11 +410,65 @@ impl LocalStore {
         Ok(removed > 0)
     }
 
-    /// Upgrade a legacy pre-generation interrupted departure (`left` set, no `purge_pending`, and
-    /// `departures == 0`) by atomically advancing `departures` to `1` and recording
-    /// `purge_pending = 1`. Returns `Some(1)` if upgraded, `None` otherwise (including `fence_left`
-    /// where `departures > 0`).
-    pub(crate) fn upgrade_legacy_left_to_purge(&self) -> Result<Option<i64>, FilesError> {
+    /// Whether another domain in this shared `LocalStore` owns `request_id`, `entry_id`, or
+    /// `parent_id`.
+    pub(crate) fn other_domain_owns(
+        &self,
+        request_id: Option<&str>,
+        entry_id: &str,
+        parent_id: Option<&str>,
+    ) -> bool {
+        let conn = self.conn();
+        if let Some(req) = request_id {
+            if conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending \
+                     WHERE (server != ?1 OR domain != ?2) AND request_id = ?3)",
+                    params![&self.server, &self.domain, req],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        for id in std::iter::once(entry_id).chain(parent_id) {
+            for table in ["materialized", "pins", "seen"] {
+                if conn
+                    .query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM {table} \
+                             WHERE (server != ?1 OR domain != ?2) AND entry_id = ?3)"
+                        ),
+                        params![&self.server, &self.domain, id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+            if conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending \
+                     WHERE (server != ?1 OR domain != ?2) AND (entry_id = ?3 OR parent_id = ?3))",
+                    params![&self.server, &self.domain, id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Upgrade a legacy pre-generation `left` marker (`left` set, no `purge_pending`, and
+    /// `departures == 0`) by atomically advancing `departures` to `1` without recording
+    /// `purge_pending`. Because pre-generation `30232adf5` used the same `left` marker for both
+    /// `leave` and shared-layout `fence_left`, callers follow up with a domain-scoped purge of
+    /// this domain's queue entries and drafts rather than whole-directory `purge_layout`.
+    pub(crate) fn upgrade_legacy_left(&self) -> Result<Option<i64>, FilesError> {
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -447,11 +501,6 @@ impl LocalStore {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![self.departures_key(), next.to_string()],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.purge_key(), next.to_string()],
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)?;

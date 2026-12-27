@@ -2881,11 +2881,21 @@ impl LiveSession {
     }
 
     /// Follow the same file on `source`: the domain's replica was opened anew over the same
-    /// file on this disk, with its outbox.
+    /// file on this disk, with its outbox. If the domain was left and rejoined while this session
+    /// stayed open, closes the session and discards any draft instead of moving pre-departure
+    /// in-memory edits onto the rejoined domain.
     pub fn move_to(&mut self, source: Source) {
         self.source = source;
         if let Some(drafts) = &mut self.drafts {
             drafts.held_again();
+            if drafts.left() {
+                if let Some(place) = self.draft_place.take() {
+                    place.remove();
+                }
+                self.draft_kept = None;
+                self.closed = true;
+                return;
+            }
         }
         self.came_back();
         self.open_window();
@@ -3033,6 +3043,7 @@ impl LiveSession {
             text,
             crdt: hex::encode(self.doc.encode_full_state()),
             commits: owed,
+            domain: None,
             membership: None,
             membership_unverified: false,
         };

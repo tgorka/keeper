@@ -525,6 +525,67 @@ pub(crate) fn complete_pending_purge(
     }
 }
 
+/// Return the paths of other domain replica SQLite files sitting beside `state_dir` (shared CLI
+/// layouts), excluding `files.sqlite`, this domain's own replica, and `*.blob-access.sqlite`.
+fn other_domain_replicas(state_dir: &Path, domain: &str) -> Vec<PathBuf> {
+    let own_replica = format!("{domain}.sqlite");
+    let Ok(read) = std::fs::read_dir(state_dir) else {
+        return Vec::new();
+    };
+    read.flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        name.ends_with(".sqlite")
+                            && name != own_replica
+                            && name != "files.sqlite"
+                            && !name.ends_with(".blob-access.sqlite")
+                    })
+        })
+        .collect()
+}
+
+fn replica_has_entry(db_path: &Path, entry_id: &str) -> bool {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files_entries WHERE id = ?1)",
+        rusqlite::params![entry_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Whether a legacy unstamped (`domain: None`) queue entry or draft in `state_dir` provably
+/// belongs to another domain sharing `store` / `state_dir`.
+pub(crate) fn other_domain_owns_unstamped(
+    state_dir: &Path,
+    store: &LocalStore,
+    request_id: Option<&str>,
+    entry_id: &str,
+    parent_id: Option<&str>,
+) -> bool {
+    if store.other_domain_owns(request_id, entry_id, parent_id) {
+        return true;
+    }
+    for replica in other_domain_replicas(state_dir, store.domain()) {
+        if replica_has_entry(&replica, entry_id)
+            || parent_id.is_some_and(|parent| replica_has_entry(&replica, parent))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Finish any pending or legacy interrupted departure purge and clear the `left` marker under the
 /// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts.
 pub(crate) fn finish_rejoin(
@@ -540,9 +601,10 @@ pub(crate) fn finish_rejoin(
         purge_layout(layout)?;
         store.clear_purge_pending(d)?;
         current
-    } else if let Some(d) = store.upgrade_legacy_left_to_purge()? {
-        purge_layout(layout)?;
-        store.clear_purge_pending(d)?;
+    } else if let Some(d) = store.upgrade_legacy_left()? {
+        // Legacy `30232adf5` wrote the same `left` marker for both `leave` and shared-layout
+        // `fence_left`: bump `departures` to 1 and perform only the domain-scoped purge below
+        // (preserving shared `cache/`, `plans/`, and sibling domains' queue/drafts).
         d
     } else {
         store.departures()?

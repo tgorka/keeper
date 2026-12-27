@@ -61,6 +61,10 @@ pub(crate) struct LiveDraft {
     pub crdt: String,
     /// The outbox commits that carried it, as far as they had not arrived.
     pub commits: Vec<String>,
+    /// The domain that wrote this draft, used to isolate domains sharing a CLI state directory.
+    /// `None` only on legacy drafts written before domain stamping existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
     /// The membership generation (`departures` count) of this domain when this draft was written.
     /// `None` only on legacy drafts from before generations existed, or while `membership_unverified`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +105,11 @@ impl LiveDraft {
     /// The text is the one both sides had: whatever was written was taken back.
     pub(crate) fn changes_nothing(&self) -> bool {
         self.ground_is_sure && self.text == self.synced_text
+    }
+
+    /// Whether this draft belongs to `domain` (or is a legacy draft without a domain stamp).
+    pub(crate) fn belongs_to_domain(&self, domain: &str) -> bool {
+        self.domain.as_deref().is_none_or(|d| d == domain)
     }
 
     /// Whether this draft belongs to `current_departures` and may be recovered.
@@ -168,14 +177,90 @@ fn draft_lock_path(path: &Path) -> PathBuf {
     path.with_added_extension("lock")
 }
 
-/// Remove an orphan per-draft `.json.lock` file only if nobody holds it and its `.json` file is
-/// gone. Never touches entry-level `<entry_hex>.lock` files.
-fn try_remove_unused_lock(lock_path: &Path, json_path: &Path) {
-    let Ok(file) = std::fs::OpenOptions::new().write(true).open(lock_path) else {
-        return;
+const MAX_LOCK_RETRIES: usize = 8;
+
+/// Whether `file`'s open descriptor still refers to the live directory entry at `path` on Unix.
+#[cfg(unix)]
+fn same_inode(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
     };
-    if file.try_lock().is_ok() && !json_path.exists() {
-        LiveDrafts::remove(lock_path);
+    let Ok(path_meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_file: &std::fs::File, _path: &Path) -> bool {
+    true
+}
+
+enum DraftLockAttempt {
+    Locked(Option<std::fs::File>),
+    WouldBlock,
+    Missing,
+}
+
+/// Acquire a non-blocking exclusive `flock` on `lock_path` and verify on Unix that the locked fd's
+/// `(dev, ino)` still matches the live directory entry at `lock_path`. If another process unlinked
+/// or replaced `lock_path` between `open` and `try_lock`, drops the unlinked fd and retries.
+fn try_lock_live_inode(lock_path: &Path, create: bool) -> Result<DraftLockAttempt, std::io::Error> {
+    try_lock_live_inode_with(lock_path, create, |_| {})
+}
+
+fn try_lock_live_inode_with(
+    lock_path: &Path,
+    create: bool,
+    mut after_open: impl FnMut(usize),
+) -> Result<DraftLockAttempt, std::io::Error> {
+    for attempt in 0..MAX_LOCK_RETRIES {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        if create {
+            opts.create(true).truncate(false);
+        }
+        let file = match opts.open(lock_path) {
+            Ok(file) => file,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DraftLockAttempt::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        after_open(attempt);
+        match file.try_lock() {
+            Ok(()) => {
+                if same_inode(&file, lock_path) {
+                    return Ok(DraftLockAttempt::Locked(Some(file)));
+                }
+                // Another process unlinked or replaced `lock_path` between `open` and `try_lock`.
+                // Drop this unlinked descriptor and re-acquire against the live path inode.
+                drop(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(DraftLockAttempt::WouldBlock),
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                tracing::warn!(%error, "files: live draft lock unsupported on this volume");
+                return Ok(DraftLockAttempt::Locked(None));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(
+        "live draft lock path changed repeatedly",
+    ))
+}
+
+/// Remove an orphan per-draft `.json.lock` file only if nobody holds it (verified live inode) and
+/// its `.json` file is gone. Never touches entry-level `<entry_hex>.lock` files.
+fn try_remove_unused_lock(lock_path: &Path, json_path: &Path) {
+    if let Ok(DraftLockAttempt::Locked(lock)) = try_lock_live_inode(lock_path, false) {
+        if !json_path.exists() {
+            LiveDrafts::remove(lock_path);
+        }
+        drop(lock);
     }
 }
 
@@ -193,9 +278,10 @@ pub(crate) enum SavedDraft {
 enum DraftMembership {
     /// Confirmed held at this exact departure generation.
     Known(Membership),
-    /// `held_again` could not read the store yet; continuity is not proven. May promote to
-    /// `Known(0)` only if the store becomes readable with `departures == 0` and `left` unset;
+    /// Membership was not yet read when this handle started; continuity is not proven. May promote
+    /// to `Known(0)` only if the store becomes readable with `departures == 0` and `left` unset;
     /// any `departures > 0` or `left` set transitions permanently to `Departed`.
+    #[cfg_attr(not(test), allow(dead_code))]
     Unknown,
     /// Confirmed departed, or continuity disproven by a departure while `Unknown`.
     Departed,
@@ -230,6 +316,15 @@ impl LiveDrafts {
             dir: dir_of(layout),
             store: Arc::clone(store),
             membership: Arc::new(Mutex::new(DraftMembership::Known(membership))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_unknown(layout: &Layout, store: &Arc<LocalStore>) -> Self {
+        Self {
+            dir: dir_of(layout),
+            store: Arc::clone(store),
+            membership: Arc::new(Mutex::new(DraftMembership::Unknown)),
         }
     }
 
@@ -303,17 +398,41 @@ impl LiveDrafts {
         }
     }
 
-    /// The domain is held again, and what is open in it goes on.
+    /// The domain's replica was reopened on this device (`LiveSession::move_to` /
+    /// `LiveRegistry::hold`). Respects continuity identically to [`Self::resolve_membership`]:
+    /// - `Departed` stays `Departed` permanently (never resurrects departed edits).
+    /// - `Unknown` promotes to `Known(0)` only if `departures == 0` and held; any `departures > 0`
+    ///   or `left` set transitions permanently to `Departed`.
+    /// - `Known(g)` stays `Known(g)` only while `departures == g` and held; any departure
+    ///   (`left` set or `departures != g`) transitions permanently to `Departed`.
     pub(crate) fn held_again(&mut self) {
-        let next = match Membership::now(&self.store) {
-            Ok(m) => match m.is_held() {
-                Ok(true) => DraftMembership::Known(m),
-                Ok(false) => DraftMembership::Departed,
+        let current_state = {
+            self.membership
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+        let next = match current_state {
+            DraftMembership::Departed => DraftMembership::Departed,
+            DraftMembership::Unknown => match Membership::now(&self.store) {
+                Ok(m) if m.departures() == 0 => match m.is_held() {
+                    Ok(true) => DraftMembership::Known(m),
+                    Ok(false) => DraftMembership::Departed,
+                    Err(_) => DraftMembership::Unknown,
+                },
+                Ok(_) => DraftMembership::Departed,
                 Err(_) => DraftMembership::Unknown,
             },
-            Err(_) => DraftMembership::Unknown,
+            DraftMembership::Known(previous) => match previous.is_held() {
+                Ok(true) | Err(_) => DraftMembership::Known(previous),
+                Ok(false) => DraftMembership::Departed,
+            },
         };
-        self.membership = Arc::new(Mutex::new(next));
+        let mut guard = self
+            .membership
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = next;
     }
 
     /// An entry id comes from the server, so it is no part of a path.
@@ -333,56 +452,30 @@ impl LiveDrafts {
     }
 
     /// Allocate a fresh session-unique draft pathname and hold an exclusive OS lock on its
-    /// companion `.lock` file so no other session can adopt, overwrite, or unlink this draft
-    /// while this session is alive.
+    /// companion `.lock` file (verified against the live directory entry inode) so no other
+    /// session can adopt, overwrite, or unlink this draft while this session is alive.
     pub(crate) fn claim_new_place(&self, entry_id: &str) -> Result<OwnedDraft, FilesError> {
         let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
         std::fs::create_dir_all(&self.dir).map_err(fail)?;
         let path = self.new_place(entry_id);
         let lock_path = draft_lock_path(&path);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(fail)?;
-        match file.try_lock() {
-            Ok(()) => Ok(OwnedDraft {
-                path,
-                lock: Some(file),
-            }),
-            Err(std::fs::TryLockError::Error(error))
-                if error.kind() == std::io::ErrorKind::Unsupported =>
-            {
-                tracing::warn!(%error, "files: live draft lock unsupported on this volume");
-                Ok(OwnedDraft { path, lock: None })
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Err(FilesError::Storage(
+        match try_lock_live_inode(&lock_path, true).map_err(fail)? {
+            DraftLockAttempt::Locked(lock) => Ok(OwnedDraft { path, lock }),
+            DraftLockAttempt::WouldBlock | DraftLockAttempt::Missing => Err(FilesError::Storage(
                 "live draft: newly generated draft path was locked".into(),
             )),
-            Err(std::fs::TryLockError::Error(error)) => Err(fail(error)),
         }
     }
 
-    /// Attempt to claim exclusive ownership of an existing candidate draft file without blocking.
-    /// Returns `None` if an active writer currently holds its lock or if the file disappeared.
+    /// Attempt to claim exclusive ownership of an existing candidate draft file without blocking,
+    /// verifying that the locked fd refers to the live lock file inode. Returns `None` if an
+    /// active writer currently holds its lock or if the file disappeared.
     pub(crate) fn try_claim(&self, path: &Path) -> Option<OwnedDraft> {
         let lock_path = draft_lock_path(path);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .ok()?;
-        let lock = match file.try_lock() {
-            Ok(()) => Some(file),
-            Err(std::fs::TryLockError::WouldBlock) => return None,
-            Err(std::fs::TryLockError::Error(error))
-                if error.kind() == std::io::ErrorKind::Unsupported =>
-            {
-                None
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
+        let lock = match try_lock_live_inode(&lock_path, true) {
+            Ok(DraftLockAttempt::Locked(lock)) => lock,
+            Ok(DraftLockAttempt::WouldBlock | DraftLockAttempt::Missing) => return None,
+            Err(error) => {
                 tracing::warn!(%error, "files: a live draft could not be locked");
                 return None;
             }
@@ -422,9 +515,9 @@ impl LiveDrafts {
             .collect()
     }
 
-    /// Claim and read every unlocked draft of `actor` for `entry_id` belonging to the current
-    /// membership generation, newest first. Active drafts locked by another live session are
-    /// skipped untouched; stale drafts from departed generations are purged.
+    /// Claim and read every unlocked draft of `actor` for `entry_id` belonging to this domain and
+    /// current membership generation, newest first. Active drafts locked by another live session
+    /// are skipped untouched; stale drafts of this domain from departed generations are purged.
     pub(crate) fn of_actor_claimed(
         &self,
         entry_id: &str,
@@ -433,13 +526,31 @@ impl LiveDrafts {
         let DraftMembership::Known(membership) = self.resolve_membership() else {
             return Vec::new();
         };
+        let domain = membership.domain();
         let current = membership.departures();
+        let state_dir = self.dir.parent();
         let mut found: Vec<(OwnedDraft, LiveDraft)> = self
             .candidates(entry_id, actor)
             .into_iter()
             .filter_map(|path| {
                 let owned = self.try_claim(&path)?;
                 let draft = read(owned.path())?;
+                if !draft.belongs_to_domain(domain) {
+                    return None;
+                }
+                if draft.domain.is_none()
+                    && state_dir.is_some_and(|dir| {
+                        crate::local::other_domain_owns_unstamped(
+                            dir,
+                            &self.store,
+                            None,
+                            &draft.entry_id,
+                            None,
+                        )
+                    })
+                {
+                    return None;
+                }
                 if draft.is_stale(current) {
                     owned.remove();
                     return None;
@@ -460,10 +571,14 @@ impl LiveDrafts {
         let DraftMembership::Known(membership) = self.resolve_membership() else {
             return false;
         };
+        let domain = membership.domain();
         let current = membership.departures();
         self.candidates(entry_id, actor).into_iter().any(|path| {
             read(&path).is_some_and(|draft| {
-                draft.entry_id == entry_id && draft.actor == actor && draft.belongs_to(current)
+                draft.belongs_to_domain(domain)
+                    && draft.entry_id == entry_id
+                    && draft.actor == actor
+                    && draft.belongs_to(current)
             })
         })
     }
@@ -548,24 +663,16 @@ impl LiveDrafts {
             return Ok(DraftHold(None));
         }
         let path = self.path(entry_id).with_extension("lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path);
-        let Ok(file) = file else {
-            return Ok(DraftHold(None));
-        };
         let start = Instant::now();
         loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(DraftHold(Some(file))),
-                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < wait => {
+            match try_lock_live_inode(&path, true) {
+                Ok(DraftLockAttempt::Locked(file)) => return Ok(DraftHold(file)),
+                Ok(DraftLockAttempt::WouldBlock) if start.elapsed() < wait => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(std::fs::TryLockError::WouldBlock) => return Err(HeldElsewhere),
-                // A disk that locks nothing: as before there was a lock.
-                Err(std::fs::TryLockError::Error(error)) => {
+                Ok(DraftLockAttempt::WouldBlock) => return Err(HeldElsewhere),
+                Ok(DraftLockAttempt::Missing) => return Ok(DraftHold(None)),
+                Err(error) => {
                     tracing::warn!(%error, "files: a live draft could not be locked");
                     return Ok(DraftHold(None));
                 }
@@ -577,11 +684,29 @@ impl LiveDrafts {
         let DraftMembership::Known(membership) = self.resolve_membership() else {
             return Vec::new();
         };
+        let domain = membership.domain();
         let current = membership.departures();
+        let state_dir = self.dir.parent();
         self.with_ending("json")
             .into_iter()
             .filter_map(|path| {
                 let draft = read(&path)?;
+                if !draft.belongs_to_domain(domain) {
+                    return None;
+                }
+                if draft.domain.is_none()
+                    && state_dir.is_some_and(|dir| {
+                        crate::local::other_domain_owns_unstamped(
+                            dir,
+                            &self.store,
+                            None,
+                            &draft.entry_id,
+                            None,
+                        )
+                    })
+                {
+                    return None;
+                }
                 if draft.is_stale(current) {
                     Self::remove(&path);
                     try_remove_unused_lock(&draft_lock_path(&path), &path);
@@ -592,22 +717,44 @@ impl LiveDrafts {
             .collect()
     }
 
-    /// Purge drafts and conflict copies from earlier departure generations, orphan unlocked
-    /// `.json.lock` files, plus orphaned `.words` files that belong to neither a `.copy` nor any
-    /// queued put. If reading the queue fails, `.words` cleanup is skipped so live `.words` files
+    /// Purge drafts and conflict copies belonging to this domain from earlier departure
+    /// generations, orphan unlocked `.json.lock` files, plus orphaned `.words` files that belong
+    /// to neither a `.copy` nor any queued put. Preserves other domains' drafts in shared CLI
+    /// layouts. If reading the queue fails, `.words` cleanup is skipped so live `.words` files
     /// are never accidentally deleted.
     pub(crate) fn purge_stale(&self, queue: &crate::queue::Queue) {
         let DraftMembership::Known(membership) = self.resolve_membership() else {
             return;
         };
+        let domain = membership.domain();
         let current = membership.departures();
+        let state_dir = self.dir.parent();
+        let is_ours_and_stale = |draft: &LiveDraft| {
+            if !draft.belongs_to_domain(domain) || !draft.is_stale(current) {
+                return false;
+            }
+            if draft.domain.is_none()
+                && state_dir.is_some_and(|dir| {
+                    crate::local::other_domain_owns_unstamped(
+                        dir,
+                        &self.store,
+                        None,
+                        &draft.entry_id,
+                        None,
+                    )
+                })
+            {
+                return false;
+            }
+            true
+        };
         for path in self.with_ending("json") {
-            if read(&path).is_some_and(|draft| draft.is_stale(current)) {
+            if read(&path).is_some_and(|draft| is_ours_and_stale(&draft)) {
                 Self::remove(&path);
             }
         }
         for path in self.with_ending(ASIDE) {
-            if read(&path).is_some_and(|draft| draft.is_stale(current)) {
+            if read(&path).is_some_and(|draft| is_ours_and_stale(&draft)) {
                 Self::remove(&path.with_extension(WORDS));
                 Self::remove(&path);
             }
@@ -661,6 +808,7 @@ impl LiveDrafts {
         draft: &LiveDraft,
     ) -> Result<SavedDraft, FilesError> {
         let mut stamped = draft.clone();
+        stamped.domain = Some(self.store.domain().to_owned());
         let state = self.resolve_membership();
         let (known, outcome) = match state {
             DraftMembership::Departed => {
@@ -741,12 +889,22 @@ fn write_whole(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), FilesError> 
     use std::io::Write as _;
     let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
     std::fs::create_dir_all(dir).map_err(fail)?;
-    let staging = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&staging).map_err(fail)?;
-    file.write_all(bytes).map_err(fail)?;
-    file.sync_all().map_err(fail)?;
-    drop(file);
-    std::fs::rename(&staging, path).map_err(fail)?;
+    // Unique per write so concurrent or interrupted writers never collide on one `.tmp` pathname.
+    let staging = path.with_added_extension(format!("{}.tmp", ulid::Ulid::new()));
+    let write_staging = || -> Result<(), FilesError> {
+        let mut file = std::fs::File::create(&staging).map_err(fail)?;
+        file.write_all(bytes).map_err(fail)?;
+        file.sync_all().map_err(fail)?;
+        Ok(())
+    };
+    if let Err(error) = write_staging() {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(fail(error));
+    }
     #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
@@ -842,7 +1000,9 @@ impl Files {
     /// stay here, or a disk. Takes the queue's lock.
     pub(crate) fn place_copies(&self) -> Result<usize, FilesError> {
         let drafts = LiveDrafts::of(self);
+        let domain = self.membership.domain();
         let current = self.membership.departures();
+        let state_dir = drafts.dir.parent();
         let raw_aside = drafts.with_ending(ASIDE);
         if raw_aside.is_empty() {
             return Ok(0);
@@ -850,6 +1010,22 @@ impl Files {
         let mut aside = Vec::with_capacity(raw_aside.len());
         for mut path in raw_aside {
             if let Some(draft) = read(&path) {
+                if !draft.belongs_to_domain(domain) {
+                    continue;
+                }
+                if draft.domain.is_none()
+                    && state_dir.is_some_and(|dir| {
+                        crate::local::other_domain_owns_unstamped(
+                            dir,
+                            &self.local,
+                            None,
+                            &draft.entry_id,
+                            None,
+                        )
+                    })
+                {
+                    continue;
+                }
                 if draft.is_stale(current) {
                     LiveDrafts::remove(&path.with_extension(WORDS));
                     LiveDrafts::remove(&path);
@@ -941,10 +1117,13 @@ impl Files {
         id: &str,
         queue: &[Pending],
     ) -> Result<Option<Pending>, FilesError> {
+        let domain = self.membership.domain();
         let current = self.membership.departures();
-        let Some(draft) = read(path)
-            .filter(|draft| draft.actor == self.source.actor && draft.belongs_to(current))
-        else {
+        let Some(draft) = read(path).filter(|draft| {
+            draft.belongs_to_domain(domain)
+                && draft.actor == self.source.actor
+                && draft.belongs_to(current)
+        }) else {
             return Ok(None);
         };
         let Some(original) = self.entry(&draft.entry_id)? else {
@@ -1006,6 +1185,7 @@ mod tests {
             text: "one\ntwo\n".to_owned(),
             crdt: "00".to_owned(),
             commits: vec!["c1".to_owned()],
+            domain: Some("alpha".to_owned()),
             membership: Some(0),
             membership_unverified: false,
         }
@@ -1018,8 +1198,9 @@ mod tests {
         LiveDrafts::new(layout, &store, membership)
     }
 
-    /// The domain is left: nothing of it is written any more, not even once its mark is off, and
-    /// nothing of what was being written stays.
+    /// The domain is left: nothing of it is written any more by the departed handle, not even once
+    /// its mark is off or `held_again()` is called on that handle; only a fresh handle opened
+    /// after rejoin writes into the new generation.
     #[test]
     fn nothing_is_written_of_a_domain_that_was_left() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1035,84 +1216,315 @@ mod tests {
         crate::local::clear_left(&layout, "https://hq.example/", "alpha").expect("cleared");
         assert!(drafts.save(&place, &draft("e")).is_err());
         assert!(!any_kept(&layout));
+        // Rebinding a departed handle must never resurrect it into generation 1.
         drafts.held_again();
+        assert!(drafts.left());
+        assert!(drafts.save(&place, &draft("e")).is_err());
+        assert!(!any_kept(&layout));
+        // A fresh handle opened after rejoin owns generation 1 and writes cleanly.
+        let fresh = drafts_of(&layout);
+        let fresh_place = fresh.claim_new_place("e").expect("claim fresh");
         assert_eq!(
-            drafts.save(&place, &draft("e")).expect("saved"),
+            fresh.save(&fresh_place, &draft("e")).expect("saved gen 1"),
             SavedDraft::Verified
         );
         assert!(any_kept(&layout));
     }
 
-    /// Unknown (`held_again` while store unreadable):
-    /// - At `departures == 0`, once readable it proves continuity and promotes to `Verified(Some(0))`.
-    /// - At `departures > 0`, once readable it REFUSES to adopt continuity and transitions to `Departed`.
+    /// Continuity rules for `Unknown`, `Known(g)`, and `Departed` across `resolve_membership` and
+    /// `held_again`:
+    /// - `Unknown` at `departures == 0` promotes to `Known(0)` once readable.
+    /// - `Unknown` at `departures > 0` transitions permanently to `Departed` (also on `held_again`).
+    /// - `Known(0)` after leave + rejoin (`departures == 1`) transitions permanently to `Departed`
+    ///   on `held_again` (never adopting generation 1).
+    /// - `Departed` stays `Departed` permanently even across repeated `held_again` calls.
     #[test]
     fn a_domain_held_again_is_asked_for_until_it_is_known() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(&dir.path().join("state"));
-        let mut drafts = drafts_of(&layout);
         let at = "https://hq.example/";
-        let store = rusqlite::Connection::open(&layout.local_db).expect("the store");
+        let local_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("local store"));
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("the store");
         let rename = |from: &str, to: &str| {
             let sql = format!("ALTER TABLE {from} RENAME TO {to}");
-            store.execute_batch(&sql).expect("renamed");
+            conn.execute_batch(&sql).expect("renamed");
         };
 
-        // Case 1: departures == 0, store unreadable at held_again -> Unverified, then promotes to Verified(Some(0)).
+        // Case 1: Unknown at departures == 0 while store unreadable -> writes Unverified, then
+        // once readable proves continuity and promotes to Verified(Some(0)).
         rename("meta", "away");
-        drafts.held_again();
-        let place = drafts.claim_new_place("e").expect("claim");
+        let mut unknown0 = LiveDrafts::new_unknown(&layout, &local_store);
+        assert!(unknown0.still_unknown());
+        let place = unknown0.claim_new_place("e").expect("claim");
         assert_eq!(
-            drafts.save(&place, &draft("e")).expect("saved unverified"),
+            unknown0
+                .save(&place, &draft("e"))
+                .expect("saved unverified"),
             SavedDraft::Unverified
         );
         let written = read(place.path()).expect("written");
         assert!(written.membership_unverified && written.membership.is_none());
+        assert_eq!(written.domain.as_deref(), Some("alpha"));
         rename("away", "meta");
         // Still ineligible until overwritten with the verified generation.
         let fresh = drafts_of(&layout);
         assert!(!fresh.has_actor_draft("e", "ana"));
-        // Now `drafts` proves continuity (`departures == 0`) and rewrites verified.
+        // `held_again` at departures == 0 promotes Unknown -> Known(0).
+        unknown0.held_again();
+        assert!(!unknown0.still_unknown() && !unknown0.left());
         assert_eq!(
-            drafts.save(&place, &draft("e")).expect("promoted"),
+            unknown0.save(&place, &draft("e")).expect("promoted"),
             SavedDraft::Verified
         );
         let promoted = read(place.path()).expect("promoted draft");
         assert!(!promoted.membership_unverified && promoted.membership == Some(0));
-        assert!(!drafts.left());
-        // Release active lock so `fresh` can claim it.
         let place_path = place.path().to_path_buf();
         drop(place);
         assert_eq!(fresh.of_actor_claimed("e", "ana").len(), 1);
 
-        // Case 2: domain left & rejoined (`departures == 1`) while `drafts` becomes Unknown ->
-        // once store is readable, `drafts` MUST refuse to adopt generation 1.
+        // Case 2: Known(0) handle when domain is left & rejoined (`departures == 1`) -> `held_again`
+        // transitions it permanently to `Departed`, never adopting generation 1.
         crate::local::leave(&layout, at, "alpha").expect("left");
         crate::local::clear_left(&layout, at, "alpha").expect("cleared");
         assert!(!place_path.exists());
+        unknown0.held_again();
+        assert!(unknown0.left(), "Known(0) must depart after leave+rejoin");
+        let dead_place = unknown0.claim_new_place("e").expect("claim dead");
+        assert!(unknown0.save(&dead_place, &draft("e")).is_err());
+        dead_place.remove();
+        // Repeated `held_again` on `Departed` stays `Departed`.
+        unknown0.held_again();
+        assert!(unknown0.left());
+
+        // Case 3: Unknown handle while `departures == 1` -> once readable, `held_again` refuses
+        // continuity and transitions permanently to `Departed`.
         rename("meta", "away");
-        drafts.held_again();
-        let place2 = drafts.claim_new_place("e").expect("claim 2");
+        let mut unknown1 = LiveDrafts::new_unknown(&layout, &local_store);
+        let place2 = unknown1.claim_new_place("e").expect("claim 2");
         assert_eq!(
-            drafts.save(&place2, &draft("e")).expect("saved unverified"),
+            unknown1
+                .save(&place2, &draft("e"))
+                .expect("saved unverified"),
             SavedDraft::Unverified
         );
         rename("away", "meta");
-        assert!(drafts.left(), "unknown handle must refuse departures > 0");
-        assert!(drafts.save(&place2, &draft("e")).is_err());
+        unknown1.held_again();
+        assert!(unknown1.left(), "Unknown handle must refuse departures > 0");
+        assert!(unknown1.save(&place2, &draft("e")).is_err());
         place2.remove();
+    }
 
-        // Case 3: `held_again` while store IS readable at departures == 1 establishes Known(1),
-        // and a later leave + clear_left stops it.
-        drafts.held_again();
-        let place3 = drafts.claim_new_place("e").expect("claim 3");
+    /// Blocker 1 (re-check #2): Reproduces the Unix open -> unlink -> try_lock interleaving on a
+    /// draft lock file. Verifies that `try_lock_live_inode_with` detects the unlinked inode,
+    /// retries against the live directory entry, and blocks a concurrent second locker.
+    #[cfg(unix)]
+    #[test]
+    fn draft_lock_retries_when_unlinked_between_open_and_try_lock() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock_path = dir.path().join("entry-01ULID.json.lock");
+        let mut attempts = 0usize;
+        let locked = try_lock_live_inode_with(&lock_path, true, |attempt| {
+            attempts = attempt + 1;
+            if attempt == 0 {
+                // Simulate Process B (`purge_stale`) locking and unlinking `lock_path` right
+                // after Writer A opened it and before Writer A called `try_lock()`.
+                let b = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&lock_path)
+                    .expect("process B opens");
+                b.try_lock().expect("process B locks before A");
+                std::fs::remove_file(&lock_path).expect("process B unlinks");
+                drop(b);
+            }
+        })
+        .expect("lock succeeds on retry");
+
         assert_eq!(
-            drafts.save(&place3, &draft("e")).expect("saved gen 1"),
-            SavedDraft::Verified
+            attempts, 2,
+            "must retry once after detecting unlinked inode"
         );
-        crate::local::leave(&layout, at, "alpha").expect("left again");
-        crate::local::clear_left(&layout, at, "alpha").expect("cleared again");
-        assert!(drafts.left() && drafts.save(&place3, &draft("e")).is_err());
+        let DraftLockAttempt::Locked(Some(held)) = locked else {
+            panic!("expected verified live lock");
+        };
+        assert!(same_inode(&held, &lock_path));
+        // Recovery C opening the same pathname must see A's live lock (`WouldBlock`).
+        let second = try_lock_live_inode(&lock_path, true).expect("second attempt");
+        assert!(
+            matches!(second, DraftLockAttempt::WouldBlock),
+            "second locker stole the lock on the same pathname"
+        );
+        drop(held);
+    }
+
+    /// Blocker 2 (re-check #2): In a shared CLI layout (`alpha` + `beta`), upgrading a legacy
+    /// `30232adf5` `left` marker for `alpha` (no `departures`, no `purge_pending`) bumps `alpha`'s
+    /// generation to `1` and purges ONLY `alpha`'s legacy queue/draft entries, preserving `beta`'s
+    /// stamped and unstamped queue entries, drafts, shared `cache/`, and shared `plans/`.
+    #[test]
+    fn shared_layout_legacy_left_upgrade_preserves_other_domain_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+
+        // Set up shared `LocalStore` rows for `beta` + a sibling `beta.sqlite` replica with a
+        // `files_entries` row for beta's legacy entry.
+        let alpha_store = LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store");
+        let beta_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+        beta_store
+            .pin("main", "beta-legacy-entry", 1)
+            .expect("beta pin");
+        let beta_replica = rusqlite::Connection::open(state.join("beta.sqlite")).expect("beta db");
+        beta_replica
+            .execute_batch("CREATE TABLE files_entries (id TEXT PRIMARY KEY);")
+            .expect("schema");
+        beta_replica
+            .execute(
+                "INSERT INTO files_entries (id) VALUES (?1)",
+                rusqlite::params!["beta-legacy-draft-entry"],
+            )
+            .expect("seed beta entry");
+        drop(beta_replica);
+
+        // Create shared cache body and shared upload plan.
+        std::fs::create_dir_all(&layout.cache_dir).expect("cache dir");
+        let cached_body = layout.cache_dir.join("shared-body");
+        std::fs::write(&cached_body, b"beta cached bytes").expect("cache");
+        std::fs::create_dir_all(&layout.plans_dir).expect("plans dir");
+        let shared_plan = layout.plans_dir.join("beta.plan");
+        std::fs::write(&shared_plan, b"beta plan").expect("plan");
+
+        // Seed `files-queue.json` with:
+        // 1. alpha's legacy unstamped put (domain: None, membership: None)
+        // 2. beta's stamped put (domain: Some("beta"), membership: Some(0))
+        // 3. beta's legacy unstamped put (domain: None, membership: None, entry pinned by beta)
+        let make_pending =
+            |req: &str, entry: &str, name: &str, domain: Option<&str>, generation: Option<i64>| {
+                Pending {
+                    request_id: req.to_owned(),
+                    drive: "main".to_owned(),
+                    op: PendingOp::Create {
+                        entry_id: entry.to_owned(),
+                        parent_id: "root".to_owned(),
+                        name: name.to_owned(),
+                    },
+                    content_id: format!("sha256:{req}"),
+                    size: 4,
+                    mtime_ms: None,
+                    body: None,
+                    conflict_of: None,
+                    recreates: false,
+                    refused: None,
+                    written: false,
+                    landed: false,
+                    domain: domain.map(str::to_owned),
+                    membership: generation,
+                }
+            };
+        let seeded_queue = vec![
+            make_pending("req-alpha-legacy", "alpha-entry", "alpha.txt", None, None),
+            make_pending(
+                "req-beta-stamped",
+                "beta-stamped-entry",
+                "beta-stamped.txt",
+                Some("beta"),
+                Some(0),
+            ),
+            make_pending(
+                "req-beta-legacy",
+                "beta-legacy-entry",
+                "beta-legacy.txt",
+                None,
+                None,
+            ),
+        ];
+        std::fs::write(
+            &layout.queue_file,
+            serde_json::to_vec(&seeded_queue).expect("encode queue"),
+        )
+        .expect("write queue");
+
+        // Seed `live-drafts/` with:
+        // 1. alpha's legacy unstamped draft
+        // 2. beta's stamped draft
+        // 3. beta's legacy unstamped draft (entry present in `beta.sqlite`)
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+        let mut alpha_draft = draft("alpha-draft-entry");
+        alpha_draft.domain = None;
+        alpha_draft.membership = None;
+        let alpha_draft_path = drafts_dir.join("alpha-legacy.json");
+        std::fs::write(
+            &alpha_draft_path,
+            serde_json::to_vec(&alpha_draft).expect("encode alpha draft"),
+        )
+        .expect("write alpha draft");
+
+        let mut beta_stamped_draft = draft("beta-stamped-draft-entry");
+        beta_stamped_draft.domain = Some("beta".to_owned());
+        beta_stamped_draft.membership = Some(0);
+        let beta_stamped_path = drafts_dir.join("beta-stamped.json");
+        std::fs::write(
+            &beta_stamped_path,
+            serde_json::to_vec(&beta_stamped_draft).expect("encode beta stamped"),
+        )
+        .expect("write beta stamped");
+
+        let mut beta_legacy_draft = draft("beta-legacy-draft-entry");
+        beta_legacy_draft.domain = None;
+        beta_legacy_draft.membership = None;
+        let beta_legacy_path = drafts_dir.join("beta-legacy.json");
+        std::fs::write(
+            &beta_legacy_path,
+            serde_json::to_vec(&beta_legacy_draft).expect("encode beta legacy"),
+        )
+        .expect("write beta legacy");
+
+        // Plant exact `30232adf5` legacy `left` marker for `alpha` (no departures, no purge_pending).
+        drop(alpha_store);
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![format!("left:{at}:alpha"), "alpha"],
+        )
+        .expect("set legacy left");
+        drop(conn);
+
+        // Alpha rejoins: must bump alpha's departures to 1 and purge ONLY alpha's legacy state.
+        crate::local::clear_left(&layout, at, "alpha").expect("alpha rejoin");
+
+        assert!(!crate::local::has_left(&layout, at, "alpha"));
+        let alpha_after = LocalStore::open(&layout.local_db, at, "alpha").expect("alpha after");
+        assert_eq!(alpha_after.departures().expect("departures"), 1);
+
+        // Shared cache and plans are untouched.
+        assert!(cached_body.is_file(), "beta shared cache body was wiped");
+        assert!(shared_plan.is_file(), "beta shared plan was wiped");
+
+        // Queue: alpha's legacy entry is gone; BOTH of beta's entries survive!
+        let remaining_q = crate::queue::Queue::new(layout.queue_file.clone())
+            .load_raw()
+            .expect("raw queue");
+        let req_ids: Vec<&str> = remaining_q.iter().map(|p| p.request_id.as_str()).collect();
+        assert!(
+            !req_ids.contains(&"req-alpha-legacy"),
+            "alpha legacy queue not purged"
+        );
+        assert!(
+            req_ids.contains(&"req-beta-stamped"),
+            "beta stamped queue lost: {req_ids:?}"
+        );
+        assert!(
+            req_ids.contains(&"req-beta-legacy"),
+            "beta legacy queue lost: {req_ids:?}"
+        );
+
+        // Drafts: alpha's legacy draft is gone; BOTH of beta's drafts survive!
+        assert!(!alpha_draft_path.exists(), "alpha legacy draft not purged");
+        assert!(beta_stamped_path.exists(), "beta stamped draft was deleted");
+        assert!(beta_legacy_path.exists(), "beta legacy draft was deleted");
     }
 
     #[test]

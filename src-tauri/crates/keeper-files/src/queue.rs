@@ -134,6 +134,25 @@ impl Pending {
             } => (parent_id, name),
         }
     }
+
+    /// Whether `self` and `other` represent the same logical queued state (ignoring the `domain`
+    /// and `membership` stamps added on persistence). Used as a Compare-And-Swap guard in
+    /// [`Queue::settle`] so a flusher holding a stale `Source` snapshot cannot delete or overwrite
+    /// an entry another flusher already advanced (for example to `Placement` or `None`).
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        self.request_id == other.request_id
+            && self.drive == other.drive
+            && self.op == other.op
+            && self.content_id == other.content_id
+            && self.size == other.size
+            && self.mtime_ms == other.mtime_ms
+            && self.body == other.body
+            && self.conflict_of == other.conflict_of
+            && self.recreates == other.recreates
+            && self.refused == other.refused
+            && self.written == other.written
+            && self.landed == other.landed
+    }
 }
 
 /// Exclusive cross-process file lock for serializing queue read-modify-writes and domain
@@ -226,14 +245,31 @@ impl Queue {
         };
         let domain = membership.domain();
         let current = membership.departures();
+        let state_dir = self.file.parent();
         Ok(all
             .into_iter()
             .filter(|pending| {
-                pending
+                if pending
                     .domain
                     .as_deref()
-                    .is_none_or(|entry_domain| entry_domain == domain)
-                    && crate::membership_matches(pending.membership, false, current)
+                    .is_some_and(|entry_domain| entry_domain != domain)
+                {
+                    return false;
+                }
+                if pending.domain.is_none()
+                    && state_dir.is_some_and(|dir| {
+                        crate::local::other_domain_owns_unstamped(
+                            dir,
+                            membership.local(),
+                            Some(&pending.request_id),
+                            pending.entry_id(),
+                            Some(pending.place().0),
+                        )
+                    })
+                {
+                    return false;
+                }
+                crate::membership_matches(pending.membership, false, current)
             })
             .collect())
     }
@@ -246,12 +282,21 @@ impl Queue {
         };
         let domain = membership.domain();
         let current = membership.departures();
+        let state_dir = self.file.parent();
         let has_stale = self.load_raw()?.iter().any(|pending| {
-            pending
-                .domain
-                .as_deref()
-                .is_none_or(|entry_domain| entry_domain == domain)
-                && crate::membership_is_stale(pending.membership, current)
+            let belongs = match pending.domain.as_deref() {
+                Some(entry_domain) => entry_domain == domain,
+                None => !state_dir.is_some_and(|dir| {
+                    crate::local::other_domain_owns_unstamped(
+                        dir,
+                        membership.local(),
+                        Some(&pending.request_id),
+                        pending.entry_id(),
+                        Some(pending.place().0),
+                    )
+                }),
+            };
+            belongs && crate::membership_is_stale(pending.membership, current)
         });
         if !has_stale {
             return Ok(0);
@@ -351,16 +396,27 @@ impl Queue {
     ) -> (Vec<Pending>, Vec<Pending>, Vec<Pending>, Vec<Pending>) {
         let domain = membership.domain();
         let current = membership.departures();
+        let state_dir = self.file.parent();
         let mut other_domains = Vec::new();
         let mut newer = Vec::new();
         let mut stale = Vec::new();
         let mut mine = Vec::new();
         for entry in raw {
-            if entry
+            let belongs_to_other = entry
                 .domain
                 .as_deref()
                 .is_some_and(|entry_domain| entry_domain != domain)
-            {
+                || (entry.domain.is_none()
+                    && state_dir.is_some_and(|dir| {
+                        crate::local::other_domain_owns_unstamped(
+                            dir,
+                            membership.local(),
+                            Some(&entry.request_id),
+                            entry.entry_id(),
+                            Some(entry.place().0),
+                        )
+                    }));
+            if belongs_to_other {
                 other_domains.push(entry);
             } else if crate::membership_is_stale(entry.membership, current) {
                 stale.push(entry);
@@ -437,19 +493,24 @@ impl Queue {
         Ok(())
     }
 
-    /// Replace the put whose request id is `request_id` with `next` (`None` removes it),
+    /// Compare-and-swap the queued put matching `expected` with `next` (`None` removes it),
     /// re-reading the queue inside the exclusive lock so concurrent updates from other processes
-    /// are never lost.
+    /// are never lost or clobbered.
     ///
-    /// Returns `Ok(true)` if `request_id` was present and settled. Returns `Ok(false)` if
-    /// `request_id` was already removed or replaced by another flusher: `next` is NOT appended,
-    /// and any unused handoff created for a replacement request id is cleaned up.
-    pub fn settle(&self, request_id: &str, next: Option<&Pending>) -> Result<bool, FilesError> {
+    /// Returns `Ok(true)` if an entry matching `expected` (same `request_id` and same logical
+    /// state) was found and settled. Returns `Ok(false)` if `expected` was already removed,
+    /// replaced, or advanced to a different state (for example `Source` -> `Placement`) by another
+    /// flusher: `next` is NOT appended or written, the live entry and its handoff stay untouched,
+    /// and any unused handoff created for a newly minted replacement `request_id` is cleaned up.
+    pub fn settle(&self, expected: &Pending, next: Option<&Pending>) -> Result<bool, FilesError> {
         let settled = self.mutate(|all| {
             if let Some(index) = all
                 .iter()
-                .position(|pending| pending.request_id == request_id)
+                .position(|pending| pending.request_id == expected.request_id)
             {
+                if !all[index].same_state(expected) {
+                    return Ok((false, false));
+                }
                 match next {
                     Some(replacement) => all[index] = replacement.clone(),
                     None => {
@@ -463,7 +524,7 @@ impl Queue {
         })?;
         if !settled {
             if let Some(replacement) = next {
-                if replacement.request_id != request_id {
+                if replacement.request_id != expected.request_id {
                     let _ = Self::release_handoff(&self.handoff(&replacement.request_id));
                 }
             }
@@ -522,16 +583,16 @@ mod tests {
                         let entry = pending(&req, &format!("{req}.txt"));
                         queue
                             .mutate(|all| {
-                                all.push(entry);
+                                all.push(entry.clone());
                                 Ok((true, ()))
                             })
                             .expect("push");
                         if item == 0 {
-                            assert!(queue.settle(&req, None).expect("remove first"));
+                            assert!(queue.settle(&entry, None).expect("remove first"));
                         } else if item == 1 {
-                            let mut updated = pending(&req, &format!("{req}.txt"));
+                            let mut updated = entry.clone();
                             updated.refused = Some("marked".to_owned());
-                            assert!(queue.settle(&req, Some(&updated)).expect("update second"));
+                            assert!(queue.settle(&entry, Some(&updated)).expect("update second"));
                         }
                     }
                 });
@@ -582,19 +643,21 @@ mod tests {
         let (won1, won2) = std::thread::scope(|scope| {
             let f1 = file.clone();
             let b1 = Arc::clone(&barrier);
+            let o1 = original.clone();
             let c1 = r1.clone();
             let t1 = scope.spawn(move || {
                 let q = Queue::new(f1);
                 b1.wait();
-                q.settle("req-orig", Some(&c1)).expect("settle 1")
+                q.settle(&o1, Some(&c1)).expect("settle 1")
             });
             let f2 = file.clone();
             let b2 = Arc::clone(&barrier);
+            let o2 = original.clone();
             let c2 = r2.clone();
             let t2 = scope.spawn(move || {
                 let q = Queue::new(f2);
                 b2.wait();
-                q.settle("req-orig", Some(&c2)).expect("settle 2")
+                q.settle(&o2, Some(&c2)).expect("settle 2")
             });
             (t1.join().expect("t1"), t2.join().expect("t2"))
         });
@@ -689,5 +752,67 @@ mod tests {
             leftover_tmp.is_empty(),
             "leftover tmp files: {leftover_tmp:?}"
         );
+    }
+
+    /// Blocker 4 (re-check #2): Flusher B holds a stale `Source` snapshot of request `R` while
+    /// Flusher A advances `R` in the queue to `Placement`. Flusher B's stale `settle(R, None)`
+    /// (e.g. `SourceGone`) MUST return `Ok(false)` and leave Flusher A's `Placement` entry and
+    /// handoff completely intact.
+    #[test]
+    fn stale_source_settle_cannot_wipe_staged_placement_or_handoff() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("files-queue.json");
+        let queue = Queue::new(file);
+
+        let mut source_snapshot = pending("req-staged", "big.bin");
+        source_snapshot.body = Some(PendingBody::Source(dir.path().join("big.bin")));
+        queue
+            .save(std::slice::from_ref(&source_snapshot))
+            .expect("seed source");
+        let handoff = queue.handoff(&source_snapshot.request_id);
+        std::fs::write(&handoff, b"active-handoff").expect("write handoff");
+
+        // Flusher A advances R from `Source` to `Placement`.
+        let mut placed = source_snapshot.clone();
+        placed.body = Some(PendingBody::Placement {
+            plan: PlacementPlan {
+                plan_id: "plan-1".to_owned(),
+                part_bytes: 1024,
+                parts: Vec::new(),
+                presence_unconfirmed: false,
+            },
+            bytes_sent: 1024,
+            parts_sent: 1,
+            parts_skipped: 0,
+        });
+        assert!(
+            queue
+                .settle(&source_snapshot, Some(&placed))
+                .expect("flusher A advances to placement"),
+            "flusher A must advance R"
+        );
+
+        // Flusher B still holds `source_snapshot` (stale `Source` state) and attempts to drop R
+        // (`SourceGone`) or overwrite it with a stale mutation.
+        assert!(
+            !queue
+                .settle(&source_snapshot, None)
+                .expect("stale drop returns Ok(false)"),
+            "stale Source drop must not delete Flusher A's Placement"
+        );
+        let mut stale_refused = source_snapshot.clone();
+        stale_refused.refused = Some("stale".to_owned());
+        assert!(
+            !queue
+                .settle(&source_snapshot, Some(&stale_refused))
+                .expect("stale overwrite returns Ok(false)"),
+            "stale Source update must not clobber Flusher A's Placement"
+        );
+
+        let live = queue.load().expect("load live");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].body, placed.body, "Placement record was lost");
+        assert!(live[0].refused.is_none());
+        assert!(handoff.exists(), "handoff must remain intact");
     }
 }

@@ -303,6 +303,10 @@ impl LiveRegistry {
                 Some(source) if Arc::ptr_eq(&source.replica, &open.source().replica) => {}
                 Some(source) if source.actor == open.source().actor => {
                     open.move_to(source.clone());
+                    if open.is_closed() {
+                        drop(open);
+                        self.map().remove(&key);
+                    }
                 }
                 _ => {
                     open.end();

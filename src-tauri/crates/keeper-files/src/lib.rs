@@ -368,6 +368,10 @@ impl Membership {
         self.local.domain()
     }
 
+    pub(crate) fn local(&self) -> &Arc<LocalStore> {
+        &self.local
+    }
+
     /// Whether this membership still holds the domain (neither marked left nor superseded by a
     /// departure, here or in another process). Read-only; never held across disk I/O.
     pub(crate) fn is_held(&self) -> Result<bool, FilesError> {
