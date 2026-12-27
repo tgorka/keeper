@@ -72,6 +72,7 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type { NoteBodyBatch, NoteNodeVm, NoteWriteVm } from "@/lib/ipc/client";
+import { HeldWords } from "@/lib/kept-texts";
 
 /** Which kind of arrival raised the diff bar. */
 export type NotePendingKind = "external" | "diverged";
@@ -130,6 +131,14 @@ export interface NoteDocument {
   rev: string;
   /** The buffer: the body, and never the block. */
   text: string;
+  /**
+   * The words of this opening that the note did not take (`kept-texts.ts`), and how often a person changed
+   * the buffer. The value is this opening's own, as {@link generation} is: `edit` begins anew with the next
+   * one, whose saves say nothing of what was typed in this. A save settles what was changed up to the
+   * `edit` it was given; what is newer stays unsaved.
+   */
+  held: HeldWords | null;
+  edit: number;
   /**
    * The note's frontmatter block, verbatim — fences and trailing newline
    * included — or empty when it has none.
@@ -219,6 +228,8 @@ export function documentKey(vaultId: string, noteId: string): string {
  * note that is not open.
  */
 export const EMPTY_NOTE_DOCUMENT: NoteDocument = Object.freeze({
+  held: null,
+  edit: 0,
   views: 0,
   generation: 0,
   subscriptionId: null,
@@ -271,15 +282,27 @@ function mutate(
   vaultId: string,
   noteId: string,
   next: (document: NoteDocument) => Partial<NoteDocument>,
+  generation?: number,
 ): void {
   const key = documentKey(vaultId, noteId);
   notesEditorStore.setState((state) => {
     const held = state.documents[key];
-    if (held === undefined) {
+    // What was said to one opening of the note is not said to the next.
+    if (held === undefined || (generation ?? held.generation) !== held.generation) {
       return state;
     }
     return { documents: { ...state.documents, [key]: { ...held, ...next(held) } } };
   });
+}
+
+/** What a note that did not take its words is called where they are offered: by its first line. */
+function noteName(text: string): string {
+  const first = text
+    .split("\n", 1)[0]
+    .replace(/^#+\s*/, "")
+    .trim()
+    .slice(0, 80);
+  return first === "" ? "A note" : `Note: ${first}`;
 }
 
 /** Monotonic, never reused: see {@link NoteDocument.generation}. */
@@ -308,7 +331,12 @@ export function openNoteDocument(vaultId: string, noteId: string): boolean {
     }));
     return false;
   }
-  const created: NoteDocument = { ...EMPTY_NOTE_DOCUMENT, views: 1, generation: nextGeneration };
+  const created: NoteDocument = {
+    ...EMPTY_NOTE_DOCUMENT,
+    views: 1,
+    generation: nextGeneration,
+    held: new HeldWords(`note:${vaultId}`, noteId, noteName),
+  };
   nextGeneration += 1;
   notesEditorStore.setState((state) => ({
     documents: { ...state.documents, [key]: created },
@@ -376,8 +404,13 @@ export function adoptBodySubscription(
  * what moved), while a dirty buffer keeps every character the user typed and
  * raises the bar instead.
  */
-export function applyBodyBatch(vaultId: string, noteId: string, batch: NoteBodyBatch): void {
-  mutate(vaultId, noteId, (document) => {
+export function applyBodyBatch(
+  vaultId: string,
+  noteId: string,
+  batch: NoteBodyBatch,
+  generation?: number,
+): void {
+  const next = (document: NoteDocument): Partial<NoteDocument> => {
     switch (batch.kind) {
       case "reset":
         return {
@@ -438,17 +471,33 @@ export function applyBodyBatch(vaultId: string, noteId: string, batch: NoteBodyB
       case "gone":
         return { gone: true };
     }
-  });
+  };
+  mutate(vaultId, noteId, next, generation);
 }
 
 /** Adopt a keystroke. Dirtiness is derived, never asserted: a buffer typed back
- *  to what Rust holds is clean again, and the diff bar clears with it. */
+ *  to what Rust holds is clean again, and the diff bar clears with it — except while
+ *  a save of another version is in flight, where undoing back to the old base diverges
+ *  from the pending write and must stay dirty/rescued until reconciled. */
 export function editBuffer(vaultId: string, noteId: string, text: string): void {
-  mutate(vaultId, noteId, (document) => ({
-    text,
-    dirty: text !== document.base,
-    pending: text === document.base ? null : document.pending,
-  }));
+  // With the first word it is decided whose they are.
+  const current = readNoteDocument(vaultId, noteId);
+  void current.held?.turn;
+  const nextEdit = current.edit + 1;
+  mutate(vaultId, noteId, (document) => {
+    const dirty = document.saving || text !== document.base;
+    return {
+      text,
+      edit: nextEdit,
+      dirty,
+      pending: !dirty ? null : document.pending,
+    };
+  });
+  if (current.saving) {
+    current.held?.rescue(text, nextEdit, true, current.base);
+  } else if (text === current.base) {
+    current.held?.saved(nextEdit);
+  }
 }
 
 /** Take the arrived revision: its body becomes the buffer and the new base, and
@@ -488,16 +537,22 @@ export function keepMine(vaultId: string, noteId: string): void {
   mutate(vaultId, noteId, () => ({ pending: null }));
 }
 
-/** A write is in flight. */
-export function beginSave(vaultId: string, noteId: string): void {
-  mutate(vaultId, noteId, () => ({ saving: true, error: null }));
+/** A write is in flight. `generation` here and below: of that opening alone, where it is given. */
+export function beginSave(vaultId: string, noteId: string, generation?: number): void {
+  mutate(vaultId, noteId, () => ({ saving: true, error: null }), generation);
 }
 
 /** A write was acknowledged: `text` is now the body on disk, and `write` names the
  *  block that landed with it — `updated` having been stamped, it is not quite the
  *  block anyone sent. */
-export function markSaved(vaultId: string, noteId: string, text: string, write: NoteWriteVm): void {
-  mutate(vaultId, noteId, (document) => ({
+export function markSaved(
+  vaultId: string,
+  noteId: string,
+  text: string,
+  write: NoteWriteVm,
+  generation?: number,
+): void {
+  const saved = (document: NoteDocument) => ({
     base: text,
     frontmatter: write.frontmatter,
     rev: write.rev,
@@ -507,7 +562,8 @@ export function markSaved(vaultId: string, noteId: string, text: string, write: 
     savedAtMs: Date.now(),
     conflictCopy: write.conflictCopy,
     error: null,
-  }));
+  });
+  mutate(vaultId, noteId, saved, generation);
 }
 
 /** The person set something of the note's node, and this is what it says now. */
@@ -516,8 +572,22 @@ export function adoptNode(vaultId: string, noteId: string, node: NoteNodeVm | nu
 }
 
 /** A write failed. The buffer is untouched — the words stay in front of the user. */
-export function markSaveFailed(vaultId: string, noteId: string, message: string): void {
-  mutate(vaultId, noteId, () => ({ saving: false, error: message }));
+export function markSaveFailed(
+  vaultId: string,
+  noteId: string,
+  message: string,
+  generation?: number,
+): void {
+  mutate(
+    vaultId,
+    noteId,
+    (document) => ({
+      saving: false,
+      dirty: document.text !== document.base,
+      error: message,
+    }),
+    generation,
+  );
 }
 
 /** React selector hook over one note's mirror. A note nobody has open selects
