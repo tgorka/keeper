@@ -487,10 +487,10 @@ ask `file.owns(event)`, and nothing is done to a stone while `room` is not `null
 
 **Without the map** (`src/lib/room/river-state.ts`), the shell tracks three states — `"there"`, `"not-yet"` (before the shell registry
 answers) and `"not-here"` (absent, hidden by this device's home, or failed). In `"not-yet"` and `"not-here"`, views open directly without
-`<Ground>` and the side menu stays visible. If the map chunk fails to load or throws in the main desktop window, `JourneyErrorBoundary`
-offers **Settings**, **Logs**, **Update** and **Quit** beside **Retry**, while `FeedsBoundary` isolates failing feature feeds so the map
-and any standing room stay alive. A scanned pairing QR (`keeper://agents/pair`) opens as a standalone confirmation dialog over whatever
-screen is up without navigating to Settings.
+`<Ground>` and the side menu stays visible. If the map chunk fails to load or throws in the main window, `JourneyErrorBoundary` offers
+**Settings**, **Logs** (Debug mode under Updates & about), **Update** and — on desktop — **Quit** beside **Retry**, while `FeedsBoundary`
+isolates failing feature feeds so the map and any standing room stay alive. A scanned pairing QR (`keeper://agents/pair`) opens as a
+standalone confirmation dialog over whatever screen is up without navigating to Settings.
 
 ### An open file
 

@@ -1,11 +1,13 @@
 /**
  * The River view's boundary against the shell's own binding (no injected loader): the journey's
  * chunk is mocked to fail its first load, or its map to throw. A failed `lazy` must never latch —
- * Retry, and leaving the view and coming back, load the chunk again. In the main desktop window,
- * failure also offers Settings, Logs, Update and Quit beside Retry (E01-REQ-11).
+ * Retry, and leaving the view and coming back, load the chunk again. In the main window, failure
+ * also offers Settings, Logs (Updates & about › Debug mode), Update, and (on desktop only) Quit
+ * beside Retry (E01-REQ-11).
  */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { DesktopJourneyView } from "./journey-shell";
@@ -55,6 +57,7 @@ afterEach(() => {
   chunk.failNext = 0;
   chunk.throwRender = false;
   mockExit.mockReset().mockResolvedValue(undefined);
+  platformStore.setState({ disclosure: null, tablet: false });
   primaryViewStore.setState({ view: "inbox" });
   settingsUiStore.getState().clearReveal();
   vi.restoreAllMocks();
@@ -92,7 +95,7 @@ describe("the River view's boundary (INV-14, E02-REQ-22, E01-REQ-11)", () => {
     expect(await screen.findByText("the map")).toBeInTheDocument();
   });
 
-  it("offers Settings, Logs, Update and Quit beside Retry in DesktopJourneyView when the map fails", async () => {
+  it("offers Settings, Logs, Update and Quit beside Retry in DesktopJourneyView on desktop", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     chunk.throwRender = true;
     render(<DesktopJourneyView />);
@@ -108,8 +111,8 @@ describe("the River view's boundary (INV-14, E02-REQ-22, E01-REQ-11)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Logs" }));
     expect(primaryViewStore.getState().view).toBe("settings");
     expect(settingsUiStore.getState().reveal).toEqual({
-      section: "diagnostics",
-      focusId: null,
+      section: "about",
+      focusId: "debug-mode",
     });
 
     primaryViewStore.setState({ view: "journey" as never });
@@ -133,6 +136,34 @@ describe("the River view's boundary (INV-14, E02-REQ-22, E01-REQ-11)", () => {
     chunk.throwRender = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("the map")).toBeInTheDocument();
+  });
+
+  it("omits Quit on mobile while keeping Settings, Logs (about/debug-mode), and Update", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    platformStore.setState({
+      disclosure: {
+        heading: "On this phone",
+        lines: [],
+        docsUrl: "https://example.org/mobile",
+        docsLabel: "Mobile",
+      },
+      tablet: false,
+    });
+    chunk.throwRender = true;
+    render(<DesktopJourneyView />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(JOURNEY_FAILED_SENTENCE);
+
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Quit" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Logs" }));
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(settingsUiStore.getState().reveal).toEqual({
+      section: "about",
+      focusId: "debug-mode",
+    });
   });
 
   it("omits desktop recovery buttons in a detached journey window", async () => {

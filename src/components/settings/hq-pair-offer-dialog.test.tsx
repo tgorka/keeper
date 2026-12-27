@@ -2,7 +2,8 @@
  * Standalone pairing-offer confirmation dialog (E01-REQ-12):
  * - Opens over any screen (including a failed River map) without switching primaryView to Settings.
  * - Subscribes to `hqStatusSubscribe` while open, accepts via `hqPairOfferAccept`, dismisses via
- *   `hqPairOfferDismiss`, surfaces IPC errors via `role="alert"`, and closes cleanly when the
+ *   `hqPairOfferDismiss` (including on Escape / backdrop close), surfaces IPC errors via
+ *   `role="alert"`, handles failed status subscriptions cleanly, and closes cleanly when the
  *   offer ends.
  * - Stays lazily imported in `App.tsx` (0 static imports).
  */
@@ -17,6 +18,7 @@ import {
   PAIR_OFFER_CLOSE,
   PAIR_OFFER_DISMISS,
   PAIR_OFFER_TITLE,
+  PAIR_OFFER_UNAVAILABLE,
 } from "@/components/settings/hq-pair-offer-dialog";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { JOURNEY_FAILED_SENTENCE } from "@/lib/contributions/journey-view";
@@ -92,7 +94,7 @@ describe("HqPairOfferDialog (E01-REQ-12)", () => {
     expect(source).toMatch(/import\(["']@\/components\/settings\/hq-pair-offer-dialog["']\)/);
   });
 
-  it("shows the live server address, accepts via hqPairOfferAccept, and closes cleanly", async () => {
+  it("shows the live server address, keeps footer stable while accept is in flight, and closes cleanly", async () => {
     let resolveAccept: (value: HqStatusVm) => void = () => {};
     vi.mocked(hqPairOfferAccept).mockImplementation(
       () =>
@@ -111,16 +113,19 @@ describe("HqPairOfferDialog (E01-REQ-12)", () => {
     expect(hqPairOfferAccept).toHaveBeenCalledTimes(1);
 
     // Rust's `accept_offer` consumes the offer and publishes `offer: null` before `redeem` settles;
-    // the dialog stays mounted while busy rather than closing before the result arrives.
+    // the dialog stays mounted AND avoids flashing a disabled Close button while busy.
     act(() => pushStatus({ ...NO_SERVER, offer: null }));
     expect(hqPairOfferStore.getState().open).toBe(true);
+    expect(within(dialog).queryByRole("button", { name: PAIR_OFFER_CLOSE })).toBeNull();
+    expect(within(dialog).getByRole("button", { name: PAIR_OFFER_ACCEPT })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: PAIR_OFFER_DISMISS })).toBeDisabled();
 
     await act(async () => resolveAccept({ ...NO_SERVER, phase: "paired" }));
     await waitFor(() => expect(hqPairOfferStore.getState().open).toBe(false));
     expect(hqStatusUnsubscribe).toHaveBeenCalledWith("sub-offer-1");
   });
 
-  it("dismisses via hqPairOfferDismiss and closes cleanly", async () => {
+  it("dismisses via hqPairOfferDismiss on Not now and closes cleanly", async () => {
     hqPairOfferStore.getState().openOffer();
     render(<HqPairOfferDialog />);
 
@@ -130,6 +135,52 @@ describe("HqPairOfferDialog (E01-REQ-12)", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: PAIR_OFFER_DISMISS }));
     await waitFor(() => expect(hqPairOfferDismiss).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(hqPairOfferStore.getState().open).toBe(false));
+  });
+
+  it("dismisses the pending offer in Rust when closed with Escape, and surfaces dismiss errors", async () => {
+    hqPairOfferStore.getState().openOffer("https://agents.example.org");
+    render(<HqPairOfferDialog />);
+
+    const dialog = await screen.findByRole("dialog", { name: PAIR_OFFER_TITLE });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    await waitFor(() => expect(hqPairOfferDismiss).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(hqPairOfferStore.getState().open).toBe(false));
+
+    // Reopen and verify Escape surfaces an IPC error if Rust refuses dismissal.
+    vi.mocked(hqPairOfferDismiss).mockRejectedValueOnce({
+      code: "internal",
+      message: "Could not dismiss on Escape.",
+    });
+    act(() => hqPairOfferStore.getState().openOffer("https://agents.example.org"));
+    const reopened = await screen.findByRole("dialog", { name: PAIR_OFFER_TITLE });
+    fireEvent.keyDown(reopened, { key: "Escape" });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not dismiss on Escape.");
+    expect(hqPairOfferStore.getState().open).toBe(true);
+  });
+
+  it("replaces loading copy and offers a working Close button when hqStatusSubscribe rejects without an initial offer", async () => {
+    vi.mocked(hqStatusSubscribe).mockRejectedValueOnce({
+      code: "internal",
+      message: "Agents server status stream unavailable.",
+    });
+
+    hqPairOfferStore.getState().openOffer();
+    render(<HqPairOfferDialog />);
+
+    const dialog = await screen.findByRole("dialog", { name: PAIR_OFFER_TITLE });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Agents server status stream unavailable.",
+    );
+    expect(dialog).toHaveTextContent(PAIR_OFFER_UNAVAILABLE);
+    expect(dialog).not.toHaveTextContent("Checking the pairing request…");
+    expect(within(dialog).queryByRole("button", { name: PAIR_OFFER_DISMISS })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: PAIR_OFFER_ACCEPT })).toBeNull();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: PAIR_OFFER_CLOSE }));
+    expect(hqPairOfferStore.getState().open).toBe(false);
+    expect(hqPairOfferDismiss).not.toHaveBeenCalled();
   });
 
   it("surfaces an IPC error via role=alert even when Rust clears the consumed offer before rejecting", async () => {

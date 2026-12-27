@@ -70,8 +70,10 @@ vi.mock("@/lib/contributions/journey-shell", () => ({
     map.rooms = rooms ?? null;
     if (room !== null) map.seenWidths.push({ view: room.view, width: room.width });
     map.failed = onFailed;
+    // biome-ignore lint/correctness/useExhaustiveDependencies: report ready once per mock mount, matching JourneyView's RiverReady
     useEffect(() => {
       map.mounts += 1;
+      onFailed(false);
     }, []);
     useLayoutEffect(() => room?.door.place(FACE), [room]);
     return (

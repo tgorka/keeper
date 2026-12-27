@@ -20,6 +20,8 @@ import {
   lazy,
   type ReactNode,
   Suspense,
+  useEffect,
+  useRef,
   useState,
 } from "react";
 import type { RiverViewProps } from "@/components/graph-journey/river-view";
@@ -28,12 +30,12 @@ import { logFailure } from "@/lib/failure";
 export interface JourneyRecovery {
   /** Open Settings. */
   onSettings(): void;
-  /** Open Settings › Diagnostics. */
+  /** Open Settings › Updates & about › Debug mode (device logs). */
   onLogs(): void;
   /** Open Settings › Updates & about. */
   onUpdate(): void;
-  /** Quit keeper through the shell's save checks. */
-  onQuit(): void;
+  /** Quit keeper through the shell's save checks (desktop only; omitted on mobile). */
+  onQuit?: () => void;
 }
 
 export interface JourneyViewProps extends RiverViewProps {
@@ -134,9 +136,11 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
                 <button type="button" className={FAILURE_BUTTON_CLASS} onClick={recovery.onUpdate}>
                   Update
                 </button>
-                <button type="button" className={FAILURE_BUTTON_CLASS} onClick={recovery.onQuit}>
-                  Quit
-                </button>
+                {recovery.onQuit !== undefined && (
+                  <button type="button" className={FAILURE_BUTTON_CLASS} onClick={recovery.onQuit}>
+                    Quit
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -146,8 +150,20 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
   }
 }
 
+/** Reports once the lazy River map has resolved and committed without throwing. */
+function RiverReady({ onReady }: { onReady?: () => void }) {
+  const latest = useRef(onReady);
+  latest.current = onReady;
+  useEffect(() => {
+    latest.current?.();
+  }, []);
+  return null;
+}
+
 export function JourneyView({ crumb, onFailed, recovery, ...props }: JourneyViewProps) {
   // Retry remounts the boundary, whose render then reads the generation a failure started.
+  // Failure clears only once `<View />` actually resolves and commits (`RiverReady`), so an async
+  // retry never flickers back to `"there"` before the chunk succeeds.
   const [attempt, setAttempt] = useState(0);
   const View = riverView;
   return (
@@ -158,7 +174,6 @@ export function JourneyView({ crumb, onFailed, recovery, ...props }: JourneyView
       onFailed={onFailed}
       recovery={recovery}
       onRetry={() => {
-        onFailed?.(false);
         setAttempt((n) => n + 1);
       }}
     >
@@ -177,6 +192,7 @@ export function JourneyView({ crumb, onFailed, recovery, ...props }: JourneyView
         }
       >
         <View {...props} />
+        <RiverReady onReady={onFailed ? () => onFailed(false) : undefined} />
       </Suspense>
     </JourneyErrorBoundary>
   );

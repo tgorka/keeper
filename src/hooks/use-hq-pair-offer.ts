@@ -4,18 +4,6 @@ import { hqStatusSubscribe, hqStatusUnsubscribe, listenHqPairOffer } from "@/lib
 import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { wizardStore } from "@/lib/stores/wizard";
 
-/** The waiting pairing offer's server address, if one arrived before anything listened. */
-async function waitingOffer(): Promise<string | null> {
-  let answer: (offer: string | null) => void = () => {};
-  const first = new Promise<string | null>((resolve) => {
-    answer = resolve;
-  });
-  const id = await hqStatusSubscribe((status) => answer(status.offer));
-  const offer = await first;
-  await hqStatusUnsubscribe(id);
-  return offer;
-}
-
 /**
  * A scanned pairing QR opened keeper (`keeper://agents/pair`, E01-REQ-12): Rust checked and kept
  * the link, and the root `HqPairOfferDialog` asks the person to confirm it over whatever screen is
@@ -30,13 +18,24 @@ export function useHqPairOffer(): RefObject<boolean> {
   const asked = useRef(false);
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let statusSub: string | null = null;
+    let settled = false;
+    let settleFirst: ((offer: string | null) => void) | null = null;
     let cancelled = false;
+
+    const unsubscribeStatus = (sid: string | null) => {
+      if (sid === null) return;
+      if (statusSub === sid) statusSub = null;
+      void hqStatusUnsubscribe(sid).catch(logFailure("hq.statusUnsubscribe"));
+    };
+
     const ask = (offer?: string | null) => {
       asked.current = true;
       hqPairOfferStore.getState().openOffer(offer);
       const { active, step, finish } = wizardStore.getState();
       if (active && step !== "discovery") finish();
     };
+
     void listenHqPairOffer(() => ask())
       .then(async (fn) => {
         if (cancelled) {
@@ -44,13 +43,38 @@ export function useHqPairOffer(): RefObject<boolean> {
           return;
         }
         unlisten = fn;
-        const offer = await waitingOffer();
+        const first = new Promise<string | null>((resolve) => {
+          settleFirst = (offer) => {
+            if (settled) return;
+            settled = true;
+            settleFirst = null;
+            resolve(offer);
+          };
+        });
+        const sid = await hqStatusSubscribe((status) => {
+          settleFirst?.(status.offer);
+        });
+        if (cancelled || settled) {
+          unsubscribeStatus(sid);
+          settleFirst?.(null);
+          if (!cancelled) {
+            const offer = await first;
+            if (offer !== null) ask(offer);
+          }
+          return;
+        }
+        statusSub = sid;
+        const offer = await first;
+        unsubscribeStatus(statusSub);
         if (offer !== null && !cancelled) ask(offer);
       })
       .catch(logFailure("hq.listenPairOffer"));
+
     return () => {
       cancelled = true;
       unlisten?.();
+      settleFirst?.(null);
+      unsubscribeStatus(statusSub);
     };
   }, []);
   return asked;

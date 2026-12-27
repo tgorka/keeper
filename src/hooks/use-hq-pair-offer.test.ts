@@ -1,4 +1,4 @@
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HqStatusVm } from "@/lib/ipc/client";
 import { hqStatusSubscribe, hqStatusUnsubscribe, listenHqPairOffer } from "@/lib/ipc/client";
@@ -78,6 +78,46 @@ it("opens the pairing dialog with the waiting server address when a link arrived
   expect(primaryViewStore.getState().view).toBe("sync");
   expect(settingsUiStore.getState().reveal).toBeNull();
   expect(hqStatusUnsubscribe).toHaveBeenCalledWith("sub-wait");
+});
+
+it("unsubscribes cleanly when unmounted while waiting for the first status event", async () => {
+  let pushStatus: (status: HqStatusVm) => void = () => {};
+  vi.mocked(hqStatusSubscribe).mockImplementation(async (onStatus) => {
+    pushStatus = onStatus;
+    return "sub-pending-status";
+  });
+
+  const { unmount } = renderHook(() => useHqPairOffer());
+  await waitFor(() => expect(hqStatusSubscribe).toHaveBeenCalledTimes(1));
+  // Let `hqStatusSubscribe` resolve so `statusSub` is held before unmount.
+  await act(async () => {});
+
+  unmount();
+  await waitFor(() => expect(hqStatusUnsubscribe).toHaveBeenCalledWith("sub-pending-status"));
+
+  // A late status push after unmount must not open the dialog or double-unsubscribe.
+  pushStatus({ ...NO_SERVER, offer: "https://agents.example.org" });
+  await act(async () => {});
+  expect(hqPairOfferStore.getState().open).toBe(false);
+  expect(hqStatusUnsubscribe).toHaveBeenCalledTimes(1);
+});
+
+it("unsubscribes immediately if unmounted before hqStatusSubscribe resolves", async () => {
+  let resolveSubscribe: (sid: string) => void = () => {};
+  vi.mocked(hqStatusSubscribe).mockImplementation(
+    () =>
+      new Promise<string>((resolve) => {
+        resolveSubscribe = resolve;
+      }),
+  );
+
+  const { unmount } = renderHook(() => useHqPairOffer());
+  await waitFor(() => expect(hqStatusSubscribe).toHaveBeenCalledTimes(1));
+
+  unmount();
+  resolveSubscribe("sub-late-resolve");
+  await waitFor(() => expect(hqStatusUnsubscribe).toHaveBeenCalledWith("sub-late-resolve"));
+  expect(hqPairOfferStore.getState().open).toBe(false);
 });
 
 it("does not interrupt bridges that are being connected", async () => {

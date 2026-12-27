@@ -35,6 +35,7 @@ export const PAIR_OFFER_TITLE = "Pair this device";
 export const PAIR_OFFER_ACCEPT = "Pair this device";
 export const PAIR_OFFER_DISMISS = "Not now";
 export const PAIR_OFFER_CLOSE = "Close";
+export const PAIR_OFFER_UNAVAILABLE = "The pairing request could not be read.";
 const PAIR_OFFER_LOADING = "Checking the pairing request…";
 const READ_FAILED = "Could not read the agents server's status.";
 
@@ -52,11 +53,20 @@ export function HqPairOfferDialog() {
   const [lastOffer, setLastOffer] = useState<string | null>(storeOffer);
   const [busy, setBusy] = useState(false);
   const [alert, setAlert] = useState<string | null>(null);
+  const [subscribeFailed, setSubscribeFailed] = useState(false);
 
+  const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const alertRef = useRef<string | null>(null);
   busyRef.current = busy;
   alertRef.current = alert;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (storeOffer !== null) {
@@ -66,12 +76,21 @@ export function HqPairOfferDialog() {
 
   useEffect(() => {
     if (!open) {
+      setStatus(undefined);
+      setLastOffer(null);
+      busyRef.current = false;
+      setBusy(false);
+      alertRef.current = null;
+      setAlert(null);
+      setSubscribeFailed(false);
       return;
     }
     let cancelled = false;
     let subscription: string | null = null;
+    setSubscribeFailed(false);
     void hqStatusSubscribe((next) => {
       if (cancelled) return;
+      setSubscribeFailed(false);
       setStatus(next);
       if (next.offer !== null) {
         setLastOffer(next.offer);
@@ -94,6 +113,7 @@ export function HqPairOfferDialog() {
         const message = failed("hq.statusSubscribe", READ_FAILED)(raw);
         alertRef.current = message;
         setAlert(message);
+        setSubscribeFailed(true);
       });
     return () => {
       cancelled = true;
@@ -109,32 +129,40 @@ export function HqPairOfferDialog() {
     void call()
       .then(() => {
         busyRef.current = false;
-        setBusy(false);
+        if (mountedRef.current) setBusy(false);
         hqPairOfferStore.getState().close();
       })
       .catch((raw: unknown) => {
         const message = failed(scope, "That did not work.")(raw);
-        alertRef.current = message;
         busyRef.current = false;
-        setAlert(message);
-        setBusy(false);
+        alertRef.current = message;
+        if (mountedRef.current) {
+          setAlert(message);
+          setBusy(false);
+        }
       });
   }, []);
 
   // Live offer from Rust when subscribed, falling back to the initial offer passed at open.
   const activeOffer = status !== undefined ? status.offer : storeOffer;
   const displayOffer = activeOffer ?? lastOffer;
-  // Once Rust has consumed a one-shot offer on a failed accept (`status.offer === null`), only Close
-  // applies until a fresh QR arrives.
-  const offerConsumed = status !== undefined && status.offer === null;
+  // Once Rust has consumed a one-shot offer on a failed accept (`status.offer === null` while not
+  // busy), or when subscribing failed with no offer known, only Close applies until a fresh QR arrives.
+  const offerConsumed = !busy && status !== undefined && status.offer === null;
+  const showCloseOnly = offerConsumed || (subscribeFailed && activeOffer === null);
 
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next && !busyRef.current) {
-          hqPairOfferStore.getState().close();
+        if (next || busyRef.current) {
+          return;
         }
+        if (!offerConsumed && activeOffer !== null && !subscribeFailed) {
+          run("hq.pairOfferDismiss", hqPairOfferDismiss);
+          return;
+        }
+        hqPairOfferStore.getState().close();
       }}
     >
       <DialogContent showCloseButton={false}>
@@ -146,6 +174,8 @@ export function HqPairOfferDialog() {
                 Pair this device with <span className="break-all font-mono">{displayOffer}</span>?
                 It will sync your agents&apos; conversations with that server.
               </>
+            ) : subscribeFailed ? (
+              PAIR_OFFER_UNAVAILABLE
             ) : (
               PAIR_OFFER_LOADING
             )}
@@ -159,7 +189,7 @@ export function HqPairOfferDialog() {
         )}
 
         <DialogFooter>
-          {offerConsumed ? (
+          {showCloseOnly ? (
             <Button
               type="button"
               variant="outline"

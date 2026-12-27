@@ -118,19 +118,24 @@ const phonePlaceFeeds = feedsGeneration(async () => ({
   default: (await import("@/lib/places/feeds")).PhonePlaceFeeds,
 }));
 
-/** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
-const desktopJourneyRecovery: JourneyRecovery = {
+/** Recovery actions beside Retry when the River map fails on mobile (no process-exit Quit). */
+const baseJourneyRecovery: JourneyRecovery = {
   onSettings: () => {
     primaryViewStore.getState().setView("settings");
   },
   onLogs: () => {
-    settingsUiStore.getState().revealSection("diagnostics");
+    settingsUiStore.getState().revealSection("about", "debug-mode");
     primaryViewStore.getState().setView("settings");
   },
   onUpdate: () => {
     settingsUiStore.getState().revealSection("about");
     primaryViewStore.getState().setView("settings");
   },
+};
+
+/** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
+const desktopJourneyRecovery: JourneyRecovery = {
+  ...baseJourneyRecovery,
   onQuit: () => {
     void import("@tauri-apps/plugin-process")
       .then(({ exit }) => exit(0))
@@ -397,12 +402,13 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
         : phoneJourneyShell
       : desktopJourneyShell;
   const Feeds = phone ? phonePlaceFeeds() : placeFeeds();
+  const defaultRecovery = phone ? baseJourneyRecovery : desktopJourneyRecovery;
   return (
     <>
       <JourneyView
         {...props}
         shell={shell}
-        recovery={props.detached ? undefined : (props.recovery ?? desktopJourneyRecovery)}
+        recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
       />
       {!props.detached && (
         <FeedsBoundary>

@@ -113,47 +113,45 @@ export interface GroundProps {
 }
 
 export function Ground({ view, pane, under = UNDER_FULL_SCREEN }: GroundProps) {
-  const [failed, setFailed] = useState(false);
+  const [roomFailed, setRoomFailed] = useState(false);
+  const [mapFailed, setMapFailed] = useState(false);
   const id = view?.id ?? null;
   const mounted = useRef(true);
-  const lastId = useRef(id);
-  const failedInThisVisit = useRef(false);
-  if (lastId.current !== id) {
-    lastId.current = id;
-    failedInThisVisit.current = false;
-  }
+  const mapFailedRef = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
   }, []);
-  // On the map itself it says that it failed, with Retry; a view over it is not to wait for that.
+  // Leaving a view for the River clears room-only failure so the next room asks for its chunk again.
   useEffect(() => {
-    if (id === null && !failedInThisVisit.current) {
-      setFailed(false);
-      riverFailureStore.getState().setFailed(false);
-    }
+    if (id === null) setRoomFailed(false);
   }, [id]);
   const onMapFailed = useCallback((now: boolean) => {
-    failedInThisVisit.current = now;
+    mapFailedRef.current = now;
+    if (!now) {
+      if (!mounted.current) return;
+      setMapFailed(false);
+      riverFailureStore.getState().setFailed(false);
+      return;
+    }
     // Not while React draws what failed: the view goes to another place in the page, and what is typed in it is kept.
     queueMicrotask(() => {
-      if (!mounted.current) return;
-      const latest = failedInThisVisit.current;
+      if (!mounted.current || !mapFailedRef.current) return;
       leaveKeepingDrafts(() => {
-        setFailed(latest);
-        riverFailureStore.getState().setFailed(latest);
+        setMapFailed(true);
+        riverFailureStore.getState().setFailed(true);
       });
     });
   }, []);
   const onRoomFailed = useCallback(() => {
     queueMicrotask(() => {
       if (!mounted.current) return;
-      leaveKeepingDrafts(() => setFailed(true));
+      leaveKeepingDrafts(() => setRoomFailed(true));
     });
   }, []);
-  if (failed && view !== null) return pane;
+  if ((mapFailed || roomFailed) && view !== null) return pane;
   return (
     <Standing
       view={view}

@@ -1,8 +1,11 @@
 /**
  * Ground failure isolation (D-123, E01-REQ-11):
+ * - Retrying an async failing map chunk keeps `riverState === "not-here"` without flickering to
+ *   `"there"` while pending or re-rejecting, and clears only once `<View />` resolves and mounts.
  * - A PlaceFeeds chunk that fails to load or throws is isolated by FeedsBoundary and keeps both
  *   the River map and a standing room alive and interactive.
  * - A Room chunk that fails to load takes only itself away and retries next visit.
+ * - A concurrent room switch never swallows a map failure in flight.
  * - A River map that fails flips `riverFailureStore` to `"not-here"` so views open directly
  *   without `<Ground>` and the side menu stays visible, until the River recovers.
  */
@@ -15,7 +18,7 @@ import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { Ground } from "./ground";
-import { JOURNEY_FAILED_SENTENCE } from "./journey-view";
+import { JOURNEY_FAILED_SENTENCE, JOURNEY_LOADING_SENTENCE } from "./journey-view";
 
 const FACE = { left: 260, top: 160, width: 720, height: 540 };
 
@@ -29,8 +32,15 @@ vi.mock("@/components/room/room", async (original) => {
   return await original<object>();
 });
 
-const mapChunk = vi.hoisted(() => ({ failNext: 0, throwRender: false }));
-vi.mock("@/components/graph-journey/river-view", () => {
+const mapChunk = vi.hoisted(() => ({
+  failNext: 0,
+  throwRender: false,
+  pendingGate: null as Promise<void> | null,
+}));
+vi.mock("@/components/graph-journey/river-view", async () => {
+  if (mapChunk.pendingGate !== null) {
+    await mapChunk.pendingGate;
+  }
   if (mapChunk.failNext > 0) {
     mapChunk.failNext -= 1;
     throw new Error("map chunk failed");
@@ -124,6 +134,7 @@ afterEach(() => {
   roomChunk.failNext = 0;
   mapChunk.failNext = 0;
   mapChunk.throwRender = false;
+  mapChunk.pendingGate = null;
   feedsChunk.failNext = 0;
   feedsChunk.throwRender = false;
   riverFailureStore.getState().setFailed(false);
@@ -135,23 +146,72 @@ const pane = <section aria-label="Queue">The queue</section>;
 const sync = <Ground view={{ id: "sync", title: "Sync" }} pane={pane} />;
 
 describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
-  // Runs before any test caches `@/lib/places/feeds` or `@/components/room/room` so the dynamic
-  // import rejection paths execute against fresh module loads.
-  it("isolates a failing PlaceFeeds chunk import and keeps the River map alive and interactive", async () => {
+  // Runs first, before `@/components/graph-journey/river-view`, `@/lib/places/feeds`, or
+  // `@/components/room/room` are cached, so real async chunk import rejections execute.
+  it("keeps riverState not-here across an async retry that rejects again, and clears only once the map mounts", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
+    // Also exercise PlaceFeeds chunk import rejection while river-view loads.
     feedsChunk.failNext = 1;
+    mapChunk.failNext = 2;
     primaryViewStore.setState({ view: RIVER_VIEW });
     render(<AppShell />);
 
+    expect(await screen.findByRole("alert")).toHaveTextContent(JOURNEY_FAILED_SENTENCE);
+    await waitFor(() => expect(riverFailureStore.getState().failed).toBe(true));
     await waitFor(() => expect(failures.logged).toContain("journey.feeds"));
-    expect(riverFailureStore.getState().failed).toBe(false);
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
+
+    // Record every riverFailureStore transition across the failing retry: it must NEVER flicker to false.
+    const transitions: boolean[] = [];
+    const unsubscribe = riverFailureStore.subscribe((state) => transitions.push(state.failed));
+
+    let releaseSecondAttempt: () => void = () => {};
+    mapChunk.pendingGate = new Promise<void>((resolve) => {
+      releaseSecondAttempt = resolve;
+    });
+
+    const failureSurface = screen.getByRole("region", { name: "River" });
+    fireEvent.click(within(failureSurface).getByRole("button", { name: "Retry" }));
+    expect(screen.getByText(JOURNEY_LOADING_SENTENCE)).toBeInTheDocument();
+    expect(riverFailureStore.getState().failed).toBe(true);
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
+
+    // Let the second attempt reject: state stays not-here throughout without a single false flip.
+    mapChunk.pendingGate = null;
+    await act(async () => releaseSecondAttempt());
+    expect(await screen.findByRole("alert")).toHaveTextContent(JOURNEY_FAILED_SENTENCE);
+    expect(riverFailureStore.getState().failed).toBe(true);
+    expect(transitions.includes(false)).toBe(false);
+
+    // Third attempt succeeds asynchronously: stays not-here while loading, then flips to there once mounted.
+    let releaseThirdAttempt: () => void = () => {};
+    mapChunk.pendingGate = new Promise<void>((resolve) => {
+      releaseThirdAttempt = resolve;
+    });
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "River" })).getByRole("button", { name: "Retry" }),
+    );
+    expect(screen.getByText(JOURNEY_LOADING_SENTENCE)).toBeInTheDocument();
+    expect(riverFailureStore.getState().failed).toBe(true);
+
+    mapChunk.pendingGate = null;
+    await act(async () => releaseThirdAttempt());
+    const pingButton = await screen.findByRole("button", { name: "Ping map (0)" });
+    await waitFor(() => expect(riverFailureStore.getState().failed).toBe(false));
     expect(document.querySelector("[data-river-state]")).toHaveAttribute(
       "data-river-state",
       "there",
     );
-    const pingButton = await screen.findByRole("button", { name: "Ping map (0)" });
+
     fireEvent.click(pingButton);
     expect(screen.getByRole("button", { name: "Ping map (1)" })).toBeInTheDocument();
+    unsubscribe();
   });
 
   it("draws the view without a room when that did not load, and asks for it again the next time", async () => {
@@ -188,6 +248,27 @@ describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
     const input = screen.getByLabelText("Queue filter");
     fireEvent.change(input, { target: { value: "still alive" } });
     expect(input).toHaveValue("still alive");
+  });
+
+  it("does not lose map failure when a concurrent room switch occurs before its microtask runs", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const view = render(sync);
+    await waitFor(() => expect(document.querySelector(".room")).not.toBeNull());
+
+    // Fail the map and switch rooms synchronously in the same act before microtasks drain.
+    mapChunk.throwRender = true;
+    act(() => {
+      view.rerender(
+        <Ground
+          view={{ id: "files", title: "Files" }}
+          pane={<section aria-label="Files">The files</section>}
+        />,
+      );
+    });
+
+    await waitFor(() => expect(riverFailureStore.getState().failed).toBe(true));
+    expect(document.querySelector(".room")).toBeNull();
+    expect(screen.getByRole("region", { name: "Files" })).toBeInTheDocument();
   });
 
   it("flips riverFailureStore to not-here when the map fails so views open directly without Ground", async () => {
@@ -228,7 +309,7 @@ describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
     fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
     expect(document.querySelector('[data-slot="ground"]')).toBeNull();
 
-    // Returning to River once the map is healthy resets failure and restores `<Ground>`.
+    // Returning to River once the map is healthy resets failure once `<View />` commits and restores `<Ground>`.
     mapChunk.throwRender = false;
     fireEvent.click(within(nav).getByRole("button", { name: "River" }));
     expect(await screen.findByRole("button", { name: "Ping map (0)" })).toBeInTheDocument();
