@@ -23,7 +23,7 @@ use keeper_companion_api::{
 use keeper_link_api::{Link, Resource};
 use keeper_ports::companion::{
     is_forbidden_subject_escape, is_valid_subject_node_id, AboutDriveCandidate, AboutDriveError,
-    AboutDriveRelation, AboutDriveReply, AboutDriveTarget, ProjectRecord, ThreadRecord,
+    AboutDriveRelation, AboutDriveReply, AboutDriveTarget, ProjectRecord, SourceLook, ThreadRecord,
     ABOUT_SUBJECT_MAX_BYTES, THREAD_ID_MAX,
 };
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -1387,172 +1387,191 @@ async fn finalize_about_node(
         .about_node()
         .invoke_before_final_switch_hook(is_waiter);
 
-    if companion.switch_generation() != ctx.switch_gen {
-        let _ = companion
-            .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
-            .await?;
-        return Err(Fault::Busy);
-    }
-    let final_switch_gen = companion
-        .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
-        .await?;
-    if final_switch_gen != ctx.switch_gen || companion.switch_generation() != ctx.switch_gen {
-        return Err(Fault::Busy);
-    }
-
-    // --- ZERO `.await` points on the `Ok(vm)` publication path below ---
-
-    // 3. Synchronous deadline, authority, opaque in-memory source freshness,
-    //    shelf revision, listing rows, projects, and saved-pair conflict
-    //    validation under `listing` -> `index.cached`, bracketed by `shelf_rev`
-    //    and released BEFORE leaf lock. Source freshness is evaluated strictly
-    //    OUTSIDE listing and leaf locks.
-    if tokio::time::Instant::now() >= ctx.deadline {
-        return Err(Fault::AboutTimeout);
-    }
-    recheck_call_valid(companion, ctx)?;
-    if let Some(freshness) = &reply.source_freshness {
-        if !freshness.is_still_fresh() {
+    //    From here on, all of it again whenever somebody else holds the source
+    //    for a moment: who only reads it changes nothing, and none of the checks
+    //    below counts after a wait. The stamp above, which reads the disk, is
+    //    not taken again: a drive changed there meanwhile is told by the watcher.
+    let mut held_waits = SourceLook::HELD_WAITS.iter();
+    loop {
+        if companion.switch_generation() != ctx.switch_gen {
+            let _ = companion
+                .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+                .await?;
             return Err(Fault::Busy);
         }
-    }
-    if companion.notices().revision() != shelf_rev {
-        return Err(Fault::Busy);
-    }
-
-    let mut live_subject_checks: Vec<(String, SubjectThreadFreshness, bool)> = Vec::new();
-    if let ReadMode::Connected { env, .. } = &ctx.mode {
-        for row in &vm.rows {
-            if let Some((freshness, from_archive)) = live_subject_checked.get(&row.thread_id) {
-                live_subject_checks.push((row.thread_id.clone(), freshness.clone(), *from_archive));
-            }
+        let final_switch_gen = companion
+            .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+            .await?;
+        if final_switch_gen != ctx.switch_gen || companion.switch_generation() != ctx.switch_gen {
+            return Err(Fault::Busy);
         }
-        let rows_still_valid = companion.listing(|listing| {
-            if !listing.live() || listing.as_of_ms().is_none() || listing.environment() != env {
-                return Err(());
+
+        // --- ZERO `.await` points on the `Ok(vm)` publication path below ---
+
+        // 3. Synchronous deadline, authority, opaque in-memory source freshness,
+        //    shelf revision, listing rows, projects, and saved-pair conflict
+        //    validation under `listing` -> `index.cached`, bracketed by `shelf_rev`
+        //    and released BEFORE leaf lock. Source freshness is evaluated strictly
+        //    OUTSIDE listing and leaf locks.
+        if tokio::time::Instant::now() >= ctx.deadline {
+            return Err(Fault::AboutTimeout);
+        }
+        recheck_call_valid(companion, ctx)?;
+        match reply.source_freshness.as_ref().map(|source| source.look()) {
+            None | Some(SourceLook::Fresh) => {}
+            Some(SourceLook::Changed) => return Err(Fault::Busy),
+            Some(SourceLook::Held) => {
+                let wait = held_waits.next().ok_or(Fault::Busy)?;
+                tokio::time::sleep(*wait).await;
+                continue;
             }
-            for row in &vm.rows {
-                if row.live.is_some() {
-                    let Some((expected_freshness, expected_project, expected_from_archive)) =
-                        live_checked.get(&row.thread_id)
-                    else {
-                        return Ok(false);
-                    };
-                    let still_same = companion
-                        .index()
-                        .lookup_local_state(listing, &row.thread_id)
-                        .is_some_and(|(rec, project, from_archive)| {
-                            from_archive == *expected_from_archive
-                                && project == *expected_project
-                                && SubjectThreadFreshness::from_record(&rec, from_archive)
-                                    == *expected_freshness
-                        });
-                    if !still_same {
-                        return Ok(false);
-                    }
-                }
-            }
-            // Validate saved-pair conflict decisions for EVERY local-env saved
-            // candidate (including previously saved-only rows with no local
-            // listing row at capture time).
-            for (tid, expected_local) in &local_saved_checked {
-                let current = companion.index().lookup_local_state(listing, tid).map(
-                    |(rec, project, from_archive)| {
-                        (
-                            SubjectThreadFreshness::from_record(&rec, from_archive),
-                            project,
-                            from_archive,
-                        )
-                    },
-                );
-                if current != *expected_local {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        });
-        match rows_still_valid {
-            Err(()) => {
-                let reason = companion
-                    .neighbours()
-                    .fenced_reason()
-                    .or_else(|| companion.index().reason())
-                    .unwrap_or(CompanionReason::NotConnected);
-                return Err(Fault::Unavailable(reason));
-            }
-            Ok(false) => return Err(Fault::Busy),
-            Ok(true) => {}
         }
         if companion.notices().revision() != shelf_rev {
             return Err(Fault::Busy);
         }
-    }
 
-    // 4. Strict leaf-lock check LAST (never acquires `listing` or `index`,
-    //    never awaits, never calls SQLite `switched_on()`): verifies
-    //    `conn_gen`, `refusal_seq`, `drives_gen`, `binding_rev`,
-    //    `drives_revision`, `switch_gen`, `subject_mutation_gen`, and live
-    //    subject membership.
-    let connected_check = match (&ctx.mode, subject_mutation_gen) {
-        (
-            ReadMode::Connected {
-                env, refusal_seq, ..
-            },
-            Some(mut_gen),
-        ) => Some(AboutLeafConnectedCheck {
-            target: &ctx.target,
-            env,
-            refusal_seq: *refusal_seq,
-            subject_mutation_gen: mut_gen,
-            live_subject_checks: &live_subject_checks,
-        }),
-        _ => None,
-    };
-    let leaf_res = companion.neighbours().verify_about_leaf(
-        companion,
-        ctx.switch_gen,
-        ctx.mode.conn_gen(),
-        ctx.drives_gen_before,
-        ctx.binding_rev_before,
-        ctx.drives_revision_before,
-        connected_check,
-    );
-    if let Err(fault) = leaf_res {
-        if fault == Fault::Busy && companion.switch_generation() != ctx.switch_gen {
+        let mut live_subject_checks: Vec<(String, SubjectThreadFreshness, bool)> = Vec::new();
+        if let ReadMode::Connected { env, .. } = &ctx.mode {
+            for row in &vm.rows {
+                if let Some((freshness, from_archive)) = live_subject_checked.get(&row.thread_id) {
+                    live_subject_checks.push((
+                        row.thread_id.clone(),
+                        freshness.clone(),
+                        *from_archive,
+                    ));
+                }
+            }
+            let rows_still_valid = companion.listing(|listing| {
+                if !listing.live() || listing.as_of_ms().is_none() || listing.environment() != env {
+                    return Err(());
+                }
+                for row in &vm.rows {
+                    if row.live.is_some() {
+                        let Some((expected_freshness, expected_project, expected_from_archive)) =
+                            live_checked.get(&row.thread_id)
+                        else {
+                            return Ok(false);
+                        };
+                        let still_same = companion
+                            .index()
+                            .lookup_local_state(listing, &row.thread_id)
+                            .is_some_and(|(rec, project, from_archive)| {
+                                from_archive == *expected_from_archive
+                                    && project == *expected_project
+                                    && SubjectThreadFreshness::from_record(&rec, from_archive)
+                                        == *expected_freshness
+                            });
+                        if !still_same {
+                            return Ok(false);
+                        }
+                    }
+                }
+                // Validate saved-pair conflict decisions for EVERY local-env saved
+                // candidate (including previously saved-only rows with no local
+                // listing row at capture time).
+                for (tid, expected_local) in &local_saved_checked {
+                    let current = companion.index().lookup_local_state(listing, tid).map(
+                        |(rec, project, from_archive)| {
+                            (
+                                SubjectThreadFreshness::from_record(&rec, from_archive),
+                                project,
+                                from_archive,
+                            )
+                        },
+                    );
+                    if current != *expected_local {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            });
+            match rows_still_valid {
+                Err(()) => {
+                    let reason = companion
+                        .neighbours()
+                        .fenced_reason()
+                        .or_else(|| companion.index().reason())
+                        .unwrap_or(CompanionReason::NotConnected);
+                    return Err(Fault::Unavailable(reason));
+                }
+                Ok(false) => return Err(Fault::Busy),
+                Ok(true) => {}
+            }
+            if companion.notices().revision() != shelf_rev {
+                return Err(Fault::Busy);
+            }
+        }
+
+        // 4. Strict leaf-lock check LAST (never acquires `listing` or `index`,
+        //    never awaits, never calls SQLite `switched_on()`): verifies
+        //    `conn_gen`, `refusal_seq`, `drives_gen`, `binding_rev`,
+        //    `drives_revision`, `switch_gen`, `subject_mutation_gen`, and live
+        //    subject membership.
+        let connected_check = match (&ctx.mode, subject_mutation_gen) {
+            (
+                ReadMode::Connected {
+                    env, refusal_seq, ..
+                },
+                Some(mut_gen),
+            ) => Some(AboutLeafConnectedCheck {
+                target: &ctx.target,
+                env,
+                refusal_seq: *refusal_seq,
+                subject_mutation_gen: mut_gen,
+                live_subject_checks: &live_subject_checks,
+            }),
+            _ => None,
+        };
+        let leaf_res = companion.neighbours().verify_about_leaf(
+            companion,
+            ctx.switch_gen,
+            ctx.mode.conn_gen(),
+            ctx.drives_gen_before,
+            ctx.binding_rev_before,
+            ctx.drives_revision_before,
+            connected_check,
+        );
+        if let Err(fault) = leaf_res {
+            if fault == Fault::Busy && companion.switch_generation() != ctx.switch_gen {
+                let _ = companion
+                    .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+                    .await?;
+            }
+            return Err(fault);
+        }
+
+        // 5. Final synchronous post-leaf switch generation, connection, shelf
+        //    revision, opaque in-memory source freshness (strictly OUTSIDE listing
+        //    and leaf locks), and deadline guards immediately before returning `Ok(vm)`.
+        if companion.switch_generation() != ctx.switch_gen {
             let _ = companion
                 .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
                 .await?;
-        }
-        return Err(fault);
-    }
-
-    // 5. Final synchronous post-leaf switch generation, connection, shelf
-    //    revision, opaque in-memory source freshness (strictly OUTSIDE listing
-    //    and leaf locks), and deadline guards immediately before returning `Ok(vm)`.
-    if companion.switch_generation() != ctx.switch_gen {
-        let _ = companion
-            .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
-            .await?;
-        return Err(Fault::Busy);
-    }
-    if matches!(ctx.mode, ReadMode::Connected { .. })
-        && *companion.notices().connection().borrow() == Connection::Disconnected
-    {
-        return Err(Fault::Unavailable(CompanionReason::NotConnected));
-    }
-    if companion.notices().revision() != shelf_rev {
-        return Err(Fault::Busy);
-    }
-    if let Some(freshness) = &reply.source_freshness {
-        if !freshness.is_still_fresh() {
             return Err(Fault::Busy);
         }
-    }
-    if tokio::time::Instant::now() >= ctx.deadline {
-        return Err(Fault::AboutTimeout);
-    }
+        if matches!(ctx.mode, ReadMode::Connected { .. })
+            && *companion.notices().connection().borrow() == Connection::Disconnected
+        {
+            return Err(Fault::Unavailable(CompanionReason::NotConnected));
+        }
+        if companion.notices().revision() != shelf_rev {
+            return Err(Fault::Busy);
+        }
+        match reply.source_freshness.as_ref().map(|source| source.look()) {
+            None | Some(SourceLook::Fresh) => {}
+            Some(SourceLook::Changed) => return Err(Fault::Busy),
+            Some(SourceLook::Held) => {
+                let wait = held_waits.next().ok_or(Fault::Busy)?;
+                tokio::time::sleep(*wait).await;
+                continue;
+            }
+        }
+        if tokio::time::Instant::now() >= ctx.deadline {
+            return Err(Fault::AboutTimeout);
+        }
 
-    Ok(vm)
+        return Ok(vm);
+    }
 }
 
 /// Deduplicate saved candidates by `(drive_id, saved_node_id)` and coalesce
@@ -1847,8 +1866,9 @@ mod tests {
     };
     use keeper_ports::companion::{
         AboutDriveCandidate, AboutDriveError, AboutDriveRelation, AboutDriveReply,
-        AboutDriveTarget, AboutSavedSelf, AboutSubjectLink, DriveError, DriveFacts, Drives,
-        NeighbourFacts, Pending, ProjectRecord, SessionFile, Snapshot, ThreadRecord,
+        AboutDriveTarget, AboutSavedSelf, AboutSourceFreshness, AboutSubjectLink, DriveError,
+        DriveFacts, Drives, NeighbourFacts, Pending, ProjectRecord, SessionFile, Snapshot,
+        SourceLook, ThreadRecord,
     };
     use keeper_testkit::companion::{
         FakeClock, FakeCompanionServer, FakeSwitch, MemoryHistory, Script, ENVIRONMENT,
@@ -2062,6 +2082,75 @@ mod tests {
         assert_eq!(vm.rows[0].relation, AboutRelation::About);
         assert_eq!(vm.rows[0].saved_node_id.as_deref(), Some("saved-1"));
         assert!(vm.rows[0].live.is_none());
+    }
+
+    /// A source that tells what a test says at each look, and then the last of
+    /// it again.
+    struct ScriptedSource {
+        looks: &'static [SourceLook],
+        looked: AtomicUsize,
+    }
+
+    impl AboutSourceFreshness for ScriptedSource {
+        fn look(&self) -> SourceLook {
+            let at = self.looked.fetch_add(1, Ordering::SeqCst);
+            self.looks[at.min(self.looks.len() - 1)]
+        }
+    }
+
+    /// Somebody who reads the source at the moment of the last checks changes
+    /// nothing: they are made again once it is let go. A source that changed
+    /// meanwhile, or is held on, refuses, and promptly.
+    #[tokio::test(start_paused = true)]
+    async fn a_source_held_for_a_moment_is_looked_at_again() {
+        use SourceLook::{Changed, Fresh, Held};
+
+        for (looks, answered) in [
+            (&[Fresh][..], true),
+            (&[Held, Fresh], true),
+            (&[Fresh, Held, Fresh], true),
+            (&[Held, Held, Held, Held, Held, Fresh], true),
+            (&[Changed], false),
+            (&[Held, Changed], false),
+            (&[Fresh, Held, Changed], false),
+            (&[Fresh, Changed], false),
+            (&[Held], false),
+        ] {
+            let bench = Bench::redacting(Script::default(), Arc::new(Planted(Vec::new())));
+            bench.clock.set(100_000);
+            bench.drives.set_neighbours_stamp("stamp-held");
+            bench.drives.set_about_node(
+                target(),
+                Ok(AboutDriveReply {
+                    candidates: vec![saved_cand(
+                        "saved-1",
+                        "drive-a",
+                        ENVIRONMENT,
+                        "org/repo",
+                        "t-saved",
+                        "Saved title",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    )],
+                    target_saved: None,
+                    stamp: "stamp-held".to_owned(),
+                    partial: false,
+                    source_freshness: Some(Arc::new(ScriptedSource {
+                        looks,
+                        looked: AtomicUsize::new(0),
+                    })),
+                }),
+            );
+            let from = tokio::time::Instant::now();
+            let answer = about_node(&bench.companion, valid_input()).await;
+            if answered {
+                assert_eq!(answer.expect("answered").rows.len(), 1, "{looks:?}");
+            } else {
+                assert_eq!(answer, Err(Fault::Busy), "{looks:?}");
+            }
+            let waits: Duration = SourceLook::HELD_WAITS.iter().sum();
+            assert!(from.elapsed() <= waits * 2, "{looks:?}");
+        }
     }
 
     #[tokio::test]

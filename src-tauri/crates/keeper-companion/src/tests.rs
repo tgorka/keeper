@@ -2334,3 +2334,32 @@ async fn companion_window_uses_single_window_open_call() {
     );
     drop(hold);
 }
+
+/// Whoever comes as one read of the switch ends begins the next one or joins
+/// it: with no read to join, the place for one is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_the_switch_ends_with_its_place_free() {
+    let bench = Bench::new(Script::connected());
+    let companion = Arc::clone(&bench.companion);
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = std::thread::spawn({
+        let (companion, over) = (Arc::clone(&companion), Arc::clone(&over));
+        move || {
+            let mut taken = 0_u32;
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                let slot = &companion.switch_probe;
+                let reading = crate::lock(&slot.state);
+                if reading.is_none() && slot.permit.available_permits() == 0 {
+                    taken += 1;
+                }
+            }
+            taken
+        }
+    });
+    for _ in 0..2_000 {
+        let read = companion.probe_switch_once(None, crate::Fault::Busy).await;
+        assert!(matches!(read, Ok((true, _, _))));
+    }
+    over.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(watching.join().expect("joined"), 0);
+}

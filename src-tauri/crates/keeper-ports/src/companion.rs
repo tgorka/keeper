@@ -30,7 +30,7 @@ pub use history::{
     AboutSavedSelf, AboutSourceFreshness, Consent, ConsentScope, DriveError, DriveFacts, Drives,
     History, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
     NeighbourNoteTarget, Reader, ResolvedNeighbourKind, ResolvedNeighbourNode,
-    ResolvedNeighbourSubject, SessionFile, StoreError, Written,
+    ResolvedNeighbourSubject, SessionFile, SourceLook, StoreError, Written,
 };
 pub use lent::{Clock, Redacted, Redactor, SecretError, Secrets, Switch};
 

@@ -175,25 +175,32 @@ impl Default for SwitchProbeSlot {
 }
 
 impl SwitchProbeSlot {
-    fn clear_flight(&self, flight: &Arc<SwitchProbeFlight>) {
+    /// `flight` ends, and its permit is free with it: whoever finds no flight
+    /// to join takes the permit, never waits behind another who just did.
+    fn end_flight(
+        &self,
+        flight: &Arc<SwitchProbeFlight>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
         let mut state = lock(&self.state);
         if state.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flight)) {
             *state = None;
         }
+        drop(permit);
     }
 }
 
 struct SwitchProbeWorkerGuard {
     slot: Arc<SwitchProbeSlot>,
     flight: Arc<SwitchProbeFlight>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     published: bool,
 }
 
 impl Drop for SwitchProbeWorkerGuard {
     fn drop(&mut self) {
         if !self.published {
-            self.slot.clear_flight(&self.flight);
+            self.slot.end_flight(&self.flight, self.permit.take());
             let _ = self.flight.done.send_replace(Some(Err(())));
         }
     }
@@ -293,7 +300,7 @@ impl Companion {
             let mut guard = SwitchProbeWorkerGuard {
                 slot,
                 flight,
-                _permit: permit,
+                permit: Some(permit),
                 published: false,
             };
             let on = switch.on();
@@ -301,7 +308,8 @@ impl Companion {
                 switch_gen.fetch_add(1, Ordering::SeqCst);
             }
             let gen_after = (switch_gen.load(Ordering::SeqCst), switch.generation());
-            guard.slot.clear_flight(&guard.flight);
+            let permit = guard.permit.take();
+            guard.slot.end_flight(&guard.flight, permit);
             let _ = guard.flight.done.send_replace(Some(Ok((on, gen_after))));
             guard.published = true;
             drop(guard);

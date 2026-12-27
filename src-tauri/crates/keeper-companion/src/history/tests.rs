@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use super::file::{temp_name, Hooks};
 use super::render::PART_MAX;
 use super::{local, save, PAUSE};
-use crate::bench::{settle, Bench, Planted};
+use crate::bench::{at_rest, settle, Bench, Planted};
 use crate::{Companion, Fault, Notice, Subscriber};
 
 const DRIVE: &str = "files:https://hq.example/work/files";
@@ -342,14 +342,14 @@ async fn a_run_that_ends_is_written_five_seconds_later() {
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
     drive.bench.fake.called("archived", 1).await;
-    settle().await;
+    at_rest().await;
     drive.list(drive.companion(), std::slice::from_ref(&t1));
 
     let from = tokio::time::Instant::now();
     drive.companion().notices().say(ended(&t1));
-    settle().await;
+    at_rest().await;
     tokio::time::advance(PAUSE - Duration::from_millis(100)).await;
-    settle().await;
+    at_rest().await;
     assert!(drive.conversations().is_empty(), "not before 5 s");
     heard(&mut notices, saved(&t1.id)).await;
     assert!(from.elapsed() >= PAUSE && from.elapsed() < Duration::from_secs(60));
@@ -394,7 +394,7 @@ async fn one_conversation_stays_one_file() {
     drive.say(&t1.id, &turn(2));
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
 
     drive.companion().notices().say(ended(&t1));
     heard(&mut notices, saved(&t1.id)).await;
@@ -435,10 +435,10 @@ async fn one_conversation_stays_one_file() {
     let again = drive.bench.restarted();
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     tokio::time::sleep(Duration::from_secs(30)).await;
-    settle().await;
+    at_rest().await;
     again.stop(running).await;
     assert_eq!(drive.read(&first[0]), text);
     assert_eq!(drive.conversations(), first);
@@ -479,7 +479,7 @@ async fn what_ended_while_off_is_written_oldest_first() {
     drive.list(&again, &[a.clone(), b.clone(), c.clone()]);
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     let first = heard(&mut notices, |n| matches!(n, Notice::Saved { .. })).await;
     let second = heard(&mut notices, |n| matches!(n, Notice::Saved { .. })).await;
@@ -495,7 +495,7 @@ async fn what_ended_while_off_is_written_oldest_first() {
         )
     );
     tokio::time::sleep(Duration::from_secs(30)).await;
-    settle().await;
+    at_rest().await;
     again.stop(running).await;
     let files = drive.conversations();
     assert_eq!(files.len(), 3);
@@ -688,7 +688,7 @@ async fn an_earlier_file_name_is_kept_after_a_restart() {
     drive.list(&again, std::slice::from_ref(&t1));
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     heard(&mut notices, saved(&t1.id)).await;
     again.stop(running).await;
@@ -999,7 +999,7 @@ async fn drives_not_open_yet_stop_nothing() {
     let mut notices = drive.companion().notices().subscribe();
     drive.companion().notices().say(ended(&t1));
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     let read = || crate::status::status(drive.companion());
     let status = read().await;
     assert_eq!(
@@ -1045,10 +1045,10 @@ async fn only_what_was_chosen_is_kept() {
     drive.list(drive.companion(), std::slice::from_ref(&t1));
     drive.say(&t1.id, &turn(2));
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     ran(&drive, &t1);
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     assert!(drive.conversations().is_empty());
     assert_eq!(
         drive.save(drive.companion(), &t1.id).await,
@@ -1064,7 +1064,7 @@ async fn only_what_was_chosen_is_kept() {
         drive.say(&t1.id, &turn(2));
         let mut notices = drive.companion().notices().subscribe();
         let running = drive.companion().start();
-        settle().await;
+        at_rest().await;
         ran(&drive, &t1);
         heard(&mut notices, saved(&t1.id)).await;
         assert_eq!(drive.conversations().len(), 1, "{scope:?}");
@@ -1090,10 +1090,10 @@ async fn only_what_was_chosen_is_kept() {
     drive.list(drive.companion(), std::slice::from_ref(&t1));
     drive.say(&t1.id, &turn(2));
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     ran(&drive, &t1);
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     drive.companion().stop(running).await;
     assert!(drive.conversations().is_empty());
     // The run's stop forgot what it read and what stopped it; a save says it
@@ -1112,10 +1112,10 @@ async fn only_what_was_chosen_is_kept() {
     drive.list(drive.companion(), std::slice::from_ref(&t1));
     drive.say(&t1.id, &turn(2));
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     ran(&drive, &t1);
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     assert!(drive.conversations().is_empty());
     drive
         .save(drive.companion(), &t1.id)
@@ -1367,7 +1367,7 @@ async fn what_was_archived_while_off_is_written() {
     let again = drive.bench.restarted();
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     heard(&mut notices, saved(&t1.id)).await;
     again.stop(running).await;
@@ -1398,7 +1398,7 @@ async fn a_catch_up_reads_nothing_it_already_saw() {
     let mut notices = drive.companion().notices().subscribe();
     let before = drive.bench.fake.calls();
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     for _ in 0..3 {
         drive.companion().notices().say(Notice::Listed);
         tokio::time::sleep(PAUSE * 2).await;
@@ -1546,7 +1546,7 @@ async fn a_change_of_drives_writes_what_was_refused() {
     drive.say(&t1.id, &turn(2));
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     drive.companion().notices().say(ended(&t1));
     heard(&mut notices, |n| *n == Notice::HistoryChanged).await;
     assert!(drive.conversations().is_empty());
@@ -1677,7 +1677,7 @@ fn with_another(drive: &Drive) -> TempDir {
 async fn ran(drive: &Drive, thread: &ThreadRecord) {
     drive.companion().notices().say(ended(thread));
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
 }
 
 /// E01-REQ-23: a yes is for its own drive and readers, from then on: what was
@@ -1723,7 +1723,7 @@ async fn a_new_yes_covers_no_older_conversation() {
             .expect("chosen");
         drive.say(&t1.id, &turn(4));
         let running = drive.companion().start();
-        settle().await;
+        at_rest().await;
         ran(&drive, &t1).await;
         let there = || {
             let mut count = 0;
@@ -1976,7 +1976,7 @@ async fn what_left_the_list_while_off_is_written() {
     });
     let running = drive.companion().start();
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     let files = drive.conversations();
     assert_eq!(files.len(), 2, "{files:?}");
     for (id8, state) in [("arch-aaa", "archived"), (&id[..8], "settled")] {
@@ -2133,12 +2133,12 @@ async fn a_deleted_file_is_written_again_only_when_asked() {
     t1.updated_at_ms += 1;
     drive.list(&again, std::slice::from_ref(&t1));
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     tokio::time::sleep(PAUSE * 3).await;
     again.notices().say(Notice::Settled(Box::new(t1.clone())));
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     assert!(
         drive.conversations().is_empty(),
         "{:?}",
@@ -2234,7 +2234,7 @@ async fn what_the_person_calls_things_is_in_no_log() {
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
     drive.bench.fake.called("transcript", 1).await;
-    settle().await;
+    at_rest().await;
     drive.companion().notices().say(ended(&t1));
     heard(&mut notices, saved(&t1.id)).await;
     drive.companion().stop(running).await;
@@ -2360,14 +2360,14 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
 
     let running = drive.companion().start();
     drive.bench.fake.called("snapshot", 1).await;
-    settle().await;
+    at_rest().await;
     drive.companion().notices().say(ended(&unkept));
     drive
         .companion()
         .notices()
         .say(Notice::Settled(Box::new(unkept.clone())));
     tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
-    settle().await;
+    at_rest().await;
 
     // 1. Nothing reached the drive, the history store, or any log.
     assert!(drive.conversations().is_empty(), "no conversation file");
@@ -2432,7 +2432,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
             .await
         })
     };
-    settle().await;
+    at_rest().await;
     crate::history::keep(
         drive.companion(),
         keeper_companion_api::KeepInput {
@@ -2479,7 +2479,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
             .await
         })
     };
-    settle().await;
+    at_rest().await;
     let status = crate::history::keep(
         drive.companion(),
         keeper_companion_api::KeepInput {
@@ -2518,7 +2518,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
     drive.say(later_id, &turn(2));
     drive.companion().notices().say(ended(&later));
     tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
-    settle().await;
+    at_rest().await;
     assert_eq!(
         drive.conversations().len(),
         1,

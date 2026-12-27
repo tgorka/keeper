@@ -1774,7 +1774,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     assert_eq!(unbound.files, [None]);
     assert_eq!(unbound.notes, [None]);
 
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -2081,7 +2081,8 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     );
     assert!(overlap_reply.files[1].is_some());
 
-    // Replica row mutation bumps `ReplicaState.rows` -> changes `neighbours_stamp`.
+    // Replica row mutation changes `neighbours_stamp`, from its answer on and
+    // after `ReplicaState.rows` told of it.
     let source = &hq.sources()[0];
     let rows_before = source.replica.state().rows;
     let stamp_before_row = drives
@@ -2111,6 +2112,13 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
             base_version: None,
         }])
         .expect("mutate");
+    let stamp_after_row = drives.neighbours_stamp(&not_cancelled);
+    assert!(
+        stamp_after_row
+            .as_ref()
+            .is_some_and(|stamp| *stamp != stamp_before_row),
+        "an answered write changes the stamp at once"
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         while source.replica.state().rows == rows_before {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2118,10 +2126,10 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     })
     .await
     .expect("replica rows counter advanced");
-    assert_ne!(
-        drives.neighbours_stamp(&not_cancelled).as_deref(),
-        Some(stamp_before_row.as_str()),
-        "replica row change invalidates neighbours_stamp"
+    assert_eq!(
+        drives.neighbours_stamp(&not_cancelled),
+        stamp_after_row,
+        "its publication changes nothing more"
     );
 }
 
@@ -3132,7 +3140,7 @@ async fn neighbours_closed_wal_store_creates_zero_sidecars_and_fails_closed() {
     use keeper_files::read_only::verified_drives;
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let (server, state_dir) = hq.files_state("work").expect("files_state");
     let layout = keeper_files::Layout::under(&state_dir);
     std::fs::create_dir_all(&state_dir).expect("state_dir");
@@ -4976,11 +4984,13 @@ esac
     };
 
     // `holding_linked` runs a live `SyncularReplica` against unreachable
-    // `TEST_SERVER`: its periodic offline backoff round emits an empty status
-    // batch (`tables: []`) that bumps `replica.state().rows`, legitimately
-    // returning `neighbours_busy` if that tick collides with the WS round-trip.
-    // Retry ONLY when `replica.state().rows` actually advanced during the call,
-    // and assert exact per-attempt wire subscription deltas.
+    // `TEST_SERVER`: its periodic offline backoff round writes its status and
+    // so advances `source_write_gen`, legitimately returning `neighbours_busy`
+    // if it falls into the WS round-trip. `replica.state().rows` tells of it
+    // only once the round is over. Retry ONLY when the source was written
+    // during the call, once that round is over, and assert exact per-attempt wire subscription deltas.
+    let was_written =
+        |gen_before: u64, gen_after: u64| gen_after != gen_before || (gen_before & 1) != 0;
     let work_replica = hq.replica("work").expect("work replica");
     let call_neighbours = |label: &'static str| {
         let dispatcher = &dispatcher;
@@ -4990,7 +5000,7 @@ esac
         let work_replica = Arc::clone(&work_replica);
         async move {
             for attempt in 0..3 {
-                let rows_before = work_replica.state().rows;
+                let gen_before = work_replica.source_write_gen();
                 let calls_before = t3_state.subscribe_thread_calls.load(Ordering::SeqCst);
                 match dispatcher
                     .call(keeper_companion_api::NEIGHBOURS, input.clone())
@@ -5012,11 +5022,12 @@ esac
                             calls_delta <= 1,
                             "{label}: a busy attempt must issue at most one subscribeThread read"
                         );
-                        let rows_after = work_replica.state().rows;
+                        let gen_after = work_replica.source_write_gen();
                         assert!(
-                            rows_after > rows_before,
-                            "{label}: unexpected neighbours_busy without a replica status tick (rows stayed {rows_before})"
+                            was_written(gen_before, gen_after),
+                            "{label}: unexpected neighbours_busy while nothing wrote the source (generation {gen_before})"
                         );
+                        round_over(&work_replica).await;
                         clock.advance(35_000);
                     }
                     Err(err) => panic!("{label}: {err:?}"),
@@ -5033,21 +5044,22 @@ esac
             "nodeId": ABOUT_TARGET_NODE,
         })
     };
-    let last_about_rows =
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(work_replica.state().rows));
+    let last_about_gen = Arc::new(std::sync::atomic::AtomicU64::new(
+        work_replica.source_write_gen(),
+    ));
     let call_about_node = |label: &'static str| {
         let dispatcher = &dispatcher;
         let clock = clock.clone();
         let input = about_input();
         let t3_state = Arc::clone(&t3_state);
         let work_replica = Arc::clone(&work_replica);
-        let last_about_rows = Arc::clone(&last_about_rows);
+        let last_about_gen = Arc::clone(&last_about_gen);
         async move {
             for attempt in 0..4 {
-                let rows_before = work_replica.state().rows;
-                let prev_rows = last_about_rows.load(Ordering::SeqCst);
-                if rows_before > prev_rows {
-                    // `holding_linked`'s offline backoff ticked `rows`; advance
+                let gen_before = work_replica.source_write_gen();
+                let prev_gen = last_about_gen.load(Ordering::SeqCst);
+                if gen_before != prev_gen {
+                    // `holding_linked`'s offline backoff wrote the source; advance
                     // the deterministic clock past the 5 s `t3_about` rebuild
                     // cooldown so saved controls are not transiently partial.
                     clock.advance(5_100);
@@ -5069,9 +5081,12 @@ esac
                             http_before,
                             "{label}: companion.about_node must make ZERO HTTP transcript calls"
                         );
-                        let rows_after = work_replica.state().rows;
-                        last_about_rows.store(rows_after, Ordering::SeqCst);
-                        if reply["partial"] == true && rows_after > rows_before && attempt < 3 {
+                        let gen_after = work_replica.source_write_gen();
+                        last_about_gen.store(gen_after, Ordering::SeqCst);
+                        if reply["partial"] == true
+                            && was_written(gen_before, gen_after)
+                            && attempt < 3
+                        {
                             clock.advance(5_100);
                             continue;
                         }
@@ -5083,12 +5098,13 @@ esac
                             sub_before,
                             "{label}: busy about_node must make ZERO subscribeThread calls"
                         );
-                        let rows_after = work_replica.state().rows;
+                        let gen_after = work_replica.source_write_gen();
                         assert!(
-                            rows_after > rows_before,
-                            "{label}: unexpected neighbours_busy without replica status tick (rows stayed {rows_before})"
+                            was_written(gen_before, gen_after),
+                            "{label}: unexpected neighbours_busy while nothing wrote the source (generation {gen_before})"
                         );
-                        last_about_rows.store(rows_after, Ordering::SeqCst);
+                        round_over(&work_replica).await;
+                        last_about_gen.store(gen_after, Ordering::SeqCst);
                         clock.advance(5_100);
                     }
                     Err(err) => panic!("{label}: {err:?}"),
@@ -8093,20 +8109,6 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
         }
     }
 
-    struct QuietSyncularOpener;
-    impl keeper_ports::Opener for QuietSyncularOpener {
-        fn open(
-            &self,
-            spec: keeper_ports::ReplicaSpec,
-        ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
-            keeper_replica::SyncularOpener.open(keeper_ports::ReplicaSpec { link: None, ..spec })
-        }
-
-        fn remove(&self, replica: &Path) -> std::io::Result<()> {
-            keeper_replica::SyncularOpener.remove(replica)
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     // Real SQLite Syncular replica with transport disabled (`link: None`) so
     // background unreachable-endpoint retries cannot advance `replica.state().rows`
@@ -8117,7 +8119,7 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
         "work",
         seed_work_neighbours,
         crate::test_support::Discovers::of("work"),
-        Arc::new(QuietSyncularOpener),
+        Arc::new(NoRoundsOpener),
         Arc::new(keeper_hq_client::signin::NoAccount),
     )
     .await;
@@ -8503,6 +8505,60 @@ fn seed_saved_chat_node(
     seed_kg_file_ref(conn, domain, entry_id, node_id, "Resource");
 }
 
+/// Opens the real replica without its network: a server that does not answer
+/// has every retried round write its status, and each such write refuses a
+/// lookup it falls into. A test about anything else needs a source that is
+/// written only by the test.
+struct NoRoundsOpener;
+
+impl keeper_ports::Opener for NoRoundsOpener {
+    fn open(
+        &self,
+        spec: keeper_ports::ReplicaSpec,
+    ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
+        keeper_replica::SyncularOpener.open(keeper_ports::ReplicaSpec { link: None, ..spec })
+    }
+
+    fn remove(&self, replica: &Path) -> std::io::Result<()> {
+        keeper_replica::SyncularOpener.remove(replica)
+    }
+}
+
+/// Wait until the round `replica` is in, if any, is over: its owner answers
+/// nobody within one.
+async fn round_over(replica: &Arc<dyn keeper_ports::Replica>) {
+    let replica = Arc::clone(replica);
+    tokio::task::spawn_blocking(move || replica.blob_cache_bytes())
+        .await
+        .expect("joined")
+        .expect("the owner answers");
+}
+
+/// Wait until `replica` did all it was asked before this: one more round, which
+/// the server counts in `rounds`, was begun after it and is over.
+async fn rounds_settled(
+    replica: &Arc<dyn keeper_ports::Replica>,
+    rounds: &std::sync::atomic::AtomicUsize,
+) {
+    let seen = rounds.load(Ordering::SeqCst);
+    replica.sync_now();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while rounds.load(Ordering::SeqCst) == seen {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the round asked for began");
+    round_over(replica).await;
+}
+
+/// An `Hq` holding `domain` as [`crate::test_support::holding_linked`], its
+/// replica written only by the test ([`NoRoundsOpener`]).
+async fn holding_without_rounds(dir: &Path, domain: &str, seed: impl FnOnce(&Path)) -> Arc<Hq> {
+    let server = crate::test_support::TEST_SERVER;
+    holding_opened_linked_at(server, dir, domain, seed, Arc::new(NoRoundsOpener)).await
+}
+
 /// Real SQLite Syncular replica opener with network transport disabled so
 /// background offline-backoff retries cannot tick `replica.state().rows`
 /// during deterministic stamp / cache-reuse / cooldown assertions.
@@ -8540,13 +8596,24 @@ async fn holding_quiet_linked_at(
     domain: &str,
     seed: impl FnOnce(&Path),
 ) -> Arc<Hq> {
+    holding_opened_linked_at(server, dir, domain, seed, Arc::new(QuietAboutOpener)).await
+}
+
+/// [`holding_quiet_linked_at`], its replicas opened by `opener`.
+async fn holding_opened_linked_at(
+    server: &str,
+    dir: &Path,
+    domain: &str,
+    seed: impl FnOnce(&Path),
+    opener: Arc<dyn keeper_ports::Opener>,
+) -> Arc<Hq> {
     let hq = crate::test_support::holding_opened(
         (server, "keeper-test"),
         dir,
         domain,
         seed,
         crate::test_support::Discovers::of(domain),
-        Arc::new(QuietAboutOpener),
+        opener,
         Arc::new(keeper_hq_client::signin::NoAccount),
     )
     .await;
@@ -8570,6 +8637,441 @@ async fn holding_quiet_linked_at(
 
 async fn holding_quiet_linked(dir: &Path, domain: &str, seed: impl FnOnce(&Path)) -> Arc<Hq> {
     holding_quiet_linked_at(crate::test_support::TEST_SERVER, dir, domain, seed).await
+}
+
+/// A real replica behind a relay that counts the bytes it answers and, where a
+/// test asks, keeps back what the replica publishes ([`LateState`]).
+struct RelayReplica {
+    inner: Arc<dyn keeper_ports::Replica>,
+    bytes: Arc<std::sync::atomic::AtomicUsize>,
+    late: LateState,
+}
+
+impl keeper_ports::Replica for RelayReplica {
+    fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, keeper_ports::ReplicaError> {
+        self.inner.mutate(ops)
+    }
+    fn query(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError> {
+        let rows = self.inner.query(sql, params)?;
+        let encoded = serde_json::to_vec(&rows).unwrap().len();
+        self.bytes.fetch_add(encoded, Ordering::SeqCst);
+        Ok(rows)
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
+        self.inner.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), keeper_ports::ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+    fn set_window(
+        &self,
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<(), keeper_ports::ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+    fn window_state(
+        &self,
+        base: &keeper_ports::WindowBase,
+    ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
+        self.inner.window_state(base)
+    }
+    fn set_presence(
+        &self,
+        scope_key: &str,
+        doc: Option<serde_json::Value>,
+    ) -> Result<(), keeper_ports::ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+    fn presence(
+        &self,
+        scope_key: &str,
+    ) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<keeper_ports::BlobBody>,
+        ops: Vec<keeper_ports::RowOp>,
+    ) -> Result<String, keeper_ports::ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+    fn delivery(
+        &self,
+        commit_id: &str,
+    ) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+    fn refused_commits(
+        &self,
+        table: &str,
+    ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+    fn granted(
+        &self,
+        table: &str,
+        variable: &str,
+    ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+    fn revoked_units(
+        &self,
+        base: &keeper_ports::WindowBase,
+    ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+    fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<keeper_ports::RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, keeper_ports::ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: serde_json::Value,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError> {
+        self.inner.remote_query(operation_id, params)
+    }
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: serde_json::Value,
+    ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+    fn source_write_gen(&self) -> u64 {
+        self.inner.source_write_gen()
+    }
+    fn state(&self) -> keeper_ports::ReplicaState {
+        self.late.held().unwrap_or_else(|| self.inner.state())
+    }
+    fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+        self.inner.watch()
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+/// What a replica published, kept back from its readers while a test holds it.
+/// The owner answers a write first and publishes the new `rows` after it, a
+/// whole round later when it syncs, so a reader may meet any order of the two.
+#[derive(Clone, Default)]
+struct LateState(Arc<std::sync::Mutex<Option<keeper_ports::ReplicaState>>>);
+
+impl LateState {
+    fn held(&self) -> Option<keeper_ports::ReplicaState> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Write `ops`, answered and committed, with the state before them still
+    /// the published one.
+    fn write_unpublished(
+        &self,
+        replica: &Arc<dyn keeper_ports::Replica>,
+        ops: Vec<keeper_ports::RowOp>,
+    ) {
+        let (before, write_gen) = (replica.state(), replica.source_write_gen());
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(before);
+        replica.mutate(ops).expect("the write is answered");
+        assert_ne!(
+            replica.source_write_gen(),
+            write_gen,
+            "an answered write moved the generation"
+        );
+        assert_eq!(replica.state(), before, "its state is not published yet");
+    }
+
+    /// Let the replica's own state be read again, once it tells of the write.
+    fn publish(&self, replica: &Arc<dyn keeper_ports::Replica>) {
+        let write_gen = replica.source_write_gen();
+        let Some(before) = self.held() else { return };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            if replica.state().rows != before.rows {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the write was never published");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            replica.source_write_gen(),
+            write_gen,
+            "publishing writes nothing"
+        );
+    }
+}
+
+/// Opens replicas that run no rounds ([`NoRoundsOpener`]) behind a [`RelayReplica`].
+struct LateOpener(LateState);
+
+impl keeper_ports::Opener for LateOpener {
+    fn open(
+        &self,
+        spec: keeper_ports::ReplicaSpec,
+    ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
+        Ok(Arc::new(RelayReplica {
+            inner: NoRoundsOpener.open(spec)?,
+            bytes: Arc::default(),
+            late: self.0.clone(),
+        }))
+    }
+
+    fn remove(&self, replica: &Path) -> std::io::Result<()> {
+        NoRoundsOpener.remove(replica)
+    }
+}
+
+/// A node no lookup of these tests asks about.
+fn unrelated_node(id: &str) -> Vec<keeper_ports::RowOp> {
+    let Value::Object(values) = json!({
+        "id": id, "graph": "work", "kind": "Resource", "title": "Unrelated",
+        "description": null, "description_source_id": null, "properties": "{}",
+        "lifecycle": "active", "merged_into_id": null, "revision": "1",
+        "lifecycle_revision": "1", "created_event_id": "e_unrelated",
+        "updated_event_id": "e_unrelated", "author_actor": "ana", "author_client": "dev1",
+    }) else {
+        unreachable!("literal object");
+    };
+    vec![keeper_ports::RowOp::Upsert {
+        table: "kg_nodes".to_owned(),
+        values,
+        base_version: None,
+    }]
+}
+
+/// A held domain with one mounted drive, over a replica whose publications a
+/// test holds back, and a lookup that finds one file and one note in it.
+struct LateNeighbours {
+    drives: Arc<HqDrives>,
+    late: LateState,
+    replica: Arc<dyn keeper_ports::Replica>,
+    query: NeighbourDriveQuery,
+    _hq: Arc<Hq>,
+    _dir: tempfile::TempDir,
+}
+
+impl LateNeighbours {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let late = LateState::default();
+        let hq = holding_opened_linked_at(
+            crate::test_support::TEST_SERVER,
+            dir.path(),
+            "work",
+            seed_work_neighbours,
+            Arc::new(LateOpener(late.clone())),
+        )
+        .await;
+        let drives = Arc::new(HqDrives::default());
+        drives.set_shell(Arc::new(DaemonPorts::new(
+            Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+            ShellLink::new(),
+        )));
+        let mount = dir.path().join("mount-files");
+        crate::ports::open_files(&hq, "work")
+            .expect("opens")
+            .set_folder("files", &mount)
+            .expect("mount files");
+        let base = mount.canonicalize().unwrap().join("Repo");
+        let query = NeighbourDriveQuery {
+            files: vec![NeighbourFileRequest {
+                base: base.to_str().unwrap().to_owned(),
+                relative_path: "CaseFile.rs".to_owned(),
+            }],
+            notes: vec![NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_note".to_owned(),
+                },
+            }],
+            subjects: Vec::new(),
+        };
+        let replica = hq.sources()[0].replica.clone();
+        Self {
+            drives,
+            late,
+            replica,
+            query,
+            _hq: hq,
+            _dir: dir,
+        }
+    }
+
+    fn stamp(&self) -> Option<String> {
+        self.drives.neighbours_stamp(&AtomicBool::new(false))
+    }
+
+    fn resolve(&self, stamp: &str) -> NeighbourDriveReply {
+        self.drives
+            .resolve_neighbours(&self.query, stamp, &AtomicBool::new(false))
+    }
+
+    #[track_caller]
+    fn assert_found(&self, reply: &NeighbourDriveReply, stamp: &str) {
+        assert!(!reply.stale, "nothing was written since the stamp");
+        assert!(!reply.partial);
+        assert_eq!(reply.stamp_after, stamp);
+        assert!(reply.files[0].is_some());
+        assert!(reply.notes[0].is_some());
+    }
+}
+
+/// A write is in the stamp from its answer on. That its state is published only
+/// afterwards is no second change: a lookup begun in between is answered, and
+/// only a further write refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neighbours_stamp_outlives_the_late_publication_of_an_answered_write() {
+    let n = LateNeighbours::new().await;
+    let before = n.stamp().expect("a stamp before the write");
+
+    n.late
+        .write_unpublished(&n.replica, unrelated_node("n_unrelated_1"));
+    let stamp = n.stamp().expect("a stamp after the write's answer");
+    assert_ne!(stamp, before, "the write is seen before it is published");
+    assert!(n.resolve(&before).stale, "what was read before it is stale");
+    n.assert_found(&n.resolve(&stamp), &stamp);
+
+    n.late.publish(&n.replica);
+    n.assert_found(&n.resolve(&stamp), &stamp);
+
+    n.late
+        .write_unpublished(&n.replica, unrelated_node("n_unrelated_2"));
+    assert!(
+        n.resolve(&stamp).stale,
+        "a further write refuses it, published or not"
+    );
+}
+
+/// The publication of an answered write that falls within one read of the
+/// stamp, or within one lookup, refuses neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neighbours_read_survives_a_late_publication_in_its_midst() {
+    let n = LateNeighbours::new().await;
+    let publish_within = |n: &LateNeighbours| {
+        let (late, replica) = (n.late.clone(), Arc::clone(&n.replica));
+        n.drives
+            .set_after_marker_hook(Some(Arc::new(move || late.publish(&replica))));
+    };
+
+    n.late
+        .write_unpublished(&n.replica, unrelated_node("n_unrelated_1"));
+    publish_within(&n);
+    let stamp = n.stamp();
+    n.drives.set_after_marker_hook(None);
+    assert!(
+        n.late.held().is_none(),
+        "the publication fell within the read"
+    );
+    assert!(stamp.is_some(), "nothing was written during the read");
+
+    n.late
+        .write_unpublished(&n.replica, unrelated_node("n_unrelated_2"));
+    let stamp = n.stamp().expect("a stamp after the write's answer");
+    publish_within(&n);
+    let reply = n.resolve(&stamp);
+    n.drives.set_after_marker_hook(None);
+    assert!(n.late.held().is_none());
+    n.assert_found(&reply, &stamp);
+}
+
+/// `about_node` answers when an earlier write is published while it reads, and
+/// its source stays fresh until the next write, published or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn about_node_survives_a_late_publication_in_its_midst() {
+    use keeper_ports::companion::AboutDriveTarget;
+
+    let ids: Vec<String> = (730..736).map(about_ulid).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let late = LateState::default();
+    let hq = holding_opened_linked_at(
+        crate::test_support::TEST_SERVER,
+        dir.path(),
+        "work",
+        |path| {
+            story_3_4_dual_recipient_harness::seed_edge_only_replica(
+                path, &ids[0], &ids[1], &ids[2], &ids[3], &ids[4], &ids[5],
+            );
+        },
+        Arc::new(LateOpener(late.clone())),
+    )
+    .await;
+    let drives = HqDrives::default();
+    drives.set_shell(Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    )));
+    let replica = hq.sources()[0].replica.clone();
+
+    late.write_unpublished(&replica, unrelated_node(&about_ulid(740)));
+    {
+        let (late, replica) = (late.clone(), Arc::clone(&replica));
+        drives.set_about_after_scan_hook(Some(Arc::new(move || late.publish(&replica))));
+    }
+    let reply = drives.about_node(
+        &AboutDriveTarget {
+            server: crate::test_support::TEST_SERVER.to_owned(),
+            domain: "work".to_owned(),
+            node_id: ids[2].clone(),
+        },
+        &AtomicBool::new(false),
+    );
+    drives.set_about_after_scan_hook(None);
+    assert!(
+        late.held().is_none(),
+        "the publication fell within the read"
+    );
+    let reply = reply.expect("nothing was written during the read");
+    assert_eq!(reply.candidates.len(), 1);
+    let fresh = reply.source_freshness.expect("its source's freshness");
+    assert!(fresh.is_still_fresh());
+
+    late.write_unpublished(&replica, unrelated_node(&about_ulid(741)));
+    assert!(
+        !fresh.is_still_fresh(),
+        "a write ends it before its publication"
+    );
 }
 
 /// Story 3.4: `HqDrives::about_node` over a real SQLite replica verifies:
@@ -11760,162 +12262,6 @@ fn story_3_4_state_switch_generation_tracks_toggles_without_sqlite_under_locks()
 async fn story_3_4_port_byte_ceiling_keyset_index_plan_and_retained_ram_ceilings() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct CountingReplica {
-        inner: Arc<dyn keeper_ports::Replica>,
-        bytes: Arc<AtomicUsize>,
-    }
-
-    impl keeper_ports::Replica for CountingReplica {
-        fn mutate(
-            &self,
-            ops: Vec<keeper_ports::RowOp>,
-        ) -> Result<String, keeper_ports::ReplicaError> {
-            self.inner.mutate(ops)
-        }
-        fn query(
-            &self,
-            sql: &str,
-            params: &[serde_json::Value],
-        ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError>
-        {
-            let rows = self.inner.query(sql, params)?;
-            let encoded = serde_json::to_vec(&rows).unwrap().len();
-            self.bytes.fetch_add(encoded, Ordering::SeqCst);
-            Ok(rows)
-        }
-        fn query_covered(
-            &self,
-            sql: &str,
-            params: &[serde_json::Value],
-            base: &keeper_ports::WindowBase,
-            units: &[String],
-        ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
-            self.inner.query_covered(sql, params, base, units)
-        }
-        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), keeper_ports::ReplicaError> {
-            self.inner.subscribe(unit)
-        }
-        fn set_window(
-            &self,
-            base: &keeper_ports::WindowBase,
-            units: &[String],
-        ) -> Result<(), keeper_ports::ReplicaError> {
-            self.inner.set_window(base, units)
-        }
-        fn window_state(
-            &self,
-            base: &keeper_ports::WindowBase,
-        ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
-            self.inner.window_state(base)
-        }
-        fn set_presence(
-            &self,
-            scope_key: &str,
-            doc: Option<serde_json::Value>,
-        ) -> Result<(), keeper_ports::ReplicaError> {
-            self.inner.set_presence(scope_key, doc)
-        }
-        fn presence(
-            &self,
-            scope_key: &str,
-        ) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
-            self.inner.presence(scope_key)
-        }
-        fn commit_with_blobs(
-            &self,
-            blobs: Vec<keeper_ports::BlobBody>,
-            ops: Vec<keeper_ports::RowOp>,
-        ) -> Result<String, keeper_ports::ReplicaError> {
-            self.inner.commit_with_blobs(blobs, ops)
-        }
-        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
-            self.inner.fetch_blob(blob)
-        }
-        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
-            self.inner.cached_blob(blob)
-        }
-        fn delivery(
-            &self,
-            commit_id: &str,
-        ) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
-            self.inner.delivery(commit_id)
-        }
-        fn row_writes(
-            &self,
-            table: &str,
-            row_id: &str,
-            field: Option<&str>,
-        ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
-            self.inner.row_writes(table, row_id, field)
-        }
-        fn refused_commits(
-            &self,
-            table: &str,
-        ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
-            self.inner.refused_commits(table)
-        }
-        fn granted(
-            &self,
-            table: &str,
-            variable: &str,
-        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
-            self.inner.granted(table, variable)
-        }
-        fn revoked_units(
-            &self,
-            base: &keeper_ports::WindowBase,
-        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
-            self.inner.revoked_units(base)
-        }
-        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
-            self.inner.upload_refusals()
-        }
-        fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
-            self.inner.blob_cache_bytes()
-        }
-        fn mutate_superseding(
-            &self,
-            ops: Vec<keeper_ports::RowOp>,
-            earlier: Vec<String>,
-        ) -> Result<String, keeper_ports::ReplicaError> {
-            self.inner.mutate_superseding(ops, earlier)
-        }
-        fn remote_query(
-            &self,
-            operation_id: &str,
-            params: serde_json::Value,
-        ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError>
-        {
-            self.inner.remote_query(operation_id, params)
-        }
-        fn remote_command(
-            &self,
-            operation_id: &str,
-            request_id: &str,
-            params: serde_json::Value,
-        ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
-            self.inner.remote_command(operation_id, request_id, params)
-        }
-        fn sync_now(&self) {
-            self.inner.sync_now();
-        }
-        fn source_write_gen(&self) -> u64 {
-            self.inner.source_write_gen()
-        }
-        fn state(&self) -> keeper_ports::ReplicaState {
-            self.inner.state()
-        }
-        fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
-            self.inner.watch()
-        }
-        fn close(&self) {
-            self.inner.close();
-        }
-        fn join(&self) -> bool {
-            self.inner.join()
-        }
-    }
-
     let not_cancelled = AtomicBool::new(false);
     let drives = HqDrives::default();
 
@@ -11955,9 +12301,10 @@ async fn story_3_4_port_byte_ceiling_keyset_index_plan_and_retained_ram_ceilings
     .await;
     let src1 = hq1.sources().into_iter().next().expect("work source");
     let counted_bytes_1 = Arc::new(AtomicUsize::new(0));
-    let wrapped1: Arc<dyn keeper_ports::Replica> = Arc::new(CountingReplica {
+    let wrapped1: Arc<dyn keeper_ports::Replica> = Arc::new(RelayReplica {
         inner: src1.replica,
         bytes: Arc::clone(&counted_bytes_1),
+        late: LateState::default(),
     });
     let (_map1, partial1, retained1) = drives
         .test_build_about_metadata_map(wrapped1, "work", &not_cancelled)
@@ -12049,9 +12396,10 @@ async fn story_3_4_port_byte_ceiling_keyset_index_plan_and_retained_ram_ceilings
     .await;
     let src2 = hq2.sources().into_iter().next().expect("work source 2");
     let counted_bytes_2 = Arc::new(AtomicUsize::new(0));
-    let wrapped2: Arc<dyn keeper_ports::Replica> = Arc::new(CountingReplica {
+    let wrapped2: Arc<dyn keeper_ports::Replica> = Arc::new(RelayReplica {
         inner: src2.replica,
         bytes: Arc::clone(&counted_bytes_2),
+        late: LateState::default(),
     });
     let (cands2, partial2) = HqDrives::test_verify_about_candidates(
         wrapped2,
@@ -12289,9 +12637,10 @@ async fn story_3_4_port_byte_ceiling_keyset_index_plan_and_retained_ram_ceilings
     .await;
     let src5 = hq5.sources().into_iter().next().expect("work source 5");
     let counted_bytes_5 = Arc::new(AtomicUsize::new(0));
-    let wrapped5: Arc<dyn keeper_ports::Replica> = Arc::new(CountingReplica {
+    let wrapped5: Arc<dyn keeper_ports::Replica> = Arc::new(RelayReplica {
         inner: src5.replica,
         bytes: Arc::clone(&counted_bytes_5),
+        late: LateState::default(),
     });
     let (map5, partial5, retained5) = drives
         .test_build_about_metadata_map(wrapped5, "work", &not_cancelled)
@@ -13415,18 +13764,22 @@ mod story_3_4_dual_recipient_harness {
                     } else {
                         saw_leader.store(true, Ordering::SeqCst);
                     }
-                    let (m, cv) = &*rendezvous_gate;
-                    let mut both_ready = m.lock().unwrap_or_else(PoisonError::into_inner);
-                    if saw_leader.load(Ordering::SeqCst) && saw_waiter.load(Ordering::SeqCst) {
-                        sw.arm(1, (Arc::clone(&switch_entered), Arc::clone(&switch_gate)));
-                        *both_ready = true;
-                        cv.notify_all();
-                    } else {
-                        while !*both_ready {
-                            both_ready =
-                                cv.wait(both_ready).unwrap_or_else(PoisonError::into_inner);
+                    // The other recipient may stand in this worker's own queue:
+                    // whoever waits here hands that queue on.
+                    tokio::task::block_in_place(|| {
+                        let (m, cv) = &*rendezvous_gate;
+                        let mut both_ready = m.lock().unwrap_or_else(PoisonError::into_inner);
+                        if saw_leader.load(Ordering::SeqCst) && saw_waiter.load(Ordering::SeqCst) {
+                            sw.arm(1, (Arc::clone(&switch_entered), Arc::clone(&switch_gate)));
+                            *both_ready = true;
+                            cv.notify_all();
+                        } else {
+                            while !*both_ready {
+                                both_ready =
+                                    cv.wait(both_ready).unwrap_or_else(PoisonError::into_inner);
+                            }
                         }
-                    }
+                    });
                 })));
         }
 
@@ -13435,7 +13788,7 @@ mod story_3_4_dual_recipient_harness {
         let mut switch_wait = Box::pin(switch_entered.notified());
         switch_wait.as_mut().enable();
 
-        let leader = tokio::spawn({
+        let mut leader = tokio::spawn({
             let c = Arc::clone(companion);
             let inp = input.clone();
             async move { about_node(&c, inp).await }
@@ -13448,7 +13801,7 @@ mod story_3_4_dual_recipient_harness {
             .about_node()
             .in_flight_waiters_rx()
             .expect("in-flight active");
-        let waiter = tokio::spawn({
+        let mut waiter = tokio::spawn({
             let c = Arc::clone(companion);
             let inp = input;
             async move { about_node(&c, inp).await }
@@ -13466,9 +13819,15 @@ mod story_3_4_dual_recipient_harness {
         // checks, meet at `before_final_switch_hook`, arm `switch_gate`, and
         // enter their final `Switch::on()` read simultaneously.
         PausedDualRecipients::release_gate(&about_gate);
-        tokio::time::timeout(Duration::from_secs(2), switch_wait)
-            .await
-            .expect("final Switch::on() probe entered switch_gate");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = switch_wait => {}
+                ended = &mut leader => panic!("the leader ended before its final read: {ended:?}"),
+                ended = &mut waiter => panic!("the waiter ended before its final read: {ended:?}"),
+            }
+        })
+        .await
+        .expect("final Switch::on() probe entered switch_gate");
 
         // Clear the hook so subsequent fresh reads proceed normally.
         companion.about_node().set_before_final_switch_hook(None);
@@ -13622,6 +13981,7 @@ async fn story_3_4_pulled_edge_deletion_mid_sync_refuses_both_named_recipients()
 
     let delete_armed = Arc::new(AtomicBool::new(false));
     let armed_step = Arc::new(AtomicUsize::new(0));
+    let rounds = Arc::new(AtomicUsize::new(0));
     let pull2_entered = Arc::new(Notify::new());
     let pull2_gate = Arc::new((Mutex::new(false), Condvar::new()));
     let _release_pull2 = ReleaseOnDrop(Arc::clone(&pull2_gate));
@@ -13630,6 +13990,7 @@ async fn story_3_4_pulled_edge_deletion_mid_sync_refuses_both_named_recipients()
     let srv_handle = {
         let delete_armed = Arc::clone(&delete_armed);
         let armed_step = Arc::clone(&armed_step);
+        let rounds = Arc::clone(&rounds);
         let pull2_entered = Arc::clone(&pull2_entered);
         let pull2_gate = Arc::clone(&pull2_gate);
         let stop_server = Arc::clone(&stop_server);
@@ -13644,6 +14005,7 @@ async fn story_3_4_pulled_edge_deletion_mid_sync_refuses_both_named_recipients()
                         let _ = stream.set_nonblocking(false);
                         let delete_armed = Arc::clone(&delete_armed);
                         let armed_step = Arc::clone(&armed_step);
+                        let rounds = Arc::clone(&rounds);
                         let pull2_entered = Arc::clone(&pull2_entered);
                         let pull2_gate = Arc::clone(&pull2_gate);
                         let edge_id = edge_id.clone();
@@ -13680,6 +14042,7 @@ async fn story_3_4_pulled_edge_deletion_mid_sync_refuses_both_named_recipients()
                             let method = words.next().unwrap_or_default();
                             let path = words.next().unwrap_or_default();
                             if method == "POST" && path.ends_with("/sync") {
+                                rounds.fetch_add(1, Ordering::SeqCst);
                                 let body_bytes = &request[head_end..head_end + length];
                                 let progress_ids =
                                     test_wire::decode_sync_request_progress_ids(body_bytes)
@@ -13793,8 +14156,7 @@ async fn story_3_4_pulled_edge_deletion_mid_sync_refuses_both_named_recipients()
         assert!(Instant::now() < deadline, "kg_graph:work did not bootstrap");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Wait briefly for the bootstrap round's outer publish() to settle.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    rounds_settled(&source.replica, &rounds).await;
 
     let hq_drives = Arc::new(HqDrives::default());
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
@@ -13973,6 +14335,7 @@ async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_bo
     let server = format!("http://127.0.0.1:{port}");
 
     let trigger_delta = Arc::new(AtomicBool::new(false));
+    let rounds = Arc::new(AtomicUsize::new(0));
     let stalled_round_entered = Arc::new(Notify::new());
     let stalled_round_gate = Arc::new((Mutex::new(false), Condvar::new()));
     let _release_stalled = ReleaseOnDrop(Arc::clone(&stalled_round_gate));
@@ -13980,6 +14343,7 @@ async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_bo
 
     let srv_handle = {
         let trigger_delta = Arc::clone(&trigger_delta);
+        let rounds = Arc::clone(&rounds);
         let stalled_round_entered = Arc::clone(&stalled_round_entered);
         let stalled_round_gate = Arc::clone(&stalled_round_gate);
         let stop_server = Arc::clone(&stop_server);
@@ -13993,6 +14357,7 @@ async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_bo
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let trigger_delta = Arc::clone(&trigger_delta);
+                        let rounds = Arc::clone(&rounds);
                         let stalled_round_entered = Arc::clone(&stalled_round_entered);
                         let stalled_round_gate = Arc::clone(&stalled_round_gate);
                         let stop_server = Arc::clone(&stop_server);
@@ -14043,6 +14408,7 @@ async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_bo
                                         Ok(Message::Binary(bytes)) => {
                                             if bytes.first() == Some(&test_wire::REALTIME_TAG_ROUND)
                                             {
+                                                rounds.fetch_add(1, Ordering::SeqCst);
                                                 let req = &bytes[1..];
                                                 let progress_ids =
                                                     test_wire::decode_sync_request_progress_ids(
@@ -14101,6 +14467,7 @@ async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_bo
                                 }
                             } else {
                                 // HTTP `POST /work/sync` before WS connects.
+                                rounds.fetch_add(1, Ordering::SeqCst);
                                 let mut request = Vec::new();
                                 let mut buf = [0u8; 8192];
                                 let head_end = loop {
@@ -14216,7 +14583,7 @@ async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_bo
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    rounds_settled(&source.replica, &rounds).await;
 
     let hq_drives = Arc::new(HqDrives::default());
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
@@ -14345,6 +14712,10 @@ async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_bo
     let _ = srv_handle.join();
 }
 
+/// Long enough for a busy machine: the test holds the lock until it lets go of
+/// it itself, so whoever waits for the lock is late however long this is.
+const WITHOUT_THE_LOCK: Duration = Duration::from_secs(2);
+
 /// Story 3.4: Contended `Hq` inner lock (simulating slow background discovery
 /// scanning directories on disk) MUST NOT block `HqAboutSourceFreshness`: both
 /// paused recipients (leader and coalesced joined waiter) MUST refuse promptly
@@ -14451,7 +14822,7 @@ async fn story_3_4_contended_hq_inner_lock_refuses_promptly_without_blocking_run
         .expect("Hq inner lock acquired");
 
     // Release both recipients AND issue an unrelated runtime call while `Hq`'s
-    // inner lock remains held: everything MUST complete well under 200 ms.
+    // inner lock remains held: everything MUST complete without it.
     let started = Instant::now();
     let unrelated = tokio::spawn({
         let dispatcher = dispatcher.clone();
@@ -14463,18 +14834,18 @@ async fn story_3_4_contended_hq_inner_lock_refuses_promptly_without_blocking_run
     });
     paused
         .release_and_assert_both_busy(
-            Duration::from_millis(180),
+            WITHOUT_THE_LOCK,
             "contended Hq inner lock during simulated slow discovery",
         )
         .await;
-    let status = tokio::time::timeout(Duration::from_millis(180), unrelated)
+    let status = tokio::time::timeout(WITHOUT_THE_LOCK, unrelated)
         .await
         .expect("unrelated runtime call must not block behind Hq inner lock")
         .expect("unrelated call join")
         .expect("companion.status must succeed while Hq inner lock is held");
     assert!(status.is_object(), "{status}");
     assert!(
-        started.elapsed() < Duration::from_millis(180),
+        started.elapsed() < WITHOUT_THE_LOCK,
         "refusal + unrelated call took {:?}",
         started.elapsed()
     );
@@ -14612,19 +14983,16 @@ async fn story_3_4_contended_mount_snapshot_lock_refuses_promptly_without_blocki
         }
     });
     paused
-        .release_and_assert_both_busy(
-            Duration::from_millis(180),
-            "contended mount_obs snapshot lock",
-        )
+        .release_and_assert_both_busy(WITHOUT_THE_LOCK, "contended mount_obs snapshot lock")
         .await;
-    let status = tokio::time::timeout(Duration::from_millis(180), unrelated)
+    let status = tokio::time::timeout(WITHOUT_THE_LOCK, unrelated)
         .await
         .expect("unrelated runtime call must not block behind mount_obs lock")
         .expect("unrelated call join")
         .expect("companion.status must succeed while mount_obs lock is held");
     assert!(status.is_object(), "{status}");
     assert!(
-        started.elapsed() < Duration::from_millis(180),
+        started.elapsed() < WITHOUT_THE_LOCK,
         "refusal + unrelated call took {:?}",
         started.elapsed()
     );

@@ -424,9 +424,39 @@ impl std::fmt::Debug for AboutSavedSelf {
 /// generations synchronously after its final awaited settings read
 /// (outside listing and leaf locks).
 pub trait AboutSourceFreshness: Send + Sync {
-    /// Returns `true` only if the captured source identity and replica write
-    /// generation still match their verified values without blocking.
-    fn is_still_fresh(&self) -> bool;
+    /// Whether the captured source identity and replica write generation still
+    /// match their verified values, as far as it can be told without blocking.
+    fn look(&self) -> SourceLook;
+
+    /// Whether they were just now seen to match.
+    fn is_still_fresh(&self) -> bool {
+        self.look() == SourceLook::Fresh
+    }
+}
+
+/// What one look at a captured source tells ([`AboutSourceFreshness::look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceLook {
+    /// It is as it was verified.
+    Fresh,
+    /// It was written, bound again or left since.
+    Changed,
+    /// Somebody else holds what it stands in, who may only be reading: nothing
+    /// is known of it yet.
+    Held,
+}
+
+impl SourceLook {
+    /// The waits between the looks at a source that is held. Whoever reads it
+    /// is done within the first ones; one held longer, as by a scan of the
+    /// disk, is refused after them all.
+    pub const HELD_WAITS: [std::time::Duration; 5] = [
+        std::time::Duration::from_millis(1),
+        std::time::Duration::from_millis(2),
+        std::time::Duration::from_millis(4),
+        std::time::Duration::from_millis(8),
+        std::time::Duration::from_millis(16),
+    ];
 }
 
 /// Strictly read-only reply from [`Drives::about_node`] (Story 3.4).

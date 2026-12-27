@@ -25,10 +25,10 @@ use keeper_ports::companion::{
     ListAccess, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts, NeighbourFileRequest,
     NeighbourNoteRequest, Organize, Page, ProjectRecord, Refusal, ResolvedNeighbourNode,
     ResolvedNeighbourSubject, RunPhase, SecretError, Secrets, ServerFacts, ServerLink, SessionFile,
-    Snapshot, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta,
-    ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
-    WindowPlace, WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot,
-    WorkflowsWatchEvent, Written,
+    Snapshot, SourceLook, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch,
+    ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript,
+    WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget, WorkflowRunRecord,
+    WorkflowsSnapshot, WorkflowsWatchEvent, Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -1803,9 +1803,14 @@ struct FixedAboutSourceFreshness {
 }
 
 impl AboutSourceFreshness for FixedAboutSourceFreshness {
-    fn is_still_fresh(&self) -> bool {
-        self.current_binding_rev.load(Ordering::SeqCst) == self.expected_binding_rev
+    fn look(&self) -> SourceLook {
+        if self.current_binding_rev.load(Ordering::SeqCst) == self.expected_binding_rev
             && *lock(&self.current_stamp) == self.expected_stamp
+        {
+            SourceLook::Fresh
+        } else {
+            SourceLook::Changed
+        }
     }
 }
 

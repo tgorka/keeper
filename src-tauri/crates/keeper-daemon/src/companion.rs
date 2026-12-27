@@ -34,8 +34,8 @@ use keeper_ports::companion::{
     BoxFuture, Clock, CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives,
     History, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
     NeighbourNoteTarget, Redacted, Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode,
-    ResolvedNeighbourSubject, SecretError, Secrets, SessionFile, StoreError, Switch, Written,
-    ABOUT_SUBJECT_MAX_BYTES,
+    ResolvedNeighbourSubject, SecretError, Secrets, SessionFile, SourceLook, StoreError, Switch,
+    Written, ABOUT_SUBJECT_MAX_BYTES,
 };
 use keeper_ports::{Replica, ReplicaError, Source};
 use keeper_runtime_api::Module;
@@ -949,8 +949,6 @@ struct AboutSourceStamp {
     client: String,
     replica: Weak<dyn Replica>,
     source_write_gen: u64,
-    rows: u64,
-    outbox: usize,
 }
 
 impl AboutSourceStamp {
@@ -959,8 +957,6 @@ impl AboutSourceStamp {
         snap: &NeighbourStateSnapshot,
         source: &Source,
         source_write_gen: u64,
-        rows: u64,
-        outbox: usize,
     ) -> bool {
         self.binding_gen == snap.binding_gen
             && self.keyed_gen == snap.keyed_gen
@@ -970,8 +966,6 @@ impl AboutSourceStamp {
             && self.actor == source.actor
             && self.client == source.client
             && self.source_write_gen == source_write_gen
-            && self.rows == rows
-            && self.outbox == outbox
             && self
                 .hq
                 .upgrade()
@@ -1104,38 +1098,43 @@ struct HqAboutSourceFreshness {
 }
 
 impl AboutSourceFreshness for HqAboutSourceFreshness {
-    fn is_still_fresh(&self) -> bool {
+    fn look(&self) -> SourceLook {
         let Some(live) = self.live.upgrade() else {
-            return false;
+            return SourceLook::Changed;
         };
         if live.binding_gen.load(Ordering::SeqCst) != self.binding_gen
             || keeper_keyed::generation() != self.keyed_gen
             || keeper_files::read_only::bindings_revision() != self.bindings_rev
             || live.mount_change_seq.load(Ordering::SeqCst) != self.mount_change_seq
         {
-            return false;
+            return SourceLook::Changed;
         }
-        if live.try_mount_change_seq() != Some(self.mount_change_seq) {
-            return false;
+        match live.try_mount_change_seq() {
+            None => return SourceLook::Held,
+            Some(seq) if seq != self.mount_change_seq => return SourceLook::Changed,
+            Some(_) => {}
         }
         let (Some(orig_hq), Some(orig_target_hq), Some(orig_replica)) = (
             self.hq.upgrade(),
             self.target_hq.upgrade(),
             self.replica.upgrade(),
         ) else {
-            return false;
+            return SourceLook::Changed;
         };
-        let Some((cur_gen, Some((_shell, cur_hq)))) = live.try_shell_state() else {
-            return false;
+        let Some((cur_gen, bound)) = live.try_shell_state() else {
+            return SourceLook::Held;
+        };
+        let Some((_shell, cur_hq)) = bound else {
+            return SourceLook::Changed;
         };
         if cur_gen != self.binding_gen || !Arc::ptr_eq(&cur_hq, &orig_hq) {
-            return false;
+            return SourceLook::Changed;
         }
         let Some((cur_server, cur_sources)) = cur_hq.try_server_and_sources() else {
-            return false;
+            return SourceLook::Held;
         };
         if cur_server != self.server {
-            return false;
+            return SourceLook::Changed;
         }
 
         #[cfg_attr(not(test), allow(unused_mut))]
@@ -1146,11 +1145,11 @@ impl AboutSourceFreshness for HqAboutSourceFreshness {
             let extras = match live.extra_hqs.try_read() {
                 Ok(guard) => guard.clone(),
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
-                Err(std::sync::TryLockError::WouldBlock) => return false,
+                Err(std::sync::TryLockError::WouldBlock) => return SourceLook::Held,
             };
             for extra in extras {
                 let Some((extra_srv, extra_sources)) = extra.try_server_and_sources() else {
-                    return false;
+                    return SourceLook::Held;
                 };
                 hq_sources.push((extra, extra_srv, extra_sources));
             }
@@ -1161,14 +1160,14 @@ impl AboutSourceFreshness for HqAboutSourceFreshness {
             for source in sources {
                 if source.database == self.domain {
                     if matched.is_some() {
-                        return false;
+                        return SourceLook::Changed;
                     }
                     matched = Some((Arc::clone(&hq_ref), hq_srv.clone(), source));
                 }
             }
         }
         let Some((matched_hq, matched_srv, matched_source)) = matched else {
-            return false;
+            return SourceLook::Changed;
         };
         if !Arc::ptr_eq(&matched_hq, &orig_target_hq)
             || matched_srv != self.target_server
@@ -1176,18 +1175,22 @@ impl AboutSourceFreshness for HqAboutSourceFreshness {
             || matched_source.client != self.client
             || !Arc::ptr_eq(&matched_source.replica, &orig_replica)
         {
-            return false;
+            return SourceLook::Changed;
         }
         let current_write_gen = matched_source.replica.source_write_gen();
         if (current_write_gen & 1) != 0 || current_write_gen != self.source_write_gen {
-            return false;
+            return SourceLook::Changed;
         }
-        live.binding_gen.load(Ordering::SeqCst) == self.binding_gen
+        let same = live.binding_gen.load(Ordering::SeqCst) == self.binding_gen
             && keeper_keyed::generation() == self.keyed_gen
             && keeper_files::read_only::bindings_revision() == self.bindings_rev
             && live.mount_change_seq.load(Ordering::SeqCst) == self.mount_change_seq
-            && live.try_mount_change_seq() == Some(self.mount_change_seq)
-            && matched_source.replica.source_write_gen() == self.source_write_gen
+            && matched_source.replica.source_write_gen() == self.source_write_gen;
+        match live.try_mount_change_seq() {
+            Some(seq) if same && seq == self.mount_change_seq => SourceLook::Fresh,
+            None if same => SourceLook::Held,
+            _ => SourceLook::Changed,
+        }
     }
 }
 
@@ -1677,7 +1680,7 @@ impl HqDrives {
         }
 
         let mut domains = Vec::with_capacity(all_sources.len());
-        let mut captured_states = Vec::with_capacity(all_sources.len());
+        let mut captured_sources = Vec::with_capacity(all_sources.len());
         for (hq_ref, hq_srv, source) in all_sources {
             if keeper_keyed::generation() != keyed_gen_before {
                 let _ = self.sync_keyed_generation();
@@ -1693,28 +1696,30 @@ impl HqDrives {
             if (write_gen & 1) != 0 {
                 return None;
             }
-            let state = source.replica.state();
-            captured_states.push((
+            captured_sources.push((
                 Arc::clone(&hq_ref),
                 hq_srv.clone(),
                 source.clone(),
                 write_gen,
-                state.rows,
-                state.outbox,
             ));
             feed(&mut hasher, b"V", hq_srv.as_bytes());
             feed(&mut hasher, b"D", source.database.as_bytes());
             feed(&mut hasher, b"A", source.actor.as_bytes());
             feed(&mut hasher, b"C", source.client.as_bytes());
-            hasher.update(b"W");
-            hasher.update(write_gen.to_le_bytes());
-            hasher.update(b"R");
-            hasher.update(state.rows.to_le_bytes());
+            // The write generation alone tells whether the replica was written:
+            // it moves with every commit, before a write is answered. The
+            // published `rows` and `outbox` follow it, a whole round later
+            // while the replica syncs, so with them one write would refuse a
+            // lookup twice. It counts from the replica's opening, hence which
+            // replica it is.
+            hasher.update(b"I");
             hasher.update(
-                u64::try_from(state.outbox)
+                u64::try_from(Arc::as_ptr(&source.replica).cast::<()>() as usize)
                     .unwrap_or(u64::MAX)
                     .to_le_bytes(),
             );
+            hasher.update(b"W");
+            hasher.update(write_gen.to_le_bytes());
             let drives_state = match hq_ref.files_state(&source.database) {
                 Some((files_server, state_dir)) => {
                     let layout = Layout::under(&state_dir);
@@ -1806,8 +1811,6 @@ impl HqDrives {
                 server: hq_srv,
                 source,
                 write_gen,
-                rows: state.rows,
-                outbox: state.outbox,
                 drives_state,
             });
         }
@@ -1874,20 +1877,13 @@ impl HqDrives {
                 }
             }
         }
-        if sources_after.len() != captured_states.len() {
+        if sources_after.len() != captured_sources.len() {
             return None;
         }
         for (
             (hq_ref_after, srv_after, source_after),
-            (
-                hq_ref_before,
-                srv_before,
-                source_before,
-                write_gen_before,
-                rows_before,
-                outbox_before,
-            ),
-        ) in sources_after.iter().zip(&captured_states)
+            (hq_ref_before, srv_before, source_before, write_gen_before),
+        ) in sources_after.iter().zip(&captured_sources)
         {
             if !Arc::ptr_eq(hq_ref_after, hq_ref_before)
                 || srv_after != srv_before
@@ -1907,10 +1903,6 @@ impl HqDrives {
             }
             let write_gen_after = source_after.replica.source_write_gen();
             if (write_gen_after & 1) != 0 || write_gen_after != *write_gen_before {
-                return None;
-            }
-            let state_after = source_after.replica.state();
-            if state_after.rows != *rows_before || state_after.outbox != *outbox_before {
                 return None;
             }
         }
@@ -1986,7 +1978,6 @@ impl HqDrives {
             self.discard_about_map_entry();
             return Err(AboutDriveError::Stale);
         }
-        let state_before = source.replica.state();
         let source_id = AboutSourceId {
             server: snap.server.clone(),
             domain: source.database.clone(),
@@ -2000,13 +1991,7 @@ impl HqDrives {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = cache.entry.as_ref() {
-                if entry.stamp.matches(
-                    snap,
-                    source,
-                    write_gen_before,
-                    state_before.rows,
-                    state_before.outbox,
-                ) {
+                if entry.stamp.matches(snap, source, write_gen_before) {
                     let (ids, hit_cap) =
                         collect_uri_candidates(entry.by_uri.get(target_uri), target_node_id);
                     return Ok((ids, entry.partial || hit_cap));
@@ -2036,11 +2021,8 @@ impl HqDrives {
             return Err(AboutDriveError::Cancelled);
         }
         let write_gen_after = source.replica.source_write_gen();
-        let state_after = source.replica.state();
         if (write_gen_after & 1) != 0
             || write_gen_after != write_gen_before
-            || state_after.rows != state_before.rows
-            || state_after.outbox != state_before.outbox
             || self.live.binding_gen.load(Ordering::SeqCst) != snap.binding_gen
             || keeper_keyed::generation() != snap.keyed_gen
             || keeper_files::read_only::bindings_revision() != snap.bindings_rev
@@ -2061,8 +2043,6 @@ impl HqDrives {
             client: source.client.clone(),
             replica: Arc::downgrade(&source.replica),
             source_write_gen: write_gen_before,
-            rows: state_before.rows,
-            outbox: state_before.outbox,
         };
         {
             let mut cache = self
@@ -2596,8 +2576,6 @@ impl Drives for HqDrives {
             self.discard_about_map_entry();
             return Err(AboutDriveError::Stale);
         }
-        let start_rows = domain_snap.rows;
-        let start_outbox = domain_snap.outbox;
         let manifest = ManifestView::new(source.clone()).without_logs();
         let labelled = manifest
             .labelled_entries()
@@ -2747,8 +2725,6 @@ impl Drives for HqDrives {
             || after_domain.source.client != source.client
             || !Arc::ptr_eq(&after_domain.source.replica, &source.replica)
             || after_domain.write_gen != start_write_gen
-            || after_domain.rows != start_rows
-            || after_domain.outbox != start_outbox
         {
             self.discard_about_map_entry();
             return Err(AboutDriveError::Stale);
@@ -2769,7 +2745,18 @@ impl Drives for HqDrives {
             replica: Arc::downgrade(&source.replica),
             source_write_gen: start_write_gen,
         });
-        if !freshness.is_still_fresh() {
+        let mut held_waits = SourceLook::HELD_WAITS.iter();
+        loop {
+            match freshness.look() {
+                SourceLook::Fresh => break,
+                SourceLook::Held => {
+                    if let Some(wait) = held_waits.next() {
+                        std::thread::sleep(*wait);
+                        continue;
+                    }
+                }
+                SourceLook::Changed => {}
+            }
             self.discard_about_map_entry();
             return Err(AboutDriveError::Stale);
         }
@@ -3624,8 +3611,6 @@ struct DomainSnapshot {
     server: String,
     source: Source,
     write_gen: u64,
-    rows: u64,
-    outbox: usize,
     drives_state: DomainDrivesState,
 }
 
