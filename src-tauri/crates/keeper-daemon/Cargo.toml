@@ -109,6 +109,9 @@ rusqlite = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }
 ulid = { workspace = true }
+# Opaque zeroizing key-bundle bytes handed over the window key pipe (`start.rs`,
+# `headless.rs`) while keeping `keeper-daemon` 100% `vault-free`. Already in lock.
+zeroize = "1.8"
 # keeperd starts keeper's window with one end of a socket pair (KD/AD-7,
 # story E02 S3): `command-fds` passes the shell's end at its own number,
 # inheritable only in the forked child (`preserved_fds`, an `fcntl` in

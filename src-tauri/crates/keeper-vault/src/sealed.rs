@@ -166,6 +166,11 @@ impl SealingKey {
         self.purpose
     }
 
+    /// The installation and root this sealing key belongs to.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
     /// The bytes of a sealed file, with a nonce from `random`.
     pub fn seal(
         &self,

@@ -1237,10 +1237,118 @@ impl Keeping {
     }
 }
 
-fn protection_for(data_dir: &Path) -> Result<Protection<Dir, Dir>, VaultError> {
+/// Latch folder adapter that tolerates a missing `<data>.latch/` directory
+/// during read-only inspection (`vault-format §§48–49`) and creates it (`0700`)
+/// ONLY when `Protection::take_over` writes the restored latch AFTER
+/// authenticating the root key against the envelope MAC (`INV-6`).
+struct LazyLatchDir {
+    path: PathBuf,
+    dir: std::cell::RefCell<Option<Dir>>,
+}
+
+impl LazyLatchDir {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        match Dir::open(&path) {
+            Ok(dir) => Ok(Self {
+                path,
+                dir: std::cell::RefCell::new(Some(dir)),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&path) {
+                    Err(meta) if meta.kind() == io::ErrorKind::NotFound => Ok(Self {
+                        path,
+                        dir: std::cell::RefCell::new(None),
+                    }),
+                    Ok(_) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "latch folder path is not a real directory",
+                    )),
+                    Err(meta) => Err(meta),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn ensure_dir(&self) -> io::Result<std::cell::Ref<'_, Dir>> {
+        if self.dir.borrow().is_none() {
+            use std::os::unix::fs::DirBuilderExt as _;
+            match std::fs::DirBuilder::new().mode(0o700).create(&self.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            let opened = Dir::open(&self.path)?;
+            if let Some(parent) = self.path.parent() {
+                let parent_dir = Dir::open(parent)?;
+                keeper_vault::Folder::sync_folder(&parent_dir)?;
+            }
+            *self.dir.borrow_mut() = Some(opened);
+        }
+        std::cell::Ref::filter_map(self.dir.borrow(), Option::as_ref)
+            .map_err(|_| io::Error::other("latch directory unavailable after open"))
+    }
+}
+
+impl keeper_vault::Folder for LazyLatchDir {
+    type New = <Dir as keeper_vault::Folder>::New;
+
+    fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        match self.dir.borrow().as_ref() {
+            Some(dir) => dir.names(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn read(&self, name: &str, most: usize) -> io::Result<Option<Vec<u8>>> {
+        match self.dir.borrow().as_ref() {
+            Some(dir) => dir.read(name, most),
+            None => Ok(None),
+        }
+    }
+
+    fn create(&self, name: &str) -> io::Result<Self::New> {
+        self.ensure_dir()?.create(name)
+    }
+
+    fn write(&self, new: &mut Self::New, bytes: &[u8]) -> io::Result<()> {
+        self.ensure_dir()?.write(new, bytes)
+    }
+
+    fn sync(&self, new: Self::New) -> io::Result<()> {
+        self.ensure_dir()?.sync(new)
+    }
+
+    fn sync_file(&self, name: &str) -> io::Result<bool> {
+        match self.dir.borrow().as_ref() {
+            Some(dir) => dir.sync_file(name),
+            None => Ok(false),
+        }
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.ensure_dir()?.rename(from, to)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<bool> {
+        match self.dir.borrow().as_ref() {
+            Some(dir) => dir.remove(name),
+            None => Ok(false),
+        }
+    }
+
+    fn sync_folder(&self) -> io::Result<()> {
+        match self.dir.borrow().as_ref() {
+            Some(dir) => dir.sync_folder(),
+            None => Ok(()),
+        }
+    }
+}
+
+fn protection_for(data_dir: &Path) -> Result<Protection<Dir, LazyLatchDir>, VaultError> {
     let folders = Folders {
         envelopes: Dir::open(&envelope_folder(&real(data_dir)?))?,
-        latches: Dir::open(&latch_folder(data_dir)?)?,
+        latches: LazyLatchDir::open(latch_folder(data_dir)?)?,
     };
     Ok(Protection::new(Platform::Linux, folders))
 }
@@ -1895,5 +2003,95 @@ fn map_pair_refusal(refusal: PairRefused) -> Refusal {
         PairRefused::DirectoryOlder => Refusal::DirectoryOlder,
         PairRefused::OtherPair => Refusal::OtherPair,
         _ => Refusal::PairDamaged,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod lazy_latch_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use keeper_vault::{EntryKey, LatchFound, PersonKey, RecoveryKey};
+
+    use super::*;
+
+    #[test]
+    fn missing_latch_directory_creates_nothing_on_refusal_and_restores_on_take_over() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let env_dir = envelope_folder(&data);
+        let latch_dir = latch_folder(&data).unwrap();
+        for dir in [&env_dir, &latch_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut prot = Protection::new(
+            Platform::Linux,
+            Folders {
+                envelopes: Dir::open(&env_dir).unwrap(),
+                latches: Dir::open(&latch_dir).unwrap(),
+            },
+        );
+        let entry = EntryKey::generate().unwrap();
+        let recovery = RecoveryKey::generate().unwrap();
+        let unlocked = prot.create(&entry, &recovery, false).unwrap();
+
+        // Build a root from a foreign vault to exercise MAC refusal.
+        let other = tempfile::tempdir().unwrap();
+        let other_env = other.path().join("env");
+        let other_latch = other.path().join("latch");
+        std::fs::create_dir_all(&other_env).unwrap();
+        std::fs::create_dir_all(&other_latch).unwrap();
+        let mut other_prot = Protection::new(
+            Platform::Linux,
+            Folders {
+                envelopes: Dir::open(&other_env).unwrap(),
+                latches: Dir::open(&other_latch).unwrap(),
+            },
+        );
+        let wrong_root = other_prot
+            .create(
+                &EntryKey::generate().unwrap(),
+                &RecoveryKey::generate().unwrap(),
+                false,
+            )
+            .unwrap()
+            .vault
+            .hand_over();
+
+        // Remove the ENTIRE latch directory.
+        std::fs::remove_dir_all(&latch_dir).unwrap();
+        assert!(!latch_dir.exists());
+
+        // 1. Wrong root: refused with KeyRefused, latch directory is NOT created.
+        let err = protection_for(&data)
+            .unwrap()
+            .take_over(wrong_root)
+            .err()
+            .expect("foreign root refused");
+        assert!(matches!(err, VaultError::KeyRefused), "{err}");
+        assert!(
+            !latch_dir.exists(),
+            "refused take_over must not create missing latch directory"
+        );
+
+        // 2. Valid root: succeeds, reports LatchFound::Missing, and restores `<data>.latch/latch`.
+        let valid_root = protection_for(&data)
+            .unwrap()
+            .unwrap_read_only(&PersonKey::Entry(&entry))
+            .unwrap();
+        assert!(!latch_dir.exists());
+        let (vault, found) = protection_for(&data)
+            .unwrap()
+            .take_over(valid_root)
+            .unwrap();
+        assert_eq!(found, LatchFound::Missing);
+        assert_eq!(
+            vault.database_key().unwrap().raw(),
+            unlocked.vault.database_key().unwrap().raw()
+        );
+        assert!(latch_dir.join("latch").is_file());
+        let mode = std::fs::metadata(&latch_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }
