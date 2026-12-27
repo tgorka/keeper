@@ -845,3 +845,90 @@ async fn a_surface_asks_only_for_a_declared_slot() {
         .expect_err("no slot is declared");
     assert_eq!(refused.reason, keeper_a2ui_api::reason::SLOT);
 }
+
+/// LOW 3 (module path): after a concurrent SQLite reader blocks `kept_remove`
+/// and closes, opening `a2ui.state_watch` through `A2uiModule` retries deferred
+/// erasure off the async runtime without blocking watch registration, clears
+/// `kept_wipe_owed`, and removes all plaintext bytes from disk.
+#[tokio::test]
+async fn state_watch_over_module_completes_deferred_erasure() {
+    const MARKER: &str = "ASTRA-L3-MODULE-WATCH-ERASE-5519";
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, local, wire) = compose(&shared, true);
+
+    local
+        .call("a2ui.surface_upsert", upsert("live_other"))
+        .await
+        .expect("live surface");
+    let created = wire
+        .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("orders");
+    let token = created["owner_token"].clone();
+    let many: Vec<String> = (0..300).map(|n| format!("{MARKER}-{n}")).collect();
+    local
+        .call(
+            "a2ui.state_patch",
+            json!({"surface_id": "orders", "patches": [{"path": "/state/many", "value": many}]}),
+        )
+        .await
+        .expect("patched");
+    local
+        .call("a2ui.surface_delete", json!({"surface_id": "orders"}))
+        .await
+        .expect("dismissed");
+    wire.call(
+        Door::Mcp,
+        "d1",
+        "a2ui.surface_delete",
+        json!({"surface_id": "orders", "owner_token": token}),
+    )
+    .await
+    .expect("deleted");
+    let list = local
+        .call("a2ui.kept_list", json!({}))
+        .await
+        .expect("kept_list");
+    let kept_id = list["kept"][0]["kept_id"]
+        .as_str()
+        .expect("kept_id")
+        .to_owned();
+
+    let reader = rusqlite::Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM surface;")
+        .expect("reader snapshot");
+
+    let removed = local
+        .call("a2ui.kept_remove", json!({"kept_id": kept_id}))
+        .await
+        .expect("removed");
+    assert_eq!(removed["erasure_pending"], json!(true));
+    drop(reader);
+
+    // Opening `a2ui.state_watch` and consuming through the opening boundary
+    // completes deferred erasure cleanly.
+    let mut stream = local.watch("a2ui.state_watch", json!({}));
+    let first = next(&mut stream).await.expect("opening batch").expect("ok");
+    assert_eq!(first["surfaceId"], "live_other");
+    let boundary = next(&mut stream).await.expect("boundary").expect("ok");
+    assert_eq!(boundary, keeper_runtime_api::opening_complete(1));
+
+    let owed: bool = rusqlite::Connection::open(dir.path().join("a2ui/a2ui.db"))
+        .expect("db")
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'kept_wipe_owed')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("meta");
+    assert!(!owed, "durable wipe marker must clear after state_watch");
+    for file in ["a2ui.db", "a2ui.db-wal", "a2ui.db-shm"] {
+        let bytes = std::fs::read(dir.path().join("a2ui").join(file)).unwrap_or_default();
+        assert!(
+            !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+            "{file} must contain zero plaintext bytes"
+        );
+    }
+}

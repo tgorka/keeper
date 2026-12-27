@@ -282,8 +282,9 @@ fn kept_list(
     store: &Store,
     _: &Decide,
     input: &KeptListInput,
+    declared: &[&str],
 ) -> Result<keeper_a2ui_api::op::KeptListOutput, A2uiError> {
-    store.kept_list(input)
+    store.kept_list_declared(input, declared)
 }
 
 fn kept_remove(
@@ -324,15 +325,20 @@ struct Batches {
     opening_left: Option<usize>,
     /// How many opening batches the boundary counts.
     opening: usize,
+    /// Optional off-runtime deferred-erasure retry started when the watch
+    /// opened while `erasure_pending` was set; awaited non-blockingly before
+    /// the opening boundary.
+    erasure: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Batches {
-    fn new(watch: Watch) -> Self {
+    fn new(watch: Watch, erasure: Option<tokio::task::JoinHandle<()>>) -> Self {
         let opening = watch.opening();
         Self {
             pending: Some(next(watch)),
             opening_left: Some(opening),
             opening,
+            erasure,
         }
     }
 }
@@ -342,6 +348,12 @@ impl futures_core::Stream for Batches {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Reply>> {
         if self.opening_left == Some(0) {
+            if let Some(erasure) = self.erasure.as_mut() {
+                if Pin::new(erasure).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.erasure = None;
+            }
             self.opening_left = None;
             let count = u64::try_from(self.opening).unwrap_or(u64::MAX);
             return Poll::Ready(Some(Ok(keeper_runtime_api::opening_complete(count))));
@@ -497,8 +509,14 @@ impl Module for A2uiModule {
                     Ok(store) => store,
                     Err(error) => return stream_error(error),
                 };
-                match store.watch(caller(context.caller()), input) {
-                    Ok(watch) => Box::pin(Batches::new(watch)),
+                match store.watch_memory(caller(context.caller()), input) {
+                    Ok(watch) => {
+                        let erasure = store.has_erasure_pending().then(|| {
+                            let store = Arc::clone(&store);
+                            tokio::task::spawn_blocking(move || store.retry_erasure())
+                        });
+                        Box::pin(Batches::new(watch, erasure))
+                    }
                     Err(error) => stream_error(op_error(&error)),
                 }
             },
@@ -555,13 +573,15 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let slots = Arc::clone(&self.slots);
         bindings.decide(
             "a2ui.kept_list",
             move |context: CallContext<Decide>, input: KeptListInput| {
                 let store = source.get();
+                let declared = declared(&slots);
                 async move {
                     let store = store?;
-                    blocking(move || kept_list(&store, context.witness(), &input)).await
+                    blocking(move || kept_list(&store, context.witness(), &input, &declared)).await
                 }
             },
         );

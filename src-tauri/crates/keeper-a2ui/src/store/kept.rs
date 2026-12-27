@@ -20,11 +20,8 @@ use keeper_a2ui_api::{
 use loro::LoroDoc;
 use serde_json::{Map, Value};
 
-use super::saved::{keys_in_order, new_panel_id, raw_json_numbers_supported};
-use super::{
-    check_definition, has_epoch_headroom, next_definition_rev, Caller, Definition, Inner, Live,
-    Store,
-};
+use super::saved::{keys_in_order, new_panel_id, raw_json_numbers_supported, Reading};
+use super::{check_definition, Caller, Definition, Inner, Live, Store};
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
 use crate::validate;
@@ -60,6 +57,7 @@ fn kept_as(
         kept_at_ms: now,
         wire_authored: row.wire_authored,
         content,
+        undo_target: None,
     })
 }
 
@@ -212,6 +210,7 @@ pub(super) fn whole_of(state: &KeptState) -> KeptWhole {
         definition,
         state: json,
         blobs,
+        undo_target: state.undo_target,
     }
 }
 
@@ -289,31 +288,6 @@ impl Inner {
         {
             self.kept_changed.remove(panel_id);
         }
-    }
-
-    /// The held surfaces a saved state of `panel_id` can be put in the place of:
-    /// every one of that panel, the dismissed too, except one drawn from a newer
-    /// catalog or one whose counters lack headroom for the restore (and its undo).
-    pub(super) fn places_of(&self, panel_id: &str, why: KeptWhy, store: &Store) -> Vec<String> {
-        let is_undo = why == KeptWhy::RestoredOver;
-        self.surfaces
-            .values()
-            .filter(|live| live.row.panel_id == panel_id)
-            .filter(|live| !live.is_live() || live.drawn(store.catalogs))
-            .filter(|live| {
-                let steps = if live.is_live() && !is_undo { 2 } else { 1 };
-                let def_ok = if steps == 2 {
-                    next_definition_rev(live.row.definition_rev)
-                        .and_then(next_definition_rev)
-                        .is_ok()
-                } else {
-                    next_definition_rev(live.row.definition_rev).is_ok()
-                };
-                let last_epoch = self.floor(&live.row.surface_id).epoch.max(live.row.epoch);
-                def_ok && has_epoch_headroom(last_epoch, steps)
-            })
-            .map(|live| live.row.surface_id.clone())
-            .collect()
     }
 }
 
@@ -536,6 +510,50 @@ impl Store {
             .ok_or_else(unknown_kept)
     }
 
+    /// Eligible `here` destinations for one kept row, validated through the
+    /// exact `Reading::of_kept` -> `draw_saved` -> `plan_restore_here` path so
+    /// `kept_list.here` and `state_check.here` always agree.
+    fn kept_here(
+        &self,
+        inner: &Inner,
+        row: &KeptRow,
+        declared: &[&str],
+        now_ms: u64,
+    ) -> Vec<String> {
+        if !inner
+            .surfaces
+            .values()
+            .any(|live| live.row.panel_id == row.panel_id)
+        {
+            return Vec::new();
+        }
+        let whole = match self.backend.kept_whole(&row.kept_id, now_ms) {
+            Ok(Some(whole)) if !expired(&whole.row) => whole,
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "a2ui: a kept state could not be checked for restore");
+                return Vec::new();
+            }
+        };
+        let reading = Reading::of_kept(whole);
+        if reading.refused.is_some() {
+            return Vec::new();
+        }
+        let Some(panel) = &reading.panel else {
+            return Vec::new();
+        };
+        let Ok(drawn) = self.draw_saved(panel) else {
+            return Vec::new();
+        };
+        self.eligible_here(inner, &reading, &drawn, declared, now_ms)
+    }
+
+    /// [`Store::kept_list_declared`] in a composition that declares no slot.
+    #[cfg(test)]
+    pub(crate) fn kept_list(&self, input: &KeptListInput) -> Result<KeptListOutput, A2uiError> {
+        self.kept_list_declared(input, &[])
+    }
+
     /// `a2ui.kept_list`: the states keeper kept by itself, newest first, without
     /// what is in them. The person alone asks. What is too old by now is not
     /// answered, and removed once the clock is believed.
@@ -543,15 +561,20 @@ impl Store {
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
     )]
-    pub(crate) fn kept_list(&self, input: &KeptListInput) -> Result<KeptListOutput, A2uiError> {
+    pub(crate) fn kept_list_declared(
+        &self,
+        input: &KeptListInput,
+        declared: &[&str],
+    ) -> Result<KeptListOutput, A2uiError> {
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
         let rows = self.backend.kept(now_ms)?;
         let_go_of_old(self.backend.as_ref(), now_ms);
+        let seen = self.erasure_pending.load(Ordering::Acquire);
         match self.backend.wipe(now_ms) {
-            Ok(()) => self.erasure_pending.store(false, Ordering::SeqCst),
+            Ok(()) => self.clear_erasure_pending(seen),
             Err(error) => {
-                self.erasure_pending.store(true, Ordering::SeqCst);
+                self.mark_erasure_pending();
                 tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
             }
         }
@@ -562,7 +585,7 @@ impl Store {
             .filter(|row| !expired(row))
             .filter(|row| input.panel_id.as_ref().is_none_or(|id| *id == row.panel_id))
             .map(|row| KeptPanel {
-                here: inner.places_of(&row.panel_id, row.why, self),
+                here: self.kept_here(&inner, &row, declared, now_ms),
                 kept_id: row.kept_id,
                 panel_id: row.panel_id,
                 surface_id: row.surface_id,
@@ -622,15 +645,18 @@ impl Store {
                 ));
             }
         };
+        let seen = self.erasure_pending.load(Ordering::Acquire);
         let erasure_pending = match self.backend.wipe(now_ms) {
-            Ok(()) => false,
+            Ok(()) => {
+                self.clear_erasure_pending(seen);
+                false
+            }
             Err(error) => {
+                self.mark_erasure_pending();
                 tracing::warn!(%error, "a2ui: the file is rewritten later, a state was removed");
                 true
             }
         };
-        self.erasure_pending
-            .store(erasure_pending, Ordering::SeqCst);
         Ok(KeptRemoveOutput {
             removed,
             erasure_pending,

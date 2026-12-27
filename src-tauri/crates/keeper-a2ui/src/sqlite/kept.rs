@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use keeper_a2ui_api::saved::KeptWhy;
-use keeper_a2ui_api::{KeptContent, KeptRow, KeptState, KeptWhole, PortError, LIMITS};
+use keeper_a2ui_api::{KeptContent, KeptRow, KeptState, KeptWhole, PortError, UndoTarget, LIMITS};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use sha2::{Digest, Sha256};
@@ -299,11 +299,39 @@ fn opt_int(row: &Row<'_>, column: usize) -> Option<i64> {
     }
 }
 
+fn opt_nonneg_u64(row: &Row<'_>, column: usize) -> Option<u64> {
+    opt_int(row, column).and_then(|n| u64::try_from(n).ok())
+}
+
 fn opt_blob(row: &Row<'_>, column: usize) -> Option<Vec<u8>> {
     match row.get_ref(column) {
         Ok(ValueRef::Blob(bytes)) => Some(bytes.to_vec()),
         _ => None,
     }
+}
+
+/// Minimal structural check for a retained `definition` JSON object in [`trim`]:
+/// readable UTF-8, valid JSON numbers, and a JSON object carrying `catalog_id`
+/// and `components` without allocating component trees.
+#[derive(serde::Deserialize)]
+struct KeptDefinitionShape {
+    #[serde(rename = "catalog_id")]
+    _catalog_id: String,
+    #[serde(rename = "components")]
+    _components: Vec<serde::de::IgnoredAny>,
+}
+
+fn definition_intact(text: &str) -> bool {
+    !text.is_empty()
+        && crate::store::raw_json_numbers_supported(text)
+        && serde_json::from_str::<KeptDefinitionShape>(text).is_ok()
+}
+
+fn json_state_intact(text: &str) -> bool {
+    !text.is_empty()
+        && text.trim_start().starts_with('{')
+        && crate::store::raw_json_numbers_supported(text)
+        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
 }
 
 /// Recorded raw-blob inventory and digest for a `raw = 1` kept row.
@@ -448,10 +476,23 @@ pub(super) fn whole(
     };
     let content = conn
         .query_row(
-            "SELECT definition, state, raw_has_snapshot, raw_delta_count, raw_digest \
+            "SELECT definition, state, raw_has_snapshot, raw_delta_count, raw_digest, \
+             undo_epoch, undo_definition_rev, undo_revision \
              FROM kept_content WHERE seq = ?1",
             [seq],
             |row| {
+                let undo_target = match (
+                    opt_nonneg_u64(row, 5),
+                    opt_nonneg_u64(row, 6),
+                    opt_nonneg_u64(row, 7),
+                ) {
+                    (Some(epoch), Some(definition_rev), Some(revision)) => Some(UndoTarget {
+                        epoch,
+                        definition_rev,
+                        revision,
+                    }),
+                    _ => None,
+                };
                 Ok((
                     text_column(row, 0),
                     text_column(row, 1),
@@ -460,6 +501,7 @@ pub(super) fn whole(
                         delta_count: opt_int(row, 3),
                         digest: opt_blob(row, 4),
                     },
+                    undo_target,
                 ))
             },
         )
@@ -481,8 +523,8 @@ pub(super) fn whole(
             }
         }
     }
-    let (definition, state, mut state_lost) = match content {
-        Some((definition, state, integrity)) => {
+    let (definition, state, mut state_lost, undo_target) = match content {
+        Some((definition, state, integrity, undo_target)) => {
             let definition = match definition {
                 TextColumn::Text(text) => Some(text),
                 TextColumn::Null | TextColumn::Unreadable => None,
@@ -493,9 +535,9 @@ pub(super) fn whole(
                 (true, TextColumn::Null) => (None, !raw_blobs_intact(&integrity, &raw_blobs)),
                 (true, TextColumn::Text(_) | TextColumn::Unreadable) => (None, true),
             };
-            (definition, state, state_lost)
+            (definition, state, state_lost, undo_target)
         }
-        None => (None, None, true),
+        None => (None, None, true, None),
     };
     state_lost |= blob_lost;
     let blobs = raw_blobs.into_iter().map(|(_, bytes)| bytes).collect();
@@ -506,7 +548,72 @@ pub(super) fn whole(
         definition,
         state,
         blobs,
+        undo_target,
     }))
+}
+
+/// Compact retained `kept` sequences into `1..=n` in ascending `seq` order,
+/// updating `kept`, `kept_content`, and `kept_blob` in lockstep when
+/// `max_seq == i64::MAX`. Renumbers through distinct unused negative temporary
+/// values first with foreign-key checks deferred to `COMMIT`, so there are zero
+/// `PRIMARY KEY` / `UNIQUE` or `FOREIGN KEY` collisions.
+fn compact_sequences(tx: &Transaction<'_>) -> Result<i64, PortError> {
+    let old_seqs: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT seq FROM kept ORDER BY seq ASC")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        rows
+    };
+    if old_seqs.is_empty() {
+        return Ok(0);
+    }
+    let existing: BTreeSet<i64> = old_seqs.iter().copied().collect();
+    let mut temps = Vec::with_capacity(old_seqs.len());
+    let mut candidate = -1_i64;
+    while temps.len() < old_seqs.len() {
+        if !existing.contains(&candidate) {
+            temps.push(candidate);
+        }
+        candidate = candidate.checked_sub(1).ok_or_else(|| {
+            PortError::Storage("could not allocate temporary kept sequences".to_owned())
+        })?;
+    }
+    tx.pragma_update(None, "defer_foreign_keys", true)
+        .map_err(storage)?;
+    {
+        let mut update_kept = tx
+            .prepare("UPDATE kept SET seq = ?2 WHERE seq = ?1")
+            .map_err(storage)?;
+        let mut update_content = tx
+            .prepare("UPDATE kept_content SET seq = ?2 WHERE seq = ?1")
+            .map_err(storage)?;
+        let mut update_blob = tx
+            .prepare("UPDATE kept_blob SET kept_seq = ?2 WHERE kept_seq = ?1")
+            .map_err(storage)?;
+        for (&old, &tmp) in old_seqs.iter().zip(&temps) {
+            update_kept.execute(params![old, tmp]).map_err(storage)?;
+            update_content.execute(params![old, tmp]).map_err(storage)?;
+            update_blob.execute(params![old, tmp]).map_err(storage)?;
+        }
+        for (index, &tmp) in temps.iter().enumerate() {
+            let new_seq = i64::try_from(index + 1).map_err(storage)?;
+            update_kept
+                .execute(params![tmp, new_seq])
+                .map_err(storage)?;
+            update_content
+                .execute(params![tmp, new_seq])
+                .map_err(storage)?;
+            update_blob
+                .execute(params![tmp, new_seq])
+                .map_err(storage)?;
+        }
+    }
+    i64::try_from(old_seqs.len()).map_err(storage)
 }
 
 /// Keep `state`, then let go what passes a bound.
@@ -586,6 +693,11 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
             |r| r.get(0),
         )
         .map_err(storage)?;
+    let max_seq = if max_seq == i64::MAX {
+        compact_sequences(tx)?
+    } else {
+        max_seq
+    };
     let seq = max_seq
         .max(0)
         .checked_add(1)
@@ -610,13 +722,25 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
         ],
     )
     .map_err(storage)?;
+    let undo_epoch = state.undo_target.map(|t| to_sql(t.epoch));
+    let undo_definition_rev = state.undo_target.map(|t| to_sql(t.definition_rev));
+    let undo_revision = state.undo_target.map(|t| to_sql(t.revision));
     match &state.content {
         KeptContent::Json {
             definition, state, ..
         } => {
             tx.execute(
-                "INSERT INTO kept_content (seq, definition, state) VALUES (?1, ?2, ?3)",
-                params![seq, definition, state],
+                "INSERT INTO kept_content \
+                 (seq, definition, state, undo_epoch, undo_definition_rev, undo_revision) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    seq,
+                    definition,
+                    state,
+                    undo_epoch,
+                    undo_definition_rev,
+                    undo_revision,
+                ],
             )
             .map_err(storage)?;
         }
@@ -628,9 +752,17 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
             let digest = raw_blob_digest(&[(0, snapshot.as_slice())]);
             tx.execute(
                 "INSERT INTO kept_content \
-                 (seq, definition, state, raw_has_snapshot, raw_delta_count, raw_digest) \
-                 VALUES (?1, ?2, NULL, 1, 0, ?3)",
-                params![seq, definition, digest.as_slice()],
+                 (seq, definition, state, raw_has_snapshot, raw_delta_count, raw_digest, \
+                  undo_epoch, undo_definition_rev, undo_revision) \
+                 VALUES (?1, ?2, NULL, 1, 0, ?3, ?4, ?5, ?6)",
+                params![
+                    seq,
+                    definition,
+                    digest.as_slice(),
+                    undo_epoch,
+                    undo_definition_rev,
+                    undo_revision,
+                ],
             )
             .map_err(storage)?;
             tx.execute(
@@ -779,6 +911,9 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
 
     let mut rows = Vec::new();
     {
+        let mut blob_stmt = tx
+            .prepare("SELECT seq, bytes FROM kept_blob WHERE kept_seq = ?1 ORDER BY seq")
+            .map_err(storage)?;
         let mut stmt = tx
             .prepare(
                 "SELECT k.seq, k.panel_id, k.weight, k.bytes, \
@@ -786,8 +921,12 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                  c.seq IS NOT NULL, \
                  COALESCE(length(CAST(c.definition AS BLOB)), 0), \
                  COALESCE(length(CAST(c.state AS BLOB)), 0), \
-                 c.state IS NOT NULL, \
-                 k.raw \
+                 c.definition, \
+                 c.state, \
+                 k.raw, \
+                 c.raw_has_snapshot, \
+                 c.raw_delta_count, \
+                 c.raw_digest \
                  FROM kept k LEFT JOIN kept_content c ON c.seq = k.seq",
             )
             .map_err(storage)?;
@@ -804,19 +943,52 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                     .unwrap_or(0)
             };
             let has_content = row.get::<_, bool>(5).unwrap_or(false);
-            let has_state = row.get::<_, bool>(8).unwrap_or(false);
-            let raw = match row.get_ref(9) {
+            let raw = match row.get_ref(10) {
                 Ok(ValueRef::Integer(n)) => Some(n),
                 _ => None,
             };
             let blobs_len = blob_bytes.get(&seq).copied().unwrap_or(0);
-            let content_intact = bytes_valid
-                && has_content
-                && match raw {
-                    Some(0) => has_state,
-                    Some(1) => blobs_len > 0,
+            let definition_ok = has_content
+                && matches!(
+                    text_column(row, 8),
+                    TextColumn::Text(ref text) if definition_intact(text)
+                );
+            let state_ok = if bytes_valid && definition_ok {
+                match raw {
+                    Some(0) => matches!(
+                        text_column(row, 9),
+                        TextColumn::Text(ref text) if json_state_intact(text)
+                    ),
+                    Some(1) if matches!(text_column(row, 9), TextColumn::Null) => {
+                        let integrity = RawIntegrity {
+                            has_snapshot: opt_int(row, 11),
+                            delta_count: opt_int(row, 12),
+                            digest: opt_blob(row, 13),
+                        };
+                        let mut raw_blobs = Vec::new();
+                        let mut blob_lost = false;
+                        {
+                            let mut blob_rows = blob_stmt.query([seq]).map_err(storage)?;
+                            while let Some(blob_row) = blob_rows.next().map_err(storage)? {
+                                match (blob_row.get_ref(0), blob_row.get_ref(1)) {
+                                    (
+                                        Ok(ValueRef::Integer(blob_seq)),
+                                        Ok(ValueRef::Blob(bytes)),
+                                    ) => {
+                                        raw_blobs.push((blob_seq, bytes.to_owned()));
+                                    }
+                                    _ => blob_lost = true,
+                                }
+                            }
+                        }
+                        !blob_lost && raw_blobs_intact(&integrity, &raw_blobs)
+                    }
                     _ => false,
-                };
+                }
+            } else {
+                false
+            };
+            let content_intact = bytes_valid && definition_ok && state_ok;
             // Corrupt or missing-content rows get the lowest priority (`-1`)
             // and only their actual remaining payload bytes (never claimed
             // `kept.bytes`), so they are evicted first and never displace valid
@@ -1001,8 +1173,18 @@ mod tests {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     const NOW: u64 = 1_766_016_000_000;
 
-    /// The state `n` of `panel`, `bytes` long, kept at `at`.
+    const TEST_DEFINITION: &str = r#"{"catalog_id":"keeper:a2ui/v1","components":[]}"#;
+
+    /// The state `n` of `panel`, `bytes` long (exact for `bytes >= 55`), kept at `at`.
     fn state(panel: &str, n: u64, bytes: usize, at: u64) -> KeptState {
+        let state_json = if bytes >= TEST_DEFINITION.len() + 8 {
+            format!(
+                r#"{{"v":"{}"}}"#,
+                "y".repeat(bytes - TEST_DEFINITION.len() - 8)
+            )
+        } else {
+            "{}".to_owned()
+        };
         KeptState {
             kept_id: format!("{panel}-{n}"),
             panel_id: panel.to_owned(),
@@ -1012,9 +1194,10 @@ mod tests {
             wire_authored: true,
             content: KeptContent::Json {
                 title: None,
-                definition: String::new(),
-                state: "y".repeat(bytes),
+                definition: TEST_DEFINITION.to_owned(),
+                state: state_json,
             },
+            undo_target: None,
         }
     }
 
@@ -1736,7 +1919,16 @@ mod tests {
             .expect("read")
             .expect("present");
         assert!(!whole.state_lost);
-        assert_eq!(whole.state.as_deref(), Some(&*"y".repeat(64)));
+        assert_eq!(
+            whole.state.as_deref(),
+            Some(
+                format!(
+                    r#"{{"v":"{}"}}"#,
+                    "y".repeat(64 - TEST_DEFINITION.len() - 8)
+                )
+                .as_str()
+            )
+        );
 
         // Orphans were cleaned up.
         let conn = Connection::open(backend.path()).expect("db");
@@ -1747,5 +1939,68 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM kept_blob", [], |r| r.get(0))
             .expect("count");
         assert_eq!((content_count, blob_count), (1, 0));
+    }
+
+    /// LOW 4 (sqlite unit): compacting sequences when a retained row sits at
+    /// `seq = i64::MAX` (including alongside an existing negative `seq` and
+    /// `kept_blob` children, plus triggering `trim` eviction in the same commit)
+    /// succeeds, preserves ascending order and children, and passes
+    /// `PRAGMA foreign_key_check`.
+    #[test]
+    fn sequence_compaction_at_i64_max_handles_negative_seqs_blobs_and_trim() {
+        let (_dir, backend) = open();
+        for n in 0..9 {
+            put(&backend, state("p", n, 64, NOW));
+        }
+        let mut raw_state = state("p", 9, 64, NOW);
+        raw_state.content = KeptContent::Blob {
+            title: Some("raw".to_owned()),
+            definition: TEST_DEFINITION.to_owned(),
+            snapshot: b"raw-blob-payload".to_vec(),
+        };
+        put(&backend, raw_state);
+        assert_eq!(ids(&backend).len(), 10);
+
+        let conn = Connection::open(backend.path()).expect("db");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        // Move seq = 1 to -1 (pre-existing negative seq) and seq = 10 (raw) to i64::MAX.
+        conn.execute("UPDATE kept SET seq = -1 WHERE seq = 1", [])
+            .expect("neg kept");
+        conn.execute("UPDATE kept_content SET seq = -1 WHERE seq = 1", [])
+            .expect("neg content");
+        conn.execute("UPDATE kept SET seq = ?1 WHERE seq = 10", [i64::MAX])
+            .expect("max kept");
+        conn.execute(
+            "UPDATE kept_content SET seq = ?1 WHERE seq = 10",
+            [i64::MAX],
+        )
+        .expect("max content");
+        conn.execute(
+            "UPDATE kept_blob SET kept_seq = ?1 WHERE kept_seq = 10",
+            [i64::MAX],
+        )
+        .expect("max blob");
+        drop(conn);
+
+        // 11th keep compacts 1..=10, inserts at 11, and trims oldest (`p-0`).
+        put(&backend, state("p", 10, 64, NOW));
+        let expected: Vec<String> = (1..=10).map(|n| format!("p-{n}")).collect();
+        assert_eq!(ids(&backend), expected);
+
+        let raw_whole = backend
+            .kept_whole("p-9", NOW)
+            .expect("read raw")
+            .expect("present");
+        assert!(!raw_whole.state_lost);
+        assert_eq!(raw_whole.blobs, vec![b"raw-blob-payload".to_vec()]);
+
+        let conn = Connection::open(backend.path()).expect("db");
+        let fk_errors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .expect("fk check");
+        assert_eq!(fk_errors, 0);
     }
 }

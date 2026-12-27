@@ -123,7 +123,10 @@ const MIGRATIONS: &[&str] = &[
         state TEXT,
         raw_has_snapshot INTEGER,
         raw_delta_count INTEGER,
-        raw_digest BLOB
+        raw_digest BLOB,
+        undo_epoch INTEGER,
+        undo_definition_rev INTEGER,
+        undo_revision INTEGER
     ) STRICT;
     CREATE TABLE kept_blob (
         kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
@@ -447,6 +450,43 @@ fn cut_the_log(conn: &Connection) -> bool {
     cut
 }
 
+/// Ensure a schema-v7 `kept_content` table created by an earlier dev build of
+/// this branch carries all optional metadata columns added before release.
+/// Skipped if `kept_content` itself is absent (damage recovery).
+fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError> {
+    let existing: BTreeSet<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(kept_content)")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)?;
+        rows
+    };
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for (column, ddl) in [
+        ("raw_has_snapshot", "INTEGER"),
+        ("raw_delta_count", "INTEGER"),
+        ("raw_digest", "BLOB"),
+        ("undo_epoch", "INTEGER"),
+        ("undo_definition_rev", "INTEGER"),
+        ("undo_revision", "INTEGER"),
+    ] {
+        if !existing.contains(column) {
+            tx.execute(
+                &format!("ALTER TABLE kept_content ADD COLUMN {column} {ddl}"),
+                [],
+            )
+            .map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), PortError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -462,6 +502,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
         )));
     }
     if applied == MIGRATIONS.len() {
+        ensure_v7_kept_content_columns(&tx)?;
         return tx.commit().map_err(storage);
     }
     for step in &MIGRATIONS[applied..] {
@@ -1477,5 +1518,125 @@ mod tests {
             )
             .expect("count");
         assert_eq!(left, 0, "the cascade removed state");
+    }
+
+    /// LOW 6: reopening an earlier branch-v7 DB missing `raw_has_snapshot`,
+    /// `raw_delta_count`, `raw_digest`, and `undo_*` adds those columns cleanly,
+    /// keeps pre-existing JSON kept states readable, and marks pre-existing
+    /// integrity-less raw states as `state_lost = true`.
+    #[test]
+    fn older_v7_kept_content_adds_missing_columns_and_guards_raw_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(dir.path().join(DIR)).expect("dir");
+        let conn = Connection::open(dir.path().join(DIR).join(FILE)).expect("conn");
+        for step in &MIGRATIONS[..6] {
+            conn.execute_batch(step).expect("v1..v6");
+        }
+        conn.execute("INSERT INTO meta (key, value) VALUES ('peer_id', 11)", [])
+            .expect("peer");
+        // Create an earlier dev v7 `kept_content` without `raw_*` or `undo_*`.
+        conn.execute_batch(
+            "CREATE TABLE kept (
+                seq INTEGER PRIMARY KEY,
+                kept_id TEXT NOT NULL UNIQUE,
+                panel_id TEXT NOT NULL,
+                surface_id TEXT NOT NULL,
+                why TEXT NOT NULL,
+                weight INTEGER NOT NULL,
+                kept_at_ms INTEGER NOT NULL,
+                counted_from_ms INTEGER NOT NULL,
+                wire_authored INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                raw INTEGER NOT NULL,
+                title TEXT
+            ) STRICT;
+            CREATE TABLE kept_content (
+                seq INTEGER PRIMARY KEY REFERENCES kept ON DELETE CASCADE,
+                definition TEXT,
+                state TEXT
+            ) STRICT;
+            CREATE TABLE kept_blob (
+                kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                bytes BLOB NOT NULL,
+                PRIMARY KEY (kept_seq, seq)
+            ) STRICT;
+            ALTER TABLE surface ADD COLUMN unread_restore INTEGER NOT NULL DEFAULT 0;",
+        )
+        .expect("old v7 schema");
+        conn.execute(
+            "INSERT INTO kept (seq, kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+             counted_from_ms, wire_authored, bytes, raw, title) \
+             VALUES (1, 'json-1', 'p1', 's1', 'dismissed', 3, 1766016000000, 0, 1, 50, 0, 'J')",
+            [],
+        )
+        .expect("json kept");
+        conn.execute(
+            "INSERT INTO kept_content (seq, definition, state) \
+             VALUES (1, '{\"catalog_id\":\"keeper:a2ui/v1\",\"components\":[]}', '{\"ok\":1}')",
+            [],
+        )
+        .expect("json content");
+        conn.execute(
+            "INSERT INTO kept (seq, kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+             counted_from_ms, wire_authored, bytes, raw, title) \
+             VALUES (2, 'raw-1', 'p2', 's2', 'restored_over', 3, 1766016000000, 0, 1, 50, 1, 'R')",
+            [],
+        )
+        .expect("raw kept");
+        conn.execute(
+            "INSERT INTO kept_content (seq, definition, state) \
+             VALUES (2, '{\"catalog_id\":\"keeper:a2ui/v1\",\"components\":[]}', NULL)",
+            [],
+        )
+        .expect("raw content");
+        conn.execute(
+            "INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (2, 0, x'010203')",
+            [],
+        )
+        .expect("raw blob");
+        conn.pragma_update(None, "user_version", 7).expect("v7");
+        drop(conn);
+
+        let backend = LocalSqliteBackend::open(dir.path()).expect("open older v7");
+
+        // Verify all expected columns now exist on `kept_content`.
+        let cols: BTreeSet<String> = backend
+            .conn()
+            .expect("conn")
+            .prepare("PRAGMA table_info(kept_content)")
+            .expect("pragma")
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("cols");
+        for expected in [
+            "raw_has_snapshot",
+            "raw_delta_count",
+            "raw_digest",
+            "undo_epoch",
+            "undo_definition_rev",
+            "undo_revision",
+        ] {
+            assert!(cols.contains(expected), "missing column {expected}");
+        }
+
+        let json_whole = backend
+            .kept_whole("json-1", 1_766_016_000_000)
+            .expect("read json")
+            .expect("present");
+        assert!(!json_whole.state_lost);
+        assert_eq!(json_whole.state.as_deref(), Some("{\"ok\":1}"));
+        assert_eq!(json_whole.undo_target, None);
+
+        let raw_whole = backend
+            .kept_whole("raw-1", 1_766_016_000_000)
+            .expect("read raw")
+            .expect("present");
+        assert!(
+            raw_whole.state_lost,
+            "integrity-less raw row must be marked state_lost"
+        );
+        assert_eq!(raw_whole.undo_target, None);
     }
 }

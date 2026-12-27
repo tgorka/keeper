@@ -18,7 +18,7 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
 use keeper_a2ui_api::{
-    reason, Change, KeptState, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, LIMITS,
+    reason, Change, KeptState, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, UndoTarget, LIMITS,
 };
 use keeper_graph_protocol::{okf, tag};
 use loro::LoroDoc;
@@ -166,7 +166,7 @@ fn sealed(mut panel: SavedPanel) -> Result<String, A2uiError> {
 ///
 /// String literals (`\"`, `\\`, `\uXXXX`, etc.) are skipped so digits inside
 /// strings are ignored.
-pub(super) fn raw_json_numbers_supported(text: &str) -> bool {
+pub(crate) fn raw_json_numbers_supported(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -263,24 +263,30 @@ pub(super) fn raw_json_numbers_supported(text: &str) -> bool {
 }
 
 /// What could be read of a file's text.
-struct Reading {
+pub(super) struct Reading {
     /// Its members, where they are what they should be. A newer file's are
     /// those this keeper knows, to be looked at and never drawn.
-    panel: Option<SavedPanel>,
+    pub(super) panel: Option<SavedPanel>,
     /// Of a damaged kept state: what is left of it, and what is lost.
     parts: Option<SavedParts>,
     /// Its digest is another one, or gone.
     changed: bool,
     /// Why it is not drawn whatever it holds.
-    refused: Option<A2uiError>,
-    /// Whether the source is an Undo backup (`KeptWhy::RestoredOver`).
-    is_undo: bool,
+    pub(super) refused: Option<A2uiError>,
+    /// Originating `(surface_id, UndoTarget)` when the source is an Undo backup
+    /// (`KeptWhy::RestoredOver`) with a recorded post-restore target.
+    terminal_undo: Option<(String, UndoTarget)>,
 }
 
 impl Reading {
     /// Of a state keeper kept by itself.
-    fn of_kept(kept: KeptWhole) -> Self {
-        let is_undo = kept.row.why == KeptWhy::RestoredOver;
+    pub(super) fn of_kept(kept: KeptWhole) -> Self {
+        let terminal_undo = (kept.row.why == KeptWhy::RestoredOver)
+            .then(|| {
+                kept.undo_target
+                    .map(|target| (kept.row.surface_id.clone(), target))
+            })
+            .flatten();
         let (panel, parts) = saved_of(kept);
         Self {
             refused: panel
@@ -289,7 +295,7 @@ impl Reading {
             panel,
             parts,
             changed: false,
-            is_undo,
+            terminal_undo,
         }
     }
 
@@ -299,7 +305,7 @@ impl Reading {
             parts: None,
             changed: false,
             refused: Some(error),
-            is_undo: false,
+            terminal_undo: None,
         }
     }
 
@@ -354,7 +360,7 @@ impl Reading {
             parts: None,
             changed,
             refused,
-            is_undo: false,
+            terminal_undo: None,
         }
     }
 }
@@ -466,7 +472,7 @@ fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<(Definition, St
 }
 
 /// A saved state that passed every check, ready to be drawn.
-struct Drawn {
+pub(super) struct Drawn {
     /// Without a slot.
     definition: Definition,
     /// `definition` as a row keeps it.
@@ -594,6 +600,7 @@ struct HerePlan {
     definition: Definition,
     text: String,
     kept: Option<KeptState>,
+    offer_undo: bool,
     definition_rev: u64,
     epoch: u64,
 }
@@ -673,7 +680,7 @@ impl Store {
     /// definition and `/state`, builds the Loro document, verifies lossless
     /// round-trip equality, and checks all live bounds on the resulting state
     /// and snapshot.
-    fn draw_saved(&self, panel: &SavedPanel) -> Result<Drawn, A2uiError> {
+    pub(super) fn draw_saved(&self, panel: &SavedPanel) -> Result<Drawn, A2uiError> {
         let (definition, text) = drawable(panel, self.catalogs)?;
         let mut doc = self.codec.empty(self.peer)?;
         self.codec
@@ -712,10 +719,14 @@ impl Store {
     /// `drawn_text`) can be restored in place onto `live`: checks panel
     /// identity, catalog drawability, destination-specific `slot` +
     /// `catalog_digest` envelope size (`a2uiBatchMaxBytes`), counter headroom
-    /// for both the restore and an immediate Undo transition within `MAX_SAFE`,
-    /// and the reconstructed Undo backup's own restore validity.
+    /// for both the restore and an immediate Undo transition within `MAX_SAFE`
+    /// (allowing the final counter slot ONLY for an unmodified immediate Undo
+    /// targeting the originating `surface_id` at its exact post-restore
+    /// `(epoch, definition_rev, revision)`), and ALWAYS preserves the displaced
+    /// live state transactionally in `kept` (omitting `undo` from the response
+    /// when no further in-place transition remains).
     ///
-    /// Used by both `a2ui.state_check` (to build `here`) and
+    /// Used by `a2ui.state_check`, `a2ui.kept_list`, and
     /// `a2ui.surface_restore(here = Some(..))` so advertised destinations and
     /// actual restore eligibility cannot diverge.
     #[allow(clippy::too_many_arguments, reason = "one shared restore-here planner")]
@@ -727,7 +738,7 @@ impl Store {
         drawn_definition: &Definition,
         drawn_text: &str,
         declared: &[&str],
-        is_undo: bool,
+        terminal_undo: Option<&(String, UndoTarget)>,
         now: u64,
     ) -> Result<HerePlan, A2uiError> {
         if live.row.panel_id != panel.panel_id {
@@ -761,19 +772,26 @@ impl Store {
             drawn_text.to_owned()
         };
 
-        // Ensure counter headroom for the restore transition AND (whenever an
-        // Undo backup will be returned) an immediate Undo transition. If an
-        // Undo itself runs on the final available counter slot, it restores the
-        // previous state cleanly without returning an unusable redo id.
+        // Ensure counter headroom for the restore transition AND an immediate
+        // Undo transition. The final single counter slot is permitted ONLY for
+        // an immediate, unmodified Undo targeting the originating `surface_id`
+        // at its exact post-restore `(epoch, definition_rev, revision)`.
         let definition_rev = next_definition_rev(live.row.definition_rev)?;
         let epoch = inner.next_epoch(&live.row.surface_id)?;
         let def_has_second = next_definition_rev(definition_rev).is_ok();
         let epoch_has_second = has_epoch_headroom(epoch, 1);
-        let keep_undo = if !live.is_live() {
+        let terminal_undo_match = terminal_undo.is_some_and(|(origin_surface, target)| {
+            live.is_live()
+                && live.row.surface_id == *origin_surface
+                && live.row.epoch == target.epoch
+                && live.row.definition_rev == target.definition_rev
+                && live.row.revision == target.revision
+        });
+        let offer_undo = if !live.is_live() {
             false
         } else if def_has_second && epoch_has_second {
             true
-        } else if is_undo {
+        } else if terminal_undo_match {
             false
         } else if !def_has_second {
             return Err(A2uiError::internal(
@@ -783,8 +801,21 @@ impl Store {
             return Err(A2uiError::internal("the surface epochs are exhausted"));
         };
 
-        let kept = if keep_undo {
-            last_state(live, KeptWhy::RestoredOver, now)?
+        // Never skip keeping the displaced live state: even on the final
+        // counter slot, preserve it transactionally in `kept` and refuse
+        // replacement if preservation cannot be guaranteed.
+        let kept = if live.is_live() {
+            let mut state = last_state(live, KeptWhy::RestoredOver, now)?;
+            if offer_undo {
+                if let Some(state) = &mut state {
+                    state.undo_target = Some(UndoTarget {
+                        epoch,
+                        definition_rev,
+                        revision: live.row.revision + 1,
+                    });
+                }
+            }
+            state
         } else {
             None
         };
@@ -792,14 +823,14 @@ impl Store {
             self.keepable(kept)?;
             // Validate the backup through the exact restore path (including any
             // digest and slot envelope added when restoring back `here`) so we
-            // never replace a live panel with an unusable undo (D-125).
+            // never replace a live panel with an unusable backup (D-125).
             let backup_reading = Reading::of_kept(whole_of(kept));
             if let Some(refused) = backup_reading.refused {
                 return Err(refused);
             }
             let backup_panel = backup_reading.panel.ok_or_else(damaged)?;
             let backup_drawn = self.draw_saved(&backup_panel)?;
-            if definition.slot.is_some() {
+            if offer_undo && definition.slot.is_some() {
                 let mut undo_definition = backup_drawn.definition;
                 undo_definition.slot.clone_from(&definition.slot);
                 undo_definition.stored()?;
@@ -810,9 +841,44 @@ impl Store {
             definition,
             text,
             kept,
+            offer_undo,
             definition_rev,
             epoch,
         })
+    }
+
+    /// All held surfaces of `panel`'s `panel_id` that pass
+    /// [`Store::plan_restore_here`], shared by `state_check` and `kept_list`.
+    pub(super) fn eligible_here(
+        &self,
+        inner: &Inner,
+        reading: &Reading,
+        drawn: &Drawn,
+        declared: &[&str],
+        now: u64,
+    ) -> Vec<String> {
+        let Some(panel) = &reading.panel else {
+            return Vec::new();
+        };
+        inner
+            .surfaces
+            .values()
+            .filter(|live| live.row.panel_id == panel.panel_id)
+            .filter(|live| {
+                self.plan_restore_here(
+                    inner,
+                    live,
+                    panel,
+                    &drawn.definition,
+                    &drawn.text,
+                    declared,
+                    reading.terminal_undo.as_ref(),
+                    now,
+                )
+                .is_ok()
+            })
+            .map(|live| live.row.surface_id.clone())
+            .collect()
     }
 
     /// [`Store::state_check_declared`] in a composition that declares no slot.
@@ -862,25 +928,7 @@ impl Store {
                     None => Vec::new(),
                     Some(drawn) => {
                         let check_now = self.clock.now_ms();
-                        inner
-                            .surfaces
-                            .values()
-                            .filter(|live| live.row.panel_id == panel.panel_id)
-                            .filter(|live| {
-                                self.plan_restore_here(
-                                    &inner,
-                                    live,
-                                    panel,
-                                    &drawn.definition,
-                                    &drawn.text,
-                                    declared,
-                                    reading.is_undo,
-                                    check_now,
-                                )
-                                .is_ok()
-                            })
-                            .map(|live| live.row.surface_id.clone())
-                            .collect()
+                        self.eligible_here(&inner, &reading, drawn, declared, check_now)
                     }
                 };
                 (now, here)
@@ -955,7 +1003,14 @@ impl Store {
                 let taken = input.kept_id.as_ref().map(|kept_id| Change::TakeKept {
                     kept_id: kept_id.clone(),
                 });
-                self.restore_here(&id, panel, drawn, declared, taken, reading.is_undo)?
+                self.restore_here(
+                    &id,
+                    panel,
+                    drawn,
+                    declared,
+                    taken,
+                    reading.terminal_undo.as_ref(),
+                )?
             } else {
                 (self.restore_beside(&id, panel, drawn)?, None)
             };
@@ -985,7 +1040,7 @@ impl Store {
         drawn: Drawn,
         declared: &[&str],
         taken: Option<Change>,
-        is_undo: bool,
+        terminal_undo: Option<&(String, UndoTarget)>,
     ) -> Result<(u64, Option<String>), A2uiError> {
         let mut inner = self.write()?;
         let live = inner
@@ -1000,10 +1055,13 @@ impl Store {
             &drawn.definition,
             &drawn.text,
             declared,
-            is_undo,
+            terminal_undo,
             now,
         )?;
-        let undo = plan.kept.as_ref().map(|kept| kept.kept_id.clone());
+        let undo = plan
+            .offer_undo
+            .then(|| plan.kept.as_ref().map(|kept| kept.kept_id.clone()))
+            .flatten();
         let mut row = SurfaceRow {
             title: panel.title,
             definition_rev: plan.definition_rev,

@@ -44,7 +44,7 @@ pub use catalog::{Catalog, CATALOG_JSON, GRAPH_CATALOG_JSON};
 pub use ports::{
     strip_header, ActionRecord, Arrival, Change, Floor, Floors, KeptContent, KeptRow, KeptState,
     KeptWhole, PeerId, PortError, Receipt, Remote, RemoteCallback, SnapshotRow, StateBackend,
-    StateCodec, StoredSurface, SurfaceRow, CODEC, CODEC_HEADER, CODEC_VERSION,
+    StateCodec, StoredSurface, SurfaceRow, UndoTarget, CODEC, CODEC_HEADER, CODEC_VERSION,
 };
 
 /// The module's id.

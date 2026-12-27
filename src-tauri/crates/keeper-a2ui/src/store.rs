@@ -46,6 +46,7 @@ mod saved;
 
 use kept::{last_state, noted};
 use saved::new_panel_id;
+pub(crate) use saved::raw_json_numbers_supported;
 
 /// Who calls: the person, through keeper's shell, or an agent, through
 /// keeper's socket (`Caller::Local` and `Caller::Wire` of the runtime).
@@ -445,9 +446,10 @@ pub struct Store {
     peer: PeerId,
     /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
     keeps_at_most: AtomicU64,
-    /// A prior disk rewrite failed (e.g. a concurrent reader held the database
-    /// open); subsequent calls retry until `VACUUM` + WAL truncation succeed.
-    erasure_pending: AtomicBool,
+    /// Non-zero while a prior disk rewrite failed (e.g. a concurrent reader held
+    /// the database open); carries a monotonic generation so a concurrent new
+    /// failure is never clobbered by a racing retry completion.
+    erasure_pending: AtomicU64,
     inner: RwLock<Inner>,
     /// Locked only while `inner` is (lock order: `inner`, then this).
     subscribers: Mutex<Vec<Subscriber>>,
@@ -895,7 +897,7 @@ impl Store {
             clock,
             peer,
             keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
-            erasure_pending: AtomicBool::new(erasure_pending),
+            erasure_pending: AtomicU64::new(u64::from(erasure_pending)),
             inner: RwLock::new(inner),
             subscribers: Mutex::new(Vec::new()),
         })
@@ -909,14 +911,45 @@ impl Store {
         Self::open(Box::new(LocalSqliteBackend::open(data_dir)?), clock)
     }
 
+    /// Whether a previously deferred physical disk rewrite is still pending.
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "used by module.rs under the `module` feature")
+    )]
+    pub(crate) fn has_erasure_pending(&self) -> bool {
+        self.erasure_pending.load(Ordering::Acquire) != 0
+    }
+
+    /// Record that physical erasure is pending, bumping the generation so an
+    /// in-flight retry that started before this failure cannot clear it.
+    pub(super) fn mark_erasure_pending(&self) {
+        let _ = self
+            .erasure_pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(if cur == u64::MAX { 1 } else { cur + 1 })
+            });
+    }
+
+    /// Clear `erasure_pending` only if no newer failure bumped the generation
+    /// past `seen`.
+    pub(super) fn clear_erasure_pending(&self, seen: u64) {
+        if seen != 0 {
+            let _ =
+                self.erasure_pending
+                    .compare_exchange(seen, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
     /// Retry a previously deferred physical disk rewrite once readers release
-    /// the database; cheap no-op when none is pending.
-    pub(super) fn retry_erasure(&self) {
-        if !self.erasure_pending.load(Ordering::SeqCst) {
+    /// the database; cheap no-op (one atomic load, zero DB locks) when none is
+    /// pending.
+    pub(crate) fn retry_erasure(&self) {
+        let seen = self.erasure_pending.load(Ordering::Acquire);
+        if seen == 0 {
             return;
         }
         match self.backend.wipe(self.clock.now_ms()) {
-            Ok(()) => self.erasure_pending.store(false, Ordering::SeqCst),
+            Ok(()) => self.clear_erasure_pending(seen),
             Err(error) => {
                 tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
             }
@@ -1944,6 +1977,19 @@ impl Store {
     /// As [`Store::state_get`]; `INVALID_ARGUMENT` `a2ui_surface_id` for an
     /// agent naming none.
     pub fn watch(&self, caller: Caller, input: StateWatchInput) -> Result<Watch, A2uiError> {
+        self.retry_erasure();
+        self.watch_memory(caller, input)
+    }
+
+    /// Memory-only watch registration under the store's read lock, used by
+    /// `module.rs` so opening a stream on the async runtime never blocks on
+    /// disk I/O (deferred erasure, when pending, is offloaded via
+    /// `spawn_blocking`).
+    pub(crate) fn watch_memory(
+        &self,
+        caller: Caller,
+        input: StateWatchInput,
+    ) -> Result<Watch, A2uiError> {
         if caller == Caller::Agent && input.surface_id.is_none() {
             return Err(A2uiError::refuse(
                 reason::SURFACE_ID,
@@ -2034,6 +2080,7 @@ impl Store {
         surface_id: &str,
         blob: &[u8],
     ) -> Result<Imported, A2uiError> {
+        self.retry_erasure();
         traced(surface_id, blob.len(), || {
             validate::surface_id(surface_id)?;
             blob_bytes(blob.len())?;
@@ -2136,6 +2183,7 @@ impl Store {
     /// a refused arrival changes, and none is retried until its row changes.
     #[must_use]
     pub fn arrive(&self, arrival: Arrival) -> Receipt {
+        self.retry_erasure();
         let id = arrival.surface_id;
         if validate::surface_id(&id).is_err() {
             tracing::warn!(

@@ -156,6 +156,17 @@ pub struct StoredSurface {
     pub unreadable: bool,
 }
 
+/// The exact post-restore surface version a [`KeptWhy::RestoredOver`] backup
+/// was created to undo, binding terminal-slot Undo eligibility (when only one
+/// counter transition remains) to the originating surface without intervening
+/// mutations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoTarget {
+    pub epoch: u64,
+    pub definition_rev: u64,
+    pub revision: u64,
+}
+
 /// A panel's last state, to be kept on this device alone (D-125).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeptState {
@@ -169,6 +180,10 @@ pub struct KeptState {
     pub kept_at_ms: u64,
     pub wire_authored: bool,
     pub content: KeptContent,
+    /// Present for a [`KeptWhy::RestoredOver`] backup that returned an `undo`
+    /// id: the originating surface's post-restore `(epoch, definition_rev,
+    /// revision)`.
+    pub undo_target: Option<UndoTarget>,
 }
 
 impl KeptState {
@@ -251,6 +266,9 @@ pub struct KeptWhole {
     pub state: Option<String>,
     /// A snapshot and the deltas after it, in order.
     pub blobs: Vec<Vec<u8>>,
+    /// The originating post-restore surface version for a
+    /// [`KeptWhy::RestoredOver`] backup, if recorded.
+    pub undo_target: Option<UndoTarget>,
 }
 
 /// One change a commit applies.
