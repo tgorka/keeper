@@ -331,9 +331,11 @@ describe("an open drive in Files", () => {
     mock.dialog.mockResolvedValue(PICKS);
     mock.plan.mockResolvedValue({ ...PLAN, question: null, choices: [], collisions: 0 });
     let finish: (run: UploadRunVm) => void = () => {};
+    let step: (progress: UploadProgressVm) => void = () => {};
     mock.run.mockImplementation(
-      () =>
+      (...args: [string, string, string, string[], string, string, typeof step]) =>
         new Promise<UploadRunVm>((done) => {
+          step = args[6];
           finish = done;
         }),
     );
@@ -358,6 +360,9 @@ describe("an open drive in Files", () => {
     expect(within(await back()).queryByRole("button", { name: UPLOAD_LABEL })).toBeNull();
     await look();
     await act(async () => finish(RUN));
+    // A step that is told only now does not bring the run back.
+    const late = { index: 2, files: 2, current: "notes.md", fileDone: 0, fileTotal: 1 };
+    act(() => step({ ...late, done: 0, total: 1, sentence: "Sending 2 of 2: notes.md" }));
     expect(within(await back()).getByText(RUN.summary)).toBeTruthy();
     await look();
     expect(within(await back()).getByText(RUN.summary)).toBeTruthy();

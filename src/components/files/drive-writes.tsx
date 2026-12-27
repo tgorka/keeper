@@ -166,6 +166,8 @@ export function UploadPanel({
       byte.toString(16).padStart(2, "0"),
     ).join("");
     setState({ phase: "running", id, plan, progress: null });
+    // A step that is told after the answer is none: it would bring the run back.
+    let under = true;
     try {
       const done = await filesUploadRun(
         drive.domain,
@@ -174,10 +176,14 @@ export function UploadPanel({
         sources,
         collide,
         id,
-        (progress) => setState({ phase: "running", id, plan, progress }),
+        (progress) => {
+          if (under) setState({ phase: "running", id, plan, progress });
+        },
       );
+      under = false;
       setState({ phase: "done", run: done });
     } catch (raw: unknown) {
+      under = false;
       logFailure("files.uploadRun")(raw);
       setState({ phase: "failed", message: syncErrorMessage(raw) });
     }
