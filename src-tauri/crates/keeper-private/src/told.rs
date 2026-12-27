@@ -366,15 +366,13 @@ pub(crate) struct EntryHistory {
     /// Every revision of this entry -> active `content_id` at that revision
     /// (covering moves and mode changes whose ops omit `content_id`).
     pub(crate) rev_content: HashMap<String, String>,
-    /// Every `after_revision` observed while building this history.
-    pub(crate) seen_revisions: HashSet<String>,
     /// True if full history could not be read completely (fail closed).
     pub(crate) incomplete: bool,
 }
 
 /// Chronological replayer that builds an [`EntryHistory`] from `files.history`
 /// ops without tainting unrelated revisions of the same entry.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryReplay {
     current_name: Option<String>,
     current_content: Option<String>,
@@ -382,10 +380,13 @@ pub(crate) struct HistoryReplay {
 }
 
 impl HistoryReplay {
-    fn record_content(&mut self, cid: &str, roles: Roles, size: Option<u64>) {
-        let slot = self
-            .history
-            .content_roles
+    fn record_content(
+        content_roles: &mut HashMap<String, (Roles, Option<u64>)>,
+        cid: &str,
+        roles: Roles,
+        size: Option<u64>,
+    ) {
+        let slot = content_roles
             .entry(cid.to_owned())
             .or_insert((Roles::NONE, None));
         slot.0.union(roles);
@@ -415,7 +416,12 @@ impl HistoryReplay {
             let roles = before_name
                 .or(self.current_name.as_deref())
                 .map_or(Roles::NONE, Roles::of_name);
-            self.record_content(before_cid, roles, before_size);
+            Self::record_content(
+                &mut self.history.content_roles,
+                before_cid,
+                roles,
+                before_size,
+            );
             if let Some(brev) = of("before_revision") {
                 self.history
                     .rev_content
@@ -449,7 +455,7 @@ impl HistoryReplay {
                     roles.union(Roles::of_name(bname));
                 }
             }
-            self.record_content(&cid, roles, after_size);
+            Self::record_content(&mut self.history.content_roles, &cid, roles, after_size);
             if let Some(arev) = of("after_revision") {
                 self.history
                     .rev_content
@@ -464,23 +470,32 @@ impl HistoryReplay {
                 }
             }
         }
-
-        if let Some(arev) = of("after_revision") {
-            self.history.seen_revisions.insert(arev.to_owned());
-        }
     }
 
     pub(crate) fn mark_incomplete(&mut self) {
         self.history.incomplete = true;
     }
 
-    pub(crate) fn finish(mut self, meta: Option<&EntryMeta>) -> EntryHistory {
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.history.incomplete
+    }
+
+    /// Produce an [`EntryHistory`] snapshot combining replayed server history
+    /// with the local replica's current `meta` (without mutating the cached
+    /// server replay state).
+    pub(crate) fn snapshot(&self, meta: Option<&EntryMeta>) -> EntryHistory {
+        let mut out = self.history.clone();
         if let Some(meta) = meta.filter(|m| m.file) {
             if let Some(cid) = &meta.content {
-                self.record_content(cid, Roles::of_name(&meta.name), meta.size);
+                Self::record_content(
+                    &mut out.content_roles,
+                    cid,
+                    Roles::of_name(&meta.name),
+                    meta.size,
+                );
             }
         }
-        self.history
+        out
     }
 }
 

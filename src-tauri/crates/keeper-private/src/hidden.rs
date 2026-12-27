@@ -130,7 +130,6 @@ impl Roles {
 pub(crate) struct EntryMeta {
     pub(crate) name: String,
     pub(crate) file: bool,
-    pub(crate) revision: Option<String>,
     pub(crate) content: Option<String>,
     pub(crate) size: Option<u64>,
 }
@@ -357,7 +356,6 @@ impl Hidden {
                         EntryMeta {
                             name: entry.name.clone(),
                             file: entry.file,
-                            revision: entry.revision.clone(),
                             content: entry.content.clone(),
                             size: entry.size,
                         },

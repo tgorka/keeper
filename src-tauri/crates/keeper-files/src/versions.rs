@@ -1021,7 +1021,8 @@ impl Files {
                     superseded = true;
                 }
             }
-            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+            let short = page.events.len() < LIMIT_MAX as usize && !self.lesser;
+            if short || page.scanned_through == after {
                 return superseded.then_some(false);
             }
             after = page.scanned_through;

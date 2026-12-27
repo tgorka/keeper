@@ -738,7 +738,10 @@ fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachRep
             mirror_server_url();
             core.set_ticked_vaults(keeperds_vaults(&channel).await);
             let current = report(&data_dir, &core.runtime());
-            if current.vaults != last.vaults || current.modules != last.modules {
+            if current.vaults != last.vaults
+                || current.vault_default_templates != last.vault_default_templates
+                || current.modules != last.modules
+            {
                 channel.domains(&current);
                 last = current;
             }

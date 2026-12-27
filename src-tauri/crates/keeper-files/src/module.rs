@@ -3448,4 +3448,300 @@ mod tests {
             vec![(None, Some(y_revs[1].as_str()))]
         );
     }
+
+    #[tokio::test]
+    async fn lagging_replica_does_not_reuse_stale_binary_history_cache() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let bin_bytes: &[u8] = &[0xff, 0x00, 0xfe, 0x01];
+        let priv_bytes: &[u8] = b"Hidden after server rename #private\n";
+        let open_bin_bytes: &[u8] = b"\x89PNG\r\n\x1a\nopen";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (bin_cid, priv_cid, open_bin_cid) =
+            (cid(bin_bytes), cid(priv_bytes), cid(open_bin_bytes));
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        // Phase 1: entry_a is binary (`a.bin`) at rev 1 (`bin_cid`) and rev 2 (`priv_cid`).
+        let entry_a = server.create_file("ana", &root, "a.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file("ana", &entry_a, &priv_cid, priv_bytes.len() as u64);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [bin_bytes, priv_bytes, open_bin_bytes] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files.clone()),
+        }]);
+        let door = module.door(Some(&state.path().join("lag.db")));
+        let module = module.behind(door);
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_, runtime) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        // Warm the history cache while entry_a has only ever been `a.bin`.
+        let initial = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "entity": entry_a}),
+            )
+            .await
+            .expect("initial history");
+        assert!(
+            initial.to_string().contains(&priv_cid),
+            "before rename, binary entry has no taggable name"
+        );
+
+        // Phase 2: advance SERVER history (rename to `a.md`, rename back to
+        // `a.bin`, replace with open binary) WITHOUT pulling the local replica.
+        server.move_entry("ana", &entry_a, &root, "a.md");
+        server.move_entry("ana", &entry_a, &root, "a.bin");
+        server.replace_file("ana", &entry_a, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Confirm local replica deliberately lags at rev 2 (`a.bin`).
+        let local_entry = files.entry(&entry_a).expect("local").expect("present");
+        assert_eq!(local_entry.name, "a.bin");
+        assert_eq!(local_entry.revision, "2");
+
+        // Query an earlier page (`after: "0", limit: 2`) on the SAME warm runtime.
+        let earlier = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "entity": entry_a, "after": "0", "limit": 2}),
+            )
+            .await
+            .expect("earlier page");
+        assert!(
+            !earlier.to_string().contains(&priv_cid),
+            "stale binary-only cache must refresh against server head and hide rev 2: {earlier}"
+        );
+        let earlier_revs: Vec<&str> = earlier["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+            .filter_map(|op| op["after_revision"].as_str())
+            .collect();
+        assert_eq!(earlier_revs, vec!["1"]);
+
+        // Full history query also omits private revisions 2..=4 and keeps 1 and 5.
+        let full = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "entity": entry_a}),
+            )
+            .await
+            .expect("full history");
+        assert!(!full.to_string().contains(&priv_cid));
+        let full_revs: Vec<(Option<&str>, Option<&str>)> = full["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+            .map(|op| {
+                (
+                    op["before_revision"].as_str(),
+                    op["after_revision"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(full_revs, vec![(None, Some("1")), (None, Some("5"))]);
+    }
+
+    #[tokio::test]
+    async fn change_set_history_advances_past_private_shortened_first_page() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_files_api::caller::Caller as FilesCaller;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let priv_bytes: &[u8] = b"Secret filler #private\n";
+        let open_a: &[u8] = b"Open filler alpha\n";
+        let open_b: &[u8] = b"Open filler beta\n";
+        let cs_bytes: &[u8] = b"Change set target on page two\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (priv_cid, open_a_cid, open_b_cid, cs_cid) =
+            (cid(priv_bytes), cid(open_a), cid(open_b), cid(cs_bytes));
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        // Emit 5 private events + 96 open filler events (> LIMIT_MAX = 100) so
+        // page 1 (`seq 1..=100`) is shortened below 100 after private filtering.
+        let secret = server.create_file(
+            "ana",
+            &root,
+            "secret.md",
+            &priv_cid,
+            priv_bytes.len() as u64,
+        );
+        for _ in 0..4 {
+            server.replace_file("ana", &secret, &priv_cid, priv_bytes.len() as u64);
+        }
+        let filler =
+            server.create_file("ana", &root, "filler.md", &open_a_cid, open_a.len() as u64);
+        for i in 0..95 {
+            let (c, len) = if i % 2 == 0 {
+                (&open_b_cid, open_b.len() as u64)
+            } else {
+                (&open_a_cid, open_a.len() as u64)
+            };
+            server.replace_file("ana", &filler, c, len);
+        }
+
+        // Emit the target open event with `change_set_id` past seq 100 (page 2).
+        let cs_id = "01K0000000000000000000CS99";
+        let target_id = ulid::Ulid::new().to_string();
+        server
+            .apply(
+                &FilesCaller::Person {
+                    actor_id: "ana".to_owned(),
+                    role: Role::Editor,
+                    domain_person: true,
+                },
+                "ana.1",
+                "files.put",
+                json!({
+                    "version": 1,
+                    "request_id": ulid::Ulid::new().to_string(),
+                    "context_id": null,
+                    "payload": {
+                        "change_set_id": cs_id,
+                        "operation": {
+                            "op": "create",
+                            "id": target_id,
+                            "parent_id": root,
+                            "name": "target.md",
+                            "kind": "file",
+                            "content_id": cs_cid,
+                            "size": cs_bytes.len() as u64
+                        }
+                    }
+                }),
+            )
+            .expect("create change-set target on page 2");
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [priv_bytes, open_a, open_b, cs_bytes] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files.clone()),
+        }]);
+        let door = module.door(Some(&state.path().join("cs.db")));
+        let module = module.behind(door);
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_, runtime) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        // Confirm first raw-filtered page is indeed shortened below LIMIT_MAX (100).
+        let page1 = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "after": "0", "limit": 100}),
+            )
+            .await
+            .expect("page 1");
+        assert!(
+            page1["events"].as_array().expect("events").len() < 100,
+            "page 1 must be shortened by private filtering"
+        );
+        assert_eq!(page1["scanned_through"].as_str(), Some("100"));
+
+        // `files.history` with `change_set` calls `change_set_history`, which
+        // must keep paging past the shortened first page and find the page-2 event.
+        let cs_page = runtime
+            .relayed(
+                wire,
+                "files.history",
+                json!({"target": target_json, "change_set": cs_id}),
+            )
+            .await
+            .expect("change set history");
+        let events = cs_page["events"].as_array().expect("events");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected page-2 change_set event: {cs_page}"
+        );
+        assert_eq!(events[0]["event"]["change_set_id"].as_str(), Some(cs_id));
+        assert!(!cs_page.to_string().contains(&priv_cid));
+    }
 }

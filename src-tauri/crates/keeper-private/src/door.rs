@@ -77,6 +77,8 @@ const AGAIN: usize = 5;
 const HISTORY_PAGES: usize = 64;
 /// Maximum events requested per `files.history` page (`keeper-files-api::history::LIMIT_MAX`).
 const HISTORY_LIMIT: usize = 100;
+/// Maximum distinct entries kept in the incremental history replay cache.
+const HISTORY_CACHE_MAX: usize = 512;
 
 /// One reading of a domain's rows and what follows from it.
 struct Kept {
@@ -86,14 +88,23 @@ struct Kept {
     hidden: Arc<Hidden>,
 }
 
+/// Cached chronological replay for one entry up through `scanned_through`.
+/// Always refreshed incrementally from `after: scanned_through` against the
+/// live server before reuse so lagging local replicas never serve stale roles.
+#[derive(Clone)]
+struct CachedHistory {
+    replay: HistoryReplay,
+    scanned_through: String,
+}
+
 type Held = Arc<Mutex<Option<Kept>>>;
-type HistoryCacheKey = (String, String, String, String);
+type HistoryCacheKey = (String, String, String);
 
 struct Inner {
     judged: Judgements,
     texts: Arc<dyn Texts>,
     held: Mutex<HashMap<(String, String), Held>>,
-    history_roles: Mutex<HashMap<HistoryCacheKey, Arc<EntryHistory>>>,
+    history_roles: Mutex<HashMap<HistoryCacheKey, CachedHistory>>,
     away: Mutex<HashMap<String, Instant>>,
     rests: Mutex<Option<Instant>>,
     /// Notes a person let into one conversation. Nothing fills it
@@ -162,7 +173,7 @@ impl Door {
                 // What was kept of another replica of this name says nothing of it.
                 lock(&self.inner.held).remove(&key);
                 lock(&self.inner.history_roles)
-                    .retain(|(s, d, _, _), _| !(s == &key.0 && d == &key.1));
+                    .retain(|(s, d, _), _| !(s == &key.0 && d == &key.1));
                 all.insert(key, Arc::clone(&lesser));
                 lesser
             }
@@ -1012,64 +1023,110 @@ impl Lesser {
         Err(moves())
     }
 
-    /// Reconstruct full chronological filename-role history for `entity_id` via
-    /// the raw inner replica. Marks `incomplete` on error or pagination cap so
+    /// Store or overwrite one entry's replay in the bounded history cache.
+    fn cache_history(&self, entity_id: &str, entry: CachedHistory) {
+        let mut cache = lock(&self.door.history_roles);
+        let key = (
+            self.server.clone(),
+            self.domain.clone(),
+            entity_id.to_owned(),
+        );
+        if !cache.contains_key(&key) && cache.len() >= HISTORY_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, entry);
+    }
+
+    /// Reconstruct or incrementally advance chronological filename-role history
+    /// for `entity_id` through the live server's head via the raw inner replica.
+    /// When `base` is provided, starts at `after = base.scanned_through` and
+    /// replays any newer ops (restarting from `"0"` if the server sequence ever
+    /// went backwards). Marks `incomplete` on error or pagination cap so
     /// filtering fails closed.
-    fn fetch_entry_history(&self, entity_id: &str, hidden: &Hidden) -> EntryHistory {
-        let mut replay = HistoryReplay::default();
-        let mut after = "0".to_owned();
-        let mut complete = false;
-        for _ in 0..HISTORY_PAGES {
-            let params = json!({
-                "version": 1,
-                "after": after,
-                "limit": HISTORY_LIMIT,
-                "filter": { "entity_id": entity_id },
-            });
-            let Ok(pages) = self.inner.remote_query("files.history", params) else {
-                replay.mark_incomplete();
-                return replay.finish(hidden.entry_meta.get(entity_id));
+    fn fetch_entry_history(
+        &self,
+        entity_id: &str,
+        base: Option<CachedHistory>,
+    ) -> (HistoryReplay, Option<String>) {
+        let mut attempt = base;
+        for _ in 0..2 {
+            let had_base = attempt.is_some();
+            let (mut replay, mut after) = match attempt.take() {
+                Some(cached) if !cached.replay.is_incomplete() => {
+                    (cached.replay, cached.scanned_through)
+                }
+                _ => (HistoryReplay::default(), "0".to_owned()),
             };
-            let Some(page) = pages.first() else {
-                complete = true;
-                break;
-            };
-            let Some(events) = page.get("events").and_then(Value::as_array) else {
-                replay.mark_incomplete();
-                return replay.finish(hidden.entry_meta.get(entity_id));
-            };
-            for item in events {
-                for op in item
-                    .get("ops")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let Some(map) = op.as_object() else {
-                        continue;
-                    };
-                    if map.get("entity_type").and_then(Value::as_str) == Some("review") {
-                        continue;
-                    }
-                    if map.get("entity_id").and_then(Value::as_str) == Some(entity_id) {
-                        replay.add_op(map);
+            let mut complete = false;
+            let mut restarted = false;
+            for _ in 0..HISTORY_PAGES {
+                let params = json!({
+                    "version": 1,
+                    "after": after,
+                    "limit": HISTORY_LIMIT,
+                    "filter": { "entity_id": entity_id },
+                });
+                let Ok(pages) = self.inner.remote_query("files.history", params) else {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                };
+                let Some(page) = pages.first() else {
+                    complete = true;
+                    break;
+                };
+                let Some(events) = page.get("events").and_then(Value::as_array) else {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                };
+                let Some(scanned) = page.get("scanned_through").and_then(Value::as_str) else {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                };
+                if had_base {
+                    let after_seq = after.parse::<u128>().ok();
+                    let scanned_seq = scanned.parse::<u128>().ok();
+                    if matches!((after_seq, scanned_seq), (Some(a), Some(s)) if s < a) {
+                        restarted = true;
+                        break;
                     }
                 }
+                for item in events {
+                    for op in item
+                        .get("ops")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let Some(map) = op.as_object() else {
+                            continue;
+                        };
+                        if map.get("entity_type").and_then(Value::as_str) == Some("review") {
+                            continue;
+                        }
+                        if map.get("entity_id").and_then(Value::as_str) == Some(entity_id) {
+                            replay.add_op(map);
+                        }
+                    }
+                }
+                if events.len() < HISTORY_LIMIT || scanned == after {
+                    after = scanned.to_owned();
+                    complete = true;
+                    break;
+                }
+                after = scanned.to_owned();
             }
-            let scanned = page
-                .get("scanned_through")
-                .and_then(Value::as_str)
-                .unwrap_or(&after);
-            if events.len() < HISTORY_LIMIT || scanned == after {
-                complete = true;
-                break;
+            if restarted {
+                continue;
             }
-            after = scanned.to_owned();
+            if !complete {
+                replay.mark_incomplete();
+                return (replay, None);
+            }
+            return (replay, Some(after));
         }
-        if !complete {
-            replay.mark_incomplete();
-        }
-        replay.finish(hidden.entry_meta.get(entity_id))
+        let mut replay = HistoryReplay::default();
+        replay.mark_incomplete();
+        (replay, None)
     }
 
     /// Reconstruct per-entry historical filename-role decisions for all file
@@ -1082,7 +1139,7 @@ impl Lesser {
         mut hidden: Arc<Hidden>,
         also: &HashSet<String>,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
-        let mut observed: HashMap<String, Vec<String>> = HashMap::new();
+        let mut observed: HashSet<String> = HashSet::new();
         for row in &rows {
             for item in row
                 .get("events")
@@ -1111,10 +1168,7 @@ impl Lesser {
                     if hidden.entry_meta.get(eid).is_some_and(|meta| !meta.file) {
                         continue;
                     }
-                    let revs = observed.entry(eid.to_owned()).or_default();
-                    if let Some(rev) = op.get("after_revision").and_then(Value::as_str) {
-                        revs.push(rev.to_owned());
-                    }
+                    observed.insert(eid.to_owned());
                 }
             }
         }
@@ -1138,6 +1192,12 @@ impl Lesser {
             .first()
             .and_then(|row| row.get("events"))
             .and_then(Value::as_array);
+        let first_scanned = rows
+            .first()
+            .and_then(|row| row.get("scanned_through"))
+            .and_then(Value::as_str)
+            .filter(|s| s.parse::<u128>().is_ok())
+            .map(str::to_owned);
         let page_is_complete = rows.len() == 1
             && after_is_zero
             && !has_narrow_filter
@@ -1162,25 +1222,26 @@ impl Lesser {
                     let Some(eid) = map.get("entity_id").and_then(Value::as_str) else {
                         continue;
                     };
-                    if observed.contains_key(eid) {
+                    if observed.contains(eid) {
                         replays.entry(eid.to_owned()).or_default().add_op(map);
                     }
                 }
             }
-            let mut cache = lock(&self.door.history_roles);
             for (eid, replay) in replays {
-                let meta = hidden.entry_meta.get(&eid);
-                let built = Arc::new(replay.finish(meta));
-                if let Some(rev) = meta.and_then(|m| m.revision.clone()) {
-                    cache.insert(
-                        (self.server.clone(), self.domain.clone(), eid.clone(), rev),
-                        Arc::clone(&built),
+                let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(&eid)));
+                if let Some(scanned) = &first_scanned {
+                    self.cache_history(
+                        &eid,
+                        CachedHistory {
+                            replay,
+                            scanned_through: scanned.clone(),
+                        },
                     );
                 }
-                histories.insert(eid, built);
+                histories.insert(eid, snap);
             }
         } else {
-            for (eid, revs) in &observed {
+            for eid in &observed {
                 if page_is_complete && single_entity == Some(eid.as_str()) {
                     let mut replay = HistoryReplay::default();
                     for item in first_events.into_iter().flatten() {
@@ -1200,38 +1261,37 @@ impl Lesser {
                             }
                         }
                     }
-                    let meta = hidden.entry_meta.get(eid);
-                    let built = Arc::new(replay.finish(meta));
-                    if let Some(rev) = meta.and_then(|m| m.revision.clone()) {
-                        lock(&self.door.history_roles).insert(
-                            (self.server.clone(), self.domain.clone(), eid.clone(), rev),
-                            Arc::clone(&built),
+                    let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
+                    if let Some(scanned) = &first_scanned {
+                        self.cache_history(
+                            eid,
+                            CachedHistory {
+                                replay,
+                                scanned_through: scanned.clone(),
+                            },
                         );
                     }
-                    histories.insert(eid.clone(), built);
+                    histories.insert(eid.clone(), snap);
                     continue;
                 }
 
-                let cache_key = hidden
-                    .entry_meta
-                    .get(eid)
-                    .and_then(|meta| meta.revision.clone())
-                    .map(|rev| (self.server.clone(), self.domain.clone(), eid.clone(), rev));
-                if let Some(key) = &cache_key {
-                    let cached = lock(&self.door.history_roles).get(key).cloned();
-                    if let Some(hist) = cached.filter(|hist| {
-                        !hist.incomplete && revs.iter().all(|rev| hist.seen_revisions.contains(rev))
-                    }) {
-                        histories.insert(eid.clone(), hist);
-                        continue;
-                    }
+                // Always advance any cached prefix incrementally against the live
+                // server head so a lagging local replica never reuses stale roles.
+                let cached = lock(&self.door.history_roles)
+                    .get(&(self.server.clone(), self.domain.clone(), eid.clone()))
+                    .cloned();
+                let (replay, scanned) = self.fetch_entry_history(eid, cached);
+                let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
+                if let (Some(scanned_through), false) = (scanned, replay.is_incomplete()) {
+                    self.cache_history(
+                        eid,
+                        CachedHistory {
+                            replay,
+                            scanned_through,
+                        },
+                    );
                 }
-
-                let built = Arc::new(self.fetch_entry_history(eid, &hidden));
-                if let (Some(key), false) = (cache_key, built.incomplete) {
-                    lock(&self.door.history_roles).insert(key, Arc::clone(&built));
-                }
-                histories.insert(eid.clone(), built);
+                histories.insert(eid.clone(), snap);
             }
         }
 

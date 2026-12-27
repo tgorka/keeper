@@ -703,8 +703,8 @@ holds; an unticked or unknown vault answers `NOT_FOUND`.
   default 60, `offset`/`next`), `notes.query` (the view's query language, e.g.
   `tag:project is:pinned`), `notes.history` (a note's
   revisions from commit trailers, newest first, at most 200) and `notes.tags` (tag paths with
-  counts). None writes, marks a note read, or rebuilds an index. `include_private` is keeper's
-  window's alone: from the socket it is `INVALID_ARGUMENT`.
+  counts). None writes, marks a note read, or rebuilds an index. `include_private: true` is keeper's
+  window's alone: from the socket it is `INVALID_ARGUMENT` (omitted or `false` is accepted).
 - Writes: `notes.create` (title, body ≤ 256 KiB, folder `dest`, `template`, tags), `notes.trash`
   (to the vault's own trash, recoverable in keeper) and `notes.rename` (retitles the file in the
   same folder). Under the socket's write mode (`wire.writes`): refused under `refuse`; under

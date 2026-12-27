@@ -45,7 +45,6 @@ pub(crate) struct Entry {
     pub(crate) live: bool,
     pub(crate) media: Option<String>,
     pub(crate) drive: Option<String>,
-    pub(crate) revision: Option<String>,
 }
 
 /// A node of the map.
@@ -196,7 +195,6 @@ fn entries(columns: &Columns) -> Option<String> {
         "lifecycle",
         "media_type",
         "drive_key",
-        "revision",
     ]
     .map(|column| cell(columns, table, column));
     Some(format!(
@@ -299,7 +297,6 @@ fn entry(cells: &[Value]) -> Option<Entry> {
         // `<domain>/<drive>`.
         drive: string(cells, 8)
             .and_then(|key| key.split_once('/').map(|(_, drive)| drive.to_owned())),
-        revision: string(cells, 9),
     })
 }
 
