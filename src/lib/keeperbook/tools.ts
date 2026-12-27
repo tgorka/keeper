@@ -97,6 +97,8 @@ export interface SurfaceEvents {
   onTouch?(elementId: string | null): void;
   /** A short sentence for the person, to be shown as the page shows its hints. Without a listener keeper's own toast has it. */
   onSay?(words: string): void;
+  /** A copy whose pictures are on their way to the page; settles with whether all of it came. */
+  onComing?(all: Promise<boolean>): void;
   /** Tap of the text tool on free paper, in page units; the text layer puts a box there. */
   onPlaceText?(at: { readonly x: number; readonly y: number }): void;
 }

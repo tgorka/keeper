@@ -14,6 +14,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
+import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
 import { inHand } from "@/lib/keeperbook/in-hand";
@@ -420,10 +421,10 @@ function OpenPage(props: KeeperbookPageProps) {
     });
   }, []);
 
-  /** `at` in client coordinates, or `null` for the middle of what is on the screen. */
+  /** `at` in client coordinates, or `null` for the middle of what is on the screen. Answers whether the picture is on the page. */
   const addPicture = useCallback(
-    async (file: File, at: { readonly x: number; readonly y: number } | null) => {
-      if (!writable) return;
+    async (file: File, at: { readonly x: number; readonly y: number } | null): Promise<boolean> => {
+      if (!writable) return false;
       commitText.current?.();
       const area = root?.getBoundingClientRect();
       const from = at ?? {
@@ -442,7 +443,7 @@ function OpenPage(props: KeeperbookPageProps) {
       const before = doings.current;
       if (!isPicture(file)) {
         tell("Couldn’t open this picture.");
-        return;
+        return false;
       }
       let picture: Awaited<ReturnType<typeof openPicture>>;
       try {
@@ -450,18 +451,18 @@ function OpenPage(props: KeeperbookPageProps) {
       } catch (error) {
         logFailure("keeperbook.picture.open")(error);
         if (here.current) tell("Couldn’t open this picture.");
-        return;
+        return false;
       }
       if (!here.current) {
         URL.revokeObjectURL(picture.url);
-        return;
+        return false;
       }
       openedUrls.current.push(picture.url);
       const key = newElementId();
       setPending((all) => [...all, { key, box: boxNow(picture) }]);
       try {
         const src = await session.addImage(file, file.name);
-        if (!here.current) return;
+        if (!here.current) return false;
         const box = boxNow(picture);
         const element: ImageElement = {
           type: "image",
@@ -483,16 +484,18 @@ function OpenPage(props: KeeperbookPageProps) {
           : [];
         if (added.length === 0) {
           tell("Couldn’t add this picture.");
-          return;
+          return false;
         }
         touch(element.id);
         // Somebody who went on writing keeps the pen; the picture waits to be chosen.
-        if (doings.current !== before || commitText.current !== null) return;
+        if (doings.current !== before || commitText.current !== null) return true;
         tools.getState().choose("lasso");
         surface.current?.select([element.id]);
+        return true;
       } catch (error) {
         logFailure("keeperbook.picture.add")(error);
         if (here.current) tell("Couldn’t add this picture.");
+        return false;
       } finally {
         if (here.current) setPending((all) => all.filter((one) => one.key !== key));
       }
@@ -644,6 +647,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
       if (gesture !== null) {
+        workBegan();
         doings.current += 1;
         closeMenu();
       }
@@ -1247,6 +1251,7 @@ function OpenPage(props: KeeperbookPageProps) {
                   onRoom={(rows) => say(rowsWords(rows))}
                   onView={setView}
                   onTouch={touch}
+                  onComing={busyWith}
                   onPlaceText={placeText}
                   front={
                     <>

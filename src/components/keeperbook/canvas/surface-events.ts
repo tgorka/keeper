@@ -182,20 +182,22 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     } else if (pasted.kind === "beside") {
       stage.paste(pasted.loose, pasted.times);
     } else {
-      void pasted.bring().then((brought) => {
+      const comes = pasted.bring().then(async (brought) => {
         if (!brought) {
-          return;
+          return false;
         }
         const { loose, missing } = brought;
         // Only now, so that it does not end what the hand began meanwhile.
-        stage.whenFree(() => {
+        const came = await stage.whenFree(() => {
           stage.pasteHere(loose);
           if (missing > 0) {
             const what = missing === 1 ? "A picture" : `${missing} pictures`;
             stage.say(`${what} could not be copied.`);
           }
         }, pasted.still);
+        return came && missing === 0;
       });
+      stage.input.onComing?.(comes);
     }
   });
 

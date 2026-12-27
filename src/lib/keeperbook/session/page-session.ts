@@ -14,6 +14,7 @@ import type { ChangeSet } from "@codemirror/state";
 import type { LiveFileState, RawLiveJoinAnswer } from "@/components/viewers/live/live-file";
 import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
+import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
 import { parsePage, withRev, writeElement } from "../format";
@@ -545,6 +546,7 @@ export class Page {
     }
     // Before anything is sent: what is sent and not written down would be lost with its answer.
     this.journal.act(act, this.stand(before));
+    workBegan();
     this.watch(act);
     if (act.meta !== undefined) this.journal.update({ title: act.meta.after.title });
     if (kept) this.aside.push(act);
@@ -612,6 +614,7 @@ export class Page {
     if (elements.length === 0) return;
     const act: PageAct = { elements };
     this.journal.act(act, this.stand(text));
+    workBegan();
     this.accept(replay(text, [act], { mayBeThere: () => false }));
     if (this.live !== null) this.handOver(this.live);
     else this.saveSoon();

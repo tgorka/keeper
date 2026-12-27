@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import type { PageSaveState, PageSession } from "@/lib/keeperbook/types";
 import type { Unkept } from "./leave-dialog";
@@ -15,9 +16,12 @@ export interface Leaving {
   stay(): void;
   /** The person leaves all the same: the question goes, and what was to happen is the answer. */
   goAnyway(): (() => void | Promise<void>) | null;
-  /** Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. */
+  /**
+   * Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. One that fails, or
+   * answers `false`, came to nothing.
+   */
   busyWith<T>(work: Promise<T>): Promise<T>;
-  /** Ends the text at once and waits for that work, not for ever; whether none is left. Asks nobody. */
+  /** Ends the text at once and waits for that work, not for ever; whether all of it came to something. Asks nobody. */
   putDown(): Promise<boolean>;
   /**
    * Goes when this device has everything, else asks. What the session said last may be older than the last words, so its state is
@@ -46,7 +50,7 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     return before;
   }, []);
   const waiting = useRef(false);
-  const work = useRef(new Set<Promise<unknown>>());
+  const work = useRef(new Set<Promise<boolean>>());
   const here = useRef(false);
   useEffect(() => {
     here.current = true;
@@ -61,27 +65,33 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
 
   const busyWith = useCallback(<T>(one: Promise<T>): Promise<T> => {
     const ended = one.then(
-      () => undefined,
-      () => undefined,
+      (came) => came !== false,
+      () => false,
     );
     work.current.add(ended);
+    workBegan();
     void ended.then(() => work.current.delete(ended));
     return one;
   }, []);
 
-  /** What the work brings has to be on the page before the page is kept. */
+  /** What the work brings has to be on the page before the page is kept; whether all of it did. */
   const workEnds = useCallback(async () => {
-    while (work.current.size > 0) await Promise.all(work.current);
+    let all = true;
+    while (work.current.size > 0) {
+      const came = await Promise.all(work.current);
+      all = all && came.every(Boolean);
+    }
+    return all;
   }, []);
   const putDown = useCallback(async () => {
     latest.current();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const patience = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, LEAVE_WAIT_MS);
+    const patience = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), LEAVE_WAIT_MS);
     });
-    await Promise.race([workEnds(), patience]);
+    const all = await Promise.race([workEnds(), patience]);
     clearTimeout(timer);
-    return work.current.size === 0;
+    return all;
   }, [workEnds]);
 
   const unkept = useCallback(async (): Promise<Unkept | null> => {

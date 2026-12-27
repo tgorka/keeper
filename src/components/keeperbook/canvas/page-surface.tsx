@@ -90,6 +90,7 @@ export function PageSurface(
     onSay: props.onSay,
     onView: props.onView,
     onTouch: props.onTouch,
+    onComing: props.onComing,
     onPlaceText: props.onPlaceText,
   };
   const firstInput = useRef(input);

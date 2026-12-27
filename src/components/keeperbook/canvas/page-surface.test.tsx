@@ -1668,6 +1668,39 @@ describe("copies between pages", () => {
     expect(onSay).toHaveBeenCalledTimes(count === 3 ? 1 : 0);
   });
 
+  it.each([
+    [
+      "all of it came",
+      { "assets/one.png": new Blob(["1"]), "assets/gone.png": new Blob(["2"]) },
+      true,
+    ],
+    ["a picture stayed behind", { "assets/one.png": new Blob(["1"]) }, false],
+    [
+      "the page was closed before",
+      { "assets/one.png": new Blob(["1"]), "assets/gone.png": new Blob(["2"]) },
+      false,
+    ],
+  ])("tell the page that they come, and in the end that %s", async (what, files, all) => {
+    await copied(clipboardOf("me|hq|alpha", files));
+    const onComing = vi.fn((_all: Promise<boolean>) => {});
+    const model = new MemoryModel();
+    const view = mount(model, {}, { clipboard: clipboardOf("me|hq|alpha"), onComing });
+    down("pen", 1, [360, 220]);
+    await clip("paste");
+    expect(onComing).toHaveBeenCalledTimes(1);
+    let came: boolean | null = null;
+    void onComing.mock.calls[0][0].then((answer) => {
+      came = answer;
+    });
+    await act(async () => {});
+    // It waits for the hand.
+    expect(came).toBeNull();
+    if (what === "the page was closed before") view.unmount();
+    else act(() => handle.finishGesture());
+    await act(async () => {});
+    expect(came).toBe(all);
+  });
+
   it("make a board of a sheet they do not fit on", async () => {
     const from = new MemoryModel({ template: "board", width: 2400 });
     const clipboard = clipboardOf("me|hq|alpha");

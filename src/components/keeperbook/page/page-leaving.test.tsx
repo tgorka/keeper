@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { chatDraftRevision } from "@/lib/draft-writes";
 import { finishAll } from "@/lib/keeperbook/in-hand";
 import { KeeperbookPage, type PageHandle } from "./index";
 import * as pictures from "./pictures";
@@ -327,8 +328,14 @@ describe("keeper quits or locks with the page open", () => {
     act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
     const box = screen.getByRole("textbox", { name: "Text box" });
     fireEvent.compositionStart(box);
-    type(box, "Pier");
-    const kept = act(() => ({ kept: finishAll() })).kept;
+    // The keyboard has the word, and has not told of it.
+    box.append("Pier");
+    expect(texts(session)).toEqual([]);
+    let kept: Promise<boolean> = Promise.reject(new Error("not asked"));
+    kept.catch(() => undefined);
+    act(() => {
+      kept = finishAll();
+    });
     // In the very task it is asked in: nobody knows whether there is another.
     expect(callsOf("finishGesture")).toHaveLength(1);
     expect(texts(session)).toEqual(["Pier"]);
@@ -359,6 +366,61 @@ describe("keeper quits or locks with the page open", () => {
     unmount();
     expect(await finishAll()).toBe(true);
     expect(callsOf("finishGesture")).toHaveLength(asked);
+  });
+});
+
+describe("what keeper is told of work that comes late", () => {
+  it.each([
+    ["stored nowhere", async () => Promise.reject(new Error("no room"))],
+    ["not taken by the page", async () => "assets/a.png"],
+  ])("says no of a picture that was %s, and yes when it is asked again", async (_why, store) => {
+    vi.mocked(pictures.openPicture).mockResolvedValue({ url: "blob:a", width: 100, height: 50 });
+    const { session } = open();
+    const go = later<void>();
+    const add = vi.spyOn(session, "addImage").mockImplementation(async () => {
+      await go.promise;
+      return store();
+    });
+    const file = new File(["x"], "a.png", { type: "image/png" });
+    fireEvent.paste(document.body, { clipboardData: { files: [file], getData: () => "" } });
+    await waitFor(() => expect(add).toHaveBeenCalled());
+    const kept = finishAll();
+    if (_why === "not taken by the page") act(() => session.tell({ writable: false }));
+    await act(async () => go.end());
+    await act(async () => expect(await kept).toBe(false));
+    expect(session.model.doc.elements.size).toBe(0);
+    // It is told on the page, and nothing is in hand any more.
+    expect(await screen.findByText("Couldn’t add this picture.")).toBeVisible();
+    await act(async () => expect(await finishAll()).toBe(true));
+  });
+
+  it("waits for a copy whose pictures are on their way, and says whether all of it came", async () => {
+    open();
+    for (const came of [true, false]) {
+      const comes = later<boolean>();
+      act(() => void surface.props?.onComing?.(comes.promise));
+      let kept: boolean | null = null;
+      const answer = finishAll().then((all) => {
+        kept = all;
+      });
+      await settle();
+      expect(kept).toBeNull();
+      await act(async () => comes.end(came));
+      await answer;
+      expect(kept).toBe(came);
+    }
+  });
+
+  it("is told of a stroke and of a picture as they begin, so that it asks again", async () => {
+    open();
+    let before = chatDraftRevision();
+    act(() => surface.props?.onGesture?.("stroke"));
+    expect(chatDraftRevision()).toBeGreaterThan(before);
+    before = chatDraftRevision();
+    act(() => surface.props?.onGesture?.(null));
+    expect(chatDraftRevision()).toBe(before);
+    act(() => void surface.props?.onComing?.(Promise.resolve(true)));
+    expect(chatDraftRevision()).toBeGreaterThan(before);
   });
 });
 

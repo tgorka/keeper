@@ -92,7 +92,15 @@ export function markChatDraftQueued(): void {
   queuedChatRevision += 1;
 }
 
-/** Monotonic revision of queued or started chat draft writes. */
+/**
+ * Something was begun that one of {@link writesWhenAsked} answers for: what {@link writeAllNow} said before says nothing of it, and
+ * whoever flushes asks again, as for a draft that was queued meanwhile.
+ */
+export function workBegan(): void {
+  queuedChatRevision += 1;
+}
+
+/** Monotonic revision of queued or started chat draft writes, and of {@link workBegan}. */
 export function chatDraftRevision(): number {
   return queuedChatRevision + startedChatRevision;
 }

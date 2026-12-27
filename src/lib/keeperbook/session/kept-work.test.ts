@@ -101,6 +101,15 @@ describe("this device", () => {
     expect(again.model.text).toContain(stroke("refused"));
   });
 
+  it("tells keeper of every act, so that it asks again before it says that all is written", async () => {
+    const { chatDraftRevision } = await import("@/lib/draft-writes");
+    const session = await window.open();
+    await pass(100);
+    const before = chatDraftRevision();
+    write(session, "one");
+    expect(chatDraftRevision()).toBeGreaterThan(before);
+  });
+
   it("tells keeper so while the hand has something, and keeps what it puts down late", async () => {
     drive.offline = true;
     const session = await window.open();

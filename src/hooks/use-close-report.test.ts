@@ -13,6 +13,7 @@ import {
   markChatDraftQueued,
   resetDraftWritesForTest,
   saveDraft,
+  workBegan,
   writesWhenAsked,
 } from "@/lib/draft-writes";
 import * as core from "@/lib/ipc/client";
@@ -1351,6 +1352,41 @@ it("re-flushes debounced chat edits queued mid-IPC before confirming all = true 
   // Flush MUST detect the mid-IPC queued chat edit, run `writeAllNow` again, and save it before ACK!
   expect(vi.mocked(core.saveDraft)).toHaveBeenCalledWith("a", "r-live", "typed in chat mid-ipc");
   expect(windowEditsTold).toHaveBeenLastCalledWith(7, 33, true, [expect.any(String)], undefined);
+  forget();
+  unmount();
+});
+
+it.each([
+  true,
+  false,
+])("asks a writer again whose work began while a note was on its way: %s", async (kept) => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let answer = true;
+  const writer = vi.fn(async () => answer);
+  const forget = writesWhenAsked(writer);
+  // Told by now, so that the next words are on their way when keeper asks.
+  await act(async () => write("initial note"));
+  await settle();
+  await act(async () => write("note words"));
+  let resolveNote = () => {};
+  send.mockImplementationOnce(
+    (report) =>
+      new Promise<ReportEditsVm>((done) => {
+        resolveNote = () => done(okReport(report));
+      }),
+  );
+  say({ kind: "quitting", page: 7, token: 41 });
+  await settle();
+  expect(writer).toHaveBeenCalledTimes(1);
+  expect(windowEditsTold).not.toHaveBeenCalled();
+  // Somebody writes on a page meanwhile.
+  answer = kept;
+  workBegan();
+  resolveNote();
+  await settle();
+  expect(writer).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(windowEditsTold).mock.lastCall?.slice(0, 3)).toEqual([7, 41, kept]);
   forget();
   unmount();
 });

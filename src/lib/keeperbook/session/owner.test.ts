@@ -211,6 +211,43 @@ describe("work that no disk took", () => {
     expect(owners()).toEqual([ANA]);
   });
 
+  it("is in one hand while the page is opened again, whoever asks for it to be written meanwhile", async () => {
+    signedIn("bob");
+    await pass(10);
+    signedIn("ana");
+    const letGo = drive.hold("files.get");
+    const opening = mine();
+    await pass(10);
+    device.disk.broken = false;
+    // Written down by itself its name would be let go, and another window would take up the same work.
+    expect(await window.asked()).toBe(false);
+    await pass(10_000);
+    expect(device.disk.headsKept.size).toBe(0);
+    letGo();
+    await pass(10);
+    expect((await opening).model.text.split(stroke("mine"))).toHaveLength(2);
+    expect(await window.asked()).toBe(true);
+    expect(device.disk.elements).toEqual([pid("mine")]);
+    expect(device.disk.headsKept.size).toBe(1);
+  });
+
+  it("goes back to where it waited when the page could not be opened after all", async () => {
+    signedIn("bob");
+    await pass(10);
+    signedIn("ana");
+    const letGo = drive.hold("files.get");
+    const opening = expect(mine()).rejects.toMatchObject({ kind: "not_held" });
+    await pass(10);
+    signedIn("bob");
+    letGo();
+    await pass(10);
+    await opening;
+    expect(await window.asked()).toBe(false);
+    device.disk.broken = false;
+    expect(await window.asked()).toBe(true);
+    expect(device.disk.elements).toEqual([pid("mine")]);
+  });
+
   it("is written down as theirs as soon as the disk takes it, whoever is at work", async () => {
     signedIn("bob");
     await pass(10);

@@ -1,6 +1,6 @@
 /** What an open page has in hand and not on the page yet: a stroke under the pen, words, a picture that is being made ready. */
 
-/** Puts it on the page, begun in the task it is called in; whether nothing is in hand any more once it settles. */
+/** Puts it on the page, begun in the task it is called in; settles with whether all of it came there. */
 export type Finish = () => Promise<boolean>;
 
 const hands = new Set<Finish>();

@@ -146,7 +146,11 @@ export class Stage {
   private wetClear = 0;
   private resizeWaits = false;
   private fitWaits = false;
-  private waiting: { readonly act: () => void; readonly still: () => boolean }[] = [];
+  private waiting: {
+    readonly act: () => void;
+    readonly still: () => boolean;
+    readonly ended: (done: boolean) => void;
+  }[] = [];
   private toldKind: SurfaceGesture | null = null;
   private toldWriting = false;
   private leaveNative: (() => void) | undefined;
@@ -185,7 +189,7 @@ export class Stage {
   }
 
   close(): void {
-    this.waiting = [];
+    this.dropWaiting();
     this.endGesture("overtaken");
     this.leaveModel();
     this.leaveNative?.();
@@ -208,7 +212,7 @@ export class Stage {
       return;
     }
     // What was to come onto the page left behind does not; ink under the pen is that page's still.
-    this.waiting = [];
+    this.dropWaiting();
     this.endGesture("overtaken");
     this.keyboard.forget();
     this.leaveModel();
@@ -236,7 +240,7 @@ export class Stage {
     this.input = input;
     if (before.clipboard?.scope !== input.clipboard?.scope) {
       // Another account has the page: what was asked for under the one before is not for it (INV-2).
-      this.waiting = [];
+      this.dropWaiting();
     }
     if (before.native !== input.native) {
       this.leaveNative?.();
@@ -533,11 +537,17 @@ export class Stage {
 
   /**
    * Does something that must not happen under the hand: now, or when it lets go. `still` is asked at that very moment, and it
-   * is dropped with the page or the account it was meant for.
+   * is dropped with the page or the account it was meant for. Answers whether it was done, once that is known.
    */
-  whenFree(act: () => void, still: () => boolean): void {
-    this.waiting.push({ act, still });
-    this.runWaiting();
+  whenFree(act: () => void, still: () => boolean): Promise<boolean> {
+    return new Promise((ended) => {
+      this.waiting.push({ act, still, ended });
+      this.runWaiting();
+    });
+  }
+
+  private dropWaiting(): void {
+    for (const { ended } of this.waiting.splice(0)) ended(false);
   }
 
   private runWaiting(): void {
@@ -547,8 +557,14 @@ export class Stage {
       if (!next) {
         return;
       }
-      if (next.still()) {
-        next.act();
+      let done = false;
+      try {
+        if (next.still()) {
+          next.act();
+          done = true;
+        }
+      } finally {
+        next.ended(done);
       }
     }
   }
