@@ -41,6 +41,9 @@ impl Hq {
         let refused = if before.known || before.layer.is_some() {
             let general = self.general_beside(&held);
             let _one = lock(&self.publishing);
+            if !self.waiting_write_allowed(&held.source.database, &held.source.actor) {
+                return None;
+            }
             held.with(|target| change(target, general.as_deref(), was, keep, sessions::now_ms()))
                 .unwrap_or_else(|error| {
                     tracing::warn!(domain, %error, "how long a drive keeps versions was not written");

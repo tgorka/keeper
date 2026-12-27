@@ -148,6 +148,11 @@ impl Hq {
         }
         let (before, made) = {
             let _one = lock(&self.publishing);
+            if !self.waiting_write_allowed(&held.source.database, &held.source.actor) {
+                return Some(ConnectionRefusedVm::of(
+                    "This drive is no longer on this device.",
+                ));
+            }
             held.with(|target| {
                 let before = refused_before(target);
                 (before, change(target, one, sessions::now_ms()))
