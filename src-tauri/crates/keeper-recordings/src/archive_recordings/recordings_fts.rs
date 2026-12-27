@@ -52,8 +52,8 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::recording::{SessionManifest, SessionMetaField};
 use keeper_core::error::ArchiveError;
 use keeper_core::vm::{
-    RecordingFilterVm, RecordingHitVm, RecordingNoteTargetKind, RecordingNoteTargetVm,
-    RecordingSearchVm,
+    RecordingFilterVm, RecordingFoldersVm, RecordingHitVm, RecordingNoteTargetKind,
+    RecordingNoteTargetVm, RecordingSearchVm,
 };
 
 use super::recordings::{fallback_session_id, in_transaction, KnownRoot, RecordingRow};
@@ -195,6 +195,8 @@ pub struct RecordingFilter {
     /// Restrict to sessions indexed under one destination profile; `None` is
     /// any profile, including sessions recorded to a plain folder.
     pub profile_id: Option<String>,
+    /// Restrict by where a session lies: what kind it is the drives' rows say, not this index.
+    pub folders: Option<RecordingFoldersVm>,
     /// Cap on the number of hits; `None` is [`DEFAULT_LIMIT`]. Clamped to
     /// `[1, DEFAULT_LIMIT]`.
     pub limit: Option<i64>,
@@ -214,6 +216,7 @@ impl From<RecordingFilterVm> for RecordingFilter {
             end_ts: vm.end_ts,
             durability: vm.durability,
             profile_id: vm.profile_id,
+            folders: vm.folders,
             limit: vm.limit,
         }
     }
@@ -809,6 +812,15 @@ impl Predicates {
         if let Some(profile_id) = &filter.profile_id {
             clauses.push("recordings.profile_id = ?".to_owned());
             values.push(Box::new(profile_id.clone()));
+        }
+        if let Some(RecordingFoldersVm { stay, of }) = &filter.folders {
+            // One value however many there are: a drive may have thousands. A session in no drive is in none.
+            clauses.push(format!(
+                "COALESCE(recordings.profile_id, '') || '/' || recordings.relative_path {}IN \
+                 (SELECT value FROM json_each(?))",
+                if *stay { "" } else { "NOT " }
+            ));
+            values.push(Box::new(serde_json::json!(of).to_string()));
         }
 
         let where_sql = if clauses.is_empty() {
@@ -2376,6 +2388,46 @@ mod tests {
         );
     }
 
+    /// What kind a recording is the drives say, by its folder: those named stay, or those named go. One in
+    /// a plain folder is in no drive, so it never stays by name and never goes by it.
+    #[test]
+    fn a_search_is_narrowed_by_where_the_recordings_lie() {
+        let conn = memory_db();
+        for (id, at, profile, path) in [
+            ("01DEVICE-01A", 1_000, Some("alpha"), "2026/one"),
+            ("01DEVICE-02B", 2_000, Some("alpha"), "2026/two"),
+            ("01DEVICE-03C", 3_000, Some("beta"), "2026/one"),
+            ("01DEVICE-04D", 4_000, None, "2026/one"),
+        ] {
+            let mut row = row_with_meta(id, at, "Standup", "Ada", "n", &[]);
+            row.profile_id = profile.map(str::to_owned);
+            row.relative_path = path.to_owned();
+            upsert_recording(&conn, &row).expect("index");
+        }
+        let days = |stay, of: &[&str]| {
+            let filter = RecordingFilter {
+                folders: Some(RecordingFoldersVm {
+                    stay,
+                    of: of.iter().map(|&path| path.to_owned()).collect(),
+                }),
+                ..RecordingFilter::default()
+            };
+            let ids = found(&conn, &filter);
+            let total = count_recordings(&conn, &filter).expect("count");
+            assert_eq!(usize::try_from(total).expect("small"), ids.len());
+            let last = |id: &String| id[id.len() - 1..].to_owned();
+            ids.iter().map(last).collect::<Vec<_>>().join("")
+        };
+        assert_eq!(days(true, &["alpha/2026/one"]), "A");
+        assert_eq!(days(false, &["alpha/2026/one"]), "DCB");
+        assert_eq!(days(true, &[]), "");
+        assert_eq!(days(false, &[]), "DCBA");
+        // Thousands are one value.
+        let many: Vec<String> = (0..20_000).map(|n| format!("alpha/2025/{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(days(false, &many), "DCBA");
+    }
+
     /// Story 44.11: the caller's page size is not the archive's size. A count
     /// that moved with `limit` would be the rendered-window defect wearing the
     /// filter's clothes.
@@ -2426,6 +2478,10 @@ mod tests {
             end_ts: Some(2_000),
             durability: Some("pushed".to_owned()),
             profile_id: Some("01PROFILE".to_owned()),
+            folders: Some(RecordingFoldersVm {
+                stay: true,
+                of: vec!["01PROFILE/2026/one".to_owned()],
+            }),
             limit: Some(7),
         };
 
@@ -2439,6 +2495,10 @@ mod tests {
                 end_ts: Some(2_000),
                 durability: Some("pushed".to_owned()),
                 profile_id: Some("01PROFILE".to_owned()),
+                folders: Some(RecordingFoldersVm {
+                    stay: true,
+                    of: vec!["01PROFILE/2026/one".to_owned()],
+                }),
                 limit: Some(7),
             }
         );
@@ -2456,6 +2516,7 @@ mod tests {
             end_ts: None,
             durability: None,
             profile_id: None,
+            folders: None,
             limit: None,
         };
 

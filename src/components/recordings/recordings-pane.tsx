@@ -69,11 +69,16 @@ import { logFailure, sayFailure } from "@/lib/failure";
 import type { IpcError, RecordingFilterVm, RecordingHitVm } from "@/lib/ipc/client";
 import {
   listenRecordingsReconciled,
+  recordingDestinationProfiles,
   recordingOpenPath,
   recordingsReconcileNow,
+  recordingsSorted,
   revealPath,
   searchRecordings,
 } from "@/lib/ipc/client";
+import type { RecordingFoldersVm } from "@/lib/ipc/gen/RecordingFoldersVm";
+import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
+import { foldersOf, RECORDING_KINDS } from "@/lib/recording-kinds";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import {
@@ -168,6 +173,32 @@ export function RecordingsPane() {
   const [startDate, setStartDate] = useState<string | null>(null);
   const [endDate, setEndDate] = useState<string | null>(null);
   const [durability, setDurability] = useState<string | null>(null);
+  // What the drives sort them into. The archive on this disk knows no kinds, so it is asked for the folders
+  // the drives name; and where nothing is sorted there is nothing to offer.
+  const [sorted, setSorted] = useState(false);
+  const [kind, setKind] = useState<RecordingsOf | undefined>(undefined);
+  const [folders, setFolders] = useState<RecordingFoldersVm | undefined>(undefined);
+  const kindRef = useRef(kind);
+  kindRef.current = kind;
+  const kindSeq = useRef(0);
+  const askKind = useCallback(async (only: RecordingsOf | undefined) => {
+    kindSeq.current += 1;
+    const seq = kindSeq.current;
+    try {
+      const [said, profiles] = await Promise.all([
+        recordingsSorted(only),
+        only === undefined ? [] : recordingDestinationProfiles(),
+      ]);
+      if (seq !== kindSeq.current) return;
+      setSorted(said.sorted);
+      setFolders(only === undefined ? undefined : foldersOf(said, profiles));
+      setKind(only);
+    } catch (raw) {
+      // What was listed stands, under the kind it is of.
+      logFailure("recordings.kinds")(raw);
+    }
+  }, []);
+  useEffect(() => void askKind(undefined), [askKind]);
   const [hits, setHits] = useState<RecordingHitVm[]>([]);
   // How many sessions the filter matches in the whole archive, which is NOT
   // `hits.length` (Story 44.11): the engine's page stops at 200, so an archive
@@ -198,10 +229,11 @@ export function RecordingsPane() {
       // No profile filter on this surface: the browser is about sessions, and
       // which destination root holds one is not a question anyone browsing asks.
       profileId: null,
+      ...(folders === undefined ? {} : { folders }),
       // `null` is the engine's DEFAULT_LIMIT. The surface does not second-guess it.
       limit: null,
     }),
-    [query, tags, participant, startDate, endDate, durability],
+    [query, tags, participant, startDate, endDate, durability, folders],
   );
 
   // One dispatch, shared by the debounced effect and the Refresh control, so
@@ -261,6 +293,8 @@ export function RecordingsPane() {
     void listenRecordingsReconciled(() => {
       setReconcileNote(null);
       runSearch(filterRef.current);
+      // A recording that came may be sorted by now, or be of the kind on screen.
+      void askKind(kindRef.current);
     }).then(
       (stop) => {
         if (alive) {
@@ -277,7 +311,7 @@ export function RecordingsPane() {
       alive = false;
       unlisten?.();
     };
-  }, [runSearch]);
+  }, [runSearch, askKind]);
 
   const reconcileNow = useCallback(() => {
     recordingsReconcileNow()
@@ -303,16 +337,18 @@ export function RecordingsPane() {
     participant.trim() !== "" ||
     startDate !== null ||
     endDate !== null ||
-    durability !== null;
+    durability !== null ||
+    kind !== undefined;
 
   const clearFilters = useCallback(() => {
+    void askKind(undefined);
     setQuery("");
     setTags([]);
     setParticipant("");
     setStartDate(null);
     setEndDate(null);
     setDurability(null);
-  }, []);
+  }, [askKind]);
 
   // Which of them are of a meeting: asked after the list, which waits for none of it.
   const meetings = useMeetingsOf(hits);
@@ -497,6 +533,23 @@ export function RecordingsPane() {
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
+
+        {(sorted || kind !== undefined) && (
+          <fieldset className="flex flex-wrap items-center gap-1.5">
+            <legend className="sr-only">Show</legend>
+            {RECORDING_KINDS.map(({ id, label, of }) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={of === kind}
+                className="h-7 rounded-md border border-input px-2 text-muted-foreground text-xs aria-pressed:border-foreground/40 aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+                onClick={() => askKind(of)}
+              >
+                {label}
+              </button>
+            ))}
+          </fieldset>
+        )}
 
         {/* Active filter chips, each one-tap removable. They stay on screen over
             the "nothing matches" state — the way out of it is here. */}

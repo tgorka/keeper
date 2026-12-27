@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RecordingHitVm, RecordingSearchVm, TranscriptionProgressVm } from "@/lib/ipc/client";
 
@@ -10,10 +10,14 @@ const transcriptionStart = vi.fn();
 const recordingsReconcileNow = vi.fn();
 const recordingRemovePreview = vi.fn();
 const recordingRemove = vi.fn();
+const recordingsSorted = vi.fn();
 // The shell's "the index landed" event: captured so a test can fire it.
 let reconciled: (() => void) | undefined;
 vi.mock("@/lib/ipc/client", () => ({
   searchRecordings: (filter: unknown) => searchRecordings(filter),
+  recordingsSorted: (only: unknown) => recordingsSorted(only),
+  recordingDestinationProfiles: () =>
+    Promise.resolve([{ id: "tg", name: "main", recordingsRoot: "/tg/sound", subfolder: "sound" }]),
   recordingOpenPath: (path: unknown) => recordingOpenPath(path),
   revealPath: (path: unknown) => revealPath(path),
   transcriptionStart: (path: unknown, onProgress: unknown, replace: unknown) =>
@@ -103,6 +107,8 @@ function found(rows: RecordingHitVm[], total = rows.length): RecordingSearchVm {
 beforeEach(() => {
   searchRecordings.mockReset();
   searchRecordings.mockResolvedValue(found([]));
+  recordingsSorted.mockReset();
+  recordingsSorted.mockResolvedValue({ sorted: false, stay: true, drives: [], unread: false });
   recordingOpenPath.mockReset();
   recordingOpenPath.mockResolvedValue(undefined);
   revealPath.mockReset();
@@ -135,6 +141,41 @@ describe("RecordingsPane", () => {
     expect(name.closest("li")).toHaveTextContent("Talk");
     expect(screen.getAllByRole("button", { name: /meeting it is of/ })).toHaveLength(1);
     meetings.of = new Map();
+  });
+
+  it("offers the kinds where something is sorted, and searches by the folders the drives name", async () => {
+    render(<RecordingsPane />);
+    await waitFor(() => expect(recordingsSorted).toHaveBeenCalledWith(undefined));
+    expect(screen.queryByRole("button", { name: "Conversations" })).toBeNull();
+    cleanup();
+
+    recordingsSorted.mockImplementation(async (only?: string) => ({
+      sorted: true,
+      stay: only !== "spoken",
+      drives: only === undefined ? [] : [{ profileId: "tg", folders: [`sound/2026/${only}`] }],
+      unread: false,
+    }));
+    render(<RecordingsPane />);
+    const talks = await screen.findByRole("button", { name: "Conversations" });
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(talks);
+    await waitFor(() =>
+      expect(searchRecordings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ folders: { stay: true, of: ["tg/2026/conversation"] } }),
+      ),
+    );
+    expect(talks).toHaveAttribute("aria-pressed", "true");
+    // None of that kind is no empty archive.
+    expect(await screen.findByText(NOTHING_MATCHES)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide silence" }));
+    await waitFor(() =>
+      expect(searchRecordings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ folders: { stay: false, of: ["tg/2026/spoken"] } }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    await waitFor(() => expect(searchRecordings.mock.lastCall?.[0]).not.toHaveProperty("folders"));
   });
 
   it("names itself as a region so the shell's absence assertion has something to miss", async () => {

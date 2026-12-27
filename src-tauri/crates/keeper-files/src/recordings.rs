@@ -192,6 +192,58 @@ pub struct Holding {
     pub content: Option<String>,
 }
 
+/// The folders of one drive's recordings that a search of the index on this disk goes by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SortedInDriveVm {
+    /// The id keeper keys the drive by where it keeps recordings, as the index does.
+    pub profile_id: String,
+    /// Drive-relative.
+    pub folders: Vec<String>,
+}
+
+/// Which recordings are of a kind, for the index, which knows no kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingsSortedVm {
+    /// Something says of a recording here what kind it is; else there is nothing to ask for.
+    pub sorted: bool,
+    /// Whether `drives` name all that are of the kind, or all that are not: one that nobody has sorted is
+    /// not said to be silent.
+    pub stay: bool,
+    pub drives: Vec<SortedInDriveVm>,
+    /// A drive could not be read: what it has is of no kind here.
+    pub unread: bool,
+}
+
+/// What the recordings of `domains` are sorted into, and with `only` which of them that is.
+pub fn sorted_in_domains(
+    domains: &[String],
+    only: Option<RecordingsOf>,
+    open: impl Fn(&str) -> Result<Files, String>,
+) -> RecordingsSortedVm {
+    let mut said = RecordingsSortedVm {
+        sorted: false,
+        stay: only != Some(RecordingsOf::Spoken),
+        drives: Vec::new(),
+        unread: false,
+    };
+    for domain in domains {
+        let read = open(domain).and_then(|files| {
+            files
+                .sorted_into(only, &mut said)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(error) = read {
+            tracing::info!(%domain, %error, "files: the kinds of a domain's recordings are not read");
+            said.unread = true;
+        }
+    }
+    said
+}
+
 /// The recordings of each of `domains`, opened by `open` and read by itself, so
 /// what is said of one holds nothing of another. One that cannot be opened or
 /// read is answered as unread, and the others are listed. `only` those of a kind.
@@ -388,6 +440,13 @@ impl Found {
         }
     }
 
+    /// Whether it is one of those asked for. A kind somebody gave its sound is the recording's.
+    fn is_of(&self, only: RecordingsOf, kinds: &HashMap<String, HashSet<String>>) -> bool {
+        let entries = self.vm.media_ids.iter().chain([&self.vm.folder_id]);
+        let said = entries.filter_map(|id| kinds.get(id)).flatten();
+        only.holds(&said.map(String::as_str).collect())
+    }
+
     /// Whether this folder counts of two that hold one recording: the higher
     /// revision, then the newer document, then the path that sorts first.
     fn counts_over(&self, other: &Self) -> bool {
@@ -499,6 +558,33 @@ impl Files {
         Ok(out)
     }
 
+    /// Adds to `said` what kinds this domain's recordings are sorted into, and with `only` the folders it
+    /// names: all of that kind, or where silence is hidden the silent ones.
+    fn sorted_into(
+        &self,
+        only: Option<RecordingsOf>,
+        said: &mut RecordingsSortedVm,
+    ) -> Result<(), FilesError> {
+        let kinds = self.recording_kinds()?;
+        said.sorted |= !kinds.is_empty();
+        let Some(only) = only.filter(|_| !kinds.is_empty()) else {
+            return Ok(());
+        };
+        let nodes = self.folders_of_module(MODULE)?;
+        for drive in self.drives()? {
+            if name_fold(&drive.name) == name_fold(RESERVED_DRIVE) {
+                continue;
+            }
+            let folders = self.found_in(&drive.name, &nodes)?.into_iter();
+            let named = folders.filter(|one| one.is_of(only, &kinds) == said.stay);
+            said.drives.push(SortedInDriveVm {
+                profile_id: self.reference(&drive.name).drive_id(),
+                folders: named.map(|one| one.vm.folder).collect(),
+            });
+        }
+        Ok(())
+    }
+
     /// The recordings another program made in `drive` whose documents are here.
     /// `None` while the drive's rows have not all arrived: what is missing then may
     /// only not be known.
@@ -575,13 +661,8 @@ impl Files {
         found.sort_by(|a, b| (&b.order, &b.vm.folder).cmp(&(&a.order, &a.vm.folder)));
         let mut left_out = None;
         if let Some((only, kinds)) = asked {
-            let is_asked = |one: &Found| {
-                // A kind somebody gave the sound is the recording's.
-                let entries = one.vm.media_ids.iter().chain([&one.vm.folder_id]);
-                let said = entries.filter_map(|id| kinds.get(id)).flatten();
-                only.holds(&said.map(String::as_str).collect())
-            };
-            let (kept, others): (Vec<Found>, Vec<Found>) = found.into_iter().partition(is_asked);
+            let (kept, others): (Vec<Found>, Vec<Found>) =
+                found.into_iter().partition(|one| one.is_of(only, kinds));
             // Past the page the index is not asked about either.
             let last = (kept.len() > limit)
                 .then(|| {
@@ -1448,11 +1529,11 @@ mod tests {
         sorted(16, &["recording/silence"]);
 
         let files = device(&world, "alpha").files;
+        let day = |folder: &str| folder[folder.len() - 11..folder.len() - 9].to_owned();
         let days = |only, limit| {
             let mut read = files.recordings_of(only, limit).expect("read");
             let one = read.remove(0);
             assert!(one.sorted);
-            let day = |folder: &str| folder[folder.len() - 11..folder.len() - 9].to_owned();
             let listed: Vec<String> = folders(&one).iter().map(|f| day(f)).collect();
             let left: Option<Vec<String>> = one
                 .left_out
@@ -1479,6 +1560,31 @@ mod tests {
             ("13".to_owned(), 1, left("16 15 14 12 11 10"))
         );
         assert_eq!(days(Some(RecordingsOf::Monologue), PAGE).1, 0);
+
+        // The same for the index on this disk, by folder and of every one: which stay, or which go.
+        let domains = ["alpha".to_owned()];
+        let state = TempDir::new().expect("state");
+        let sorted_by = |only| {
+            sorted_in_domains(&domains, only, |_| {
+                Ok(opened(&world, "alpha", state.path()).1)
+            })
+        };
+        let told = |only| {
+            let said = sorted_by(Some(only));
+            assert!(said.sorted && !said.unread);
+            let [drive] = said.drives.as_slice() else {
+                panic!("one drive");
+            };
+            assert_eq!(drive.profile_id, files.reference("alpha").drive_id());
+            let mut days: Vec<String> = drive.folders.iter().map(|folder| day(folder)).collect();
+            days.sort();
+            (said.stay, days.join(" "))
+        };
+        let folders = |days: &str| days.to_owned();
+        assert_eq!(told(RecordingsOf::Conversation), (true, folders("10 11")));
+        assert_eq!(told(RecordingsOf::Spoken), (false, folders("12 15 16")));
+        assert_eq!(sorted_by(None).drives, []);
+        assert!(sorted_in_domains(&domains, None, |_| Err("closed".to_owned())).unread);
     }
 
     #[test]

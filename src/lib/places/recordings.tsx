@@ -42,6 +42,7 @@ import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm"
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
 import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
 import { formatSize, outsideSaid, TIME_UNCERTAIN } from "@/lib/recording-format";
+import { RECORDING_KINDS } from "@/lib/recording-kinds";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
@@ -122,15 +123,6 @@ export interface RecordingsDo {
   /** Lists only those of a kind, or all of them again. */
   only(kind: RecordingsOf | undefined): void;
 }
-
-/** What can be listed, by Rust's words. */
-const KINDS: { id: string; label: string; of?: RecordingsOf }[] = [
-  { id: "all", label: "All" },
-  { id: "conversation", label: "Conversations", of: "conversation" },
-  { id: "monologue", label: "Monologues", of: "monologue" },
-  { id: "self", label: "Self", of: "self" },
-  { id: "spoken", label: "Hide silence", of: "spoken" },
-];
 
 export interface RecordingsState {
   status: RecordingStatusVm;
@@ -409,8 +401,9 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
             id: "kind",
             label: "Show",
             value: only ?? "all",
-            options: KINDS.map(({ id, label }) => ({ id, label })),
-            choose: (id: string) => state.do.only(KINDS.find((kind) => kind.id === id)?.of),
+            options: RECORDING_KINDS.map(({ id, label }) => ({ id, label })),
+            choose: (id: string) =>
+              state.do.only(RECORDING_KINDS.find((kind) => kind.id === id)?.of),
           },
         ]
       : [];

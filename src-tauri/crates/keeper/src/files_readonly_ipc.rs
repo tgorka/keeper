@@ -19,7 +19,7 @@ use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::{
     CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes, DEFAULT_READ_ONLY_PAGE_LIMIT,
 };
-use keeper_files::recordings::{self, RecordingsInDriveVm, RecordingsOf};
+use keeper_files::recordings::{self, RecordingsInDriveVm, RecordingsOf, RecordingsSortedVm};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_hq_client::{DomainLink, Hq};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -418,21 +418,42 @@ pub async fn recordings_in_drives(
     relayed!("recordings_in_drives", asked);
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        // A domain without `files_writes` has no manifest, so no drive to name.
-        let domains: Vec<String> = hq
-            .domains()
-            .borrow()
-            .domains
-            .iter()
-            .filter(|entry| entry.files_writes.is_some())
-            .map(|entry| entry.name.clone())
-            .collect();
+        let domains = domains_with_drives(&hq);
         Relayed::Here(recordings::in_domains(&domains, only, |domain| {
             read_here(&hq, domain)
         }))
     })
     .await
     .map_err(|error| refusal(error.to_string()))
+}
+
+/// What kinds the recordings of this device's drives are sorted into, and `only` which of them are of one:
+/// the archive on this disk is searched by folder, and only the drives' rows know kinds.
+#[tauri::command]
+pub async fn recordings_sorted(
+    only: Option<RecordingsOf>,
+) -> Result<Relayed<RecordingsSortedVm>, IpcError> {
+    relayed!("recordings_sorted", serde_json::json!({ "only": only }));
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let domains = domains_with_drives(&hq);
+        Relayed::Here(recordings::sorted_in_domains(&domains, only, |domain| {
+            read_here(&hq, domain)
+        }))
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))
+}
+
+/// A domain without `files_writes` has no manifest, so no drive to name.
+fn domains_with_drives(hq: &Hq) -> Vec<String> {
+    let held = hq.domains();
+    let held = held.borrow();
+    let with = held
+        .domains
+        .iter()
+        .filter(|entry| entry.files_writes.is_some());
+    with.map(|entry| entry.name.clone()).collect()
 }
 
 /// Metadata returned by [`files_readonly_get`] once the file's bytes are in
