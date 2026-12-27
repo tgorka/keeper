@@ -313,11 +313,36 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "*.handoff" if file == "keeper-files/src/queue.rs" => {
             format!("{actor}.files/files-queue.json.*.handoff")
         }
+        "*.lock" if file == "keeper-files/src/queue.rs" => {
+            found.insert(format!("{actor}.files/files-queue.json.lock"));
+            format!("{actor}.files/files-queue.json.*.lock")
+        }
+        "*.json.tmp" if file == "keeper-files/src/queue.rs" => {
+            format!("{actor}.files/files-queue.json.*.json.tmp")
+        }
         "*.json" | "*-*.json" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/*.json")
         }
         "*.tmp" | "*.lock" | "*.copy" | "*.words" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/{name}")
+        }
+        ".json.lock" if file == "keeper-files/src/live_draft.rs" => {
+            format!("{actor}.files/live-drafts/*.lock")
+        }
+        "*.lock" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/files-queue.json.lock")
+        }
+        ".json.tmp" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/files-queue.json.*.json.tmp")
+        }
+        "*.tmp" | "*.copy" | "*.words" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/live-drafts/{name}")
+        }
+        "*.sqlite" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.sqlite")
+        }
+        ".blob-access.sqlite" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.blob-access.sqlite")
         }
         "current.tmp" | "prefix.export" | "*.staging" | "*.db" | ".projection.lock"
             if file == "keeper-graph/src/projection.rs" =>
