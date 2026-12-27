@@ -91,6 +91,8 @@ pub mod pair;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod ports;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod private_warm;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod proxy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod search;
@@ -309,6 +311,21 @@ impl WireHost for LiveHost {
             domain: domain.clone(),
         })
     }
+    fn names_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        input: &serde_json::Value,
+        changes: bool,
+    ) -> bool {
+        self.now().names_private(place, input, changes)
+    }
+    fn without_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        self.now().without_private(place, answer)
+    }
     fn actor(&self, domain: &DomainRef) -> Option<String> {
         self.now().actor(domain)
     }
@@ -369,6 +386,10 @@ pub struct Core {
     /// The search index of the live binding's domains ([`search::Search`]).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     search: Arc<search::Search>,
+    /// Quiet background warmer for local `private.db` judgements
+    /// ([`private_warm::Warmer`]).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    private_warm: Arc<private_warm::Warmer>,
     /// Shared state for `window.show` (CV/AD-7): monotonic sequence counter,
     /// foreground-rate bucket shared with `open_window`, and delivery sink.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -491,6 +512,7 @@ impl Core {
             ticked_vaults: Arc::new(RwLock::new(Vec::new())),
             registry: tokio::sync::watch::channel(0).0,
             search: Arc::default(),
+            private_warm: Arc::default(),
             show,
         })
     }
@@ -509,6 +531,13 @@ impl Core {
     #[must_use]
     pub fn state_ready(&self) -> bool {
         self.state.as_ref().is_none_or(|slot| slot.get().is_some())
+    }
+
+    /// Local drive bindings or held folders changed: invalidate companion
+    /// neighbour work and notify listeners.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn notify_drives_changed(&self) {
+        self.companion.drives_changed();
     }
 
     /// The live runtime's local dispatcher: the person's door to its
@@ -586,6 +615,13 @@ impl Core {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.private_warm.stop();
+    }
+}
+
 /// What a composition's local dispatcher is handed once it is built (the
 /// `wire` module's decisions run through it).
 type Wired = Box<dyn FnOnce(&LocalDispatcher)>;
@@ -610,6 +646,8 @@ mod tests_messages;
 mod tests_pair;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_phone;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_private;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_replicas;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

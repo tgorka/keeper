@@ -749,6 +749,51 @@ async fn a_recording_made_during_a_meeting_is_reached_from_it() {
     );
 }
 
+/// A recording whose transcript is marked private is private as a whole: the person has
+/// it beside its meeting, and nobody else hears that there is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_private_is_no_meeting() {
+    let (talk, said) = (manifest(), "What was said. #private\n");
+    let w = a_meeting_with(
+        &[
+            entry(TALK, "sound", "2026-12-23 1002 harbor-talk", None),
+            entry("talk-manifest", TALK, "manifest.json", Some(&talk)),
+            entry("talk-said", TALK, "transcript.md", Some(said)),
+        ],
+        &[&talk, said],
+    )
+    .await;
+    let core = w.core();
+    let ruled = w.ask(&core, "calendar.tie_by_time", json!({})).await;
+    assert_eq!(ruled.expect("the rule")["tied"], json!(1));
+
+    let program = keeper_runtime::Relayed::Wire(keeper_runtime_api::Door::Cli);
+    let target = w.asking(DB)["target"].clone();
+    let month = w.asking(DB);
+    let event = json!({"target": target, "event": plan()});
+    let page = json!({"target": target, "date": "2026-12-23"});
+    for (operation, input) in [
+        ("calendar.days", month),
+        ("calendar.event", event),
+        ("calendar.page", page),
+        ("calendar.meetings", json!({"target": target})),
+    ] {
+        let own = core.local().call(operation, input.clone()).await;
+        let own = own
+            .unwrap_or_else(|error| panic!("{operation}: {error}"))
+            .to_string();
+        let told = core.local().relayed(program, operation, input).await;
+        let told = told
+            .unwrap_or_else(|error| panic!("{operation}: {error}"))
+            .to_string();
+        for part in ["harbor-talk", TALK] {
+            assert!(!told.contains(part), "{operation}: {told}");
+        }
+        let has_it = matches!(operation, "calendar.event" | "calendar.meetings");
+        assert_eq!(own.contains("harbor-talk"), has_it, "{operation}: {own}");
+    }
+}
+
 /// What another program says of the talk (D-66), in a folder that says another time.
 fn heard(changes: &Value) -> String {
     let mut one = json!({

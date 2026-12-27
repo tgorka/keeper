@@ -17,6 +17,7 @@ import { useCapabilitiesHydrate } from "@/hooks/use-capabilities-hydrate";
 import { useCloseReport } from "@/hooks/use-close-report";
 import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sync";
 import { useHomeSubscription } from "@/hooks/use-home";
+import { useHqHolderMirror } from "@/hooks/use-hq-holder-mirror";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useKeeperbookWaiting } from "@/hooks/use-keeperbook-waiting";
@@ -253,6 +254,7 @@ function UnlockedApp() {
   // `keeper://setup` link, and ask for an unforced sync whenever keeper comes
   // back into focus — Rust runs no timer, so focus is the cadence.
   useAccountMirror();
+  useHqHolderMirror();
   // A scanned agents-server pairing QR: open the confirmation dialog over whatever is on screen.
   const pairingAsked = useHqPairOffer();
   // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.

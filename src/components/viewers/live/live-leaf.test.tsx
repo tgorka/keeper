@@ -355,6 +355,76 @@ describe("LeafViewer live co-editing integration", () => {
     });
   });
 
+  it.each([
+    {
+      status: "too_large",
+      role: "none",
+      live_key: null,
+      text: null,
+      why: "with them it is too large",
+    },
+    {
+      status: "read_only",
+      role: "reader",
+      live_key: "k",
+      text: "# Theirs",
+      why: "they may only read",
+    },
+  ])("keeps unsaved text the live file did not take: $why", async ({ why: _, ...answer }) => {
+    const entryId = leafEntryId("f-2026-0");
+    const baseText = riverLeafText(entryId) ?? "# Base";
+    const unsaved = `${baseText}\n[unsaved before live]`;
+    const kept = () => leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, entryId)?.draft;
+    const held = holdFile(RIVER_DOMAIN.domain, entryId, "f-2026-0", "roadmap.md");
+    held.wrote = true;
+    held.write(unsaved, baseText);
+    let joined = false;
+    const client = {
+      async call(op: string, input: unknown) {
+        if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (op === "files.live_join") {
+          joined = true;
+          return {
+            ...answer,
+            base_revision: "1",
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+            no_eligible_writer: false,
+            link_state: "connected",
+            peers: [],
+            doc_version: 1,
+            message: "Not taken.",
+          };
+        }
+        if (op === "files.live_leave") {
+          return { text: "# Theirs", saved_text: "# Theirs", dirty: false, closed: false };
+        }
+        if (op === "files.live_presence") return { published: true };
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    const { path } = year();
+    const { unmount } = render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    await waitFor(() => expect(joined).toBe(true));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    expect(kept()).toBe(unsaved);
+    unmount();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(kept()).toBe(unsaved);
+  });
+
   it("offers nothing at all when the server does not know live files yet", async () => {
     const client = {
       async call(op: string, input: unknown) {

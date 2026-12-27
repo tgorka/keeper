@@ -341,7 +341,7 @@ impl GraphFacade {
         {
             return Err(OpError::invalid_argument(
                 "/sort",
-                "order, title, date or a property key",
+                "updated, order, title, date or a property key",
             ));
         }
         if !(1..=limits.max_stones).contains(&input.budget) {
@@ -421,10 +421,15 @@ impl GraphFacade {
     /// and a live module as it is now.
     pub async fn level(&self, _: &Read, input: api::Level) -> Reply {
         let (_, source) = self.bound(&input.target)?;
-        let inner = Arc::clone(&self.inner);
+        let (inner, texts, person) = (Arc::clone(&self.inner), self.texts(), self.door.is_none());
         reading(move || {
-            let live = inner.live.get_or_init(api::live::Live::default);
-            crate::level::level(&source, &input, inner.texts.as_deref(), Some(live))
+            let live = if person {
+                &inner.live
+            } else {
+                &inner.live_for_others
+            };
+            let live = live.get_or_init(api::live::Live::default);
+            crate::level::level(&source, &input, texts.as_deref(), Some(live))
         })
         .await
     }
@@ -448,7 +453,7 @@ impl GraphFacade {
     pub async fn rules(&self, _: &Read, input: api::Rules) -> Reply {
         let (binding, source) = self.bound(&input.target)?;
         let (state, server) = (self.inner.config.state.clone(), binding.server.clone());
-        let texts = self.inner.texts.clone();
+        let texts = self.texts();
         reading(move || {
             let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
             let overlay = crate::river::overlay(&graph, &source, &state, &server);

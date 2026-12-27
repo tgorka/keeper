@@ -94,15 +94,19 @@ fn a_file_keeps_its_mode() {
         assert_eq!(mode("files-queue.json"), kept);
     }
 
-    // The waiting settings are their owner's alone today, new and replaced.
-    let waiting = Store::SettingsWaiting
-        .at(dir.path(), "models.json", DOMAIN)
-        .unwrap();
-    let _ = Plain::new().write(&waiting, b"1").unwrap();
-    assert_eq!(mode("models.json"), 0o600);
-    set("models.json", 0o644);
-    let _ = Plain::new().write(&waiting, b"2").unwrap();
-    assert_eq!(mode("models.json"), 0o600);
+    // The waiting settings and unsaved texts are their owner's alone today, new and replaced.
+    for (store, file, of) in [
+        (Store::SettingsWaiting, "models.json", DOMAIN),
+        (Store::UnsavedText, "owner-id.json", Of::Device),
+        (Store::LastAuthor, "last-here", Of::Device),
+    ] {
+        let place = store.at(dir.path(), file, of).unwrap();
+        let _ = Plain::new().write(&place, b"1").unwrap();
+        assert_eq!(mode(file), 0o600, "{store:?}");
+        set(file, 0o644);
+        let _ = Plain::new().write(&place, b"2").unwrap();
+        assert_eq!(mode(file), 0o600, "{store:?}");
+    }
 }
 
 /// Whatever stands there and does not open is the third answer, is written
@@ -219,6 +223,8 @@ fn an_old_unfinished_file_is_not_read_not_listed_and_goes_with_the_next_write() 
             "q.json.ab.json.tmp",
         ),
         (Store::LiveDraft, "ab.json", "ab.tmp"),
+        (Store::UnsavedText, "ab.json", "ab.tmp"),
+        (Store::LastAuthor, "last-here", "last-here.tmp"),
         (
             Store::RecordingsKnown,
             "ana.recordings.json",
@@ -605,7 +611,7 @@ fn content_is_the_sides_own_buffer() {
 
 /// Every store, written by hand: its word and its purpose are bound into sealed
 /// files, so a change here closes what was sealed before.
-const STORES: [(Store, &str, Purpose, &str); 14] = [
+const STORES: [(Store, &str, Purpose, &str); 16] = [
     (Store::FilesQueue, "files-queue", Purpose::Queue, "domain"),
     (Store::JobsQueue, "jobs-queue", Purpose::Queue, "domain"),
     (Store::UploadPlan, "upload-plan", Purpose::Plan, "domain"),
@@ -616,6 +622,13 @@ const STORES: [(Store, &str, Purpose, &str); 14] = [
         "domain",
     ),
     (Store::LiveDraft, "live-draft", Purpose::Draft, "domain"),
+    (Store::UnsavedText, "unsaved-text", Purpose::Draft, "device"),
+    (
+        Store::LastAuthor,
+        "unsaved-last-here",
+        Purpose::State,
+        "device",
+    ),
     (
         Store::SettingsWaiting,
         "settings-waiting",
@@ -676,15 +689,17 @@ fn every_store_keeps_its_word_its_purpose_and_its_owner() {
         Store::UploadPlan => 2,
         Store::UploadHandoff => 3,
         Store::LiveDraft => 4,
-        Store::SettingsWaiting => 5,
-        Store::DriveSettings => 6,
-        Store::AgentDecisions => 7,
-        Store::AgentChoices => 8,
-        Store::FocusWithheld => 9,
-        Store::DriveTicksSeen => 10,
-        Store::RecordingsKnown => 11,
-        Store::DeviceRuns => 12,
-        Store::TranscriptionArrivals => 13,
+        Store::UnsavedText => 5,
+        Store::LastAuthor => 6,
+        Store::SettingsWaiting => 7,
+        Store::DriveSettings => 8,
+        Store::AgentDecisions => 9,
+        Store::AgentChoices => 10,
+        Store::FocusWithheld => 11,
+        Store::DriveTicksSeen => 12,
+        Store::RecordingsKnown => 13,
+        Store::DeviceRuns => 14,
+        Store::TranscriptionArrivals => 15,
     };
     for (at, (store, word, purpose, owner)) in STORES.into_iter().enumerate() {
         assert_eq!(line(store), at);

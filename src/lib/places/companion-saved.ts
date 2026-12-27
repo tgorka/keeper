@@ -57,7 +57,14 @@ export interface SavedNodesIndex {
 
 export type SavedNodeResolution =
   | { kind: "unkept" }
-  | { kind: "node"; link: string; domain: string; nodeId: string; title: string }
+  | {
+      kind: "node";
+      server?: string;
+      link: string;
+      domain: string;
+      nodeId: string;
+      title: string;
+    }
   | { kind: "gone"; domain: string; sentence: string }
   | { kind: "duplicate"; count: number; domains: readonly string[]; sentence: string }
   | { kind: "away"; domain: string; sentence: string }
@@ -142,6 +149,7 @@ export function resolveSavedNode(
     const [only] = candidates;
     return {
       kind: "node",
+      server: only.server,
       link: nodeLink(only.domain, only.nodeId),
       domain: only.domain,
       nodeId: only.nodeId,
@@ -153,6 +161,7 @@ export function resolveSavedNode(
     const first = [...candidates].sort((a, b) => (a.part ?? 0) - (b.part ?? 0))[0];
     return {
       kind: "node",
+      server: first.server,
       link: nodeLink(first.domain, first.nodeId),
       domain: first.domain,
       nodeId: first.nodeId,
@@ -172,6 +181,7 @@ export function resolveSavedNode(
         const [matched] = exact;
         return {
           kind: "node",
+          server: matched.server,
           link: nodeLink(matched.domain, matched.nodeId),
           domain: matched.domain,
           nodeId: matched.nodeId,

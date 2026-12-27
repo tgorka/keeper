@@ -85,6 +85,7 @@
 pub(crate) mod human;
 
 use crate::output::Printer;
+use crate::shut::Shut;
 use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK, EXIT_PREREQUISITE};
 
 use std::path::{Path, PathBuf};
@@ -417,6 +418,12 @@ async fn run(
             }
         }
     }
+    let sources: Vec<Source> = bindings
+        .iter()
+        .filter_map(|binding| binding.source.as_ref().ok().cloned())
+        .collect();
+    let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
+    let door = crate::shut::door_over(&local.state, &url, &sources, token.as_deref());
     let dispatcher = match crate::compose::build_searching(
         config,
         local.url.as_deref(),
@@ -424,11 +431,17 @@ async fn run(
         Vec::new(),
         Vec::new(),
         search,
+        Some(&door),
     ) {
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };
-    let call = dispatcher.call(&verb.id, Value::Object(input));
+    let shut = Arc::new(Shut {
+        door,
+        server: url.clone(),
+        sources,
+    });
+    let call = shut.call(&dispatcher, &verb.id, Value::Object(input));
     let left = deadline.map(|deadline| deadline.saturating_sub(began.elapsed()));
     let reply = match left {
         Some(left) => match tokio::time::timeout(left, call).await {

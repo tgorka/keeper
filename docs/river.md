@@ -50,9 +50,11 @@ shortcut or a link. Graph is offered only where its commands are linked (macOS);
 and `keeper://view/graph` lands on the map. Two-column views (Chats, Archive, Agents, Graph) open in full screen on a map too short for
 420 px under the bar; Chats details float below 960 px of room width and pin at 960 px or wider. Files carries its panel strip beside the
 tree, widens or goes full screen for two or more open panels, and leads back to a file already open on the stone instead of opening a
-second viewer; Notes widens for split panels and opens in full screen while its assistant dock is unfolded. The search, the light and the
+second viewer; Notes stands across three stones (rail, list, editor) on wide maps and two stones (folded rail beside list, editor) at
+1200 px with living water visible between them, falling back to one stone or full screen without remounting the editor when narrower,
+when the Inspector leaves less than 420 px, for split panels, or while its assistant dock is unfolded. The search, the light and the
 flags stay in use around the stone, and any of them that leads somewhere closes the view first. Where at least 210 px of free water
-remains to the right of the enlarged stone, `Ask` stays beside the view so the conversation unfolds without closing it; where less
+remains to the right of the enlarged stone (or rightmost stone of a multi-stone room), `Ask` stays beside the view so the conversation unfolds without closing it; where less
 remains, **Options → Ask** leaves the view first and opens the conversation on the map. `Full screen` or **Alt Shift Enter**
 (**Command Shift Enter** on a Mac) gives a view the whole map, and `Back to the stone` or the same keys bring it back, with its scroll and
 what you wrote in it. keeper remembers for each view which you chose, on this device. **Escape** leaves a text field first, then any open
@@ -85,7 +87,7 @@ together on the right bank.
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; a day opens with its journal, an event with what is tied to it. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
-| Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar ([companion.md](companion.md)) |
+| Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar, with its saved file, changed files, pull requests, named notes, people and sessions beside it ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, every section of Settings |
@@ -103,9 +105,10 @@ together on the right bank.
 | History | a stone of its own | how many visits are kept | where you were, by day, the newest first; each leads there again; `Remove`, `Empty the history`, and `Remember where I was`, on at first |
 
 - **What matters most comes first.** Folders and files are listed by their priority, 00 to 99, lower first, and then
-  by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
-  shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority. While
-  nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
+  by last updated (newest first) and title; what has no priority comes last ([D-126](decisions/D-126-the-river-sorts-by-last-updated-after-priority.md)).
+  00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector shows the number and sets high,
+  normal or low (20, 50, 80); a stone's Sort (`Updated`, `Date`, `Title`, `Order`) says what follows the priority, and a
+  saved sort stays as chosen.
 - **The Inspector says when a thing was made and changed.** The summary shows the local day and age of both `Created`
   and `Modified`. **All properties** adds the time and, where this device knows it, whether it was you, another
   person, an agent or a program. This device cannot yet name who changed a file itself. A date the document gives
@@ -459,7 +462,7 @@ What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the
 ([D-122](decisions/D-122-a-place-may-draw-its-own-face-and-a-conversation-is-one.md)). The conversation of the companion is the one that does
 (`src/lib/places/conversation.tsx`, drawn by `src/components/agents-inside/stone-face.tsx`).
 
-- It is given its title, its links, `onTarget`, and which conversation stood there when a step back brings somebody (`kept`, `onKept`).
+- It is given its title, its links, an optional quiet `note`, `onTarget`, and which conversation stood there when a step back brings somebody (`kept`, `onKept`). The conversation stone joins its local snapshot to held drives in memory alone while you stand there — showing `Saved in`, `Changed`, `Pull request`, `Names`, `Person` and `Works in` without writing to any drive or graph, asking for inline confirmation before opening a GitHub pull request in your browser, and showing `Some links could not be checked.` quietly when a bound, omitted history or unread drive leaves links unchecked.
 - It puts `data-focus-home` on what has the keyboard when somebody comes, and leaves Escape to the map: that leads off the stone.
   `{to: "under"}` is the same for a button.
 - The rock is wider under it where the map has the room (`wide` in `places/place-stone.tsx`, its numbers in `src/lib/places/stone-room.ts`).

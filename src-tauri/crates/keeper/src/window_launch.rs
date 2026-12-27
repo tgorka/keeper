@@ -138,17 +138,23 @@ pub fn window_fullscreen_set(fullscreen: bool) -> Result<bool, IpcError> {
 }
 
 /// The question before a person quits over a live recording, over the files `unsaved`
-/// names, over anything else their windows say would be lost, or over a window that did
-/// not say (`unsure`); `None` when quitting may proceed without asking.
+/// names, over drafts that failed to save (`failed`), over anything else their windows say
+/// would be lost, or over a window that did not say (`unsure`); `None` when quitting may
+/// proceed without asking.
 #[cfg(desktop)]
 pub(crate) fn quit_confirm_message(
     recording_live: bool,
     unsaved: &[String],
+    failed: &[String],
     unsure: bool,
 ) -> Option<String> {
+    let failed_msg = format_failed_quit(failed);
     let files = format_unsaved_quit(unsaved);
     let risks = crate::close_work::at_risk();
-    let unsaved = if risks.is_empty() && files.is_none() && unsure {
+    let unsaved = if let Some(failed_msg) = failed_msg {
+        let rest = files.unwrap_or_else(|| "Quit without saving?".to_owned());
+        Some(format!("{failed_msg} {rest}"))
+    } else if risks.is_empty() && files.is_none() && unsure {
         Some("A window did not say whether all you wrote is saved. Quit all the same?".to_owned())
     } else if risks.is_empty() {
         files
@@ -170,6 +176,25 @@ pub(crate) fn quit_confirm_message(
 }
 
 #[cfg(desktop)]
+fn format_failed_quit(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!(
+            "keeper could not save your draft of “{one}” to disk."
+        )),
+        many => {
+            let preview: Vec<&str> = many.iter().take(3).map(String::as_str).collect();
+            let suffix = if many.len() > 3 { ", …" } else { "" };
+            Some(format!(
+                "keeper could not save {} drafts to disk ({}{suffix}).",
+                many.len(),
+                preview.join(", ")
+            ))
+        }
+    }
+}
+
+#[cfg(desktop)]
 fn format_unsaved_quit(names: &[String]) -> Option<String> {
     match names {
         [] => None,
@@ -185,5 +210,22 @@ fn format_unsaved_quit(names: &[String]) -> Option<String> {
                 preview.join(", ")
             ))
         }
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_confirm_names_failed_drafts_explicitly() {
+        let msg = quit_confirm_message(false, &[], &["Draft Note.md".to_owned()], true)
+            .expect("must ask");
+        assert!(msg.contains("Draft Note.md"));
+        assert!(msg.contains("could not save"));
+
+        let many = quit_confirm_message(false, &[], &["A.md".to_owned(), "B.md".to_owned()], true)
+            .expect("must ask");
+        assert!(many.contains("A.md") && many.contains("B.md"));
     }
 }

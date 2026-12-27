@@ -39,7 +39,7 @@ use keeper_wire_api::{DataLock, Detail, OperationEntry};
 use tokio::sync::watch;
 
 use crate::companion::CompanionHost;
-use crate::held::{files_module, server_and_state, Holder};
+use crate::held::{drive_of_vault, files_module, server_and_state, Holder, NotesDoor};
 use crate::messages::MessagesHost;
 use crate::settings::{StateSource, WireModule};
 use crate::state::StateStore;
@@ -274,6 +274,9 @@ pub struct Composed {
     pub host: Arc<GraphWireHost>,
     /// Sends the graph edits kept on this device, once a binding is live.
     pub(crate) graph_edits: keeper_graph::module::Sender,
+    /// Plan for quiet background warming of `private.db`, started only on live
+    /// bindings ([`Core::bind_all`]).
+    pub(crate) private_warm: crate::private_warm::WarmPlan,
 }
 
 /// The modules a switch-on binds to this device's domains, in the list's
@@ -454,7 +457,12 @@ fn bind(
     relayed: &Arc<RwLock<Vec<String>>>,
     search: Arc<dyn keeper_graph_api::SearchIndex>,
     live: &Arc<keeper_files::module::LiveRegistry>,
-) -> (AppInfo, Domains, Arc<GraphWireHost>) {
+) -> (
+    AppInfo,
+    Domains,
+    Arc<GraphWireHost>,
+    crate::private_warm::WarmPlan,
+) {
     let hq = shell.hq();
     let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
     let (server, state) = server_and_state(data_dir);
@@ -479,7 +487,6 @@ fn bind(
             }
         })
         .collect();
-    let jobs = keeper_jobs::module::JobsModule::new(jobs);
     // Story 6.3 (CV/AD-10): the rooms module over the same domains, each
     // subscribed to this person's room memberships.
     let rooms_now = i64::try_from(now).unwrap_or(0);
@@ -496,11 +503,15 @@ fn bind(
             }
         })
         .collect();
-    let rooms = keeper_rooms::module::RoomsModule::new(rooms);
     // Story 123.7: the files module over the same domains, each opened with
     // its transfer at every call as the Files view opens it.
     let files = files_module(data_dir, shell, hq.as_ref(), &server, &sources, live)
         .with_evidence(keeper_notes::evidence::assemble);
+    // One door for all of them: a text is judged once, and what is left out of a
+    // domain is worked out once.
+    let door = files.its_door().clone();
+    let jobs = keeper_jobs::module::JobsModule::new(jobs).behind(&door);
+    let rooms = keeper_rooms::module::RoomsModule::new(rooms).behind(&door);
     let held = sources
         .iter()
         .map(|source| HeldDomain {
@@ -534,7 +545,38 @@ fn bind(
             let relayed = Arc::clone(relayed);
             let slot = slot.cloned();
             move || reached_vaults_handle(slot.as_ref(), &relayed, host_vaults.as_ref())
-        }),
+        })
+        .with_drives({
+            let (server, sources, hq, shell, drive_vaults) = (
+                server.clone(),
+                sources.clone(),
+                hq.clone(),
+                Arc::clone(shell),
+                Arc::clone(&vaults),
+            );
+            move |vault| {
+                let (source, drive) = drive_of_vault(&server, &sources, vault)?;
+                let subfolder = if let Some(sub) = drive_vaults.subfolder(vault) {
+                    sub
+                } else if let Some(hq) = hq.as_ref() {
+                    let files = shell.open_files_here(hq, &source.database).ok()?;
+                    let roles = files.roles(&drive).ok()?;
+                    roles
+                        .get(keeper_files_api::roles::NOTES)
+                        .map(str::to_owned)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                Some(keeper_graph::wire_host::VaultPlace {
+                    domain: DomainRef::new(&server, &source.database),
+                    drive,
+                    subfolder,
+                    default_template: drive_vaults.default_template(vault),
+                })
+            }
+        })
+        .behind(door.clone()),
     );
     let (info, graph) = graph_searching(
         &server,
@@ -544,24 +586,35 @@ fn bind(
         Some(files.texts()),
     );
     // What `activity` and `settings` say when somebody reads them (D-78). A
-    // reading opens the files as they are here, and asks no server.
-    let here = hq.iter().flat_map(|hq| {
-        sources.iter().map(|source| {
-            let (hq, shell) = (Arc::clone(hq), Arc::clone(shell));
-            let domain = source.database.clone();
-            keeper_files::module::FilesBinding {
-                server: server.clone(),
-                domain: source.database.clone(),
-                open: Arc::new(move || shell.open_files_here(&hq, &domain)),
-            }
-        })
-    });
-    let sync = keeper_files::live::part(here.collect());
+    // reading opens the files as they are here, and asks no server. Whoever is not
+    // the person reads them through the door.
+    let here = |door: Option<keeper_private::Door>| {
+        let bindings = hq.iter().flat_map(|hq| {
+            let (door, server) = (door.clone(), server.clone());
+            sources.iter().map(move |source| {
+                let (hq, shell) = (Arc::clone(hq), Arc::clone(shell));
+                let (domain, door) = (source.database.clone(), door.clone());
+                keeper_files::module::FilesBinding {
+                    server: server.clone(),
+                    domain: source.database.clone(),
+                    open: Arc::new(move || {
+                        let files = shell.open_files_here(&hq, &domain)?;
+                        Ok(match &door {
+                            Some(door) => files.behind(door),
+                            None => files,
+                        })
+                    }),
+                }
+            })
+        });
+        keeper_files::live::part(bindings.collect())
+    };
     let organisation = hq.clone();
     let organisation = move |domain: &str| {
         let hq = organisation.as_ref();
         hq.map_or(Ok(None), |hq| hq.organisation_beside(domain))
     };
+    let organisation: keeper_settings::live::Organisation = Arc::new(organisation);
     // The tokens of the person's own domain, with no word of T3 Code's while the
     // companion is off (D-87).
     let tokens = hq.as_ref().map(|hq| {
@@ -576,19 +629,48 @@ fn bind(
             move |domain: &str| reads.sent_logs(domain, || shell.open_files_here(&reads, domain));
         keeper_core_adapter::logs::part(Arc::clone(hq), server.clone(), sent)
     });
-    let activity = [Some(sync), tokens, Some(jobs.live()), logs];
-    let live = keeper_graph_api::live::Live {
-        activity: activity.into_iter().flatten().collect(),
-        settings: keeper_settings::live::parts(&server, sources.clone(), Arc::new(organisation)),
+    let live = |door: Option<&keeper_private::Door>| {
+        let running = match door {
+            Some(_) => jobs.live_for_others(),
+            None => jobs.live(),
+        };
+        let activity = [
+            Some(here(door.cloned())),
+            tokens.clone(),
+            Some(running),
+            logs.clone(),
+        ];
+        let read = sources.iter().map(|source| match door {
+            Some(door) => door.source(&server, source),
+            None => source.clone(),
+        });
+        keeper_graph_api::live::Live {
+            activity: activity.into_iter().flatten().collect(),
+            settings: keeper_settings::live::parts(
+                &server,
+                read.collect(),
+                Arc::clone(&organisation),
+            ),
+        }
     };
+    let (live, live_for_others) = (live(None), live(Some(&door)));
     let graph = graph
         .editing(domain_kinds(data_dir))
         .taking_programs(takes_programs(data_dir))
         .exporting(Arc::new(crate::okf_files::OkfFiles))
         .tying(data_dir.to_path_buf())
-        .telling(live);
+        .telling(live)
+        .telling_others(live_for_others)
+        .behind(door.clone());
     // Its ties are the graph module's changes (D-69).
-    let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources, &graph.facade());
+    let calendar = crate::calendar::module(
+        shell,
+        hq.as_ref(),
+        &server,
+        &sources,
+        &graph.facade(),
+        &door,
+    );
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {
@@ -601,7 +683,30 @@ fn bind(
         let slot = slot.cloned();
         move || reached_vaults_handle(slot.as_ref(), &relayed, reach_vaults.as_ref())
     });
-    let notes = keeper_core_adapter::notes::NotesModule::new(vaults, reach);
+    let role_subfolder = hq.as_ref().map(|hq| {
+        let (hq, shell) = (Arc::clone(hq), Arc::clone(shell));
+        Arc::new(move |domain: &str, drive: &str| {
+            let files = shell.open_files_here(&hq, domain)?;
+            let roles = files.roles(drive).map_err(|error| error.to_string())?;
+            Ok(roles
+                .get(keeper_files_api::roles::NOTES)
+                .map(str::to_owned)
+                .unwrap_or_default())
+        }) as Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>
+    });
+    let warm_plan = crate::private_warm::WarmPlan {
+        door: door.clone(),
+        server: server.clone(),
+        hq: hq.clone(),
+        sources: sources.clone(),
+    };
+    let notes =
+        keeper_core_adapter::notes::NotesModule::new(vaults, reach).behind(Arc::new(NotesDoor {
+            door: door.clone(),
+            server: server.clone(),
+            sources: sources.clone(),
+            role_subfolder,
+        }));
     let domains = Domains {
         graph,
         accounts,
@@ -612,7 +717,7 @@ fn bind(
         rooms,
         hq: hq.map(|hq| (hq, server)),
     };
-    (info, domains, host)
+    (info, domains, host, warm_plan)
 }
 
 impl Holder for dyn Shell {
@@ -652,7 +757,7 @@ impl Core {
     /// host answers the section's reach list, its dispatcher decides the
     /// socket's proposals), and each binding's.
     pub fn compose(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<Composed, String> {
-        let (mut info, domains, host) = bind(
+        let (mut info, domains, host, private_warm) = bind(
             data_dir,
             shell,
             self.state.as_ref(),
@@ -681,6 +786,7 @@ impl Core {
             local,
             host,
             graph_edits,
+            private_warm,
         })
     }
 
@@ -734,6 +840,10 @@ impl Core {
                 crate::search::domains(&dir, &server, &hq, &ports, fetcher)
             }
         });
+        // Quietly warm `private.db` from files already on this device so wide
+        // CLI/MCP queries (like `graph.search`) do not stall on a cold cache.
+        self.private_warm
+            .bind(composed.private_warm, Arc::clone(shell));
         Ok(())
     }
 
@@ -778,11 +888,12 @@ impl Core {
         Arc::clone(&self.host) as Arc<dyn WireHost>
     }
 
-    /// End the search index's background work, for good, before the replicas
-    /// it follows close: some tenths of a second at most, blocking. No later
-    /// binding opens one.
+    /// End the search index's and private cache warmer's background work, for
+    /// good, before the replicas they follow close: some tenths of a second at
+    /// most, blocking. No later binding opens either.
     pub fn stop_search(&self) {
         self.search.stop();
+        self.private_warm.stop();
     }
 
     /// Serve `<data dir>/wire/wire.sock` while the switch is on, under

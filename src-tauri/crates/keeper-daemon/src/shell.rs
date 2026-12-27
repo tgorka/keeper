@@ -26,7 +26,7 @@
 //! `UNAVAILABLE` (`window_closed`), and so is every later call, until a shell
 //! attaches again. A second shell is refused while one is attached.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
@@ -68,6 +68,7 @@ pub struct Report {
     pub modules: Vec<String>,
     pub domains: Vec<ReportedDomain>,
     pub vaults: Vec<String>,
+    pub vault_default_templates: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +82,8 @@ struct AttachFrame {
     domains: Vec<ReportedDomain>,
     #[serde(default)]
     vaults: Vec<String>,
+    #[serde(default)]
+    vault_default_templates: BTreeMap<String, String>,
     #[serde(default)]
     server_url: Option<String>,
 }
@@ -375,6 +378,7 @@ impl ShellLink {
                     modules: frame.modules,
                     domains: frame.domains,
                     vaults: frame.vaults,
+                    vault_default_templates: frame.vault_default_templates,
                 },
                 writer: tx,
                 waiters: HashMap::new(),
@@ -438,6 +442,12 @@ impl ShellLink {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                 {
                     attached.report.vaults = vaults;
+                }
+                if let Some(templates) = frame
+                    .get("vault_default_templates")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                {
+                    attached.report.vault_default_templates = templates;
                 }
                 // The modules the window hosts can change after its attach
                 // (a binding made once it paired adds `sessions`, `agents`,

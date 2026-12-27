@@ -166,7 +166,11 @@ async fn all_write(also: impl std::future::Future<Output = ()>) -> u32 {
     let pages = close_work::all_written(token, within);
     // It has a shorter bound of its own (2 s), and this one where less is left.
     #[cfg(target_os = "linux")]
-    let t3 = keeper_companion_host::companion_window::write_down();
+    let t3 = async {
+        if !keeper_companion_host::companion_window::write_down().await {
+            tracing::warn!("companion page did not confirm draft flush in time");
+        }
+    };
     #[cfg(not(target_os = "linux"))]
     let t3 = async {};
     each_in_its_time(within, pages, t3, also).await;
@@ -211,8 +215,57 @@ async fn off<T: Send + 'static>(
     }
 }
 
+/// Flush every open window's unsaved drafts into `unsaved-files/` (rescue-only;
+/// never writes to drive files) and settle the draft store before locking (E01-REQ-23,
+/// E01-REQ-24). Uses one shared deadline across all open windows (including any opened
+/// mid-flush), companion flush, and disk settle, and fails closed on missing `data_dir`
+/// or companion timeout. Does not enter the quit phase or stop recordings.
+#[allow(dead_code)] // Reused by Story 2.6 before hiding windows on lock.
+pub(crate) async fn flush_for_lock(app: &AppHandle, within: Duration) -> close_work::FlushReport {
+    let token = TOKENS.fetch_add(1, Ordering::Relaxed) + 1;
+    let flush_turn = kept_texts::turn();
+    let deadline = tokio::time::Instant::now() + within;
+    let initial_labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+    let labels_app = app.clone();
+    let data_dir = app
+        .state::<AppState>()
+        .platform
+        .data_dir()
+        .map_err(|error| error.to_string());
+    let pages = close_work::flush_all(
+        close_work::FlushPurpose::Lock,
+        initial_labels,
+        move || labels_app.webview_windows().keys().cloned().collect(),
+        token,
+        deadline,
+        data_dir,
+    );
+    #[cfg(target_os = "linux")]
+    let t3 = keeper_companion_host::companion_window::write_down();
+    #[cfg(not(target_os = "linux"))]
+    let t3 = async { true };
+    let (mut report, t3_done) = tokio::join!(pages, tokio::time::timeout_at(deadline, t3));
+    if !matches!(t3_done, Ok(true)) {
+        tracing::warn!("companion page did not confirm draft flush in time before lock");
+        report.confirmed = false;
+        if !report
+            .unanswered_windows
+            .iter()
+            .any(|label| label == "companion")
+        {
+            report.unanswered_windows.push("companion".to_owned());
+        }
+    }
+    // Final re-scan of open windows and active turn after both `settle` and companion wait finish
+    // so a window opened or a turn switch during companion/settle never slips past confirmation.
+    let final_labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+    close_work::recheck_open_windows(&mut report, token, flush_turn, &final_labels);
+    report
+}
+
 async fn person_quits(app: AppHandle, code: i32) {
     let token = all_write(async {}).await;
+    let turn_before = kept_texts::turn();
     let looks = app.clone();
     let found = off("look", LOOKED_WITHIN, move || {
         let state = looks.state::<AppState>();
@@ -225,9 +278,22 @@ async fn person_quits(app: AppHandle, code: i32) {
     .await;
     // One that does not answer is being started: that is a recording too.
     let (recording, unsaved) = found.unwrap_or((true, Vec::new()));
-    let names: Vec<_> = unsaved.iter().map(|one| one.name.clone()).collect();
-    let unsure = close_work::unsure(token, app.webview_windows().keys());
-    let Some(message) = window_launch::quit_confirm_message(recording, &names, unsure) else {
+    let turn_now = kept_texts::turn();
+    let same_turn = turn_now == turn_before;
+    let names: Vec<_> = if same_turn {
+        unsaved.iter().map(|one| one.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+    let failed = if same_turn {
+        close_work::failed_drafts_for(token, turn_now, labels.iter())
+    } else {
+        Vec::new()
+    };
+    let unsure = !same_turn || close_work::unsure(token, labels.iter());
+    let Some(message) = window_launch::quit_confirm_message(recording, &names, &failed, unsure)
+    else {
         if go(&PHASE, &[Phase::Person], Phase::Ending) {
             end(app, Texts::Go(unsaved), code).await;
         }
@@ -236,6 +302,13 @@ async fn person_quits(app: AppHandle, code: i32) {
     if stopping() {
         return;
     }
+    // Re-validate turn right before showing the native dialog so a turn switch while preparing
+    // the prompt never displays the previous person's unsaved or failed draft titles.
+    let message = if kept_texts::turn() != turn_now {
+        window_launch::quit_confirm_message(recording, &[], &[], true).unwrap_or(message)
+    } else {
+        message
+    };
     // The question stands on the main window, which a quit from the tray finds hidden.
     tray::show_main_window(&app);
     let answered = app.clone();

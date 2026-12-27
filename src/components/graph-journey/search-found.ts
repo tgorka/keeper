@@ -22,7 +22,7 @@ export const SEARCH_STONE_VM: GraphRiverStoneVm = {
   },
   role: "current",
   bank: null,
-  view: { mode: "records", rows: 0, sort: "order", stored: false },
+  view: { mode: "records", rows: 0, sort: "updated", stored: false },
   collections: 0,
   entries: 0,
   rows: [],

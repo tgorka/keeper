@@ -36,6 +36,19 @@ const UNCERTAIN: &str =
     "keeper went away before it acknowledged this. It is not known whether the \
      proposal arrived: do not send it again, and tell the person to look at what waits for them.";
 
+/// Every tool dispatched by `keeper-cli mcp --context` (`kce.read` and `kce.propose`).
+#[cfg(test)]
+pub(super) const TOOLS: [&str; 8] = [
+    "context_map",
+    "context_focus",
+    "context_query",
+    "context_search",
+    "context_read",
+    "context_assemble",
+    "context_expand",
+    "memory_propose",
+];
+
 pub(super) fn serve(runtime: &Runtime, data_dir: &Path, client: Option<Client>) -> u8 {
     let session = Session {
         data_dir,
@@ -216,12 +229,16 @@ impl Session<'_> {
                 list
             }
             "tools/call" => {
-                let operation = match fields.get("name").and_then(Value::as_str) {
-                    Some("memory_propose") => "kce.propose",
-                    Some(
-                        "context_map" | "context_focus" | "context_query" | "context_search"
-                        | "context_read" | "context_assemble" | "context_expand",
-                    ) => "kce.read",
+                let Some(tool_name) = fields.get("name").and_then(Value::as_str) else {
+                    return Some(error(id, -32602, "Invalid params"));
+                };
+                if super::surface::ensure_declared(tool_name).is_err() {
+                    return Some(error(id, -32602, "Invalid params"));
+                }
+                let operation = match tool_name {
+                    "memory_propose" => "kce.propose",
+                    "context_map" | "context_focus" | "context_query" | "context_search"
+                    | "context_read" | "context_assemble" | "context_expand" => "kce.read",
                     _ => return Some(error(id, -32602, "Invalid params")),
                 };
                 fields.remove("_meta");

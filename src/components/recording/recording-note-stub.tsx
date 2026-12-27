@@ -358,13 +358,13 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
     return () => shown.current === mine;
   };
 
-  // On system stop / quit / turn switch while still open, rescue the exact dirty snapshot
-  // synchronously BEFORE awaiting `write()` so a hung save IPC cannot prevent shutdown from
-  // persisting the words inside Rust's 3 s budget, then settle on success.
+  // On system stop / quit / lock / turn switch while still open, rescue the exact dirty
+  // snapshot synchronously into `unsaved-files/` without writing unfinished notes to the
+  // recording file on disk (E01-REQ-23).
   // biome-ignore lint/correctness/useExhaustiveDependencies: reads latest values from refs so registration stays stable.
   useEffect(
     () =>
-      writesWhenAsked(async () => {
+      writesWhenAsked(() => {
         const stubNow = stubRef.current;
         const body = words.current;
         const held = heldRef.current;
@@ -376,28 +376,7 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
           return;
         }
         const version = editVersion.current || 1;
-        const still = stillShown();
-        held?.rescue(body, version, still(), base.current);
-        const canSave =
-          !changedRef.current &&
-          askedOf.current === folderRef.current &&
-          !inFlight.current.has(stubNow.sessionId);
-        if (!canSave) {
-          return;
-        }
-        inFlight.current.add(stubNow.sessionId);
-        setBusy(true);
-        setFault(null);
-        try {
-          await write(stubNow, body, version, held, still);
-          if (still() && words.current === body) setSaved(true);
-        } catch (raw) {
-          logFailure("recording.noteStubSave")(raw);
-          held?.rescue(body, version, still(), base.current);
-          if (still()) setFault(syncErrorMessage(raw, NOTE_STUB_UNKNOWN_ERROR));
-        } finally {
-          landed(stubNow.sessionId);
-        }
+        held?.rescue(body, version, stillShown()(), base.current);
       }),
     [],
   );

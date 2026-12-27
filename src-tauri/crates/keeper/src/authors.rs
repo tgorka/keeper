@@ -227,13 +227,55 @@ fn place(folder: &Path) -> PathBuf {
     folder.join("last-here")
 }
 
-/// Reject a symlinked folder or symlinked `last-here` before reading, removing or writing.
+fn has_sealed_last_here(folder: &Path) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        let Some((at, _)) = name.rmatch_indices('.').next() else {
+            continue;
+        };
+        let (stem, end) = name.split_at(at);
+        if keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING)
+            && keeper_paths::names::same_entry_folded(stem, "last-here")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reject a symlinked folder, symlinked `last-here`, or `.kseal` companion before
+/// reading, removing or writing.
 fn ensure_no_symlink(folder: &Path, path: &Path) -> std::io::Result<()> {
-    let dir_meta = std::fs::symlink_metadata(folder)?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+    #[cfg(unix)]
+    {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        if open_folder(folder, LinkedFolder::Refused)?.is_none() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let dir_meta = std::fs::symlink_metadata(folder)?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the unsaved-files folder is not a real directory",
+            ));
+        }
+    }
+    if has_sealed_last_here(folder)? {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the unsaved-files folder is not a real directory",
+            std::io::ErrorKind::PermissionDenied,
+            "a sealed last-here file stands here",
         ));
     }
     match std::fs::symlink_metadata(path) {

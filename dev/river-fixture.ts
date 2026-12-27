@@ -99,6 +99,8 @@ interface FixtureNode {
   /** `keeper:tag`: the collection is a topic. */
   topic?: string;
   date?: string;
+  /** Explicit last-updated timestamp in ms (D-126), when set by a test. */
+  updatedMs?: number;
   view?: FixtureView;
   members: string[];
   tags: string[];
@@ -818,7 +820,12 @@ const RANK: Record<GraphRiverPriority, number> = { high: 2, normal: 1, low: 0 };
 /** The `keeper:priority` a band writes (D-54). */
 const WRITES: Record<GraphRiverPriority, number> = { high: 20, normal: 50, low: 80 };
 
+/** Explicit or accepted-edit last-updated timestamp for `node` (D-126). */
+const updatedOf = (node: FixtureNode): number | undefined =>
+  SINCE.get(node.id)?.changed_ms ?? node.updatedMs;
+
 function nodeVm(node: FixtureNode): GraphRiverNodeVm {
+  const updated = updatedOf(node);
   return {
     id: node.id,
     title: node.title,
@@ -832,6 +839,7 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     date: node.date ?? null,
     ...(sourceOf(node) === undefined ? {} : { source: sourceOf(node) }),
     ...(standsFor(node) === undefined ? {} : { stands_for: standsFor(node) }),
+    ...(updated === undefined ? {} : { updated_ms: updated }),
   };
 }
 
@@ -892,6 +900,13 @@ function ordered(nodes: FixtureNode[], compare: Compare) {
 /** How `sort` compares two of `nodes`, which stand in the drive's order. */
 function comparing(sort: string, nodes: readonly FixtureNode[]): Compare {
   const at = new Map(nodes.map((node, index) => [node.id, index]));
+  if (sort === "updated") {
+    return (a, b) => {
+      const [x, y] = [updatedOf(a), updatedOf(b)];
+      if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? 1 : -1;
+      return x < y ? 1 : x > y ? -1 : 0;
+    };
+  }
   if (sort === "order") return (a, b) => (at.get(a.id) ?? 0) - (at.get(b.id) ?? 0);
   if (sort === "title") return () => 0;
   // Newest first, undated last.
@@ -949,12 +964,9 @@ function moduleOf(node: FixtureNode): GraphRiverNodeVm | null {
   return at === undefined ? null : nodeVm(at);
 }
 
-/** The sort of `node`'s members where nobody chose, as `Reader::unchosen` in `river.rs` says it. */
-function unchosen(node: FixtureNode): string {
-  // What a topic only tags has no place in the drive's own order.
-  return node.members.length > 0 && heldBy(node).every(({ priority }) => priority === undefined)
-    ? "order"
-    : "title";
+/** The sort of `node`'s members where nobody chose (D-126). */
+function unchosen(_node: FixtureNode): string {
+  return "updated";
 }
 
 /** A collection's members in its own order: priority, then its view's sort. */
@@ -1625,7 +1637,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     return true;
   });
   const unasked =
-    scope !== null && direct && text === null ? (scope.view?.sort ?? unchosen(scope)) : "title";
+    scope !== null && direct && text === null ? (scope.view?.sort ?? unchosen(scope)) : "updated";
   const sorted = ordered(hits, comparing(input.sort ?? unasked, pool));
   /** A topic's list says more of each. */
   const listed = direct && scope?.topic !== undefined;

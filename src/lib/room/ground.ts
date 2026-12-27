@@ -4,6 +4,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import type { MultiStoneSpec } from "@/lib/places/stone-room";
 import type { Rect } from "./room";
 
 /** The room's side of it, the same one for as long as the map stands. */
@@ -20,8 +21,8 @@ export interface RoomDoor {
   focus(): void;
   /** Whether a key or a paste is the room's: it has the focus, or the pointer. */
   owns(event: Event): boolean;
-  /** Where the face for it is, from the map's own corner; `null` while the map has no stone for it. */
-  place(face: Rect | null): void;
+  /** Where the face (and any multi-stone faces in bounding-box-local coords) is; `null` while no stone fits. */
+  place(face: Rect | null, faces?: Readonly<Record<string, Rect>> | null): void;
   /** Something of the map's unfolds over its stones: the room makes way until it is folded. */
   makeWay(unfolded: boolean): void;
 }
@@ -83,6 +84,8 @@ export interface RoomOnRiver {
   readonly prefer?: number;
   /** How high its pane under the bar has to be, in CSS px; `undefined` uses the single-column floor (320). */
   readonly height?: number;
+  /** Multi-stone tiers when the view can stand across several rocks; omitted while dynamic `need` widens it. */
+  readonly stones?: MultiStoneSpec;
   /** It has full screen: nothing of the map is seen or heard. */
   readonly covered: boolean;
   readonly door: RoomDoor;

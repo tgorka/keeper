@@ -325,6 +325,11 @@ export function ConversationBody({
   // A pending search deep-link focus target (Story 5.4): resolved to a timeline
   // render key, scrolled to, and tinted once the target room's timeline is loaded.
   const focusEvent = useRoomsStore((s) => (followsSearch ? s.focusEvent : null));
+  const roomDisplayName = useRoomsStore((s) =>
+    accountId !== null && roomId !== null
+      ? (s.rooms.find((r) => r.accountId === accountId && r.roomId === roomId)?.displayName ?? null)
+      : null,
+  );
   const streamed = useConversationTimeline((s) => s.items);
   // A thread's first message says what the room's says now (D-53): others' edits of it
   // and reactions to it reach the room's view and not an open thread's.
@@ -1888,6 +1893,7 @@ export function ConversationBody({
               accountId={accountId ?? ""}
               roomId={roomId}
               keepsDraft={!inThread}
+              draftLabel={roomDisplayName ? `Chat: ${roomDisplayName}` : undefined}
               onDraftChange={onDraftChange}
               onSend={onSend}
               onSendAttachments={onSendAttachments}

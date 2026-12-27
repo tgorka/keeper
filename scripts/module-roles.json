@@ -51,6 +51,7 @@
   "keeper-logfile": "leaf",
   "keeper-ported": "legacy",
   "keeper-ports": "port",
+  "keeper-private": "port",
   "keeper-recorder": "legacy",
   "keeper-replica": "provider",
   "keeper-rooms": "implementation",
@@ -64,6 +65,7 @@
   "keeper-vault": "leaf",
   "keeper-sealed": "provider",
   "keeper-key": "provider",
+  "keeper-migrate": "provider",
   "keeper-wire": "transport",
   "keeper-wire-api": "transport",
   "keeper-transcribe": "composition-root"

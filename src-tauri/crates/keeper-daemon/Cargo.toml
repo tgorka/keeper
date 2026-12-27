@@ -39,6 +39,7 @@ keeper-core = { path = "../keeper-core" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
+keeper-private = { path = "../keeper-private" }
 tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 tracing = { workspace = true }
 

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use rusqlite::ffi;
+use rusqlite::{ffi, Connection, OpenFlags};
 
 use crate::device::Id;
 use crate::judge::{self, How, NativeOutcome};
@@ -70,6 +70,17 @@ pub(crate) fn install() -> Result<(), Failed> {
 #[allow(unsafe_code)]
 pub(crate) fn step_aside() -> Result<(), Failed> {
     done(unsafe { ffi::sqlite3_vfs_register(OWN.load(Ordering::Acquire), 1) })
+}
+
+/// Opens `path` explicitly through the `"keeper-keyed"` VFS when installed
+/// (even in `State::Never` after [`step_aside`]), so migration connections
+/// always pass through `shim::open` and enforce `judge::may_spill() == false`.
+pub(crate) fn open_via_shim(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    if OWN_OPEN.get().is_some() {
+        Connection::open_with_flags_and_vfs(path, flags, "keeper-keyed")
+    } else {
+        Connection::open_with_flags(path, flags)
+    }
 }
 
 fn done(code: c_int) -> Result<(), Failed> {

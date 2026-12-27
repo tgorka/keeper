@@ -209,6 +209,8 @@ fn outside(package: &str, name: &str) -> bool {
         "keeper-graph-protocol" => matches!(name, "transcript.json" | ".transcript.json"),
         "keeper-hq-client" => matches!(name, "*-*.toml" | "keeper.toml" | "settings/keeper.toml" |
             "tokenizer.json"),
+        "keeper-migrate" => matches!(name, ".keeper/search.db" | "/.keeper/search.db" |
+            ".keeper/agents.db" | "/.keeper/agents.db" | ".kseal.new"),
         "keeper-notes" => matches!(name, "*-*.db" | ".keeper-spaces.json" | ".keeper-templates.json" |
             "search.db"),
         "keeper-notes-api" => matches!(name, "notes.search"),
@@ -218,6 +220,7 @@ fn outside(package: &str, name: &str) -> bool {
         // The endings of an unfinished small file. Whose it is says the caller of
         // the port, and there is none yet.
         "keeper-ports" => matches!(name, "*.json.new" | "*.json.tmp" | "*.part" | "*.tmp"),
+        "keeper-private" => matches!(name, "manifest.json" | "recording.json" | "transcript.json"),
         "keeper-recorder" => matches!(name, "manifest.json"),
         "keeper-recordings" => matches!(name, ".transcript.json" | "*.json" | "*/*.json" | "*/*/*.json" | "*/*/*/*.json" |
             ".*.tmp" | "coremldata.bin" | "manifest.json" | "models.toml" | "parakeet_vocab.json" |
@@ -273,6 +276,15 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "folder.json" if file == "keeper-paths/src/protection.rs" => {
             "protection/folder.json".into()
         }
+        "migration.json" if file == "keeper-paths/src/protection.rs" => {
+            "protection/migration.json".into()
+        }
+        "migration.json.new" if file == "keeper-paths/src/protection.rs" => {
+            "protection/migration.json.new".into()
+        }
+        "migration.lock" if file == "keeper-paths/src/protection.rs" => {
+            "protection/migration.lock".into()
+        }
         "a2ui.db" => "a2ui/a2ui.db".into(),
         "notes.json" | "notes.part" => format!("device-source/{name}"),
         "account/*.lock" => {
@@ -315,11 +327,36 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "*.handoff" if file == "keeper-files/src/queue.rs" => {
             format!("{actor}.files/files-queue.json.*.handoff")
         }
+        "*.lock" if file == "keeper-files/src/queue.rs" => {
+            found.insert(format!("{actor}.files/files-queue.json.lock"));
+            format!("{actor}.files/files-queue.json.*.lock")
+        }
+        "*.json.tmp" if file == "keeper-files/src/queue.rs" => {
+            format!("{actor}.files/files-queue.json.*.json.tmp")
+        }
         "*.json" | "*-*.json" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/*.json")
         }
         "*.tmp" | "*.lock" | "*.copy" | "*.words" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/{name}")
+        }
+        ".json.lock" if file == "keeper-files/src/live_draft.rs" => {
+            format!("{actor}.files/live-drafts/*.lock")
+        }
+        "*.lock" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/files-queue.json.lock")
+        }
+        ".json.tmp" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/files-queue.json.*.json.tmp")
+        }
+        "*.tmp" | "*.copy" | "*.words" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/live-drafts/{name}")
+        }
+        "*.sqlite" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.sqlite")
+        }
+        ".blob-access.sqlite" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.blob-access.sqlite")
         }
         "current.tmp" | "prefix.export" | "*.staging" | "*.db" | ".projection.lock"
             if file == "keeper-graph/src/projection.rs" =>
@@ -381,6 +418,7 @@ fn scan(crates: &Path, dir: &Path, found: &mut Patterns) {
             scan(crates, &path, found);
         } else if path.extension().is_some_and(|ext| ext == "rs")
             && file != "keeper-daemon/src/manifest.rs"
+            && file != "keeper-daemon-api/src/manifest.rs"
         {
             let source = std::fs::read_to_string(&path).unwrap();
             if !EXTENSIONS
@@ -426,6 +464,8 @@ fn computed(found: &mut Patterns) {
         "hq/servers/*/*/*.files/cache/sha256/",
         "hq/servers/*/*/*.files/cache/sha256/.evicting/.lock", "hq/servers/*/*.projection/current",
         "hq/servers/*/*/*.projection/current", "protection/pair.kseal",
+        "protection/envelope", "protection/envelope.previous", "protection/envelope.new",
+        "protection/migration.reserve",
     ] {
         found.insert(path.to_owned());
     }

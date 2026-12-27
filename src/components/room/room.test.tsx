@@ -457,3 +457,105 @@ describe("what a view may ask", () => {
     }).not.toThrow();
   });
 });
+
+describe("several stones in one room", () => {
+  const THREE_FACES: Record<string, Rect> = {
+    rail: { left: 0, top: 0, width: 197, height: 543 },
+    list: { left: 249, top: 0, width: 257, height: 543 },
+    editor: { left: 558, top: 0, width: 518, height: 543 },
+  };
+  const TWO_FACES: Record<string, Rect> = {
+    list: { left: 0, top: 0, width: 307, height: 470 },
+    editor: { left: 365, top: 0, width: 523, height: 470 },
+  };
+  const BOUNDS: Rect = { left: 251, top: 182, width: 1076, height: 543 };
+
+  it("aligns the bar over faces.editor, marks data-faces, and keeps water gaps pointer-events: none", () => {
+    const css = readFileSync(resolve(__dirname, "./room.css"), "utf8");
+    const noneBlock = css.match(/([^}]+)\{\s*pointer-events:\s*none;\s*\}/);
+    expect(noneBlock).not.toBeNull();
+    const noneSelector = (noneBlock?.[1] ?? "").trim();
+
+    const { again } = drawn({
+      view: "notes",
+      title: "Notes",
+      face: BOUNDS,
+      faces: THREE_FACES,
+    });
+    const region = screen.getByRole("region", { name: "Notes" });
+    const bar = region.querySelector<HTMLElement>(".room-bar") as HTMLElement;
+    const pane = region.querySelector<HTMLElement>(".room-pane") as HTMLElement;
+
+    expect(region).toHaveAttribute("data-faces", "3");
+    expect(room.faces).toEqual(THREE_FACES);
+    expect(bar).toHaveStyle({ left: "558px", top: "0px", width: "518px" });
+    expect(region.matches(noneSelector)).toBe(true);
+    expect(pane.matches(noneSelector)).toBe(true);
+    expect(css).toMatch(
+      /\.room\[data-size="stone"\]\[data-faces\]\s*>\s*\.room-bar\s*\{[^}]*pointer-events:\s*auto;/,
+    );
+    expect(css).toMatch(
+      /\.room\[data-size="stone"\]\[data-faces\]\s+\[data-face\]\s*\{[^}]*pointer-events:\s*auto;/,
+    );
+
+    // Staggered face top is honored on .room-bar too.
+    again({
+      view: "notes",
+      title: "Notes",
+      face: BOUNDS,
+      faces: { ...THREE_FACES, editor: { ...THREE_FACES.editor, top: 18 } },
+    });
+    expect(bar).toHaveStyle({ left: "558px", top: "18px", width: "518px" });
+
+    // 3 stones -> 2 stones -> 1 stone -> full screen -> 3 stones: ONE mount throughout.
+    again({ view: "notes", title: "Notes", face: BOUNDS, faces: TWO_FACES });
+    expect(region).toHaveAttribute("data-faces", "2");
+    expect(room.faces).toEqual(TWO_FACES);
+    expect(bar).toHaveStyle({ left: "365px", top: "0px", width: "523px" });
+
+    again({ view: "notes", title: "Notes", face: FACE, faces: null });
+    expect(region).not.toHaveAttribute("data-faces");
+    expect(room.faces).toBeNull();
+    expect(bar.style.left).toBe("");
+    expect(bar.style.top).toBe("");
+    expect(bar.style.width).toBe("");
+    expect(region.matches(noneSelector)).toBe(false);
+
+    again({ view: "notes", title: "Notes", face: BOUNDS, faces: THREE_FACES });
+    fireEvent.click(button("Full screen"));
+    expect(region).toHaveAttribute("data-size", "full");
+    expect(region).not.toHaveAttribute("data-faces");
+    expect(room.faces).toBeNull();
+    expect(bar.style.left).toBe("");
+
+    fireEvent.click(button("Back to the stone"));
+    expect(region).toHaveAttribute("data-faces", "3");
+    expect(room.faces).toEqual(THREE_FACES);
+    expect(bar).toHaveStyle({ left: "558px", width: "518px" });
+    expect(mounts).toBe(1);
+  });
+
+  it("holds faces steady while room.hold() is active and handles keys across stones", () => {
+    const onBack = vi.fn();
+    const { again, onLeave } = drawn({
+      view: "notes",
+      title: "Notes",
+      face: BOUNDS,
+      faces: THREE_FACES,
+      onBack,
+    });
+    let release = () => {};
+    act(() => {
+      release = room.hold();
+    });
+    again({ view: "notes", title: "Notes", face: BOUNDS, faces: TWO_FACES });
+    expect(room.faces).toEqual(THREE_FACES);
+    act(() => release());
+    expect(room.faces).toEqual(TWO_FACES);
+
+    fireEvent.keyDown(button("Sync now"), { key: "ArrowLeft", altKey: true });
+    expect(onBack).toHaveBeenCalledOnce();
+    fireEvent.keyDown(button("Sync now"), { key: "Escape" });
+    expect(onLeave).toHaveBeenCalledOnce();
+  });
+});

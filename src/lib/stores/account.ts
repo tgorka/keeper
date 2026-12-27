@@ -56,12 +56,26 @@ export const NO_ACCOUNT: OrgAccountVm = {
 export interface AccountState {
   /** The account exactly as Rust last described it. */
   vm: OrgAccountVm;
+  /** Whether the account subscription mirror is waiting, authoritative, or failed. */
+  mirrorStatus: "pending" | "ready" | "failed";
+  /** True until `setSubscribedVm` establishes a live `account_subscribe` stream (including on boot and after failure/retry). */
+  awaitingSubscription: boolean;
+  /** Bumped by `retryMirror()` so mirror hooks re-open a failed subscription. */
+  mirrorRetryNonce: number;
   /** The link the setup sheet is open on, or `null` while it is closed. */
   setupLink: string | null;
   /** Whether the keeper-account entry dialog is open. */
   entryOpen: boolean;
-  /** Record a snapshot from the subscription or a command's answer, unless a newer one is held. */
+  /** Record a snapshot from a command's answer, unless a newer one is held (never establishes subscription readiness). */
   setVm: (vm: OrgAccountVm) => void;
+  /** Record a snapshot delivered over `account_subscribe` and mark the subscription ready. */
+  setSubscribedVm: (vm: OrgAccountVm) => void;
+  /** Record that `account_subscribe` failed so surfaces can expose retry even if a one-shot command answered. */
+  markMirrorFailed: () => void;
+  /** Reset subscription readiness on mirror teardown so stale identity cannot outlive an unmounted listener. */
+  invalidateMirror: () => void;
+  /** Ask mirror hooks to tear down and retry a failed or unsettled subscription. */
+  retryMirror: () => void;
   /**
    * Open the confirmation sheet on a pasted, scanned or deep-linked setup
    * link. The entry dialog hands over to the sheet: it closes.
@@ -77,9 +91,30 @@ export interface AccountState {
 
 export const accountStore = createStore<AccountState>()((set) => ({
   vm: NO_ACCOUNT,
+  mirrorStatus: "pending",
+  awaitingSubscription: true,
+  mirrorRetryNonce: 0,
   setupLink: null,
   entryOpen: false,
   setVm: (vm) => set((state) => (vm.revision < state.vm.revision ? state : { vm })),
+  setSubscribedVm: (vm) =>
+    set((state) => ({
+      vm: vm.revision < state.vm.revision ? state.vm : vm,
+      mirrorStatus: vm.revision > 0 ? "ready" : state.mirrorStatus,
+      awaitingSubscription: vm.revision > 0 ? false : state.awaitingSubscription,
+    })),
+  markMirrorFailed: () => set({ mirrorStatus: "failed", awaitingSubscription: true }),
+  invalidateMirror: () => set({ mirrorStatus: "pending", awaitingSubscription: true }),
+  retryMirror: () =>
+    set((state) =>
+      state.vm.revision > 0 && state.mirrorStatus === "ready" && !state.awaitingSubscription
+        ? state
+        : {
+            mirrorStatus: "pending",
+            awaitingSubscription: true,
+            mirrorRetryNonce: state.mirrorRetryNonce + 1,
+          },
+    ),
   openSetup: (link) => set({ setupLink: link, entryOpen: false }),
   closeSetup: () => set({ setupLink: null }),
   openEntry: () => set({ entryOpen: true }),

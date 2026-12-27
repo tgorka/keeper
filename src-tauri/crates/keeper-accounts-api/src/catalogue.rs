@@ -8,7 +8,9 @@
 //! shape is described here by [`DomainsAnswer`], which `keeper-accounts`'
 //! tests hold to the view model it builds, field for field.
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Schema, Scope};
+use keeper_runtime_api::{
+    CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Schema, Scope,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +124,7 @@ pub static OPERATIONS: &[OperationSpec] = &[OperationSpec {
     summary: "the person's domains as this device last showed them: kind, name, people, \
               the repository each replaces, and the domains left",
     scope: Scope::Domain("/target"),
+    private: Private::CarriesNone,
     proposal: ProposalForm::None,
     input: domains_input,
     output: domains_answer,

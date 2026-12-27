@@ -190,6 +190,7 @@ fn each_purpose_has_its_own_key() {
         (Store::FilesQueue, DOMAIN, keeper_vault::Purpose::Queue),
         (Store::UploadPlan, DOMAIN, keeper_vault::Purpose::Plan),
         (Store::LiveDraft, DOMAIN, keeper_vault::Purpose::Draft),
+        (Store::UnsavedText, Of::Device, keeper_vault::Purpose::Draft),
         (
             Store::SettingsWaiting,
             DOMAIN,
@@ -200,6 +201,7 @@ fn each_purpose_has_its_own_key() {
             Of::Device,
             keeper_vault::Purpose::State,
         ),
+        (Store::LastAuthor, Of::Device, keeper_vault::Purpose::State),
     ];
     let name = Name::new("one name").unwrap();
     for (store, of, purpose) in stores {

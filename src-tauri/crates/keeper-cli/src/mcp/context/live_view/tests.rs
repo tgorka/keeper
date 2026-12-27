@@ -406,45 +406,62 @@ async fn only_the_mcp_proposal_reaches_the_paired_recipient() {
     use std::sync::Arc;
 
     let dir = tempfile::tempdir().expect("state");
-    let replica = FilesReplica::new(
-        FilesServer::new("private"),
-        "person",
-        "device",
-        keeper_accounts_api::Role::Owner,
-    );
+    let server = FilesServer::new("private");
+    server.set_role("person", keeper_accounts_api::Role::Owner);
+    let root = server.create_drive("person", "main");
+    let content = format!("sha256:{}", "a".repeat(64));
+    server.add_object(&content);
+    let entry = server.create_file("person", &root, "rail.bin", &content, 4);
+    let replica = FilesReplica::new(server, "person", "device", keeper_accounts_api::Role::Owner);
+    for unit in keeper_files::units("private", "person", "device") {
+        keeper_ports::Replica::subscribe(replica.as_ref(), unit).expect("unit");
+    }
+    keeper_ports::Replica::subscribe(
+        replica.as_ref(),
+        keeper_ports::Unit::of(keeper_files::DRIVE_VARIABLE, "private/main"),
+    )
+    .expect("drive");
+    replica.pull();
+    let mut selected = ready();
+    selected["items"][0]["entry_id"] = json!(&entry);
+    let mut want_intent = intent();
+    want_intent["entry_id"] = json!(&entry);
+    let mut want_receipt = receipt();
+    want_receipt["entry_id"] = json!(&entry);
     let mut source = replica.source("private");
     let remote = Arc::new(Scripted::new(replica.clone()));
     source.replica = remote.clone();
     let row = |value: Value| vec![value.as_object().expect("row").clone()];
     remote.set_granted(&["private"]);
     remote.set_rows("SELECT id FROM actors", row(json!({"id":"person"})));
-    remote.set_answer("context.view_selection:", row(ready()));
-    remote.set_answer("context.view_receipt:", row(receipt()));
+    remote.set_answer("context.view_selection:", row(selected.clone()));
+    remote.set_answer("context.view_receipt:", row(want_receipt.clone()));
     let domain = DomainRef::new(SERVER, "private");
+    let layout = keeper_files::Layout::under(dir.path());
+    let files_source = source.clone();
+    let files = FilesModule::new(vec![FilesBinding {
+        server: SERVER.into(),
+        domain: "private".into(),
+        open: Arc::new(move || {
+            keeper_files::Files::new(SERVER, files_source.clone(), None, &layout)
+                .map_err(|err| err.to_string())
+        }),
+    }])
+    .with_evidence(|_, _, _, _| None);
+    let door = files.door(None);
+    let files = files.behind(door.clone());
     let host = GraphWireHost::new(
         || WirePolicy {
             domains: vec![DomainRef::new(SERVER, "private")],
             writes: WriteMode::Propose,
             ..WirePolicy::closed(Listener::Daemon)
         },
-        vec![HeldDomain {
-            domain,
-            source: source.clone(),
-        }],
+        vec![HeldDomain { domain, source }],
         |_| Ok(()),
         dir.path().into(),
         Arc::new(|| now_ms().expect("clock") as u64),
-    );
-    let layout = keeper_files::Layout::under(dir.path());
-    let files = FilesModule::new(vec![FilesBinding {
-        server: SERVER.into(),
-        domain: "private".into(),
-        open: Arc::new(move || {
-            keeper_files::Files::new(SERVER, source.clone(), None, &layout)
-                .map_err(|err| err.to_string())
-        }),
-    }])
-    .with_evidence(|_, _, _, _| None);
+    )
+    .behind(door);
     let (runtime, local) = Runtime::build(
         AppInfo {
             version: "fixture".into(),
@@ -461,7 +478,7 @@ async fn only_the_mcp_proposal_reaches_the_paired_recipient() {
     let wire = runtime.wire_dispatcher(Arc::new(host));
     let (name, input, _) = step(
         "files.view_present",
-        json!({"intent":intent()}),
+        json!({"intent": want_intent}),
         Value::Null,
     );
     let spec = wire.reachable(name).expect("visible");
@@ -473,13 +490,13 @@ async fn only_the_mcp_proposal_reaches_the_paired_recipient() {
         .is_err());
     for (id, args) in [
         (name, input.clone()),
-        ("files.view_selection", check(ready()).1),
+        ("files.view_selection", check(selected.clone()).1),
     ] {
         assert!(local.call(id, args.clone()).await.is_err());
         assert!(wire.call(WireDoor::Cli, "cli", id, args).await.is_err());
     }
     let mut malformed = input.clone();
-    malformed["intent"]["target"] = ready()["target"].clone();
+    malformed["intent"]["target"] = selected["target"].clone();
     assert!(wire
         .call(WireDoor::Mcp, "bad", name, malformed)
         .await
@@ -488,7 +505,7 @@ async fn only_the_mcp_proposal_reaches_the_paired_recipient() {
     assert_eq!(replica.requests(), 0);
     assert_eq!(
         wire.call(WireDoor::Mcp, "consented", name, input).await,
-        Ok(receipt())
+        Ok(want_receipt)
     );
     assert_eq!(replica.requests(), 1);
     assert!(read_record(dir.path()).is_empty());

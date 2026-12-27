@@ -17,7 +17,7 @@ export type GraphEditVm = { "kind": "set_title", node_id: string, title: string,
  */
 rows?: number, 
 /**
- * `order`, `title`, `date` or a property key.
+ * `updated`, `date`, `title`, `order` or a property key.
  */
 sort?: string, } | { "kind": "add_entry", entry_id: string, text?: string, target?: string, written?: boolean, 
 /**

@@ -1477,6 +1477,7 @@ fn every_daemon_store_belongs_to_a_daemon_hosted_module() {
         owned_stores(),
         [
             "wire/state.db",
+            "private.db",
             "wire/proposals.jsonl",
             "a2ui/a2ui.db",
             "wire/wire.sock",

@@ -96,6 +96,10 @@ pub enum Store {
     UploadHandoff,
     /// What a live page still owes its server.
     LiveDraft,
+    /// One unsaved text kept beside the app until saved or discarded.
+    UnsavedText,
+    /// Who worked in this app last, as a hashed author mark.
+    LastAuthor,
     /// A settings document that waits for the link.
     SettingsWaiting,
     /// The decisions on agents' requests the server has not answered.
@@ -122,7 +126,7 @@ impl Store {
         match self {
             Self::FilesQueue | Self::JobsQueue => Purpose::Queue,
             Self::UploadPlan | Self::UploadHandoff => Purpose::Plan,
-            Self::LiveDraft => Purpose::Draft,
+            Self::LiveDraft | Self::UnsavedText => Purpose::Draft,
             Self::SettingsWaiting | Self::DriveSettings => Purpose::Settings,
             Self::AgentDecisions
             | Self::AgentChoices
@@ -130,14 +134,18 @@ impl Store {
             | Self::DriveTicksSeen
             | Self::RecordingsKnown
             | Self::DeviceRuns
-            | Self::TranscriptionArrivals => Purpose::State,
+            | Self::TranscriptionArrivals
+            | Self::LastAuthor => Purpose::State,
         }
     }
 
     /// Whether the plain file is for its owner alone (0600), whatever the
     /// process' mask says.
     fn is_owners_alone(self) -> bool {
-        matches!(self, Self::SettingsWaiting | Self::DriveSettings)
+        matches!(
+            self,
+            Self::SettingsWaiting | Self::DriveSettings | Self::UnsavedText | Self::LastAuthor
+        )
     }
 
     /// The first word of the logical names. It is part of what a sealed file is
@@ -149,6 +157,8 @@ impl Store {
             Self::UploadPlan => "upload-plan",
             Self::UploadHandoff => "upload-handoff",
             Self::LiveDraft => "live-draft",
+            Self::UnsavedText => "unsaved-text",
+            Self::LastAuthor => "unsaved-last-here",
             Self::SettingsWaiting => "settings-waiting",
             Self::AgentDecisions => "agent-decisions",
             Self::AgentChoices => "agent-choices",
@@ -177,7 +187,9 @@ impl Store {
             | Self::DriveTicksSeen
             | Self::DriveSettings
             | Self::DeviceRuns
-            | Self::TranscriptionArrivals => matches!(of, Of::Device),
+            | Self::TranscriptionArrivals
+            | Self::UnsavedText
+            | Self::LastAuthor => matches!(of, Of::Device),
         }
     }
 
@@ -187,11 +199,11 @@ impl Store {
     fn unfinished(self, file: &str) -> String {
         let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
         match self {
-            Self::LiveDraft | Self::RecordingsKnown => format!("{stem}.tmp"),
+            Self::LiveDraft | Self::UnsavedText | Self::RecordingsKnown => format!("{stem}.tmp"),
             Self::UploadHandoff => format!("{stem}.json.tmp"),
             Self::DriveTicksSeen | Self::DriveSettings => format!("{stem}.json.new"),
             Self::DeviceRuns => format!("{stem}.part"),
-            // The last five had none or a random one.
+            // The rest had none or a random one.
             Self::FilesQueue
             | Self::JobsQueue
             | Self::UploadPlan
@@ -199,7 +211,8 @@ impl Store {
             | Self::AgentDecisions
             | Self::AgentChoices
             | Self::FocusWithheld
-            | Self::TranscriptionArrivals => format!("{file}.tmp"),
+            | Self::TranscriptionArrivals
+            | Self::LastAuthor => format!("{file}.tmp"),
         }
     }
 

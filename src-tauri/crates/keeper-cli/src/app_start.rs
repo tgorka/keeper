@@ -293,6 +293,7 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                     .join(LOCAL_SERVER)
                     .join("domains.json");
                 let kept_groups = kept.clone();
+                let door = crate::shut::door_over(&data_dir, LOCAL_SERVER, &compose_sources, None);
                 let host = GraphWireHost::new(
                     Box::new(policy),
                     held,
@@ -302,7 +303,8 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                 )
                 .with_groups(move |d: &DomainRef| {
                     keeper_accounts::group_listable_in(&kept_groups, &d.domain)
-                });
+                })
+                .behind(door.clone());
                 let bindings = compose_sources
                     .iter()
                     .map(|source| DomainBinding {
@@ -313,12 +315,14 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                         source: Ok(source.clone()),
                     })
                     .collect();
-                let (runtime, _) = crate::compose::build(
+                let (runtime, _) = crate::compose::build_searching(
                     crate::graph::serve_config(&data_dir),
                     Some(LOCAL_SERVER),
                     bindings,
                     Vec::new(),
                     Vec::new(),
+                    None,
+                    Some(&door),
                 )
                 .map_err(|error| error.to_string())?;
                 Ok(Arc::new(runtime.wire_dispatcher(Arc::new(host))) as Arc<dyn Dispatch>)

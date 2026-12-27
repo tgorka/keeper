@@ -127,6 +127,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -537,6 +538,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -628,6 +630,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1072,6 +1075,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1198,6 +1202,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1281,6 +1286,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1436,6 +1442,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1579,6 +1586,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1802,6 +1810,7 @@
         "title": "CommittedOrProposedAnswer"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "files.propose"
       },
@@ -1921,6 +1930,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2196,6 +2206,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2416,6 +2427,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "itself",
       "scope": {
         "domain": "/target"
@@ -2589,6 +2601,7 @@
         "limit": "/limit",
         "next": "/scanned_through"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2720,6 +2733,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2939,6 +2953,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3164,6 +3179,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3468,6 +3484,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3574,6 +3591,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3673,6 +3691,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3790,6 +3809,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3907,6 +3927,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4085,6 +4106,15 @@
                   "integer",
                   "null"
                 ]
+              },
+              "unread": {
+                "description": "How many of its files are not listed because keeper has not read them\nyet, so that it cannot tell whether they are marked private. Asking\nagain reads a few more.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -4140,6 +4170,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4425,6 +4456,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4585,6 +4617,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "itself",
       "scope": {
         "domain": "/target"
@@ -4716,6 +4749,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4844,6 +4878,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5070,6 +5105,7 @@
         "title": "CommittedOrProposedAnswer"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "files.propose"
       },
@@ -5450,6 +5486,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5574,6 +5611,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5704,6 +5742,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5825,6 +5864,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6026,6 +6066,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "itself",
       "scope": {
         "domain": "/target"
@@ -6307,6 +6348,7 @@
         "title": "PutOrProposedAnswer"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "files.propose"
       },
@@ -6467,6 +6509,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6588,6 +6631,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6772,6 +6816,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6992,6 +7037,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7128,6 +7174,7 @@
         "limit": "/limit",
         "next": "/scanned_through"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7435,6 +7482,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7630,6 +7678,7 @@
         "title": "Reply"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "itself",
       "scope": {
         "domain": "/target"
@@ -7824,6 +7873,7 @@
         "title": "Reply"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"

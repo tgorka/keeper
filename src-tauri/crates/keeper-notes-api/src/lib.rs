@@ -88,6 +88,9 @@ pub struct ReadAnswer {
     /// The cursor of the next page; absent on the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// The note's vault-relative path, told to a program on the socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 // ------------------------------------------------------------- socket rung C
@@ -250,6 +253,9 @@ pub struct HistoryAnswer {
     pub vault: String,
     pub note: String,
     pub revisions: Vec<Revision>,
+    /// The note's vault-relative path, told to a program on the socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// `notes.tags`' input.

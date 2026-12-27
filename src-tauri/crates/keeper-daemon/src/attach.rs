@@ -12,7 +12,7 @@
 //! hosted modules through its [`RelayHost`], with the caller `keeperd`
 //! names, deciding nothing (DR-6).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
@@ -46,6 +46,9 @@ pub struct AttachReport {
     pub domains: Vec<ReportedDomain>,
     /// The notes vaults it holds, by id.
     pub vaults: Vec<String>,
+    /// Each vault's configured default template name (when set), by vault id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_default_templates: BTreeMap<String, String>,
     /// `agents.server_url` as the window's `keeper.db` holds it: since story
     /// E05 S2 (D-3) a `keeperd` keeps its own in `wire/state.db` and changes
     /// nothing for it; a `keeperd` of before it mirrors this.
@@ -572,9 +575,13 @@ impl ShellChannel {
 
     /// Replace the report's domains, vaults and hosted modules.
     pub fn domains(&self, report: &AttachReport) {
-        self.inner
-            .send(&json!({"type": "domains", "domains": report.domains,
-                                "vaults": report.vaults, "modules": report.modules}));
+        self.inner.send(&json!({
+            "type": "domains",
+            "domains": report.domains,
+            "vaults": report.vaults,
+            "vault_default_templates": report.vault_default_templates,
+            "modules": report.modules,
+        }));
     }
 
     /// `agents.server_url` changed: `keeperd`'s mirror follows.
