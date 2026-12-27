@@ -33,9 +33,21 @@
 .companion-bar .stone-count {
   border-color: transparent;
   background: none;
+  font-variant-numeric: tabular-nums;
 }
 .stone-count svg {
   color: var(--river-lantern);
+}
+.stone-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 28ch;
+  margin: 0;
+  overflow: hidden;
+  color: color-mix(in srgb, var(--river-edge-contains) 85%, var(--river-jade));
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 /* In sight while keeper's bar has the keyboard: whole then, and the title gives way. It takes what room is
  * left at any time, so that no button moves under the hand that is about to press it. */
@@ -82,6 +94,16 @@
   padding: 10px;
   background: var(--place-dark);
 }
+.stone-links[hidden] {
+  display: none;
+}
+.stone-links-note {
+  margin: 10px 12px 4px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--river-edge-contains) 16%, transparent);
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
 .stone-links ul {
   margin: 0;
   padding: 0;
@@ -121,6 +143,10 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.stone-link-title,
+.stone-link-detail {
+  unicode-bidi: isolate;
+}
 .stone-link-title {
   flex: 0 1 auto;
   min-width: 0;
@@ -131,4 +157,103 @@
 }
 .stone-link-detail {
   margin-inline-start: auto;
+}
+
+.stone-confirm {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow-y: auto;
+  padding: 20px;
+  background: var(--place-dark);
+}
+.stone-confirm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(520px, 100%);
+  border: 1px solid color-mix(in srgb, var(--river-edge-contains) 22%, transparent);
+  border-radius: 10px;
+  padding: 20px;
+  background: color-mix(in srgb, var(--river-jade-deep) 24%, var(--place-dark));
+  color: var(--foreground);
+}
+.stone-confirm-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.stone-confirm-url {
+  margin: 0;
+  border: 1px solid color-mix(in srgb, var(--river-edge-contains) 16%, transparent);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--place-dark) 82%, var(--river-jade-deep));
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+.stone-confirm-note {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.stone-confirm-refusal {
+  margin: 0;
+  border: 1px solid color-mix(in srgb, var(--place-warn) 50%, transparent);
+  border-radius: 6px;
+  padding: 8px 10px;
+  color: var(--place-warn);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.stone-confirm-acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.stone-confirm-cancel,
+.stone-confirm-open {
+  min-height: 36px;
+  border-radius: 7px;
+  padding: 0 14px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.stone-confirm-cancel {
+  border: 1px solid color-mix(in srgb, var(--river-edge-contains) 24%, transparent);
+  background: var(--river-pill);
+  color: var(--foreground);
+}
+.stone-confirm-cancel:hover {
+  background: var(--river-scrim-strong);
+}
+.stone-confirm-open {
+  border: 1px solid transparent;
+  background: var(--river-lantern);
+  color: var(--river-on-lantern);
+  font-weight: 600;
+}
+.stone-confirm-open:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+.stone-confirm-open:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.stone-confirm-cancel:focus-visible,
+.stone-confirm-open:focus-visible {
+  outline: 2px solid var(--river-lantern-pane);
+  outline-offset: 2px;
 }

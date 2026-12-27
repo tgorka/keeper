@@ -15,6 +15,7 @@ pub async fn connect(companion: &Companion) -> Result<CompanionStatusVm, Fault> 
         return Err(Fault::Unavailable(CompanionReason::WrongVersion));
     }
     companion.ask(|server| server.issue()).await?;
+    companion.bump_connection_generation();
     companion.notices().connection_is(Connection::Connected);
     Ok(status(companion).await)
 }
@@ -25,11 +26,13 @@ pub async fn connect(companion: &Companion) -> Result<CompanionStatusVm, Fault> 
 pub async fn disconnect(companion: &Companion) -> Result<CompanionStatusVm, Fault> {
     let _gate = companion.access_gate.lock().await;
     companion.server().map_err(Fault::Unavailable)?;
+    companion.bump_connection_generation();
     let window = companion.ask(|server| server.window_revoke()).await;
     // Before keeper's first, which it is never used without.
     let list = companion.ask(|server| server.revoke_list()).await;
     let own = companion.ask(|server| server.revoke()).await;
     companion.index().linked().forget();
+    companion.bump_connection_generation();
     // A switch turned off meanwhile dropped the question: whether keeper still
     // holds its credential is then to be asked again.
     let dropped = own == Err(Fault::Unavailable(CompanionReason::Off));

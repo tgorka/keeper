@@ -167,10 +167,16 @@ impl Follow {
             Err(then) => return then,
         };
         let now_ms = companion.now_ms();
-        companion.listing(|listing| {
+        let switched_env = companion.listing(|listing| {
+            let switched = !listing.environment().is_empty()
+                && listing.environment() != snapshot.environment_id;
             listing.replace(snapshot, now_ms);
             companion.index().renew();
+            switched
         });
+        if switched_env {
+            companion.bump_connection_generation();
+        }
         self.snoozes_ms = now_ms;
         companion.notices().say(Notice::Listed);
         companion.notices().moved();
@@ -330,6 +336,22 @@ fn not_live(companion: &Companion, reason: Option<CompanionReason>) {
         was
     });
     let news = reason.is_some() && companion.index().set_reason(reason);
+    if (was || news)
+        && matches!(
+            reason,
+            Some(
+                CompanionReason::NotConnected
+                    | CompanionReason::Revoked
+                    | CompanionReason::NotYours
+                    | CompanionReason::WrongVersion
+                    | CompanionReason::NoCli
+                    | CompanionReason::Off
+                    | CompanionReason::Unavailable
+            )
+        )
+    {
+        companion.bump_connection_generation();
+    }
     if was || news {
         companion.notices().moved();
     }

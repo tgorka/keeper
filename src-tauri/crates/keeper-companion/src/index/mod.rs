@@ -15,7 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_companion_api::{CompanionReason, NextInput, Shelf, ThreadsInput, ThreadsPageVm};
-use keeper_ports::companion::{Cursor, ThreadRecord};
+use keeper_ports::companion::{Cursor, ProjectRecord, ThreadRecord};
 
 use crate::{lock, Companion, Fault};
 
@@ -124,8 +124,49 @@ impl Slot {
         std::mem::replace(&mut *lock(&self.reason), reason) != reason
     }
 
-    fn reason(&self) -> Option<CompanionReason> {
+    pub(crate) fn reason(&self) -> Option<CompanionReason> {
         *lock(&self.reason)
+    }
+
+    /// Read-only lookup of a local conversation across the active listing,
+    /// cached older settled pages (excluding removed rows), and the current
+    /// archive (when not behind). Subagents (`subagent_of.is_some()`) are
+    /// never returned.
+    ///
+    /// Lock order: caller holds `listing` first; this locks `self.cached`.
+    #[must_use]
+    pub(crate) fn lookup_local(
+        &self,
+        listing: &crate::Listing,
+        thread_id: &str,
+    ) -> Option<(ThreadRecord, Option<ProjectRecord>)> {
+        if let Some(row) = listing.thread(thread_id) {
+            if row.subagent_of.is_some() {
+                return None;
+            }
+            return Some((row.clone(), listing.project(&row.project_id).cloned()));
+        }
+        let cached = self.cached();
+        if !cached.gone.contains(thread_id) {
+            if let Some(row) = cached.older.iter().find(|row| row.id == thread_id) {
+                if row.subagent_of.is_some() {
+                    return None;
+                }
+                return Some((row.clone(), listing.project(&row.project_id).cloned()));
+            }
+        }
+        if let Some(row) = cached
+            .archive
+            .as_ref()
+            .filter(|archive| !archive.behind)
+            .and_then(|archive| archive.rows.iter().find(|row| row.id == thread_id))
+        {
+            if row.subagent_of.is_some() {
+                return None;
+            }
+            return Some((row.clone(), listing.project(&row.project_id).cloned()));
+        }
+        None
     }
 
     fn epoch(&self) -> u64 {

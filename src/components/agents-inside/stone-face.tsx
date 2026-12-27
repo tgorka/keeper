@@ -2,8 +2,10 @@
  * T3 Code's client on the map's large stone (D-122): keeper's bar, and under it the slot the shell lays the
  * client over. The map loads it once the person stands there (`PlaceFace.draw`) and gives it what the
  * conversation leads to; the first of those stand on the bank, and all of them in the list behind `n links`,
- * which takes the client's place while it is open.
+ * which takes the client's place while it is open. Pull requests ask for inline confirmation over the slot
+ * before opening GitHub in the browser.
  */
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowLeft, Link2 } from "lucide-react";
 import {
   type KeyboardEvent,
@@ -22,10 +24,18 @@ import type {
   ThreadAt,
 } from "@/components/graph-journey/places/contract";
 import { underDialog } from "@/lib/chord";
-import { sayFailure } from "@/lib/failure";
+import { logFailure, sayFailure } from "@/lib/failure";
+import {
+  canonicalGitHubPullUrl,
+  lookupPendingPull,
+  type PendingPull,
+  registerPullConfirm,
+  usePendingPullsVersion,
+} from "@/lib/places/conversation-neighbours";
 import { keptPlaces } from "@/lib/places/kept";
 import { COMPANION_PLACE_ID } from "@/lib/places/requested-place";
 import { LEAST_VIEW } from "@/lib/places/stone-room";
+import { companionStore, useCompanion } from "@/lib/stores/companion";
 import {
   companionInsideStore,
   detachCompanion,
@@ -35,6 +45,7 @@ import {
   stoneAnew,
   useCompanionInside,
 } from "@/lib/stores/companion-inside";
+import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import { BAR_BUTTON, CompanionWays, NOT_DETACHED } from "./companion-ways";
@@ -54,13 +65,30 @@ const same = (a: ThreadAt, { threadId, environmentId }: ThreadAt) =>
 
 const linksWords = (count: number) => `${count} ${count === 1 ? "link" : "links"}`;
 
+const hasAccessNow = (): boolean => {
+  const { on, status } = companionStore.getState();
+  const reason = status?.reason ?? null;
+  return on !== false && reason !== "off" && reason !== "not_connected" && reason !== "revoked";
+};
+
+function openErrorSentence(raw: unknown): string {
+  if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+  return syncErrorMessage(raw, "This pull request could not be opened in your browser.");
+}
+
 /** Every neighbour, by the keys of a list; Escape and its first line lead back to the conversation. */
 function Links({
   links,
+  note,
+  hidden,
   Glyph,
   onTarget,
   onBack,
-}: Pick<DrawnFaceProps, "links" | "Glyph" | "onTarget"> & { onBack(): void }) {
+}: Pick<DrawnFaceProps, "links" | "Glyph" | "onTarget"> & {
+  note: string | null;
+  hidden: boolean;
+  onBack(): void;
+}) {
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => list.current?.querySelector("button")?.focus({ preventScroll: true }), []);
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -78,7 +106,7 @@ function Links({
   };
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: the keys are its buttons'; it only hears them.
-    <div ref={list} className="stone-links" data-over-view="" onKeyDown={onKeyDown}>
+    <div ref={list} className="stone-links" data-over-view="" hidden={hidden} onKeyDown={onKeyDown}>
       <button type="button" className="stone-link stone-link-back" onClick={onBack}>
         <ArrowLeft aria-hidden="true" />
         Back to conversation
@@ -86,17 +114,114 @@ function Links({
       <ul aria-label="What this conversation leads to">
         {links.map((link: PlaceLink) => (
           <li key={link.id}>
-            <button type="button" className="stone-link" onClick={() => onTarget(link.target)}>
+            <button
+              type="button"
+              className="stone-link"
+              data-stone-link={link.id}
+              onClick={() => onTarget(link.target)}
+            >
               <Glyph icon={link.icon} className="stone-link-icon" />
               <span className="stone-link-verb">{link.verb}</span>{" "}
               <span className="stone-link-title" dir="auto">
                 {link.title}
               </span>{" "}
-              {link.detail && <span className="stone-link-detail">{link.detail}</span>}
+              {link.detail && (
+                <span className="stone-link-detail" dir="auto">
+                  {link.detail}
+                </span>
+              )}
             </button>
           </li>
         ))}
       </ul>
+      {note !== null && (
+        <p className="stone-links-note" role="status">
+          {note}
+        </p>
+      )}
+    </div>
+  );
+}
+
+interface ConfirmingPull {
+  pull: PendingPull;
+  wasListing: boolean;
+  invoker: HTMLElement | null;
+  refusal: string | null;
+  opening: boolean;
+}
+
+/** Inline pull-request confirmation over the hidden client slot, with Cancel focused first. */
+function PullConfirm({
+  pull,
+  refusal,
+  opening,
+  onCancel,
+  onConfirm,
+}: {
+  pull: PendingPull;
+  refusal: string | null;
+  opening: boolean;
+  onCancel(): void;
+  onConfirm(): void;
+}) {
+  const titleId = useId();
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    cancelRef.current?.focus({ preventScroll: true });
+  }, []);
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (
+      event.key !== "Escape" ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.nativeEvent.isComposing
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    onCancel();
+  };
+  return (
+    <div
+      role="dialog"
+      aria-labelledby={titleId}
+      className="stone-confirm"
+      data-over-view=""
+      onKeyDown={onKeyDown}
+    >
+      <div className="stone-confirm-card">
+        <h4 id={titleId} className="stone-confirm-title">
+          Open pull request in browser?
+        </h4>
+        <p className="stone-confirm-url" dir="ltr">
+          {pull.url}
+        </p>
+        <p className="stone-confirm-note">
+          This opens GitHub in your default browser outside keeper.
+        </p>
+        {refusal !== null && (
+          <p className="stone-confirm-refusal" role="alert">
+            {refusal}
+          </p>
+        )}
+        <div className="stone-confirm-acts">
+          <button ref={cancelRef} type="button" className="stone-confirm-cancel" onClick={onCancel}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="stone-confirm-open"
+            disabled={opening}
+            aria-busy={opening || undefined}
+            onClick={onConfirm}
+          >
+            {opening ? "Opening…" : "Open in browser"}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -106,15 +231,29 @@ const companionFlag = () =>
     .get()
     ?.pins.some((pin) => pin?.kind === "place" && pin.id === COMPANION_PLACE_ID) === true;
 
-export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: DrawnFaceProps) {
+export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }: DrawnFaceProps) {
   const hint = useId();
   const [listing, setListing] = useState(false);
+  const [confirming, setConfirming] = useState<ConfirmingPull | null>(null);
   const slot = useRef<CompanionSlotHandle>(null);
+  const slotHost = useRef<HTMLDivElement>(null);
   const bar = useRef<HTMLElement>(null);
   const name = useRef<HTMLHeadingElement>(null);
   const count = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(true);
+  const restoreRef = useRef<{
+    wasListing: boolean;
+    invoker: HTMLElement | null;
+    linkId: string;
+  } | null>(null);
 
   useLayoutEffect(standOnStone, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // A step back brings the conversation that stood there, wherever T3 went since. Asked for once: from
   // then on what stands is what is kept.
@@ -122,6 +261,11 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
   const asks = useRef(again);
   const vm = useCompanionInside((s) => s.vm);
   const opening = useCompanionInside((s) => s.opening);
+  const on = useCompanion((s) => s.on);
+  const reason = useCompanion((s) => s.status?.reason ?? null);
+  const access =
+    on !== false && reason !== "off" && reason !== "not_connected" && reason !== "revoked";
+  const pullsVersion = usePendingPullsVersion();
   const { threadId, environmentId } = vm;
   // In its own window it is not here: a step back takes it from nobody.
   const there = vm.state !== "none" && vm.place === "inside";
@@ -146,6 +290,151 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
     // One the person has just begun is none yet: nothing takes its place when they come back to it.
     keep.current(threadId === null ? null : { threadId, environmentId });
   }, [there, threadId, environmentId, opening]);
+
+  // Keep fresh refs so the mounted pull confirmation handler stays registered without gaps.
+  const linksRef = useRef(links);
+  linksRef.current = links;
+  const listingRef = useRef(listing);
+  listingRef.current = listing;
+  const vmRef = useRef(vm);
+  vmRef.current = vm;
+  const accessRef = useRef(access);
+  accessRef.current = access;
+  const confirmingRef = useRef(confirming);
+  confirmingRef.current = confirming;
+
+  const onRequestConfirm = useCallback((linkId: string) => {
+    if (!accessRef.current) return;
+    if (!linksRef.current.some((one) => one.id === linkId)) return;
+    const pull = lookupPendingPull(linkId);
+    if (pull === null) return;
+    const nowVm = vmRef.current;
+    if (nowVm.place !== "inside" || nowVm.state === "none") return;
+    if (nowVm.threadId !== pull.threadId) return;
+    if (nowVm.environmentId !== null && nowVm.environmentId !== pull.environmentId) return;
+    const canonical = canonicalGitHubPullUrl(pull.repository, pull.number);
+    if (canonical === null || canonical !== pull.url) return;
+    const active = document.activeElement;
+    const invoker = active instanceof HTMLElement && active !== document.body ? active : null;
+    restoreRef.current = null;
+    setConfirming({
+      pull,
+      wasListing: listingRef.current,
+      invoker,
+      refusal: null,
+      opening: false,
+    });
+  }, []);
+
+  useEffect(() => registerPullConfirm(onRequestConfirm), [onRequestConfirm]);
+
+  // Clear pending PR confirmation automatically when thread, environment, access, links, or pulls change.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `pullsVersion` signals in-memory pull map updates.
+  useEffect(() => {
+    if (confirming === null) return;
+    const { pull } = confirming;
+    const stillValid =
+      there &&
+      access &&
+      threadId === pull.threadId &&
+      (environmentId === null || environmentId === pull.environmentId) &&
+      links.some((one) => one.id === pull.linkId) &&
+      lookupPendingPull(pull.linkId)?.url === pull.url;
+    if (!stillValid) {
+      restoreRef.current = null;
+      setConfirming(null);
+    }
+  }, [confirming, there, access, threadId, environmentId, links, pullsVersion]);
+
+  const cancelConfirm = useCallback(() => {
+    const current = confirmingRef.current;
+    if (current === null) return;
+    restoreRef.current = {
+      wasListing: current.wasListing,
+      invoker: current.invoker,
+      linkId: current.pull.linkId,
+    };
+    setConfirming(null);
+  }, []);
+
+  const onConfirmOpen = useCallback(() => {
+    const current = confirmingRef.current;
+    if (current === null || current.opening) return;
+    const { pull } = current;
+    const nowVm = companionInsideStore.getState().vm;
+    const latest = lookupPendingPull(pull.linkId);
+    const canonical =
+      latest === null ? null : canonicalGitHubPullUrl(latest.repository, latest.number);
+    const valid =
+      hasAccessNow() &&
+      nowVm.place === "inside" &&
+      nowVm.state !== "none" &&
+      nowVm.threadId === pull.threadId &&
+      (nowVm.environmentId === null || nowVm.environmentId === pull.environmentId) &&
+      linksRef.current.some((one) => one.id === pull.linkId) &&
+      latest !== null &&
+      latest.environmentId === pull.environmentId &&
+      latest.threadId === pull.threadId &&
+      latest.repository === pull.repository &&
+      latest.number === pull.number &&
+      canonical !== null &&
+      canonical === latest.url &&
+      canonical === pull.url;
+    if (!valid || canonical === null) {
+      restoreRef.current = null;
+      setConfirming(null);
+      return;
+    }
+    setConfirming((prev) =>
+      prev !== null && prev.pull.linkId === pull.linkId
+        ? { ...prev, opening: true, refusal: null }
+        : prev,
+    );
+    void openUrl(canonical).then(
+      () => {
+        if (!mounted.current) return;
+        const still = confirmingRef.current;
+        if (still === null || still.pull.linkId !== pull.linkId) return;
+        restoreRef.current = {
+          wasListing: still.wasListing,
+          invoker: still.invoker,
+          linkId: still.pull.linkId,
+        };
+        setConfirming(null);
+      },
+      (raw: unknown) => {
+        logFailure("stone.pull.open")(raw);
+        if (!mounted.current) return;
+        const sentence = openErrorSentence(raw);
+        setConfirming((prev) =>
+          prev !== null && prev.pull.linkId === pull.linkId
+            ? { ...prev, opening: false, refusal: sentence }
+            : prev,
+        );
+      },
+    );
+  }, []);
+
+  // Restore focus to the invoking control once confirmation closes.
+  useLayoutEffect(() => {
+    if (confirming !== null || restoreRef.current === null) return;
+    const { wasListing, invoker, linkId } = restoreRef.current;
+    restoreRef.current = null;
+    if (invoker?.isConnected) {
+      invoker.focus({ preventScroll: true });
+      return;
+    }
+    const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(linkId) : linkId;
+    if (wasListing) {
+      const linkBtn =
+        slotHost.current?.querySelector<HTMLElement>(`[data-stone-link="${escaped}"]`) ??
+        count.current;
+      linkBtn?.focus({ preventScroll: true });
+      return;
+    }
+    const bankBtn = document.querySelector<HTMLElement>(`[data-place-link="${escaped}"]`);
+    (bankBtn ?? name.current)?.focus({ preventScroll: true });
+  }, [confirming]);
 
   // Its own flag it has none: Companion's brings it back, where that stands.
   const flag = useSyncExternalStore(keptPlaces.doc.subscribe, companionFlag);
@@ -195,6 +484,8 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [regions]);
 
+  const noteText = note?.trim() ? note.trim() : null;
+
   return (
     <>
       <header ref={bar} data-slot="stone-bar" className="companion-bar stone-bar">
@@ -216,13 +507,24 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
         >
           Esc: map · F6: back
         </p>
+        {noteText !== null && !listing && (
+          <p className="stone-note" role="status" title={noteText}>
+            {noteText}
+          </p>
+        )}
         {links.length > 0 && (
           <button
             ref={count}
             type="button"
             aria-expanded={listing}
             className={cn(BAR_BUTTON, "stone-count")}
-            onClick={() => setListing(!listing)}
+            onClick={() => {
+              if (confirming !== null) {
+                restoreRef.current = null;
+                setConfirming(null);
+              }
+              setListing(!listing);
+            }}
           >
             <Link2 aria-hidden="true" />
             {linksWords(links.length)}
@@ -239,10 +541,31 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
         </button>
         <CompanionWays full={false} onDetach={detach} />
       </header>
-      <div className="stone-slot">
-        <CompanionSlot ref={slot} brings={false} taken={listing} least={LEAST_VIEW} />
+      <div ref={slotHost} className="stone-slot">
+        <CompanionSlot
+          ref={slot}
+          brings={false}
+          taken={listing || confirming !== null}
+          least={LEAST_VIEW}
+        />
         {listing && (
-          <Links links={links} Glyph={Glyph} onTarget={onTarget} onBack={toConversation} />
+          <Links
+            links={links}
+            note={noteText}
+            hidden={confirming !== null}
+            Glyph={Glyph}
+            onTarget={onTarget}
+            onBack={toConversation}
+          />
+        )}
+        {confirming !== null && (
+          <PullConfirm
+            pull={confirming.pull}
+            refusal={confirming.refusal}
+            opening={confirming.opening}
+            onCancel={cancelConfirm}
+            onConfirm={onConfirmOpen}
+          />
         )}
       </div>
     </>

@@ -1,10 +1,12 @@
 /**
  * The conversation on the map's stone (D-122): keeper's bar, its keys, the list of what the conversation
- * leads to, too little room, and a step back that brings the one that stood there. The map itself is
- * `graph-journey/places/drawn-on-the-map.test.tsx`; the client is the fixture's.
+ * leads to, zero-link partial notes, inline GitHub PR confirmation, too little room, and a step back that
+ * brings the one that stood there. The map itself is `graph-journey/places/drawn-on-the-map.test.tsx`;
+ * the client is the fixture's.
  */
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +18,12 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import { PlaceGlyph } from "@/components/graph-journey/places/icons";
 import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
+import {
+  clearPendingPulls,
+  requestPullConfirm,
+  resetConversationNeighboursForTest,
+  setPendingPulls,
+} from "@/lib/places/conversation-neighbours";
 import { keptPlaces } from "@/lib/places/kept";
 import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -32,6 +40,18 @@ import { companionStatus } from "../../../dev/companion-fixture";
 import { type InsideFake, insideFake } from "../../../dev/companion-inside-fixture";
 import { StoneFace } from "./stone-face";
 
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => {}) }));
+
+const PR_ID = "pr:tgorka/keeper#42";
+const PR_URL = "https://github.com/tgorka/keeper/pull/42";
+const PR_LINK: PlaceLink = {
+  id: PR_ID,
+  verb: "Pull request",
+  title: "tgorka/keeper #42",
+  detail: "Opens github.com",
+  icon: "arrow",
+  target: { to: "elsewhere", run: () => requestPullConfirm(PR_ID) },
+};
 const LINKS: PlaceLink[] = [
   {
     id: "saved",
@@ -112,6 +132,8 @@ beforeEach(() => {
   size = { width: 685, height: 503 };
   kept.length = 0;
   onTarget.mockReset();
+  vi.mocked(openUrl).mockReset().mockResolvedValue(undefined);
+  resetConversationNeighboursForTest();
   resetRequestedPlaceForTest();
   resetCompanionForTest(true);
   companionStore.setState({ status: companionStatus(null) });
@@ -152,6 +174,7 @@ afterEach(() => {
   cleanup();
   document.body.innerHTML = "";
   clearMocks();
+  resetConversationNeighboursForTest();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -179,6 +202,15 @@ describe("the bar over the client", () => {
   it("has no count where nothing is known, never a zero", async () => {
     await ready({ links: [] });
     expect(within(bar()).queryByRole("button", { name: /link/ })).toBeNull();
+  });
+
+  it("shows a quiet partial note even on zero links without stealing the client slot", async () => {
+    await ready({ links: [], note: "Some links could not be checked." });
+    expect(within(bar()).queryByRole("button", { name: /link/ })).toBeNull();
+    expect(within(bar()).getByRole("status")).toHaveTextContent("Some links could not be checked.");
+    expect(shown()).toBe(true);
+    const { violations } = await axe.run(bar(), { rules: { region: { enabled: false } } });
+    expect(violations).toEqual([]);
   });
 
   it("gives the conversation the whole window, and loads nothing", async () => {
@@ -267,12 +299,18 @@ describe("the keyboard", () => {
 
 describe("what the conversation leads to", () => {
   it("takes the client's place as a list, by keys alone, and gives it back", async () => {
-    await ready();
+    await ready({ note: "Some links could not be checked." });
+    expect(within(bar()).getByRole("status")).toHaveTextContent("Some links could not be checked.");
     fireEvent.click(button("2 links"));
     await waitFor(() => expect(shown()).toBe(false));
+    // Note moves quietly to the foot of the list instead of duplicating in the bar.
+    expect(within(bar()).queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Some links could not be checked.");
     const lines = () => [...document.querySelectorAll<HTMLElement>(".stone-link")];
     expect(lines()[0]).toHaveFocus();
     expect(lines()[0]).toHaveTextContent("Back to conversation");
+    expect(lines()[2].querySelector(".stone-link-title")).toHaveAttribute("dir", "auto");
+    expect(lines()[2].querySelector(".stone-link-detail")).toHaveAttribute("dir", "auto");
     press("ArrowDown");
     press("ArrowDown");
     expect(lines()[2]).toHaveFocus();
@@ -295,6 +333,154 @@ describe("what the conversation leads to", () => {
     rerender(<Stone links={[]} />);
     expect(document.querySelector(".stone-links")).toBeNull();
     await waitFor(() => expect(shown()).toBe(true));
+  });
+});
+
+describe("pull request confirmation", () => {
+  const dispatchTarget = (target: PlaceTarget) => {
+    onTarget(target);
+    if (target.to === "elsewhere") target.run();
+  };
+
+  it("confirms from the links list: hides slot, focuses Cancel first, Escape restores list and focus", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+
+    fireEvent.click(button("3 links"));
+    await waitFor(() => expect(shown()).toBe(false));
+    const prButton = screen.getByRole("button", { name: /Pull request tgorka\/keeper #42/ });
+    prButton.focus();
+    fireEvent.click(prButton);
+
+    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    expect(dialog).toHaveAttribute("data-over-view");
+    const address = within(dialog).getByText(PR_URL);
+    expect(address).toHaveAttribute("dir", "ltr");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    expect(within(dialog).getByRole("button", { name: "Open in browser" })).not.toHaveFocus();
+    expect(openUrl).not.toHaveBeenCalled();
+
+    const { violations } = await axe.run(dialog, { rules: { region: { enabled: false } } });
+    expect(violations).toEqual([]);
+
+    // Escape cancels without leaving the stone, restores the links list, and returns focus to the PR button.
+    const rootHeard = vi.fn();
+    const windowHeard = vi.fn();
+    document.getElementById("root")?.addEventListener("keydown", rootHeard);
+    window.addEventListener("keydown", windowHeard);
+    try {
+      press("Escape");
+    } finally {
+      window.removeEventListener("keydown", windowHeard);
+    }
+    expect(rootHeard.mock.calls[0][0].defaultPrevented).toBe(true);
+    expect(windowHeard).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(prButton).toHaveFocus();
+    expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("confirms from the right bank: hides slot, Cancel returns slot and bank button focus", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+
+    const bankButton = document.createElement("button");
+    bankButton.type = "button";
+    bankButton.dataset.placeLink = PR_ID;
+    bankButton.textContent = "tgorka/keeper #42";
+    document.getElementById("root")?.append(bankButton);
+    bankButton.focus();
+
+    act(() => requestPullConfirm(PR_ID));
+    await waitFor(() => expect(shown()).toBe(false));
+    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(bankButton).toHaveFocus();
+    await waitFor(() => expect(shown()).toBe(true));
+  });
+
+  it("revalidates and opens the canonical URL in browser on confirmation", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+
+    act(() => requestPullConfirm(PR_ID));
+    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open in browser" }));
+
+    await waitFor(() => expect(openUrl).toHaveBeenCalledWith(PR_URL));
+    expect(openUrl).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(shown()).toBe(true));
+  });
+
+  it("keeps an opener refusal inline until cancelled", async () => {
+    vi.mocked(openUrl).mockRejectedValueOnce(new Error("No browser is configured."));
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+
+    act(() => requestPullConfirm(PR_ID));
+    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open in browser" }));
+
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("No browser is configured.");
+    expect(shown()).toBe(false);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(shown()).toBe(true));
+  });
+
+  it("ignores stale IDs and clears pending confirmation on thread switch, lost access, cleared pulls, or unmount", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    const { unmount } = await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+
+    // Unknown/stale ID does nothing.
+    act(() => requestPullConfirm("pr:tgorka/keeper#999"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(shown()).toBe(true);
+
+    // Switching threads clears open confirmation.
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => inside.say({ threadId: "t-b" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Losing access clears open confirmation.
+    act(() => inside.say({ threadId: "t-a" }));
+    await waitFor(() => expect(companionInsideStore.getState().vm.threadId).toBe("t-a"));
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => companionStore.setState({ status: companionStatus("revoked") }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Clearing pending pulls clears open confirmation.
+    act(() => companionStore.setState({ status: companionStatus(null) }));
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => clearPendingPulls());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Unmounting unregisters cleanly.
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    unmount();
+    expect(() => requestPullConfirm(PR_ID)).not.toThrow();
+    expect(openUrl).not.toHaveBeenCalled();
   });
 });
 

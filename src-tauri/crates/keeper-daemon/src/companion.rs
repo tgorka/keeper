@@ -9,21 +9,30 @@
 //! its one [`Companion`], so a binding never drops a connection or a list;
 //! [`crate::Core::follow_companion`] starts and stops it with the switch.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use keeper_companion::module::CompanionModule;
 use keeper_companion::{Companion, Lent, Notice};
 use keeper_files::readers::HeldDriveRow;
+use keeper_files::{Files, FilesError};
 use keeper_files_api::roles::{FilesRef, SESSIONS};
+use keeper_files_api::rows::{Entry as FileEntry, Kind as EntryKind, Lifecycle as EntryLifecycle};
 use keeper_hq_client::Hq;
 use keeper_ports::companion::{
     BoxFuture, Clock, CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives,
-    History, Redacted, Redactor, SecretError, Secrets, SessionFile, StoreError, Switch, Written,
+    History, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
+    NeighbourNoteTarget, Redacted, Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode,
+    SecretError, Secrets, SessionFile, StoreError, Switch, Written,
 };
+use keeper_ports::{ReplicaError, Source};
 use keeper_runtime_api::Module;
 use rusqlite::{params, OptionalExtension as _, Row};
+use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::desktop::Shell;
 use crate::state::StateStore;
@@ -524,6 +533,705 @@ impl Drives for HqDrives {
             }
         }
         files
+    }
+
+    /// Read-only batch resolution of a conversation's changed files and named
+    /// notes or people against currently held, readable drives (Story 3.3).
+    /// Never stats, canonicalizes or reads supplied paths, creates no graph
+    /// nodes and writes nothing to any replica or drive.
+    fn resolve_neighbours(&self, query: &NeighbourDriveQuery) -> NeighbourDriveReply {
+        let unbound = || NeighbourDriveReply {
+            files: vec![None; query.files.len()],
+            notes: vec![None; query.notes.len()],
+            partial: true,
+        };
+        let Some((shell, hq)) = self.bound() else {
+            return unbound();
+        };
+        let Some(server) = hq
+            .status()
+            .borrow()
+            .server
+            .clone()
+            .filter(|server| !server.is_empty())
+        else {
+            return unbound();
+        };
+        let mut partial = false;
+        let (domains, held_domain_counts) = open_domains_for_neighbours(&shell, &hq, &mut partial);
+        let files = query
+            .files
+            .iter()
+            .map(|req| resolve_file_request(&server, &domains, req, &mut partial))
+            .collect();
+        let notes = query
+            .notes
+            .iter()
+            .map(|req| {
+                resolve_note_request(&server, &domains, &held_domain_counts, req, &mut partial)
+            })
+            .collect();
+        NeighbourDriveReply {
+            files,
+            notes,
+            partial,
+        }
+    }
+
+    /// Cheap digest of the current server binding, held domains' replica row
+    /// counters, and held drives' `(drive, root, folder_is_here)` state so any
+    /// account switch, mount change or replica update invalidates cached
+    /// neighbour lookups immediately.
+    fn neighbours_stamp(&self) -> String {
+        let Some((shell, hq)) = self.bound() else {
+            return "unbound".to_owned();
+        };
+        let mut hasher = Sha256::new();
+        let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
+            hasher.update(tag);
+            hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+            hasher.update(bytes);
+        };
+        let server = hq.status().borrow().server.clone().unwrap_or_default();
+        feed(&mut hasher, b"S", server.as_bytes());
+        let mut sources = hq.sources();
+        sources.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
+        for source in &sources {
+            let state = source.replica.state();
+            feed(&mut hasher, b"D", source.database.as_bytes());
+            feed(&mut hasher, b"A", source.actor.as_bytes());
+            feed(&mut hasher, b"C", source.client.as_bytes());
+            hasher.update(b"R");
+            hasher.update(state.rows.to_le_bytes());
+            hasher.update(
+                u64::try_from(state.outbox)
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            match shell.open_files_here(&hq, &source.database) {
+                Ok(files) => {
+                    let files = files.without_logs();
+                    match files.held_drives() {
+                        Ok(mut held) => {
+                            held.sort_by(|a, b| a.drive.cmp(&b.drive));
+                            for row in held {
+                                if is_reserved_drive(&row.drive) {
+                                    continue;
+                                }
+                                feed(&mut hasher, b"H", row.drive.as_bytes());
+                                feed(&mut hasher, b"P", row.folder.as_os_str().as_encoded_bytes());
+                                match files.folder_is_here(&row.drive) {
+                                    Ok(true) => hasher.update(b"1"),
+                                    Ok(false) => hasher.update(b"0"),
+                                    Err(_) => hasher.update(b"E"),
+                                }
+                            }
+                        }
+                        Err(_) => hasher.update(b"HE"),
+                    }
+                }
+                Err(_) => hasher.update(b"OE"),
+            }
+        }
+        format!("bound:{:x}", hasher.finalize())
+    }
+}
+
+/// One held domain opened read-only for a single [`HqDrives::resolve_neighbours`] pass.
+struct OpenDomain {
+    domain: String,
+    source: Source,
+    files: Files,
+    labelled: HashSet<String>,
+    /// Live non-reserved drives listed in `files_head`.
+    drives: Vec<String>,
+    /// Currently mounted, verified local drive roots `(drive_name, root_path)`.
+    held_mounts: Vec<(String, PathBuf)>,
+}
+
+/// Active, unmerged `Resource` node read from `kg_nodes`.
+struct ActiveResourceNode {
+    id: String,
+    title: String,
+    properties: Option<Value>,
+}
+
+enum GraphLookup<T> {
+    Found(T),
+    Absent,
+    Error,
+}
+
+fn is_reserved_drive(drive: &str) -> bool {
+    keeper_files_api::names::fold(drive)
+        == keeper_files_api::names::fold(keeper_files_api::RESERVED_DRIVE)
+}
+
+fn absent_graph_table(error: &ReplicaError) -> bool {
+    error.to_string().contains("no such table")
+}
+
+fn row_text(row: &Map<String, Value>, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn node_title_or_name(node_title: &str, entry_name: &str) -> String {
+    let trimmed = node_title.trim();
+    if trimmed.is_empty() {
+        entry_name.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_markdown_name(name: &str) -> bool {
+    name.len() > 3 && name.to_lowercase().ends_with(".md")
+}
+
+fn is_person_properties(properties: Option<&Value>) -> bool {
+    let map: Cow<'_, Map<String, Value>> = match properties {
+        Some(Value::Object(map)) => Cow::Borrowed(map),
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(map)) => Cow::Owned(map),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    map.get("okf:type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("person"))
+}
+
+fn note_kind(properties: Option<&Value>) -> ResolvedNeighbourKind {
+    if is_person_properties(properties) {
+        ResolvedNeighbourKind::Person
+    } else {
+        ResolvedNeighbourKind::Note
+    }
+}
+
+fn contains_encoded_traversal(path: &str) -> bool {
+    path.as_bytes().windows(3).any(|window| {
+        window[0] == b'%'
+            && matches!(
+                [
+                    window[1].to_ascii_lowercase(),
+                    window[2].to_ascii_lowercase(),
+                ],
+                [b'2', b'e'] | [b'2', b'f'] | [b'5', b'c'] | [b'0', b'0']
+            )
+    })
+}
+
+fn clean_relative_path(path: &str, allow_empty: bool) -> Option<String> {
+    if path.is_empty() {
+        return allow_empty.then(String::new);
+    }
+    if path.contains('\\') || path.chars().any(char::is_control) || contains_encoded_traversal(path)
+    {
+        return None;
+    }
+    let segments = keeper_paths::plain_segments(path).ok()?;
+    if segments.is_empty() {
+        return allow_empty.then(String::new);
+    }
+    let mut joined = String::with_capacity(path.len());
+    for (idx, seg) in segments.iter().enumerate() {
+        let piece = seg.to_str()?;
+        if idx > 0 {
+            joined.push('/');
+        }
+        joined.push_str(piece);
+    }
+    Some(joined)
+}
+
+fn clean_base_path(base: &str) -> Option<&Path> {
+    if base.is_empty()
+        || base.contains('\\')
+        || base.contains("//")
+        || base.chars().any(char::is_control)
+        || base.contains('\u{FFFD}')
+        || base.split('/').any(|seg| matches!(seg, "." | ".."))
+    {
+        return None;
+    }
+    let path = Path::new(base);
+    if !path.is_absolute() {
+        return None;
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir => return None,
+        }
+    }
+    Some(path)
+}
+
+fn join_drive_relative(suffix: &Path, relative_path: &str) -> Option<String> {
+    let mut suffix_parts = Vec::new();
+    for component in suffix.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        suffix_parts.push(part.to_str()?);
+    }
+    let suffix_str = suffix_parts.join("/");
+    let clean_suffix = clean_relative_path(&suffix_str, true)?;
+    let clean_rel = clean_relative_path(relative_path, false)?;
+    let base_rel = keeper_paths::lexical_join(Path::new(""), &clean_suffix).ok()?;
+    let joined = keeper_paths::lexical_join(&base_rel, &clean_rel).ok()?;
+    let mut joined_parts = Vec::new();
+    for component in joined.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        joined_parts.push(part.to_str()?);
+    }
+    let rel = joined_parts.join("/");
+    clean_relative_path(&rel, false)
+}
+
+fn open_domains_for_neighbours(
+    shell: &Arc<dyn Shell>,
+    hq: &Hq,
+    partial: &mut bool,
+) -> (Vec<OpenDomain>, HashMap<String, usize>) {
+    let sources = hq.sources();
+    let mut held_domain_counts: HashMap<String, usize> = HashMap::with_capacity(sources.len());
+    for source in &sources {
+        *held_domain_counts
+            .entry(source.database.clone())
+            .or_insert(0) += 1;
+    }
+    let mut domains = Vec::with_capacity(sources.len());
+    for source in sources {
+        let domain = source.database.clone();
+        let files = match shell.open_files_here(hq, &domain) {
+            Ok(files) => files.without_logs(),
+            Err(error) => {
+                tracing::debug!(%domain, %error, "companion: domain files did not open for neighbours");
+                *partial = true;
+                continue;
+            }
+        };
+        let labelled = match files.labelled_entries() {
+            Ok(labelled) => labelled,
+            Err(error) => {
+                tracing::debug!(%domain, %error, "companion: labelled entries unread for neighbours");
+                *partial = true;
+                continue;
+            }
+        };
+        let drives: Vec<String> = match files.person_drives() {
+            Ok(drives) => drives
+                .into_iter()
+                .map(|drive| drive.name)
+                .filter(|name| !is_reserved_drive(name))
+                .collect(),
+            Err(error) => {
+                tracing::debug!(%domain, %error, "companion: drives unread for neighbours");
+                *partial = true;
+                continue;
+            }
+        };
+        let mut held_mounts = Vec::new();
+        match files.held_drives() {
+            Ok(held) => {
+                for row in held {
+                    if is_reserved_drive(&row.drive)
+                        || !drives.iter().any(|drive| drive == &row.drive)
+                    {
+                        continue;
+                    }
+                    match files.folder_is_here(&row.drive) {
+                        Ok(true) => held_mounts.push((row.drive, row.folder)),
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::debug!(%domain, drive = %row.drive, %error, "companion: drive folder check failed");
+                            *partial = true;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%domain, %error, "companion: held drives unread for neighbours");
+                *partial = true;
+            }
+        }
+        domains.push(OpenDomain {
+            domain,
+            source,
+            files,
+            labelled,
+            drives,
+            held_mounts,
+        });
+    }
+    (domains, held_domain_counts)
+}
+
+fn active_resource_node(source: &Source, node_id: &str) -> GraphLookup<ActiveResourceNode> {
+    if node_id.is_empty() {
+        return GraphLookup::Absent;
+    }
+    let rows = match source.replica.query(
+        "SELECT id, kind, title, lifecycle, merged_into_id, properties \
+         FROM kg_nodes WHERE graph = ?1 AND id = ?2",
+        &[json!(&source.database), json!(node_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(error) => {
+            tracing::debug!(domain = %source.database, %error, "companion: kg_nodes query failed");
+            return GraphLookup::Error;
+        }
+    };
+    if rows.len() != 1 {
+        return GraphLookup::Absent;
+    }
+    let row = &rows[0];
+    let id = row_text(row, "id");
+    let kind = row_text(row, "kind");
+    let lifecycle = row_text(row, "lifecycle");
+    let merged_into = row_text(row, "merged_into_id");
+    if id != node_id || kind != "Resource" || lifecycle != "active" || !merged_into.is_empty() {
+        return GraphLookup::Absent;
+    }
+    GraphLookup::Found(ActiveResourceNode {
+        id,
+        title: row_text(row, "title"),
+        properties: row.get("properties").cloned(),
+    })
+}
+
+fn unique_resource_for_entry(source: &Source, entry_id: &str) -> GraphLookup<ActiveResourceNode> {
+    if entry_id.is_empty() {
+        return GraphLookup::Absent;
+    }
+    let forward = match source.replica.query(
+        "SELECT node_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND entry_id = ?2",
+        &[json!(&source.database), json!(entry_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(error) => {
+            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs forward query failed");
+            return GraphLookup::Error;
+        }
+    };
+    if forward.len() != 1 {
+        return GraphLookup::Absent;
+    }
+    let node_id = row_text(&forward[0], "node_id");
+    let node_kind = row_text(&forward[0], "node_kind");
+    if node_id.is_empty() || node_kind != "Resource" {
+        return GraphLookup::Absent;
+    }
+    let reverse = match source.replica.query(
+        "SELECT entry_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND node_id = ?2",
+        &[json!(&source.database), json!(&node_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(error) => {
+            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs reverse query failed");
+            return GraphLookup::Error;
+        }
+    };
+    if reverse.len() != 1
+        || row_text(&reverse[0], "entry_id") != entry_id
+        || row_text(&reverse[0], "node_kind") != "Resource"
+    {
+        return GraphLookup::Absent;
+    }
+    active_resource_node(source, &node_id)
+}
+
+fn unique_entry_for_resource_node(
+    source: &Source,
+    node_id: &str,
+) -> GraphLookup<(ActiveResourceNode, String)> {
+    let node = match active_resource_node(source, node_id) {
+        GraphLookup::Found(node) => node,
+        GraphLookup::Absent => return GraphLookup::Absent,
+        GraphLookup::Error => return GraphLookup::Error,
+    };
+    let by_node = match source.replica.query(
+        "SELECT entry_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND node_id = ?2",
+        &[json!(&source.database), json!(&node.id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(error) => {
+            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs by-node query failed");
+            return GraphLookup::Error;
+        }
+    };
+    if by_node.len() != 1 || row_text(&by_node[0], "node_kind") != "Resource" {
+        return GraphLookup::Absent;
+    }
+    let entry_id = row_text(&by_node[0], "entry_id");
+    if entry_id.is_empty() {
+        return GraphLookup::Absent;
+    }
+    let by_entry = match source.replica.query(
+        "SELECT node_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND entry_id = ?2",
+        &[json!(&source.database), json!(&entry_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(error) => {
+            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs by-entry query failed");
+            return GraphLookup::Error;
+        }
+    };
+    if by_entry.len() != 1
+        || row_text(&by_entry[0], "node_id") != node.id
+        || row_text(&by_entry[0], "node_kind") != "Resource"
+    {
+        return GraphLookup::Absent;
+    }
+    GraphLookup::Found((node, entry_id))
+}
+
+fn is_live_visible_file(domain: &OpenDomain, entry: &FileEntry) -> Result<bool, FilesError> {
+    if entry.domain != domain.domain
+        || entry.kind != EntryKind::File
+        || entry.lifecycle != EntryLifecycle::Live
+        || keeper_files_api::rules::is_reserved_drive_key(&entry.drive_key)
+        || domain.labelled.contains(&entry.id)
+    {
+        return Ok(false);
+    }
+    let mut visited = HashSet::new();
+    visited.insert(entry.id.clone());
+    let mut parent_id = entry.parent_id.clone();
+    for _ in 0..=keeper_files_api::MAX_DEPTH {
+        if !visited.insert(parent_id.clone()) {
+            return Ok(false);
+        }
+        let Some(parent) = domain.files.entry(&parent_id)? else {
+            return Ok(false);
+        };
+        if parent.domain != domain.domain
+            || parent.kind != EntryKind::Dir
+            || parent.lifecycle != EntryLifecycle::Live
+            || keeper_files_api::rules::is_reserved_drive_key(&parent.drive_key)
+            || parent.drive_key != entry.drive_key
+            || domain.labelled.contains(&parent.id)
+        {
+            return Ok(false);
+        }
+        if parent.is_root() {
+            let expected_key = keeper_files_api::ids::drive_key(&domain.domain, &parent.name);
+            return Ok(!is_reserved_drive(&parent.name)
+                && parent.drive_key == expected_key
+                && domain.drives.iter().any(|drive| drive == &parent.name));
+        }
+        parent_id = parent.parent_id;
+    }
+    Ok(false)
+}
+
+fn resolve_file_request(
+    server: &str,
+    domains: &[OpenDomain],
+    req: &NeighbourFileRequest,
+    partial: &mut bool,
+) -> Option<ResolvedNeighbourNode> {
+    let base_path = clean_base_path(&req.base)?;
+    let mut matched: Option<(&OpenDomain, &str, PathBuf)> = None;
+    for domain in domains {
+        for (drive_name, root_path) in &domain.held_mounts {
+            if let Ok(suffix) = base_path.strip_prefix(root_path) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some((domain, drive_name.as_str(), suffix.to_path_buf()));
+            }
+        }
+    }
+    let (domain, drive_name, suffix) = matched?;
+    let drive_rel_path = join_drive_relative(&suffix, &req.relative_path)?;
+    let entry = match domain.files.resolve_path(drive_name, &drive_rel_path) {
+        Ok(entry) => entry,
+        Err(FilesError::NotFound(_) | FilesError::NotAFolder(_) | FilesError::PathRefused(_)) => {
+            return None;
+        }
+        Err(error) => {
+            tracing::debug!(domain = %domain.domain, %error, "companion: resolve_path failed");
+            *partial = true;
+            return None;
+        }
+    };
+    match is_live_visible_file(domain, &entry) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            tracing::debug!(domain = %domain.domain, %error, "companion: file visibility check failed");
+            *partial = true;
+            return None;
+        }
+    }
+    let (exact_drive, exact_path) = match domain.files.path_of(&entry) {
+        Ok(exact) => exact,
+        Err(FilesError::Row(_)) => return None,
+        Err(error) => {
+            tracing::debug!(domain = %domain.domain, %error, "companion: path_of failed");
+            *partial = true;
+            return None;
+        }
+    };
+    if exact_drive != drive_name || exact_path != drive_rel_path {
+        return None;
+    }
+    let node = match unique_resource_for_entry(&domain.source, &entry.id) {
+        GraphLookup::Found(node) => node,
+        GraphLookup::Absent => return None,
+        GraphLookup::Error => {
+            *partial = true;
+            return None;
+        }
+    };
+    Some(ResolvedNeighbourNode {
+        server: server.to_owned(),
+        domain: domain.domain.clone(),
+        node_id: node.id,
+        title: node_title_or_name(&node.title, &entry.name),
+        kind: ResolvedNeighbourKind::Changed,
+    })
+}
+
+fn resolve_note_request(
+    server: &str,
+    domains: &[OpenDomain],
+    held_domain_counts: &HashMap<String, usize>,
+    req: &NeighbourNoteRequest,
+    partial: &mut bool,
+) -> Option<ResolvedNeighbourNode> {
+    if held_domain_counts.get(&req.domain).copied() != Some(1) {
+        return None;
+    }
+    let mut matching_domains = domains.iter().filter(|d| d.domain == req.domain);
+    let domain = matching_domains.next()?;
+    if matching_domains.next().is_some() {
+        return None;
+    }
+    match &req.target {
+        NeighbourNoteTarget::Node { node_id } => {
+            let (node, entry_id) = match unique_entry_for_resource_node(&domain.source, node_id) {
+                GraphLookup::Found(found) => found,
+                GraphLookup::Absent => return None,
+                GraphLookup::Error => {
+                    *partial = true;
+                    return None;
+                }
+            };
+            let entry = match domain.files.entry(&entry_id) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return None,
+                Err(error) => {
+                    tracing::debug!(domain = %domain.domain, %error, "companion: note entry lookup failed");
+                    *partial = true;
+                    return None;
+                }
+            };
+            if !is_markdown_name(&entry.name) {
+                return None;
+            }
+            match is_live_visible_file(domain, &entry) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    tracing::debug!(domain = %domain.domain, %error, "companion: note visibility check failed");
+                    *partial = true;
+                    return None;
+                }
+            }
+            Some(ResolvedNeighbourNode {
+                server: server.to_owned(),
+                domain: domain.domain.clone(),
+                node_id: node.id,
+                title: node_title_or_name(&node.title, &entry.name),
+                kind: note_kind(node.properties.as_ref()),
+            })
+        }
+        NeighbourNoteTarget::Path { path } => {
+            let clean_path = clean_relative_path(path, false)?;
+            let mut matched_entry: Option<FileEntry> = None;
+            for drive_name in &domain.drives {
+                if is_reserved_drive(drive_name) {
+                    continue;
+                }
+                let entry = match domain.files.resolve_path(drive_name, &clean_path) {
+                    Ok(entry) => entry,
+                    Err(
+                        FilesError::NotFound(_)
+                        | FilesError::NotAFolder(_)
+                        | FilesError::PathRefused(_),
+                    ) => continue,
+                    Err(error) => {
+                        tracing::debug!(domain = %domain.domain, %error, "companion: note resolve_path failed");
+                        *partial = true;
+                        return None;
+                    }
+                };
+                if entry.lifecycle != EntryLifecycle::Live {
+                    continue;
+                }
+                let (exact_drive, exact_path) = match domain.files.path_of(&entry) {
+                    Ok(exact) => exact,
+                    Err(FilesError::Row(_)) => continue,
+                    Err(error) => {
+                        tracing::debug!(domain = %domain.domain, %error, "companion: note path_of failed");
+                        *partial = true;
+                        return None;
+                    }
+                };
+                if exact_drive != *drive_name || exact_path != clean_path {
+                    continue;
+                }
+                if matched_entry.is_some() {
+                    return None;
+                }
+                matched_entry = Some(entry);
+            }
+            let entry = matched_entry?;
+            if !is_markdown_name(&entry.name) {
+                return None;
+            }
+            match is_live_visible_file(domain, &entry) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    tracing::debug!(domain = %domain.domain, %error, "companion: note visibility check failed");
+                    *partial = true;
+                    return None;
+                }
+            }
+            let node = match unique_resource_for_entry(&domain.source, &entry.id) {
+                GraphLookup::Found(node) => node,
+                GraphLookup::Absent => return None,
+                GraphLookup::Error => {
+                    *partial = true;
+                    return None;
+                }
+            };
+            Some(ResolvedNeighbourNode {
+                server: server.to_owned(),
+                domain: domain.domain.clone(),
+                node_id: node.id,
+                title: node_title_or_name(&node.title, &entry.name),
+                kind: note_kind(node.properties.as_ref()),
+            })
+        }
     }
 }
 

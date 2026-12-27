@@ -115,6 +115,7 @@ describe("resolveSavedNode (story 2.6)", () => {
     expect(matched).toEqual({
       kind: "node",
       link: "keeper://d/alpha/node/n-renamed",
+      server: "https://hq.example",
       domain: "alpha",
       nodeId: "n-renamed",
       title: "Completely different renamed title",
@@ -134,6 +135,7 @@ describe("resolveSavedNode (story 2.6)", () => {
     expect(resolveSavedNode(row, indexOf([part2, part1]))).toEqual({
       kind: "node",
       link: "keeper://d/alpha/node/n-part-1",
+      server: "https://hq.example",
       domain: "alpha",
       nodeId: "n-part-1",
       title: "Moved part 1",

@@ -153,6 +153,112 @@ pub trait Drives: Send + Sync {
     /// the project; the template lives where an implementation crate may not
     /// reach.
     fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile>;
+    /// Resolve one conversation's changed files and explicitly named notes or
+    /// people in memory against currently held, readable drives (Story 3.3).
+    /// Read-only: creates no nodes, writes no files, and returns positional
+    /// matches aligned 1-to-1 with `query.files` and `query.notes`.
+    fn resolve_neighbours(&self, query: &NeighbourDriveQuery) -> NeighbourDriveReply {
+        NeighbourDriveReply {
+            files: vec![None; query.files.len()],
+            notes: vec![None; query.notes.len()],
+            partial: false,
+        }
+    }
+    /// A cheap stamp of the server binding, currently held drive roots/mounts,
+    /// and held domains' replica revisions: a change invalidates cached
+    /// neighbour resolutions immediately.
+    fn neighbours_stamp(&self) -> String {
+        String::new()
+    }
+}
+
+/// One changed file to look up in held drives under its validated scope base.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct NeighbourFileRequest {
+    /// Absolute directory of the checkpoint scope (worktree root or project workspace root).
+    pub base: String,
+    /// Validated relative path inside `base` (forward slashes, plain segments only).
+    pub relative_path: String,
+}
+
+impl std::fmt::Debug for NeighbourFileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourFileRequest")
+            .field("base_len", &self.base.len())
+            .field("path_len", &self.relative_path.len())
+            .finish()
+    }
+}
+
+/// What a user-sent `keeper://d/…` resource link names inside one domain.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum NeighbourNoteTarget {
+    Node { node_id: String },
+    Path { path: String },
+}
+
+impl std::fmt::Debug for NeighbourNoteTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Node { node_id } => f.debug_struct("Node").field("node_id", node_id).finish(),
+            Self::Path { path } => f
+                .debug_struct("Path")
+                .field("path_len", &path.len())
+                .finish(),
+        }
+    }
+}
+
+/// One explicitly named note or person link to look up inside a uniquely held domain.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NeighbourNoteRequest {
+    pub domain: String,
+    pub target: NeighbourNoteTarget,
+}
+
+/// Batch read-only lookup for one conversation's changed files and named notes/people.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NeighbourDriveQuery {
+    pub files: Vec<NeighbourFileRequest>,
+    pub notes: Vec<NeighbourNoteRequest>,
+}
+
+/// Which kind of neighbour node a drive lookup resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResolvedNeighbourKind {
+    Changed,
+    Note,
+    Person,
+}
+
+/// One existing, readable graph node resolved from a held drive's replica.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedNeighbourNode {
+    pub server: String,
+    pub domain: String,
+    pub node_id: String,
+    pub title: String,
+    pub kind: ResolvedNeighbourKind,
+}
+
+impl std::fmt::Debug for ResolvedNeighbourNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedNeighbourNode")
+            .field("server", &self.server)
+            .field("domain", &self.domain)
+            .field("node_id", &self.node_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Positional results for [`NeighbourDriveQuery`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NeighbourDriveReply {
+    pub files: Vec<Option<ResolvedNeighbourNode>>,
+    pub notes: Vec<Option<ResolvedNeighbourNode>>,
+    /// `true` when drives were not bound yet or any held domain/drive could not be read.
+    pub partial: bool,
 }
 
 /// One entry of a new session, relative to the session's folder and flat.

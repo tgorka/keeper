@@ -23,6 +23,7 @@
 //! [`history`] the saved conversations'; the rest is the contract both stand
 //! on.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use keeper_companion_api::CompanionReason;
@@ -37,6 +38,7 @@ pub mod history;
 pub mod index;
 pub mod listing;
 pub mod machines;
+pub mod neighbours;
 pub mod notices;
 pub mod organize;
 pub mod run;
@@ -94,6 +96,9 @@ pub enum Fault {
     /// The conversation is on another machine, which keeper changes nothing on
     /// (`REFUSED`).
     OtherMachine,
+    /// A neighbour lookup missed cache during the cooldown window or while
+    /// another lookup is already in flight (`REFUSED`).
+    Busy,
     /// Local speech dictation failed or was refused (CV/AD-14, C2-REQ-21).
     Speech {
         kind: speech::SpeechRefusal,
@@ -120,6 +125,7 @@ impl Fault {
             Self::LinkRefused => keeper_companion_api::LINK_REFUSED,
             Self::LinkTooOld => keeper_companion_api::LINK_TOO_OLD,
             Self::OtherMachine => keeper_companion_api::OTHER_MACHINE,
+            Self::Busy => keeper_companion_api::NEIGHBOURS_BUSY,
             Self::Speech { kind, .. } => kind.as_str(),
             Self::Invalid { field, .. } => field,
         }
@@ -142,6 +148,8 @@ pub struct Companion {
     history: history::Slot,
     transcripts: transcript::Slot,
     workflows: workflows::Slot,
+    neighbours: neighbours::Slot,
+    connection_gen: AtomicU64,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -162,6 +170,8 @@ impl Companion {
             history: history::Slot::default(),
             transcripts: transcript::Slot::default(),
             workflows: workflows::Slot::default(),
+            neighbours: neighbours::Slot::default(),
+            connection_gen: AtomicU64::new(0),
         })
     }
 
@@ -220,6 +230,25 @@ impl Companion {
     #[must_use]
     pub fn workflows(&self) -> &workflows::Slot {
         &self.workflows
+    }
+
+    /// Cached neighbour resolutions, in-flight coalescing, and cooldown state.
+    #[must_use]
+    pub fn neighbours(&self) -> &neighbours::Slot {
+        &self.neighbours
+    }
+
+    /// Monotonic connection generation; bumped whenever the companion connects,
+    /// disconnects, stops, or switches server environment.
+    #[must_use]
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.connection_gen.load(Ordering::SeqCst)
+    }
+
+    /// Bump the connection generation and discard any in-memory neighbour state.
+    pub(crate) fn bump_connection_generation(&self) {
+        self.connection_gen.fetch_add(1, Ordering::SeqCst);
+        self.neighbours.clear();
     }
 
     /// History's memory across restarts. It reads this device's store on the

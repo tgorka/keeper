@@ -1,0 +1,1591 @@
+//! Story 3.3 (`CompanionServer::neighbour_facts`): one-shot opening-snapshot
+//! reads against the local scripted T3 socket, recorded empty fixture replays,
+//! and clearly synthetic positive, hostile and bounded-decoding tests.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use keeper_ports::companion::{
+    CompanionError, CompanionServer, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken,
+    NeighbourPull,
+};
+use serde_json::{json, Value};
+
+use super::fake::{at, body, fixture, ENVIRONMENT};
+use super::{connected, provider_timed};
+use crate::neighbours::{decode_projection, decode_snapshot};
+
+const THREAD_ID: &str = "00000000-0000-4000-8000-000000000011";
+const PROJECT_ID: &str = "00000000-0000-4000-8000-000000000001";
+const SCOPE_ID: &str = "checkpoint-scope:synthetic:root";
+const SCOPE_CWD: &str = "/synthetic/workspace/demo";
+
+fn synthetic_scope(id: &str, thread_id: &str, kind: &str, cwd: &str) -> Value {
+    json!({
+        "id": id,
+        "threadId": thread_id,
+        "runId": "run:1",
+        "kind": kind,
+        "cwd": cwd,
+        "createdAt": "2026-12-22T10:00:00.000Z"
+    })
+}
+
+fn synthetic_checkpoint(
+    id: &str,
+    thread_id: &str,
+    scope_id: &str,
+    run_id: &str,
+    status: &str,
+    files: &[&str],
+    captured_at: &str,
+) -> Value {
+    let entries: Vec<Value> = files
+        .iter()
+        .map(|path| json!({ "path": path, "kind": "modified", "additions": 3, "deletions": 1 }))
+        .collect();
+    json!({
+        "id": id,
+        "threadId": thread_id,
+        "scopeId": scope_id,
+        "runId": run_id,
+        "status": status,
+        "files": entries,
+        "capturedAt": captured_at
+    })
+}
+
+fn synthetic_checkpoint_item(
+    position: u64,
+    thread_id: &str,
+    checkpoint_id: &str,
+    scope_id: &str,
+    run_id: &str,
+    at_iso: &str,
+) -> Value {
+    json!({
+        "position": position,
+        "visibility": "local",
+        "sourceThreadId": thread_id,
+        "item": {
+            "id": format!("ti-cp-{position}"),
+            "threadId": thread_id,
+            "runId": run_id,
+            "type": "checkpoint",
+            "status": "completed",
+            "checkpointId": checkpoint_id,
+            "scopeId": scope_id,
+            "startedAt": at_iso,
+            "completedAt": at_iso,
+            "updatedAt": at_iso,
+            "files": []
+        }
+    })
+}
+
+fn synthetic_user_item(
+    position: u64,
+    thread_id: &str,
+    source: &str,
+    text: &str,
+    at_iso: &str,
+) -> Value {
+    json!({
+        "position": position,
+        "visibility": "local",
+        "sourceThreadId": thread_id,
+        "item": {
+            "id": format!("ti-msg-{position}"),
+            "threadId": thread_id,
+            "type": "user_message",
+            "status": "completed",
+            "createdBy": "user",
+            "creationSource": source,
+            "text": text,
+            "createdAt": at_iso,
+            "attachments": []
+        }
+    })
+}
+
+fn snapshot_frame(projection: Value) -> Value {
+    json!({
+        "kind": "snapshot",
+        "snapshotSequence": 11,
+        "projection": projection
+    })
+}
+
+// ---- Recorded empty fixture replays ----------------------------------------
+
+/// Replays the recorded T3 0.1.17 empty fixtures (`ws-launch-thread-retry.json`,
+/// `ws-subscribe-thread-whole-items.json` snapshot envelope keys, and
+/// `http-shell.json` thread shape): missing checkpoints and `command_execution`'s
+/// `outputOmitted` yield empty facts with `partial == false`.
+#[test]
+fn recorded_empty_fixtures_decode_cleanly_with_no_facts() {
+    let subscribe_shape = fixture("ws-subscribe-thread-whole-items");
+    assert_eq!(subscribe_shape["first"][0]["kind"], "snapshot");
+    assert_eq!(
+        subscribe_shape["first"][0]["keys"],
+        json!(["kind", "snapshotSequence", "projection"])
+    );
+
+    let launch = fixture("ws-launch-thread-retry");
+    let projection = launch[1]["frame"]["exit"]["value"]["projection"].clone();
+    assert_eq!(projection["thread"]["id"], THREAD_ID);
+    assert_eq!(projection["thread"]["projectId"], PROJECT_ID);
+
+    let frame = snapshot_frame(projection);
+    let facts = decode_snapshot(THREAD_ID, PROJECT_ID, &frame).expect("recorded projection");
+    assert_eq!(facts, NeighbourFacts::default());
+    assert!(!facts.partial);
+
+    // Recorded shell thread shape (null worktreePath, empty pullRequests).
+    let shell_thread = body("http-shell")["threads"][0].clone();
+    let shell_thread_id = shell_thread["id"].as_str().expect("thread id");
+    let shell_project_id = shell_thread["projectId"].as_str().expect("project id");
+    let shell_projection = json!({
+        "thread": shell_thread,
+        "visibleTurnItems": [],
+        "checkpoints": [],
+        "checkpointScopes": [],
+    });
+    let shell_facts = decode_projection(shell_thread_id, shell_project_id, &shell_projection)
+        .expect("recorded shell thread");
+    assert_eq!(shell_facts, NeighbourFacts::default());
+}
+
+/// Sends one matching `orchestration.subscribeThread` request, reads the
+/// recorded empty projection as the opening `kind == "snapshot"` chunk, and
+/// immediately closes the socket WITHOUT waiting for `synchronized` or calling
+/// HTTP transcript routes.
+#[tokio::test]
+async fn recorded_opening_snapshot_over_socket_closes_immediately_without_synchronized() {
+    let (scene, provider) = connected().await;
+    let projection =
+        fixture("ws-launch-thread-retry")[1]["frame"]["exit"]["value"]["projection"].clone();
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_ws = Arc::clone(&closed);
+
+    scene.server.on_ws(move |ws| {
+        let Some(frame) = ws.request() else { return };
+        if frame["tag"] != "orchestration.subscribeThread" {
+            return;
+        }
+        // Send ONLY the opening snapshot — never send `synchronized` or events.
+        ws.chunk(&frame["id"], json!([snapshot_frame(projection.clone())]));
+        ws.hold();
+        closed_ws.store(true, Ordering::SeqCst);
+    });
+
+    let facts = provider
+        .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+        .await
+        .expect("opening snapshot decoded");
+    assert_eq!(facts, NeighbourFacts::default());
+
+    let subs = scene.server.requested("orchestration.subscribeThread");
+    assert_eq!(subs.len(), 1);
+    assert_eq!(
+        subs[0]["payload"],
+        json!({
+            "threadId": THREAD_ID,
+            "requestCompletionMarker": true,
+        })
+    );
+    assert!(
+        scene
+            .server
+            .requests()
+            .iter()
+            .all(|req| !req.path().contains("/transcript")),
+        "neighbour_facts must never call HTTP transcript"
+    );
+
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("socket stayed open after opening snapshot was received");
+}
+
+// ---- Input validation & wire identity / error handling ---------------------
+
+/// Invalid or empty ids are refused BEFORE opening any HTTP or WebSocket
+/// connection.
+#[tokio::test]
+async fn invalid_inputs_are_rejected_before_any_socket_or_http_request() {
+    let (scene, provider) = connected().await;
+    let before = scene.server.requests().len();
+
+    let too_long_thread = "t".repeat(513);
+    for bad_thread in ["", ".", "..", "bad\nthread", too_long_thread.as_str()] {
+        assert_eq!(
+            provider
+                .neighbour_facts(ENVIRONMENT, bad_thread, PROJECT_ID)
+                .await,
+            Err(CompanionError::ThreadNotFound),
+            "bad thread {bad_thread:?}"
+        );
+    }
+
+    for bad_env in ["", "   ", "..", "env/slash", "env with spaces"] {
+        assert_eq!(
+            provider
+                .neighbour_facts(bad_env, THREAD_ID, PROJECT_ID)
+                .await,
+            Err(CompanionError::Protocol),
+            "bad env {bad_env:?}"
+        );
+    }
+
+    for bad_project in ["", "   ", ".", "..", "proj\x07bell"] {
+        assert_eq!(
+            provider
+                .neighbour_facts(ENVIRONMENT, THREAD_ID, bad_project)
+                .await,
+            Err(CompanionError::Protocol),
+            "bad project {bad_project:?}"
+        );
+    }
+
+    assert_eq!(scene.server.requests().len(), before);
+    assert!(scene
+        .server
+        .requested("orchestration.subscribeThread")
+        .is_empty());
+}
+
+/// Discovered environment mismatch aborts BEFORE sending
+/// `orchestration.subscribeThread` (zero subscriptions) and drops the socket.
+#[tokio::test]
+async fn discovered_environment_mismatch_aborts_before_subscribing() {
+    let (scene, provider) = connected().await;
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_ws = Arc::clone(&closed);
+
+    scene.server.on_ws(move |ws| {
+        ws.hold();
+        closed_ws.store(true, Ordering::SeqCst);
+    });
+
+    let err = provider
+        .neighbour_facts(
+            "99999999-0000-4000-8000-000000000099",
+            THREAD_ID,
+            PROJECT_ID,
+        )
+        .await
+        .expect_err("environment mismatch must fail");
+    assert_eq!(err, CompanionError::Protocol);
+    assert!(
+        scene
+            .server
+            .requested("orchestration.subscribeThread")
+            .is_empty(),
+        "must not subscribe when discovered environment does not match"
+    );
+
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("socket stayed open after environment mismatch");
+}
+
+/// Missing or mismatched `projection.thread.id` / `projection.thread.projectId`
+/// fails closed with `CompanionError::Protocol` (no fallback to caller id).
+#[tokio::test]
+async fn mismatched_or_missing_snapshot_thread_or_project_id_returns_protocol() {
+    let bad_threads = [
+        json!({ "id": "other-thread-id", "projectId": PROJECT_ID }),
+        json!({ "projectId": PROJECT_ID }),
+        json!({ "id": THREAD_ID, "projectId": "other-project-id" }),
+        json!({ "id": THREAD_ID }),
+        json!({ "id": "", "projectId": PROJECT_ID }),
+    ];
+
+    for thread_obj in bad_threads {
+        let (scene, provider) = connected().await;
+        let payload = thread_obj.clone();
+        scene.server.on_ws(move |ws| {
+            let Some(frame) = ws.request() else { return };
+            ws.chunk(
+                &frame["id"],
+                json!([snapshot_frame(json!({ "thread": payload }))]),
+            );
+            ws.hold();
+        });
+        assert_eq!(
+            provider
+                .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+                .await,
+            Err(CompanionError::Protocol),
+            "thread object {thread_obj}"
+        );
+    }
+}
+
+/// Maps `"not found"` Exit refusal to `ThreadNotFound`, other Exit refusals to
+/// `Refused`, `synchronized` without an opening snapshot to `Protocol`, ignores
+/// unrelated frames before the snapshot, and honours the request deadline.
+#[tokio::test]
+async fn exit_refusals_missing_snapshot_unrelated_frames_and_deadline() {
+    // 1. "not found" Exit -> ThreadNotFound.
+    let (scene, provider) = connected().await;
+    scene.server.on_ws(|ws| {
+        let Some(frame) = ws.request() else { return };
+        ws.send(&json!({
+            "_tag": "Exit",
+            "requestId": frame["id"],
+            "exit": {
+                "_tag": "Failure",
+                "cause": [{ "_tag": "Fail", "error": { "message": "Thread not found" } }]
+            }
+        }));
+    });
+    assert_eq!(
+        provider
+            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .await,
+        Err(CompanionError::ThreadNotFound)
+    );
+
+    // 2. Other Exit failure -> Refused.
+    let (scene, provider) = connected().await;
+    scene.server.on_ws(|ws| {
+        let Some(frame) = ws.request() else { return };
+        ws.send(&json!({
+            "_tag": "Exit",
+            "requestId": frame["id"],
+            "exit": {
+                "_tag": "Failure",
+                "cause": [{ "_tag": "Fail", "error": { "message": "Insufficient scope" } }]
+            }
+        }));
+    });
+    assert!(matches!(
+        provider
+            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .await,
+        Err(CompanionError::Refused(_))
+    ));
+
+    // 3. `synchronized` with no opening snapshot -> Protocol.
+    let (scene, provider) = connected().await;
+    scene.server.on_ws(|ws| {
+        let Some(frame) = ws.request() else { return };
+        ws.chunk(&frame["id"], json!([{ "kind": "synchronized" }]));
+        ws.hold();
+    });
+    assert_eq!(
+        provider
+            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .await,
+        Err(CompanionError::Protocol)
+    );
+
+    // 4. Unrelated Pong and foreign requestId Chunk are ignored before our snapshot.
+    let (scene, provider) = connected().await;
+    scene.server.on_ws(|ws| {
+        let Some(frame) = ws.request() else { return };
+        ws.send(&json!({ "_tag": "Pong" }));
+        ws.send(&json!({
+            "_tag": "Chunk",
+            "requestId": "other-request",
+            "values": [snapshot_frame(json!({
+                "thread": { "id": "wrong", "projectId": "wrong" }
+            }))]
+        }));
+        ws.chunk(
+            &frame["id"],
+            json!([snapshot_frame(json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID }
+            }))]),
+        );
+        ws.hold();
+    });
+    assert_eq!(
+        provider
+            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .await,
+        Ok(NeighbourFacts::default())
+    );
+
+    // 5. Silent peer hits deadline promptly.
+    let (scene, _) = connected().await;
+    scene.server.on_ws(|ws| {
+        if ws.request().is_none() {
+            return;
+        }
+        ws.hold();
+    });
+    let timed = provider_timed(&scene, |timing| {
+        timing.request = Duration::from_millis(300);
+    });
+    let started = Instant::now();
+    assert_eq!(
+        timed
+            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .await,
+        Err(CompanionError::Unreachable)
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+// ---- Synthetic positive test over local test socket ------------------------
+
+/// Synthetic positive snapshot over the local test socket: extracts worktree,
+/// ready checkpoints (including multiple runs sharing one `root_run` scope)
+/// newest-first, explicit PRs newest-first, and subject + parenthesised + bare
+/// `keeper://d/…` tokens newest-first without corrupting valid link characters.
+#[tokio::test]
+async fn synthetic_positive_snapshot_extracts_all_neighbour_facts_newest_first() {
+    let (scene, provider) = connected().await;
+    let projection = json!({
+        "thread": {
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "worktreePath": "/synthetic/worktrees/feature-a",
+            "pullRequests": [
+                {
+                    "host": "github.com",
+                    "repository": "acme/older",
+                    "number": 10,
+                    "url": "https://github.com/acme/older/pull/10",
+                    "source": "linked",
+                    "linkedAt": "2026-12-22T10:01:00.000Z"
+                },
+                {
+                    "host": "github.com",
+                    "repository": "acme/newest",
+                    "number": 42,
+                    "url": "https://github.com/acme/newest/pull/42",
+                    "source": "linked",
+                    "linkedAt": "2026-12-22T10:00:00.000Z",
+                    "snapshot": { "updatedAt": "2026-12-22T10:05:00.000Z" }
+                },
+                {
+                    "host": null,
+                    "repository": "acme/no-time",
+                    "number": 7,
+                    "url": "https://github.com/acme/no-time/pull/7",
+                    "source": "linked"
+                }
+            ]
+        },
+        "checkpointScopes": [
+            synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)
+        ],
+        "checkpoints": [
+            synthetic_checkpoint(
+                "cp-1",
+                THREAD_ID,
+                SCOPE_ID,
+                "run:1",
+                "ready",
+                &["src/old.rs"],
+                "2026-12-22T10:01:00.000Z",
+            ),
+            // Second run reuses the same root_run scope (scope.runId == "run:1"),
+            // and omits `capturedAt` to exercise item-timestamp fallback.
+            {
+                "id": "cp-2",
+                "threadId": THREAD_ID,
+                "scopeId": SCOPE_ID,
+                "runId": "run:2",
+                "status": "ready",
+                "files": [
+                    { "path": "src/new_a.rs", "kind": "modified" },
+                    { "path": "src/new_b.rs", "kind": "added" }
+                ]
+            }
+        ],
+        // Deliberately unsorted by `position` to verify sorting before reverse walk.
+        "visibleTurnItems": [
+            synthetic_checkpoint_item(5, THREAD_ID, "cp-2", SCOPE_ID, "run:2", "2026-12-22T10:04:00.000Z"),
+            synthetic_user_item(
+                1,
+                THREAD_ID,
+                "web",
+                "About \"Design Doc\" (keeper://d/work/node/01JNODE01):\n\nCompare keeper://d/work/path/docs/spec(1).md and keeper://d/work/path/notes/v1.2",
+                "2026-12-22T10:00:30.000Z",
+            ),
+            synthetic_checkpoint_item(2, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:01:00.000Z"),
+            synthetic_user_item(
+                4,
+                THREAD_ID,
+                "mobile",
+                "Check (keeper://d/work/node/01JNODE02), (keeper://d/work/node/01JNODE03). Also (keeper://d/work/path/dir/file(2).md):",
+                "2026-12-22T10:03:00.000Z",
+            )
+        ]
+    });
+
+    scene.server.on_ws(move |ws| {
+        let Some(frame) = ws.request() else { return };
+        ws.chunk(
+            &frame["id"],
+            json!([
+                snapshot_frame(projection.clone()),
+                { "kind": "synchronized" }
+            ]),
+        );
+        ws.hold();
+    });
+
+    let facts = provider
+        .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+        .await
+        .expect("synthetic positive snapshot");
+
+    assert_eq!(
+        facts.worktree_path.as_deref(),
+        Some("/synthetic/worktrees/feature-a")
+    );
+    assert!(!facts.partial);
+
+    assert_eq!(
+        facts.checkpoint_files,
+        vec![
+            NeighbourCheckpointFile {
+                scope_cwd: SCOPE_CWD.to_owned(),
+                path: "src/new_a.rs".to_owned(),
+                at_ms: at("2026-12-22T10:04:00.000Z"),
+            },
+            NeighbourCheckpointFile {
+                scope_cwd: SCOPE_CWD.to_owned(),
+                path: "src/new_b.rs".to_owned(),
+                at_ms: at("2026-12-22T10:04:00.000Z"),
+            },
+            NeighbourCheckpointFile {
+                scope_cwd: SCOPE_CWD.to_owned(),
+                path: "src/old.rs".to_owned(),
+                at_ms: at("2026-12-22T10:01:00.000Z"),
+            },
+        ]
+    );
+
+    assert_eq!(
+        facts.pulls,
+        vec![
+            NeighbourPull {
+                host: Some("github.com".to_owned()),
+                repository: "acme/newest".to_owned(),
+                number: 42,
+                url: "https://github.com/acme/newest/pull/42".to_owned(),
+                at_ms: at("2026-12-22T10:05:00.000Z"),
+            },
+            NeighbourPull {
+                host: Some("github.com".to_owned()),
+                repository: "acme/older".to_owned(),
+                number: 10,
+                url: "https://github.com/acme/older/pull/10".to_owned(),
+                at_ms: at("2026-12-22T10:01:00.000Z"),
+            },
+            NeighbourPull {
+                host: None,
+                repository: "acme/no-time".to_owned(),
+                number: 7,
+                url: "https://github.com/acme/no-time/pull/7".to_owned(),
+                at_ms: 0,
+            },
+        ]
+    );
+
+    assert_eq!(
+        facts.note_tokens,
+        vec![
+            // Position 4 (newer mobile message) first:
+            NeighbourNoteToken {
+                token: "keeper://d/work/node/01JNODE02".to_owned(),
+                at_ms: at("2026-12-22T10:03:00.000Z"),
+            },
+            NeighbourNoteToken {
+                token: "keeper://d/work/node/01JNODE03".to_owned(),
+                at_ms: at("2026-12-22T10:03:00.000Z"),
+            },
+            NeighbourNoteToken {
+                token: "keeper://d/work/path/dir/file(2).md".to_owned(),
+                at_ms: at("2026-12-22T10:03:00.000Z"),
+            },
+            // Position 1 (older web message) next:
+            NeighbourNoteToken {
+                token: "keeper://d/work/node/01JNODE01".to_owned(),
+                at_ms: at("2026-12-22T10:00:30.000Z"),
+            },
+            NeighbourNoteToken {
+                token: "keeper://d/work/path/docs/spec(1).md".to_owned(),
+                at_ms: at("2026-12-22T10:00:30.000Z"),
+            },
+            NeighbourNoteToken {
+                token: "keeper://d/work/path/notes/v1.2".to_owned(),
+                at_ms: at("2026-12-22T10:00:30.000Z"),
+            },
+        ]
+    );
+}
+
+// ---- Hostile checkpoint filtering & omission flags -------------------------
+
+/// Rejects `file_change` tools, diffs, `missing`/`error`/`stale` checkpoints,
+/// `conversationOnly: true`, mismatched scopeId/runId/threadId, non-`root_run`
+/// scopes, running checkpoint items, and inherited items.
+#[test]
+fn hostile_checkpoints_and_tool_diffs_are_filtered_out() {
+    let other_thread = "00000000-0000-4000-8000-000000000099";
+    let projection = json!({
+        "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+        "checkpointScopes": [
+            synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD),
+            synthetic_scope("scope-nested", THREAD_ID, "subagent", SCOPE_CWD),
+            synthetic_scope("scope-foreign-thread", other_thread, "root_run", SCOPE_CWD),
+            synthetic_scope("scope-empty-cwd", THREAD_ID, "root_run", "   ")
+        ],
+        "checkpoints": [
+            synthetic_checkpoint("cp-ok", THREAD_ID, SCOPE_ID, "run:ok", "ready", &["src/good.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-missing", THREAD_ID, SCOPE_ID, "run:m", "missing", &["src/missing.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-error", THREAD_ID, SCOPE_ID, "run:e", "error", &["src/error.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-stale", THREAD_ID, SCOPE_ID, "run:s", "stale", &["src/stale.rs"], "2026-12-22T10:00:00.000Z"),
+            {
+                "id": "cp-conv-only",
+                "threadId": THREAD_ID,
+                "scopeId": SCOPE_ID,
+                "runId": "run:c",
+                "status": "ready",
+                "conversationOnly": true,
+                "files": [{ "path": "src/conv.rs" }]
+            },
+            synthetic_checkpoint("cp-wrong-run", THREAD_ID, SCOPE_ID, "run:other", "ready", &["src/wrong_run.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-wrong-scope", THREAD_ID, "other-scope", "run:ws", "ready", &["src/wrong_scope.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-wrong-thread", other_thread, SCOPE_ID, "run:wt", "ready", &["src/wrong_thread.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-nested", THREAD_ID, "scope-nested", "run:n", "ready", &["src/nested.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-foreign-scope", THREAD_ID, "scope-foreign-thread", "run:fs", "ready", &["src/foreign_scope.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-empty-cwd", THREAD_ID, "scope-empty-cwd", "run:ec", "ready", &["src/empty_cwd.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-inherited", THREAD_ID, SCOPE_ID, "run:inh", "ready", &["src/inherited.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-running", THREAD_ID, SCOPE_ID, "run:run", "ready", &["src/running.rs"], "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint("cp-unreferenced", THREAD_ID, SCOPE_ID, "run:unref", "ready", &["src/unref.rs"], "2026-12-22T10:00:00.000Z")
+        ],
+        "visibleTurnItems": [
+            // `file_change` tool item must be ignored completely.
+            {
+                "position": 0,
+                "visibility": "local",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-fc",
+                    "threadId": THREAD_ID,
+                    "type": "file_change",
+                    "status": "completed",
+                    "fileName": "src/from_tool.rs",
+                    "changes": [{ "operation": "edit", "path": "src/from_tool_change.rs" }],
+                    "diff": "--- a/src/from_diff.rs\n+++ b/src/from_diff.rs"
+                }
+            },
+            synthetic_checkpoint_item(1, THREAD_ID, "cp-ok", SCOPE_ID, "run:ok", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(2, THREAD_ID, "cp-missing", SCOPE_ID, "run:m", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(3, THREAD_ID, "cp-error", SCOPE_ID, "run:e", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(4, THREAD_ID, "cp-stale", SCOPE_ID, "run:s", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(5, THREAD_ID, "cp-conv-only", SCOPE_ID, "run:c", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(6, THREAD_ID, "cp-wrong-run", SCOPE_ID, "run:expected", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(7, THREAD_ID, "cp-wrong-scope", SCOPE_ID, "run:ws", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(8, THREAD_ID, "cp-wrong-thread", SCOPE_ID, "run:wt", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(9, THREAD_ID, "cp-nested", "scope-nested", "run:n", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(10, THREAD_ID, "cp-foreign-scope", "scope-foreign-thread", "run:fs", "2026-12-22T10:00:00.000Z"),
+            synthetic_checkpoint_item(11, THREAD_ID, "cp-empty-cwd", "scope-empty-cwd", "run:ec", "2026-12-22T10:00:00.000Z"),
+            // Inherited visibility or foreign sourceThreadId or foreign item.threadId.
+            {
+                "position": 12,
+                "visibility": "inherited",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-inh-1",
+                    "threadId": THREAD_ID,
+                    "runId": "run:inh",
+                    "type": "checkpoint",
+                    "status": "completed",
+                    "checkpointId": "cp-inherited",
+                    "scopeId": SCOPE_ID
+                }
+            },
+            {
+                "position": 13,
+                "visibility": "local",
+                "sourceThreadId": other_thread,
+                "item": {
+                    "id": "ti-inh-2",
+                    "threadId": THREAD_ID,
+                    "runId": "run:inh",
+                    "type": "checkpoint",
+                    "status": "completed",
+                    "checkpointId": "cp-inherited",
+                    "scopeId": SCOPE_ID
+                }
+            },
+            {
+                "position": 14,
+                "visibility": "local",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-inh-3",
+                    "threadId": other_thread,
+                    "runId": "run:inh",
+                    "type": "checkpoint",
+                    "status": "completed",
+                    "checkpointId": "cp-inherited",
+                    "scopeId": SCOPE_ID
+                }
+            },
+            // Non-completed checkpoint item.
+            {
+                "position": 15,
+                "visibility": "local",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-running",
+                    "threadId": THREAD_ID,
+                    "runId": "run:run",
+                    "type": "checkpoint",
+                    "status": "running",
+                    "checkpointId": "cp-running",
+                    "scopeId": SCOPE_ID
+                }
+            }
+        ]
+    });
+
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect("decoded");
+    assert_eq!(facts.checkpoint_files.len(), 1);
+    assert_eq!(facts.checkpoint_files[0].path, "src/good.rs");
+    assert!(!facts.partial);
+}
+
+/// `filesOmitted: true` and `filesTotal` (integer or `{ count: 99 }`) exceeding
+/// `checkpoint.files.len()` mark `partial = true`; exact match stays `false`.
+#[test]
+fn checkpoint_files_omitted_and_files_total_mark_partial() {
+    let base = |item_extra: Value, cp_extra: Value| {
+        let mut item = synthetic_checkpoint_item(
+            1,
+            THREAD_ID,
+            "cp-1",
+            SCOPE_ID,
+            "run:1",
+            "2026-12-22T10:00:00.000Z",
+        );
+        if let Some(obj) = item_extra.as_object() {
+            for (k, v) in obj {
+                item["item"][k] = v.clone();
+            }
+        }
+        let mut cp = synthetic_checkpoint(
+            "cp-1",
+            THREAD_ID,
+            SCOPE_ID,
+            "run:1",
+            "ready",
+            &["src/a.rs"],
+            "2026-12-22T10:00:00.000Z",
+        );
+        if let Some(obj) = cp_extra.as_object() {
+            for (k, v) in obj {
+                cp[k] = v.clone();
+            }
+        }
+        json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [cp],
+            "visibleTurnItems": [item]
+        })
+    };
+
+    // Exact match: not partial.
+    let exact = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &base(json!({}), json!({ "filesTotal": { "count": 1 } })),
+    )
+    .expect("exact");
+    assert_eq!(exact.checkpoint_files.len(), 1);
+    assert!(!exact.partial);
+
+    // `item.filesOmitted == true` -> partial.
+    let omitted = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &base(json!({ "filesOmitted": true }), json!({})),
+    )
+    .expect("omitted");
+    assert_eq!(omitted.checkpoint_files.len(), 1);
+    assert!(omitted.partial);
+
+    // `checkpoint.filesTotal: { count: 99 }` -> partial.
+    let total_obj = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &base(json!({}), json!({ "filesTotal": { "count": 99 } })),
+    )
+    .expect("total obj");
+    assert_eq!(total_obj.checkpoint_files.len(), 1);
+    assert!(total_obj.partial);
+
+    // `checkpoint.filesTotal: 5` -> partial.
+    let total_int = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &base(json!({}), json!({ "filesTotal": 5 })),
+    )
+    .expect("total int");
+    assert!(total_int.partial);
+
+    // `item.filesTotal: { count: 3 }` -> partial.
+    let item_total = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &base(json!({ "filesTotal": { "count": 3 } }), json!({})),
+    )
+    .expect("item total");
+    assert!(item_total.partial);
+}
+
+// ---- Hostile PR filtering & legacy linkedPullRequest fallback --------------
+
+/// Excludes `stack-dismissed`, ignores `branchPullRequest`, and falls back to
+/// same-project `linkedPullRequest` ONLY when `pullRequests` is absent or null.
+#[test]
+fn pulls_filter_stack_dismissed_branch_pr_and_gate_linked_pull_request_fallback() {
+    // 1. Explicit `pullRequests` excludes `stack-dismissed`, ignores `linkedPullRequest` & `branchPullRequest`.
+    let explicit = json!({
+        "thread": {
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "pullRequests": [
+                {
+                    "host": "github.com",
+                    "repository": "acme/repo",
+                    "number": 12,
+                    "url": "https://github.com/acme/repo/pull/12",
+                    "source": "stack-dismissed",
+                    "linkedAt": "2026-12-22T10:05:00.000Z"
+                },
+                {
+                    "host": "github.com",
+                    "repository": "acme/repo",
+                    "number": 11,
+                    "url": "https://github.com/acme/repo/pull/11",
+                    "source": "linked",
+                    "linkedAt": "2026-12-22T10:02:00.000Z"
+                },
+                // Malformed (zero number) skipped.
+                {
+                    "host": "github.com",
+                    "repository": "acme/repo",
+                    "number": 0,
+                    "url": "https://github.com/acme/repo/pull/0"
+                }
+            ],
+            "linkedPullRequest": {
+                "projectId": PROJECT_ID,
+                "repository": "acme/legacy",
+                "number": 99,
+                "url": "https://github.com/acme/legacy/pull/99"
+            },
+            "branchPullRequest": {
+                "projectId": PROJECT_ID,
+                "repository": "acme/branch",
+                "number": 77,
+                "url": "https://github.com/acme/branch/pull/77"
+            }
+        }
+    });
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &explicit).expect("explicit");
+    assert_eq!(facts.pulls.len(), 1);
+    assert_eq!(facts.pulls[0].number, 11);
+    assert!(!facts.partial);
+
+    // 2. Empty `pullRequests: []` MUST NOT fall back to `linkedPullRequest`.
+    let empty_list = json!({
+        "thread": {
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "pullRequests": [],
+            "linkedPullRequest": {
+                "projectId": PROJECT_ID,
+                "repository": "acme/legacy",
+                "number": 99,
+                "url": "https://github.com/acme/legacy/pull/99"
+            }
+        }
+    });
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &empty_list).expect("empty list");
+    assert!(facts.pulls.is_empty());
+    assert!(!facts.partial);
+
+    // 3. Absent or null `pullRequests` falls back to same-project `linkedPullRequest`.
+    for absent_case in [
+        json!({
+            "thread": {
+                "id": THREAD_ID,
+                "projectId": PROJECT_ID,
+                "linkedPullRequest": {
+                    "projectId": PROJECT_ID,
+                    "repository": "acme/legacy",
+                    "number": 99,
+                    "url": "https://github.com/acme/legacy/pull/99"
+                },
+                "branchPullRequest": {
+                    "projectId": PROJECT_ID,
+                    "repository": "acme/branch",
+                    "number": 77,
+                    "url": "https://github.com/acme/branch/pull/77"
+                }
+            }
+        }),
+        json!({
+            "thread": {
+                "id": THREAD_ID,
+                "projectId": PROJECT_ID,
+                "pullRequests": null,
+                "linkedPullRequest": {
+                    "projectId": PROJECT_ID,
+                    "repository": "acme/legacy",
+                    "number": 99,
+                    "url": "https://github.com/acme/legacy/pull/99"
+                }
+            }
+        }),
+    ] {
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &absent_case).expect("legacy");
+        assert_eq!(facts.pulls.len(), 1);
+        assert_eq!(facts.pulls[0].repository, "acme/legacy");
+        assert_eq!(facts.pulls[0].number, 99);
+        assert_eq!(facts.pulls[0].host, None);
+        assert!(!facts.partial);
+    }
+
+    // 4. `linkedPullRequest` for another project is ignored.
+    let wrong_project = json!({
+        "thread": {
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "linkedPullRequest": {
+                "projectId": "other-project",
+                "repository": "acme/legacy",
+                "number": 99,
+                "url": "https://github.com/acme/legacy/pull/99"
+            }
+        }
+    });
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &wrong_project).expect("wrong project");
+    assert!(facts.pulls.is_empty());
+
+    // 5. `branchPullRequest` alone is always ignored.
+    let branch_only = json!({
+        "thread": {
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "branchPullRequest": {
+                "projectId": PROJECT_ID,
+                "repository": "acme/branch",
+                "number": 77,
+                "url": "https://github.com/acme/branch/pull/77"
+            }
+        }
+    });
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &branch_only).expect("branch only");
+    assert!(facts.pulls.is_empty());
+}
+
+// ---- Hostile user-message & note-token filtering ---------------------------
+
+/// Scans ONLY completed local `web`/`mobile` user messages without disallowed
+/// provenance; ignores assistant messages, tools, attachments, inherited items,
+/// non-`keeper://d/` links, and marks `partial = true` on `textOmitted`.
+#[test]
+fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() {
+    let other_thread = "00000000-0000-4000-8000-000000000099";
+    let with_extra = |position: u64, key: &str, value: Value, token: &str| {
+        let mut entry = synthetic_user_item(
+            position,
+            THREAD_ID,
+            "web",
+            token,
+            "2026-12-22T10:00:00.000Z",
+        );
+        entry["item"][key] = value;
+        entry
+    };
+
+    let mut allowed = synthetic_user_item(
+        20,
+        THREAD_ID,
+        "web",
+        "keeper://d/work/node/01JALLOWED keeper://view/river keeper://notes/1 prefix(keeper://d/work/node/embedded) (keeper://d/work/node/unclosed",
+        "2026-12-22T10:02:00.000Z",
+    );
+    allowed["item"]["senderThreadId"] = Value::Null;
+    allowed["item"]["linkedSender"] = Value::Null;
+    allowed["item"]["scheduledTaskId"] = Value::Null;
+    allowed["item"]["idleCompaction"] = json!(false);
+    allowed["item"]["workflowScript"] = Value::Null;
+    allowed["item"]["attachments"] = json!([{ "name": "keeper://d/work/node/from-attachment" }]);
+
+    let projection = json!({
+        "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+        "visibleTurnItems": [
+            // Assistant message ignored.
+            {
+                "position": 1,
+                "visibility": "local",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-a",
+                    "threadId": THREAD_ID,
+                    "type": "assistant_message",
+                    "status": "completed",
+                    "text": "keeper://d/work/node/assistant"
+                }
+            },
+            // Tool output ignored.
+            {
+                "position": 2,
+                "visibility": "local",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-t",
+                    "threadId": THREAD_ID,
+                    "type": "command_execution",
+                    "status": "completed",
+                    "output": "keeper://d/work/node/tool"
+                }
+            },
+            // Inherited visibility / foreign sourceThreadId / foreign item.threadId.
+            {
+                "position": 3,
+                "visibility": "inherited",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-inh1",
+                    "threadId": THREAD_ID,
+                    "type": "user_message",
+                    "status": "completed",
+                    "createdBy": "user",
+                    "creationSource": "web",
+                    "text": "keeper://d/work/node/inh1"
+                }
+            },
+            {
+                "position": 4,
+                "visibility": "local",
+                "sourceThreadId": other_thread,
+                "item": {
+                    "id": "ti-inh2",
+                    "threadId": THREAD_ID,
+                    "type": "user_message",
+                    "status": "completed",
+                    "createdBy": "user",
+                    "creationSource": "web",
+                    "text": "keeper://d/work/node/inh2"
+                }
+            },
+            {
+                "position": 5,
+                "visibility": "local",
+                "sourceThreadId": THREAD_ID,
+                "item": {
+                    "id": "ti-inh3",
+                    "threadId": other_thread,
+                    "type": "user_message",
+                    "status": "completed",
+                    "createdBy": "user",
+                    "creationSource": "web",
+                    "text": "keeper://d/work/node/inh3"
+                }
+            },
+            // Non-completed, non-user, or non-web/mobile creationSource.
+            with_extra(6, "status", json!("running"), "keeper://d/work/node/running"),
+            with_extra(7, "createdBy", json!("agent"), "keeper://d/work/node/agent"),
+            with_extra(8, "creationSource", json!("provider"), "keeper://d/work/node/provider"),
+            // Disallowed provenance markers.
+            with_extra(9, "senderThreadId", json!("other-thread"), "keeper://d/work/node/sender"),
+            with_extra(10, "linkedSender", json!({ "environmentId": "env-2" }), "keeper://d/work/node/linked"),
+            with_extra(11, "scheduledTaskId", json!("sched-1"), "keeper://d/work/node/sched"),
+            with_extra(12, "idleCompaction", json!(true), "keeper://d/work/node/compact"),
+            with_extra(13, "workflowScript", json!("wf-1"), "keeper://d/work/node/wf"),
+            allowed
+        ]
+    });
+
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect("filtered");
+    assert_eq!(facts.note_tokens.len(), 1);
+    assert_eq!(
+        facts.note_tokens[0].token,
+        "keeper://d/work/node/01JALLOWED"
+    );
+    assert!(!facts.partial);
+
+    // `textOmitted: true` on an eligible user message marks partial and skips it.
+    let omitted_proj = json!({
+        "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+        "visibleTurnItems": [
+            with_extra(1, "textOmitted", json!(true), "keeper://d/work/node/should-skip")
+        ]
+    });
+    let omitted = decode_projection(THREAD_ID, PROJECT_ID, &omitted_proj).expect("omitted");
+    assert!(omitted.note_tokens.is_empty());
+    assert!(omitted.partial);
+}
+
+// ---- Bounds, truncation flags & oversize limits ----------------------------
+
+/// Projection truncation flags (`historyTruncated`, `hasMore`, `omitted`) each
+/// mark `partial = true`.
+#[test]
+fn projection_truncation_flags_mark_partial() {
+    for flag in ["historyTruncated", "hasMore", "omitted"] {
+        let projection = json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            flag: true
+        });
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect(flag);
+        assert!(facts.partial, "{flag} must mark partial");
+    }
+}
+
+/// Only the last 512 `visibleTurnItems` (by `position`) are inspected; > 512
+/// marks `partial = true` and drops the oldest items, while == 512 stays exact.
+#[test]
+fn visible_turn_items_cap_512_keeps_newest_and_marks_partial() {
+    // Exactly 512 items: not partial.
+    let exact_items: Vec<Value> = (0..512u64)
+        .map(|pos| {
+            synthetic_user_item(
+                pos,
+                THREAD_ID,
+                "web",
+                if pos == 0 {
+                    "keeper://d/work/node/pos0"
+                } else {
+                    "plain text"
+                },
+                "2026-12-22T10:00:00.000Z",
+            )
+        })
+        .collect();
+    let exact = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": exact_items
+        }),
+    )
+    .expect("512 exact");
+    assert!(!exact.partial);
+    assert_eq!(exact.note_tokens.len(), 1);
+    assert_eq!(exact.note_tokens[0].token, "keeper://d/work/node/pos0");
+
+    // 520 items (reversed array order so sorting by `position` is exercised):
+    // pos 0 is dropped, pos 519 is kept, and partial == true.
+    let mut over_items: Vec<Value> = (0..520u64)
+        .map(|pos| {
+            let text = match pos {
+                0 => "keeper://d/work/node/oldest-dropped",
+                519 => "keeper://d/work/node/newest-kept",
+                _ => "plain text",
+            };
+            synthetic_user_item(pos, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")
+        })
+        .collect();
+    over_items.reverse();
+    let over = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": over_items
+        }),
+    )
+    .expect("520 over");
+    assert!(over.partial);
+    assert_eq!(over.note_tokens.len(), 1);
+    assert_eq!(
+        over.note_tokens[0].token,
+        "keeper://d/work/node/newest-kept"
+    );
+}
+
+/// Caps `checkpoints` at 128, `checkpointScopes` at 128, and returned
+/// `checkpoint_files` at 128, marking `partial = true` on every cut.
+#[test]
+fn checkpoint_tables_and_file_candidates_caps_128_mark_partial() {
+    // 1. 130 checkpoints -> last 128 indexed (cp-0 dropped, cp-129 kept), partial == true.
+    let checkpoints: Vec<Value> = (0..130usize)
+        .map(|i| {
+            let path = format!("src/f{i}.rs");
+            synthetic_checkpoint(
+                &format!("cp-{i}"),
+                THREAD_ID,
+                SCOPE_ID,
+                &format!("run:{i}"),
+                "ready",
+                &[path.as_str()],
+                "2026-12-22T10:00:00.000Z",
+            )
+        })
+        .collect();
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": checkpoints,
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-0", SCOPE_ID, "run:0", "2026-12-22T10:00:00.000Z"),
+                synthetic_checkpoint_item(1, THREAD_ID, "cp-129", SCOPE_ID, "run:129", "2026-12-22T10:01:00.000Z")
+            ]
+        }),
+    )
+    .expect("130 checkpoints");
+    assert!(facts.partial);
+    assert_eq!(facts.checkpoint_files.len(), 1);
+    assert_eq!(facts.checkpoint_files[0].path, "src/f129.rs");
+
+    // 2. 130 checkpointScopes -> last 128 indexed (scope-0 dropped, scope-129 kept), partial == true.
+    let scopes: Vec<Value> = (0..130usize)
+        .map(|i| synthetic_scope(&format!("scope-{i}"), THREAD_ID, "root_run", SCOPE_CWD))
+        .collect();
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": scopes,
+            "checkpoints": [
+                synthetic_checkpoint("cp-a", THREAD_ID, "scope-0", "run:0", "ready", &["src/dropped.rs"], "2026-12-22T10:00:00.000Z"),
+                synthetic_checkpoint("cp-b", THREAD_ID, "scope-129", "run:1", "ready", &["src/kept.rs"], "2026-12-22T10:01:00.000Z")
+            ],
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-a", "scope-0", "run:0", "2026-12-22T10:00:00.000Z"),
+                synthetic_checkpoint_item(1, THREAD_ID, "cp-b", "scope-129", "run:1", "2026-12-22T10:01:00.000Z")
+            ]
+        }),
+    )
+    .expect("130 scopes");
+    assert!(facts.partial);
+    assert_eq!(facts.checkpoint_files.len(), 1);
+    assert_eq!(facts.checkpoint_files[0].path, "src/kept.rs");
+
+    // 3. 135 files in ready checkpoints -> capped at 128 newest, partial == true.
+    let file_names: Vec<String> = (0..135usize).map(|i| format!("src/file_{i}.rs")).collect();
+    let file_refs: Vec<&str> = file_names.iter().map(String::as_str).collect();
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [
+                synthetic_checkpoint("cp-big", THREAD_ID, SCOPE_ID, "run:1", "ready", &file_refs, "2026-12-22T10:00:00.000Z")
+            ],
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(1, THREAD_ID, "cp-big", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("135 files");
+    assert!(facts.partial);
+    assert_eq!(facts.checkpoint_files.len(), 128);
+    assert_eq!(facts.checkpoint_files[0].path, "src/file_0.rs");
+    assert_eq!(facts.checkpoint_files[127].path, "src/file_127.rs");
+}
+
+/// Caps PR records at 32, retaining the 32 newest sorted newest-first and
+/// marking `partial = true`.
+#[test]
+fn pulls_cap_32_keeps_newest_and_marks_partial() {
+    let prs: Vec<Value> = (1..=40u64)
+        .map(|n| {
+            json!({
+                "host": "github.com",
+                "repository": "acme/repo",
+                "number": n,
+                "url": format!("https://github.com/acme/repo/pull/{n}"),
+                "source": "linked",
+                "linkedAt": format!("2026-12-22T10:{n:02}:00.000Z")
+            })
+        })
+        .collect();
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": {
+                "id": THREAD_ID,
+                "projectId": PROJECT_ID,
+                "pullRequests": prs
+            }
+        }),
+    )
+    .expect("40 pulls");
+    assert!(facts.partial);
+    assert_eq!(facts.pulls.len(), 32);
+    assert_eq!(facts.pulls[0].number, 40);
+    assert_eq!(facts.pulls[31].number, 9);
+}
+
+/// Enforces the 32 note-token cap, the 16 KiB per-message skip, and the 128 KiB
+/// cumulative user-message budget, marking `partial = true` on each limit.
+#[test]
+fn note_tokens_cap_32_and_user_message_16k_and_128k_budgets_mark_partial() {
+    // 1. 35 tokens -> keeps 32 newest and marks partial.
+    let items: Vec<Value> = (0..35u64)
+        .map(|i| {
+            synthetic_user_item(
+                i,
+                THREAD_ID,
+                "web",
+                &format!("keeper://d/work/node/n{i}"),
+                "2026-12-22T10:00:00.000Z",
+            )
+        })
+        .collect();
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": items
+        }),
+    )
+    .expect("35 tokens");
+    assert!(facts.partial);
+    assert_eq!(facts.note_tokens.len(), 32);
+    assert_eq!(facts.note_tokens[0].token, "keeper://d/work/node/n34");
+    assert_eq!(facts.note_tokens[31].token, "keeper://d/work/node/n3");
+
+    // 2. Single message > 16 KiB is skipped whole (marks partial), while older valid message still scans.
+    let big_msg = format!("{} keeper://d/work/node/from-big", "x".repeat(16 * 1024));
+    assert!(big_msg.len() > 16 * 1024);
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(0, THREAD_ID, "web", "keeper://d/work/node/older-ok", "2026-12-22T10:00:00.000Z"),
+                synthetic_user_item(1, THREAD_ID, "web", &big_msg, "2026-12-22T10:01:00.000Z")
+            ]
+        }),
+    )
+    .expect("16k skip");
+    assert!(facts.partial);
+    assert_eq!(facts.note_tokens.len(), 1);
+    assert_eq!(facts.note_tokens[0].token, "keeper://d/work/node/older-ok");
+
+    // 3. 9 messages of exactly 16 KiB each (144 KiB total): newest 8 (128 KiB) scan,
+    //    oldest (pos 0) stops at budget and marks partial.
+    let mut padded_items = Vec::new();
+    for pos in 0..9u64 {
+        let tok = format!("keeper://d/work/node/m{pos} ");
+        let msg = format!("{tok}{}", "a".repeat(16 * 1024 - tok.len()));
+        assert_eq!(msg.len(), 16 * 1024);
+        padded_items.push(synthetic_user_item(
+            pos,
+            THREAD_ID,
+            "web",
+            &msg,
+            "2026-12-22T10:00:00.000Z",
+        ));
+    }
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": padded_items
+        }),
+    )
+    .expect("128k budget");
+    assert!(facts.partial);
+    assert_eq!(facts.note_tokens.len(), 8);
+    assert_eq!(facts.note_tokens[0].token, "keeper://d/work/node/m8");
+    assert_eq!(facts.note_tokens[7].token, "keeper://d/work/node/m1");
+}
+
+/// Oversized values (> 1,024 UTF-8 bytes or > 64 `/`-separated segments) for
+/// `worktreePath`, `scope.cwd`, checkpoint file paths, PR fields, and note
+/// tokens are skipped whole and mark `partial = true`.
+#[test]
+fn oversized_values_and_segment_depths_are_skipped_whole_and_mark_partial() {
+    let over_bytes = format!("/{}", "a".repeat(1024));
+    assert_eq!(over_bytes.len(), 1025);
+    let over_segments = vec!["d"; 65].join("/");
+    let ok_segments = vec!["d"; 64].join("/");
+    let over_wt_segments = format!("/{over_segments}");
+
+    // 1. Oversized worktreePath (> 1024 bytes) and (> 64 segments).
+    for bad_wt in [over_bytes.as_str(), over_wt_segments.as_str()] {
+        let facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": {
+                    "id": THREAD_ID,
+                    "projectId": PROJECT_ID,
+                    "worktreePath": bad_wt
+                }
+            }),
+        )
+        .expect("bad worktree");
+        assert_eq!(facts.worktree_path, None);
+        assert!(facts.partial);
+    }
+
+    // 2. Oversized scope.cwd (> 1024 bytes) skips its checkpoint and marks partial.
+    let bad_cwd = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", &over_bytes)],
+            "checkpoints": [
+                synthetic_checkpoint("cp-1", THREAD_ID, SCOPE_ID, "run:1", "ready", &["src/a.rs"], "2026-12-22T10:00:00.000Z")
+            ],
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(1, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("bad scope cwd");
+    assert!(bad_cwd.checkpoint_files.is_empty());
+    assert!(bad_cwd.partial);
+
+    // 3. Oversized checkpoint file paths (> 1024 bytes, > 64 segments) skipped while 64-segment path survives.
+    let over_file = "x".repeat(1025);
+    let cp_files = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [
+                synthetic_checkpoint(
+                    "cp-1",
+                    THREAD_ID,
+                    SCOPE_ID,
+                    "run:1",
+                    "ready",
+                    &[&over_file, &over_segments, &ok_segments],
+                    "2026-12-22T10:00:00.000Z"
+                )
+            ],
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(1, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("cp files");
+    assert!(cp_files.partial);
+    assert_eq!(cp_files.checkpoint_files.len(), 1);
+    assert_eq!(cp_files.checkpoint_files[0].path, ok_segments);
+
+    // 4. Oversized PR url, repository, and host each skip whole entry and mark partial.
+    let over_url = format!("https://github.com/acme/repo/pull/{}", "9".repeat(1000));
+    let over_repo = format!("acme/{}", "r".repeat(1024));
+    let over_host = format!("{}.example", "h".repeat(1024));
+    let pr_facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": {
+                "id": THREAD_ID,
+                "projectId": PROJECT_ID,
+                "pullRequests": [
+                    { "host": "github.com", "repository": "acme/repo", "number": 1, "url": over_url },
+                    { "host": "github.com", "repository": over_repo, "number": 2, "url": "https://github.com/acme/repo/pull/2" },
+                    { "host": over_host, "repository": "acme/repo", "number": 3, "url": "https://github.com/acme/repo/pull/3" },
+                    { "host": "github.com", "repository": "acme/repo", "number": 4, "url": "https://github.com/acme/repo/pull/4" }
+                ]
+            }
+        }),
+    )
+    .expect("oversized prs");
+    assert!(pr_facts.partial);
+    assert_eq!(pr_facts.pulls.len(), 1);
+    assert_eq!(pr_facts.pulls[0].number, 4);
+
+    // 5. Oversized keeper://d/ token (> 1024 UTF-8 bytes via multibyte chars, and > 64 path segments)
+    //    skipped whole while sibling valid token survives.
+    let over_utf8_token = format!("keeper://d/work/node/{}", "é".repeat(512));
+    assert!(over_utf8_token.len() > 1024);
+    let over_seg_token = format!("keeper://d/work/path/{over_segments}");
+    let ok_seg_token = format!("keeper://d/work/path/{ok_segments}");
+    let msg = format!("{over_utf8_token} {over_seg_token} {ok_seg_token}");
+    let token_facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(1, THREAD_ID, "web", &msg, "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("oversized tokens");
+    assert!(token_facts.partial);
+    assert_eq!(token_facts.note_tokens.len(), 1);
+    assert_eq!(token_facts.note_tokens[0].token, ok_seg_token);
+}
+
+#[test]
+fn recorded_populated_t3_0_1_17_snapshot_decodes_worktree_checkpoint_note_and_pr() {
+    let raw = include_str!("../../tests/fixtures/ws-subscribe-thread-neighbours-populated.json");
+    let frame: Value = serde_json::from_str(raw).expect("captured T3 0.1.17 snapshot json");
+    let facts = decode_snapshot(
+        "00000000-0000-4000-8000-000000000033",
+        "00000000-0000-4000-8000-000000000001",
+        &frame,
+    )
+    .expect("captured snapshot decodes");
+
+    assert_eq!(
+        facts.worktree_path.as_deref(),
+        Some("/home/user/.t3/worktrees/demo/t3-10f3b59a-ca2b2d2855e4fa5d")
+    );
+    assert!(!facts.partial);
+
+    // Ready checkpoint on the worktree root_run scope reports the changed file relative to worktree cwd.
+    assert_eq!(facts.checkpoint_files.len(), 1);
+    assert_eq!(
+        facts.checkpoint_files[0].scope_cwd,
+        "/home/user/.t3/worktrees/demo/t3-10f3b59a-ca2b2d2855e4fa5d"
+    );
+    assert_eq!(facts.checkpoint_files[0].path, "src/app.ts");
+    assert!(facts.checkpoint_files[0].at_ms > 0);
+
+    // Manual PR #42 is kept; stack-dismissed PR #99 is excluded.
+    assert_eq!(facts.pulls.len(), 1);
+    assert_eq!(facts.pulls[0].host.as_deref(), Some("github.com"));
+    assert_eq!(facts.pulls[0].repository, "example-org/demo-repo");
+    assert_eq!(facts.pulls[0].number, 42);
+    assert_eq!(
+        facts.pulls[0].url,
+        "https://github.com/example-org/demo-repo/pull/42"
+    );
+
+    // User-sent subject line's parenthesised keeper://d/ link is extracted cleanly.
+    assert_eq!(facts.note_tokens.len(), 1);
+    assert_eq!(
+        facts.note_tokens[0].token,
+        "keeper://d/work/node/01JNOTE0000000000000000001"
+    );
+}

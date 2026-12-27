@@ -33,6 +33,7 @@ fn every_operation_has_its_effect() {
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
         (NEEDS, Effect::Secret),
+        (NEIGHBOURS, Effect::Secret),
     ];
     assert_eq!(OPERATIONS.len(), expected.len());
     for (id, effect) in expected {
@@ -81,6 +82,7 @@ fn the_atlas_list_is_the_five_marked_operations() {
         WINDOW,
         WINDOW_SIGN_IN,
         NEEDS,
+        NEIGHBOURS,
         SETTINGS,
         OTHER_MACHINES,
         CONNECT,
@@ -89,6 +91,7 @@ fn the_atlas_list_is_the_five_marked_operations() {
     ] {
         assert!(!DETACHED_ATLAS.contains(&id), "{id}");
     }
+    assert!(!NATIVE_ONLY.contains(&NEIGHBOURS));
     for id in DETACHED_ATLAS.iter().chain(NATIVE_ONLY) {
         assert!(OPERATIONS.iter().any(|spec| spec.id == *id), "{id}");
     }
@@ -212,6 +215,10 @@ fn a_status_without_a_provider_says_unavailable() {
 fn inputs_refuse_unknown_fields() {
     assert!(serde_json::from_value::<CompanionNoInput>(json!({"x": 1})).is_err());
     assert!(serde_json::from_value::<WindowInput>(json!({"url": "x"})).is_err());
+    assert!(serde_json::from_value::<NeighboursInput>(
+        json!({"environmentId": "e", "threadId": "t", "root": "/tmp"})
+    )
+    .is_err());
     let organize: OrganizeInput =
         serde_json::from_value(json!({"threadId": "t", "change": "snooze", "snoozedUntilMs": 5}))
             .expect("organize");
@@ -304,4 +311,22 @@ fn a_windows_answers_print_nothing() {
         !transcript_printed.contains("SENTINEL-DICTATED-TEXT"),
         "{transcript_printed}"
     );
+    let node = NeighbourNodeVm {
+        server: "https://sync.example".to_owned(),
+        domain: "work".to_owned(),
+        node_id: "n1".to_owned(),
+        title: "SENTINEL-TITLE".to_owned(),
+        kind: NeighbourNodeKind::Changed,
+    };
+    let neighbours = CompanionNeighboursVm {
+        nodes: vec![node.clone()],
+        pulls: vec![NeighbourPullVm {
+            repository: "owner/repo".to_owned(),
+            number: 42,
+        }],
+        partial: false,
+    };
+    for printed in [format!("{node:?}"), format!("{neighbours:?}")] {
+        assert!(!printed.contains("SENTINEL-TITLE"), "{printed}");
+    }
 }

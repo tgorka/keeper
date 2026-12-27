@@ -21,11 +21,13 @@ use std::task::{Context, Poll};
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Change, Clock, CompanionError, CompanionServer, Consent,
     ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, LinkState,
-    LinkedThreads, ListAccess, Organize, Page, ProjectRecord, Refusal, RunPhase, SecretError,
-    Secrets, ServerFacts, ServerLink, SessionFile, Snapshot, SpeechFault, SpeechRequest,
-    SpeechStatus, StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot,
-    ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
-    WorkflowRunRecord, WorkflowsSnapshot, WorkflowsWatchEvent, Written,
+    LinkedThreads, ListAccess, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts,
+    NeighbourFileRequest, NeighbourNoteRequest, Organize, Page, ProjectRecord, Refusal,
+    ResolvedNeighbourNode, RunPhase, SecretError, Secrets, ServerFacts, ServerLink, SessionFile,
+    Snapshot, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta,
+    ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
+    WindowPlace, WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot,
+    WorkflowsWatchEvent, Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -82,6 +84,8 @@ pub struct Script {
     pub speech_result: Result<String, SpeechFault>,
     /// Local workflows snapshot for `watch_workflows` (C5-REQ-10, C5-REQ-11, C5-REQ-12).
     pub workflows: WorkflowsSnapshot,
+    /// Per-thread neighbour facts for `neighbour_facts` (Story 3.3), keyed by thread id.
+    pub neighbour_facts: BTreeMap<String, NeighbourFacts>,
     /// When set, every call answers this error.
     pub error: Option<CompanionError>,
 }
@@ -124,6 +128,7 @@ impl Default for Script {
                 environment_id: ENVIRONMENT.to_owned(),
                 ..WorkflowsSnapshot::default()
             },
+            neighbour_facts: BTreeMap::new(),
             error: None,
         }
     }
@@ -248,6 +253,7 @@ struct Inner {
     script: Mutex<Script>,
     calls: Mutex<Vec<&'static str>>,
     linked: Mutex<Vec<LinkedCall>>,
+    neighbour_calls: Mutex<Vec<(String, String, String)>>,
     commands: Mutex<Vec<Command>>,
     failures: Mutex<HashMap<&'static str, VecDeque<CompanionError>>>,
     linked_replies: Mutex<HashMap<String, VecDeque<Result<LinkedThreads, CompanionError>>>>,
@@ -286,6 +292,7 @@ impl FakeCompanionServer {
                 script: Mutex::new(script),
                 calls: Mutex::default(),
                 linked: Mutex::default(),
+                neighbour_calls: Mutex::default(),
                 commands: Mutex::default(),
                 failures: Mutex::default(),
                 linked_replies: Mutex::default(),
@@ -377,6 +384,12 @@ impl FakeCompanionServer {
         while self.calls().iter().filter(|call| **call == method).count() < times {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Every `(expected_environment_id, thread_id, expected_project_id)` passed to `neighbour_facts`.
+    #[must_use]
+    pub fn neighbour_calls(&self) -> Vec<(String, String, String)> {
+        lock(&self.0.neighbour_calls).clone()
     }
 
     /// Apply `change` to the script's rows and send it to every open watch,
@@ -1509,6 +1522,45 @@ impl CompanionServer for FakeCompanionServer {
             }
         })
     }
+
+    fn neighbour_facts(
+        &self,
+        expected_environment_id: &str,
+        thread_id: &str,
+        expected_project_id: &str,
+    ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
+        let env = expected_environment_id.to_owned();
+        let tid = thread_id.to_owned();
+        let pid = expected_project_id.to_owned();
+        lock(&self.0.neighbour_calls).push((env.clone(), tid.clone(), pid.clone()));
+        self.answer("neighbour_facts", move |script| {
+            let actual_env = script
+                .facts
+                .as_ref()
+                .map_err(Clone::clone)?
+                .environment_id
+                .as_str();
+            if actual_env != env {
+                return Err(CompanionError::Protocol);
+            }
+            if let Some(row) = script
+                .threads
+                .iter()
+                .chain(script.older_settled.iter())
+                .chain(script.archived.iter())
+                .find(|row| row.id == tid)
+            {
+                if row.project_id != pid {
+                    return Err(CompanionError::Protocol);
+                }
+            }
+            script
+                .neighbour_facts
+                .get(&tid)
+                .cloned()
+                .ok_or(CompanionError::ThreadNotFound)
+        })
+    }
 }
 
 /// The list's credential, as a call that needs it is answered.
@@ -1734,12 +1786,36 @@ pub struct FixedDrives {
     kept: Mutex<Vec<(String, String)>>,
     unread: AtomicBool,
     opening: AtomicBool,
+    neighbour_files: Mutex<HashMap<NeighbourFileRequest, ResolvedNeighbourNode>>,
+    neighbour_notes: Mutex<HashMap<NeighbourNoteRequest, ResolvedNeighbourNode>>,
+    neighbours_partial: AtomicBool,
+    neighbours_stamp: Mutex<String>,
 }
 
 impl FixedDrives {
     /// From now on this device holds `drives`.
     pub fn set(&self, drives: Vec<DriveFacts>) {
         *lock(&self.drives) = drives;
+    }
+
+    /// Map one `(base, relative_path)` lookup to `node` for `resolve_neighbours`.
+    pub fn resolve_file(&self, request: NeighbourFileRequest, node: ResolvedNeighbourNode) {
+        lock(&self.neighbour_files).insert(request, node);
+    }
+
+    /// Map one `(domain, target)` lookup to `node` for `resolve_neighbours`.
+    pub fn resolve_note(&self, request: NeighbourNoteRequest, node: ResolvedNeighbourNode) {
+        lock(&self.neighbour_notes).insert(request, node);
+    }
+
+    /// Whether `resolve_neighbours` reports `partial: true`.
+    pub fn set_neighbours_partial(&self, partial: bool) {
+        self.neighbours_partial.store(partial, Ordering::SeqCst);
+    }
+
+    /// Change the drive/graph state stamp returned by `neighbours_stamp`.
+    pub fn set_neighbours_stamp(&self, stamp: impl Into<String>) {
+        *lock(&self.neighbours_stamp) = stamp.into();
     }
 
     /// This device keeps what is under `folder` of the drive `id`.
@@ -1803,6 +1879,30 @@ impl Drives for FixedDrives {
             directory("artifacts"),
             directory("workspace"),
         ]
+    }
+
+    fn resolve_neighbours(&self, query: &NeighbourDriveQuery) -> NeighbourDriveReply {
+        let files_map = lock(&self.neighbour_files);
+        let notes_map = lock(&self.neighbour_notes);
+        let files = query
+            .files
+            .iter()
+            .map(|req| files_map.get(req).cloned())
+            .collect();
+        let notes = query
+            .notes
+            .iter()
+            .map(|req| notes_map.get(req).cloned())
+            .collect();
+        NeighbourDriveReply {
+            files,
+            notes,
+            partial: self.neighbours_partial.load(Ordering::SeqCst),
+        }
+    }
+
+    fn neighbours_stamp(&self) -> String {
+        lock(&self.neighbours_stamp).clone()
     }
 }
 

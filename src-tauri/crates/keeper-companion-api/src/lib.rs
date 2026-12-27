@@ -92,6 +92,9 @@ pub const WINDOW_SIGN_IN: &str = "companion.window_sign_in";
 /// Which conversations wait for the person now, a long poll: for the notices
 /// keeper's own native code shows.
 pub const NEEDS: &str = "companion.needs";
+/// Files, pull requests, notes and people linked to one conversation on this
+/// device, resolved in memory for keeper's main window alone (Story 3.3).
+pub const NEIGHBOURS: &str = "companion.neighbours";
 
 /// The operations the detached Atlas window (`journey-*`) may dispatch, by
 /// name (CO/AD-4, CV/AD-3, CV/AD-14): every other `companion.*` is refused to it.
@@ -139,6 +142,9 @@ pub const LINK_TOO_OLD: &str = "link_too_old";
 /// The reason of the refusal to change, save, write to or stop another machine's
 /// conversation: keeper speaks to this device's server alone (AA/AD-11).
 pub const OTHER_MACHINE: &str = "other_machine";
+/// The reason when a neighbour lookup misses cache during the cooldown window
+/// (Story 3.3).
+pub const NEIGHBOURS_BUSY: &str = "neighbours_busy";
 /// The reason when T3's local transcriber is busy (C2-REQ-21).
 pub const SPEECH_BUSY: &str = "speech_busy";
 /// The reason when no local speech model is installed in T3 yet (C2-REQ-21).
@@ -1546,6 +1552,80 @@ pub struct CompanionNeedPressVm {
     pub environment_id: Option<String>,
 }
 
+/// `companion.neighbours`'s input (Story 3.3): names one local conversation by
+/// environment and thread id alone. Never takes a path, URL, query or prose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct NeighboursInput {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+/// Which kind of neighbour node [`NeighbourNodeVm`] represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NeighbourNodeKind {
+    Changed,
+    Note,
+    Person,
+}
+
+/// One existing, readable graph node linked to a conversation on this device.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NeighbourNodeVm {
+    pub server: String,
+    pub domain: String,
+    pub node_id: String,
+    pub title: String,
+    pub kind: NeighbourNodeKind,
+}
+
+impl std::fmt::Debug for NeighbourNodeVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourNodeVm")
+            .field("server", &self.server)
+            .field("domain", &self.domain)
+            .field("node_id", &self.node_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One validated GitHub pull request explicitly associated with a conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NeighbourPullVm {
+    pub repository: String,
+    #[ts(type = "number")]
+    pub number: u64,
+}
+
+/// `companion.neighbours`'s answer (Story 3.3): resolved in memory for the main
+/// keeper window alone; never persisted to any graph or synced table.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeighboursVm {
+    pub nodes: Vec<NeighbourNodeVm>,
+    pub pulls: Vec<NeighbourPullVm>,
+    pub partial: bool,
+}
+
+impl std::fmt::Debug for CompanionNeighboursVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompanionNeighboursVm")
+            .field("nodes", &self.nodes.len())
+            .field("pulls", &self.pulls.len())
+            .field("partial", &self.partial)
+            .finish()
+    }
+}
+
 fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)
 }
@@ -1795,6 +1875,16 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<NeedsInput>,
         schema::<CompanionNeedsVm>,
         &["companion", "needs"],
+    ),
+    op(
+        NEIGHBOURS,
+        Kind::Query,
+        Effect::Secret,
+        "files, pull requests, notes and people linked to one conversation on this device, \
+         resolved in memory for keeper's main window alone",
+        schema::<NeighboursInput>,
+        schema::<CompanionNeighboursVm>,
+        &["companion", "neighbours"],
     ),
 ];
 
