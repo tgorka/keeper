@@ -13,6 +13,7 @@ use keeper_paths::protection::{latch_folder, real};
 pub struct Device {
     pub(crate) dir: PathBuf,
     pub(crate) core: &'static [&'static str],
+    pub(crate) scan_stores: bool,
 }
 
 impl Device {
@@ -22,7 +23,18 @@ impl Device {
         Self {
             dir: dir.into(),
             core,
+            scan_stores: false,
         }
+    }
+
+    /// Also inspect known non-core encrypted stores (other SQLite stores and
+    /// `.kseal` sealed files) when neither envelope nor latch stands, so a
+    /// partial restore without `CORE` databases still enters recovery instead
+    /// of silently starting plain (AD-9, vault format §48 row 2, INV-6).
+    #[must_use]
+    pub fn with_store_scan(mut self) -> Self {
+        self.scan_stores = true;
+        self
     }
 }
 

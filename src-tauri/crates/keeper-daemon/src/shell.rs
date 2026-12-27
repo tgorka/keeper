@@ -167,6 +167,30 @@ pub fn window_cooling_down() -> OpError {
     )
 }
 
+/// `UNAVAILABLE` (`locked`, retryable): this device's data is protected and no
+/// key is held yet (D-118, E02-REQ-16, E02-REQ-17).
+#[must_use]
+pub fn device_locked() -> OpError {
+    OpError::new(
+        ErrorCode::Unavailable,
+        keeper_wire_api::STATE_LOCKED,
+        keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_LOCKED),
+    )
+    .retryable(true)
+}
+
+/// `UNAVAILABLE` (`recovery`, not retryable): this device's protection is
+/// missing, unreadable, or inconsistent and needs recovery (D-118, INV-6).
+#[must_use]
+pub fn device_recovery() -> OpError {
+    OpError::new(
+        ErrorCode::Unavailable,
+        keeper_wire_api::STATE_RECOVERY,
+        keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_RECOVERY),
+    )
+    .retryable(false)
+}
+
 /// The channel to the attached shell, shared by every proxy.
 #[derive(Clone, Default)]
 pub struct ShellLink {

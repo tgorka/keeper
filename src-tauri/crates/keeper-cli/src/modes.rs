@@ -58,6 +58,56 @@ impl Refusal {
         }
     }
 
+    /// Refusal for a directory standing in a closed protection state (`Locked`
+    /// or `Recovery`), matching the wire's JSON shape and exit codes (D-118).
+    #[must_use]
+    pub fn protection(closed: Option<crate::state::ClosedState>) -> Option<Self> {
+        let error = match closed? {
+            crate::state::ClosedState::Locked => {
+                WireError::fixed(Code::Unavailable, keeper_wire_api::STATE_LOCKED)
+            }
+            crate::state::ClosedState::Recovery => {
+                WireError::fixed(Code::Unavailable, keeper_wire_api::STATE_RECOVERY)
+                    .retryable(false)
+            }
+        };
+        Some(Self::from_wire(error))
+    }
+
+    /// Refusal derived from a running listener's `ServerHello.state` when it
+    /// reports `"locked"` or `"recovery"` (authoritative daemon standing, I2).
+    #[must_use]
+    pub fn protection_from_hello(state: Option<&str>) -> Option<Self> {
+        match state {
+            Some(keeper_wire_api::STATE_LOCKED) => {
+                Self::protection(Some(crate::state::ClosedState::Locked))
+            }
+            Some(keeper_wire_api::STATE_RECOVERY) => {
+                Self::protection(Some(crate::state::ClosedState::Recovery))
+            }
+            _ => None,
+        }
+    }
+
+    /// Construct a refusal directly from a wire error, preserving its exit
+    /// code and JSON shape.
+    #[must_use]
+    pub fn from_wire(error: WireError) -> Self {
+        Self {
+            error: error.code.as_str().to_owned(),
+            detail: error.message.clone(),
+            exit: crate::thin::exit_for(&error),
+            wire: Some(Box::new(error)),
+        }
+    }
+
+    /// Whether this refusal is a closed-protection refusal (`EXIT_LOCKED` or
+    /// `EXIT_RECOVERY`).
+    #[must_use]
+    pub fn is_protection(&self) -> bool {
+        self.exit == crate::EXIT_LOCKED || self.exit == crate::EXIT_RECOVERY
+    }
+
     /// The `--json` error document.
     #[must_use]
     pub fn document(&self) -> Value {
@@ -134,7 +184,12 @@ pub async fn decide(state: Option<&Path>, patient: bool) -> Result<Mode, Refusal
     if let Some(state) = state {
         return match dial(state).await {
             Dialled::Connected(client) => Ok(Mode::Thin(client)),
-            Dialled::Absent => Ok(Mode::Local(state.to_path_buf())),
+            Dialled::Absent => {
+                if let Some(refusal) = Refusal::protection(crate::state::closed(state)) {
+                    return Err(refusal);
+                }
+                Ok(Mode::Local(state.to_path_buf()))
+            }
             Dialled::Refused(refusal) => Err(refusal),
         };
     }
@@ -142,6 +197,11 @@ pub async fn decide(state: Option<&Path>, patient: bool) -> Result<Mode, Refusal
     let Some(dir) = crate::state::app_data_dir() else {
         return Err(not_running());
     };
+    if !dir.exists() {
+        if let Some(refusal) = Refusal::protection(crate::state::closed(&dir)) {
+            return Err(refusal);
+        }
+    }
     let until = Instant::now() + DIAL_FOR;
     loop {
         match dial(&dir).await {
@@ -150,6 +210,9 @@ pub async fn decide(state: Option<&Path>, patient: bool) -> Result<Mode, Refusal
             Dialled::Absent => {}
         }
         if !patient || Instant::now() >= until {
+            if let Some(refusal) = Refusal::protection(crate::state::closed(&dir)) {
+                return Err(refusal);
+            }
             return Err(not_running());
         }
         tokio::time::sleep(DIAL_EVERY).await;
@@ -181,6 +244,9 @@ pub fn hold(state: &Path, holder: &str) -> Result<DataLock, Refusal> {
 /// Claim `state`, then take its lock without waiting; while another process
 /// holds it, dial and ask again every [`DIAL_EVERY`] for up to [`DIAL_FOR`].
 pub async fn lock_local(state: &Path, holder: &str) -> Result<Local, Refusal> {
+    if let Some(refusal) = Refusal::protection(crate::state::closed(state)) {
+        return Err(refusal);
+    }
     crate::state::claim(state)
         .map_err(|sentence| Refusal::new("state_not_ours", sentence, EXIT_PREREQUISITE))?;
     let until = Instant::now() + DIAL_FOR;

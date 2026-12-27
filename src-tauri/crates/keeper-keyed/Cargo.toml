@@ -16,6 +16,10 @@ keeper-paths = { path = "../keeper-paths" }
 thiserror = { workspace = true }
 zeroize = "1.8"
 
+[target.'cfg(unix)'.dependencies]
+# Safe non-blocking O_NOFOLLOW | O_NONBLOCK probes for store headers (I4).
+rustix = { workspace = true }
+
 # The one place SQLCipher is asked for. A program that links this crate has it
 # for all its databases, plain ones too; keeper-hq and the notification
 # extension, which do not, keep plain SQLite. Apple's own library does the
