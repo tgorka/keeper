@@ -953,3 +953,35 @@ async fn state_watch_over_module_completes_deferred_erasure() {
         );
     }
 }
+
+/// L10: Omitting the required `turn` field on `a2ui.typed_keep` is refused at
+/// input deserialization with `INVALID_ARGUMENT`, while an unknown or stale
+/// `turn` token is refused with `CONFLICT` (`a2ui_typed_owner_changed`).
+#[tokio::test]
+async fn typed_keep_missing_turn_is_invalid_argument_and_stale_turn_is_conflict() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (_, local, _) = compose(&store(dir.path()), true);
+    local
+        .call("a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("create");
+
+    let missing = local
+        .call(
+            "a2ui.typed_keep",
+            json!({"surface_id": "orders", "typed": {}}),
+        )
+        .await
+        .expect_err("omitting turn must fail");
+    assert_eq!(missing.code, ErrorCode::InvalidArgument);
+
+    let stale = local
+        .call(
+            "a2ui.typed_keep",
+            json!({"surface_id": "orders", "typed": {}, "turn": 999}),
+        )
+        .await
+        .expect_err("unknown turn must fail");
+    assert_eq!(stale.code, ErrorCode::Conflict);
+    assert_eq!(stale.reason, "a2ui_typed_owner_changed");
+}

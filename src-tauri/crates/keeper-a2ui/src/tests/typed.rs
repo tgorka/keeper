@@ -2680,3 +2680,314 @@ fn m2_kept_list_bytes_excludes_other_owners_kept_typed() {
     assert!(!list_b.kept[0].has_typed);
     assert_eq!(list_b.kept[0].bytes, total_bytes - a_typed_bytes);
 }
+
+/// H7: Reclassifying a field as secret scrubs both live `typed` and ALL
+/// historical `kept_typed` rows for the panel (across all owners), updates
+/// `kept.bytes`, and physically erases the reclassified bytes from `a2ui.db`,
+/// `-wal`, and `-shm`.
+#[test]
+fn h7_secret_reclassification_scrubs_historical_kept_typed_and_erases_disk() {
+    // 1. Single-owner full strip via remote arrival: live row and prior kept
+    //    snapshot are both scrubbed and physically erased off disk.
+    {
+        let dir = tempfile::tempdir().expect("temp");
+        let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+        const MARKER: &str = "SYNTHETIC-RECLASS-PRIOR-11800";
+        let arrival = |rev: u64, secret: bool| {
+            let def = json!({
+                "catalog_id": "keeper:a2ui/v2",
+                "components": [
+                    {
+                        "id": "root",
+                        "component": "TextField",
+                        "secret": secret,
+                        "value": {"@path": "/draft/name"}
+                    }
+                ]
+            })
+            .to_string();
+            assert_eq!(
+                store.arrive(Arrival {
+                    surface_id: "review_panel".to_owned(),
+                    remote: Remote::Surface {
+                        epoch: 1,
+                        definition_rev: rev,
+                        title: Some(format!("title_{rev}")),
+                        definition: Some(def),
+                    },
+                }),
+                Receipt::Applied
+            );
+        };
+
+        arrival(1, false);
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "review_panel".to_owned(),
+                typed: object(json!({"/draft/name": MARKER})),
+                turn: turn_for(&store, "review_panel"),
+            })
+            .expect("seed");
+        // rev 2 changes the title, creating a historical `ChangedElsewhere` kept row.
+        arrival(2, false);
+        let list_before = store.kept_list(&KeptListInput::default()).expect("list");
+        assert_eq!(list_before.kept.len(), 1);
+        assert!(list_before.kept[0].has_typed);
+        let kept_id = list_before.kept[0].kept_id.clone();
+
+        // rev 3 reclassifies `/draft/name` as secret.
+        arrival(3, true);
+
+        let live = store
+            .typed_get(TypedGetInput {
+                surface_id: "review_panel".to_owned(),
+            })
+            .expect("live");
+        assert!(live.typed.is_empty());
+
+        let checked = store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(kept_id),
+            })
+            .expect("check");
+        assert!(
+            checked.saved.and_then(|p| p.typed).is_none(),
+            "historical kept snapshot must not return reclassified secret"
+        );
+        let list_after = store.kept_list(&KeptListInput::default()).expect("list");
+        assert!(!list_after.kept[0].has_typed);
+        assert!(list_after.kept[0].bytes < list_before.kept[0].bytes);
+
+        let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        let count: u64 = conn
+            .query_row(
+                "SELECT count(*) FROM kept_typed WHERE instr(typed, ?1) > 0",
+                [MARKER],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 0, "kept_typed must retain zero copies of secret");
+        assert!(
+            !raw_disk_contains(dir.path(), MARKER),
+            "reclassified secret must be physically erased from db, wal, and shm"
+        );
+    }
+
+    // 2. Multi-owner partial strip across an account switch: another account's
+    //    historical `kept_typed` row has only the reclassified secret stripped
+    //    while its public field stays intact, `kept.bytes` reflects the new
+    //    length, and the secret is erased off disk.
+    {
+        let dir = tempfile::tempdir().expect("temp");
+        let alpha = TypedOwner::paired("https://example.test", "alpha");
+        let beta = TypedOwner::paired("https://example.test", "beta");
+        let switch = SwitchableOwner::new(alpha.clone());
+        let store =
+            Store::open_local_with_owner(dir.path(), ManualClock::at(T0), switch.provider())
+                .expect("open");
+        const SECRET_A: &str = "SYNTHETIC-MULTI-OWNER-SECRET-9941";
+        const PUBLIC_A: &str = "alpha-public-stays";
+
+        let arrive_v2 = |rev: u64, secret: bool| {
+            let def = json!({
+                "catalog_id": "keeper:a2ui/v2",
+                "components": [
+                    {"id": "root", "component": "Column", "children": ["name", "note"]},
+                    {"id": "name", "component": "TextField", "secret": secret, "value": {"@path": "/draft/name"}},
+                    {"id": "note", "component": "TextField", "value": {"@path": "/draft/note"}}
+                ]
+            })
+            .to_string();
+            assert_eq!(
+                store.arrive(Arrival {
+                    surface_id: "review_panel".to_owned(),
+                    remote: Remote::Surface {
+                        epoch: 1,
+                        definition_rev: rev,
+                        title: Some(format!("v{rev}")),
+                        definition: Some(def),
+                    },
+                }),
+                Receipt::Applied
+            );
+        };
+
+        arrive_v2(1, false);
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "review_panel".to_owned(),
+                typed: object(json!({"/draft/name": SECRET_A, "/draft/note": PUBLIC_A})),
+                turn: turn_for(&store, "review_panel"),
+            })
+            .expect("seed alpha");
+
+        // rev 2 snapshots alpha's draft into `kept_typed`.
+        arrive_v2(2, false);
+        let bytes_before = store
+            .kept_list(&KeptListInput::default())
+            .expect("list before")
+            .kept[0]
+            .bytes;
+
+        // Switch to beta and reclassify `/draft/name` as secret.
+        switch.set(beta);
+        arrive_v2(3, true);
+
+        assert!(
+            !raw_disk_contains(dir.path(), SECRET_A),
+            "other account's reclassified secret must leave disk immediately"
+        );
+
+        // Switch back to alpha: public field survived in historical kept row, secret is gone,
+        // and `kept.bytes` reflects the reduced typed payload.
+        switch.set(alpha);
+        let list = store.kept_list(&KeptListInput::default()).expect("list");
+        assert!(!list.kept.is_empty());
+        assert!(list.kept[0].bytes < bytes_before);
+        for row in &list.kept {
+            let checked = store
+                .state_check(&StateCheckInput {
+                    text: None,
+                    kept_id: Some(row.kept_id.clone()),
+                })
+                .expect("check");
+            assert_eq!(
+                checked.saved.and_then(|p| p.typed),
+                Some(object(json!({"/draft/note": PUBLIC_A})))
+            );
+        }
+    }
+}
+
+/// Shared `kept` row with both Account A and Account B `kept_typed` rows:
+/// B removing by `panel_id` or restoring here clears only B's `kept_typed`
+/// while preserving A's kept typing intact.
+#[test]
+fn shared_kept_remove_and_restore_preserve_other_owner_typed() {
+    let alpha = TypedOwner::paired("https://example.test", "alpha");
+    let beta = TypedOwner::paired("https://example.test", "beta");
+
+    for do_restore in [false, true] {
+        let dir = tempfile::tempdir().expect("tmp");
+        let switch = SwitchableOwner::new(alpha.clone());
+        let store =
+            Store::open_local_with_owner(dir.path(), ManualClock::at(T0), switch.provider())
+                .expect("store");
+        store
+            .surface_upsert(Caller::Person, form_upsert("review_panel"))
+            .expect("create");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "review_panel".to_owned(),
+                typed: object(json!({"/draft/name": "alpha-marker"})),
+                turn: turn_for(&store, "review_panel"),
+            })
+            .expect("seed alpha");
+        switch.set(beta.clone());
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "review_panel".to_owned(),
+                typed: object(json!({"/draft/name": "beta-marker"})),
+                turn: turn_for(&store, "review_panel"),
+            })
+            .expect("seed beta");
+        store
+            .surface_delete(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: "review_panel".to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("dismiss");
+        let list = store.kept_list(&KeptListInput::default()).expect("list");
+        let kept_id = list.kept[0].kept_id.clone();
+        let panel_id = list.kept[0].panel_id.clone();
+
+        if do_restore {
+            store
+                .surface_restore(&SurfaceRestoreInput {
+                    text: None,
+                    kept_id: Some(kept_id.clone()),
+                    here: Some("review_panel".to_owned()),
+                })
+                .expect("beta restore");
+            assert_eq!(
+                store
+                    .typed_get(TypedGetInput {
+                        surface_id: "review_panel".to_owned(),
+                    })
+                    .expect("beta live")
+                    .typed["/draft/name"],
+                "beta-marker"
+            );
+        } else {
+            store
+                .kept_remove(&KeptRemoveInput {
+                    panel_id: Some(panel_id),
+                    ..Default::default()
+                })
+                .expect("shared panel removal");
+        }
+
+        let beta_check = store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(kept_id.clone()),
+            })
+            .expect("beta check");
+        assert!(beta_check.saved.expect("beta saved").typed.is_none());
+
+        switch.set(alpha.clone());
+        let alpha_check = store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(kept_id),
+            })
+            .expect("alpha check");
+        assert_eq!(
+            alpha_check
+                .saved
+                .expect("alpha saved")
+                .typed
+                .expect("alpha typed")["/draft/name"],
+            "alpha-marker"
+        );
+    }
+}
+
+/// An action context property named `call` and mixed numeric/named `/draft`
+/// keys are both accepted by the catalog validator and round-trip cleanly.
+#[test]
+fn event_key_call_and_mixed_numeric_draft_paths_are_accepted() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+    let mut form = form_upsert("mixed_panel");
+    form.components[1].insert("value".to_owned(), json!({"@path": "/draft/0"}));
+    form.components[2].insert("value".to_owned(), json!({"@path": "/draft/b"}));
+    form.components[3].insert(
+        "action".to_owned(),
+        json!({"event": {"name": "send", "context": {"call": {"@path": "/draft/0"}}}}),
+    );
+    store
+        .surface_upsert(Caller::Agent, form)
+        .expect("mixed form accepted");
+    let typed = object(json!({"/draft/0": "zero", "/draft/b": "named"}));
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "mixed_panel".to_owned(),
+            typed: typed.clone(),
+            turn: turn_for(&store, "mixed_panel"),
+        })
+        .expect("keep");
+    assert_eq!(
+        store
+            .typed_get(TypedGetInput {
+                surface_id: "mixed_panel".to_owned(),
+            })
+            .expect("get")
+            .typed,
+        typed
+    );
+}

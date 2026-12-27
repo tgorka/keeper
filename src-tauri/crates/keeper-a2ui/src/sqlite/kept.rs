@@ -728,10 +728,11 @@ pub(super) fn surface_typed_raw(
     Ok(out)
 }
 
-/// Re-filter every owner's live `typed` row on `surface_id` against
-/// `secret_paths` when a surface definition reclassifies fields as secret.
-/// Strips matching entries (deleting rows emptied by stripping) and marks a
-/// person-priority disk wipe if any bytes were removed.
+/// Re-filter every owner's live `typed` row and historical `kept_typed` rows
+/// for `surface_id` (and its `panel_id`) against `secret_paths` when a surface
+/// definition reclassifies fields as secret. Strips matching entries (deleting
+/// rows emptied by stripping), updates `kept.bytes` accurately, and marks a
+/// person-priority disk wipe if any bytes were removed (Story 1.4, H7).
 pub(super) fn strip_surface_typed_secrets(
     tx: &Transaction<'_>,
     surface_id: &str,
@@ -741,6 +742,21 @@ pub(super) fn strip_surface_typed_secrets(
         return Ok(false);
     }
     let secrets: BTreeSet<String> = secret_paths.iter().cloned().collect();
+    let mut stripped_any = strip_live_typed_secrets(tx, surface_id, &secrets)?;
+    if strip_kept_typed_secrets(tx, surface_id, &secrets)? {
+        stripped_any = true;
+    }
+    if stripped_any {
+        owe_a_wipe(tx, BY_THE_PERSON)?;
+    }
+    Ok(stripped_any)
+}
+
+fn strip_live_typed_secrets(
+    tx: &Transaction<'_>,
+    surface_id: &str,
+    secrets: &BTreeSet<String>,
+) -> Result<bool, PortError> {
     let existing: Vec<(String, String, String)> = {
         let mut stmt = tx
             .prepare("SELECT owner_server, owner_person, typed FROM typed WHERE surface_id = ?1")
@@ -762,7 +778,7 @@ pub(super) fn strip_surface_typed_secrets(
             continue;
         };
         let original = map.clone();
-        crate::validate::strip_secret_typed(&mut map, &secrets);
+        crate::validate::strip_secret_typed(&mut map, secrets);
         if map == original {
             continue;
         }
@@ -785,8 +801,106 @@ pub(super) fn strip_surface_typed_secrets(
             .map_err(storage)?;
         }
     }
-    if stripped_any {
-        owe_a_wipe(tx, BY_THE_PERSON)?;
+    Ok(stripped_any)
+}
+
+fn strip_kept_typed_secrets(
+    tx: &Transaction<'_>,
+    surface_id: &str,
+    secrets: &BTreeSet<String>,
+) -> Result<bool, PortError> {
+    let panel_id: Option<String> = tx
+        .query_row(
+            "SELECT panel_id FROM surface WHERE surface_id = ?1",
+            [surface_id],
+            |row| Ok(readable(row, 0)),
+        )
+        .optional()
+        .map_err(storage)?
+        .flatten();
+    let kept_rows: Vec<(i64, String, String, String, u64)> = {
+        let mut stmt = match &panel_id {
+            Some(_) => tx.prepare(
+                "SELECT kt.kept_seq, kt.owner_server, kt.owner_person, kt.typed, \
+                 length(CAST(kt.typed AS BLOB)) \
+                 FROM kept_typed kt \
+                 JOIN kept k ON k.seq = kt.kept_seq \
+                 WHERE k.panel_id = ?1 OR k.surface_id = ?2",
+            ),
+            None => tx.prepare(
+                "SELECT kt.kept_seq, kt.owner_server, kt.owner_person, kt.typed, \
+                 length(CAST(kt.typed AS BLOB)) \
+                 FROM kept_typed kt \
+                 JOIN kept k ON k.seq = kt.kept_seq \
+                 WHERE k.surface_id = ?1",
+            ),
+        }
+        .map_err(storage)?;
+        let mut rows = match &panel_id {
+            Some(pid) => stmt.query(params![pid, surface_id]),
+            None => stmt.query([surface_id]),
+        }
+        .map_err(storage)?;
+        let mut list = Vec::new();
+        while let Some(row) = rows.next().map_err(storage)? {
+            if let (Some(seq), Some(server), Some(person), TextColumn::Text(raw), Some(old_len)) = (
+                opt_int(row, 0),
+                readable(row, 1),
+                readable(row, 2),
+                text_column(row, 3),
+                opt_int(row, 4).and_then(|n| u64::try_from(n).ok()),
+            ) {
+                list.push((seq, server, person, raw, old_len));
+            }
+        }
+        list
+    };
+    let mut stripped_any = false;
+    for (kept_seq, owner_server, owner_person, raw, old_bytes) in kept_rows {
+        let Some(mut map) = crate::store::parse_kept_typed(&raw) else {
+            continue;
+        };
+        let original = map.clone();
+        crate::validate::strip_secret_typed(&mut map, secrets);
+        if map == original {
+            continue;
+        }
+        stripped_any = true;
+        let new_bytes = if map.is_empty() {
+            tx.execute(
+                "DELETE FROM kept_typed \
+                 WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                params![kept_seq, owner_server, owner_person],
+            )
+            .map_err(storage)?;
+            0_u64
+        } else {
+            let ordered = crate::store::keys_in_order(map);
+            let json = serde_json::to_string(&ordered).map_err(storage)?;
+            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+            tx.execute(
+                "UPDATE kept_typed SET typed = ?4, bytes = ?5 \
+                 WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                params![kept_seq, owner_server, owner_person, json, to_sql(bytes)],
+            )
+            .map_err(storage)?;
+            bytes
+        };
+        let current_bytes: Option<i64> = tx
+            .query_row("SELECT bytes FROM kept WHERE seq = ?1", [kept_seq], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(storage)?;
+        if let Some(cur) = current_bytes.and_then(|n| u64::try_from(n).ok()) {
+            let next = cur.saturating_sub(old_bytes).saturating_add(new_bytes);
+            let next_sql = i64::try_from(next).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE kept SET bytes = ?2 WHERE seq = ?1",
+                params![kept_seq, next_sql],
+            )
+            .map_err(storage)?;
+        }
     }
     Ok(stripped_any)
 }

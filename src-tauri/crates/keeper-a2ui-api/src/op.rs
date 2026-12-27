@@ -548,9 +548,9 @@ pub struct TypedKeepInput {
     /// fields are stripped and never stored.
     pub typed: Map<String, Value>,
     /// The required token returned by `a2ui.typed_get` for the active account
-    /// and panel document generation. Missing, unknown, or stale tokens are
-    /// refused with `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is
-    /// written.
+    /// and panel document generation. Omitting this field is refused with
+    /// `INVALID_ARGUMENT`; an unknown or stale token is refused with
+    /// `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is written.
     pub turn: u64,
 }
 

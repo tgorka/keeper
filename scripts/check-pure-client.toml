@@ -337,6 +337,7 @@ S4 = [
 "notes_vault::content_rev" = "Pure: a text's revision hash, no vault state."
 "notes_vault::asset_url" = "Pure: a `keeper-note://` URL from its arguments, no vault state."
 "fn:a2ui_store::open:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:a2ui_store::open_in:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:a2ui_store::sync_link:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:account_ipc::rename_to:account" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::rename_to:drives" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"

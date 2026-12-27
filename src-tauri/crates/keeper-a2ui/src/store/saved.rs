@@ -1194,17 +1194,24 @@ impl Store {
         if live.row.owner_token_sha256.is_some() {
             told = Self::tell_restored(live, &mut row, &mut actions, now)?;
         }
+        let secrets = validate::secret_draft_paths(&drawn.definition.components);
         let restored_typed = panel
             .typed
             .clone()
             .map(|mut map| {
-                let secrets = validate::secret_draft_paths(&drawn.definition.components);
                 validate::strip_secret_typed(&mut map, &secrets);
                 keys_in_order(map)
             })
             .filter(|map| !map.is_empty());
         let had_live_backup = plan.kept.is_some();
+        let strip_secrets_on_disk = !secrets.is_empty();
         let mut changes: Vec<Change> = taken.into_iter().collect();
+        if strip_secrets_on_disk {
+            changes.push(Change::StripTypedSecrets {
+                surface_id: id.to_owned(),
+                secret_paths: secrets.into_iter().collect(),
+            });
+        }
         changes.extend(plan.kept.map(Change::KeepState));
         changes.push(Change::PutSurface(row.clone()));
         changes.push(Change::ReplaceState {
@@ -1259,6 +1266,10 @@ impl Store {
         let batch = full_batch(live, drawn.state, self.catalogs);
         let revision = live.row.revision;
         self.emit(&batch, false);
+        drop(inner);
+        if strip_secrets_on_disk {
+            let _ = self.wipe_after_erasure(now);
+        }
         Ok((revision, undo))
     }
 

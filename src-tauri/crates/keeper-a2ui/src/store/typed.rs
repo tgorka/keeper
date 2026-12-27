@@ -6,8 +6,9 @@
 //! daemon's authoritative [`TypedOwner`] `(server, person)`. Every `typed_get`
 //! issues a random 53-bit `turn` token bound to `(owner_snapshot, surface_id,
 //! surface_epoch)`, and `typed_keep` requires that exact active token —
-//! refusing missing, unknown, cross-reopen, unobserved `A -> B -> A`, or
-//! pre-restore delayed writes with `CONFLICT` (`a2ui_typed_owner_changed`).
+//! omitting `turn` is refused during input parsing with `INVALID_ARGUMENT`,
+//! while unknown, cross-reopen, unobserved `A -> B -> A`, or pre-restore
+//! delayed tokens are refused with `CONFLICT` (`a2ui_typed_owner_changed`).
 //! Secret-marked fields are stripped before touching disk, and typed values are
 //! never logged or quoted in errors.
 
@@ -52,9 +53,10 @@ impl Store {
     /// updating an existing row removes, shortens, or replaces previously
     /// persisted bytes.
     ///
-    /// Commits durably to SQLite BEFORE returning `Ok`. Requires a valid active
-    /// Rust-issued `input.turn` token matching the current owner snapshot and
-    /// live surface document epoch; otherwise refuses with `CONFLICT`
+    /// Commits durably to SQLite BEFORE returning `Ok`. Omitting `input.turn`
+    /// is refused during input parsing with `INVALID_ARGUMENT`; an unknown or
+    /// stale `input.turn` token not matching the current owner snapshot and
+    /// live surface document epoch is refused with `CONFLICT`
     /// (`a2ui_typed_owner_changed`) and writes nothing.
     #[cfg_attr(
         not(any(test, feature = "module")),

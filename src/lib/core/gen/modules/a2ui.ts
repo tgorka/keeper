@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "ce1a57cb6cfd6f706c5c11f63f7d9557d15b169278c43ca6214b6d2e207ca09d";
+export const MODULE_DIGEST = "4333bbdcffba512816097e0d134376190d55f149cadeea933c1f59ff16f2612a";
 
 export type { A2uiBatchVm };
 
@@ -622,9 +622,9 @@ export type TypedKeepInput = {
   surface_id: string;
   /**
    * The required token returned by `a2ui.typed_get` for the active account
-   * and panel document generation. Missing, unknown, or stale tokens are
-   * refused with `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is
-   * written.
+   * and panel document generation. Omitting this field is refused with
+   * `INVALID_ARGUMENT`; an unknown or stale token is refused with
+   * `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is written.
    */
   turn: number;
   /**

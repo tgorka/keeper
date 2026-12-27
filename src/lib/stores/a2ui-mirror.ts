@@ -272,9 +272,9 @@ function parseArrayIndex(segment: string): number | null {
 }
 
 /**
- * Immutable write into a `/draft` container (object or array), auto-vivifying arrays for numeric
- * pointer segments and objects otherwise so reconstructed drafts match `@a2ui/web_core`'s
- * `DataModel` shape (H5).
+ * Immutable write into a `/draft` container (object or array), auto-vivifying arrays for canonical
+ * numeric pointer segments and promoting arrays to plain objects whenever a non-index sibling key
+ * appears at the same level so mixed numeric and named keys never drop siblings (H5).
  */
 function setDraftAt(root: unknown, segments: readonly string[], value: unknown): unknown {
   if (segments.length === 0) {
@@ -282,24 +282,39 @@ function setDraftAt(root: unknown, segments: readonly string[], value: unknown):
   }
   const [head, ...rest] = segments as [string, ...string[]];
   const index = parseArrayIndex(head);
-  if (
-    Array.isArray(root) ||
-    ((root === undefined || root === null) && index !== null && index <= MAX_DRAFT_ARRAY_INDEX)
-  ) {
-    if (index === null || index > MAX_DRAFT_ARRAY_INDEX) {
-      throw new PointerWriteError(`'${head}' is not a valid draft array index.`);
+  if (Array.isArray(root)) {
+    if (index !== null && index <= MAX_DRAFT_ARRAY_INDEX) {
+      const copy = [...root];
+      while (copy.length < index) {
+        copy.push(null);
+      }
+      copy[index] = setDraftAt(copy[index], rest, value);
+      return copy;
     }
-    const copy = Array.isArray(root) ? [...root] : [];
-    while (copy.length < index) {
-      copy.push(null);
+    const promoted: Record<string, unknown> = {};
+    for (let i = 0; i < root.length; i += 1) {
+      if (i in root && root[i] !== undefined && root[i] !== null) {
+        promoted[String(i)] = root[i];
+      }
     }
-    copy[index] = setDraftAt(copy[index], rest, value);
-    return copy;
+    promoted[head] = setDraftAt(undefined, rest, value);
+    return promoted;
   }
-  if (root !== undefined && root !== null && !isRecord(root)) {
+  if (root === undefined || root === null) {
+    if (index !== null && index <= MAX_DRAFT_ARRAY_INDEX) {
+      const copy: unknown[] = [];
+      while (copy.length < index) {
+        copy.push(null);
+      }
+      copy[index] = setDraftAt(undefined, rest, value);
+      return copy;
+    }
+    return { [head]: setDraftAt(undefined, rest, value) };
+  }
+  if (!isRecord(root)) {
     throw new PointerWriteError(`'${head}' is under a primitive draft value.`);
   }
-  const copy: Record<string, unknown> = isRecord(root) ? { ...root } : {};
+  const copy: Record<string, unknown> = { ...root };
   const existing =
     Object.getOwnPropertyDescriptor(copy, head) !== undefined ? copy[head] : undefined;
   copy[head] = setDraftAt(existing, rest, value);
@@ -369,6 +384,23 @@ function hasDraftBinding(components: readonly Record<string, unknown>[]): boolea
   return components.some((component) => containsDraftPath(component));
 }
 
+/** Whether the action's event context definition references any path under `/draft`. */
+function actionReferencesDraft(
+  components: readonly Record<string, unknown>[],
+  sourceComponentId: string,
+  eventName: string,
+): boolean {
+  const component = components.find((item) => item.id === sourceComponentId);
+  if (component === undefined || !isRecord(component.action)) {
+    return false;
+  }
+  const event = component.action.event;
+  if (!isRecord(event) || event.name !== eventName) {
+    return false;
+  }
+  return containsDraftPath(event.context);
+}
+
 /**
  * Collect every `/draft/...` leaf pointer (and its serialized value) from `fullTyped` that was
  * actually bound in `component.action.event.context` (matching `eventName`) and included in the
@@ -435,10 +467,11 @@ function collectSentDraftSnapshot(
         addMatchedLeaves(directSegments, resolved, true);
         return;
       }
-      // Never traverse function-call expressions (e.g. `required()`, `format()`): they transmit
-      // only the call's derived result (such as a validation boolean), not the person's raw draft
-      // text (H7).
-      if ("@call" in spec || "call" in spec) {
+      // Never traverse A2UI v1.0 function-call expressions (`{ "@call": "required", ... }`): they
+      // transmit only the call's derived result (such as a validation boolean), not the person's
+      // raw draft text (H7). Plain context properties named `call` (e.g. `{ call: { "@path": ... } }`)
+      // are NOT function calls and must be traversed normally (M9).
+      if (typeof spec["@call"] === "string") {
         return;
       }
       if (isRecord(resolved)) {
@@ -484,9 +517,19 @@ function flattenRawDraft(draft: unknown): Map<string, unknown> {
         return;
       }
       for (let i = 0; i < node.length; i += 1) {
+        // Sparse array holes (`!(i in node)` / `undefined`) and auto-vivified `null` padding are
+        // NOT explicit user clears; skipping them ensures editing row 1 while loading never
+        // generates a clear tombstone for untouched row 0 (H5). Removing a previously populated
+        // element is still detected by comparing `prevMap` against `nextMap`.
+        if (!(i in node)) {
+          continue;
+        }
         const value = node[i];
+        if (value === undefined || value === null) {
+          continue;
+        }
         const next = [...prefix, String(i)];
-        if (value === undefined || value === null || value === "") {
+        if (value === "") {
           out.set(formatPointer(next), EMPTY_DRAFT_LEAF);
           continue;
         }
@@ -970,6 +1013,8 @@ export function createA2uiMirror(
     gen: number;
     replaceExisting: boolean;
     priorTurn: number | undefined;
+    hadPreExistingDraft: boolean;
+    hadActiveHydrationAtStart: boolean;
     hadPendingLocal: boolean;
     /** Pending local edits carried from before an ordinary full redraw (preserved only if `turn` is unchanged). */
     preRedrawEdited: Map<string, unknown>;
@@ -1000,6 +1045,17 @@ export function createA2uiMirror(
     sentValues: Map<string, string>;
     /** Last confirmed disk flat map from `typed_get` / `typed_keep` for redraw diff preservation (H6). */
     lastDiskFlat: Record<string, unknown>;
+    /**
+     * Explicit user clears mapped to the `state.version` at which they occurred, kept across
+     * uncertain writes and full redraws until confirmed by `typed_keep` or superseded by a turn
+     * change (H4).
+     */
+    pendingClears: Map<string, number>;
+    /**
+     * Pointers sent in an in-flight or reply-lost `typed_keep` that may already be persisted on
+     * disk even though `lastDiskFlat` has not been updated with an acknowledgement yet (H4).
+     */
+    uncertainDiskKeys: Set<string>;
     /** Secret paths ever declared on this surface instance; sticky across definition updates (H8). */
     everSecretPaths: Set<string>;
   }
@@ -1023,6 +1079,8 @@ export function createA2uiMirror(
         writing: null,
         sentValues: new Map(),
         lastDiskFlat: {},
+        pendingClears: new Map(),
+        uncertainDiskKeys: new Set(),
         everSecretPaths: new Set(),
       };
       typedStates.set(surfaceId, state);
@@ -1104,8 +1162,117 @@ export function createA2uiMirror(
     }
   };
 
+  const scrubSecretsFromMap = (
+    map: Map<string, unknown>,
+    secretSegments: readonly (readonly string[])[],
+  ) => {
+    if (secretSegments.length === 0) {
+      return;
+    }
+    for (const [ptr, val] of [...map]) {
+      const segs = parsePointer(ptr);
+      if (segs === null || segs.length < 2 || segs[0] !== "draft") {
+        continue;
+      }
+      if (isSecretPointer(segs, secretSegments)) {
+        map.delete(ptr);
+        continue;
+      }
+      if (val === EMPTY_DRAFT_LEAF) {
+        continue;
+      }
+      let nextVal = val;
+      let emptied = false;
+      for (const secret of secretSegments) {
+        if (segs.length < secret.length && pointerCovers(segs, secret)) {
+          const stripped = stripNestedSecret(nextVal, secret.slice(segs.length));
+          if (stripped.emptied) {
+            emptied = true;
+            break;
+          }
+          nextVal = stripped.value;
+        }
+      }
+      if (emptied) {
+        map.delete(ptr);
+      } else if (nextVal !== val) {
+        map.set(ptr, nextVal);
+      }
+    }
+  };
+
+  const scrubSecretsFromRecord = (
+    record: Record<string, unknown>,
+    secretSegments: readonly (readonly string[])[],
+  ): Record<string, unknown> => {
+    if (secretSegments.length === 0) {
+      return record;
+    }
+    const next: Record<string, unknown> = {};
+    for (const [ptr, val] of Object.entries(record)) {
+      const segs = parsePointer(ptr);
+      if (segs === null || segs.length < 2 || segs[0] !== "draft") {
+        continue;
+      }
+      if (isSecretPointer(segs, secretSegments)) {
+        continue;
+      }
+      let nextVal = val;
+      let emptied = false;
+      for (const secret of secretSegments) {
+        if (segs.length < secret.length && pointerCovers(segs, secret)) {
+          const stripped = stripNestedSecret(nextVal, secret.slice(segs.length));
+          if (stripped.emptied) {
+            emptied = true;
+            break;
+          }
+          nextVal = stripped.value;
+        }
+      }
+      if (!emptied) {
+        next[ptr] = nextVal;
+      }
+    }
+    return next;
+  };
+
+  const recordPendingClears = (
+    state: TypedState,
+    prevDraft: unknown,
+    nextDraft: unknown,
+    version: number,
+  ) => {
+    const prevMap = flattenRawDraft(prevDraft);
+    const nextMap = flattenRawDraft(nextDraft);
+    for (const [ptr, nextVal] of nextMap) {
+      if (nextVal === EMPTY_DRAFT_LEAF) {
+        if (!prevMap.has(ptr) || prevMap.get(ptr) !== EMPTY_DRAFT_LEAF) {
+          state.pendingClears.set(ptr, version);
+        }
+      } else {
+        const nextSegs = parsePointer(ptr);
+        if (nextSegs !== null) {
+          for (const clearedPtr of [...state.pendingClears.keys()]) {
+            const clearedSegs = parsePointer(clearedPtr);
+            if (
+              clearedSegs !== null &&
+              (pointerCovers(clearedSegs, nextSegs) || pointerCovers(nextSegs, clearedSegs))
+            ) {
+              state.pendingClears.delete(clearedPtr);
+            }
+          }
+        }
+      }
+    }
+    for (const [ptr, prevVal] of prevMap) {
+      if (!nextMap.has(ptr) && prevVal !== EMPTY_DRAFT_LEAF) {
+        state.pendingClears.set(ptr, version);
+      }
+    }
+  };
+
   const capturePreRedrawPending = (
-    lastDiskFlat: Record<string, unknown>,
+    state: TypedState,
     currentDraft: unknown,
   ): { edited: Map<string, unknown>; cleared: Set<string> } => {
     const edited = new Map<string, unknown>();
@@ -1113,21 +1280,36 @@ export function createA2uiMirror(
     const curMap = flattenRawDraft(currentDraft);
     for (const [ptr, curVal] of curMap) {
       if (curVal === EMPTY_DRAFT_LEAF) {
-        if (Object.getOwnPropertyDescriptor(lastDiskFlat, ptr) !== undefined) {
+        if (
+          Object.getOwnPropertyDescriptor(state.lastDiskFlat, ptr) !== undefined ||
+          state.uncertainDiskKeys.has(ptr) ||
+          state.pendingClears.has(ptr)
+        ) {
           cleared.add(ptr);
         }
       } else {
         const diskVal =
-          Object.getOwnPropertyDescriptor(lastDiskFlat, ptr) !== undefined
-            ? lastDiskFlat[ptr]
+          Object.getOwnPropertyDescriptor(state.lastDiskFlat, ptr) !== undefined
+            ? state.lastDiskFlat[ptr]
             : undefined;
         if (diskVal === undefined || JSON.stringify(diskVal) !== JSON.stringify(curVal)) {
           edited.set(ptr, curVal);
         }
       }
     }
-    for (const ptr of Object.keys(lastDiskFlat)) {
+    for (const ptr of Object.keys(state.lastDiskFlat)) {
       if (!curMap.has(ptr)) {
+        cleared.add(ptr);
+      }
+    }
+    for (const ptr of state.uncertainDiskKeys) {
+      if (!curMap.has(ptr)) {
+        cleared.add(ptr);
+      }
+    }
+    for (const ptr of state.pendingClears.keys()) {
+      const curVal = curMap.get(ptr);
+      if (curVal === undefined || curVal === EMPTY_DRAFT_LEAF) {
         cleared.add(ptr);
       }
     }
@@ -1136,26 +1318,35 @@ export function createA2uiMirror(
 
   const hydrateTyped = (surfaceId: string, replaceExisting: boolean) => {
     const state = getTypedState(surfaceId);
-    if (state.timer !== null) {
+    const effectiveReplace = replaceExisting || state.activeHydration?.replaceExisting === true;
+    const priorTurn = state.turn;
+    const hadActiveHydrationAtStart = state.activeHydration !== null;
+    const hadPreExistingDraft =
+      drafts.has(surfaceId) || state.dirty || state.pendingClears.size > 0;
+    const hadPendingLocal = state.dirty || state.writing !== null || state.pendingClears.size > 0;
+    if ((effectiveReplace || priorTurn === undefined) && state.timer !== null) {
       clearTimeout(state.timer);
       state.timer = null;
     }
-    const priorTurn = state.turn;
-    const hadPendingLocal = state.dirty || state.writing !== null;
-    if (replaceExisting && !hadPendingLocal) {
+    if (effectiveReplace && !hadPendingLocal) {
       state.dirty = false;
     }
+    // C1 / H6: ONLY carry pre-redraw local edits/clears when `priorTurn !== undefined` (we held
+    // a confirmed turn for them). Unscoped edits from a locked or unfinished initial read are
+    // never carried across a redraw onto a newly returned turn.
     const preRedraw =
-      replaceExisting && hadPendingLocal
-        ? capturePreRedrawPending(state.lastDiskFlat, drafts.get(surfaceId))
+      effectiveReplace && priorTurn !== undefined && hadPendingLocal
+        ? capturePreRedrawPending(state, drafts.get(surfaceId))
         : { edited: new Map<string, unknown>(), cleared: new Set<string>() };
     state.hydratedOnce = true;
     state.hydrationGen += 1;
     const gen = state.hydrationGen;
     const tracker: HydrationTracker = {
       gen,
-      replaceExisting,
+      replaceExisting: effectiveReplace,
       priorTurn,
+      hadPreExistingDraft,
+      hadActiveHydrationAtStart,
       hadPendingLocal,
       preRedrawEdited: preRedraw.edited,
       preRedrawCleared: preRedraw.cleared,
@@ -1181,9 +1372,31 @@ export function createA2uiMirror(
           if (typedStates.get(surfaceId) !== state || state.hydrationGen !== gen) {
             return;
           }
+          const sameConfirmedTurn =
+            tracker.priorTurn !== undefined && answer.turn === tracker.priorTurn;
           const turnChanged = tracker.priorTurn !== undefined && answer.turn !== tracker.priorTurn;
-          if (turnChanged) {
+          const discardedUnscoped =
+            tracker.priorTurn === undefined &&
+            tracker.hadPreExistingDraft &&
+            (tracker.replaceExisting || !tracker.hadActiveHydrationAtStart);
+          const ownerOrDocChanged = turnChanged || discardedUnscoped;
+
+          // Incremental definition update (`!replaceExisting`) for the exact same confirmed
+          // `(owner, document)` turn: owner did not switch and this turn is already hydrated, so
+          // leave current in-memory draft (pending edits, sent fields, in-memory secrets) intact.
+          if (sameConfirmedTurn && !tracker.replaceExisting) {
+            return;
+          }
+
+          if (ownerOrDocChanged) {
             bumpSurfaceGen(surfaceId);
+            if (state.timer !== null) {
+              clearTimeout(state.timer);
+              state.timer = null;
+            }
+            state.sentValues.clear();
+            state.pendingClears.clear();
+            state.uncertainDiskKeys.clear();
           }
           state.turn = answer.turn;
           const entry = store.getState().surfaces[surfaceId];
@@ -1191,23 +1404,24 @@ export function createA2uiMirror(
             return;
           }
           const secretPaths = effectiveSecretPaths(surfaceId, entry.components);
+          const secretSegments = parseSecretSegments(secretPaths);
           const hydratedDraft = isRecord(answer.typed)
             ? typedToDraft(answer.typed, secretPaths)
             : undefined;
           const hydratedFlat =
             hydratedDraft !== undefined ? draftToTyped(hydratedDraft, secretPaths) : {};
           state.lastDiskFlat = hydratedFlat;
-          if (state.writing === null) {
+          if (state.writing === null || ownerOrDocChanged) {
             state.mayBePersisted = Object.keys(hydratedFlat).length > 0;
           }
 
-          // Combine local edits/clears: if the panel's backend document or owner changed
-          // (`turnChanged`), discard pre-redraw pending edits from the old document; if it is an
-          // ordinary full redraw of the same document (`!turnChanged`), preserve pending local
-          // edits and clears made before the redraw alongside edits made during hydration (H6).
+          // Combine local edits/clears:
+          // - Carry pre-redraw pending edits/clears ONLY on an ordinary redraw of the exact same
+          //   confirmed turn (`sameConfirmedTurn && tracker.hadPendingLocal`) (C1, H6).
+          // - Include fresh edits/clears recorded AFTER this hydration started.
           const combinedEdited = new Map<string, unknown>();
           const combinedCleared = new Set<string>();
-          if (!turnChanged && tracker.hadPendingLocal) {
+          if (sameConfirmedTurn && tracker.hadPendingLocal) {
             for (const [ptr, val] of tracker.preRedrawEdited) {
               combinedEdited.set(ptr, val);
             }
@@ -1223,17 +1437,21 @@ export function createA2uiMirror(
             combinedCleared.add(ptr);
             combinedEdited.delete(ptr);
           }
+          // H7: always filter combinedEdited against the current effective secret paths so a
+          // delayed hydration can never reintroduce a field reclassified as secret.
+          scrubSecretsFromMap(combinedEdited, secretSegments);
 
+          const rebuildFromHydrated = tracker.replaceExisting || ownerOrDocChanged;
           const hasLocalChanges = combinedEdited.size > 0 || combinedCleared.size > 0;
           if (!hasLocalChanges) {
             state.sentValues.clear();
-            if (turnChanged) {
+            if (ownerOrDocChanged || tracker.replaceExisting) {
               state.dirty = false;
             }
             if (hydratedDraft !== undefined) {
               drafts.set(surfaceId, hydratedDraft);
               notifyDraftHydrated(surfaceId, hydratedDraft);
-            } else if (replaceExisting && drafts.has(surfaceId)) {
+            } else if (rebuildFromHydrated && drafts.has(surfaceId)) {
               drafts.delete(surfaceId);
               notifyDraftHydrated(surfaceId, {});
             }
@@ -1258,9 +1476,12 @@ export function createA2uiMirror(
             }
           }
 
-          let merged: unknown = replaceExisting ? undefined : jsonClone(drafts.get(surfaceId));
+          let merged: unknown = rebuildFromHydrated ? undefined : jsonClone(drafts.get(surfaceId));
           if (!isContainer(merged)) {
             merged = undefined;
+          }
+          if (merged !== undefined && secretPaths.size > 0) {
+            merged = stripPathsFromDraft(merged, secretPaths);
           }
 
           let addedUntouched = false;
@@ -1284,7 +1505,7 @@ export function createA2uiMirror(
             }
           }
 
-          if (replaceExisting) {
+          if (rebuildFromHydrated) {
             for (const [ptr, val] of combinedEdited) {
               const eSegs = parsePointer(ptr);
               if (eSegs !== null && eSegs.length >= 2 && eSegs[0] === "draft") {
@@ -1298,7 +1519,7 @@ export function createA2uiMirror(
           }
 
           const finalDraft = isContainer(merged) ? merged : {};
-          if (addedUntouched || replaceExisting) {
+          if (addedUntouched || rebuildFromHydrated) {
             drafts.set(surfaceId, finalDraft);
             notifyDraftHydrated(surfaceId, finalDraft);
           }
@@ -1312,6 +1533,8 @@ export function createA2uiMirror(
                 void sendTyped(surfaceId);
               }, A2UI_TYPED_DEBOUNCE_MS);
             }
+          } else if (ownerOrDocChanged) {
+            state.dirty = false;
           }
         },
         (error: unknown) => {
@@ -1339,7 +1562,8 @@ export function createA2uiMirror(
   /**
    * Reconcile secret-field reclassifications on definition updates before `notify` replays `/draft`:
    * remember every path that was ever secret on this surface instance (preventing secret -> public
-   * downgrade exfiltration) and strip changed secret paths from in-memory `/draft` (H8).
+   * downgrade exfiltration) and strip changed secret paths from in-memory `/draft`, any active
+   * hydration tracker, `lastDiskFlat`, and `sentValues` (H7, H8).
    */
   const reconcileDefinitionSecrets = (
     surfaceId: string,
@@ -1376,12 +1600,38 @@ export function createA2uiMirror(
         changed.add(path);
       }
     }
-    if (changed.size > 0 && drafts.has(surfaceId)) {
-      const stripped = stripPathsFromDraft(drafts.get(surfaceId), changed);
-      if (stripped === undefined) {
-        drafts.delete(surfaceId);
-      } else {
-        drafts.set(surfaceId, stripped);
+    if (changed.size > 0) {
+      if (drafts.has(surfaceId)) {
+        const stripped = stripPathsFromDraft(drafts.get(surfaceId), changed);
+        if (stripped === undefined) {
+          drafts.delete(surfaceId);
+        } else {
+          drafts.set(surfaceId, stripped);
+        }
+      }
+      const changedSegments = parseSecretSegments(changed);
+      if (state.activeHydration !== null) {
+        scrubSecretsFromMap(state.activeHydration.preRedrawEdited, changedSegments);
+        scrubSecretsFromMap(state.activeHydration.edited, changedSegments);
+      }
+      state.lastDiskFlat = scrubSecretsFromRecord(state.lastDiskFlat, changedSegments);
+      for (const ptr of [...state.sentValues.keys()]) {
+        const segs = parsePointer(ptr);
+        if (segs !== null && isSecretPointer(segs, changedSegments)) {
+          state.sentValues.delete(ptr);
+        }
+      }
+      for (const ptr of [...state.pendingClears.keys()]) {
+        const segs = parsePointer(ptr);
+        if (segs !== null && isSecretPointer(segs, changedSegments)) {
+          state.pendingClears.delete(ptr);
+        }
+      }
+      for (const ptr of [...state.uncertainDiskKeys]) {
+        const segs = parsePointer(ptr);
+        if (segs !== null && isSecretPointer(segs, changedSegments)) {
+          state.uncertainDiskKeys.delete(ptr);
+        }
       }
     }
   };
@@ -1392,17 +1642,21 @@ export function createA2uiMirror(
     entry: A2uiSurfaceEntry | null,
     hasCreate: boolean,
     hadExisting: boolean,
+    hasDefinition: boolean,
   ) => {
     if (entry === null) {
       return;
     }
     if (!entry.catalogKnown || !hasDraftBinding(entry.components)) {
-      // Always invalidate any in-flight hydration when a replacement surface has no draft
-      // bindings so a delayed `a2ui.typed_get` reply can never land on the new surface (H6).
+      // Always invalidate any in-flight hydration when a surface has no draft bindings so a
+      // delayed `a2ui.typed_get` reply can never land on it, and reset `hydratedOnce`/`turn` so
+      // returning draft bindings re-hydrate and save cleanly (H6, M8).
       const existing = typedStates.get(surfaceId);
       if (existing !== undefined) {
         existing.hydrationGen += 1;
         existing.activeHydration = null;
+        existing.hydratedOnce = false;
+        existing.turn = undefined;
         if (existing.timer !== null) {
           clearTimeout(existing.timer);
           existing.timer = null;
@@ -1412,6 +1666,8 @@ export function createA2uiMirror(
           existing.mayBePersisted = false;
           existing.sentValues.clear();
           existing.lastDiskFlat = {};
+          existing.pendingClears.clear();
+          existing.uncertainDiskKeys.clear();
           existing.everSecretPaths.clear();
           bumpSurfaceGen(surfaceId);
         }
@@ -1425,7 +1681,14 @@ export function createA2uiMirror(
     const existingTyped = typedStates.get(surfaceId);
     if (hasCreate) {
       hydrateTyped(surfaceId, hadExisting);
-    } else if (existingTyped === undefined || !existingTyped.hydratedOnce) {
+    } else if (
+      hasDefinition ||
+      existingTyped === undefined ||
+      !existingTyped.hydratedOnce ||
+      (existingTyped.turn === undefined && existingTyped.hydrating === null)
+    ) {
+      // C2 / M8: re-validate authoritative owner/turn on incremental definition updates
+      // (`updateComponents`) and re-hydrate whenever bindings return after removal.
       hydrateTyped(surfaceId, false);
     }
   };
@@ -1439,121 +1702,164 @@ export function createA2uiMirror(
       clearTimeout(state.timer);
       state.timer = null;
     }
+    const queuedSurfaceGen = surfaceGens.get(surfaceId) ?? 0;
     const prev = state.writing ?? Promise.resolve(true);
     const run: Promise<boolean> = prev
-      .catch(() => true)
-      .then(async () => {
+      .catch(() => false)
+      .then(async (prevOk) => {
+        // H3: never let a queued follow-up write (such as an action retirement queued before an
+        // owner conflict) conceal a predecessor's failure or mutate the new owner's state.
+        if (!prevOk && (surfaceGens.get(surfaceId) ?? 0) !== queuedSurfaceGen) {
+          return false;
+        }
         while (state.hydrating !== null) {
           await state.hydrating.catch(() => undefined);
         }
-        for (;;) {
-          if (disposed || !state.dirty) {
-            return true;
-          }
-          if (typedStates.get(surfaceId) !== state) {
-            return true;
-          }
-          const entry = store.getState().surfaces[surfaceId];
-          if (entry === undefined) {
-            state.dirty = false;
-            return true;
-          }
-          // C2: never send an unscoped/turnless write when initial hydration never yielded a
-          // Rust-issued owner token (e.g. opened while locked). Keep in-memory draft intact and
-          // report unconfirmed so nothing is blind-written into a potentially switched account.
-          if (state.turn === undefined) {
-            return false;
-          }
-          const writeVersion = state.version;
-          const secretPaths = effectiveSecretPaths(surfaceId, entry.components);
-          const typed = draftToTyped(drafts.get(surfaceId), secretPaths, state.sentValues);
-          const isNonEmpty = Object.keys(typed).length > 0;
-          if (!isNonEmpty && !state.mayBePersisted) {
-            if (state.version === writeVersion) {
-              state.dirty = false;
-            }
-            return true;
-          }
-          // H4: mark `mayBePersisted` BEFORE dispatching any non-empty write so a lost reply after
-          // a backend commit can never skip a subsequent `{}` clear.
-          if (isNonEmpty) {
-            state.mayBePersisted = true;
-          }
-          const input = { surface_id: surfaceId, typed, turn: state.turn };
-          try {
-            const answer = await transport.call("a2ui.typed_keep", input);
-            if (disposed || typedStates.get(surfaceId) !== state) {
+        const writeLoop = async (): Promise<boolean> => {
+          for (;;) {
+            if (disposed || !state.dirty) {
               return true;
             }
-            state.turn = answer.turn;
-            state.mayBePersisted = isNonEmpty;
-            state.lastDiskFlat = typed;
-            if (state.version === writeVersion) {
+            if (typedStates.get(surfaceId) !== state) {
+              return true;
+            }
+            const entry = store.getState().surfaces[surfaceId];
+            if (entry === undefined) {
               state.dirty = false;
               return true;
             }
-            // A newer edit arrived while `a2ui.typed_keep` was in flight. If the draft became
-            // empty (cleared during flight) or no debounce timer is pending, immediately loop and
-            // persist the latest state so clears and flushes are never dropped.
-            const latestEntry = store.getState().surfaces[surfaceId];
-            if (latestEntry === undefined) {
-              state.dirty = false;
-              return true;
-            }
-            const latestTyped = draftToTyped(
-              drafts.get(surfaceId),
-              effectiveSecretPaths(surfaceId, latestEntry.components),
-              state.sentValues,
-            );
-            const latestIsEmpty = Object.keys(latestTyped).length === 0;
-            if (latestIsEmpty || state.timer === null) {
-              if (state.timer !== null) {
-                clearTimeout(state.timer);
-                state.timer = null;
-              }
-              continue;
-            }
-            return true;
-          } catch (error: unknown) {
-            if (disposed || typedStates.get(surfaceId) !== state) {
-              return true;
-            }
-            if (isLockedError(error)) {
-              // Preserve in-memory `/draft` text intact while locked; keep dirty and report unconfirmed.
+            // C2: never send an unscoped/turnless write when initial hydration never yielded a
+            // Rust-issued owner token (e.g. opened while locked). Keep in-memory draft intact and
+            // report unconfirmed so nothing is blind-written into a potentially switched account.
+            if (state.turn === undefined) {
               return false;
             }
-            if (isOwnerChangedError(error)) {
-              // H3: owner (or panel document) changed. Retire the stale draft from view and memory,
-              // trigger fresh hydration for the new owner so subsequent edits save cleanly, and
-              // report unconfirmed (`false`) so dismissal and `window_end` are not acknowledged.
-              drafts.delete(surfaceId);
-              notifyDraftHydrated(surfaceId, {});
-              state.turn = undefined;
-              state.dirty = false;
-              state.mayBePersisted = false;
-              state.sentValues.clear();
-              state.lastDiskFlat = {};
-              if (state.timer !== null) {
-                clearTimeout(state.timer);
-                state.timer = null;
+            const writeVersion = state.version;
+            const sendSurfaceGen = surfaceGens.get(surfaceId) ?? 0;
+            const sendTurn = state.turn;
+            const secretPaths = effectiveSecretPaths(surfaceId, entry.components);
+            const typed = draftToTyped(drafts.get(surfaceId), secretPaths, state.sentValues);
+            const isNonEmpty = Object.keys(typed).length > 0;
+            if (!isNonEmpty && !state.mayBePersisted) {
+              if (state.version === writeVersion) {
+                state.dirty = false;
+                for (const [ptr, ver] of [...state.pendingClears]) {
+                  if (ver <= writeVersion) {
+                    state.pendingClears.delete(ptr);
+                  }
+                }
+                state.uncertainDiskKeys.clear();
               }
-              bumpSurfaceGen(surfaceId);
+              return true;
+            }
+            // H4: mark `mayBePersisted` and record sent keys BEFORE dispatching any non-empty
+            // write so a lost reply after a backend commit can never skip a subsequent `{}` clear
+            // or resurrect cleared text across a full redraw.
+            if (isNonEmpty) {
+              state.mayBePersisted = true;
+              for (const ptr of Object.keys(typed)) {
+                state.uncertainDiskKeys.add(ptr);
+              }
+            }
+            const input = { surface_id: surfaceId, typed, turn: sendTurn };
+            try {
+              const answer = await transport.call("a2ui.typed_keep", input);
+              // H6: discard stale acknowledgements that resolve after the surface was disposed,
+              // replaced, or switched to a newer turn/generation.
+              if (
+                disposed ||
+                typedStates.get(surfaceId) !== state ||
+                (surfaceGens.get(surfaceId) ?? 0) !== sendSurfaceGen ||
+                state.turn !== sendTurn
+              ) {
+                return true;
+              }
+              state.turn = answer.turn;
+              state.mayBePersisted = isNonEmpty;
+              state.lastDiskFlat = typed;
+              for (const [ptr, ver] of [...state.pendingClears]) {
+                if (ver <= writeVersion) {
+                  state.pendingClears.delete(ptr);
+                }
+              }
+              if (state.version === writeVersion) {
+                state.uncertainDiskKeys.clear();
+                state.dirty = false;
+                return true;
+              }
+              // A newer edit arrived while `a2ui.typed_keep` was in flight. If the draft became
+              // empty (cleared during flight) or no debounce timer is pending, immediately loop and
+              // persist the latest state so clears and flushes are never dropped.
               const latestEntry = store.getState().surfaces[surfaceId];
-              if (latestEntry?.catalogKnown && hasDraftBinding(latestEntry.components)) {
-                hydrateTyped(surfaceId, true);
+              if (latestEntry === undefined) {
+                state.dirty = false;
+                return true;
               }
+              const latestTyped = draftToTyped(
+                drafts.get(surfaceId),
+                effectiveSecretPaths(surfaceId, latestEntry.components),
+                state.sentValues,
+              );
+              const latestIsEmpty = Object.keys(latestTyped).length === 0;
+              if (latestIsEmpty || state.timer === null) {
+                if (state.timer !== null) {
+                  clearTimeout(state.timer);
+                  state.timer = null;
+                }
+                continue;
+              }
+              return true;
+            } catch (error: unknown) {
+              if (disposed || typedStates.get(surfaceId) !== state) {
+                return true;
+              }
+              // H6: if a newer generation/turn already superseded this in-flight write, do NOT
+              // clobber the new owner's draft or turn, while still reporting unconfirmed on conflict
+              // or lock so callers from the old turn know it did not commit.
+              if ((surfaceGens.get(surfaceId) ?? 0) !== sendSurfaceGen || state.turn !== sendTurn) {
+                return isUnknownSurfaceError(error);
+              }
+              if (isLockedError(error)) {
+                // Preserve in-memory `/draft` text intact while locked; keep dirty and report unconfirmed.
+                return false;
+              }
+              if (isOwnerChangedError(error)) {
+                // H3: owner (or panel document) changed. Retire the stale draft from view and memory,
+                // trigger fresh hydration for the new owner so subsequent edits save cleanly, and
+                // report unconfirmed (`false`) so dismissal and `window_end` are not acknowledged.
+                drafts.delete(surfaceId);
+                notifyDraftHydrated(surfaceId, {});
+                state.turn = undefined;
+                state.dirty = false;
+                state.mayBePersisted = false;
+                state.sentValues.clear();
+                state.lastDiskFlat = {};
+                state.pendingClears.clear();
+                state.uncertainDiskKeys.clear();
+                if (state.timer !== null) {
+                  clearTimeout(state.timer);
+                  state.timer = null;
+                }
+                bumpSurfaceGen(surfaceId);
+                const latestEntry = store.getState().surfaces[surfaceId];
+                if (latestEntry?.catalogKnown && hasDraftBinding(latestEntry.components)) {
+                  hydrateTyped(surfaceId, true);
+                }
+                return false;
+              }
+              if (isUnknownSurfaceError(error)) {
+                state.dirty = false;
+                state.mayBePersisted = false;
+                return true;
+              }
+              // AD-18: never include typed text or raw error payloads in logs.
+              report("a2ui.typed_keep_failed", new Error("a2ui.typed_keep failed"));
               return false;
             }
-            if (isUnknownSurfaceError(error)) {
-              state.dirty = false;
-              state.mayBePersisted = false;
-              return true;
-            }
-            // AD-18: never include typed text or raw error payloads in logs.
-            report("a2ui.typed_keep_failed", new Error("a2ui.typed_keep failed"));
-            return false;
           }
-        }
+        };
+        const curOk = await writeLoop();
+        return prevOk && curOk;
       })
       .finally(() => {
         if (state.writing === run) {
@@ -1839,7 +2145,7 @@ export function createA2uiMirror(
     if (result.applied.length > 0) {
       notify(batch.surfaceId, result.applied, { revision, receivedAt });
     }
-    maybeHydrate(batch.surfaceId, result.entry, hasCreate, current !== null);
+    maybeHydrate(batch.surfaceId, result.entry, hasCreate, current !== null, definesSurface(batch));
   };
 
   /**
@@ -1972,7 +2278,7 @@ export function createA2uiMirror(
           : [stateMessage],
         meta,
       );
-      maybeHydrate(surfaceId, next, hasCreate, true);
+      maybeHydrate(surfaceId, next, hasCreate, true, defined);
     }
     for (const batch of buffered.filter((candidate) => candidate.revision > covered)) {
       receive(batch);
@@ -2228,6 +2534,14 @@ export function createA2uiMirror(
             draftToTyped(snapshotDraft, effectiveSecretPaths(surfaceId, entry.components)),
           )
         : new Map<string, string>();
+      const needsTurnCheck =
+        sentSnapshot.size > 0 ||
+        actionReferencesDraft(entry.components, request.sourceComponentId, request.event);
+      const expectedTurn = actionTypedState?.turn;
+      if (needsTurnCheck && (actionTypedState === undefined || expectedTurn === undefined)) {
+        // C2: never dispatch a draft-bearing action without a confirmed Rust-issued turn token.
+        return false;
+      }
       setEntry(surfaceId, { ...entry, pendingActionId: actionId });
       const release = () => {
         const latest = store.getState().surfaces[surfaceId];
@@ -2280,20 +2594,98 @@ export function createA2uiMirror(
           recordError(surfaceId, "ACTION_FAILED", `a2ui.action_emit failed: ${message}`);
         }
       };
-      let call: Promise<unknown>;
+      const dispatchAction = (): boolean => {
+        let call: Promise<unknown>;
+        try {
+          call = transport.call("a2ui.action_emit", {
+            surface_id: surfaceId,
+            action_id: actionId,
+            source_component_id: request.sourceComponentId,
+            event: request.event,
+            context: resolvedContext,
+          });
+        } catch (error) {
+          failed(error);
+          return false;
+        }
+        call.then(succeeded, failed);
+        return true;
+      };
+      if (!needsTurnCheck) {
+        return dispatchAction();
+      }
+      if (actionTypedState === undefined || expectedTurn === undefined) {
+        release();
+        return false;
+      }
+      let verifyCall: Promise<{
+        surface_id: string;
+        typed: Record<string, unknown>;
+        turn: number;
+      }>;
       try {
-        call = transport.call("a2ui.action_emit", {
-          surface_id: surfaceId,
-          action_id: actionId,
-          source_component_id: request.sourceComponentId,
-          event: request.event,
-          context: resolvedContext,
-        });
+        verifyCall = transport.call("a2ui.typed_get", { surface_id: surfaceId });
       } catch (error) {
         failed(error);
         return false;
       }
-      call.then(succeeded, failed);
+      verifyCall.then(
+        (answer) => {
+          if (
+            disposed ||
+            (surfaceGens.get(surfaceId) ?? 0) !== actionSurfaceGen ||
+            typedStates.get(surfaceId) !== actionTypedState
+          ) {
+            release();
+            return;
+          }
+          const latest = store.getState().surfaces[surfaceId];
+          if (latest === undefined) {
+            release();
+            return;
+          }
+          if (answer.turn !== expectedTurn) {
+            // C2: authoritative owner or panel document changed before submit. Block dispatch,
+            // release the action lock, invalidate the stale draft, and hydrate the new owner's view.
+            release();
+            bumpSurfaceGen(surfaceId);
+            actionTypedState.hydrationGen += 1;
+            actionTypedState.activeHydration = null;
+            if (actionTypedState.timer !== null) {
+              clearTimeout(actionTypedState.timer);
+              actionTypedState.timer = null;
+            }
+            actionTypedState.turn = answer.turn;
+            actionTypedState.dirty = false;
+            actionTypedState.sentValues.clear();
+            actionTypedState.pendingClears.clear();
+            actionTypedState.uncertainDiskKeys.clear();
+            const secretPaths = effectiveSecretPaths(surfaceId, latest.components);
+            const hydratedDraft = isRecord(answer.typed)
+              ? typedToDraft(answer.typed, secretPaths)
+              : undefined;
+            const hydratedFlat =
+              hydratedDraft !== undefined ? draftToTyped(hydratedDraft, secretPaths) : {};
+            actionTypedState.lastDiskFlat = hydratedFlat;
+            actionTypedState.mayBePersisted = Object.keys(hydratedFlat).length > 0;
+            if (hydratedDraft !== undefined) {
+              drafts.set(surfaceId, hydratedDraft);
+              notifyDraftHydrated(surfaceId, hydratedDraft);
+            } else {
+              drafts.delete(surfaceId);
+              notifyDraftHydrated(surfaceId, {});
+            }
+            return;
+          }
+          dispatchAction();
+        },
+        (error: unknown) => {
+          release();
+          if (!disposed && !isLockedError(error) && !isUnknownSurfaceError(error)) {
+            recordError(surfaceId, "ACTION_FAILED", "a2ui.typed_get failed before action");
+          }
+        },
+      );
       return true;
     },
     rememberDraft(surfaceId, value) {
@@ -2322,6 +2714,7 @@ export function createA2uiMirror(
       const typed = draftToTyped(cloned, secretPaths, state.sentValues);
       const isNonEmpty = Object.keys(typed).length > 0;
       state.version += 1;
+      recordPendingClears(state, prevDraft, cloned, state.version);
       if (state.timer !== null) {
         clearTimeout(state.timer);
         state.timer = null;

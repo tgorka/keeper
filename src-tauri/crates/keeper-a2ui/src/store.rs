@@ -1502,11 +1502,12 @@ impl Store {
                 surface_id: victim.clone(),
             });
         }
-        // Re-filter live typed rows BEFORE snapshotting `replaced` into `kept`
-        // whenever a definition update marks fields as secret, so reclassified
-        // secrets leave both live `typed` and any newly-kept snapshot at once (H8).
+        // Re-filter live `typed` and historical `kept_typed` rows BEFORE
+        // snapshotting `replaced` into `kept` whenever a definition update
+        // marks fields as secret, so reclassified secrets leave both live
+        // `typed` and every kept snapshot for this panel at once (H7, H8).
         let mut strip_secrets_on_disk = false;
-        if !redraw {
+        if previous.is_some() {
             let new_secrets = validate::secret_draft_paths(&definition.components);
             if !new_secrets.is_empty() {
                 changes.push(Change::StripTypedSecrets {
@@ -2599,10 +2600,11 @@ impl Store {
                 surface_id: victim.clone(),
             })
             .collect();
-        // Re-filter live typed rows BEFORE snapshotting `local` into `kept`
-        // when a same-document arrival reclassifies fields as secret (H8).
+        // Re-filter live `typed` and historical `kept_typed` rows BEFORE
+        // snapshotting `local` into `kept` when an arrival reclassifies fields
+        // as secret (H7, H8).
         let mut strip_secrets_on_disk = false;
-        if local.is_some() && same_doc {
+        if local.is_some() {
             let new_secrets = validate::secret_draft_paths(&parsed.components);
             if !new_secrets.is_empty() {
                 changes.push(Change::StripTypedSecrets {

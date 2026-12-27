@@ -714,4 +714,193 @@ describe("a rendered A2UI surface over the mirror", () => {
     expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/a": "unsubmitted text" });
     mirror.dispose();
   });
+
+  it("C2 live account switch refreshes draft on updateComponents and blocks sending A's draft even without refresh", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const form = [
+      { id: "root", component: "Column", children: ["first", "second", "send"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+      },
+    ];
+
+    // 1. Account switches to B and an incremental updateComponents arrives -> input immediately updates to B's saved text.
+    {
+      const { fake, mirror } = harness();
+      const surfaceId = "review_panel";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "A only" }, "alpha");
+      fake.seedTyped(surfaceId, { "/draft/a": "B saved" }, "beta");
+      mirror.start();
+      await flushTick();
+
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      expect(await screen.findByLabelText("First")).toHaveValue("A only");
+
+      fake.setOwner("beta");
+      await act(async () => {
+        fake.agent.upsert(surfaceId, { components: form });
+        await flushTick();
+      });
+      expect(screen.getByLabelText("First")).toHaveValue("B saved");
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        await flushTick();
+      });
+      expect(JSON.stringify(fake.actions)).not.toContain("A only");
+      expect(fake.actions[0]?.context).toEqual({ a: "B saved" });
+      unmount();
+      mirror.dispose();
+    }
+
+    // 2. Account switches to B with NO updateComponents at all -> clicking Send blocks A's draft and refreshes to B's text.
+    {
+      const { fake, mirror } = harness();
+      const surfaceId = "review_panel_direct";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "A only" }, "alpha");
+      fake.seedTyped(surfaceId, { "/draft/a": "B saved" }, "beta");
+      mirror.start();
+      await flushTick();
+
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      expect(await screen.findByLabelText("First")).toHaveValue("A only");
+
+      fake.setOwner("beta");
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        await flushTick();
+      });
+      expect(fake.actions).toHaveLength(0);
+      expect(screen.getByLabelText("First")).toHaveValue("B saved");
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+      unmount();
+      mirror.dispose();
+    }
+  });
+
+  it("H5 sparse array edit during hydration keeps row 0 and mixed numeric/named top-level keys round-trip", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const form = [
+      { id: "root", component: "Column", children: ["first", "second"] },
+      {
+        id: "first",
+        component: "TextField",
+        label: "First",
+        value: { "@path": "/draft/rows/0/a" },
+      },
+      {
+        id: "second",
+        component: "TextField",
+        label: "Second",
+        value: { "@path": "/draft/rows/1/b" },
+      },
+    ];
+
+    // 1. Editing row 1 while loading does not emit a clear tombstone for sparse hole at row 0.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "sparse_rows";
+      let releaseGet!: () => void;
+      const getGate = new Promise<void>((resolve) => {
+        releaseGet = resolve;
+      });
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/rows/0/a": "preserve" });
+      const mirror = createA2uiMirror({
+        subscribe: fake.transport.subscribe,
+        call: async (op, input) => {
+          if (op === "a2ui.typed_get") {
+            await getGate;
+          }
+          return fake.transport.call(op, input);
+        },
+      });
+      mirror.start();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("Second", "fresh");
+      await act(async () => {
+        releaseGet();
+        await flushTick();
+      });
+      expect(await mirror.flushTyped(surfaceId)).toBe(true);
+      expect(fake.peekTyped(surfaceId)).toEqual({
+        "/draft/rows/0/a": "preserve",
+        "/draft/rows/1/b": "fresh",
+      });
+      expect(screen.getByLabelText("First")).toHaveValue("preserve");
+      expect(screen.getByLabelText("Second")).toHaveValue("fresh");
+      unmount();
+      mirror.dispose();
+    }
+
+    // 2. Mixed numeric `/draft/0` and named `/draft/b` top-level keys persist and hydrate cleanly.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "mixed_keys";
+      const mixed = [
+        { id: "root", component: "Column", children: ["first", "second"] },
+        { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/0" } },
+        { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+      ];
+      fake.agent.upsert(surfaceId, { components: mixed });
+      let mirror = createA2uiMirror(fake.transport);
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("Second", "keep");
+      await type("First", "zero");
+      expect(await mirror.flushTyped(surfaceId)).toBe(true);
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/0": "zero", "/draft/b": "keep" });
+      unmount();
+      mirror.dispose();
+
+      mirror = createA2uiMirror(fake.transport);
+      mirror.start();
+      await flushTick();
+      expect(mirror.draft(surfaceId)).toEqual({ "0": "zero", b: "keep" });
+      mirror.dispose();
+    }
+  });
+
+  it("M9 an action context property named call sends and retires its raw draft field", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const { fake, mirror } = harness();
+    const surfaceId = "call_prop_form";
+    const components = [
+      { id: "root", component: "Column", children: ["first", "send"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { call: { "@path": "/draft/a" } } } },
+      },
+    ];
+    fake.agent.upsert(surfaceId, { components });
+    fake.seedTyped(surfaceId, { "/draft/a": "sent" });
+    mirror.start();
+    await flushTick();
+
+    await act(async () => {
+      render(view(mirror, surfaceId));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await flushTick();
+    });
+    await mirror.flushTyped(surfaceId);
+
+    expect(fake.actions[0]?.context).toEqual({ call: "sent" });
+    expect(fake.peekTyped(surfaceId)).toBeNull();
+    mirror.dispose();
+  });
 });

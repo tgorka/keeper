@@ -178,3 +178,72 @@ it("does not acknowledge window_end when A2UI typed_keep hits an owner conflict 
   expect(base.peekTyped("account_form")).toBeNull();
   expect(windowEndSaid).not.toHaveBeenCalled();
 });
+
+it("does not acknowledge window_end when a queued retirement follows a conflicting typed_keep (H3)", async () => {
+  const form = [
+    { id: "root", component: "Column", children: ["first", "second", "send"] },
+    { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+    { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+    {
+      id: "send",
+      component: "Button",
+      label: "Send",
+      action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+    },
+  ];
+  const base = createMemoryA2uiTransport({ holdActions: true });
+  base.setOwner("alpha");
+  base.agent.upsert("review_panel", { components: form });
+  let releaseKeep!: () => void;
+  const keepGate = new Promise<void>((resolve) => {
+    releaseKeep = resolve;
+  });
+  let refused = false;
+  let dispatched = false;
+  resetA2uiAppForTest({
+    subscribe: base.transport.subscribe,
+    call: async (op, input) => {
+      if (op === "a2ui.typed_keep" && !dispatched) {
+        dispatched = true;
+        await keepGate;
+      }
+      try {
+        return await base.transport.call(op, input);
+      } catch (err) {
+        if ((err as { reason?: string }).reason === "a2ui_typed_owner_changed") {
+          refused = true;
+        }
+        throw err;
+      }
+    },
+  });
+  startA2uiSurfaces();
+  await settle();
+
+  const app = a2uiApp();
+  app.rememberDraft("review_panel", { a: "sent", b: "must save" });
+  await vi.advanceTimersByTimeAsync(2_100);
+  expect(dispatched).toBe(true);
+
+  app.emitAction("review_panel", {
+    sourceComponentId: "send",
+    event: "send",
+    context: { a: "sent" },
+  });
+  await settle();
+  base.releaseActions();
+  await settle();
+  base.setOwner("beta");
+
+  const stop = followEnd();
+  say({ page: 7, token: 21, keep: false });
+  await settle();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+
+  releaseKeep();
+  await settle();
+  stop();
+
+  expect(refused).toBe(true);
+  expect(windowEndSaid).not.toHaveBeenCalled();
+});

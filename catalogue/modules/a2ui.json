@@ -1861,7 +1861,7 @@
             "type": "string"
           },
           "turn": {
-            "description": "The required token returned by `a2ui.typed_get` for the active account\nand panel document generation. Missing, unknown, or stale tokens are\nrefused with `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is\nwritten.",
+            "description": "The required token returned by `a2ui.typed_get` for the active account\nand panel document generation. Omitting this field is refused with\n`INVALID_ARGUMENT`; an unknown or stale token is refused with\n`CONFLICT` (`a2ui_typed_owner_changed`) and nothing is written.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
