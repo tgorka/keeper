@@ -3253,5 +3253,199 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "stale card must NEVER publish after symlinked server_dir attack (INV-2)"
         );
         hq3.shutdown().await;
+
+        // 39. Round-22 Finding #1 (symlinked `server_dir` MUST NOT bypass
+        //     fallback-only `domains.left` markers or accept authorization
+        //     writes into the symlink target!):
+        //     Combine #20 + #38:
+        //     1. Ana departs `crew` with only `domains.left` recording departure
+        //        (`waiting-stale.json.new` blocked).
+        //     2. Restart offline with `server_dir` symlinked to an empty decoy
+        //        directory -> `load_domains_strict` MUST fail closed (`Unreadable`)
+        //        and discovery MUST NOT write `authorization.json` through the
+        //        symlink!
+        //     3. Restore real `server_dir` WITHOUT restarting, restore card
+        //        readability, and run discovery listing `crew` -> reloads real
+        //        `domains.json`, drains `ana_card`, ZERO publish (INV-2)!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let stale_staged =
+            databases::waiting_stale_file(&world.data_dir(), &address).with_extension("json.new");
+        std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("ana departs crew with fallback-only domains.left");
+        hq.shutdown().await;
+        std::fs::remove_dir(&stale_staged).expect("unblock waiting-stale.json.new");
+        assert!(
+            !databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
+            "precondition: fallback-only departure (not in waiting-stale.json)"
+        );
+        assert!(
+            databases::load_domains_strict(&world.data_dir(), &address)
+                .expect("loads")
+                .is_kept("crew"),
+            "precondition: recorded only in domains.left"
+        );
+        let sdir = databases::server_dir(&world.data_dir(), &address);
+        let parked_sdir = world.data_dir().join("parked-sdir-39");
+        let empty_decoy = tempfile::tempdir().expect("empty decoy target");
+        std::fs::rename(&sdir, &parked_sdir).expect("park real server_dir");
+        symlink(empty_decoy.path(), &sdir).expect("symlink server_dir -> empty decoy");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        // Discovery while symlinked MUST NOT write authorization.json or
+        // domains.json into the decoy directory!
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("discovery fails closed on symlinked server_dir");
+        assert!(
+            !empty_decoy.path().join("authorization.json").exists(),
+            "discovery must NOT write authorization.json through a symlinked server_dir"
+        );
+        assert!(
+            !empty_decoy.path().join("domains.json").exists(),
+            "discovery must NOT write domains.json through a symlinked server_dir"
+        );
+        // Restore real `server_dir` WITHOUT restarting, restore card readability,
+        // and run first real discovery listing `crew`!
+        std::fs::remove_file(&sdir).expect("remove symlink");
+        std::fs::rename(&parked_sdir, &sdir).expect("restore real server_dir");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("recovery discovery reloads real domains.json and drains crew");
+        until(
+            "crew links cleanly after symlinked server_dir restored",
+            || linked(&hq2, "crew"),
+        )
+        .await;
+        assert!(
+            !ana_card.exists(),
+            "fallback-only domains.left must still drain Ana's stale card without restart"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "fallback-only stale card must NEVER publish after symlinked server_dir restart (INV-2)"
+        );
+        hq2.shutdown().await;
+
+        // 40. Round-22 Finding #2 (uninspectable directories belonging to Ana
+        //     MUST NOT expose Ana's domain names in Bob's user-visible
+        //     `domains.left` ("You left") on EITHER the `Loaded` OR `Unreadable`
+        //     paths, while keeping internal conservative markers in
+        //     `waiting-stale.json` until ownership is resolved!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_card = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana")
+            .join("drive-card.toml.json");
+        // Switch from Ana to Bob (Bob only belongs to `own` and `makidrive`, NEVER `crew`!).
+        let bob_discovery = routes::Discovery {
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            ..described(&without_crew)
+        };
+        *lock(&world.routes.redeem_discovery) = Some(bob_discovery.clone());
+        *lock(&world.routes.discovery) = Some(Ok(bob_discovery.clone()));
+        server.online.store(true, Ordering::SeqCst);
+        hq.pair_redeem("0123456789ABCDEFGHJKMNPQ")
+            .await
+            .expect("switch to bob");
+        until("bob own links", || linked(&hq, "own")).await;
+        // Make Ana's `crew/` directory inaccessible (`chmod 000`)!
+        let crew_dir = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 ana crew dir");
+        // (a) Ordinary `Loaded` discovery for Bob omitting `crew`:
+        hq.apply_discovery(generation(&hq), Ok(bob_discovery.clone()))
+            .await
+            .expect("bob Loaded discovery with inaccessible ana crew dir");
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "bob"),
+            "internal conservative marker retained for uninspectable crew"
+        );
+        assert!(
+            !hq.domains().borrow().left.iter().any(|l| l.name == "crew"),
+            "Bob's user-visible domains.left must NOT expose Ana's inaccessible domain name on Loaded path"
+        );
+        assert!(
+            !databases::load_domains_strict(&world.data_dir(), &address)
+                .expect("loads")
+                .left
+                .iter()
+                .any(|l| l.name == "crew"),
+            "Bob's persisted domains.json must NOT expose Ana's inaccessible domain name"
+        );
+        hq.shutdown().await;
+        // (b) Unreadable-state discovery for Bob omitting `crew`:
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        let bob_domains_backup = std::fs::read(&domains_path).expect("read bob domains.json");
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt bob domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        hq2.apply_discovery(generation(&hq2), Ok(bob_discovery.clone()))
+            .await
+            .expect("bob Unreadable discovery with inaccessible ana crew dir");
+        assert!(
+            !hq2.domains().borrow().left.iter().any(|l| l.name == "crew"),
+            "Bob's user-visible domains.left must NOT expose Ana's inaccessible domain name on Unreadable path"
+        );
+        // (c) Restore `crew/` and repair Bob's `domains.json`: Bob's next
+        //     discovery confirms Bob has no replica in `crew/`, clears
+        //     `(crew, bob)` cleanly, preserves Ana's files, and never lists
+        //     `crew` in Bob's `domains.left`!
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 crew dir");
+        std::fs::write(&domains_path, &bob_domains_backup).expect("repair bob domains.json");
+        hq2.apply_discovery(generation(&hq2), Ok(bob_discovery))
+            .await
+            .expect("bob recovery clears non-owned marker");
+        assert!(
+            !databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "bob"),
+            "non-owned conservative marker cleared once crew/ is readable"
+        );
+        assert!(
+            !hq2.domains().borrow().left.iter().any(|l| l.name == "crew"),
+            "Bob's domains.left still never exposes Ana's domain name"
+        );
+        assert!(
+            ana_card.exists(),
+            "Bob's recovery must not delete Ana's waiting card"
+        );
+        hq2.shutdown().await;
     }
 }

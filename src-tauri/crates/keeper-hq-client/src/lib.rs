@@ -1916,31 +1916,19 @@ impl Hq {
                     let left_at = sessions::now_ms();
                     let mut any_left = false;
                     // Uninspectable or symlinked `<db>` directories: retain
-                    // stale markers and defer ALL destructive cleanup!
+                    // conservative internal cleanup markers in `pending` /
+                    // `waiting-stale.json` ONLY; withhold user-visible
+                    // `domains.left` entries until actor ownership is
+                    // established so another actor's domain names never leak
+                    // into "You left"!
                     for name in &omitted_uninspectable {
                         pending.insert(databases::StaleWaiting {
                             database: name.clone(),
                             actor_id: pairing.actor_id.clone(),
                         });
-                        let mut inner = lock(&self.inner);
-                        if inner.generation != generation {
-                            return Ok(());
-                        }
-                        if !inner.domains.is_kept(name) {
-                            inner.domains.leave(
-                                name,
-                                Unsent {
-                                    outbox: 0,
-                                    graph_intents: 0,
-                                    unreadable: true,
-                                },
-                                left_at,
-                            );
-                            any_left = true;
-                        }
                     }
                     for name in &omitted_held {
-                        let (drop_ok, replica_present_or_unreadable) =
+                        let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) =
                             if databases::is_real_database_dir(&data_dir, &server, name) {
                                 let state_dir = databases::files_state(
                                     &data_dir,
@@ -1975,22 +1963,24 @@ impl Hq {
                                         &pairing.actor_id,
                                     ),
                                 );
-                                let replica_present_or_unreadable = !matches!(
-                                    std::fs::symlink_metadata(databases::replica(
-                                        &data_dir,
-                                        &server,
-                                        name,
-                                        &pairing.actor_id,
-                                    )),
-                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                                );
-                                (drop_ok, replica_present_or_unreadable)
+                                match std::fs::symlink_metadata(databases::replica(
+                                    &data_dir,
+                                    &server,
+                                    name,
+                                    &pairing.actor_id,
+                                )) {
+                                    Ok(meta) => (drop_ok, meta.is_file(), true),
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        (drop_ok, false, false)
+                                    }
+                                    Err(_) => (drop_ok, false, true),
+                                }
                             } else {
                                 // Refuse destructive cleanup through a symlinked
                                 // or missing/unreadable database directory.
-                                (false, true)
+                                (false, false, true)
                             };
-                        if replica_present_or_unreadable {
+                        if confirmed_actor_replica {
                             let mut inner = lock(&self.inner);
                             if inner.generation != generation {
                                 return Ok(());
@@ -2160,17 +2150,22 @@ impl Hq {
                     }
                     // Fallback durability if `waiting-stale.json` failed to
                     // persist on initial departure: durably record every
-                    // departing domain in `domains.json` (`kept = true`) BEFORE
-                    // retirement so a crash before retry still triggers drain
-                    // on rejoin!
+                    // actor-owned departing domain in `domains.json` (`kept =
+                    // true`) BEFORE retirement so a crash before retry still
+                    // triggers drain on rejoin — withholding uninspectable
+                    // directories whose actor ownership is not established!
                     if !stale_saved && !departing_names.is_empty() {
                         let left_at = sessions::now_ms();
+                        let mut wrote_any = false;
                         {
                             let mut inner = lock(&self.inner);
                             if inner.generation != generation {
                                 return Ok(());
                             }
                             for name in &departing_names {
+                                if uninspectable_omitted.contains(name) {
+                                    continue;
+                                }
                                 inner.domains.leave(
                                     name,
                                     Unsent {
@@ -2180,9 +2175,12 @@ impl Hq {
                                     },
                                     left_at,
                                 );
+                                wrote_any = true;
                             }
                         }
-                        let _ = self.persist_domains(&data_dir, &server, Some(generation));
+                        if wrote_any {
+                            let _ = self.persist_domains(&data_dir, &server, Some(generation));
+                        }
                     }
                     {
                         let mut inner = lock(&self.inner);
@@ -2465,40 +2463,48 @@ impl Hq {
         let mut crashed_domains_changed = false;
         let mut drop_results: Vec<(String, bool, bool)> = Vec::new();
         for name in &crashed_omitted {
-            let (drop_ok, replica_exists) = if !uninspectable_omitted.contains(name)
-                && databases::is_real_database_dir(&data_dir, &server, name)
-            {
-                let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
-                let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
-                let (server_name, domain) = (server.as_str().to_owned(), name.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    let index_gone = databases::remove_search_index(&index);
-                    let _ = keeper_files::local::leave(
-                        &keeper_files::Layout::under(&state_dir),
-                        &server_name,
-                        &domain,
+            let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) =
+                if !uninspectable_omitted.contains(name)
+                    && databases::is_real_database_dir(&data_dir, &server, name)
+                {
+                    let state_dir =
+                        databases::files_state(&data_dir, &server, name, &pairing.actor_id);
+                    let index =
+                        databases::search_index(&data_dir, &server, name, &pairing.actor_id);
+                    let (server_name, domain) = (server.as_str().to_owned(), name.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let index_gone = databases::remove_search_index(&index);
+                        let _ = keeper_files::local::leave(
+                            &keeper_files::Layout::under(&state_dir),
+                            &server_name,
+                            &domain,
+                        );
+                        let _ = index_gone;
+                    })
+                    .await;
+                    let drop_ok = self.drop_waiting_settings(
+                        &data_dir,
+                        &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
                     );
-                    let _ = index_gone;
-                })
-                .await;
-                let drop_ok = self.drop_waiting_settings(
-                    &data_dir,
-                    &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
-                );
-                let replica_exists = !matches!(
-                    std::fs::symlink_metadata(databases::replica(
+                    match std::fs::symlink_metadata(databases::replica(
                         &data_dir,
                         &server,
                         name,
                         &pairing.actor_id,
-                    )),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                );
-                (drop_ok, replica_exists)
-            } else {
-                (false, true)
-            };
-            if replica_exists {
+                    )) {
+                        Ok(meta) => (drop_ok, meta.is_file(), true),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            (drop_ok, false, false)
+                        }
+                        Err(_) => (drop_ok, false, true),
+                    }
+                } else {
+                    (false, false, true)
+                };
+            // Only record user-visible `domains.left` ("You left") when THIS
+            // actor's own replica file is confirmed on disk — never expose
+            // another actor's uninspectable domain name in the UI!
+            if confirmed_actor_replica {
                 let left_at = sessions::now_ms();
                 let mut inner = lock(&self.inner);
                 if inner.generation != generation {
@@ -2517,7 +2523,7 @@ impl Hq {
                     crashed_domains_changed = true;
                 }
             }
-            drop_results.push((name.clone(), drop_ok, replica_exists));
+            drop_results.push((name.clone(), drop_ok, replica_present_or_unreadable));
         }
         for (name, _) in &left {
             let drop_ok = self.drop_waiting_settings(
