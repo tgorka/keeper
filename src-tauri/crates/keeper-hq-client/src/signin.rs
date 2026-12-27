@@ -435,7 +435,7 @@ pub(crate) struct SignInMemo {
 
 /// An enrollment response issued by the server while this device's protected
 /// store locked mid-flight or hit a recoverable persistence error, held in a
-/// FIFO queue until reconciled against `started_from` (Round 12, #1, #2, #4).
+/// FIFO queue until reconciled against `started_from` (Round 12/13).
 #[derive(Debug)]
 pub(crate) struct PendingEnrolled {
     server: ServerUrl,
@@ -444,19 +444,43 @@ pub(crate) struct PendingEnrolled {
     sent_host: String,
     enrolled_host: Option<String>,
     subject_hash: Option<String>,
+    ask: Ask,
+}
+
+/// Queue entry in [`Hq::pending_enrolled`]: `awaiting_retry` marks an item
+/// that hit a transient persistence error so `consider_sign_in` for unrelated
+/// servers does not spin-loop re-attempting it before the next backoff tick
+/// (Round 13, P1 #4).
+#[derive(Debug)]
+pub(crate) struct QueuedEnrolled {
+    pending: PendingEnrolled,
+    awaiting_retry: bool,
 }
 
 enum KeepOutcome {
     /// Persisted and restarted (if still the active server and not stopped).
     Kept,
+    /// Persisted into keychain/disk AND mirrored into `inner.pairing`, but the
+    /// subsequent `restart()` failed (e.g. transient keychain read error);
+    /// callers must NOT re-queue or re-enter `consider_sign_in` (Round 13, #5).
+    RestartFailed(ServerUrl),
     /// Pairing moved on before persistence; discarded device was revoked.
     RevokedOrphan,
     /// Protected store is locked; caller retains `PendingEnrolled` in queue.
     DeferredLocked(PendingEnrolled),
-    /// Recoverable keychain/persistence failure; caller retains
-    /// `PendingEnrolled` in queue and retries reconciliation (Round 12, #4).
+    /// Recoverable keychain/persistence/contention failure; caller retains
+    /// `PendingEnrolled` in queue (per-server) and retries reconciliation
+    /// without blocking unrelated servers (Round 13, #1, #4).
     RetryableError {
         pending: PendingEnrolled,
+        error: HqError,
+    },
+    /// Non-recoverable state/ownership refusal (corrupt `domains.json` or
+    /// `waiting-stale.json`, ambiguous kept-drive ownership): retire from the
+    /// retry queue so unrelated servers are never blocked (Round 13, #4).
+    PermanentError {
+        server: ServerUrl,
+        ask: Ask,
         error: HqError,
     },
 }
@@ -560,26 +584,58 @@ fn json_sentence(error: serde_json::Error) -> HqError {
 }
 
 impl Hq {
-    fn push_pending_enrolled_back(&self, pending: PendingEnrolled) {
+    fn push_pending_enrolled_back(&self, pending: PendingEnrolled, awaiting_retry: bool) {
         let mut queue = lock(&self.pending_enrolled);
-        queue.push_back(pending);
+        queue.push_back(QueuedEnrolled {
+            pending,
+            awaiting_retry,
+        });
         self.pending_enrolled_count
             .store(queue.len(), Ordering::SeqCst);
     }
 
-    fn push_pending_enrolled_front(&self, pending: PendingEnrolled) {
+    fn push_pending_enrolled_front_all(
+        &self,
+        items: impl DoubleEndedIterator<Item = QueuedEnrolled>,
+    ) {
         let mut queue = lock(&self.pending_enrolled);
-        queue.push_front(pending);
+        for item in items.rev() {
+            queue.push_front(item);
+        }
         self.pending_enrolled_count
             .store(queue.len(), Ordering::SeqCst);
     }
 
-    fn pop_pending_enrolled(&self) -> Option<PendingEnrolled> {
+    fn drain_all_pending_enrolled(&self) -> Vec<QueuedEnrolled> {
         let mut queue = lock(&self.pending_enrolled);
-        let item = queue.pop_front();
-        self.pending_enrolled_count
-            .store(queue.len(), Ordering::SeqCst);
-        item
+        let items: Vec<QueuedEnrolled> = queue.drain(..).collect();
+        self.pending_enrolled_count.store(0, Ordering::SeqCst);
+        items
+    }
+
+    fn mark_all_pending_enrolled_ready(&self) {
+        let mut queue = lock(&self.pending_enrolled);
+        for item in queue.iter_mut() {
+            item.awaiting_retry = false;
+        }
+    }
+
+    fn has_ready_pending_enrolled(&self) -> bool {
+        if self.pending_enrolled_count.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        lock(&self.pending_enrolled)
+            .iter()
+            .any(|item| !item.awaiting_retry)
+    }
+
+    pub(super) fn has_pending_enrolled_for(&self, server: &ServerUrl) -> bool {
+        if self.pending_enrolled_count.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        lock(&self.pending_enrolled)
+            .iter()
+            .any(|item| &item.pending.server == server)
     }
 
     pub(super) fn has_pending_enrolled(&self) -> bool {
@@ -756,13 +812,13 @@ impl Hq {
             }
             return;
         }
-        // Reconcile any queued enrollment credentials issued before a lock or
-        // transient persistence failure BEFORE starting a new sign-in attempt
-        // (Round 12, #1, #4).
+        // Reconcile any READY queued enrollment credentials BEFORE starting a
+        // new sign-in attempt; backoff-waiting items for OTHER servers never
+        // block the active server from enrolling (Round 13, P1 #4).
         if self.is_flushing_pending_enrolled() {
             return;
         }
-        if self.has_pending_enrolled() {
+        if self.has_ready_pending_enrolled() {
             if self
                 .flushing_pending_enrolled
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -770,7 +826,7 @@ impl Hq {
             {
                 return;
             }
-            if !self.has_pending_enrolled() {
+            if !self.has_ready_pending_enrolled() {
                 self.flushing_pending_enrolled
                     .store(false, Ordering::SeqCst);
             } else {
@@ -794,6 +850,20 @@ impl Hq {
         let Some(server) = inner.server.clone() else {
             return;
         };
+        // If THIS server still has an issued credential awaiting backoff
+        // reconciliation retry, do not start a duplicate `/devices/enroll` for
+        // it; unrelated servers are unaffected (Round 13, P1 #4).
+        if self.has_pending_enrolled_for(&server) {
+            let retry_inactive = inner
+                .sign_in
+                .retry
+                .as_ref()
+                .is_none_or(tokio::task::AbortHandle::is_finished);
+            if retry_inactive {
+                self.retry_sign_in(&mut inner);
+            }
+            return;
+        }
         let mut cancelled = false;
         if let Some(running) = &inner.sign_in.running {
             if running.account == account || running.committed.load(Ordering::SeqCst) {
@@ -831,9 +901,15 @@ impl Hq {
             }
             return;
         }
+        // `Outcome::Unsure` is settled for incidental `consider_sign_in` calls
+        // (such as another server's deferred credential draining) so it never
+        // auto-enrolls a duplicate device; explicit `Hq::reconcile()` clears
+        // `Outcome::Unsure` before calling `consider_sign_in` (Round 13, #3).
         let settled = matches!(
             inner.sign_in.outcome,
-            Some(Outcome::NotOffered | Outcome::SignedOut | Outcome::Refused(_))
+            Some(
+                Outcome::NotOffered | Outcome::SignedOut | Outcome::Refused(_) | Outcome::Unsure(_)
+            )
         );
         if settled && inner.sign_in.tried.as_ref() == Some(&account) {
             drop(inner);
@@ -1021,63 +1097,141 @@ impl Hq {
                 inner.sign_in.retry = None;
                 inner.sign_in.retry_wait = Some((wait * 2).min(ATTEST_RETRY_MAX));
             }
+            // Mark backoff-waiting deferred credentials ready for this retry
+            // pass (Round 13, P1 #4).
+            hq.mark_all_pending_enrolled_ready();
             hq.consider_sign_in();
         });
         inner.sign_in.retry = Some(waiting.abort_handle());
     }
 
-    /// Reconciles every queued [`PendingEnrolled`] in FIFO order once
-    /// `may_work_now()` returns `true`, re-queueing at the front if the store
-    /// re-locks or hits a recoverable persistence error (Round 12, #1, #4).
+    /// Reconciles every READY queued [`PendingEnrolled`] in FIFO order once
+    /// `may_work_now()` returns `true`. Per-server errors never head-of-line
+    /// block unrelated servers: transient failures stay queued for backoff
+    /// retry, while non-recoverable state/ownership failures are retired with
+    /// an explicit log/outcome (Round 13, #1, #3, #4, #5).
     async fn reconcile_pending_enrolled(&self) {
         let _sending = Arc::clone(&self.sending).read_owned().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            self.flushing_pending_enrolled
+                .store(false, Ordering::SeqCst);
+            return;
+        }
+        let work = self.drain_all_pending_enrolled();
+        let mut keep_for_later: Vec<QueuedEnrolled> = Vec::new();
+        let mut failed_servers: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut reconciled_any = false;
         let mut needs_retry = false;
-        let mut retry_error: Option<String> = None;
+        let mut restart_failed_server: Option<ServerUrl> = None;
+        let mut retry_errors: Vec<(ServerUrl, String)> = Vec::new();
+        let mut permanent_errors: Vec<(ServerUrl, Ask, String)> = Vec::new();
 
-        while let Some(pending) = self.pop_pending_enrolled() {
-            match self.keep_enrolled(pending).await {
+        let mut iter = work.into_iter();
+        while let Some(item) = iter.next() {
+            if item.awaiting_retry || failed_servers.contains(item.pending.server.as_str()) {
+                keep_for_later.push(QueuedEnrolled {
+                    pending: item.pending,
+                    awaiting_retry: true,
+                });
+                needs_retry = true;
+                continue;
+            }
+            match self.keep_enrolled(item.pending, false).await {
                 KeepOutcome::Kept | KeepOutcome::RevokedOrphan => {
                     reconciled_any = true;
                 }
+                KeepOutcome::RestartFailed(server) => {
+                    reconciled_any = true;
+                    restart_failed_server = Some(server);
+                }
                 KeepOutcome::DeferredLocked(pending) => {
-                    self.push_pending_enrolled_front(pending);
+                    keep_for_later.push(QueuedEnrolled {
+                        pending,
+                        awaiting_retry: false,
+                    });
+                    keep_for_later.extend(iter);
                     needs_retry = true;
                     break;
                 }
                 KeepOutcome::RetryableError { pending, error } => {
                     tracing::warn!(
+                        server = %pending.server.as_str(),
                         %error,
                         "the agents server's deferred credential could not be kept; retaining for retry"
                     );
-                    self.push_pending_enrolled_front(pending);
-                    retry_error = Some(error.to_string());
+                    let server = pending.server.clone();
+                    failed_servers.insert(server.as_str().to_owned());
+                    retry_errors.push((server, error.to_string()));
+                    keep_for_later.push(QueuedEnrolled {
+                        pending,
+                        awaiting_retry: true,
+                    });
                     needs_retry = true;
-                    break;
+                }
+                KeepOutcome::PermanentError { server, ask, error } => {
+                    tracing::error!(
+                        server = %server.as_str(),
+                        %error,
+                        "deferred server credential could not be persisted due to non-recoverable \
+                         domain or ownership state; retiring from retry queue"
+                    );
+                    permanent_errors.push((server, ask, error.to_string()));
                 }
             }
         }
+        if !keep_for_later.is_empty() {
+            self.push_pending_enrolled_front_all(keep_for_later.into_iter());
+        }
 
         let stopped = self.stopped.load(Ordering::SeqCst);
+        let unlocked = self.may_work_now();
+        let account_now = unlocked.then(|| self.sign_in.account());
         let consider_again = {
             let mut inner = lock(&self.inner);
             self.flushing_pending_enrolled
                 .store(false, Ordering::SeqCst);
-            if let Some(why) = retry_error {
-                let outcome = Outcome::Failed(why);
+            let current_server = inner.server.clone();
+            let current_restart_failed = restart_failed_server
+                .as_ref()
+                .is_some_and(|s| current_server.as_ref() == Some(s));
+            if let Some((_, why)) = retry_errors
+                .iter()
+                .rev()
+                .find(|(s, _)| current_server.as_ref() == Some(s))
+            {
+                let outcome = Outcome::Failed(why.clone());
                 say_ended(&outcome);
                 inner.sign_in.outcome = Some(outcome);
+            } else if let Some((server, ask, why)) = permanent_errors
+                .iter()
+                .rev()
+                .find(|(s, _, _)| current_server.as_ref() == Some(s))
+            {
+                let outcome = match ask {
+                    Ask::New => unsure(server.host(), why),
+                    Ask::Adopt => Outcome::Refused(why.clone()),
+                };
+                say_ended(&outcome);
+                inner.sign_in.outcome = Some(outcome);
+                inner.sign_in.tried = account_now;
             }
+            let current_has_pending = current_server
+                .as_ref()
+                .is_some_and(|s| self.has_pending_enrolled_for(s));
             if needs_retry {
                 if !stopped {
                     self.retry_sign_in(&mut inner);
                 }
-                false
+                // Only re-enter `consider_sign_in` if unlocked AND the current
+                // server is neither blocked by a pending item of its own nor
+                // had a post-persist restart failure (Round 13, #4, #5).
+                !stopped && unlocked && !current_has_pending && !current_restart_failed
             } else {
                 if reconciled_any {
                     inner.sign_in.retry_wait = None;
                 }
-                !stopped
+                !stopped && !current_restart_failed
             }
         };
         self.publish();
@@ -1086,11 +1240,11 @@ impl Hq {
         }
     }
 
-    /// Called by [`Hq::settle`] after `stopped` is set and active requests
-    /// have drained: reconciles every queued [`PendingEnrolled`] inline when
-    /// unlocked (without touching `self.inner` or restarting replicas), or
-    /// logs explicitly if the protected store remains locked during shutdown
-    /// (Round 12, #2).
+    /// Called by [`Hq::settle`] while holding the exclusive `sending` write
+    /// guard after `stopped` is set: reconciles every queued [`PendingEnrolled`]
+    /// inline when unlocked without blocking on `self.inner` or restarting
+    /// replicas, isolating per-server errors so one broken server never blocks
+    /// another (Round 13, #1, #2, #4).
     pub(super) async fn flush_pending_enrolled_for_settle(&self) {
         let pending = self.pending_enrolled_count.load(Ordering::SeqCst);
         if pending == 0 {
@@ -1104,28 +1258,56 @@ impl Hq {
             );
             return;
         }
-        while let Some(pending) = self.pop_pending_enrolled() {
-            match self.keep_enrolled(pending).await {
-                KeepOutcome::Kept | KeepOutcome::RevokedOrphan => {}
+        let work = self.drain_all_pending_enrolled();
+        let mut keep_for_later: Vec<QueuedEnrolled> = Vec::new();
+        let mut failed_servers: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        let mut iter = work.into_iter();
+        while let Some(item) = iter.next() {
+            if failed_servers.contains(item.pending.server.as_str()) {
+                keep_for_later.push(item);
+                continue;
+            }
+            match self.keep_enrolled(item.pending, true).await {
+                KeepOutcome::Kept | KeepOutcome::RestartFailed(_) | KeepOutcome::RevokedOrphan => {}
                 KeepOutcome::DeferredLocked(pending) => {
-                    self.push_pending_enrolled_front(pending);
+                    keep_for_later.push(QueuedEnrolled {
+                        pending,
+                        awaiting_retry: false,
+                    });
+                    keep_for_later.extend(iter);
                     tracing::warn!(
-                        pending = self.pending_enrolled_count.load(Ordering::SeqCst),
+                        pending = keep_for_later.len(),
                         "protected store locked during shutdown settlement; deferred server \
                          credentials could not be persisted to the keychain"
                     );
                     break;
                 }
                 KeepOutcome::RetryableError { pending, error } => {
-                    self.push_pending_enrolled_front(pending);
                     tracing::warn!(
+                        server = %pending.server.as_str(),
                         %error,
-                        pending = self.pending_enrolled_count.load(Ordering::SeqCst),
                         "deferred server credential could not be persisted during shutdown settlement"
                     );
-                    break;
+                    failed_servers.insert(pending.server.as_str().to_owned());
+                    keep_for_later.push(QueuedEnrolled {
+                        pending,
+                        awaiting_retry: true,
+                    });
+                }
+                KeepOutcome::PermanentError { server, error, .. } => {
+                    tracing::error!(
+                        server = %server.as_str(),
+                        %error,
+                        "deferred server credential could not be persisted during shutdown \
+                         settlement due to non-recoverable domain or ownership state"
+                    );
                 }
             }
+        }
+        if !keep_for_later.is_empty() {
+            self.push_pending_enrolled_front_all(keep_for_later.into_iter());
         }
     }
 
@@ -1315,19 +1497,25 @@ impl Hq {
             _ => None,
         };
         match self
-            .keep_enrolled(PendingEnrolled {
-                server: server.clone(),
-                enrolled,
-                started_from,
-                sent_host,
-                enrolled_host,
-                subject_hash,
-            })
+            .keep_enrolled(
+                PendingEnrolled {
+                    server: server.clone(),
+                    enrolled,
+                    started_from,
+                    sent_host,
+                    enrolled_host,
+                    subject_hash,
+                    ask,
+                },
+                false,
+            )
             .await
         {
-            KeepOutcome::Kept | KeepOutcome::RevokedOrphan => Attempted::Kept,
+            KeepOutcome::Kept | KeepOutcome::RestartFailed(_) | KeepOutcome::RevokedOrphan => {
+                Attempted::Kept
+            }
             KeepOutcome::DeferredLocked(pending) => {
-                self.push_pending_enrolled_back(pending);
+                self.push_pending_enrolled_back(pending, false);
                 Attempted::DeferredLocked
             }
             KeepOutcome::RetryableError { pending, error } => {
@@ -1335,8 +1523,19 @@ impl Hq {
                     %error,
                     "the agents server's credential could not be kept; retaining for reconciliation retry"
                 );
-                self.push_pending_enrolled_back(pending);
+                self.push_pending_enrolled_back(pending, true);
                 Attempted::DeferredRetry(error.to_string())
+            }
+            KeepOutcome::PermanentError { ask, error, .. } => {
+                tracing::error!(
+                    %error,
+                    "the agents server's credential could not be persisted due to non-recoverable \
+                     domain or ownership state"
+                );
+                match ask {
+                    Ask::New => Attempted::Done(unsure(&host, &error.to_string())),
+                    Ask::Adopt => Attempted::Done(Outcome::Refused(error.to_string())),
+                }
             }
         }
     }
@@ -1349,15 +1548,16 @@ impl Hq {
     ///
     /// If the protected store locked mid-flight or persistence hits a
     /// recoverable error, the caller retains [`PendingEnrolled`] in the FIFO
-    /// queue (`inner.pending_enrolled`) without discarding the issued
-    /// credential (Round 12, #1, #2, #4).
+    /// queue without discarding the issued credential. Non-recoverable state
+    /// or ownership refusals return [`KeepOutcome::PermanentError`] so
+    /// unrelated servers are never blocked (Round 13, #1, #4, #5).
     ///
     /// It replaces only what the attempt started from — no credential, or
     /// the token it adopted (`started_from`). If the item moved on meanwhile
     /// (a Forget, or a newer attempt that kept its own), the answer is
     /// discarded and its device is revoked with its own token, so the person
     /// is left with no credential nothing holds (R1096-07).
-    async fn keep_enrolled(&self, pending: PendingEnrolled) -> KeepOutcome {
+    async fn keep_enrolled(&self, pending: PendingEnrolled, settling: bool) -> KeepOutcome {
         let lifecycle = self.lifecycle.lock().await;
         if !self.may_work_now() {
             return KeepOutcome::DeferredLocked(pending);
@@ -1417,36 +1617,68 @@ impl Hq {
             pending.enrolled.discovery.databases.clone(),
             &pending.enrolled.discovery.entries,
         );
-        if let Err(error) = self.commit_pairing_and_auth(
+        match self.commit_pairing_and_auth_classified(
             &data_dir,
             &pending.server,
             &record,
             &mut authorization,
             false,
+            settling,
         ) {
-            return KeepOutcome::RetryableError { pending, error };
+            Ok(()) => {}
+            Err(crate::CommitError::Retryable(error)) => {
+                return KeepOutcome::RetryableError { pending, error };
+            }
+            Err(crate::CommitError::Permanent(error)) => {
+                return KeepOutcome::PermanentError {
+                    server: pending.server,
+                    ask: pending.ask,
+                    error,
+                };
+            }
         }
         tracing::info!(
             adopted = pending.enrolled.adopted,
             databases = pending.enrolled.discovery.databases.len(),
             "this device signed in to its agents server"
         );
-        let set = if self.stopped.load(Ordering::SeqCst) {
+        let (set, retired) = if settling || self.stopped.load(Ordering::SeqCst) {
             // Kept for the next start when this service has stopped
             // meanwhile: nothing opens after a stop and `settle()` never
             // waits on `self.inner`.
-            false
+            (false, None)
         } else {
             let mut inner = lock(&self.inner);
             let set = inner.server.as_ref() == Some(&pending.server);
             if set {
                 inner.refusals.clear();
+                // Immediately retire old-token tasks and mirror the persisted
+                // bound credential into `inner` BEFORE `restart()` so even if
+                // `restart()` fails (e.g. transient keychain read error), no
+                // stale task using the spent token can mark the device removed
+                // and `inner.pairing` can never trigger duplicate enrollment
+                // (Round 13, P1 #5).
+                inner.generation += 1;
+                let retired = Self::retire_all(&mut inner);
+                let ownership =
+                    crate::pairing_ownership_of(Some(&pending.server), Some(&record), false);
+                inner.pairing = Some(record);
+                inner.authorization = authorization;
+                inner.sign_in.outcome = None;
+                inner.sign_in.tried = None;
+                self.set_pairing_ownership_state(ownership);
+                (true, Some(retired))
+            } else {
+                (false, None)
             }
-            set
         };
+        if let Some(retired) = retired {
+            crate::retire(retired).await;
+        }
         if set {
             if let Err(error) = self.restart().await {
                 tracing::warn!(%error, "the agents server kept the credential but restart failed");
+                return KeepOutcome::RestartFailed(pending.server);
             }
         }
         KeepOutcome::Kept

@@ -571,8 +571,8 @@ pub struct Hq {
     may_work: std::sync::OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// FIFO queue of enrollment responses deferred by a mid-flight lock or a
     /// recoverable persistence error; kept outside [`Hq::inner`] so
-    /// [`Hq::settle`] never waits on `inner` (Round 12, #1, #2, #4).
-    pending_enrolled: Mutex<std::collections::VecDeque<signin::PendingEnrolled>>,
+    /// [`Hq::settle`] never waits on `inner` (Round 12/13).
+    pending_enrolled: Mutex<std::collections::VecDeque<signin::QueuedEnrolled>>,
     /// Fast lock-free mirror of `pending_enrolled.len()`.
     pending_enrolled_count: std::sync::atomic::AtomicUsize,
     /// True while a background task is reconciling `pending_enrolled`.
@@ -1225,6 +1225,16 @@ impl Hq {
             }
         };
         if unchanged {
+            // An explicit reconcile clears `Outcome::Unsure` so an uncertain
+            // new-device enrollment can be retried on person/setting action
+            // alone — never from incidental background triggers (Round 13, #3).
+            {
+                let mut inner = lock(&self.inner);
+                if matches!(inner.sign_in.outcome, Some(signin::Outcome::Unsure(_))) {
+                    inner.sign_in.outcome = None;
+                    inner.sign_in.tried = None;
+                }
+            }
             // An account signed in or out, or another account set up: a
             // device that can sign in now does.
             self.consider_sign_in();
@@ -1256,10 +1266,13 @@ impl Hq {
         // First: an attempt that comes to its request later finds it
         // ([`Hq::commit`]), and one that came before holds `sending`.
         self.stopped.store(true, Ordering::SeqCst);
-        drop(self.sending.write().await);
-        // Reconcile any deferred enrollment credentials while unlocked (or log
-        // explicitly if the store remains locked during shutdown; Round 12 #2).
+        // Hold the exclusive `sending` write guard across deferred-credential
+        // settlement so no previously spawned `reconcile_pending_enrolled`
+        // task can acquire `sending.read_owned()` and race `settle()` on the
+        // queue (Round 13, P1 #2).
+        let _sending = self.sending.write().await;
         self.flush_pending_enrolled_for_settle().await;
+        drop(_sending);
         keeper_core::org_account::session::settle().await;
     }
 
@@ -3165,10 +3178,12 @@ impl Hq {
         if !self.may_work_now() {
             let sign_in = {
                 let inner = lock(&self.inner);
-                Self::sign_in_vm_with(
-                    &inner,
-                    self.has_pending_enrolled() || self.is_flushing_pending_enrolled(),
-                )
+                let has_pending = inner
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| self.has_pending_enrolled_for(server))
+                    || self.is_flushing_pending_enrolled();
+                Self::sign_in_vm_with(&inner, has_pending)
             };
             self.status.send_if_modified(|current| {
                 let changed = current.sign_in != sign_in;
@@ -3254,10 +3269,12 @@ impl Hq {
             // even with the last server's replicas held.
             let paired = inner.server.as_ref().and(inner.pairing.as_ref());
             let linkable = inner.server.is_some();
-            let sign_in = Self::sign_in_vm_with(
-                &inner,
-                self.has_pending_enrolled() || self.is_flushing_pending_enrolled(),
-            );
+            let has_pending = inner
+                .server
+                .as_ref()
+                .is_some_and(|server| self.has_pending_enrolled_for(server))
+                || self.is_flushing_pending_enrolled();
+            let sign_in = Self::sign_in_vm_with(&inner, has_pending);
             let sentence = match (phase, sign_in.state, host) {
                 // No code to type: signing in connects it.
                 (
@@ -3910,30 +3927,56 @@ impl Hq {
         authorization: &mut Authorization,
         persist_server_url: bool,
     ) -> Result<(), HqError> {
+        self.commit_pairing_and_auth_classified(
+            data_dir,
+            server,
+            record,
+            authorization,
+            persist_server_url,
+            false,
+        )
+        .map_err(CommitError::into_error)
+    }
+
+    pub(crate) fn commit_pairing_and_auth_classified(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        record: &Pairing,
+        authorization: &mut Authorization,
+        persist_server_url: bool,
+        settling: bool,
+    ) -> Result<(), CommitError> {
         let key = keychain_key(server);
-        let prev_raw = self.platform.keychain_get(&key)?;
+        let prev_raw = self
+            .platform
+            .keychain_get(&key)
+            .map_err(|e| CommitError::Retryable(e.into()))?;
         let prev_actor = match &prev_raw {
             Some(stored) => Some(
                 serde_json::from_str::<Pairing>(stored)
-                    .map_err(sentence)?
+                    .map_err(|e| CommitError::Permanent(sentence(e)))?
                     .actor_id,
             ),
             None => None,
         };
-        let prev_auth_raw = Authorization::read_raw(data_dir, server)?;
-        let reset = self.drain_rejoining_before_auth_save(
+        let prev_auth_raw = Authorization::read_raw(data_dir, server)
+            .map_err(|e| CommitError::Retryable(e.into()))?;
+        let reset = self.drain_rejoining_before_auth_save_classified(
             data_dir,
             server,
             &record.actor_id,
             prev_actor.as_deref(),
             authorization,
+            settling,
         )?;
-        let stored = serde_json::to_string(record).map_err(sentence)?;
+        let stored =
+            serde_json::to_string(record).map_err(|e| CommitError::Permanent(sentence(e)))?;
         if let Err(error) = self.platform.keychain_set(&key, &stored) {
             if let Some(reset) = reset {
                 reset.rollback(self, data_dir, server);
             }
-            return Err(error.into());
+            return Err(CommitError::Retryable(error.into()));
         }
         let saved = match authorization.save(data_dir, server) {
             #[cfg(test)]
@@ -3963,7 +4006,7 @@ impl Hq {
             if let Some(reset) = reset {
                 reset.rollback(self, data_dir, server);
             }
-            return Err(error);
+            return Err(CommitError::Retryable(error));
         }
         if let Some(reset) = reset {
             reset.commit(self, server);
@@ -3981,6 +4024,7 @@ impl Hq {
     /// (`no_answer`/`publish`) and returns a rollback token so post-reset
     /// `keychain_set`/`authorization.save` failures restore the previous actor
     /// completely.
+    #[cfg(test)]
     pub(crate) fn drain_rejoining_before_auth_save(
         &self,
         data_dir: &std::path::Path,
@@ -3989,18 +4033,52 @@ impl Hq {
         prev_actor: Option<&str>,
         authorization: &mut Authorization,
     ) -> Result<Option<ActorSwitchReset>, HqError> {
+        self.drain_rejoining_before_auth_save_classified(
+            data_dir,
+            server,
+            actor_id,
+            prev_actor,
+            authorization,
+            false,
+        )
+        .map_err(CommitError::into_error)
+    }
+
+    pub(crate) fn drain_rejoining_before_auth_save_classified(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        actor_id: &str,
+        prev_actor: Option<&str>,
+        authorization: &mut Authorization,
+        settling: bool,
+    ) -> Result<Option<ActorSwitchReset>, CommitError> {
         let disk_stale = databases::WaitingStale::load(data_dir, server).map_err(|error| {
-            HqError::Sentence(format!(
+            CommitError::Permanent(HqError::Sentence(format!(
                 "keeper could not read departure cleanup state before pairing: {error}"
-            ))
+            )))
         })?;
         let mut prev_kept =
             databases::load_kept_domains_strict(data_dir, server).map_err(|error| {
-                HqError::Sentence(format!(
+                CommitError::Permanent(HqError::Sentence(format!(
                     "keeper could not read saved domain state before pairing: {error}"
-                ))
+                )))
             })?;
-        let (same_server, mem_state) = {
+        // During shutdown settlement (`settling`), never synchronously block
+        // on `self.inner` (Round 13, P1 #1): if contended, return a retryable
+        // deferral so `settle()` respects caller timeouts cleanly.
+        let (same_server, mem_state) = if settling {
+            let Ok(inner) = self.inner.try_lock() else {
+                return Err(CommitError::Retryable(HqError::Sentence(
+                    "service state lock contended during shutdown settlement".to_owned(),
+                )));
+            };
+            if inner.server.as_ref() == Some(server) {
+                (true, Some(inner.waiting_stale.clone()))
+            } else {
+                (false, None)
+            }
+        } else {
             let inner = lock(&self.inner);
             if inner.server.as_ref() == Some(server) {
                 (true, Some(inner.waiting_stale.clone()))
@@ -4029,10 +4107,10 @@ impl Hq {
                 }
                 if let Some(always) = blind_always_listed {
                     let Some(blind_actor) = prev_actor else {
-                        return Err(HqError::Sentence(
+                        return Err(CommitError::Permanent(HqError::Sentence(
                             "keeper could not determine which account owns drives omitted while unreadable; resolve or forget this server first."
                                 .to_owned(),
-                        ));
+                        )));
                     };
                     merged.record_blind_window(blind_actor, &always);
                 }
@@ -4055,9 +4133,9 @@ impl Hq {
         for window in &pending_windows {
             let disk_held =
                 databases::held_strict(data_dir, server, &window.actor_id).map_err(|error| {
-                    HqError::Sentence(format!(
+                    CommitError::Permanent(HqError::Sentence(format!(
                         "keeper could not inspect held copies before pairing: {error}"
-                    ))
+                    )))
                 })?;
             for name in disk_held {
                 if !window.always_listed.contains(&name) {
@@ -4084,10 +4162,10 @@ impl Hq {
                     // deleted before a sidecar failed). Always fail closed
                     // without deleting any actor's waiting documents or erasing
                     // `domains.json`.
-                    return Err(HqError::Sentence(format!(
+                    return Err(CommitError::Permanent(HqError::Sentence(format!(
                         "keeper could not determine which account owns kept departed drive `{}` before pairing; resolve or forget this server first.",
                         left.name
-                    )));
+                    ))));
                 }
             }
         }
@@ -4134,28 +4212,37 @@ impl Hq {
             match updated.save(data_dir, server) {
                 Ok(()) => {
                     if same_server {
-                        let mut inner = lock(&self.inner);
-                        if inner.server.as_ref() == Some(server) {
-                            match &mut inner.waiting_stale {
-                                WaitingStaleState::Unreadable {
-                                    pending,
-                                    blind_always_listed,
-                                    ..
-                                } => {
-                                    // `updated` already persisted `pending` and
-                                    // blind-window markers to disk, but keep
-                                    // `Unreadable` until `restart()` or
-                                    // `apply_discovery` runs full recovery so
-                                    // rollback on a failed pairing can never
-                                    // bypass recovery or expose an empty
-                                    // domains fallback.
-                                    pending.clear();
-                                    *blind_always_listed = None;
-                                }
-                                WaitingStaleState::Loaded(_) => {
-                                    inner.waiting_stale = WaitingStaleState::Loaded(updated);
+                        let apply_stale = |inner: &mut Inner| {
+                            if inner.server.as_ref() == Some(server) {
+                                match &mut inner.waiting_stale {
+                                    WaitingStaleState::Unreadable {
+                                        pending,
+                                        blind_always_listed,
+                                        ..
+                                    } => {
+                                        // `updated` already persisted `pending` and
+                                        // blind-window markers to disk, but keep
+                                        // `Unreadable` until `restart()` or
+                                        // `apply_discovery` runs full recovery so
+                                        // rollback on a failed pairing can never
+                                        // bypass recovery or expose an empty
+                                        // domains fallback.
+                                        pending.clear();
+                                        *blind_always_listed = None;
+                                    }
+                                    WaitingStaleState::Loaded(_) => {
+                                        inner.waiting_stale = WaitingStaleState::Loaded(updated);
+                                    }
                                 }
                             }
+                        };
+                        if settling {
+                            if let Ok(mut inner) = self.inner.try_lock() {
+                                apply_stale(&mut inner);
+                            }
+                        } else {
+                            let mut inner = lock(&self.inner);
+                            apply_stale(&mut inner);
                         }
                     }
                 }
@@ -4171,9 +4258,9 @@ impl Hq {
             }
         }
         if !stale_persisted && added_markers {
-            return Err(HqError::Sentence(
+            return Err(CommitError::Retryable(HqError::Sentence(
                 "keeper could not save pending departure cleanup state before pairing.".to_owned(),
-            ));
+            )));
         }
         let mut reset_guard = None;
         if !same_actor
@@ -4187,15 +4274,33 @@ impl Hq {
             // so a subsequent `keychain_set` or `authorization.save` failure
             // restores the previous actor completely.
             if !stale_persisted {
-                return Err(HqError::Sentence(
+                return Err(CommitError::Retryable(HqError::Sentence(
                     "keeper could not save departure cleanup state before switching accounts."
                         .to_owned(),
-                ));
+                )));
             }
-            let mut kept_guard = lock(&self.domains_kept);
+            let mut kept_guard = if settling {
+                let Ok(g) = self.domains_kept.try_lock() else {
+                    return Err(CommitError::Retryable(HqError::Sentence(
+                        "domains cache lock contended during shutdown settlement".to_owned(),
+                    )));
+                };
+                g
+            } else {
+                lock(&self.domains_kept)
+            };
             let reset = databases::KeptDomains::default();
             let prev_gen = if same_server {
-                let mut inner = lock(&self.inner);
+                let mut inner = if settling {
+                    let Ok(g) = self.inner.try_lock() else {
+                        return Err(CommitError::Retryable(HqError::Sentence(
+                            "service state lock contended during shutdown settlement".to_owned(),
+                        )));
+                    };
+                    g
+                } else {
+                    lock(&self.inner)
+                };
                 if inner.server.as_ref() == Some(server) {
                     let prev_gen = inner.generation;
                     inner.generation += 1;
@@ -4222,18 +4327,27 @@ impl Hq {
                 let restored_disk =
                     databases::save_kept_domains(data_dir, server, &prev_kept).is_ok();
                 if let Some(prev_gen) = prev_gen {
-                    let mut inner = lock(&self.inner);
-                    if inner.server.as_ref() == Some(server) {
-                        inner.actor_switch_fenced = false;
-                        inner.generation = prev_gen;
+                    let restore_inner = |inner: &mut Inner| {
+                        if inner.server.as_ref() == Some(server) {
+                            inner.actor_switch_fenced = false;
+                            inner.generation = prev_gen;
+                        }
+                    };
+                    if settling {
+                        if let Ok(mut inner) = self.inner.try_lock() {
+                            restore_inner(&mut inner);
+                        }
+                    } else {
+                        let mut inner = lock(&self.inner);
+                        restore_inner(&mut inner);
                     }
                 }
                 if same_server {
                     *kept_guard = restored_disk.then_some(prev_kept);
                 }
-                return Err(HqError::Sentence(format!(
+                return Err(CommitError::Retryable(HqError::Sentence(format!(
                     "keeper could not reset server domains before switching accounts: {error}"
-                )));
+                ))));
             }
             if same_server {
                 *kept_guard = Some(reset);
@@ -4242,6 +4356,7 @@ impl Hq {
                 prev_disk_domains: prev_kept,
                 prev_gen,
                 same_server,
+                settling,
             });
         } else if same_actor && !cleared.is_empty() {
             let had_left = prev_kept
@@ -4253,27 +4368,36 @@ impl Hq {
                     entry.actor_id == actor_id && cleared.iter().any(|c| c == &entry.database)
                 });
             if had_left {
-                let mut kept_guard = lock(&self.domains_kept);
-                prev_kept
-                    .view
-                    .left
-                    .retain(|left| !cleared.iter().any(|c| c == &left.name));
-                prev_kept.private_stale.retain(|entry| {
-                    !(entry.actor_id == actor_id && cleared.iter().any(|c| c == &entry.database))
-                });
-                match databases::save_kept_domains(data_dir, server, &prev_kept) {
-                    Ok(()) => {
-                        if same_server {
-                            *kept_guard = Some(prev_kept);
+                let maybe_kept = if settling {
+                    self.domains_kept.try_lock().ok()
+                } else {
+                    Some(lock(&self.domains_kept))
+                };
+                if let Some(mut kept_guard) = maybe_kept {
+                    prev_kept
+                        .view
+                        .left
+                        .retain(|left| !cleared.iter().any(|c| c == &left.name));
+                    prev_kept.private_stale.retain(|entry| {
+                        !(entry.actor_id == actor_id
+                            && cleared.iter().any(|c| c == &entry.database))
+                    });
+                    match databases::save_kept_domains(data_dir, server, &prev_kept) {
+                        Ok(()) => {
+                            if same_server {
+                                *kept_guard = Some(prev_kept);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "updated domains.json could not be saved before re-authorization; deferring cleared domains"
+                            );
+                            deferred.extend(cleared);
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "updated domains.json could not be saved before re-authorization; deferring cleared domains"
-                        );
-                        deferred.extend(cleared);
-                    }
+                } else {
+                    deferred.extend(cleared);
                 }
             }
         }
@@ -4289,6 +4413,23 @@ impl Hq {
     }
 }
 
+/// Error classification from [`Hq::commit_pairing_and_auth_classified`] so
+/// deferred credential reconciliation retries transient failures while
+/// retiring non-recoverable state/ownership errors instead of blocking
+/// unrelated servers (Round 13, P1 #4).
+pub(crate) enum CommitError {
+    Retryable(HqError),
+    Permanent(HqError),
+}
+
+impl CommitError {
+    fn into_error(self) -> HqError {
+        match self {
+            CommitError::Retryable(error) | CommitError::Permanent(error) => error,
+        }
+    }
+}
+
 /// Rollback/commit handle for a fenced actor-switch `domains.json` reset so
 /// failures in subsequent `keychain_set`, `authorization.save`, or
 /// `set_agents_server_url` leave the previous actor's live state, watch
@@ -4298,37 +4439,62 @@ pub(crate) struct ActorSwitchReset {
     prev_disk_domains: databases::KeptDomains,
     prev_gen: Option<u64>,
     same_server: bool,
+    settling: bool,
 }
 
 impl ActorSwitchReset {
     fn commit(self, hq: &Hq, server: &ServerUrl) {
         if self.same_server {
-            let mut inner = lock(&hq.inner);
-            if inner.server.as_ref() == Some(server) {
-                if let Some((_, abort)) = inner.discovery_wait.take() {
-                    abort.abort();
+            let clear_wait = |inner: &mut Inner| {
+                if inner.server.as_ref() == Some(server) {
+                    if let Some((_, abort)) = inner.discovery_wait.take() {
+                        abort.abort();
+                    }
                 }
+            };
+            if self.settling {
+                if let Ok(mut inner) = hq.inner.try_lock() {
+                    clear_wait(&mut inner);
+                }
+            } else {
+                let mut inner = lock(&hq.inner);
+                clear_wait(&mut inner);
             }
         }
     }
 
     fn rollback(self, hq: &Hq, data_dir: &std::path::Path, server: &ServerUrl) {
-        let mut kept_guard = lock(&hq.domains_kept);
+        let mut kept_guard = if self.settling {
+            hq.domains_kept.try_lock().ok()
+        } else {
+            Some(lock(&hq.domains_kept))
+        };
         let restored_disk =
             databases::save_kept_domains(data_dir, server, &self.prev_disk_domains).is_ok();
         if let Some(prev_gen) = self.prev_gen {
-            let mut inner = lock(&hq.inner);
-            if inner.server.as_ref() == Some(server) {
-                inner.actor_switch_fenced = false;
-                inner.generation = prev_gen;
-                if inner.discovery_wait.is_none() && inner.dbs.iter().any(|db| db.linked) {
-                    let wait = hq.rediscovery();
-                    hq.schedule_discovery(&mut inner, wait);
+            let restore_inner = |inner: &mut Inner| {
+                if inner.server.as_ref() == Some(server) {
+                    inner.actor_switch_fenced = false;
+                    inner.generation = prev_gen;
+                    if inner.discovery_wait.is_none() && inner.dbs.iter().any(|db| db.linked) {
+                        let wait = hq.rediscovery();
+                        hq.schedule_discovery(inner, wait);
+                    }
                 }
+            };
+            if self.settling {
+                if let Ok(mut inner) = hq.inner.try_lock() {
+                    restore_inner(&mut inner);
+                }
+            } else {
+                let mut inner = lock(&hq.inner);
+                restore_inner(&mut inner);
             }
         }
         if self.same_server {
-            *kept_guard = restored_disk.then_some(self.prev_disk_domains);
+            if let Some(kept_guard) = kept_guard.as_mut() {
+                **kept_guard = restored_disk.then_some(self.prev_disk_domains);
+            }
         }
     }
 }
