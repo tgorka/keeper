@@ -1,3 +1,4 @@
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agentShowByBadge,
@@ -8,8 +9,11 @@ import {
   resetAgentShowForTest,
   type WindowShowEvent,
 } from "@/lib/links/agent-show";
+import { resetRequestedPlaceForTest, useRequestedNode } from "@/lib/places/requested-place";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { filesTargetStore } from "@/lib/stores/files-target";
+import { homeStore } from "@/lib/stores/home";
 import {
   COMPANION_VIEW,
   holdViewDoor,
@@ -17,6 +21,7 @@ import {
   primaryViewStore,
   RIVER_VIEW,
 } from "@/lib/stores/primary-view";
+import { homeVm } from "@/test/home-vm";
 import { registerRiverShowHost } from "./agent-show-river";
 import { findInDrives } from "./open-link";
 
@@ -159,6 +164,56 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     );
     agentShowStore.getState().goBack();
     expect(filesTargetStore.getState().target).toMatchObject(before);
+  });
+
+  it("opens a file with a node over its stone, and Back gives the room and the river of before (E03-REQ-01)", async () => {
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+    homeStore.getState().applyHome(homeVm());
+    const restored: unknown[] = [];
+    const unreg = registerRiverShowHost({
+      snapshot: () => "where they were",
+      restore: (snap) => restored.push(snap),
+    });
+    const goNode = vi.fn(async () => ({
+      server: "s",
+      domain: "alpha",
+      node: "n-1",
+      title: "Plan",
+    }));
+    const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+    primaryViewStore.setState({ view: "notes" });
+    try {
+      const place = { domain: "alpha", drive: "notes", folder: "docs", entryId: "e-1" };
+      vi.mocked(findInDrives).mockResolvedValueOnce({ ...place, node: "n-1" });
+      await act(async () =>
+        agentShowStore.getState().receive({
+          seq: 1,
+          server: "https://hq.example",
+          domain: "alpha",
+          by: "mcp",
+          bringForward: true,
+          kind: "path",
+          path: "docs/plan.md",
+        }),
+      );
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(goNode).toHaveBeenCalledExactlyOnceWith(
+        "keeper://d/alpha/node/n-1",
+        expect.any(Function),
+        true,
+      );
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 1, kind: "path" });
+      expect(filesTargetStore.getState().target).toBeNull();
+
+      agentShowStore.getState().goBack();
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(restored).toEqual(["where they were"]);
+    } finally {
+      unmount();
+      unreg();
+      resetRequestedPlaceForTest();
+      capabilitiesStore.setState({ hydrated: false });
+    }
   });
 
   it("never interrupts someone typing: waits quietly with a sign and keeps focus", () => {

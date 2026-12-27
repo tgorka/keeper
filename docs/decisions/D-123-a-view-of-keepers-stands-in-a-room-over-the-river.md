@@ -134,6 +134,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   choices to Home. A setting that could not be used leads to its folder, or, where the map has none, to this category instead of the Home
   view. River is one of the features: hidden from here it closes the map under the person, so the stone says that and that Home shows it
   again. The map itself never imports the component; the stone's lazy body does, and Home.
+- **A file named anywhere opens over its stone (all-in-river Epic 3, Story 3.1: E03-REQ-01, E03-REQ-02).** Links, conflicts, what a connection
+  found, items of the inbox, pages of the calendar and an agent's `window.show` name an entry by drive, folder and id, and all of them
+  come through `src/lib/open-entry.ts`. It takes the entry's node from the listing of its folder (`graph_node_of_entry` answers on macOS
+  alone) and asks the river for it with `open`: the map goes to the folder and the file opens over it, one step of Back above it; a
+  folder is gone to. Files has the entry as before without a healthy desktop River, for an entry with no active node, where the map
+  does not know the node yet (`onMissing`), for whoever is in Files already, and for `Open in Files`. Files itself opens no second
+  editor of a file that is open on the stone (`Room.leadToOpen`).
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
