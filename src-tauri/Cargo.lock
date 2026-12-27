@@ -5057,11 +5057,14 @@ dependencies = [
 name = "keeper-key"
 version = "0.14.4"
 dependencies = [
+ "command-fds",
  "futures-core",
  "keeper-paths",
  "keeper-vault",
  "nix 0.31.3",
  "rustix",
+ "serde",
+ "serde_json",
  "static_assertions",
  "tempfile",
  "thiserror 2.0.21",
@@ -5079,6 +5082,7 @@ dependencies = [
  "keeper-paths",
  "keeper-vault",
  "rusqlite",
+ "rustix",
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",
@@ -5726,6 +5730,7 @@ dependencies = [
  "keeper-logfile",
  "keeper-matrix",
  "keeper-notes",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
@@ -5733,6 +5738,7 @@ dependencies = [
  "keeper-search",
  "keeper-sessions",
  "keeper-testkit",
+ "keeper-vault",
  "keeper-wire",
  "keeper-wire-api",
  "matrix-sdk",

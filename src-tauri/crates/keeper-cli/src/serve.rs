@@ -174,6 +174,9 @@ pub fn main(mut args: Args, printer: &Printer) -> u8 {
         };
         args.url = server.as_str().to_owned();
     }
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&args.state)) {
+        return refusal.print(printer);
+    }
     if let Err(sentence) = crate::state::claim(&args.state) {
         return refuse(printer, "state_not_ours", &sentence);
     }

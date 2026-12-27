@@ -499,6 +499,18 @@ impl DaemonHq {
             ended();
             return;
         }
+        // Defense in depth (D-118, E02-REQ-14, E02-REQ-16): never touch the
+        // keyring, open replicas, or dial the network while this data directory
+        // is shut by protection.
+        if keeper_keyed::is_dir_shut(&self.data_dir) {
+            tracing::warn!(
+                target: "keeper::daemon",
+                "keeper's data is locked; agents server does not start"
+            );
+            self.ready.store(true, Ordering::Release);
+            ended();
+            return;
+        }
         let this = self.clone();
         let task = tokio::spawn(async move {
             let first = this.checked(true).await;

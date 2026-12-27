@@ -43,6 +43,14 @@ pub(crate) fn sentence(answer: &Value) -> String {
         }
         return "ok".to_owned();
     }
+    if matches!(
+        answer["reason"].as_str(),
+        Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+    ) {
+        let code = answer["error"].as_str().unwrap_or("UNAVAILABLE");
+        let detail = answer["detail"].as_str().unwrap_or("failed");
+        return format!("Failed: {code} ({detail}).");
+    }
     let code = answer["code"].as_str().unwrap_or("error");
     let detail = answer["error"]
         .as_str()

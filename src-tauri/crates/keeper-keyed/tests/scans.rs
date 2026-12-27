@@ -231,8 +231,11 @@ fn every_program_tells_and_none_opens() {
     let mut all: Vec<&str> = PROGRAMS.concat();
     // They ask whether the data is protected, or say that they made a file.
     all.extend([
+        "keeper/src/launch.rs",
         "keeper/src/notes_vault.rs",
         "keeper-cli/src/search.rs",
+        "keeper-daemon/src/daemon_hq.rs",
+        "keeper-daemon/src/headless.rs",
         "keeper-daemon/src/search.rs",
         "keeper-daemon/src/state.rs",
     ]);
