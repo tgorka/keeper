@@ -152,7 +152,10 @@ describe("RecordingsPane", () => {
     recordingsSorted.mockImplementation(async (only?: string) => ({
       sorted: true,
       stay: only !== "spoken",
-      drives: only === undefined ? [] : [{ profileId: "tg", folders: [`sound/2026/${only}`] }],
+      drives:
+        only === undefined
+          ? []
+          : [{ profileId: "tg", recordings: [{ folder: `sound/2026/${only}` }] }],
       unread: false,
     }));
     render(<RecordingsPane />);
@@ -161,7 +164,9 @@ describe("RecordingsPane", () => {
     fireEvent.click(talks);
     await waitFor(() =>
       expect(searchRecordings).toHaveBeenLastCalledWith(
-        expect.objectContaining({ folders: { stay: true, of: ["tg/2026/conversation"] } }),
+        expect.objectContaining({
+          folders: { stay: true, of: ["tg/2026/conversation"], sessions: [] },
+        }),
       ),
     );
     expect(talks).toHaveAttribute("aria-pressed", "true");
@@ -171,11 +176,52 @@ describe("RecordingsPane", () => {
     fireEvent.click(screen.getByRole("button", { name: "Hide silence" }));
     await waitFor(() =>
       expect(searchRecordings).toHaveBeenLastCalledWith(
-        expect.objectContaining({ folders: { stay: false, of: ["tg/2026/spoken"] } }),
+        expect.objectContaining({ folders: { stay: false, of: ["tg/2026/spoken"], sessions: [] } }),
       ),
     );
     fireEvent.click(screen.getByRole("button", { name: "All" }));
     await waitFor(() => expect(searchRecordings.mock.lastCall?.[0]).not.toHaveProperty("folders"));
+  });
+
+  it("goes back to all without asking a drive, says what could not be read, and loses no press", async () => {
+    const told = (only: string | undefined, unread = false) => ({
+      sorted: true,
+      stay: only !== "spoken",
+      drives: [],
+      unread,
+    });
+    recordingsSorted.mockImplementation(async (only?: string) => told(only, only !== undefined));
+    render(<RecordingsPane />);
+    const button = (name: string) => screen.getByRole("button", { name });
+    fireEvent.click(await screen.findByRole("button", { name: "Conversations" }));
+    expect(await screen.findByText(/some of this kind may be missing here/)).toBeInTheDocument();
+    expect(button("Conversations")).toHaveAttribute("aria-pressed", "true");
+
+    // No drive answers any more: all that is on this disk is a press away all the same.
+    recordingsSorted.mockRejectedValue(new Error("no answer"));
+    fireEvent.click(button("All"));
+    expect(button("All")).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(searchRecordings.mock.lastCall?.[0]).not.toHaveProperty("folders"));
+    expect(screen.queryByText(/may be missing here/)).toBeNull();
+    // And a kind that cannot be asked for says so, over the list that stands.
+    fireEvent.click(button("Self"));
+    expect(await screen.findByText(/could not be read/)).toBeInTheDocument();
+    expect(button("All")).toHaveAttribute("aria-pressed", "true");
+
+    // The index moves while the answer to a press is on its way: the press counts.
+    let answer = (_: unknown) => {};
+    recordingsSorted.mockImplementation(async (only?: string) => told(only));
+    recordingsSorted.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          answer = done;
+        }),
+    );
+    fireEvent.click(button("Monologues"));
+    act(() => reconciled?.());
+    await waitFor(() => expect(button("Monologues")).toHaveAttribute("aria-pressed", "true"));
+    await act(async () => answer(told("monologue")));
+    expect(button("Monologues")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("names itself as a region so the shell's absence assertion has something to miss", async () => {

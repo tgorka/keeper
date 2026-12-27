@@ -8,10 +8,17 @@ describe("foldersOf", () => {
       stay: true,
       unread: false,
       drives: [
-        { profileId: "tg", folders: ["40-media/recordings/2026/one", "elsewhere/two"] },
-        { profileId: "root", folders: ["2026/three"] },
+        {
+          profileId: "tg",
+          recordings: [
+            // A role may name its folder in other capitals than the drive.
+            { folder: "40-Media/recordings/2026/one" },
+            { folder: "elsewhere/two", sessionId: "outside.two" },
+          ],
+        },
+        { profileId: "root", recordings: [{ folder: "2026/three" }] },
         // A drive that keeps none on this device: the archive has nothing of it.
-        { profileId: "away", folders: ["sound/four"] },
+        { profileId: "away", recordings: [{ folder: "sound/four" }] },
       ],
     };
     const profiles = [
@@ -21,10 +28,12 @@ describe("foldersOf", () => {
     expect(foldersOf(said, profiles)).toEqual({
       stay: true,
       of: ["tg/2026/one", "root/2026/three"],
+      sessions: ["outside.two"],
     });
     expect(foldersOf({ ...said, stay: false, drives: [] }, profiles)).toEqual({
       stay: false,
       of: [],
+      sessions: [],
     });
   });
 });

@@ -754,6 +754,22 @@ describe("what Recordings says", () => {
       saved: { rows: [], total: 0, only: "monologue", all: 60, sorted: true },
     });
     expect(none.face.empty).toBe("No recording here is of this kind.");
+    // While one runs the list says of what it is as well, with the way back.
+    const live = here({
+      status: LIVE,
+      only: "conversation",
+      saved: { ...one, total: 3, only: "conversation", all: 60, sorted: true },
+    });
+    expect(live.face.choices?.[0]?.value).toBe("conversation");
+    expect(live.face.rows).toHaveLength(1);
+    // What was just saved is of no kind yet: it stands where only silence is hidden.
+    const ended = status({ ...LIVE, state: "finalized" });
+    const spoken = { ...one, total: 1, only: "spoken" as const, all: 2, sorted: true };
+    const just = here({ status: ended, only: "spoken", saved: spoken });
+    expect(just.face.rows[0]?.detail).toBe("Just saved");
+    expect(just.reading.text).toBe("3 saved");
+    const talk = { ...spoken, only: "conversation" as const };
+    expect(here({ status: ended, only: "conversation", saved: talk }).face.rows).toHaveLength(1);
     expect(none.face.choices?.[0]?.options[0]?.id).toBe("all");
   });
 

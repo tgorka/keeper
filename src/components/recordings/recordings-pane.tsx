@@ -89,6 +89,13 @@ import {
 } from "@/lib/stores/transcription";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 
+const KINDS_UNREAD = "What kind these recordings are could not be read.";
+/** What an unread drive means for a list of one kind. */
+const unreadKinds = (only: RecordingsOf) =>
+  only === "spoken"
+    ? "A drive could not be read, so some silent recordings may still be here."
+    : "A drive could not be read, so some of this kind may be missing here.";
+
 /** Debounce (ms) before a filter change fires `searchRecordings`. */
 const DEBOUNCE_MS = 200;
 
@@ -178,12 +185,21 @@ export function RecordingsPane() {
   const [sorted, setSorted] = useState(false);
   const [kind, setKind] = useState<RecordingsOf | undefined>(undefined);
   const [folders, setFolders] = useState<RecordingFoldersVm | undefined>(undefined);
-  const kindRef = useRef(kind);
-  kindRef.current = kind;
+  // What could not be read of the kinds, said beside the count.
+  const [kindNote, setKindNote] = useState<string | null>(null);
+  // The kind a person pressed last, which may still be on its way.
+  const wanted = useRef<RecordingsOf | undefined>(undefined);
   const kindSeq = useRef(0);
   const askKind = useCallback(async (only: RecordingsOf | undefined) => {
     kindSeq.current += 1;
     const seq = kindSeq.current;
+    wanted.current = only;
+    if (only === undefined) {
+      // Every one: nobody has to be asked, least of all a drive that does not answer.
+      setKind(undefined);
+      setFolders(undefined);
+      setKindNote(null);
+    }
     try {
       const [said, profiles] = await Promise.all([
         recordingsSorted(only),
@@ -191,11 +207,14 @@ export function RecordingsPane() {
       ]);
       if (seq !== kindSeq.current) return;
       setSorted(said.sorted);
-      setFolders(only === undefined ? undefined : foldersOf(said, profiles));
+      if (only === undefined) return;
+      setFolders(foldersOf(said, profiles));
       setKind(only);
+      setKindNote(said.unread ? unreadKinds(only) : null);
     } catch (raw) {
-      // What was listed stands, under the kind it is of.
       logFailure("recordings.kinds")(raw);
+      // What was listed stands, under the kind it is of.
+      if (seq === kindSeq.current && only !== undefined) setKindNote(KINDS_UNREAD);
     }
   }, []);
   useEffect(() => void askKind(undefined), [askKind]);
@@ -294,7 +313,7 @@ export function RecordingsPane() {
       setReconcileNote(null);
       runSearch(filterRef.current);
       // A recording that came may be sorted by now, or be of the kind on screen.
-      void askKind(kindRef.current);
+      void askKind(wanted.current);
     }).then(
       (stop) => {
         if (alive) {
@@ -403,6 +422,11 @@ export function RecordingsPane() {
               {reconcileNote}
             </p>
           )}
+          {kindNote !== null && (
+            <p aria-live="polite" className="text-muted-foreground text-xs">
+              {kindNote}
+            </p>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {canTranscribe && (
@@ -424,7 +448,10 @@ export function RecordingsPane() {
             // this pane was open lands in `archive.db` without telling anyone, and
             // every query opens a fresh read-only connection — so re-asking is the
             // whole of "it appears without a restart".
-            onClick={() => runSearch(filter)}
+            onClick={() => {
+              runSearch(filter);
+              void askKind(wanted.current);
+            }}
           >
             {RECORDINGS_REFRESH_LABEL}
           </Button>

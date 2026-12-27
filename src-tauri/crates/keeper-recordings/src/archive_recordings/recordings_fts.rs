@@ -44,6 +44,8 @@
 //! module reads rows and writes rows, and every instant it compares against
 //! arrives as a parameter.
 
+use std::collections::HashSet;
+
 use std::path::{Path, PathBuf};
 
 use keeper_files_api::recording::OutsideRecordingVm;
@@ -674,7 +676,7 @@ pub fn search_recordings(
         .limit
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(1, DEFAULT_LIMIT);
-    let predicates = Predicates::of(filter);
+    let predicates = Predicates::of(conn, filter)?;
     // `limit` is an i64 this function clamped, never caller text.
     let sql = format!(
         "SELECT {HIT_COLUMNS} FROM recordings{join}{where_sql} \
@@ -732,7 +734,7 @@ pub fn search_recordings(
 /// unfiltered count is a single covering scan of the `recordings` table rather
 /// than a walk through the index.
 pub fn count_recordings(conn: &Connection, filter: &RecordingFilter) -> Result<u32, ArchiveError> {
-    let predicates = Predicates::of(filter);
+    let predicates = Predicates::of(conn, filter)?;
     let sql = format!(
         "SELECT COUNT(*) FROM recordings{join}{where_sql}",
         join = predicates.join,
@@ -743,6 +745,48 @@ pub fn count_recordings(conn: &Connection, filter: &RecordingFilter) -> Result<u
         .and_then(|mut stmt| stmt.query_row(predicates.params().as_slice(), |r| r.get(0)))
         .map_err(|e| ArchiveError::Sqlite(format!("could not count recording hits: {e}")))?;
     Ok(u32::try_from(total).unwrap_or(u32::MAX))
+}
+
+/// The sessions `folders` names: by their ids, or by where they lie. A disk may keep a letter and its accent
+/// apart and a role name its folder in other capitals, so the places are compared as a drive compares names;
+/// SQLite cannot, and an archive has thousands of rows at most.
+fn sessions_named(
+    conn: &Connection,
+    folders: &RecordingFoldersVm,
+) -> Result<Vec<String>, ArchiveError> {
+    let fold = |path: &str| {
+        let names = path.split('/').filter(|name| !name.is_empty());
+        names
+            .map(keeper_paths::names::name_fold)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let of: HashSet<String> = folders.of.iter().map(|path| fold(path)).collect();
+    let ids: HashSet<&str> = folders.sessions.iter().map(String::as_str).collect();
+    let unread = |e| ArchiveError::Sqlite(format!("could not read where recordings lie: {e}"));
+    let mut stmt = conn
+        .prepare("SELECT session_id, profile_id, relative_path FROM recordings")
+        .map_err(unread)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(unread)?;
+    let mut named = Vec::new();
+    for row in rows {
+        let (session, profile, path) = row.map_err(unread)?;
+        // One in a plain folder is in no drive, so no drive's word is of it.
+        let lies =
+            || profile.is_some_and(|profile| of.contains(&fold(&format!("{profile}/{path}"))));
+        if ids.contains(session.as_str()) || lies() {
+            named.push(session);
+        }
+    }
+    Ok(named)
 }
 
 /// One filter, compiled to SQL once and used by both the page and the count.
@@ -760,7 +804,7 @@ struct Predicates {
 }
 
 impl Predicates {
-    fn of(filter: &RecordingFilter) -> Self {
+    fn of(conn: &Connection, filter: &RecordingFilter) -> Result<Self, ArchiveError> {
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let mut clauses: Vec<String> = Vec::new();
 
@@ -813,14 +857,15 @@ impl Predicates {
             clauses.push("recordings.profile_id = ?".to_owned());
             values.push(Box::new(profile_id.clone()));
         }
-        if let Some(RecordingFoldersVm { stay, of }) = &filter.folders {
-            // One value however many there are: a drive may have thousands. A session in no drive is in none.
+        if let Some(folders) = &filter.folders {
+            // One value however many there are: a drive may have thousands.
             clauses.push(format!(
-                "COALESCE(recordings.profile_id, '') || '/' || recordings.relative_path {}IN \
-                 (SELECT value FROM json_each(?))",
-                if *stay { "" } else { "NOT " }
+                "recordings.session_id {}IN (SELECT value FROM json_each(?))",
+                if folders.stay { "" } else { "NOT " }
             ));
-            values.push(Box::new(serde_json::json!(of).to_string()));
+            values.push(Box::new(
+                serde_json::json!(sessions_named(conn, folders)?).to_string(),
+            ));
         }
 
         let where_sql = if clauses.is_empty() {
@@ -828,11 +873,11 @@ impl Predicates {
         } else {
             format!(" WHERE {}", clauses.join(" AND "))
         };
-        Predicates {
+        Ok(Predicates {
             join,
             where_sql,
             values,
-        }
+        })
     }
 
     fn params(&self) -> Vec<&dyn rusqlite::ToSql> {
@@ -2404,11 +2449,12 @@ mod tests {
             row.relative_path = path.to_owned();
             upsert_recording(&conn, &row).expect("index");
         }
-        let days = |stay, of: &[&str]| {
+        let days_by = |stay, of: &[&str], sessions: &[&str]| {
             let filter = RecordingFilter {
                 folders: Some(RecordingFoldersVm {
                     stay,
                     of: of.iter().map(|&path| path.to_owned()).collect(),
+                    sessions: sessions.iter().map(|&id| id.to_owned()).collect(),
                 }),
                 ..RecordingFilter::default()
             };
@@ -2418,7 +2464,13 @@ mod tests {
             let last = |id: &String| id[id.len() - 1..].to_owned();
             ids.iter().map(last).collect::<Vec<_>>().join("")
         };
+        let days = |stay, of: &[&str]| days_by(stay, of, &[]);
         assert_eq!(days(true, &["alpha/2026/one"]), "A");
+        // As a role spells the folder, or as the drive does.
+        assert_eq!(days(true, &["alpha//2026/One"]), "A");
+        // Of two folders that hold one recording the index took the other: its id says it.
+        assert_eq!(days_by(true, &["alpha/2026/copy"], &["01DEVICE-02B"]), "B");
+        assert_eq!(days_by(false, &[], &["01DEVICE-02B"]), "DCA");
         assert_eq!(days(false, &["alpha/2026/one"]), "DCB");
         assert_eq!(days(true, &[]), "");
         assert_eq!(days(false, &[]), "DCBA");
@@ -2481,6 +2533,7 @@ mod tests {
             folders: Some(RecordingFoldersVm {
                 stay: true,
                 of: vec!["01PROFILE/2026/one".to_owned()],
+                sessions: vec!["01DEVICE-01A".to_owned()],
             }),
             limit: Some(7),
         };
@@ -2498,6 +2551,7 @@ mod tests {
                 folders: Some(RecordingFoldersVm {
                     stay: true,
                     of: vec!["01PROFILE/2026/one".to_owned()],
+                    sessions: vec!["01DEVICE-01A".to_owned()],
                 }),
                 limit: Some(7),
             }

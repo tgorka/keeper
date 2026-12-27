@@ -408,7 +408,7 @@ describe("where the two do not agree", () => {
           drive(
             "alpha",
             names.map((name) => row(name, { here: true })),
-            { sorted: true, leftOut: [`${KEPT}/2026/${quiet}`] },
+            { sorted: true, leftOut: [{ folder: `${KEPT}/2026/${quiet}` }], ofAll: 2 },
           ),
         ],
         PROFILES,
@@ -419,19 +419,47 @@ describe("where the two do not agree", () => {
 
     const talks = asked("conversation", [talk]);
     expect(named(talks)).toEqual([talk]);
-    expect(talks.saved).toMatchObject({ total: 1, sorted: true });
+    // Of all there are the two in the drive, the one not sent yet and the one in no drive.
+    expect(talks.saved).toMatchObject({ total: 1, all: 4, sorted: true });
     // What plays it is still the index's to say.
     expect(talks.saved.rows[0]).toMatchObject({ durationMs: 2_880_000, elsewhere: false });
     expect(talks.doubtful).toEqual([]);
 
     const spoken = asked("spoken", [talk]);
     expect(named(spoken)).toEqual(["2026-12-22 1703 plain", unsent, talk]);
-    expect(spoken.saved.total).toBe(3);
+    expect(spoken.saved).toMatchObject({ total: 3, all: 4 });
 
-    // The drives alone know kinds: without them there is no such list, and that is said.
+    // The drives alone know kinds: without them nothing is of one and nothing is silent, and that is said.
     const none = joined(index, null, PROFILES, "conversation");
-    expect(none.saved).toMatchObject({ rows: [], total: 0 });
+    expect(none.saved).toMatchObject({ rows: [], total: 0, all: 3 });
     expect(none.saved.unread).toContain("could not be read");
+    const unasked = joined(index, null, PROFILES, "spoken");
+    expect(unasked.saved).toMatchObject({ total: 3, all: 3 });
+    expect(unasked.saved.rows).toHaveLength(3);
+  });
+
+  it("hides a silent one the index took from another folder, and counts what lies in no drive past its page", () => {
+    const heard = "2026-12-22 1403 heard";
+    const copy = "2026-12-22 1403 heard (2)";
+    const taken = { ...hit("alpha", copy), sessionId: "outside.heard", profileId: "files-alpha" };
+    const plain = { ...hit("gamma", "2026-12-22 1703 plain"), profileId: null };
+    const { saved } = joined(
+      // 120 lie in plain folders, of which the index's page lists one.
+      { rows: [plain, taken], total: 121, inDrive: new Map([["files-alpha", 1]]) },
+      [
+        drive("alpha", [], {
+          sorted: true,
+          leftOut: [{ folder: `${KEPT}/2026/${heard}`, sessionId: "outside.heard" }],
+          ofAll: 1,
+        }),
+      ],
+      PROFILES,
+      "spoken",
+    );
+    expect(saved.rows.map(({ relativePath }) => relativePath)).toEqual([
+      "2026/2026-12-22 1703 plain",
+    ]);
+    expect(saved).toMatchObject({ total: 120, all: 121 });
   });
 
   it("asks for a kind at once, and goes on saying how many there are of all", async () => {
@@ -443,6 +471,7 @@ describe("where the two do not agree", () => {
         (only === undefined ? [quiet, talk] : [talk]).map((name) => row(name)),
         {
           sorted: true,
+          ...(only === undefined ? {} : { ofAll: 2, leftOut: [] }),
         },
       ),
     ]);

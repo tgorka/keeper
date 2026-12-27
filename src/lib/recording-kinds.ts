@@ -2,6 +2,7 @@
  * The kinds a person can narrow recordings to, on the map's stone and in the archive: what is told of each
  * by a tag `recording/*` on its node, a person's or keeper-hq's.
  */
+import { spelled } from "@/lib/folder-spelling";
 import type { RecordingFoldersVm } from "@/lib/ipc/gen/RecordingFoldersVm";
 import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
 import type { RecordingsSortedVm } from "@/lib/ipc/gen/RecordingsSortedVm";
@@ -17,19 +18,25 @@ export const RECORDING_KINDS: readonly { id: string; label: string; of?: Recordi
 
 /**
  * What the drives say of a kind as the archive asks for it. A drive names a folder from its own root, the
- * archive from the folder that drive keeps recordings in, which its profile says.
+ * archive from the folder that drive keeps recordings in, which its profile says, in whatever capitals. One
+ * whose document says an id is named by that as well: of two folders the archive may have taken the other.
  */
 export function foldersOf(
   { stay, drives }: RecordingsSortedVm,
   profiles: readonly { id: string; subfolder: string }[],
 ): RecordingFoldersVm {
-  const of = drives.flatMap(({ profileId, folders }) => {
-    const root = profiles.find(({ id }) => id === profileId)?.subfolder;
-    if (root === undefined) return [];
-    const under = root === "" ? "" : `${root}/`;
-    return folders
-      .filter((folder) => folder.startsWith(under))
-      .map((folder) => `${profileId}/${folder.slice(under.length)}`);
+  const steps = (path: string) => path.split("/").filter(Boolean);
+  const of = drives.flatMap(({ profileId, recordings }) => {
+    const subfolder = profiles.find(({ id }) => id === profileId)?.subfolder;
+    if (subfolder === undefined) return [];
+    const deep = steps(subfolder).length;
+    return recordings
+      .map(({ folder }) => steps(folder))
+      .filter((path) => spelled(path.slice(0, deep).join("/")) === spelled(subfolder))
+      .map((path) => [profileId, ...path.slice(deep)].join("/"));
   });
-  return { stay, of };
+  const sessions = drives.flatMap(({ recordings }) =>
+    recordings.flatMap(({ sessionId }) => sessionId ?? []),
+  );
+  return { stay, of, sessions };
 }

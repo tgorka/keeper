@@ -332,11 +332,14 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
   };
 }
 
+/** Whether only what is said to be of a kind is listed. Where silence is hidden, what nobody sorted stands. */
+const isOfOneKind = ({ only }: SavedRecordings) => only !== undefined && only !== "spoken";
+
 /** The archive as rows, the session that just ended first and marked, one that runs left out. */
 function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const { status, saved } = state;
   // Of one kind: the drives say of which each is, and the session that just ended is of none yet.
-  if (saved !== null && saved !== "failed" && saved.only !== undefined) {
+  if (saved !== null && saved !== "failed" && isOfOneKind(saved)) {
     const rows = saved.rows.flatMap((hit) => [savedRow(state, hit), ...(hit.under ?? [])]);
     return { rows, total: saved.total };
   }
@@ -390,7 +393,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const listed = rows.filter(({ inset }) => !inset).length;
   const read = saved === "failed" ? null : saved;
   // How many are saved is said of all, whatever is listed of them.
-  const total = read?.only === undefined ? found : (read.all ?? found);
+  const total = read?.only === undefined ? found : (read.all ?? read.total) + (found - read.total);
   const { only } = state;
   // What was read last is of another kind than the person asks for now.
   const isTurning = read !== null && read.only !== only;
@@ -448,7 +451,14 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     return {
       ...place,
       reading,
-      face: { ...says, rows, empty, links, note: says.note ?? unread ?? null },
+      face: {
+        ...says,
+        ...(choices.length === 0 ? {} : { choices }),
+        rows: isTurning ? [] : rows,
+        empty,
+        links,
+        note: says.note ?? unread ?? null,
+      },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
     };
   }
@@ -776,7 +786,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     saved !== null &&
     saved !== "failed" &&
     // Of one kind it is not listed, saved or not.
-    saved.only === undefined &&
+    !isOfOneKind(saved) &&
     // Its drive's rows may know it first: what plays it is the archive's to say.
     !saved.rows.some((hit) => hit.absolutePath !== "" && isSession(hit, status));
   useEffect(() => list?.expect(missing ? outputPath : null), [list, missing, outputPath]);

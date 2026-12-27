@@ -267,14 +267,17 @@ const isSorted = () => new URLSearchParams(window.location.search).get("kinds") 
 const isOf = (only: RecordingsOf, one: DriveRecordingVm) =>
   only === "spoken" ? kindOf(one) !== "silence" : kindOf(one) === only;
 
+const named = ({ folder, sessionId }: DriveRecordingVm) => ({ folder, sessionId });
+
 /** `recordings_in_drives` as Rust answers it, `only` those of a kind. */
 function recordingsOf(only: RecordingsOf | undefined): RecordingsInDriveVm[] {
   return recordingsInDrives().map((drive) => {
     if (!isSorted()) return drive;
     if (only === undefined) return { ...drive, sorted: true };
     const recordings = drive.recordings.filter((one) => isOf(only, one));
-    const leftOut = drive.recordings.filter((one) => !isOf(only, one)).map(({ folder }) => folder);
-    return { ...drive, recordings, total: recordings.length, sorted: true, leftOut };
+    const leftOut = drive.recordings.filter((one) => !isOf(only, one)).map(named);
+    const { total: ofAll } = drive;
+    return { ...drive, recordings, total: recordings.length, sorted: true, leftOut, ofAll };
   });
 }
 
@@ -287,7 +290,7 @@ function sortedInto(only: RecordingsOf | null): RecordingsSortedVm {
     stay,
     drives: drives.map(({ profileId, recordings }) => ({
       profileId: profileId ?? "",
-      folders: recordings.filter((one) => only && isOf(only, one) === stay).map((r) => r.folder),
+      recordings: recordings.filter((one) => only && isOf(only, one) === stay).map(named),
     })),
     unread: false,
   };

@@ -154,16 +154,20 @@ export function joined(
 ): { saved: SavedRecordings; doubtful: string[] } {
   const kindless = only === undefined || only === "spoken";
   if (drives === null) {
-    if (only !== undefined)
-      return { saved: { rows: [], total: 0, unread: missing(["your drives"]) }, doubtful: [] };
-    const { rows, total } = index;
-    return { saved: { rows, total, unread: missing(["your drives"]) }, doubtful: [] };
+    // Nobody says of what kind any is: none is of one, and none is silent.
+    const { rows, total } = kindless ? index : { rows: [], total: 0 };
+    const all = only === undefined ? {} : { all: index.total };
+    return { saved: { rows, total, ...all, unread: missing(["your drives"]) }, doubtful: [] };
   }
   const doubtful: string[] = [];
   const list: { hit: SavedRecording; ms: number }[] = [];
   const add = (hit: SavedRecording, ms: number | null) =>
     list.push({ hit, ms: ms ?? Number.NEGATIVE_INFINITY });
-  let total = only === undefined ? index.total : 0;
+  /** How many there are of every kind; and of those asked for, in the drives read so far. */
+  let { total } = index;
+  let shown = 0;
+  /** How many of the index's lie in those drives. */
+  let compared = 0;
   const taken = new Set<string>();
 
   for (const at of drives) {
@@ -194,12 +198,17 @@ export function joined(
           `/${spelled(hit.absolutePath)}`.endsWith(`/${folder}`),
       );
     // Of another kind than was asked for, as this drive says.
-    for (const folder of at.leftOut ?? []) {
-      const [key, hit] = [spelled(folder), known.get(spelled(folder)) ?? lies(spelled(folder))];
-      if (hit !== undefined) taken.add(hit.sessionId);
+    let left = 0;
+    for (const { folder, sessionId } of at.leftOut ?? []) {
+      const [key, hit] = same(sessionId) ?? [
+        spelled(folder),
+        known.get(spelled(folder)) ?? lies(spelled(folder)),
+      ];
+      if (hit === undefined) continue;
+      taken.add(hit.sessionId);
       known.delete(key);
+      left += 1;
     }
-    if (!kindless) for (const { sessionId } of ofDrive) taken.add(sessionId);
     let found = 0;
     let oldest = Number.POSITIVE_INFINITY;
     for (const row of at.recordings) {
@@ -245,7 +254,7 @@ export function joined(
     const cut = at.recordings.length < at.total;
     let unsent = 0;
     let nowhere = 0;
-    for (const [folder, hit] of kindless ? known : []) {
+    for (const [folder, hit] of known) {
       // Its document is here and its audio is in no folder of the drive: that is no recording.
       if (hit.outside?.here === false && !cut && !at.unread) {
         nowhere += 1;
@@ -256,28 +265,27 @@ export function joined(
         unsent += 1;
         if (!at.unread) doubtful.push(`${at.profileId}/${folder}`);
       }
-      add({ ...hit, domain: at.domain }, hit.startedTs);
+      if (kindless) add({ ...hit, domain: at.domain }, hit.startedTs);
       taken.add(hit.sessionId);
     }
-    if (only !== undefined) {
-      total += at.total + unsent;
-      continue;
-    }
-    const inIndex = index.inDrive.get(at.profileId) ?? found + nowhere;
+    const inIndex = index.inDrive.get(at.profileId) ?? found + nowhere + left;
     // The index lists a page: it may hold more of the drive than was compared here.
-    total += Math.max(at.total + unsent, inIndex - nowhere) - inIndex;
+    total += Math.max((at.ofAll ?? at.total) + unsent, inIndex - nowhere) - inIndex;
+    shown += at.total + (kindless ? unsent : 0);
+    compared += inIndex;
   }
-  for (const hit of kindless ? index.rows : []) {
-    if (taken.has(hit.sessionId)) continue;
-    add(hit, hit.startedTs);
-    if (only !== undefined) total += 1;
-  }
+  for (const hit of kindless ? index.rows : [])
+    if (!taken.has(hit.sessionId)) add(hit, hit.startedTs);
+  // What is in no drive that was read is of no kind.
+  if (kindless) shown += Math.max(0, index.total - compared);
 
   list.sort((a, b) => (a.ms === b.ms ? 0 : b.ms - a.ms));
+  const least = Math.min(list.length, ROWS_READ);
   return {
     saved: {
       rows: list.slice(0, ROWS_READ).map(({ hit }) => hit),
-      total: Math.max(total, Math.min(list.length, ROWS_READ)),
+      total: Math.max(only === undefined ? total : shown, least),
+      ...(only === undefined ? {} : { all: Math.max(total, least) }),
       unread: unreadSaid(drives),
       sorted: drives.some(({ sorted }) => sorted === true),
     },
@@ -349,8 +357,6 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
   /** What the index said last, and the drives that keep recordings then: it says itself when it moved. */
   let held: { index: Indexed; profiles: readonly RecordingProfileVm[] } | null = null;
   let kind: RecordingsOf | undefined;
-  /** How many there are of every kind, as it was read last. */
-  let all: number | undefined;
   let turn = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   /** The list as it was read, and what the calendars say of it. */
@@ -444,8 +450,7 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
       ]);
       if (!current()) return;
       const { saved, doubtful } = joined(index, drives, profiles, only);
-      if (only === undefined) all = saved.total;
-      listed = only === undefined ? saved : { ...saved, only, all: all ?? saved.total };
+      listed = only === undefined ? saved : { ...saved, only };
       say();
       // A recording that is new here is asked about at once, the others now and then.
       const of = saved.rows.map(({ entry }) => entry ?? "").join();

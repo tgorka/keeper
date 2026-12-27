@@ -355,7 +355,8 @@ Where something says what kind of recording one is, the stone and the recordings
 node of the recording's folder or of its sound, which a person sets or keeper-hq's `recording.classify` does.
 Rust reads the kinds from the drives' rows and filters before it cuts a page, so the newest of a kind are listed
 however many others are newer. A recording nobody has sorted is of no kind: it is in **All** and stays where
-silence is hidden. **Hide silence** hides those with no word in their transcript, which may still hold sounds.
+silence is hidden. **Hide silence** hides those with no word in their transcript, which may still hold sounds,
+unless another tag of theirs says that somebody speaks. A drive that cannot be read says so beside the list.
 
 ### A recording made by another program
 

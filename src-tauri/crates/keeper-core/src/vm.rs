@@ -3971,14 +3971,19 @@ pub struct RecordingPathPreviewVm {
     pub problem: Option<String>,
 }
 
-/// Recordings by where they lie, each `<profile id>/<path below that profile's recordings folder>`.
+/// Recordings as the drives name them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RecordingFoldersVm {
     /// Whether these are all that may be listed, or all that may not.
     pub stay: bool,
+    /// By where they lie, each `<profile id>/<path below that profile's recordings folder>`, in whatever
+    /// capitals and Unicode form.
     pub of: Vec<String>,
+    /// And by their ids, where their documents say one.
+    #[serde(default)]
+    pub sessions: Vec<String>,
 }
 
 /// What the Recordings browser is looking for, crossing IPC into the
