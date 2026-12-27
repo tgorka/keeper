@@ -62,6 +62,7 @@ import {
   conversationRefOf,
   isOtherMachineConversation,
 } from "@/lib/places/conversation-ref";
+import { givesFocusBack } from "@/lib/places/question-focus";
 import { type OpenAddress, openInTab } from "@/lib/sources/open-source";
 import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -147,6 +148,7 @@ function attachAboutFocusGuard(context?: AboutOpenContext) {
     if (document.visibilityState !== "visible") state.blurred = true;
   };
   const onFocusIn = (event: FocusEvent) => {
+    if (givesFocusBack()) return;
     if (isModal(event.target)) {
       state.modalOpen = true;
       return;
@@ -154,7 +156,7 @@ function attachAboutFocusGuard(context?: AboutOpenContext) {
     if (!state.modalOpen && event.target !== startActive) state.focusMoved = true;
   };
   const onFocusOut = (event: FocusEvent) => {
-    if (state.modalOpen) return;
+    if (state.modalOpen || givesFocusBack()) return;
     const next = event.relatedTarget;
     if (next !== null) {
       if (!isModal(next) && next !== startActive) state.focusMoved = true;

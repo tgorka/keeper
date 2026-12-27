@@ -8,9 +8,9 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AboutOpenContext } from "@/components/graph-journey/shell-port";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import * as crashReport from "@/lib/crash-report";
+import type { AboutOpenContext } from "@/lib/places/about-section";
 import {
   DRIVES_CHANGED_EVENT,
   fetchConversationNeighbours,
@@ -25,6 +25,7 @@ import {
   prepareAboutRows,
   readAboutCompanionSnapshot,
 } from "@/lib/places/node-about";
+import { giveFocusBack } from "@/lib/places/question-focus";
 import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
 import { companionInsideStore, resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -1828,6 +1829,36 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
       await Promise.resolve();
     });
     expect(savedBtn).not.toHaveAttribute("aria-disabled");
+
+    // 6. The question goes and the map gives the focus to its stone, before or after the section is
+    //    told: nobody moved on. The person's own next step still cancels.
+    for (const order of ["focus first", "told first"] as const) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+      });
+      savedBtn.focus();
+      fireEvent.click(savedBtn, { detail: 0 });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      act(() => {
+        savedCtx?.onModalFocus?.(true);
+        modalBtn.focus();
+      });
+      act(() => {
+        if (order === "told first") savedCtx?.onModalFocus?.(false);
+        giveFocusBack(() => outsideBtn.focus());
+        if (order === "focus first") savedCtx?.onModalFocus?.(false);
+      });
+      expect(outsideBtn).toHaveFocus();
+      expect(savedCtx?.isCurrent(), order).toBe(true);
+      act(() => modalBtn.focus());
+      expect(savedCtx?.isCurrent(), order).toBe(false);
+      await act(async () => {
+        resolveSaved(false);
+        await Promise.resolve();
+      });
+    }
   });
 
   it("never unlocks a newer same-row activation when an older deferred opener settles across a graph refresh", async () => {

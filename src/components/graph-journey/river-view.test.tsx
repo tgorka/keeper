@@ -189,7 +189,7 @@ async function opened(fake: Fake, shell: JourneyShell | null = desktopJourneyShe
 }
 
 async function travel(id: string) {
-  fireEvent.click(button(id));
+  fireEvent.click(await waitFor(() => button(id)));
   await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
   if (id === RIVER_IDS.y2026) await screen.findByRole("list", { name: "2026 entries" });
 }
@@ -2938,6 +2938,9 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
 
   it("installs zero companion listeners, subscriptions, loaders, or queries under phone, tablet, or detached shells including across ordinary file leaves", async () => {
     await OPEN_FILE.load();
+    // Keeperbook's door listens to the account from its load on: it is here before anything is
+    // counted. The shell's corner reads the account for itself, whenever it has come: it stays away.
+    await import("@/lib/keeperbook/session/open-page");
     const loadSpy = vi.spyOn(ASK_HANDOFF, "load");
     const subHandoffSpy = vi.spyOn(ASK_HANDOFF, "subscribe");
     const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
@@ -3026,7 +3029,12 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
         resetCoreClientForTest(wrappedClient as unknown as CoreClient);
         const view = render(
           <RiverView
-            shell={{ ...shell, LeafViewer: OrdinaryLeaveViewer, places: undefined }}
+            shell={{
+              ...shell,
+              LeafViewer: OrdinaryLeaveViewer,
+              places: undefined,
+              Corner: undefined,
+            }}
             detached={detached}
           />,
         );

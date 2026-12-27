@@ -76,6 +76,7 @@ import {
 } from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { giveFocusBack } from "@/lib/places/question-focus";
 import { useRequestedPlace } from "@/lib/places/requested-place";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { accountStore } from "@/lib/stores/account";
@@ -1650,6 +1651,7 @@ const placeRowOf = (id: string | null) => `[data-place-row="${CSS.escape(id ?? "
 /** The name of the Options menu. */
 const OPTIONS = "Map options";
 const MENU = '[role="menu"]';
+const QUESTION = '[role="alertdialog"]';
 /** What keeper calls the module of a node that stands for something outside it (`source.open`, D-83). */
 const SOURCE = "source";
 type AddedOutcome = Extract<JourneyActionOutcome, { kind: "added" }>;
@@ -2150,13 +2152,15 @@ export default function RiverView({
     if (active !== null && active !== document.body) return;
     const fromMenu = gone.closest(MENU) !== null;
     const back = fromMenu ? beforeMenu.current : null;
+    const giveBack = () => {
+      if (back instanceof HTMLElement && back.isConnected) back.focus({ preventScroll: true });
+      else if (!focusFound()) focusHome();
+    };
+    // The question about an unsaved file went with its answer: nobody moved on.
+    if (gone.closest(QUESTION) !== null) return giveFocusBack(giveBack);
     menuRestoringRef.current = fromMenu;
     try {
-      if (back instanceof HTMLElement && back.isConnected) {
-        back.focus({ preventScroll: true });
-        return;
-      }
-      if (!focusFound()) focusHome();
+      giveBack();
     } finally {
       menuRestoringRef.current = false;
     }

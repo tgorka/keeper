@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import { resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { giveFocusBack } from "@/lib/places/question-focus";
 import { requestedPlaceStore, requestRiverPlace } from "@/lib/places/requested-place";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
@@ -1263,6 +1264,10 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
     );
     await waitFor(() => expect(pausedAskIsCurrent).toBeDefined());
+    // The question is gone, and the next time the map is drawn it gives the focus to its stone: the
+    // person moved nowhere.
+    fireEvent.click(screen.getByRole("button", { name: /Change light at the house/ }));
+    await waitFor(() => expect(document.activeElement).toHaveAttribute("data-stone-button"));
     expect(pausedAskIsCurrent?.()).toBe(true);
     // Re-dirty before ordinary visit so an independent leave check MUST prompt!
     write(" Unsaved before ordinary visit.");
@@ -1618,6 +1623,29 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     act(() => releaseLiveKeys?.());
     expect(await pendingTabLive).toBe(false);
     expect(question()).toBeNull();
+
+    // 4b. The map giving the focus back is no step of the person's: the open goes on to its question.
+    linkGate.shut();
+    triggerBtn.focus();
+    const actGiven = beginRef.current?.();
+    const pendingGiven = Promise.resolve(
+      openSavedRef.current?.(savedTarget, {
+        actionId: actGiven?.actionId,
+        activation: actGiven ?? undefined,
+        keyboard: false,
+        isCurrent: () => true,
+      }),
+    );
+    await waitFor(() => expect(linkGate.held()).toBe(1));
+    const home = document.querySelector<HTMLElement>('[data-place="river"] [data-stone-button]');
+    act(() => giveFocusBack(() => home?.focus()));
+    expect(document.activeElement).toBe(home);
+    await linkGate.open();
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    expect(await pendingGiven).toBe(false);
+    await waitFor(() => expect(question()).toBeNull());
+    expect(box()?.querySelector(".journey-file-title")).toHaveTextContent("Harbor walk");
 
     // 5. Approved happy path: resolves true ONLY after transition commits, with ZERO second leave dialog!
     triggerBtn.focus();

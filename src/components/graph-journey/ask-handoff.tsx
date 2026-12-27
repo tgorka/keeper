@@ -18,6 +18,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
+import { givesFocusBack } from "@/lib/places/question-focus";
 import { currentPlaceViewActionId } from "@/lib/places/requested-place";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { askAbout } from "./ask-about";
@@ -802,12 +803,17 @@ export function launchCapturedAsk(
       pendingMenuRestore = null;
       return;
     }
+    // The question was answered and is gone: from here on the stone has the focus.
+    if (state.modalEverOpened && givesFocusBack() && event.target instanceof Element) {
+      state.expectedFocus = event.target;
+      return;
+    }
     if (event.target !== state.expectedFocus) {
       abandon("focus");
     }
   };
   const onFocusOut = (event: FocusEvent) => {
-    if (state.modalOpen) return;
+    if (state.modalOpen || (state.modalEverOpened && givesFocusBack())) return;
     const next = event.relatedTarget;
     if (next !== null) {
       if (state.awaitingLeave && isModalElement(next)) {

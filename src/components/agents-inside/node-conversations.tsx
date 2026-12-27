@@ -19,13 +19,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { isCoreError } from "@/lib/core";
+import { logFailure } from "@/lib/failure";
 import type {
   AboutActivationToken,
   AboutOpenContext,
   AboutSectionProps,
-} from "@/components/graph-journey/shell-port";
-import { isCoreError } from "@/lib/core";
-import { logFailure } from "@/lib/failure";
+} from "@/lib/places/about-section";
 import {
   useCompanionConnectionEpoch,
   useLocalObservationRevision,
@@ -41,6 +41,7 @@ import {
   prepareAboutRows,
   readAboutCompanionSnapshot,
 } from "@/lib/places/node-about";
+import { givesFocusBack } from "@/lib/places/question-focus";
 import { companionLocalEnvironment, companionStore, useCompanion } from "@/lib/stores/companion";
 import {
   afterKeysReleased as defaultAfterKeysReleased,
@@ -638,6 +639,8 @@ export function NodeConversations({
 
       let invalidated = false;
       let modalFocusOpen = false;
+      /** Where the map itself put the focus once the question about an unsaved file was answered. */
+      let givenTo: EventTarget | null = null;
       let activeWaitCancel: (() => void) | null = null;
 
       const invalidate = () => {
@@ -657,6 +660,10 @@ export function NodeConversations({
         }
       };
       const onFocusIn = (event: FocusEvent) => {
+        if (givesFocusBack()) {
+          givenTo = event.target;
+          return;
+        }
         if (modalFocusOpen) return;
         const nextTarget = event.target as Node | null;
         if (nextTarget === null) {
@@ -676,7 +683,7 @@ export function NodeConversations({
         }
       };
       const onSectionFocusOut = (event: FocusEvent) => {
-        if (modalFocusOpen) return;
+        if (modalFocusOpen || givesFocusBack()) return;
         const nextTarget = event.relatedTarget as Node | null;
         if (nextTarget === null || !sectionRef.current?.contains(nextTarget)) {
           invalidate();
@@ -698,6 +705,7 @@ export function NodeConversations({
             activeEl !== null &&
             activeEl !== document.body &&
             activeEl !== document.documentElement &&
+            activeEl !== givenTo &&
             sectionRef.current?.contains(activeEl) !== true &&
             activeEl.closest('[role="dialog"], [role="alertdialog"]') === null
           ) {
