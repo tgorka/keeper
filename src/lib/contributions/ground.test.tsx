@@ -30,8 +30,8 @@ import { isQuiet } from "@/lib/quiet";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { clearWindowPlace, readWindowPlace } from "@/lib/room/place-of-window";
 import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
-import { type Room, useRoom } from "@/lib/room/room";
-import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
+import { type Rect, type Room, useRoom } from "@/lib/room/room";
+import { NOTES_STONES, ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import {
   openCompanion,
@@ -971,5 +971,51 @@ describe("RoomGround bridge for Back and Forward", () => {
     // Returning to a room over the River mounts Ground again.
     go("sync");
     await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(true));
+  });
+
+  it("deduplicates identical multi-stone faces structurally and clears stones while dynamic need is active", async () => {
+    let renders = 0;
+    const notesRoom: { current: Room | null } = { current: null };
+    function NotesStub() {
+      notesRoom.current = useRoom();
+      renders += 1;
+      return <div data-testid="notes-stub" />;
+    }
+    primaryViewStore.setState({ view: "notes" });
+    render(<Ground view={{ id: "notes", title: "Notes" }} pane={<NotesStub />} />);
+    await screen.findByTestId("notes-stub");
+
+    expect(map.room?.stones).toBe(NOTES_STONES);
+
+    const bounds: Rect = { left: 251, top: 182, width: 1076, height: 543 };
+    const makeFaces = (): Record<string, Rect> => ({
+      rail: { left: 0, top: 0, width: 197, height: 543 },
+      list: { left: 249, top: 0, width: 257, height: 543 },
+      editor: { left: 558, top: 0, width: 518, height: 543 },
+    });
+
+    act(() => map.room?.door.place(bounds, makeFaces()));
+    expect(notesRoom.current?.faces).toEqual(makeFaces());
+    const afterFirstPlace = renders;
+
+    // Repeated structurally identical `faces` objects (as from standRoom's layout effect)
+    // must cause ZERO extra re-renders.
+    act(() => {
+      map.room?.door.place({ ...bounds }, makeFaces());
+      map.room?.door.place({ ...bounds }, makeFaces());
+    });
+    expect(renders).toBe(afterFirstPlace);
+
+    // Requesting dynamic width (split panels 840 or assistant dock 1136) disables multi-stone
+    // tiers cleanly and restores them once need returns to 0.
+    act(() => notesRoom.current?.need(840));
+    expect(map.room?.width).toBe(840);
+    expect(map.room?.stones).toBeUndefined();
+    act(() => notesRoom.current?.need(1136));
+    expect(map.room?.width).toBe(1136);
+    expect(map.room?.stones).toBeUndefined();
+    act(() => notesRoom.current?.need(0));
+    expect(map.room?.width).toBe(648);
+    expect(map.room?.stones).toBe(NOTES_STONES);
   });
 });

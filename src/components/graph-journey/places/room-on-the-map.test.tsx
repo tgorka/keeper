@@ -8,7 +8,12 @@ import { leaveKeepingDrafts, useKeptDraft } from "@/lib/kept-drafts";
 import { agentShown, type WindowShowEvent } from "@/lib/links/agent-show-river";
 import type { RoomDoor, RoomGround, RoomOnRiver, RoomWalkHandlers } from "@/lib/room/ground";
 import { type Rect, type Room, useRoom } from "@/lib/room/room";
-import { ROOM_SIZE_COOKIE, type RoomView, readRoomSizesForTest } from "@/lib/room/rooms";
+import {
+  NOTES_STONES,
+  ROOM_SIZE_COOKIE,
+  type RoomView,
+  readRoomSizesForTest,
+} from "@/lib/room/rooms";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import {
@@ -154,6 +159,94 @@ describe("the stone under a view", () => {
     fireEvent.keyDown(field, { key: "Escape" });
     await waitFor(() => expect(door.makeWay).toHaveBeenLastCalledWith(false));
     expect(door.focus).toHaveBeenCalled();
+  });
+
+  it("renders multi-stone rocks at 1440 (3 stones), 1200 (2 stones), falls back at 1000 (1 stone), and restores the river stone on leave", async () => {
+    const observers: Array<() => void> = [];
+    const OriginalRO = globalThis.ResizeObserver;
+    let planeWidth = 1440;
+    let planeHeight = 900;
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+      return this.classList.contains("journey-plane") ? planeWidth : 0;
+    });
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+      return this.classList.contains("journey-plane") ? planeHeight : 0;
+    });
+    globalThis.ResizeObserver = class {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe() {
+        observers.push(() => this.cb([], this as unknown as ResizeObserver));
+      }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const { door, tell } = await under({
+        view: "notes",
+        title: "Notes",
+        width: 648,
+        height: 320,
+        stones: NOTES_STONES,
+      });
+      // 1440x900: 3 decorative rocks, data-roomed-multi set, bounding-box-local faces reported.
+      expect(roomed()).toHaveAttribute("data-roomed-multi");
+      const list3 = document.querySelector<HTMLElement>(".room-multi-stones");
+      expect(list3).not.toBeNull();
+      expect(list3).toHaveAttribute("aria-hidden", "true");
+      expect(list3).toHaveAttribute("inert");
+      expect(
+        [...(list3?.querySelectorAll<HTMLElement>("[data-room-stone]") ?? [])].map(
+          (el) => el.dataset.roomStone,
+        ),
+      ).toEqual(["rail", "list", "editor"]);
+      const [bounds3, faces3] = door.place.mock.lastCall ?? [];
+      expect(bounds3).not.toBeNull();
+      expect(Object.keys(faces3 ?? {})).toEqual(["rail", "list", "editor"]);
+      expect(faces3?.rail.left).toBe(0);
+      expect((faces3?.editor.left ?? 0) + (faces3?.editor.width ?? 0)).toBeCloseTo(
+        bounds3?.width ?? 0,
+        5,
+      );
+      expect(river()).toHaveAttribute("inert");
+
+      // 1200x780: drops cleanly to 2 stones (`list`, `editor`).
+      planeWidth = 1200;
+      planeHeight = 780;
+      act(() => {
+        for (const notify of observers) notify();
+      });
+      await waitFor(() =>
+        expect(
+          [...document.querySelectorAll<HTMLElement>("[data-room-stone]")].map(
+            (el) => el.dataset.roomStone,
+          ),
+        ).toEqual(["list", "editor"]),
+      );
+      expect(Object.keys(door.place.mock.lastCall?.[1] ?? {})).toEqual(["list", "editor"]);
+
+      // 1000x780: falls back to single stone (no multi-stone rocks, no data-roomed-multi, no faces arg).
+      planeWidth = 1000;
+      act(() => {
+        for (const notify of observers) notify();
+      });
+      await waitFor(() => expect(document.querySelector(".room-multi-stones")).toBeNull());
+      expect(roomed()).not.toHaveAttribute("data-roomed-multi");
+      expect(door.place.mock.lastCall).toHaveLength(1);
+      expect(door.place.mock.lastCall?.[0]).not.toBeNull();
+
+      // Leaving the room removes data-roomed-multi and restores the river stone untouched.
+      const stone = river();
+      tell(null);
+      expect(river()).toBe(stone);
+      expect(river()).not.toHaveAttribute("inert");
+      expect(roomed()).toBeNull();
+    } finally {
+      globalThis.ResizeObserver = OriginalRO;
+    }
   });
 });
 

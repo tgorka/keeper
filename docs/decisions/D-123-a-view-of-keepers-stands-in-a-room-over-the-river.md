@@ -19,10 +19,17 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   that role silences the companion's keys and hides T3 Code's view.
 - **One mount, two sizes,** as an open file has (D-115). The choice is kept for each view on this device, by its id. What a small map
   forces is never kept, and Escape out of full screen says nothing of what is preferred.
-- **One rock.** `stoneRoom` takes what has to have room as a parameter. A conversation keeps its numbers (D-122). A view folds the bank
+- **One rock, or several stones in one room.** `stoneRoom` takes what has to have room as a parameter. A conversation keeps its numbers (D-122). A view folds the bank
   away and needs at least 640 × 320 under the bar for one column (648 × 320 for Files and Notes, widened dynamically for split panels or
   the Notes assistant dock) and 720–768 × 420 for two columns (Agents, Chats, Archive, Graph; Chats, Archive and Graph prefer 900 px
-  where the map fits it and fall back to 768 px), on a map of 700 px at least.
+  where the map fits it and fall back to 768 px), on a map of 700 px at least. Views with distinct panes can also declare ordered
+  multi-stone tiers (`RoomAsked.stones`, `multiStoneRoom`, `Room.faces`) inside the same single room and React mount: Notes stands on
+  three stones (`rail`, `list`, `editor`) at 1368–1920+ px, drops to two stones (`list` carrying the 48 px folded rail strip, `editor`)
+  at 1200 px without mutating the saved fold cookie, and falls back cleanly to a single stone or full screen when narrower, under 420 px
+  of editor height (including under the Inspector), or while split panels (`840 px`) or the assistant dock (`1136 px`) are open — never
+  remounting `PanelStrip` or the note editor. Living water channels between stones pass pointer events through to the River underneath,
+  the room bar sits strictly over the primary/editor stone, decorative rocks reuse existing landscape cutouts (`aria-hidden` and `inert`)
+  inside the lazy `FEATURE_STONE` chunk, and `roomAskWater` measures free water from the rightmost rock's right edge.
 - **One way out.** The view is asked first (`beforeLeave`), then it is unmounted inside `leaveKeepingDrafts`, whoever asked for another
   view. `setView` waits for that answer only while a view has something to ask.
   A view that does not answer shuts nobody in: after 3 s the next press goes, with what can be kept kept, unless a question of the
