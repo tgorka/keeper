@@ -171,3 +171,27 @@
 .room-pane > section > header:not(:has(:not(h1))) {
   display: none;
 }
+
+/* ── Several stones in one room (D-123) ──────────────────────────────────────────────────── */
+
+/* Water gaps between stones pass pointer events through to the River underneath; only the room bar
+ * (aligned strictly over the primary/editor stone) and each stone face catch them. */
+.room[data-size="stone"][data-faces],
+.room[data-size="stone"][data-faces] > .room-pane {
+  pointer-events: none;
+}
+
+.room[data-size="stone"][data-faces] > .room-bar {
+  position: absolute;
+  top: 0;
+  z-index: 2;
+  pointer-events: auto;
+}
+
+.room[data-size="stone"][data-faces] [data-face] {
+  pointer-events: auto;
+}
+
+.room[data-size="stone"][data-faces] [data-face-end] {
+  border-right: none;
+}

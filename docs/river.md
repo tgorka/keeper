@@ -50,9 +50,11 @@ shortcut or a link. Graph is offered only where its commands are linked (macOS);
 and `keeper://view/graph` lands on the map. Two-column views (Chats, Archive, Agents, Graph) open in full screen on a map too short for
 420 px under the bar; Chats details float below 960 px of room width and pin at 960 px or wider. Files carries its panel strip beside the
 tree, widens or goes full screen for two or more open panels, and leads back to a file already open on the stone instead of opening a
-second viewer; Notes widens for split panels and opens in full screen while its assistant dock is unfolded. The search, the light and the
+second viewer; Notes stands across three stones (rail, list, editor) on wide maps and two stones (folded rail beside list, editor) at
+1200 px with living water visible between them, falling back to one stone or full screen without remounting the editor when narrower,
+when the Inspector leaves less than 420 px, for split panels, or while its assistant dock is unfolded. The search, the light and the
 flags stay in use around the stone, and any of them that leads somewhere closes the view first. Where at least 210 px of free water
-remains to the right of the enlarged stone, `Ask` stays beside the view so the conversation unfolds without closing it; where less
+remains to the right of the enlarged stone (or rightmost stone of a multi-stone room), `Ask` stays beside the view so the conversation unfolds without closing it; where less
 remains, **Options → Ask** leaves the view first and opens the conversation on the map. `Full screen` or **Alt Shift Enter**
 (**Command Shift Enter** on a Mac) gives a view the whole map, and `Back to the stone` or the same keys bring it back, with its scroll and
 what you wrote in it. keeper remembers for each view which you chose, on this device. **Escape** leaves a text field first, then any open

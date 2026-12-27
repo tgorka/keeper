@@ -88,8 +88,36 @@ struct Stood {
     change: VersionChange,
     size: Option<u64>,
     content_id: String,
+    /// Every distinct effective filename held by this content version while it
+    /// stood as the file's content (including moves and mode changes).
+    #[cfg(feature = "module")]
+    names_held: Vec<String>,
     removed_at_ms: Option<i64>,
     names: Vec<VersionName>,
+}
+
+/// One explicitly requested revision resolved against a file's history.
+#[cfg(feature = "module")]
+pub(crate) struct MatchedRevision {
+    pub(crate) version: FileVersion,
+    /// Every effective filename held by this revision's content version across
+    /// the entry's history (including the effective filename at the requested
+    /// revision itself), without tainting unrelated content versions.
+    pub(crate) names: Vec<String>,
+}
+
+/// All versions of a file plus the subset matching explicitly requested revisions.
+#[cfg(feature = "module")]
+pub(crate) struct RevisionHistory {
+    pub(crate) versions: Vec<(FileVersion, Vec<String>)>,
+    pub(crate) matched: Vec<MatchedRevision>,
+}
+
+#[cfg(feature = "module")]
+fn push_unique_name(names: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !names.iter().any(|existing| existing == name) {
+        names.push(name.to_owned());
+    }
 }
 
 /// Everything a file held, the oldest first.
@@ -97,35 +125,77 @@ struct Stood {
 struct Past {
     versions: Vec<Stood>,
     /// Each revision of the file with the version that stood at it, by its
-    /// place in `versions`.
-    revisions: Vec<(String, usize)>,
+    /// place in `versions`, and the effective filename at that revision.
+    revisions: Vec<(String, usize, Option<String>)>,
+    #[cfg(feature = "module")]
+    current_name: Option<String>,
 }
 
 impl Past {
     fn add(&mut self, held: &mut HashSet<String>, event: &Event, op: &Op) {
+        #[cfg(feature = "module")]
+        {
+            let next_name = op
+                .after_value
+                .as_ref()
+                .and_then(|value| value.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    self.current_name
+                        .is_none()
+                        .then_some(op.before_value.as_ref())
+                        .flatten()
+                        .and_then(|value| value.get("name"))
+                        .and_then(Value::as_str)
+                });
+            if let Some(name) = next_name {
+                self.current_name = Some(name.to_owned());
+            }
+        }
         let gives = matches!(op.operation, Operation::Create | Operation::Replace);
         if let Some(content_id) = op.after_content_id.as_ref().filter(|_| gives) {
             let stands = self.versions.last().map(|version| &version.content_id);
             if stands != Some(content_id) {
                 let again = !held.insert(content_id.clone());
-                self.versions.push(stood(event, op, content_id, again));
+                #[cfg_attr(not(feature = "module"), allow(unused_mut))]
+                let mut version = stood(event, op, content_id, again);
+                #[cfg(feature = "module")]
+                if let Some(name) = &self.current_name {
+                    push_unique_name(&mut version.names_held, name);
+                }
+                self.versions.push(version);
             }
+        }
+        #[cfg(feature = "module")]
+        if let (Some(name), Some(active)) = (&self.current_name, self.versions.last_mut()) {
+            push_unique_name(&mut active.names_held, name);
         }
         if let (Some(revision), Some(at)) = (&op.after_revision, self.versions.len().checked_sub(1))
         {
-            self.revisions.push((revision.clone(), at));
+            #[cfg(feature = "module")]
+            let rev_name = self.current_name.clone();
+            #[cfg(not(feature = "module"))]
+            let rev_name = None;
+            self.revisions.push((revision.clone(), at, rev_name));
         }
     }
 
     /// The place of the version that stood at `revision`.
     fn place(&self, revision: &str) -> Option<usize> {
-        let found = self.revisions.iter().rfind(|(at, _)| at == revision)?;
+        let found = self.revisions.iter().rfind(|(at, _, _)| at == revision)?;
         Some(found.1)
     }
 
     /// The version that stood at `revision`.
     fn at(&self, revision: &str) -> Option<&Stood> {
         self.versions.get(self.place(revision)?)
+    }
+
+    /// The version and exact effective filename that stood at `revision`.
+    #[cfg(feature = "module")]
+    fn at_with_name(&self, revision: &str) -> Option<(&Stood, Option<&str>)> {
+        let (_, idx, name) = self.revisions.iter().rfind(|(at, _, _)| at == revision)?;
+        Some((self.versions.get(*idx)?, name.as_deref()))
     }
 
     /// Give each version its names: one holds on whichever revision of it it
@@ -141,7 +211,9 @@ impl Past {
 
     /// The file's revision now.
     fn present(&self) -> Option<&str> {
-        self.revisions.last().map(|(revision, _)| revision.as_str())
+        self.revisions
+            .last()
+            .map(|(revision, _, _)| revision.as_str())
     }
 }
 
@@ -174,6 +246,14 @@ fn stood(event: &Event, op: &Op, content_id: &str, again: bool) -> Stood {
             .and_then(|value| value.get("size"))
             .and_then(Value::as_u64),
         content_id: content_id.to_owned(),
+        #[cfg(feature = "module")]
+        names_held: op
+            .after_value
+            .as_ref()
+            .and_then(|value| value.get("name"))
+            .and_then(Value::as_str)
+            .map(|name| vec![name.to_owned()])
+            .unwrap_or_default(),
         removed_at_ms: None,
         names: Vec::new(),
     }
@@ -429,6 +509,61 @@ impl Files {
             .collect())
     }
 
+    /// Every version of the file `entry` (newest first), plus each explicitly
+    /// requested revision that resolves in its history (including revisions from
+    /// moves or mode changes) paired with every effective filename held by that
+    /// content across the entry's history.
+    #[cfg(feature = "module")]
+    pub(crate) fn versions_and_revisions(
+        &self,
+        entry: &Entry,
+        revisions: &[String],
+    ) -> Result<RevisionHistory, FilesError> {
+        let past = self.past(&entry.id)?;
+        let mut by_content: HashMap<&str, Vec<String>> = HashMap::new();
+        for stood in &past.versions {
+            let entry_names = by_content.entry(stood.content_id.as_str()).or_default();
+            for name in &stood.names_held {
+                push_unique_name(entry_names, name);
+            }
+        }
+        let names_for_content = |content_id: &str, rev_name: Option<&str>| -> Vec<String> {
+            let mut out = Vec::new();
+            if let Some(name) = rev_name {
+                push_unique_name(&mut out, name);
+            }
+            if let Some(names) = by_content.get(content_id) {
+                for name in names {
+                    push_unique_name(&mut out, name);
+                }
+            }
+            if entry.content_id.as_deref() == Some(content_id) || out.is_empty() {
+                push_unique_name(&mut out, &entry.name);
+            }
+            out
+        };
+        let mut names = self.names();
+        let versions = past
+            .versions
+            .iter()
+            .rev()
+            .map(|one| {
+                let held = names_for_content(&one.content_id, None);
+                (names.shown(one), held)
+            })
+            .collect();
+        let mut matched = Vec::new();
+        for rev in revisions {
+            if let Some((stood, rev_name)) = past.at_with_name(rev) {
+                matched.push(MatchedRevision {
+                    version: names.shown(stood),
+                    names: names_for_content(&stood.content_id, rev_name),
+                });
+            }
+        }
+        Ok(RevisionHistory { versions, matched })
+    }
+
     /// The bytes the file `target` names held at `revision`, in the cache:
     /// [`Files::get`] of that version, under the same rules, and which version
     /// it is. Without a revision, and at the one the file has now, it is
@@ -563,6 +698,14 @@ impl Files {
             .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
     }
 
+    /// Where the file `entry` stands in its drive's folder on this device, if it
+    /// does.
+    #[cfg(feature = "module")]
+    pub(crate) fn stands_at(&self, entry: &str) -> Option<PathBuf> {
+        let entry = self.entry(entry).ok()??;
+        self.in_folder(&entry).ok()?
+    }
+
     /// What waits in this device's own state, read once for many entries.
     ///
     /// # Errors
@@ -611,7 +754,6 @@ impl Files {
     pub fn take_mark(&self, entry_id: &str) -> Result<bool, FilesError> {
         Ok(self.unmark(entry_id)? == Unmarked::Done)
     }
-
     /// Where `entry` lies in its drive's folder on this device; `None` for a
     /// drive with no folder here.
     fn in_folder(&self, entry: &Entry) -> Result<Option<PathBuf>, FilesError> {
@@ -879,7 +1021,8 @@ impl Files {
                     superseded = true;
                 }
             }
-            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+            let short = page.events.len() < LIMIT_MAX as usize && !self.lesser;
+            if short || page.scanned_through == after {
                 return superseded.then_some(false);
             }
             after = page.scanned_through;
@@ -892,7 +1035,7 @@ impl Files {
 pub struct Waiting {
     puts: Vec<Pending>,
     #[cfg(feature = "module")]
-    drafts: (LiveDrafts, HashSet<std::ffi::OsString>),
+    drafts: crate::live_draft::DraftIndex,
 }
 
 impl Waiting {
@@ -905,11 +1048,7 @@ impl Waiting {
         let mut puts = Queue::new(layout.queue_file.clone()).load()?;
         puts.retain(|put| !put.landed);
         #[cfg(feature = "module")]
-        let drafts = {
-            let drafts = LiveDrafts::of(layout);
-            let names = drafts.names()?;
-            (drafts, names)
-        };
+        let drafts = LiveDrafts::draft_names_in(layout)?;
         Ok(Self {
             puts,
             #[cfg(feature = "module")]
@@ -927,7 +1066,7 @@ impl Waiting {
                     && keeper_files_api::names::fold(name) == entry.name_fold)
         });
         #[cfg(feature = "module")]
-        let put = put || self.drafts.0.is_among(&self.drafts.1, &entry.id);
+        let put = put || LiveDrafts::has_entry_in(&self.drafts, &entry.id);
         put
     }
 }

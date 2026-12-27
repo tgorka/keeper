@@ -3,7 +3,9 @@
 //! scoped to keeper itself, with no wire rule: their class keeps every door
 //! out (a read `secret`, a change `decide`; Decision (c) of the story plan).
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Schema, Scope};
+use keeper_runtime_api::{
+    CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Schema, Scope,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -256,6 +258,7 @@ pub(crate) const fn local_only(
         effect,
         summary,
         scope: Scope::App,
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,

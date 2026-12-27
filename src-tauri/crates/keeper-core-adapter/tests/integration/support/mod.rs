@@ -623,6 +623,22 @@ impl WireHost for TestHost {
     fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(NoFacts)
     }
+    // Nothing here is marked private.
+    fn names_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        _: &serde_json::Value,
+        _: bool,
+    ) -> bool {
+        false
+    }
+    fn without_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        Some(answer)
+    }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         Some(ANA.to_owned())
     }
@@ -898,6 +914,46 @@ impl NotesVaults for DirVaults {
         Ok(revisions)
     }
 
+    fn revision_text(&self, vault: &str, path: &str, rev: &str) -> Option<String> {
+        let root = self.root(vault).ok()?;
+        let file = root.join(".keeper").join("history_texts.json");
+        match std::fs::read_to_string(&file) {
+            Ok(raw) => {
+                let map: HashMap<String, HashMap<String, String>> =
+                    serde_json::from_str(&raw).ok()?;
+                map.get(path)?.get(rev).cloned()
+            }
+            // Existing tests without per-revision bodies use the note's own open source.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.source(vault, path),
+            Err(_) => None,
+        }
+    }
+
+    fn revision_bytes(&self, vault: &str, path: &str, rev: &str) -> Option<Vec<u8>> {
+        let root = self.root(vault).ok()?;
+        let raw_file = root.join(".keeper").join("history_bytes").join(rev);
+        if raw_file.is_file() {
+            return std::fs::read(&raw_file).ok();
+        }
+        self.revision_text(vault, path, rev).map(String::into_bytes)
+    }
+
+    fn subfolder(&self, vault: &str) -> Option<String> {
+        let root = self.root(vault).ok()?;
+        std::fs::read_to_string(root.join(".keeper").join("subfolder"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn default_template(&self, vault: &str) -> Option<String> {
+        let root = self.root(vault).ok()?;
+        std::fs::read_to_string(root.join(".keeper").join("default_template"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     /// As the shell's port: read from the folder opened without following a
     /// link (`vault_fs`), refused when one is on the way.
     fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError> {
@@ -1016,12 +1072,40 @@ pub fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
+struct TestShut;
+
+impl keeper_core_adapter::notes::Shut for TestShut {
+    fn open_text(&self, text: &str) -> bool {
+        keeper_core_adapter::notes::open_text(text)
+    }
+
+    fn left_out(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &[&str],
+    ) -> Result<std::collections::HashSet<String>, String> {
+        Ok(std::collections::HashSet::new())
+    }
+}
+
 /// keeper's runtime with the adapter's modules over `world`'s `Hq` and
 /// `vaults`, behind the wire dispatcher on `host`.
 pub fn compose(
     world: &World,
     vaults: Arc<dyn NotesVaults>,
     host: Arc<TestHost>,
+) -> (Runtime, WireDispatcher) {
+    compose_with_shut(world, vaults, host, Arc::new(TestShut))
+}
+
+/// Like [`compose`], with a caller-provided [`keeper_core_adapter::notes::Shut`]
+/// for testing drive/graph-backed vault folder checks in embedded mode.
+pub fn compose_with_shut(
+    world: &World,
+    vaults: Arc<dyn NotesVaults>,
+    host: Arc<TestHost>,
+    shut: Arc<dyn keeper_core_adapter::notes::Shut>,
 ) -> (Runtime, WireDispatcher) {
     let info = AppInfo {
         version: "0.0.0-test".into(),
@@ -1048,7 +1132,7 @@ pub fn compose(
             Arc::clone(&world.hq),
             SERVER.to_owned(),
         )),
-        Arc::new(NotesModule::new(vaults, reach)),
+        Arc::new(NotesModule::new(vaults, reach).behind(shut)),
     ];
     let (runtime, _) = Runtime::build(info, modules).expect("the composition starts");
     let dispatcher = runtime.wire_dispatcher(host);

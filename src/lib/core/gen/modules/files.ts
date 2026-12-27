@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/files.json` these types were generated from. */
-export const MODULE_DIGEST = "a46a155d062c03ec7648cde805173e35ba59b8c42ab1201a6c174d4a924a983b";
+export const MODULE_DIGEST = "b5f87164818d1b84010f6c2dfb034b2066ee8d098cc2b38c5b84f1acaaca88d9";
 
 /**
  * `files.acknowledge`' answer.
@@ -695,6 +695,12 @@ export type FolderAnswer = {
    * Total live entries in the folder when paginated (`next` or `after` is set).
    */
   total?: number | null;
+  /**
+   * How many of its files are not listed because keeper has not read them
+   * yet, so that it cannot tell whether they are marked private. Asking
+   * again reads a few more.
+   */
+  unread?: number | null;
 };
 
 /**

@@ -327,15 +327,471 @@ impl LocalStore {
         .map_err(db_err)
     }
 
+    /// The domain this store belongs to.
+    pub(crate) fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// How often the domain was left on this device, by whichever process.
+    pub(crate) fn departures(&self) -> Result<i64, FilesError> {
+        departures(&*self.conn()?, &self.departures_key()).map_err(db_err)
+    }
+
+    /// Whether the domain is still held at `departures_then` (not marked left, and `departures`
+    /// has not moved). Read-only and never held across disk I/O or `sync_all`.
+    pub(crate) fn is_held(&self, departures_then: i64) -> Result<bool, FilesError> {
+        let conn = self.conn()?;
+        let marked: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                params![self.left_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if marked {
+            return Ok(false);
+        }
+        let now = departures(&conn, &self.departures_key()).map_err(db_err)?;
+        Ok(now == departures_then)
+    }
+
+    /// The `meta` key that counts the departures: unlike the mark it stays when the domain is
+    /// joined again.
+    fn departures_key(&self) -> String {
+        format!("departures:{}:{}", self.server, self.domain)
+    }
+
+    /// The `meta` key recording that a full directory purge for this departure has not finished.
+    fn purge_key(&self) -> String {
+        format!("purge_pending:{}:{}", self.server, self.domain)
+    }
+
+    /// The `meta` key recording that a shared-layout domain-scoped departure cleanup (`fence_left`)
+    /// has not finished yet; while set, this domain's local ownership rows stay intact so cleanup
+    /// can classify and mark ambiguous unstamped entries before deleting them.
+    fn fence_key(&self) -> String {
+        format!("fence_pending:{}:{}", self.server, self.domain)
+    }
+
+    /// The departure generation recorded by an unfinished full directory purge, if any.
+    pub(crate) fn purge_pending(&self) -> Result<Option<i64>, FilesError> {
+        let conn = self.conn()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.purge_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match value {
+            None => Ok(None),
+            Some(text) => text
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| FilesError::Storage("local: bad purge_pending value".into())),
+        }
+    }
+
+    /// The departure generation recorded by an unfinished domain-scoped `fence_left` cleanup, if any.
+    pub(crate) fn fence_pending(&self) -> Result<Option<i64>, FilesError> {
+        let conn = self.conn()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.fence_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match value {
+            None => Ok(None),
+            Some(text) => text
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| FilesError::Storage("local: bad fence_pending value".into())),
+        }
+    }
+
+    /// Record that the full directory purge for departure generation `expected` finished:
+    /// atomically deletes this domain's local ownership rows and clears `purge_pending` only if
+    /// it still names `expected`.
+    pub(crate) fn finish_purge_rows(&self, expected: i64) -> Result<bool, FilesError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.purge_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if pending.as_deref() != Some(expected.to_string().as_str()) {
+            return Ok(false);
+        }
+        self.delete_domain_rows(&tx)?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+            params![self.purge_key(), expected.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
+        Ok(true)
+    }
+
+    /// Record that the full directory purge for departure generation `expected` finished.
+    /// Clears the marker and deletes this domain's local ownership rows only if `purge_pending`
+    /// still names `expected`.
+    #[cfg(test)]
+    pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
+        self.finish_purge_rows(expected).map(|_| ())
+    }
+
+    /// Clear the `left` marker only if `departures == expected` and neither `purge_pending` nor
+    /// `fence_pending` is set. Prevents a concurrent `leave()` or `fence_left()` that advanced
+    /// `departures` from having its fresh `left` marker accidentally cleared by an in-flight
+    /// rejoin of an earlier generation.
+    pub(crate) fn clear_left_if_generation(&self, expected: i64) -> Result<bool, FilesError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let has_pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
+                params![self.purge_key(), self.fence_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
+        if has_pending || current != expected {
+            return Ok(false);
+        }
+        let removed = tx
+            .execute("DELETE FROM meta WHERE key = ?1", params![self.left_key()])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        if removed > 0 {
+            crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
+        }
+        Ok(removed > 0)
+    }
+
+    /// Whether any table or domain-scoped `meta` key in this SQLite file belongs to another
+    /// `(server, domain)`. Never swallows SQLite errors so callers treat unreadable stores
+    /// conservatively as potentially shared.
+    pub(crate) fn has_other_domain(&self) -> Result<bool, FilesError> {
+        let conn = self.conn()?;
+        for table in [
+            "drives",
+            "materialized",
+            "pins",
+            "pin_rules",
+            "pending",
+            "seen",
+            "brought",
+            "mark_cleanups",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} WHERE server != ?1 OR domain != ?2)"
+                    ),
+                    params![&self.server, &self.domain],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                return Ok(true);
+            }
+        }
+        let mut stmt = conn.prepare("SELECT key FROM meta").map_err(db_err)?;
+        let keys = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        let exact_tags = ["left", "departures", "purge_pending", "fence_pending"];
+        let prefix_tags = [
+            "volume",
+            "pin_floor",
+            "split_move",
+            "blind",
+            "asides",
+            "zones",
+            "named",
+            "dirat",
+            "dirid",
+            "folder_gen",
+            "folder_marker",
+        ];
+        for key in keys {
+            let key = key.map_err(db_err)?;
+            for tag in exact_tags {
+                let tag_prefix = format!("{tag}:");
+                if key.starts_with(&tag_prefix)
+                    && key != format!("{tag}:{}:{}", self.server, self.domain)
+                {
+                    return Ok(true);
+                }
+            }
+            for tag in prefix_tags {
+                let tag_prefix = format!("{tag}:");
+                if key.starts_with(&tag_prefix)
+                    && !key.starts_with(&format!("{tag}:{}:{}:", self.server, self.domain))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether this `(server, domain)` has a `pending` row for `request_id`.
+    pub(crate) fn own_domain_owns_request(&self, request_id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE server = ?1 AND domain = ?2 AND request_id = ?3)",
+            params![&self.server, &self.domain, request_id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Whether another `(server, domain)` in this store has a `pending` row for `request_id`.
+    pub(crate) fn other_domain_owns_request(&self, request_id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE (server != ?1 OR domain != ?2) AND request_id = ?3)",
+            params![&self.server, &self.domain, request_id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Whether this `(server, domain)` positively owns `id` in any domain-scoped local table.
+    pub(crate) fn own_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn()?;
+        for table in ["materialized", "pins", "seen"] {
+            let exists: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} \
+                         WHERE server = ?1 AND domain = ?2 AND entry_id = ?3)"
+                    ),
+                    params![&self.server, &self.domain, id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                return Ok(true);
+            }
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE server = ?1 AND domain = ?2 AND (entry_id = ?3 OR parent_id = ?3))",
+            params![&self.server, &self.domain, id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Whether another `(server, domain)` in this store positively owns `id` in any domain-scoped
+    /// local table.
+    pub(crate) fn other_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn()?;
+        for table in ["materialized", "pins", "seen"] {
+            let exists: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} \
+                         WHERE (server != ?1 OR domain != ?2) AND entry_id = ?3)"
+                    ),
+                    params![&self.server, &self.domain, id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                return Ok(true);
+            }
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE (server != ?1 OR domain != ?2) AND (entry_id = ?3 OR parent_id = ?3))",
+            params![&self.server, &self.domain, id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Upgrade a legacy pre-generation `left` marker (`left` set, no `purge_pending`, and
+    /// `departures == 0`) by atomically advancing `departures` to `1` without recording
+    /// `purge_pending`. Because pre-generation `30232adf5` used the same `left` marker for both
+    /// `leave` and shared-layout `fence_left`, callers follow up with a domain-scoped purge of
+    /// this domain's queue entries and drafts rather than whole-directory `purge_layout`.
+    pub(crate) fn upgrade_legacy_left(&self) -> Result<Option<i64>, FilesError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let marked: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                params![self.left_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if !marked {
+            return Ok(None);
+        }
+        let has_pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
+                params![self.purge_key(), self.fence_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if has_pending {
+            return Ok(None);
+        }
+        let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
+        if current > 0 {
+            return Ok(None);
+        }
+        let next = 1_i64;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), next.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
+        Ok(Some(next))
+    }
+
     /// In one transaction: delete this server and domain's rows of `materialized`,
-    /// `pins`, `pin_rules`, `pending`, `seen`, and `brought`, and set `meta` key `left` to `domain`.
+    /// `pins`, `pin_rules`, `pending`, `seen`, and `brought`, set `meta` key `left` to `domain`,
+    /// and advance the departure counter.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
     pub fn mark_left(&self) -> Result<(), FilesError> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        self.delete_domain_rows(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
+        Ok(())
+    }
+
+    /// Durably record a departure (`left` + incremented `departures` +
+    /// `purge_pending = <new departures>`) BEFORE any fallible filesystem cleanup, while retaining
+    /// this domain's local ownership rows until [`Self::finish_purge_rows`] runs after cleanup
+    /// succeeds. Returns the committed departure generation.
+    pub(crate) fn mark_left_and_purge(&self) -> Result<i64, FilesError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.purge_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
+        Ok(left)
+    }
+
+    /// Durably record a shared-layout departure (`left` + incremented `departures` +
+    /// `fence_pending = <new departures>`) BEFORE any fallible filesystem cleanup, while retaining
+    /// this domain's local ownership rows until [`Self::finish_fence_rows`] runs after cleanup
+    /// succeeds.
+    pub(crate) fn mark_fence_pending(&self) -> Result<i64, FilesError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.fence_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
+        Ok(left)
+    }
+
+    /// Delete this domain's local ownership rows and clear `fence_pending` once domain-scoped
+    /// filesystem cleanup for generation `expected` has succeeded.
+    pub(crate) fn finish_fence_rows(&self, expected: i64) -> Result<bool, FilesError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.fence_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if pending.as_deref() != Some(expected.to_string().as_str()) {
+            return Ok(false);
+        }
+        self.delete_domain_rows(&tx)?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+            params![self.fence_key(), expected.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
+        Ok(true)
+    }
+
+    fn delete_domain_rows(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), FilesError> {
         tx.execute(
             "DELETE FROM materialized WHERE server = ?1 AND domain = ?2",
             params![&self.server, &self.domain],
@@ -371,13 +827,6 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.left_key(), &self.domain],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, true);
         Ok(())
     }
 
@@ -2364,6 +2813,17 @@ impl LocalStore {
             .map(|conn| conn.lock().unwrap_or_else(PoisonError::into_inner))
             .ok_or_else(|| FilesError::Storage("local: store is closed".to_owned()))
     }
+}
+
+fn departures(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<i64> {
+    let count: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(count.and_then(|count| count.parse().ok()).unwrap_or(0))
 }
 
 /// What stands for "the bound folder's device" in a stored [`FolderId`].

@@ -62,6 +62,8 @@ export interface RoomProps {
   title: string;
   /** Where the stone's face is; `null` where there is none for it, `undefined` while the map has not said. */
   face: Rect | null | undefined;
+  /** Named faces in bounding-box-local coordinates when the room stands on several stones; `null` for one stone. */
+  faces?: Readonly<Record<string, Rect>> | null;
   /** Something of the map's is unfolded over the stones. */
   makesWay: boolean;
   handle: RefObject<RoomHandle | null>;
@@ -87,7 +89,7 @@ const isNowhere = (target: EventTarget | null): boolean =>
   target === document.body || target === document.documentElement;
 
 export default function RoomOverRiver(props: RoomProps) {
-  const { view, title, face, makesWay, handle, onSize, children } = props;
+  const { view, title, face, faces = null, makesWay, handle, onSize, children } = props;
   const latest = useRef(props);
   latest.current = props;
   const [, again] = useReducer((n: number) => n + 1, 0);
@@ -125,12 +127,20 @@ export default function RoomOverRiver(props: RoomProps) {
   const holds = useRef(new Set<symbol>());
   const waits = unknown && asked === "stone" && !late;
   const fits = face != null;
-  const next: { size: RoomSize; face: Rect | null } =
-    asked === "stone" && fits ? { size: "stone", face } : { size: "full", face: null };
+  const next: {
+    size: RoomSize;
+    face: Rect | null;
+    faces: Readonly<Record<string, Rect>> | null;
+  } =
+    asked === "stone" && fits
+      ? { size: "stone", face, faces }
+      : { size: "full", face: null, faces: null };
   const placed = useRef(next);
   if (holds.current.size === 0) placed.current = next;
-  const { size, face: at } = placed.current;
+  const { size, face: at, faces: rawFaces } = placed.current;
   const onStone = size === "stone";
+  const faceCount = onStone && rawFaces !== null ? Object.keys(rawFaces).length : 0;
+  const activeFaces = faceCount >= 2 ? rawFaces : null;
   /** What there is to come back to from full screen. */
   const stoneThere = !onStone && fits;
 
@@ -378,6 +388,15 @@ export default function RoomOverRiver(props: RoomProps) {
       },
     };
   }, []);
+  const barFace = useMemo<Rect | null>(() => {
+    if (activeFaces === null) return null;
+    if (activeFaces.editor !== undefined) return activeFaces.editor;
+    let right: Rect | null = null;
+    for (const rect of Object.values(activeFaces)) {
+      if (right === null || rect.left + rect.width > right.left + right.width) right = rect;
+    }
+    return right;
+  }, [activeFaces]);
   const room = useMemo<Room>(
     () => ({
       ...acts,
@@ -385,9 +404,9 @@ export default function RoomOverRiver(props: RoomProps) {
       height: measured?.height ?? 0,
       size,
       hidden,
-      faces: null,
+      faces: activeFaces,
     }),
-    [acts, measured, size, hidden],
+    [acts, measured, size, hidden, activeFaces],
   );
 
   if (waits) return null;
@@ -400,6 +419,7 @@ export default function RoomOverRiver(props: RoomProps) {
       aria-labelledby={name}
       data-room={view}
       data-size={size}
+      data-faces={activeFaces !== null ? faceCount : undefined}
       data-hidden={hidden ? "" : undefined}
       inert={hidden}
       className={cn("room", onStone && "dark room-river")}
@@ -441,7 +461,14 @@ export default function RoomOverRiver(props: RoomProps) {
         else stepForward();
       }}
     >
-      <header className="room-bar">
+      <header
+        className="room-bar"
+        style={
+          barFace !== null
+            ? { left: barFace.left, top: barFace.top, width: barFace.width }
+            : undefined
+        }
+      >
         <button
           ref={backButton}
           type="button"

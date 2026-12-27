@@ -94,6 +94,24 @@ describe("the slot's place", () => {
     follower?.stop();
     expect(last(said)).toEqual({ ...HERE, shown: false });
   });
+
+  it("sends hidden on stop even when unmounted before the first animation frame", () => {
+    follower?.wants(true);
+    follower?.stop();
+    expect(said).toEqual([{ x: 0, y: 0, width: 0, height: 0, shown: false }]);
+  });
+
+  it("re-sends shown after reset clears the cached placement", async () => {
+    follower?.wants(true);
+    await frame();
+    expect(said).toEqual([{ ...HERE, shown: true }]);
+    follower?.reset();
+    await frame();
+    expect(said).toEqual([
+      { ...HERE, shown: true },
+      { ...HERE, shown: true },
+    ]);
+  });
 });
 
 describe("a slot on the map's stone", () => {

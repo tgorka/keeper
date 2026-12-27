@@ -410,7 +410,7 @@ async fn the_wire_off_serves_the_launcher_alone() {
     // E02-REQ-24 (OKR-4): the A2UI store is keeperd's too.
     let stores = keeperd.line("daemon.stores");
     assert!(
-        stores.contains("wire/state.db,wire/proposals.jsonl,a2ui/a2ui.db"),
+        stores.contains("wire/state.db,private.db,wire/proposals.jsonl,a2ui/a2ui.db"),
         "{stores}"
     );
     let mode = std::fs::metadata(home.socket())

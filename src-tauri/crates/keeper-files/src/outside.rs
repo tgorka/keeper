@@ -63,10 +63,18 @@ impl Files {
     pub(crate) fn file_ever(&self, target: &Target) -> Result<Entry, FilesError> {
         self.guard_left()?;
         let entry = match target {
-            Target::Entry(id) => self
-                .entry(id)?
-                .filter(|entry| self.shows(entry))
-                .ok_or_else(|| FilesError::NotFound(format!("entry {id}")))?,
+            Target::Entry(id) => match self.entry(id)?.filter(|entry| self.shows(entry)) {
+                Some(entry) => entry,
+                None if self.any_drive_missing_file_list()? => {
+                    return Err(FilesError::NoFileList(
+                        "this credential no longer receives the file list from the server; \
+                         connect to keeper's local socket (without --state) or use a device \
+                         credential that syncs the drive"
+                            .to_owned(),
+                    ));
+                }
+                None => return Err(FilesError::NotFound(format!("entry {id}"))),
+            },
             Target::Path { .. } => self.resolve(target)?,
         };
         match entry.kind {

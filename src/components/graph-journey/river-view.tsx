@@ -479,6 +479,8 @@ function JourneyMap(
       onFace(face: FileFace | null): void;
       /** A view of keeper's stands on the stone. */
       room: RoomOnRiver | null;
+      /** Hides multi-stone rocks temporarily while an underlying file prompt stands over the river stone. */
+      hideMultiRocks?: boolean;
       /** Reports whether free water beside the room's stone holds the map's Ask bar and conversation. */
       onAskBeside(beside: boolean): void;
     },
@@ -568,7 +570,9 @@ function JourneyMap(
   const own = place && feature ? feature.wide(layout, size, place) : layout;
   const { room: over, onAskBeside } = props;
   const writing =
-    over && feature ? feature.forRoom(own, size, over.width, over.height, over.prefer) : own;
+    over && feature
+      ? feature.forRoom(own, size, over.width, over.height, over.prefer, over.stones)
+      : own;
   const roomOnStone = over !== null && writing !== null && writing !== own;
   const askBeside =
     roomOnStone && !over.covered && props.talk !== null && writing.askBeside === true;
@@ -581,7 +585,14 @@ function JourneyMap(
     document.activeElement?.closest(".journey-ask, .journey-talk") != null;
   useLayoutEffect(() => {
     if (measured)
-      feature?.standRoom(stage.current, over, roomOnStone ? writing.river : null, askBeside);
+      feature?.standRoom(
+        stage.current,
+        over,
+        roomOnStone ? writing.river : null,
+        askBeside,
+        roomOnStone ? writing.stones : null,
+        props.hideMultiRocks,
+      );
   });
   useLayoutEffect(() => {
     onAskBeside(askBeside);
@@ -1323,6 +1334,9 @@ function JourneyMap(
         onTransitionEnd={measure}
       >
         {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
+        {roomOnStone && writing.stones && !props.hideMultiRocks && feature && (
+          <feature.RoomStones stones={writing.stones} cutout={landscape.recordsCutout} />
+        )}
         <WritingStone
           replace={
             connected && writing && atlas && subjectNode && Connections
@@ -2260,6 +2274,10 @@ export default function RiverView({
   useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses, () => {
     askedHere.current = !standingRef.current;
   });
+  const [fileWay, setFileWay] = useState(0);
+  useEffect(() => {
+    if (room === null) setFileWay(0);
+  }, [room]);
   const walked = useWalk(
     {
       ...walkFile(rawFile, filed),
@@ -2341,7 +2359,10 @@ export default function RiverView({
         else if (room !== null) room.door.leave(commit, stays);
         else commit();
       },
-      makeRoomWay: (unfolded) => room?.door.makeWay(unfolded),
+      makeRoomWay: (unfolded) => {
+        setFileWay((n) => (unfolded ? n + 1 : Math.max(0, n - 1)));
+        room?.door.makeWay(unfolded);
+      },
       showRoom: (target) => {
         if (rooms !== null) rooms.show(target ?? RIVER_VIEW);
         else if (target !== null) room?.door.open?.(target);
@@ -4701,7 +4722,7 @@ export default function RiverView({
                   found={found}
                   search={search}
                   mapDrives={mapDrives}
-                  sunk={search.unfolded && (found === null || cypher)}
+                  sunk={search.unfolded && (found === null || cypher || room !== null)}
                   picked={picked?.id ?? null}
                   canOpenFound={canOpenFound}
                   onPickFound={(hit) => {
@@ -4815,6 +4836,7 @@ export default function RiverView({
                   filed={filed}
                   onFace={file.setFace}
                   room={room}
+                  hideMultiRocks={fileWay > 0}
                   onAskBeside={setAskBeside}
                   edgeTitle={edgeTitle}
                   onActivate={activate}

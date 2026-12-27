@@ -518,11 +518,87 @@ impl Files {
             .ok_or_else(|| FilesError::NotFound(format!("drive {drive}")))
     }
 
+    /// Whether this credential lacks the synced file list for `drive`: either the
+    /// server explicitly revoked its `files_drive` unit, or `files_entries` has
+    /// no grant for `drive` and the unit is not pending its first pull.
+    pub(crate) fn drive_missing_file_list(&self, drive: &str) -> Result<bool, FilesError> {
+        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
+        let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
+        let revoked = self.source.replica.revoked_units(&base)?;
+        if revoked.iter().any(|unit| unit == &key) {
+            return Ok(true);
+        }
+        let granted = self
+            .source
+            .replica
+            .granted("files_entries", crate::DRIVE_VARIABLE)?;
+        if granted.iter().any(|unit| unit == &key) {
+            return Ok(false);
+        }
+        let state = self.source.replica.window_state(&base)?;
+        Ok(!state.pending.iter().any(|unit| unit == &key))
+    }
+
+    /// Whether any user drive named in `files_head` lacks its synced file list
+    /// (its root entry is absent from `files_entries` and its `files_drive` unit
+    /// is revoked or ungranted and not pending).
+    pub(crate) fn any_drive_missing_file_list(&self) -> Result<bool, FilesError> {
+        let drives = self.named_drives()?;
+        for drive in &drives {
+            let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
+            if is_reserved_drive_key(&key) {
+                continue;
+            }
+            let root_here = self
+                .entry(&drive.root_id)?
+                .is_some_and(|root| root.lifecycle == Lifecycle::Live);
+            if !root_here && self.drive_missing_file_list(&drive.name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The live entry a typed path names in `drive`: each segment is
     /// matched under the fold, so `notes/Plan.MD` finds `Notes/plan.md`. A
     /// path `keeper-paths` refuses is refused before anything is read.
     pub fn resolve_path(&self, drive: &str, path: &str) -> Result<Entry, FilesError> {
-        resolve_path_in(&self.source, &self.at.domain, self.logs_hidden, drive, path)
+        let segments = keeper_paths::plain_segments(path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+        let names = segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| FilesError::PathRefused(path.to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let drive = self.drive(drive)?;
+        let mut current = match self
+            .entry(&drive.root_id)?
+            .filter(|root| root.lifecycle == Lifecycle::Live)
+        {
+            Some(root) => root,
+            None if self.drive_missing_file_list(&drive.name)? => {
+                return Err(FilesError::NoFileList(format!(
+                    "this credential no longer receives the file list for drive {}; \
+                     connect to keeper's local socket (without --state) or use a device \
+                     credential that syncs the drive",
+                    drive.name
+                )));
+            }
+            None => return Err(FilesError::NotFound(format!("drive {}", drive.name))),
+        };
+        for name in names {
+            if current.kind != Kind::Dir {
+                return Err(FilesError::NotFound(path.to_owned()));
+            }
+            current = self
+                .child_by_fold(&current.id, &keeper_paths::names::name_fold(&name))?
+                .ok_or_else(|| FilesError::NotFound(path.to_owned()))?;
+        }
+        Ok(current)
     }
 
     /// Whether whoever opened this may know of `entry` ([`Files::without_logs`]).
@@ -535,11 +611,20 @@ impl Files {
     pub fn resolve(&self, target: &Target) -> Result<Entry, FilesError> {
         match target {
             Target::Path { drive, path } => self.resolve_path(drive, path),
-            Target::Entry(id) => self
+            Target::Entry(id) => match self
                 .entry(id)?
                 .filter(|entry| entry.lifecycle == Lifecycle::Live)
                 .filter(|entry| self.shows(entry))
-                .ok_or_else(|| FilesError::NotFound(format!("entry {id}"))),
+            {
+                Some(entry) => Ok(entry),
+                None if self.any_drive_missing_file_list()? => Err(FilesError::NoFileList(
+                    "this credential no longer receives the file list from the server; \
+                     connect to keeper's local socket (without --state) or use a device \
+                     credential that syncs the drive"
+                        .to_owned(),
+                )),
+                None => Err(FilesError::NotFound(format!("entry {id}"))),
+            },
         }
     }
 
