@@ -178,7 +178,11 @@ impl Follow {
             companion.bump_connection_generation();
         }
         if !self.stop.told() && companion.switched_on() {
-            companion.neighbours().unfence();
+            if asks {
+                companion.neighbours().unfence();
+            } else {
+                companion.neighbours().unfence_transient();
+            }
         }
         self.snoozes_ms = now_ms;
         companion.notices().say(Notice::Listed);
@@ -211,7 +215,7 @@ impl Follow {
                             let now_ms = companion.now_ms();
                             companion.listing(|listing| listing.set_live(true, now_ms));
                             if !self.stop.told() && companion.switched_on() {
-                                companion.neighbours().unfence();
+                                companion.neighbours().unfence_transient();
                             }
                             companion.notices().moved();
                         }

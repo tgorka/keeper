@@ -1745,7 +1745,10 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
 
     // Unbound: returns `"unbound"` stamp and `partial: true` with positional `None`s.
     let not_cancelled = AtomicBool::new(false);
-    assert_eq!(drives.neighbours_stamp(), "unbound");
+    assert_eq!(
+        drives.neighbours_stamp(&not_cancelled).as_deref(),
+        Some("unbound")
+    );
     let unbound = drives.resolve_neighbours(
         &NeighbourDriveQuery {
             files: vec![NeighbourFileRequest {
@@ -1775,7 +1778,9 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     ));
     drives.set_shell(Arc::clone(&shell));
 
-    let stamp_unmounted = drives.neighbours_stamp();
+    let stamp_unmounted = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_unmounted");
     assert_ne!(stamp_unmounted, "unbound");
 
     let files = crate::ports::open_files(&hq, "work").expect("opens");
@@ -1799,7 +1804,9 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     let prefix_spoof_base = format!("{files_root_str}2/Repo");
     let logs_root_str = logs_root.to_str().unwrap().to_owned();
 
-    let stamp_mounted = drives.neighbours_stamp();
+    let stamp_mounted = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_mounted");
     assert_ne!(stamp_mounted, stamp_unmounted, "mounting changes stamp");
 
     let file_req = |base: &str, rel: &str| NeighbourFileRequest {
@@ -1965,6 +1972,11 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     assert_eq!(mismatched.notes, [None]);
 
     let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        drives.neighbours_stamp(&cancelled),
+        None,
+        "cancelled neighbours_stamp must return None"
+    );
     let aborted = drives.resolve_neighbours(&single_query, &stamp_mounted, &cancelled);
     assert!(aborted.stale);
     assert_eq!(aborted.files, [None]);
@@ -1975,7 +1987,9 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     let aside = dir.path().join("mount-files-aside");
     std::fs::rename(&mount_files, &aside).expect("unmount");
     std::fs::create_dir(&mount_files).expect("empty mount point");
-    let stamp_removed = drives.neighbours_stamp();
+    let stamp_removed = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_removed");
     assert_ne!(stamp_removed, stamp_mounted, "unmounting changes stamp");
     let unmounted_reply = drives.resolve_neighbours(
         &NeighbourDriveQuery {
@@ -1996,7 +2010,10 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     // Restore mount: resolves again and stamp returns.
     std::fs::remove_dir(&mount_files).expect("remove placeholder");
     std::fs::rename(&aside, &mount_files).expect("remount");
-    assert_eq!(drives.neighbours_stamp(), stamp_mounted);
+    assert_eq!(
+        drives.neighbours_stamp(&not_cancelled).as_deref(),
+        Some(stamp_mounted.as_str())
+    );
     let restored_reply = drives.resolve_neighbours(
         &NeighbourDriveQuery {
             files: vec![file_req(&repo_base_str, "CaseFile.rs")],
@@ -2011,7 +2028,9 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
 
     // B2: rebinding the same shell/path bumps `binding_gen` and invalidates the stamp.
     drives.set_shell(Arc::clone(&shell));
-    let stamp_rebound_same = drives.neighbours_stamp();
+    let stamp_rebound_same = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_rebound_same");
     assert_ne!(
         stamp_rebound_same, stamp_mounted,
         "rebind to the same path must bump binding_gen and invalidate stamp"
@@ -2022,7 +2041,9 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     files
         .set_folder("second", &nested_mount)
         .expect("overlapping mount");
-    let stamp_overlap = drives.neighbours_stamp();
+    let stamp_overlap = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_overlap");
     assert_ne!(
         stamp_overlap, stamp_rebound_same,
         "moving mount root changes stamp"
@@ -2055,7 +2076,9 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     // Replica row mutation bumps `ReplicaState.rows` -> changes `neighbours_stamp`.
     let source = &hq.sources()[0];
     let rows_before = source.replica.state().rows;
-    let stamp_before_row = drives.neighbours_stamp();
+    let stamp_before_row = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_before_row");
     let mut row = serde_json::Map::new();
     row.insert("id".to_owned(), json!("n_stamp_bump"));
     row.insert("graph".to_owned(), json!("work"));
@@ -2088,8 +2111,8 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     .await
     .expect("replica rows counter advanced");
     assert_ne!(
-        drives.neighbours_stamp(),
-        stamp_before_row,
+        drives.neighbours_stamp(&not_cancelled).as_deref(),
+        Some(stamp_before_row.as_str()),
         "replica row change invalidates neighbours_stamp"
     );
 }
@@ -2239,7 +2262,7 @@ async fn neighbours_missing_graph_tables_do_not_crash_or_mark_partial() {
 /// `companion.neighbours` calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
-    use keeper_files::local::LocalStore;
+    use keeper_files::local::{LocalStore, Seen};
     use keeper_files::read_only::verified_drives;
     use keeper_ports::companion::{
         NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken, WorktreeBase,
@@ -2277,37 +2300,40 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
     }
     assert!(replaced_marker, "second's marker file must exist");
 
-    // Seed an incomplete/pre-generation binding for `files` directly in `local_db`:
+    // Seed an incomplete/pre-generation binding for `files` in `local_db`:
     // `drives.folder` + `meta` `folder_gen:...` WITHOUT `folder_marker:...`, plus a
     // sentinel row in `seen` that adoption would otherwise wipe!
     let gen_key = format!("folder_gen:{server}:work:files");
     let marker_key = format!("folder_marker:{server}:work:files");
     {
-        let conn = rusqlite::Connection::open(&layout.local_db).expect("open local_db");
-        conn.execute(
-            "INSERT OR REPLACE INTO drives (server, domain, drive, folder) \
-             VALUES (?1, 'work', 'files', ?2)",
-            rusqlite::params![&server, incomplete_dir.to_str().unwrap()],
-        )
-        .expect("insert incomplete drive");
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, 'pre-gen-0001')",
-            rusqlite::params![&gen_key],
-        )
-        .expect("insert pre-gen");
-        conn.execute(
-            "DELETE FROM meta WHERE key = ?1",
-            rusqlite::params![&marker_key],
-        )
-        .expect("ensure marker identity absent");
-        conn.execute(
-            "INSERT OR REPLACE INTO seen \
-             (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
-             VALUES (?1, 'work', 'e_case', 'files', 'Repo/CaseFile.rs', \
-                     'sha256:sentinel-seen-baseline', 16, '123456789', '424242')",
-            rusqlite::params![&server],
-        )
-        .expect("insert seen sentinel");
+        let local_store =
+            LocalStore::open(&layout.local_db, &server, "work").expect("open local_db");
+        local_store
+            .set_folder("files", &incomplete_dir)
+            .expect("insert incomplete drive");
+        assert!(
+            local_store
+                .adopt_generation("files", "pre-gen-0001")
+                .expect("insert pre-gen"),
+            "incomplete binding must record generation without marker"
+        );
+        assert!(
+            local_store
+                .set_seen(
+                    &Seen {
+                        entry_id: "e_case".to_owned(),
+                        drive: "files".to_owned(),
+                        path: "Repo/CaseFile.rs".to_owned(),
+                        content_id: "sha256:sentinel-seen-baseline".to_owned(),
+                        size: 16,
+                        mtime_ns: 123_456_789,
+                        inode: 424_242,
+                    },
+                    "pre-gen-0001",
+                )
+                .expect("insert seen sentinel"),
+            "sentinel seen row must be inserted"
+        );
     }
 
     let local_tables = vec!["drives".to_owned(), "meta".to_owned(), "seen".to_owned()];
@@ -2358,31 +2384,57 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
                 relative_path: "overlap.rs".to_owned(),
             },
         ],
-        notes: vec![NeighbourNoteRequest {
-            domain: "work".to_owned(),
-            target: NeighbourNoteTarget::Node {
-                node_id: "n_note".to_owned(),
+        notes: vec![
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_note".to_owned(),
+                },
             },
-        }],
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/design.md".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_person".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/ada.md".to_owned(),
+                },
+            },
+        ],
     };
 
     // 1. Direct read-only helper, `neighbours_stamp()`, and ordinary `resolve_neighbours()`.
-    let ro = verified_drives(&layout, &server, "work").expect("verified_drives");
+    let DomainBindings::Active(ro) =
+        verified_drives(&layout, &server, "work").expect("verified_drives")
+    else {
+        panic!("expected active domain before departure");
+    };
     assert!(ro.incomplete, "incomplete + foreign drives mark incomplete");
     assert!(
         ro.drives.is_empty(),
         "neither incomplete nor foreign verifies"
     );
 
-    let stamp = drives.neighbours_stamp();
+    let not_cancelled = AtomicBool::new(false);
+    let stamp = drives.neighbours_stamp(&not_cancelled).expect("stamp");
     assert_ne!(stamp, "unbound");
-    let reply = drives.resolve_neighbours(&query, &stamp, &AtomicBool::new(false));
+    let reply = drives.resolve_neighbours(&query, &stamp, &not_cancelled);
     assert!(reply.partial, "incomplete drive bindings must set partial");
     assert!(!reply.stale);
     assert_eq!(reply.files, [None, None]);
     assert!(
-        reply.notes[0].is_some(),
-        "manifest note lookup still resolves while local drive bindings are incomplete"
+        reply.notes.iter().all(Option::is_some),
+        "active domain notes and people (Node + Path) resolve while local drive bindings are incomplete: {:?}",
+        reply.notes
     );
 
     // 2. Ordinary, cached hit, and busy/cooldown `companion.neighbours` calls through `Runtime`.
@@ -2564,21 +2616,33 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
         assert_eq!(marker, None);
     }
 
-    // 3. Test a `left` domain flag: must NOT be cleared by read-only neighbours calls!
+    // 3. Test a `left` domain flag: must NOT be cleared by read-only neighbours calls
+    //    AND must exclude changed files, notes (Node + Path), and people (Node + Path)!
     {
         let local_store =
             LocalStore::open(&layout.local_db, &server, "work").expect("open local store");
         local_store.mark_left().expect("mark left");
     }
     let before_left_local = snapshot_local();
-    let left_ro = verified_drives(&layout, &server, "work").expect("verified_drives when left");
-    assert_eq!(left_ro.drives, Vec::new());
-    assert!(!left_ro.incomplete);
+    assert_eq!(
+        verified_drives(&layout, &server, "work").expect("verified_drives when left"),
+        DomainBindings::Left
+    );
 
-    let left_stamp = drives.neighbours_stamp();
-    let left_reply = drives.resolve_neighbours(&query, &left_stamp, &AtomicBool::new(false));
+    let left_stamp = drives.neighbours_stamp(&not_cancelled).expect("left_stamp");
+    assert_ne!(
+        left_stamp, stamp,
+        "marking a domain left must change neighbours_stamp"
+    );
+    let left_reply = drives.resolve_neighbours(&query, &left_stamp, &not_cancelled);
     assert!(!left_reply.stale);
+    assert!(!left_reply.partial);
     assert_eq!(left_reply.files, [None, None]);
+    assert_eq!(
+        left_reply.notes,
+        [None, None, None, None],
+        "left domain must exclude both Node and Path lookups for notes and people"
+    );
     assert_eq!(
         snapshot_local(),
         before_left_local,
@@ -2607,6 +2671,834 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
     }
     assert_eq!(snapshot_dir_tree(&incomplete_dir), before_incomplete_tree);
     assert_eq!(snapshot_dir_tree(&mismatched_dir), before_mismatched_tree);
+}
+
+/// Story 3.3 · Permission Blocker Regression Proof:
+/// A domain marked `left` (whose source is still held across the leave fence)
+/// must contribute neither changed files nor notes (by Node or Path) nor people
+/// (by Node or Path), must advance the stamp and binding revision, and must
+/// invalidate a previously cached note in `Companion`, while an ordinary active
+/// unmounted domain in the same `Hq` continues to resolve its notes and people.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_resolves() {
+    use keeper_files::local::LocalStore;
+    use keeper_files::read_only::verified_drives;
+    use keeper_ports::companion::{
+        NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken, WorktreeBase,
+    };
+    use keeper_ports::Replica as _;
+    use keeper_runtime::Runtime;
+    use keeper_testkit::companion::{FakeClock, ENVIRONMENT as FAKE_ENV};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server_url = keeper_ports::server::ServerUrl::parse(crate::test_support::TEST_SERVER)
+        .expect("url")
+        .expect("server");
+
+    // Pre-seed a second ordinary active domain `kept` that is NEVER mounted on disk.
+    let kept_replica_path =
+        keeper_hq_client::databases::replica(dir.path(), &server_url, "kept", "ana");
+    std::fs::create_dir_all(kept_replica_path.parent().expect("parent")).expect("dir");
+    {
+        let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+            database: "kept".to_owned(),
+            path: kept_replica_path.clone(),
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("open kept replica");
+        replica.close();
+        replica.join();
+    }
+    {
+        let conn = rusqlite::Connection::open(&kept_replica_path).expect("seed kept");
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('kept', 'kept', '1', 'e1', 'd1', \
+             '[{\"name\":\"files\",\"root_id\":\"kept_root\"}]', 'ana', 'dev1', 1)",
+            [],
+        )
+        .expect("kept head");
+        seed_file_entry(
+            &conn,
+            "kept",
+            "files",
+            "kept_root",
+            "kept_root",
+            "files",
+            "dir",
+            "live",
+        );
+        seed_file_entry(
+            &conn,
+            "kept",
+            "files",
+            "kept_notes",
+            "kept_root",
+            "notes",
+            "dir",
+            "live",
+        );
+        seed_file_entry(
+            &conn,
+            "kept",
+            "files",
+            "e_kept_note",
+            "kept_notes",
+            "kept.md",
+            "file",
+            "live",
+        );
+        seed_file_entry(
+            &conn,
+            "kept",
+            "files",
+            "e_kept_person",
+            "kept_notes",
+            "grace.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "kept",
+            "n_kept_note",
+            "Resource",
+            "Kept Spec",
+            r#"{"okf:type":"note"}"#,
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "kept", "e_kept_note", "n_kept_note", "Resource");
+        seed_kg_node(
+            &conn,
+            "kept",
+            "n_kept_person",
+            "Resource",
+            "Grace Hopper",
+            r#"{"okf:type":"Person"}"#,
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "kept", "e_kept_person", "n_kept_person", "Resource");
+    }
+
+    let routes = crate::test_support::Discovers::of_beside("work", "kept");
+    let hq = crate::test_support::holding_opened(
+        (crate::test_support::TEST_SERVER, "keeper-test"),
+        dir.path(),
+        "work",
+        seed_work_neighbours,
+        routes,
+        Arc::new(keeper_replica::SyncularOpener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while hq.domain_link("work").is_none()
+            || hq.domain_link("kept").is_none()
+            || hq.sources().len() < 2
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both work and kept linked");
+
+    // Mount `work/files`, leaving `kept` completely unmounted (no local_db at all).
+    let work_mount = dir.path().join("work-files");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open work files");
+        files.set_folder("files", &work_mount).expect("mount work");
+    }
+    let work_repo_str = work_mount
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let (server, work_state_dir) = hq.files_state("work").expect("work files_state");
+    let work_layout = keeper_files::Layout::under(&work_state_dir);
+    let (_, kept_state_dir) = hq.files_state("kept").expect("kept files_state");
+    let kept_layout = keeper_files::Layout::under(&kept_state_dir);
+    assert!(
+        !kept_layout.local_db.exists(),
+        "kept stays an ordinary active unmounted domain with no local_db"
+    );
+
+    let drives = Arc::new(HqDrives::default());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let not_cancelled = AtomicBool::new(false);
+    let query = NeighbourDriveQuery {
+        files: vec![NeighbourFileRequest {
+            base: work_repo_str.clone(),
+            relative_path: "CaseFile.rs".to_owned(),
+        }],
+        notes: vec![
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_note".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/design.md".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_person".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/ada.md".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "kept".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_kept_note".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "kept".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/kept.md".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "kept".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/grace.md".to_owned(),
+                },
+            },
+        ],
+    };
+
+    let stamp_before = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_before");
+    let rev_before = drives.binding_revision();
+    let before = drives.resolve_neighbours(&query, &stamp_before, &not_cancelled);
+    assert!(!before.stale && !before.partial);
+    assert!(before.files[0].is_some(), "work file resolves before leave");
+    assert!(
+        before.notes.iter().all(Option::is_some),
+        "all work and kept notes/people resolve before leave: {:?}",
+        before.notes
+    );
+
+    // Warm Companion's cache with a thread referencing both `work` and `kept`.
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let row = ThreadRecord {
+        id: "left-perm-thread-1".to_owned(),
+        project_id: "p1".to_owned(),
+        title: "Left Domain Permission Check".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let facts = NeighbourFacts {
+        worktree: WorktreeBase::Absent,
+        checkpoint_files: vec![NeighbourCheckpointFile {
+            scope_cwd: work_repo_str.clone(),
+            path: "CaseFile.rs".to_owned(),
+            at_ms: 1_766_400_100_000,
+        }],
+        pulls: Vec::new(),
+        note_tokens: vec![
+            NeighbourNoteToken {
+                token: "keeper://d/work/node/n_note".to_owned(),
+                at_ms: 1_766_400_100_100,
+            },
+            NeighbourNoteToken {
+                token: "keeper://d/work/path/notes/ada.md".to_owned(),
+                at_ms: 1_766_400_100_200,
+            },
+            NeighbourNoteToken {
+                token: "keeper://d/kept/node/n_kept_note".to_owned(),
+                at_ms: 1_766_400_100_300,
+            },
+            NeighbourNoteToken {
+                token: "keeper://d/kept/path/notes/grace.md".to_owned(),
+                at_ms: 1_766_400_100_400,
+            },
+        ],
+        partial: false,
+    };
+    let fake_server = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Work".to_owned(),
+            workspace_root: Some(work_repo_str),
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![row.clone()],
+        neighbour_facts: std::collections::BTreeMap::from([(row.id.clone(), facts)]),
+        ..Script::connected()
+    });
+    let clock = FakeClock::at(1_766_400_500_000);
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(fake_server)),
+        switch: Arc::new(StateSwitch(Some(slot))),
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::new(clock.clone()),
+        history: Arc::new(StateHistory(Some(slot))),
+        drives: Arc::clone(&drives) as Arc<dyn Drives>,
+    });
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&companion))),
+        ],
+    )
+    .expect("runtime builds");
+
+    let (quit, mut watching) = tokio::sync::watch::channel(false);
+    let following = tokio::spawn({
+        let companion = Arc::clone(&companion);
+        async move {
+            companion
+                .follow(async move {
+                    let _ = watching.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    wait_until_live_indexed(&companion, &row.id).await;
+
+    let cached_before = dispatcher
+        .call(
+            keeper_companion_api::NEIGHBOURS,
+            json!({"environmentId": FAKE_ENV, "threadId": row.id}),
+        )
+        .await
+        .expect("initial companion.neighbours");
+    let before_ids: Vec<&str> = cached_before["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter_map(|n| n["nodeId"].as_str())
+        .collect();
+    for expected_id in [
+        "n_case",
+        "n_note",
+        "n_person",
+        "n_kept_note",
+        "n_kept_person",
+    ] {
+        assert!(
+            before_ids.contains(&expected_id),
+            "expected {expected_id} before departure, got: {before_ids:?}"
+        );
+    }
+
+    // Mark `work` left while keeping its replica source held in `hq`.
+    {
+        let local =
+            LocalStore::open(&work_layout.local_db, &server, "work").expect("open work store");
+        local.mark_left().expect("mark work left");
+    }
+
+    assert_eq!(
+        verified_drives(&work_layout, &server, "work").expect("work left"),
+        DomainBindings::Left
+    );
+    assert_eq!(
+        verified_drives(&kept_layout, &server, "kept").expect("kept active unmounted"),
+        DomainBindings::Active(ReadOnlyDrives::default())
+    );
+    assert!(
+        drives.binding_revision() > rev_before,
+        "mark_left must advance binding_revision"
+    );
+    let stamp_after = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_after");
+    assert_ne!(
+        stamp_after, stamp_before,
+        "departure must change neighbours_stamp"
+    );
+
+    let after = drives.resolve_neighbours(&query, &stamp_after, &not_cancelled);
+    assert!(!after.stale);
+    assert!(!after.partial);
+    assert_eq!(after.files, [None], "left domain files excluded");
+    assert_eq!(after.notes[0], None, "left domain Node note excluded");
+    assert_eq!(after.notes[1], None, "left domain Path note excluded");
+    assert_eq!(after.notes[2], None, "left domain Node person excluded");
+    assert_eq!(after.notes[3], None, "left domain Path person excluded");
+    assert_eq!(
+        after.notes[4].as_ref().map(|n| n.node_id.as_str()),
+        Some("n_kept_note"),
+        "active unmounted domain Node note still resolves"
+    );
+    assert_eq!(
+        after.notes[5].as_ref().map(|n| n.node_id.as_str()),
+        Some("n_kept_note"),
+        "active unmounted domain Path note still resolves"
+    );
+    assert_eq!(
+        after.notes[6].as_ref().map(|n| n.node_id.as_str()),
+        Some("n_kept_person"),
+        "active unmounted domain Path person still resolves"
+    );
+
+    // Previously cached `work` nodes in `Companion` must be invalidated immediately.
+    let immediate = dispatcher
+        .call(
+            keeper_companion_api::NEIGHBOURS,
+            json!({"environmentId": FAKE_ENV, "threadId": row.id}),
+        )
+        .await;
+    assert!(
+        immediate.is_err(),
+        "previously cached work note must be invalidated on departure, got: {immediate:?}"
+    );
+
+    clock.advance(35_000);
+    let refreshed = dispatcher
+        .call(
+            keeper_companion_api::NEIGHBOURS,
+            json!({"environmentId": FAKE_ENV, "threadId": row.id}),
+        )
+        .await
+        .expect("fresh neighbour read after departure");
+    assert_eq!(refreshed["partial"], false, "{refreshed}");
+    let refreshed_nodes = refreshed["nodes"].as_array().expect("nodes");
+    assert!(
+        refreshed_nodes.iter().all(|n| n["domain"] != "work"),
+        "left domain must contribute zero nodes after departure: {refreshed}"
+    );
+    let refreshed_ids: Vec<&str> = refreshed_nodes
+        .iter()
+        .filter_map(|n| n["nodeId"].as_str())
+        .collect();
+    assert!(
+        refreshed_ids.contains(&"n_kept_note") && refreshed_ids.contains(&"n_kept_person"),
+        "active unmounted domain must still resolve notes and people: {refreshed}"
+    );
+
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), following)
+        .await
+        .expect("follower stopped")
+        .expect("no panic");
+}
+
+/// Story 3.3 · B1 Strict Zero-Write Regression Proof:
+/// A closed WAL `files.sqlite` created directly with `rusqlite` (bypassing
+/// `LocalStore`, outside the in-memory bindings cache) with absent `-wal`/`-shm`
+/// sidecars must cause ZERO filesystem writes (byte-for-byte identical
+/// `state_dir`, ZERO new `-wal`/`-shm` files) across `verified_drives`,
+/// `neighbours_stamp`, and `resolve_neighbours`, and `resolve_neighbours` must
+/// fail closed (`partial = true`, zero files, zero notes). Once managed by
+/// `LocalStore` and closed cleanly, subsequent reads serve from the in-memory
+/// cache with ZERO sidecars created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neighbours_closed_wal_store_creates_zero_sidecars_and_fails_closed() {
+    use keeper_files::read_only::verified_drives;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+    let drive_dir = dir.path().join("drive-files");
+    std::fs::create_dir_all(&drive_dir).expect("drive_dir");
+
+    // Create a closed WAL `files.sqlite` directly with `rusqlite` (bypassing `LocalStore`).
+    {
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("open raw local_db");
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE drives (
+                 server TEXT NOT NULL,
+                 domain TEXT NOT NULL,
+                 drive TEXT NOT NULL,
+                 folder TEXT,
+                 release_setting TEXT,
+                 release_ttl_ms INTEGER,
+                 cursor TEXT,
+                 last_scheduled_ms INTEGER,
+                 PRIMARY KEY (server, domain, drive)
+             );",
+        )
+        .expect("init raw WAL schema");
+        conn.execute(
+            "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, 'work', 'files', ?2)",
+            rusqlite::params![&server, drive_dir.to_str().unwrap()],
+        )
+        .expect("seed drive row");
+    }
+
+    let wal_path = {
+        let mut os = layout.local_db.as_os_str().to_os_string();
+        os.push("-wal");
+        PathBuf::from(os)
+    };
+    let shm_path = {
+        let mut os = layout.local_db.as_os_str().to_os_string();
+        os.push("-shm");
+        PathBuf::from(os)
+    };
+    assert!(!wal_path.exists(), "-wal must be absent after clean close");
+    assert!(!shm_path.exists(), "-shm must be absent after clean close");
+
+    let before_state_dir = snapshot_dir_tree(&state_dir);
+
+    assert!(
+        verified_drives(&layout, &server, "work").is_err(),
+        "closed WAL store outside BindingsCache must fail without creating sidecars"
+    );
+
+    let drives = HqDrives::default();
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let not_cancelled = AtomicBool::new(false);
+    let repo_base_str = drive_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let query = NeighbourDriveQuery {
+        files: vec![NeighbourFileRequest {
+            base: repo_base_str,
+            relative_path: "CaseFile.rs".to_owned(),
+        }],
+        notes: vec![
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_note".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/design.md".to_owned(),
+                },
+            },
+        ],
+    };
+
+    let stamp = drives.neighbours_stamp(&not_cancelled).expect("stamp");
+    let reply = drives.resolve_neighbours(&query, &stamp, &not_cancelled);
+    assert!(reply.partial, "unread local_db must mark partial");
+    assert!(!reply.stale);
+    assert_eq!(
+        reply.files,
+        [None],
+        "unread local_db must fail closed on files"
+    );
+    assert_eq!(
+        reply.notes,
+        [None, None],
+        "unread local_db must fail closed on notes when departure cannot be verified"
+    );
+    assert!(!wal_path.exists(), "zero -wal sidecar created");
+    assert!(!shm_path.exists(), "zero -shm sidecar created");
+    assert_eq!(
+        snapshot_dir_tree(&state_dir),
+        before_state_dir,
+        "state_dir must remain byte-for-byte identical with zero sidecars created"
+    );
+
+    // Once `LocalStore` manages and cleanly closes the store, the in-memory
+    // cache serves verified bindings with zero sidecar creation.
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind drive");
+    }
+    assert!(!wal_path.exists(), "-wal unlinked on LocalStore drop");
+    assert!(!shm_path.exists(), "-shm unlinked on LocalStore drop");
+    let before_cached_state = snapshot_dir_tree(&state_dir);
+
+    let DomainBindings::Active(ro) =
+        verified_drives(&layout, &server, "work").expect("cached verified_drives")
+    else {
+        panic!("expected active domain");
+    };
+    assert!(!ro.incomplete);
+    assert_eq!(ro.drives.len(), 1);
+
+    let cached_stamp = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("cached_stamp");
+    let cached_reply = drives.resolve_neighbours(&query, &cached_stamp, &not_cancelled);
+    assert!(!cached_reply.partial && !cached_reply.stale);
+    assert!(cached_reply.files[0].is_some());
+    assert!(cached_reply.notes[0].is_some());
+    assert!(cached_reply.notes[1].is_some());
+    assert!(
+        !wal_path.exists(),
+        "cache hit must create zero -wal sidecar"
+    );
+    assert!(
+        !shm_path.exists(),
+        "cache hit must create zero -shm sidecar"
+    );
+    assert_eq!(
+        snapshot_dir_tree(&state_dir),
+        before_cached_state,
+        "state_dir must stay byte-for-byte identical across cached read-only queries"
+    );
+}
+
+/// Story 3.3 · B2 Regression Proof:
+/// A rebind (both to a distinct shell/Hq and a same-path rebind to the same
+/// shell), a replica mutation, or a local bindings mutation occurring during
+/// the final stamp/marker read MUST cause `neighbours_stamp` to return `None`
+/// and `resolve_neighbours` to return `stale = true` with zero published nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neighbours_rebind_during_final_marker_read_returns_stale() {
+    use std::sync::atomic::AtomicUsize;
+
+    use keeper_files::local::LocalStore;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let hq_a =
+        crate::test_support::holding_linked(dir_a.path(), "work", seed_work_neighbours).await;
+    let mount_a = dir_a.path().join("mount-a");
+    {
+        let files = crate::ports::open_files(&hq_a, "work").expect("open work a");
+        files.set_folder("files", &mount_a).expect("mount a");
+    }
+    let repo_a_str = mount_a
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let hq_b =
+        crate::test_support::holding_linked(dir_b.path(), "work", seed_work_neighbours).await;
+
+    let shell_a: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq_a), dir_a.path())),
+        ShellLink::new(),
+    ));
+    let shell_b: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq_b), dir_b.path())),
+        ShellLink::new(),
+    ));
+
+    let drives = Arc::new(HqDrives::default());
+    drives.set_shell(Arc::clone(&shell_a));
+
+    let query = NeighbourDriveQuery {
+        files: vec![NeighbourFileRequest {
+            base: repo_a_str,
+            relative_path: "CaseFile.rs".to_owned(),
+        }],
+        notes: vec![NeighbourNoteRequest {
+            domain: "work".to_owned(),
+            target: NeighbourNoteTarget::Node {
+                node_id: "n_note".to_owned(),
+            },
+        }],
+    };
+    let not_cancelled = AtomicBool::new(false);
+
+    // Baseline resolves cleanly when nothing moves.
+    let stamp_a = drives.neighbours_stamp(&not_cancelled).expect("stamp_a");
+    let baseline = drives.resolve_neighbours(&query, &stamp_a, &not_cancelled);
+    assert!(!baseline.stale && !baseline.partial);
+    assert!(baseline.files[0].is_some() && baseline.notes[0].is_some());
+
+    // 1. Distinct rebind (shell_a -> shell_b) during `neighbours_stamp` returns `None`.
+    {
+        let fired = Arc::new(AtomicBool::new(false));
+        let drives_hook = Arc::clone(&drives);
+        let target = Arc::clone(&shell_b);
+        drives.set_after_marker_hook(Some(Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                drives_hook.set_shell(Arc::clone(&target));
+            }
+        })));
+        assert_eq!(
+            drives.neighbours_stamp(&not_cancelled),
+            None,
+            "distinct rebind during stamp marker read must return None"
+        );
+        drives.set_after_marker_hook(None);
+    }
+
+    // 2. Distinct rebind (shell_a -> shell_b) during the FINAL marker read of
+    //    `resolve_neighbours` returns `stale = true` and publishes nothing.
+    {
+        drives.set_shell(Arc::clone(&shell_a));
+        let stamp_start = drives
+            .neighbours_stamp(&not_cancelled)
+            .expect("stamp_start");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let drives_hook = Arc::clone(&drives);
+        let target = Arc::clone(&shell_b);
+        drives.set_after_marker_hook(Some(Arc::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                drives_hook.set_shell(Arc::clone(&target));
+            }
+        })));
+        let reply = drives.resolve_neighbours(&query, &stamp_start, &not_cancelled);
+        drives.set_after_marker_hook(None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "hook fired on final read");
+        assert!(
+            reply.stale,
+            "distinct rebind during final read must be stale"
+        );
+        assert_eq!(reply.files, [None]);
+        assert_eq!(reply.notes, [None]);
+    }
+
+    // 3. Same-path rebind (shell_a -> shell_a) during `neighbours_stamp` AND
+    //    during the FINAL marker read of `resolve_neighbours`.
+    {
+        drives.set_shell(Arc::clone(&shell_a));
+        let fired = Arc::new(AtomicBool::new(false));
+        let drives_hook = Arc::clone(&drives);
+        let same_shell = Arc::clone(&shell_a);
+        drives.set_after_marker_hook(Some(Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                drives_hook.set_shell(Arc::clone(&same_shell));
+            }
+        })));
+        assert_eq!(
+            drives.neighbours_stamp(&not_cancelled),
+            None,
+            "same-path rebind during stamp marker read must return None"
+        );
+        drives.set_after_marker_hook(None);
+
+        let stamp_same = drives.neighbours_stamp(&not_cancelled).expect("stamp_same");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let drives_hook = Arc::clone(&drives);
+        let same_shell = Arc::clone(&shell_a);
+        drives.set_after_marker_hook(Some(Arc::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                drives_hook.set_shell(Arc::clone(&same_shell));
+            }
+        })));
+        let reply = drives.resolve_neighbours(&query, &stamp_same, &not_cancelled);
+        drives.set_after_marker_hook(None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "hook fired on final read");
+        assert!(
+            reply.stale,
+            "same-path rebind during final marker read must be stale"
+        );
+        assert_eq!(reply.files, [None]);
+        assert_eq!(reply.notes, [None]);
+    }
+
+    // 4. Replica row mutation during the FINAL marker read of `resolve_neighbours`.
+    {
+        drives.set_shell(Arc::clone(&shell_a));
+        let stamp_row = drives.neighbours_stamp(&not_cancelled).expect("stamp_row");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let source = hq_a.sources()[0].clone();
+        drives.set_after_marker_hook(Some(Arc::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                let rows_before = source.replica.state().rows;
+                let mut row = serde_json::Map::new();
+                row.insert("id".to_owned(), json!("n_b2_final_race"));
+                row.insert("graph".to_owned(), json!("work"));
+                row.insert("kind".to_owned(), json!("Resource"));
+                row.insert("title".to_owned(), json!("Race Node"));
+                row.insert("description".to_owned(), Value::Null);
+                row.insert("description_source_id".to_owned(), Value::Null);
+                row.insert("properties".to_owned(), json!("{}"));
+                row.insert("lifecycle".to_owned(), json!("active"));
+                row.insert("merged_into_id".to_owned(), Value::Null);
+                row.insert("revision".to_owned(), json!("1"));
+                row.insert("lifecycle_revision".to_owned(), json!("1"));
+                row.insert("created_event_id".to_owned(), json!("e_race"));
+                row.insert("updated_event_id".to_owned(), json!("e_race"));
+                row.insert("author_actor".to_owned(), json!("ana"));
+                row.insert("author_client".to_owned(), json!("dev1"));
+                source
+                    .replica
+                    .mutate(vec![keeper_ports::RowOp::Upsert {
+                        table: "kg_nodes".to_owned(),
+                        values: row,
+                        base_version: None,
+                    }])
+                    .expect("mutate replica during final read");
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while source.replica.state().rows == rows_before
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        })));
+        let drives_run = Arc::clone(&drives);
+        let query_run = query.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            drives_run.resolve_neighbours(&query_run, &stamp_row, &AtomicBool::new(false))
+        })
+        .await
+        .expect("joined");
+        drives.set_after_marker_hook(None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "hook fired on final read");
+        assert!(
+            reply.stale,
+            "replica row mutation during final marker read must be stale"
+        );
+        assert_eq!(reply.files, [None]);
+        assert_eq!(reply.notes, [None]);
+    }
+
+    // 5. LocalStore binding mutation during `neighbours_stamp` returns `None`.
+    {
+        let (server_a, state_dir_a) = hq_a.files_state("work").expect("files_state a");
+        let layout_a = keeper_files::Layout::under(&state_dir_a);
+        let fired = Arc::new(AtomicBool::new(false));
+        drives.set_after_marker_hook(Some(Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                let store =
+                    LocalStore::open(&layout_a.local_db, &server_a, "work").expect("open store");
+                store
+                    .set_volume("files", "vol-b2-race")
+                    .expect("mutate binding");
+            }
+        })));
+        assert_eq!(
+            drives.neighbours_stamp(&not_cancelled),
+            None,
+            "local bindings mutation during stamp marker read must return None"
+        );
+        drives.set_after_marker_hook(None);
+    }
 }
 
 /// Discover every synced domain table plus `_syncular_outbox` dynamically from
@@ -3578,6 +4470,26 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
     }
     let before_snapshot = cv_ad2_snapshot_tables(&audit_conn, &tables);
     let before_drive_tree = snapshot_dir_tree(&canonical_drive);
+    let graph_queue_path =
+        keeper_hq_client::databases::graph_queue(dir.path(), &server_url, "work", "ana");
+    let before_graph_queue_exists = graph_queue_path.exists();
+    let before_graph_queue_bytes = std::fs::read(&graph_queue_path).ok();
+    let servers_root = dir.path().join("hq").join("servers");
+    let snapshot_graph_queues = |root: &Path| -> Vec<(String, Vec<u8>)> {
+        if !root.exists() {
+            return Vec::new();
+        }
+        snapshot_dir_tree(root)
+            .into_iter()
+            .filter(|(rel, _, _)| {
+                rel.rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.contains(".graph-queue"))
+            })
+            .map(|(rel, _, bytes)| (rel, bytes))
+            .collect()
+    };
+    let before_graph_queues = snapshot_graph_queues(&servers_root);
     cv_ad2_install_triggers(&audit_conn, &tables);
     assert!(cv_ad2_audit_rows(&audit_conn).is_empty());
 
@@ -3967,6 +4879,21 @@ esac
         snapshot_dir_tree(&canonical_drive),
         before_drive_tree,
         "drive tree on disk must remain unchanged"
+    );
+    assert_eq!(
+        graph_queue_path.exists(),
+        before_graph_queue_exists,
+        "standalone graph intent queue existence beside the replica must be unchanged"
+    );
+    assert_eq!(
+        std::fs::read(&graph_queue_path).ok(),
+        before_graph_queue_bytes,
+        "standalone graph intent queue bytes beside the replica must be unchanged"
+    );
+    assert_eq!(
+        snapshot_graph_queues(&servers_root),
+        before_graph_queues,
+        "all *.graph-queue files under hq/servers/ must remain byte-for-byte identical"
     );
 
     // ── Isolated positive control (AFTER negative audit): real replica write

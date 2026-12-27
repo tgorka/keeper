@@ -163,21 +163,37 @@ pub trait Drives: Send + Sync {
         &self,
         query: &NeighbourDriveQuery,
         _expected_stamp: &str,
-        _cancelled: &std::sync::atomic::AtomicBool,
+        cancelled: &std::sync::atomic::AtomicBool,
     ) -> NeighbourDriveReply {
+        let Some(stamp_after) = self.neighbours_stamp(cancelled) else {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: String::new(),
+            };
+        };
         NeighbourDriveReply {
             files: vec![None; query.files.len()],
             notes: vec![None; query.notes.len()],
             partial: false,
             stale: false,
-            stamp_after: self.neighbours_stamp(),
+            stamp_after,
         }
     }
     /// A cheap, strictly read-only stamp of the binding instance, server,
     /// currently verified drive folders/generations, and held domains' replica
     /// revisions: a change invalidates cached neighbour resolutions immediately.
-    fn neighbours_stamp(&self) -> String {
-        String::new()
+    /// Honors `cancelled` cooperatively and returns `None` when cancelled or
+    /// when a concurrent rebind/mutation invalidated the snapshot mid-walk.
+    fn neighbours_stamp(&self, cancelled: &std::sync::atomic::AtomicBool) -> Option<String> {
+        (!cancelled.load(std::sync::atomic::Ordering::Acquire)).then(String::new)
+    }
+    /// Cheap, non-blocking monotonic revision of this device's drive bindings
+    /// (incremented on shell rebind or local folder/left mutation).
+    fn binding_revision(&self) -> u64 {
+        0
     }
 }
 

@@ -931,7 +931,8 @@ fn checkpoint_files_omitted_and_files_total_mark_partial() {
 // ---- Hostile PR filtering & legacy linkedPullRequest fallback --------------
 
 /// Excludes `stack-dismissed`, ignores `branchPullRequest`, and falls back to
-/// same-project `linkedPullRequest` ONLY when `pullRequests` is absent or null.
+/// same-project `linkedPullRequest` ONLY when `pullRequests` is absent (not
+/// empty or explicit `null`).
 #[test]
 fn pulls_filter_stack_dismissed_branch_pr_and_gate_linked_pull_request_fallback() {
     // 1. Explicit `pullRequests` excludes `stack-dismissed`, ignores `linkedPullRequest` & `branchPullRequest`.
@@ -1001,49 +1002,51 @@ fn pulls_filter_stack_dismissed_branch_pr_and_gate_linked_pull_request_fallback(
     assert!(facts.pulls.is_empty());
     assert!(!facts.partial);
 
-    // 3. Absent or null `pullRequests` falls back to same-project `linkedPullRequest`.
-    for absent_case in [
-        json!({
-            "thread": {
-                "id": THREAD_ID,
+    // 3. Absent `pullRequests` falls back to same-project `linkedPullRequest`.
+    let absent_case = json!({
+        "thread": {
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "linkedPullRequest": {
                 "projectId": PROJECT_ID,
-                "linkedPullRequest": {
-                    "projectId": PROJECT_ID,
-                    "repository": "acme/legacy",
-                    "number": 99,
-                    "url": "https://github.com/acme/legacy/pull/99"
-                },
-                "branchPullRequest": {
-                    "projectId": PROJECT_ID,
-                    "repository": "acme/branch",
-                    "number": 77,
-                    "url": "https://github.com/acme/branch/pull/77"
-                }
-            }
-        }),
-        json!({
-            "thread": {
-                "id": THREAD_ID,
+                "repository": "acme/legacy",
+                "number": 99,
+                "url": "https://github.com/acme/legacy/pull/99"
+            },
+            "branchPullRequest": {
                 "projectId": PROJECT_ID,
-                "pullRequests": null,
-                "linkedPullRequest": {
-                    "projectId": PROJECT_ID,
-                    "repository": "acme/legacy",
-                    "number": 99,
-                    "url": "https://github.com/acme/legacy/pull/99"
-                }
+                "repository": "acme/branch",
+                "number": 77,
+                "url": "https://github.com/acme/branch/pull/77"
             }
-        }),
-    ] {
-        let facts = decode_projection(THREAD_ID, PROJECT_ID, &absent_case).expect("legacy");
-        assert_eq!(facts.pulls.len(), 1);
-        assert_eq!(facts.pulls[0].repository, "acme/legacy");
-        assert_eq!(facts.pulls[0].number, 99);
-        assert_eq!(facts.pulls[0].host, None);
-        assert!(!facts.partial);
-    }
+        }
+    });
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &absent_case).expect("legacy");
+    assert_eq!(facts.pulls.len(), 1);
+    assert_eq!(facts.pulls[0].repository, "acme/legacy");
+    assert_eq!(facts.pulls[0].number, 99);
+    assert_eq!(facts.pulls[0].host, None);
+    assert!(!facts.partial);
 
-    // 4. `linkedPullRequest` for another project is ignored.
+    // 4. Explicit `pullRequests: null` MUST NOT fall back to `linkedPullRequest` and marks partial.
+    let explicit_null = json!({
+        "thread": {
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "pullRequests": null,
+            "linkedPullRequest": {
+                "projectId": PROJECT_ID,
+                "repository": "acme/legacy",
+                "number": 99,
+                "url": "https://github.com/acme/legacy/pull/99"
+            }
+        }
+    });
+    let facts = decode_projection(THREAD_ID, PROJECT_ID, &explicit_null).expect("explicit null");
+    assert!(facts.pulls.is_empty());
+    assert!(facts.partial);
+
+    // 5. `linkedPullRequest` for another project is ignored.
     let wrong_project = json!({
         "thread": {
             "id": THREAD_ID,
@@ -1059,7 +1062,7 @@ fn pulls_filter_stack_dismissed_branch_pr_and_gate_linked_pull_request_fallback(
     let facts = decode_projection(THREAD_ID, PROJECT_ID, &wrong_project).expect("wrong project");
     assert!(facts.pulls.is_empty());
 
-    // 5. `branchPullRequest` alone is always ignored.
+    // 6. `branchPullRequest` alone is always ignored.
     let branch_only = json!({
         "thread": {
             "id": THREAD_ID,
@@ -1322,11 +1325,12 @@ fn visible_turn_items_cap_512_keeps_newest_and_marks_partial() {
     );
 }
 
-/// Caps `checkpoints` at 128, `checkpointScopes` at 128, and returned
-/// `checkpoint_files` at 128, marking `partial = true` on every cut.
+/// Caps `checkpoints` at 128, `checkpointScopes` at 128 (suppressing file joins
+/// on truncated join tables), and returned `checkpoint_files` at 128, marking
+/// `partial = true` on every cut.
 #[test]
 fn checkpoint_tables_and_file_candidates_caps_128_mark_partial() {
-    // 1. 130 checkpoints -> last 128 indexed (cp-0 dropped, cp-129 kept), partial == true.
+    // 1. 130 checkpoints (> 128) -> truncated join table suppresses all file joins and marks partial.
     let checkpoints: Vec<Value> = (0..130usize)
         .map(|i| {
             let path = format!("src/f{i}.rs");
@@ -1356,10 +1360,9 @@ fn checkpoint_tables_and_file_candidates_caps_128_mark_partial() {
     )
     .expect("130 checkpoints");
     assert!(facts.partial);
-    assert_eq!(facts.checkpoint_files.len(), 1);
-    assert_eq!(facts.checkpoint_files[0].path, "src/f129.rs");
+    assert!(facts.checkpoint_files.is_empty());
 
-    // 2. 130 checkpointScopes -> last 128 indexed (scope-0 dropped, scope-129 kept), partial == true.
+    // 2. 130 checkpointScopes (> 128) -> truncated join table suppresses all file joins and marks partial.
     let scopes: Vec<Value> = (0..130usize)
         .map(|i| synthetic_scope(&format!("scope-{i}"), THREAD_ID, "root_run", SCOPE_CWD))
         .collect();
@@ -1381,8 +1384,7 @@ fn checkpoint_tables_and_file_candidates_caps_128_mark_partial() {
     )
     .expect("130 scopes");
     assert!(facts.partial);
-    assert_eq!(facts.checkpoint_files.len(), 1);
-    assert_eq!(facts.checkpoint_files[0].path, "src/kept.rs");
+    assert!(facts.checkpoint_files.is_empty());
 
     // 3. 135 files in ready checkpoints -> capped at 128 newest, partial == true.
     let file_names: Vec<String> = (0..135usize).map(|i| format!("src/file_{i}.rs")).collect();
@@ -1974,6 +1976,198 @@ fn b5_ambiguous_duplicate_scope_and_checkpoint_ids_reject_in_both_orders() {
     }
 }
 
+/// Truncated `checkpointScopes` or `checkpoints` tables (> 128 entries) with
+/// conflicting IDs at opposite ends (indices 0 and 128, in either order)
+/// suppress all file joins and mark `partial = true` while preserving
+/// independent notes and PRs; exact 128-entry unique tables still resolve.
+#[test]
+fn b5_truncated_scope_and_checkpoint_tables_suppress_file_joins_while_keeping_notes_and_prs() {
+    let thread_with_pr = || {
+        json!({
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "pullRequests": [
+                {
+                    "host": "github.com",
+                    "repository": "acme/repo",
+                    "number": 42,
+                    "url": "https://github.com/acme/repo/pull/42",
+                    "source": "linked",
+                    "linkedAt": "2026-12-22T10:01:00.000Z"
+                }
+            ]
+        })
+    };
+
+    // 1. 129 scopes with conflicting SCOPE_ID at indices 0 and 128, in both orders.
+    let scope_a = synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", "/synthetic/workspace/a");
+    let scope_b = synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", "/synthetic/workspace/b");
+    for (first, last) in [(&scope_a, &scope_b), (&scope_b, &scope_a)] {
+        let mut scopes = Vec::with_capacity(129);
+        scopes.push(first.clone());
+        for i in 1..128usize {
+            scopes.push(synthetic_scope(
+                &format!("scope-filler-{i}"),
+                THREAD_ID,
+                "root_run",
+                SCOPE_CWD,
+            ));
+        }
+        scopes.push(last.clone());
+        assert_eq!(scopes.len(), 129);
+
+        let projection = json!({
+            "thread": thread_with_pr(),
+            "checkpointScopes": scopes,
+            "checkpoints": [
+                synthetic_checkpoint(
+                    "cp-1",
+                    THREAD_ID,
+                    SCOPE_ID,
+                    "run:1",
+                    "ready",
+                    &["src/ambiguous_scope.rs"],
+                    "2026-12-22T10:01:00.000Z",
+                )
+            ],
+            "visibleTurnItems": [
+                synthetic_user_item(
+                    0,
+                    THREAD_ID,
+                    "web",
+                    "See keeper://d/work/node/01JKEEP01",
+                    "2026-12-22T10:00:30.000Z",
+                ),
+                synthetic_checkpoint_item(
+                    1,
+                    THREAD_ID,
+                    "cp-1",
+                    SCOPE_ID,
+                    "run:1",
+                    "2026-12-22T10:01:00.000Z",
+                )
+            ]
+        });
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect("129 scopes");
+        assert!(facts.checkpoint_files.is_empty());
+        assert!(facts.partial);
+        assert_eq!(facts.pulls.len(), 1);
+        assert_eq!(facts.pulls[0].number, 42);
+        assert_eq!(facts.note_tokens.len(), 1);
+        assert_eq!(facts.note_tokens[0].token, "keeper://d/work/node/01JKEEP01");
+    }
+
+    // 2. 129 checkpoints with conflicting "cp-dup" at indices 0 and 128, in both orders.
+    let cp_a = synthetic_checkpoint(
+        "cp-dup",
+        THREAD_ID,
+        SCOPE_ID,
+        "run:1",
+        "ready",
+        &["src/a.rs"],
+        "2026-12-22T10:00:00.000Z",
+    );
+    let cp_b = synthetic_checkpoint(
+        "cp-dup",
+        THREAD_ID,
+        SCOPE_ID,
+        "run:1",
+        "ready",
+        &["src/b.rs"],
+        "2026-12-22T10:01:00.000Z",
+    );
+    for (first, last) in [(&cp_a, &cp_b), (&cp_b, &cp_a)] {
+        let mut checkpoints = Vec::with_capacity(129);
+        checkpoints.push(first.clone());
+        for i in 1..128usize {
+            let path = format!("src/filler_{i}.rs");
+            checkpoints.push(synthetic_checkpoint(
+                &format!("cp-filler-{i}"),
+                THREAD_ID,
+                SCOPE_ID,
+                &format!("run:filler:{i}"),
+                "ready",
+                &[path.as_str()],
+                "2026-12-22T10:00:30.000Z",
+            ));
+        }
+        checkpoints.push(last.clone());
+        assert_eq!(checkpoints.len(), 129);
+
+        let projection = json!({
+            "thread": thread_with_pr(),
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": checkpoints,
+            "visibleTurnItems": [
+                synthetic_user_item(
+                    0,
+                    THREAD_ID,
+                    "web",
+                    "See keeper://d/work/node/01JKEEP01",
+                    "2026-12-22T10:00:30.000Z",
+                ),
+                synthetic_checkpoint_item(
+                    1,
+                    THREAD_ID,
+                    "cp-dup",
+                    SCOPE_ID,
+                    "run:1",
+                    "2026-12-22T10:01:00.000Z",
+                )
+            ]
+        });
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect("129 cps");
+        assert!(facts.checkpoint_files.is_empty());
+        assert!(facts.partial);
+        assert_eq!(facts.pulls.len(), 1);
+        assert_eq!(facts.pulls[0].number, 42);
+        assert_eq!(facts.note_tokens.len(), 1);
+        assert_eq!(facts.note_tokens[0].token, "keeper://d/work/node/01JKEEP01");
+    }
+
+    // 3. Control: exact 128 unique scopes and 128 unique checkpoints resolve cleanly without partial.
+    let exact_scopes: Vec<Value> = (0..128usize)
+        .map(|i| synthetic_scope(&format!("scope-ok-{i}"), THREAD_ID, "root_run", SCOPE_CWD))
+        .collect();
+    let exact_checkpoints: Vec<Value> = (0..128usize)
+        .map(|i| {
+            let path = format!("src/ok_{i}.rs");
+            synthetic_checkpoint(
+                &format!("cp-ok-{i}"),
+                THREAD_ID,
+                &format!("scope-ok-{i}"),
+                &format!("run:{i}"),
+                "ready",
+                &[path.as_str()],
+                "2026-12-22T10:01:00.000Z",
+            )
+        })
+        .collect();
+    let exact = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": exact_scopes,
+            "checkpoints": exact_checkpoints,
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(
+                    0,
+                    THREAD_ID,
+                    "cp-ok-127",
+                    "scope-ok-127",
+                    "run:127",
+                    "2026-12-22T10:01:00.000Z",
+                )
+            ]
+        }),
+    )
+    .expect("exact 128 tables");
+    assert!(!exact.partial);
+    assert_eq!(exact.checkpoint_files.len(), 1);
+    assert_eq!(exact.checkpoint_files[0].path, "src/ok_127.rs");
+}
+
 // ---- S2: pre-parse array bounds, malformed-entry budgets & shared deadline -
 
 /// Oversized malformed arrays (`visibleTurnItems`, `pullRequests`, checkpoint
@@ -2105,6 +2299,113 @@ fn s2_oversized_malformed_arrays_are_bounded_before_parsing_and_mark_partial() {
     assert!(facts.partial);
     assert_eq!(facts.checkpoint_files.len(), 1);
     assert_eq!(facts.checkpoint_files[0].path, "src/slot_128.rs");
+}
+
+/// Note-token scanning bounds EXAMINED `keeper://` candidates at 32 (not just
+/// accepted tokens): >32 malformed/rejected `keeper://` candidates before a
+/// valid token exhaust the candidate budget, stop scanning, and mark `partial`.
+#[test]
+fn s2_note_token_candidate_cap_counts_examined_malformed_candidates_and_marks_partial() {
+    // 1. 32 over-depth (>64 segments) `keeper://d/` tokens followed by a valid token
+    //    within one bounded user message (< 16 KiB): candidate 33 stops scanning.
+    let over_segments = vec!["d"; 65].join("/");
+    let over_depth_token = format!("keeper://d/work/path/{over_segments}");
+    let mut words = vec![over_depth_token; 32];
+    words.push("keeper://d/work/node/after-over-depth-flood".to_owned());
+    let msg = words.join(" ");
+    assert!(msg.len() <= 16 * 1024);
+
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(0, THREAD_ID, "web", &msg, "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("32 over-depth + 1 valid");
+    assert!(facts.note_tokens.is_empty());
+    assert!(facts.partial);
+
+    // 2. 32 rejected non-`keeper://d/` / malformed scheme candidates followed by a valid
+    //    token: candidate budget stops scanning and marks partial even with no oversized token.
+    let mut scheme_words: Vec<String> = (0..32)
+        .map(|i| match i % 4 {
+            0 => format!("keeper://view/river-{i}"),
+            1 => "keeper://d/".to_owned(),
+            2 => format!("(keeper://d/work/node/unclosed-{i}"),
+            _ => format!("keeper://bad-{i}"),
+        })
+        .collect();
+    scheme_words.push("keeper://d/work/node/after-scheme-flood".to_owned());
+    let scheme_msg = scheme_words.join(" ");
+
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(0, THREAD_ID, "web", &scheme_msg, "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("32 malformed scheme + 1 valid");
+    assert!(facts.note_tokens.is_empty());
+    assert!(facts.partial);
+
+    // 3. Boundary: 31 malformed candidates + 2 valid tokens -> slot 32 takes the 1st valid
+    //    token and stops before the 2nd valid token with `partial == true`.
+    let mut boundary_words: Vec<String> = (0..31)
+        .map(|i| format!("keeper://view/noise-{i}"))
+        .collect();
+    boundary_words.push("keeper://d/work/node/slot-32".to_owned());
+    boundary_words.push("keeper://d/work/node/slot-33-dropped".to_owned());
+    let boundary_msg = boundary_words.join(" ");
+
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(0, THREAD_ID, "web", &boundary_msg, "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("31 malformed + 2 valid");
+    assert!(facts.partial);
+    assert_eq!(facts.note_tokens.len(), 1);
+    assert_eq!(facts.note_tokens[0].token, "keeper://d/work/node/slot-32");
+
+    // 4. Cross-message flood: newer message consumes all 32 candidate slots with
+    //    malformed `keeper://` words; valid token in older message is never accepted.
+    let newer_flood = (0..32)
+        .map(|i| format!("keeper://view/flood-{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(
+                    0,
+                    THREAD_ID,
+                    "web",
+                    "keeper://d/work/node/older-after-flood",
+                    "2026-12-22T10:00:00.000Z",
+                ),
+                synthetic_user_item(1, THREAD_ID, "web", &newer_flood, "2026-12-22T10:01:00.000Z")
+            ]
+        }),
+    )
+    .expect("cross-message candidate flood");
+    assert!(facts.note_tokens.is_empty());
+    assert!(facts.partial);
 }
 
 /// A caller-supplied short `deadline` bounds `open_with_env` and snapshot read
@@ -2385,12 +2686,87 @@ fn s3_individual_omission_and_history_gap_cases_each_mark_partial_alone() {
     );
 }
 
+/// A `ready` checkpoint whose `scopeId` is missing still flags `partial = true`
+/// when `filesOmitted` is true, `filesTotal` is positive or malformed, or
+/// `files` is non-empty, while returning zero files for that checkpoint.
+#[test]
+fn s3_ready_checkpoint_with_missing_scope_flags_omitted_or_known_files_as_partial() {
+    let missing_scope = "missing-scope";
+    let decode_missing_scope = |cp_extra: Value, files: &[&str]| {
+        let mut cp = synthetic_checkpoint(
+            "cp-missing-scope",
+            THREAD_ID,
+            missing_scope,
+            "run:1",
+            "ready",
+            files,
+            "2026-12-22T10:00:00.000Z",
+        );
+        if let Some(obj) = cp_extra.as_object() {
+            for (k, v) in obj {
+                cp[k] = v.clone();
+            }
+        }
+        decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "checkpointScopes": [],
+                "checkpoints": [cp],
+                "visibleTurnItems": [
+                    synthetic_checkpoint_item(
+                        0,
+                        THREAD_ID,
+                        "cp-missing-scope",
+                        missing_scope,
+                        "run:1",
+                        "2026-12-22T10:00:00.000Z",
+                    )
+                ]
+            }),
+        )
+        .expect("ready checkpoint with missing scope")
+    };
+
+    // 1. `filesTotal: 3`, `files: []`, unknown `scopeId: "missing-scope"` -> empty + partial.
+    let facts = decode_missing_scope(json!({ "filesTotal": 3 }), &[]);
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(facts.partial);
+
+    // 2. `filesTotal: { count: 3 }`, `files: []`, missing scope -> empty + partial.
+    let facts = decode_missing_scope(json!({ "filesTotal": { "count": 3 } }), &[]);
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(facts.partial);
+
+    // 3. Malformed `filesTotal`, `files: []`, missing scope -> empty + partial.
+    let facts = decode_missing_scope(json!({ "filesTotal": "bad" }), &[]);
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(facts.partial);
+
+    // 4. `filesOmitted: true`, `files: []`, missing scope -> empty + partial.
+    let facts = decode_missing_scope(json!({ "filesOmitted": true }), &[]);
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(facts.partial);
+
+    // 5. Non-empty `files` (no `filesTotal`), missing scope -> empty + partial.
+    let facts = decode_missing_scope(json!({}), &["src/dropped.rs"]);
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(facts.partial);
+
+    // 6. Control: `files: []` with no omission flags or positive total -> empty, not partial.
+    let facts = decode_missing_scope(json!({}), &[]);
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(!facts.partial);
+}
+
 // ---- S7: PR host validation & legacy linkedPullRequest precision -----------
 
 /// Explicit empty, whitespace-padded, control-containing, or non-string `host`
 /// values are rejected (never collapsed to `None`); `linkedPullRequest` rejects
-/// `stack-dismissed` and invalid hosts; malformed `pullRequests` sets `partial`
-/// without falling back to `linkedPullRequest`.
+/// `stack-dismissed` and invalid hosts when `pullRequests` is absent; explicit
+/// `null` or malformed `pullRequests` sets `partial` without falling back to
+/// `linkedPullRequest`.
 #[test]
 fn s7_pr_host_validation_and_legacy_linked_pull_request_precision() {
     // 1. Bad present non-null `host` values on `pullRequests[]` are rejected, not collapsed to `None`.
@@ -2461,7 +2837,8 @@ fn s7_pr_host_validation_and_legacy_linked_pull_request_precision() {
     assert_eq!(facts.pulls[0].host, None);
     assert_eq!(facts.pulls[1].host, None);
 
-    // 3. Legacy `linkedPullRequest` rejects `source: "stack-dismissed"` and bad hosts.
+    // 3. Legacy `linkedPullRequest` (only when `pullRequests` is absent) rejects
+    //    `source: "stack-dismissed"` and bad hosts.
     for linked in [
         json!({
             "projectId": PROJECT_ID,
@@ -2486,26 +2863,26 @@ fn s7_pr_host_validation_and_legacy_linked_pull_request_precision() {
             "url": "https://github.com/acme/legacy/pull/57"
         }),
     ] {
-        for prs_field in [None, Some(Value::Null)] {
-            let mut thread = json!({
-                "id": THREAD_ID,
-                "projectId": PROJECT_ID,
-                "linkedPullRequest": linked.clone()
-            });
-            if let Some(v) = prs_field {
-                thread["pullRequests"] = v;
-            }
-            let facts = decode_projection(THREAD_ID, PROJECT_ID, &json!({ "thread": thread }))
-                .expect("legacy linkedPullRequest");
-            assert!(
-                facts.pulls.is_empty(),
-                "linkedPullRequest {linked} must be rejected"
-            );
-        }
+        let thread = json!({
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "linkedPullRequest": linked.clone()
+        });
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &json!({ "thread": thread }))
+            .expect("legacy linkedPullRequest");
+        assert!(
+            facts.pulls.is_empty(),
+            "linkedPullRequest {linked} must be rejected"
+        );
+        assert!(
+            !facts.partial,
+            "rejected legacy linkedPullRequest {linked} stays non-partial"
+        );
     }
 
-    // 4. Malformed `pullRequests` (`"bad"`, `{}`, `42`) sets `partial` and does NOT fall back.
-    for bad_list in [json!("bad"), json!({}), json!(42)] {
+    // 4. Explicit `null` or malformed `pullRequests` (`null`, `"bad"`, `{}`, `42`)
+    //    sets `partial` and does NOT fall back to `linkedPullRequest`.
+    for bad_list in [Value::Null, json!("bad"), json!({}), json!(42)] {
         let facts = decode_projection(
             THREAD_ID,
             PROJECT_ID,

@@ -12,11 +12,13 @@ use keeper_ports::companion::{ProjectRecord, ThreadRecord};
 use super::linked::{LinkedRow, Named};
 use super::place::{Mark, PinKey, Place};
 use super::state::{rank, row_vm, shelf_of, state, subagent_counts};
-use super::{More, Slot};
+use super::{ArchiveSet, More, Slot};
 use crate::{Companion, Fault, Listing};
 
 /// The most older settled conversations the server gives in one page.
 const OLDER_PAGE: usize = 50;
+/// Maximum epoch-change retries while reading the archive before giving up.
+const MAX_ARCHIVE_RETRIES: usize = 8;
 
 /// The settled shelf's groups: pinned first (CO/AD-7), then what the server
 /// lists, then what is older than its list.
@@ -194,12 +196,13 @@ async fn archive_for(companion: &Companion, first: bool) -> Result<(), Fault> {
         return Ok(());
     }
     match read_archive(companion).await {
-        Err(fault) if read && unreachable(&fault) => {
+        Err(fault) if unreachable(&fault) => {
+            let (read_now, behind_now) = slot.archive_read();
             let live = companion.listing(|listing| listing.live());
-            if behind && live {
-                Err(fault)
-            } else {
+            if read_now && !(behind_now && live) {
                 Ok(())
+            } else {
+                Err(fault)
             }
         }
         answer => answer,
@@ -209,21 +212,28 @@ async fn archive_for(companion: &Companion, first: bool) -> Result<(), Fault> {
 /// Read the archive, whole, into the slot.
 pub(super) async fn read_archive(companion: &Companion) -> Result<(), Fault> {
     let slot = companion.index();
-    loop {
+    for _ in 0..MAX_ARCHIVE_RETRIES {
         let epoch = slot.epoch();
         let archived = companion.ask(|server| server.archived()).await?;
-        let kept = companion.listing(|listing| {
-            let kept = slot.set_archive(epoch, archived.sequence, archived.threads);
-            if kept {
+        let outcome = companion.listing(|listing| {
+            let outcome = slot.set_archive_checked(epoch, archived.sequence, archived.threads);
+            if outcome == ArchiveSet::Kept {
                 add_unknown(listing, archived.projects);
             }
-            kept
+            outcome
         });
-        // Else a whole list came meanwhile, and this is of the one before.
-        if kept {
-            return Ok(());
+        match outcome {
+            ArchiveSet::Kept => return Ok(()),
+            // A whole list came meanwhile, so this reply is of the epoch before.
+            ArchiveSet::EpochChanged => {}
+            // Older than this epoch's monotonic `archive_floor`: rows and
+            // project metadata were discarded without clearing `behind`.
+            ArchiveSet::Stale => {
+                return Err(Fault::Unavailable(CompanionReason::NotRunning));
+            }
         }
     }
+    Err(Fault::Unavailable(CompanionReason::NotRunning))
 }
 
 /// Read a page of the older settled conversations into the slot, `missing` of

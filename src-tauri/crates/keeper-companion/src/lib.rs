@@ -238,6 +238,12 @@ impl Companion {
         self.neighbours.as_ref()
     }
 
+    /// Invalidate cached and in-flight neighbour lookups when this device's
+    /// drive bindings or shell change (Story 3.3, B2).
+    pub fn neighbours_rebound(&self) {
+        self.neighbours.rebound();
+    }
+
     /// Monotonic connection generation; bumped whenever the companion connects,
     /// disconnects, stops, or switches server environment.
     #[must_use]

@@ -1797,8 +1797,11 @@ pub struct FixedDrives {
     neighbour_notes: Mutex<HashMap<NeighbourNoteRequest, ResolvedNeighbourNode>>,
     neighbours_partial: AtomicBool,
     neighbours_stamp: Mutex<String>,
+    binding_rev: std::sync::atomic::AtomicU64,
     resolve_gate: Mutex<Option<ResolveGate>>,
     resolve_entered: Mutex<Option<Arc<Notify>>>,
+    stamp_gate: Mutex<Option<ResolveGate>>,
+    stamp_entered: Mutex<Option<Arc<Notify>>>,
 }
 
 impl FixedDrives {
@@ -1840,6 +1843,26 @@ impl FixedDrives {
     /// Change the drive/graph state stamp returned by `neighbours_stamp`.
     pub fn set_neighbours_stamp(&self, stamp: impl Into<String>) {
         *lock(&self.neighbours_stamp) = stamp.into();
+    }
+
+    /// Increment the non-blocking drive binding revision returned by `binding_revision`.
+    pub fn bump_binding_revision(&self) -> u64 {
+        self.binding_rev.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Block `neighbours_stamp` until the returned closure is invoked (for
+    /// testing concurrent rebind or cancellation during blocking stamp reads).
+    pub fn hold_neighbours_stamp(&self) -> (Arc<Notify>, impl FnOnce()) {
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *lock(&self.stamp_entered) = Some(Arc::clone(&entered));
+        *lock(&self.stamp_gate) = Some(Arc::clone(&gate));
+        let release = move || {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        };
+        (entered, release)
     }
 
     /// This device keeps what is under `folder` of the drive `id`.
@@ -1911,16 +1934,15 @@ impl Drives for FixedDrives {
         expected_stamp: &str,
         cancelled: &AtomicBool,
     ) -> NeighbourDriveReply {
-        if cancelled.load(Ordering::Acquire) {
+        let Some(stamp_before) = self.neighbours_stamp(cancelled) else {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
                 partial: false,
                 stale: true,
-                stamp_after: self.neighbours_stamp(),
+                stamp_after: String::new(),
             };
-        }
-        let stamp_before = self.neighbours_stamp();
+        };
         if !expected_stamp.is_empty() && stamp_before != expected_stamp {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
@@ -1951,7 +1973,7 @@ impl Drives for FixedDrives {
                 notes: vec![None; query.notes.len()],
                 partial: false,
                 stale: true,
-                stamp_after: self.neighbours_stamp(),
+                stamp_after: String::new(),
             };
         }
         let files_map = lock(&self.neighbour_files);
@@ -1968,7 +1990,15 @@ impl Drives for FixedDrives {
             .collect();
         drop(files_map);
         drop(notes_map);
-        let stamp_after = self.neighbours_stamp();
+        let Some(stamp_after) = self.neighbours_stamp(cancelled) else {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: String::new(),
+            };
+        };
         let stale = !expected_stamp.is_empty() && stamp_after != expected_stamp;
         NeighbourDriveReply {
             files,
@@ -1979,8 +2009,33 @@ impl Drives for FixedDrives {
         }
     }
 
-    fn neighbours_stamp(&self) -> String {
-        lock(&self.neighbours_stamp).clone()
+    fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let entered = lock(&self.stamp_entered).take();
+        let gate = lock(&self.stamp_gate).take();
+        if let Some(entered) = entered {
+            entered.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            let (m, cv) = &*gate;
+            let mut released = lock(m);
+            while !*released && !cancelled.load(Ordering::Acquire) {
+                let (next, _) = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(PoisonError::into_inner);
+                released = next;
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(lock(&self.neighbours_stamp).clone())
+    }
+
+    fn binding_revision(&self) -> u64 {
+        self.binding_rev.load(Ordering::SeqCst)
     }
 }
 

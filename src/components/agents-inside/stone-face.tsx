@@ -21,6 +21,7 @@ import { toast } from "sonner";
 import type {
   DrawnFaceProps,
   PlaceLink,
+  PlaceTarget,
   ThreadAt,
 } from "@/components/graph-journey/places/contract";
 import { underDialog } from "@/lib/chord";
@@ -30,6 +31,7 @@ import {
   isNeighboursEligible,
   lookupPendingPull,
   type PendingPull,
+  type PullConfirmSurface,
   registerPullConfirm,
   usePendingPullsVersion,
 } from "@/lib/places/conversation-neighbours";
@@ -140,7 +142,7 @@ function Links({
 interface ConfirmState {
   instanceId: number;
   pull: PendingPull;
-  wasListing: boolean;
+  surface: PullConfirmSurface;
   invoker: HTMLElement | null;
   refusal: string | null;
   opening: boolean;
@@ -161,6 +163,8 @@ function PullConfirm({
   onConfirm(): void;
 }) {
   const titleId = useId();
+  const urlId = useId();
+  const noteId = useId();
   const cardRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const cancelActionRef = useRef(onCancel);
@@ -193,9 +197,10 @@ function PullConfirm({
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.nativeEvent.isComposing) return;
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    // Plain keys belong to this dialog: on the map ArrowLeft closes the stone and ArrowRight jumps to the bank.
+    // Keep every key — plain or modified — inside this confirmation so River shortcuts
+    // (`ArrowLeft`/`ArrowRight`, `[`/`]`, `Alt+ArrowLeft`, `Alt+1`..`5`, `Alt+K`/`Ctrl+K`) never fire behind it.
     event.stopPropagation();
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "Escape" && !event.shiftKey) {
       event.preventDefault();
       onCancel();
@@ -220,9 +225,10 @@ function PullConfirm({
 
   return (
     <div
-      role="dialog"
+      role="alertdialog"
       aria-modal="true"
       aria-labelledby={titleId}
+      aria-describedby={`${urlId} ${noteId}`}
       className="stone-confirm"
       data-over-view=""
       onKeyDown={onKeyDown}
@@ -231,10 +237,10 @@ function PullConfirm({
         <h4 id={titleId} className="stone-confirm-title">
           Open pull request in browser?
         </h4>
-        <p className="stone-confirm-url" dir="ltr">
+        <p id={urlId} className="stone-confirm-url" dir="ltr">
           {pull.url}
         </p>
-        <p className="stone-confirm-note">
+        <p id={noteId} className="stone-confirm-note">
           This opens GitHub in your default browser outside keeper.
         </p>
         {refusal !== null && (
@@ -276,8 +282,9 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   const name = useRef<HTMLHeadingElement>(null);
   const count = useRef<HTMLButtonElement>(null);
   const mounted = useRef(true);
+  const fromSurfaceRef = useRef<PullConfirmSurface | null>(null);
   const restoreRef = useRef<{
-    wasListing: boolean;
+    surface: PullConfirmSurface;
     invoker: HTMLElement | null;
     linkId: string;
   } | null>(null);
@@ -334,12 +341,22 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   // Keep fresh refs so the mounted pull confirmation handler stays registered without gaps.
   const linksRef = useRef(links);
   linksRef.current = links;
-  const listingRef = useRef(listing);
-  listingRef.current = listing;
   const confirmRef = useRef<ConfirmState | null>(confirming);
   confirmRef.current = confirming;
 
-  const onRequestConfirm = useCallback((linkId: string) => {
+  const onListTarget = useCallback(
+    (target: PlaceTarget) => {
+      fromSurfaceRef.current = "list";
+      try {
+        onTarget(target);
+      } finally {
+        fromSurfaceRef.current = null;
+      }
+    },
+    [onTarget],
+  );
+
+  const onRequestConfirm = useCallback((linkId: string, requestedSurface?: PullConfirmSurface) => {
     const { on: onNow, status: statusNow } = companionStore.getState();
     const { vm: nowVm, opening: openingNow } = companionInsideStore.getState();
     if (
@@ -361,15 +378,20 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
     const canonical = canonicalGitHubPullUrl(pull.repository, pull.number);
     if (canonical === null || canonical !== pull.url) return;
 
+    const surface: PullConfirmSurface = requestedSurface ?? fromSurfaceRef.current ?? "bank";
     const previous = confirmRef.current;
     const active = document.activeElement;
     const activeInsideConfirm =
       active instanceof HTMLElement && active.closest(".stone-confirm") !== null;
-    const wasListing =
-      previous !== null && activeInsideConfirm ? previous.wasListing : listingRef.current;
+    const activeInsideList =
+      active instanceof HTMLElement && active.closest(".stone-links") !== null;
     const invoker = activeInsideConfirm
-      ? (previous?.invoker ?? null)
-      : active instanceof HTMLElement && active !== document.body
+      ? previous !== null && previous.surface === surface
+        ? previous.invoker
+        : null
+      : active instanceof HTMLElement &&
+          active !== document.body &&
+          (surface === "list" || !activeInsideList)
         ? active
         : null;
 
@@ -378,7 +400,7 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
     const next: ConfirmState = {
       instanceId: nextConfirmId,
       pull,
-      wasListing,
+      surface,
       invoker,
       refusal: null,
       opening: false,
@@ -417,7 +439,7 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
     const current = confirmRef.current;
     if (current === null) return;
     restoreRef.current = {
-      wasListing: current.wasListing,
+      surface: current.surface,
       invoker: current.invoker,
       linkId: current.pull.linkId,
     };
@@ -472,7 +494,7 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
         const still = confirmRef.current;
         if (still === null || still.instanceId !== activeId) return;
         restoreRef.current = {
-          wasListing: still.wasListing,
+          surface: still.surface,
           invoker: still.invoker,
           linkId: still.pull.linkId,
         };
@@ -497,13 +519,16 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   // Restore focus to the exact invoking link control first (fixes WebKit and outer-<li> clicks).
   useLayoutEffect(() => {
     if (confirming !== null || restoreRef.current === null) return;
-    const { wasListing, invoker, linkId } = restoreRef.current;
+    const { surface, invoker, linkId } = restoreRef.current;
     restoreRef.current = null;
     const escaped =
       typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(linkId) : linkId;
-    const exactTarget = wasListing
-      ? slotHost.current?.querySelector<HTMLElement>(`.stone-links [data-stone-link="${escaped}"]`)
-      : document.querySelector<HTMLElement>(`[data-place-link="${escaped}"]`);
+    const exactTarget =
+      surface === "list"
+        ? slotHost.current?.querySelector<HTMLElement>(
+            `.stone-links [data-stone-link="${escaped}"]`,
+          )
+        : document.querySelector<HTMLElement>(`[data-place-link="${escaped}"]`);
     const fallback =
       exactTarget ?? (invoker?.isConnected ? invoker : null) ?? count.current ?? name.current;
     fallback?.focus({ preventScroll: true });
@@ -627,7 +652,7 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
             note={noteText}
             hidden={confirming !== null}
             Glyph={Glyph}
-            onTarget={onTarget}
+            onTarget={onListTarget}
             onBack={toConversation}
           />
         )}

@@ -458,6 +458,13 @@ impl Core {
         self.state.is_none_or(|slot| slot.get().is_some())
     }
 
+    /// Local drive bindings or held folders changed: invalidate companion
+    /// neighbour work and notify listeners.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn notify_drives_changed(&self) {
+        self.companion.drives_changed();
+    }
+
     /// The live runtime's local dispatcher: the person's door to its
     /// modules.
     #[must_use]

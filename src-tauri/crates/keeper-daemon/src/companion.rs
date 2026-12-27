@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use keeper_companion::module::CompanionModule;
 use keeper_companion::{Companion, Lent, Notice};
-use keeper_files::read_only::{verified_drives, ManifestView, ReadOnlyDrives};
+use keeper_files::read_only::{
+    verified_drives_cancellable, DomainBindings, ManifestView, ReadOnlyDrives,
+};
 use keeper_files::readers::HeldDriveRow;
 use keeper_files::{FilesError, Layout};
 use keeper_files_api::roles::{FilesRef, SESSIONS};
@@ -82,10 +84,18 @@ impl CompanionHost {
     }
 
     /// The core is bound to what `shell` holds now: history looks at its
-    /// drives again.
+    /// drives again, and cached/in-flight neighbour work is invalidated.
     pub(crate) fn bound(&self, shell: &Arc<dyn Shell>) {
         self.drives.set_shell(Arc::clone(shell));
+        self.drives_changed();
+    }
+
+    /// Local drive bindings or held folders changed: invalidate companion
+    /// neighbour work, tell history, and raise the companion notice revision.
+    pub(crate) fn drives_changed(&self) {
+        self.companion.neighbours_rebound();
         self.companion.notices().say(Notice::DrivesChanged);
+        let _ = self.companion.notices().moved();
     }
 
     pub(crate) fn companion(&self) -> &Arc<Companion> {
@@ -425,33 +435,228 @@ impl History for StateHistory {
     }
 }
 
+type BoundHq = (Arc<dyn Shell>, Arc<Hq>);
+
+#[cfg(test)]
+type AfterMarkerHook = Arc<dyn Fn() + Send + Sync>;
+
 /// The drives of the `Hq` the core is bound to; none before the first
 /// binding.
 #[derive(Default)]
 struct HqDrives {
     shell: RwLock<Option<Arc<dyn Shell>>>,
     binding_gen: AtomicU64,
+    #[cfg(test)]
+    after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
 }
 
 impl HqDrives {
     fn set_shell(&self, shell: Arc<dyn Shell>) {
         let mut guard = self.shell.write().unwrap_or_else(PoisonError::into_inner);
-        self.binding_gen.fetch_add(1, Ordering::AcqRel);
         *guard = Some(shell);
+        self.binding_gen.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn bound_snapshot(&self) -> Option<(u64, Arc<dyn Shell>, Arc<Hq>)> {
+    #[cfg(test)]
+    fn set_after_marker_hook(&self, hook: Option<AfterMarkerHook>) {
+        *self
+            .after_marker_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    fn shell_state(&self) -> (u64, Option<BoundHq>) {
         let guard = self.shell.read().unwrap_or_else(PoisonError::into_inner);
-        let binding_gen = self.binding_gen.load(Ordering::Acquire);
-        let shell = guard.clone()?;
+        let binding_gen = self.binding_gen.load(Ordering::SeqCst);
+        let shell = guard.clone();
         drop(guard);
-        let hq = shell.hq()?;
-        Some((binding_gen, shell, hq))
+        let bound = shell.and_then(|shell| {
+            let hq = shell.hq()?;
+            Some((shell, hq))
+        });
+        (binding_gen, bound)
     }
 
-    fn bound(&self) -> Option<(Arc<dyn Shell>, Arc<Hq>)> {
-        let (_, shell, hq) = self.bound_snapshot()?;
-        Some((shell, hq))
+    fn bound(&self) -> Option<BoundHq> {
+        self.shell_state().1
+    }
+
+    fn snapshot_state(&self, cancelled: &AtomicBool) -> Option<SnapshotOutcome> {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let (gen_before, bound) = self.shell_state();
+        let Some((_shell_before, hq_before)) = bound else {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            let (gen_after, bound_after) = self.shell_state();
+            if gen_after != gen_before || bound_after.is_some() {
+                return None;
+            }
+            return Some(SnapshotOutcome::Unbound);
+        };
+
+        let files_rev_before = keeper_files::read_only::bindings_revision();
+        let mut hasher = Sha256::new();
+        let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
+            hasher.update(tag);
+            hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+            hasher.update(bytes);
+        };
+        hasher.update(b"G");
+        hasher.update(gen_before.to_le_bytes());
+        hasher.update(b"P");
+        hasher.update(
+            u64::try_from(Arc::as_ptr(&hq_before) as usize)
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        let server = hq_before
+            .status()
+            .borrow()
+            .server
+            .clone()
+            .unwrap_or_default();
+        feed(&mut hasher, b"S", server.as_bytes());
+        let mut sources = hq_before.sources();
+        sources.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
+        let mut domains = Vec::with_capacity(sources.len());
+        let mut captured_states = Vec::with_capacity(sources.len());
+        for source in sources {
+            if cancelled.load(Ordering::Acquire)
+                || self.binding_gen.load(Ordering::SeqCst) != gen_before
+                || keeper_files::read_only::bindings_revision() != files_rev_before
+            {
+                return None;
+            }
+            let state = source.replica.state();
+            captured_states.push((source.clone(), state.rows, state.outbox));
+            feed(&mut hasher, b"D", source.database.as_bytes());
+            feed(&mut hasher, b"A", source.actor.as_bytes());
+            feed(&mut hasher, b"C", source.client.as_bytes());
+            hasher.update(b"R");
+            hasher.update(state.rows.to_le_bytes());
+            hasher.update(
+                u64::try_from(state.outbox)
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            let drives_state = match hq_before.files_state(&source.database) {
+                Some((files_server, state_dir)) => match verified_drives_cancellable(
+                    &Layout::under(&state_dir),
+                    &files_server,
+                    &source.database,
+                    cancelled,
+                ) {
+                    Ok(Some(DomainBindings::Left)) => {
+                        hasher.update(b"L");
+                        DomainDrivesState::Left
+                    }
+                    Ok(Some(DomainBindings::Active(mut ro))) => {
+                        ro.drives.sort_by(|a, b| {
+                            (&a.drive, &a.folder, &a.generation).cmp(&(
+                                &b.drive,
+                                &b.folder,
+                                &b.generation,
+                            ))
+                        });
+                        hasher.update(b"R");
+                        hasher.update([u8::from(ro.incomplete)]);
+                        for drive in &ro.drives {
+                            feed(&mut hasher, b"V", drive.drive.as_bytes());
+                            feed(
+                                &mut hasher,
+                                b"F",
+                                drive.folder.as_os_str().as_encoded_bytes(),
+                            );
+                            feed(&mut hasher, b"N", drive.generation.as_bytes());
+                        }
+                        DomainDrivesState::Ready(ro)
+                    }
+                    Ok(None) => return None,
+                    Err(_) => {
+                        hasher.update(b"E");
+                        DomainDrivesState::ReadError
+                    }
+                },
+                None => {
+                    hasher.update(b"M");
+                    DomainDrivesState::MissingState
+                }
+            };
+            domains.push(DomainSnapshot {
+                source,
+                drives_state,
+            });
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_marker_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            hook();
+        }
+
+        // Post-check after all slow marker/volume I/O: cancellation, binding
+        // generation, Hq pointer identity, local bindings revision, server,
+        // domain list, and every captured replica revision must still match.
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let (gen_after, Some((_shell_after, hq_after))) = self.shell_state() else {
+            return None;
+        };
+        if gen_after != gen_before
+            || !Arc::ptr_eq(&hq_after, &hq_before)
+            || keeper_files::read_only::bindings_revision() != files_rev_before
+        {
+            return None;
+        }
+        let server_after = hq_after
+            .status()
+            .borrow()
+            .server
+            .clone()
+            .unwrap_or_default();
+        if server_after != server {
+            return None;
+        }
+        let mut sources_after = hq_after.sources();
+        sources_after.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
+        if sources_after.len() != captured_states.len() {
+            return None;
+        }
+        for (source_after, (source_before, rows_before, outbox_before)) in
+            sources_after.iter().zip(&captured_states)
+        {
+            if source_after.database != source_before.database
+                || source_after.actor != source_before.actor
+                || source_after.client != source_before.client
+            {
+                return None;
+            }
+            let state_after = source_after.replica.state();
+            if state_after.rows != *rows_before || state_after.outbox != *outbox_before {
+                return None;
+            }
+        }
+
+        let stamp = format!("bound:{:x}", hasher.finalize());
+        Some(SnapshotOutcome::Bound(NeighbourStateSnapshot {
+            binding_gen: gen_before,
+            hq: hq_before,
+            server,
+            domains,
+            stamp,
+        }))
     }
 }
 
@@ -559,36 +764,36 @@ impl Drives for HqDrives {
         if cancelled.load(Ordering::Acquire) {
             return stale_neighbour_reply(query, false, String::new());
         }
-        let Some((binding_gen, _shell, hq)) = self.bound_snapshot() else {
-            let stamp_after = "unbound".to_owned();
-            let stale = !expected_stamp.is_empty() && expected_stamp != stamp_after;
-            return NeighbourDriveReply {
-                files: vec![None; query.files.len()],
-                notes: vec![None; query.notes.len()],
-                partial: true,
-                stale,
-                stamp_after,
-            };
+        let snap_start = match self.snapshot_state(cancelled) {
+            Some(SnapshotOutcome::Bound(snap)) => snap,
+            Some(SnapshotOutcome::Unbound) => {
+                let stamp_after = "unbound".to_owned();
+                let stale = !expected_stamp.is_empty() && expected_stamp != stamp_after;
+                return NeighbourDriveReply {
+                    files: vec![None; query.files.len()],
+                    notes: vec![None; query.notes.len()],
+                    partial: true,
+                    stale,
+                    stamp_after,
+                };
+            }
+            None => return stale_neighbour_reply(query, false, String::new()),
         };
-        let Some(snap) = snapshot_state(&hq, binding_gen, Some(cancelled)) else {
-            return stale_neighbour_reply(query, false, String::new());
-        };
-        let stamp_start = snap.stamp;
-        if !expected_stamp.is_empty() && stamp_start != expected_stamp {
-            return stale_neighbour_reply(query, false, stamp_start);
+        if !expected_stamp.is_empty() && snap_start.stamp != expected_stamp {
+            return stale_neighbour_reply(query, false, snap_start.stamp);
         }
-        if snap.server.is_empty() {
+        if snap_start.server.is_empty() {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
                 partial: true,
                 stale: false,
-                stamp_after: stamp_start,
+                stamp_after: snap_start.stamp,
             };
         }
         let mut partial = false;
         let Some((domains, held_domain_counts)) =
-            open_domains_for_neighbours(snap.domains, cancelled, &mut partial)
+            open_domains_for_neighbours(snap_start.domains, cancelled, &mut partial)
         else {
             return stale_neighbour_reply(query, false, String::new());
         };
@@ -598,7 +803,7 @@ impl Drives for HqDrives {
                 return stale_neighbour_reply(query, false, String::new());
             }
             files.push(resolve_file_request(
-                &snap.server,
+                &snap_start.server,
                 &domains,
                 req,
                 &mut partial,
@@ -610,7 +815,7 @@ impl Drives for HqDrives {
                 return stale_neighbour_reply(query, false, String::new());
             }
             notes.push(resolve_note_request(
-                &snap.server,
+                &snap_start.server,
                 &domains,
                 &held_domain_counts,
                 req,
@@ -620,41 +825,52 @@ impl Drives for HqDrives {
         if cancelled.load(Ordering::Acquire) {
             return stale_neighbour_reply(query, false, String::new());
         }
-        let Some((gen_now, _shell_now, hq_now)) = self.bound_snapshot() else {
-            return stale_neighbour_reply(query, true, "unbound".to_owned());
+        let snap_after = match self.snapshot_state(cancelled) {
+            Some(SnapshotOutcome::Bound(snap)) => snap,
+            Some(SnapshotOutcome::Unbound) => {
+                return stale_neighbour_reply(query, true, "unbound".to_owned());
+            }
+            None => return stale_neighbour_reply(query, false, String::new()),
         };
-        let Some(snap_after) = snapshot_state(&hq_now, gen_now, Some(cancelled)) else {
-            return stale_neighbour_reply(query, false, String::new());
-        };
-        let stamp_after = snap_after.stamp;
-        if gen_now != binding_gen || !Arc::ptr_eq(&hq_now, &hq) || stamp_after != stamp_start {
-            return stale_neighbour_reply(query, false, stamp_after);
+        if snap_after.binding_gen != snap_start.binding_gen
+            || !Arc::ptr_eq(&snap_after.hq, &snap_start.hq)
+            || snap_after.stamp != snap_start.stamp
+        {
+            return stale_neighbour_reply(query, false, snap_after.stamp);
         }
         NeighbourDriveReply {
             files,
             notes,
             partial,
             stale: false,
-            stamp_after,
+            stamp_after: snap_after.stamp,
         }
     }
 
     /// Cheap, strictly read-only digest of the binding generation, `Hq`
     /// instance, server, held domains' replica revisions, and verified local
-    /// drive bindings so any rebind, mount change, or replica update
+    /// drive bindings so any rebind, mount change, departure, or replica update
     /// invalidates cached neighbour lookups immediately without mutating state.
-    fn neighbours_stamp(&self) -> String {
-        let Some((binding_gen, _shell, hq)) = self.bound_snapshot() else {
-            return "unbound".to_owned();
-        };
-        snapshot_state(&hq, binding_gen, None)
-            .map(|snap| snap.stamp)
-            .unwrap_or_else(|| "unbound".to_owned())
+    /// Returns `None` when cancelled or when a concurrent rebind/mutation
+    /// invalidates the snapshot mid-walk.
+    fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+        match self.snapshot_state(cancelled)? {
+            SnapshotOutcome::Unbound => Some("unbound".to_owned()),
+            SnapshotOutcome::Bound(snap) => Some(snap.stamp),
+        }
+    }
+
+    /// Cheap, non-blocking monotonic revision of this device's drive bindings.
+    fn binding_revision(&self) -> u64 {
+        self.binding_gen
+            .load(Ordering::SeqCst)
+            .wrapping_add(keeper_files::read_only::bindings_revision())
     }
 }
 
 enum DomainDrivesState {
     Ready(ReadOnlyDrives),
+    Left,
     MissingState,
     ReadError,
 }
@@ -665,9 +881,16 @@ struct DomainSnapshot {
 }
 
 struct NeighbourStateSnapshot {
+    binding_gen: u64,
+    hq: Arc<Hq>,
     server: String,
     domains: Vec<DomainSnapshot>,
     stamp: String,
+}
+
+enum SnapshotOutcome {
+    Unbound,
+    Bound(NeighbourStateSnapshot),
 }
 
 fn stale_neighbour_reply(
@@ -682,98 +905,6 @@ fn stale_neighbour_reply(
         stale: true,
         stamp_after,
     }
-}
-
-fn snapshot_state(
-    hq: &Arc<Hq>,
-    binding_gen: u64,
-    cancelled: Option<&AtomicBool>,
-) -> Option<NeighbourStateSnapshot> {
-    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
-        hasher.update(tag);
-        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(bytes);
-    };
-    hasher.update(b"G");
-    hasher.update(binding_gen.to_le_bytes());
-    hasher.update(b"P");
-    hasher.update(
-        u64::try_from(Arc::as_ptr(hq) as usize)
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
-    let server = hq.status().borrow().server.clone().unwrap_or_default();
-    feed(&mut hasher, b"S", server.as_bytes());
-    let mut sources = hq.sources();
-    sources.sort_by(|a, b| {
-        (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
-    });
-    let mut domains = Vec::with_capacity(sources.len());
-    for source in sources {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return None;
-        }
-        let state = source.replica.state();
-        feed(&mut hasher, b"D", source.database.as_bytes());
-        feed(&mut hasher, b"A", source.actor.as_bytes());
-        feed(&mut hasher, b"C", source.client.as_bytes());
-        hasher.update(b"R");
-        hasher.update(state.rows.to_le_bytes());
-        hasher.update(
-            u64::try_from(state.outbox)
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
-        );
-        let drives_state = match hq.files_state(&source.database) {
-            Some((files_server, state_dir)) => {
-                match verified_drives(&Layout::under(&state_dir), &files_server, &source.database) {
-                    Ok(mut ro) => {
-                        ro.drives.sort_by(|a, b| {
-                            (&a.drive, &a.folder, &a.generation).cmp(&(
-                                &b.drive,
-                                &b.folder,
-                                &b.generation,
-                            ))
-                        });
-                        hasher.update(b"I");
-                        hasher.update([u8::from(ro.incomplete)]);
-                        for drive in &ro.drives {
-                            feed(&mut hasher, b"V", drive.drive.as_bytes());
-                            feed(
-                                &mut hasher,
-                                b"F",
-                                drive.folder.as_os_str().as_encoded_bytes(),
-                            );
-                            feed(&mut hasher, b"N", drive.generation.as_bytes());
-                        }
-                        DomainDrivesState::Ready(ro)
-                    }
-                    Err(_) => {
-                        hasher.update(b"E");
-                        DomainDrivesState::ReadError
-                    }
-                }
-            }
-            None => {
-                hasher.update(b"M");
-                DomainDrivesState::MissingState
-            }
-        };
-        domains.push(DomainSnapshot {
-            source,
-            drives_state,
-        });
-    }
-    let stamp = format!("bound:{:x}", hasher.finalize());
-    Some(NeighbourStateSnapshot {
-        server,
-        domains,
-        stamp,
-    })
 }
 
 /// One held domain opened read-only for a single [`HqDrives::resolve_neighbours`] pass.
@@ -941,11 +1072,6 @@ fn open_domains_for_neighbours(
     partial: &mut bool,
 ) -> Option<(Vec<OpenDomain>, HashMap<String, usize>)> {
     let mut held_domain_counts: HashMap<String, usize> = HashMap::with_capacity(snapshots.len());
-    for snap in &snapshots {
-        *held_domain_counts
-            .entry(snap.source.database.clone())
-            .or_insert(0) += 1;
-    }
     let mut domains = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         if cancelled.load(Ordering::Acquire) {
@@ -953,6 +1079,29 @@ fn open_domains_for_neighbours(
         }
         let domain = snap.source.database.clone();
         let verified = match snap.drives_state {
+            DomainDrivesState::Left => {
+                tracing::debug!(
+                    code = "neighbours_domain_left",
+                    "companion: neighbour read skipped"
+                );
+                continue;
+            }
+            DomainDrivesState::MissingState => {
+                tracing::debug!(
+                    code = "neighbours_state_missing",
+                    "companion: neighbour read skipped"
+                );
+                *partial = true;
+                continue;
+            }
+            DomainDrivesState::ReadError => {
+                tracing::debug!(
+                    code = "neighbours_drive_unread",
+                    "companion: neighbour read skipped"
+                );
+                *partial = true;
+                continue;
+            }
             DomainDrivesState::Ready(ro) => {
                 if ro.incomplete {
                     tracing::debug!(
@@ -963,23 +1112,8 @@ fn open_domains_for_neighbours(
                 }
                 ro.drives
             }
-            DomainDrivesState::MissingState => {
-                tracing::debug!(
-                    code = "neighbours_state_missing",
-                    "companion: neighbour read skipped"
-                );
-                *partial = true;
-                Vec::new()
-            }
-            DomainDrivesState::ReadError => {
-                tracing::debug!(
-                    code = "neighbours_drive_unread",
-                    "companion: neighbour read skipped"
-                );
-                *partial = true;
-                Vec::new()
-            }
         };
+        *held_domain_counts.entry(domain.clone()).or_insert(0) += 1;
         let manifest = ManifestView::new(snap.source.clone()).without_logs();
         let labelled = match manifest.labelled_entries() {
             Ok(labelled) => labelled,

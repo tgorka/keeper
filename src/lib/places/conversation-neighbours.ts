@@ -17,6 +17,7 @@ import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import { sessionLinksStore } from "@/lib/people/sessions";
 import { accountsStore } from "@/lib/stores/accounts";
+import { useCompanion } from "@/lib/stores/companion";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 
 export type { CompanionNeighboursVm };
@@ -29,8 +30,18 @@ export const NEIGHBOURS_COALESCE_MS = 250;
 export const NEIGHBOURS_BUSY_RETRY_MS = 5_000;
 /** Second trailing retry delay if still busy (clears the 30 s per-identity cooldown; ~30.5 s total). */
 export const NEIGHBOURS_IDENTITY_RETRY_MS = 25_500;
+/** Trailing retry delay retained across sustained `neighbours_busy` contention until answered or left. */
+export const NEIGHBOURS_SUSTAINED_RETRY_MS = 30_500;
+/** Delay before re-enumerating `app.domains` after a `graph.watch` stream ends or fails to start. */
+export const NEIGHBOURS_WATCH_REENUM_MS = 2_000;
+const NEIGHBOURS_WATCH_REENUM_MAX_MS = 30_000;
 /** Minimum absence before a window focus triggers a fresh neighbour read when not partial. */
 export const NEIGHBOURS_RETURN_MS = 10_000;
+/** Browser event fired when local drive folder bindings change (`filesSetFolder`). */
+export const DRIVES_CHANGED_EVENT = "keeper:drives-changed";
+
+/** Which neighbour surface triggered pull-request confirmation, for exact focus restoration. */
+export type PullConfirmSurface = "list" | "bank";
 
 /** One validated pull request held in memory for the currently visible local conversation. */
 export interface PendingPull {
@@ -67,8 +78,8 @@ export interface NeighboursEligibilityInput {
 
 /**
  * Shared strict eligibility check for local neighbour enrichment, pull-request confirmation, and
- * browser dispatch (Astra S5 / Neon S4). Keeps the ordinary stone surface available for failure
- * and recovery while gating enrichment and PR confirmation on a ready, connected, stable view.
+ * browser dispatch. Keeps the ordinary stone surface available for failure and recovery while
+ * gating enrichment and PR confirmation on a ready, connected, stable view.
  */
 export function isNeighboursEligible({
   seen,
@@ -148,7 +159,7 @@ export function canonicalGitHubPullUrl(repository: string, number: number): stri
 
 // ── Mounted lazy face PR confirmation registry & current in-memory pull map ──────────────────
 
-let pullConfirmHandler: ((linkId: string) => void) | null = null;
+let pullConfirmHandler: ((linkId: string, surface?: PullConfirmSurface) => void) | null = null;
 const pendingPulls = new Map<string, PendingPull>();
 let pendingPullsVersion = 0;
 const pullListeners = new Set<() => void>();
@@ -173,7 +184,9 @@ export function usePendingPullsVersion(): number {
  * Register the mounted lazy stone face's PR confirmation callback. Returns an unregister callback
  * for cleanup so an absent face never acts on a stale closure.
  */
-export function registerPullConfirm(handler: (linkId: string) => void): () => void {
+export function registerPullConfirm(
+  handler: (linkId: string, surface?: PullConfirmSurface) => void,
+): () => void {
   pullConfirmHandler = handler;
   return () => {
     if (pullConfirmHandler === handler) pullConfirmHandler = null;
@@ -181,9 +194,9 @@ export function registerPullConfirm(handler: (linkId: string) => void): () => vo
 }
 
 /** Ask the mounted stone face to confirm opening `linkId`. Does nothing if stale or unmounted. */
-export function requestPullConfirm(linkId: string): void {
+export function requestPullConfirm(linkId: string, surface?: PullConfirmSurface): void {
   if (pullConfirmHandler === null || !pendingPulls.has(linkId)) return;
-  pullConfirmHandler(linkId);
+  pullConfirmHandler(linkId, surface);
 }
 
 /** Retrieve the validated in-memory pull tuple for `linkId`, or `null` if absent or invalid. */
@@ -228,7 +241,7 @@ export function clearPendingPulls(): void {
   notifyPullsChanged();
 }
 
-// ── Account / shell invalidation (matches `companion-saved.ts`) ──────────────────────────────
+// ── Account / shell / drive binding invalidation (matches `companion-saved.ts`) ──────────────
 
 let envVersion = 0;
 const envListeners = new Set<() => void>();
@@ -239,10 +252,18 @@ function notifyEnvChanged(): void {
   for (const listener of envListeners) listener();
 }
 
+/** Advance the shared environment version when local drive bindings or held domains change. */
+export function notifyNeighboursBindingChanged(): void {
+  notifyEnvChanged();
+}
+
 shellRegistryStore.subscribe(notifyEnvChanged);
 accountsStore.subscribe((now, before) => {
   if (now.accounts !== before.accounts) notifyEnvChanged();
 });
+if (typeof window !== "undefined") {
+  window.addEventListener(DRIVES_CHANGED_EVENT, notifyEnvChanged);
+}
 
 const subscribeEnvVersion = (listener: () => void): (() => void) => {
   envListeners.add(listener);
@@ -250,19 +271,48 @@ const subscribeEnvVersion = (listener: () => void): (() => void) => {
 };
 const getEnvVersion = (): number => envVersion;
 
-/** Rises whenever accounts or shell registry state changes, invalidating saved & neighbour caches. */
+/** Rises whenever accounts, shell registry, or local drive bindings change, invalidating saved & neighbour caches. */
 export function useNeighboursEnvVersion(): number {
   return useSyncExternalStore(subscribeEnvVersion, getEnvVersion);
 }
 
 // ── Fetch, live drive/graph watch & coalesced refresh hook ───────────────────────────────────
 
+const KNOWN_CORE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "REFUSED",
+  "UNAVAILABLE",
+  "NOT_FOUND",
+  "INVALID",
+  "CONFLICT",
+  "TIMEOUT",
+  "INTERNAL",
+  "CANCELLED",
+]);
+
+const KNOWN_COMPANION_REASONS: ReadonlySet<string> = new Set([
+  "off",
+  "not_connected",
+  "not_running",
+  "not_yours",
+  "revoked",
+  "wrong_version",
+  "no_cli",
+  "unavailable",
+  "disk",
+  "other_machine",
+  "unknown_thread",
+  "neighbours_busy",
+  "invalid",
+]);
+
 function logCodeOnly(source: string, raw: unknown): void {
-  const code =
+  const rawCode =
     typeof raw === "object" && raw !== null && "code" in raw && typeof raw.code === "string"
       ? raw.code
-      : "failed";
-  const reason = isCoreError(raw) ? `/${raw.reason}` : "";
+      : null;
+  const code = rawCode !== null && KNOWN_CORE_ERROR_CODES.has(rawCode) ? rawCode : "failed";
+  const reason =
+    isCoreError(raw) && KNOWN_COMPANION_REASONS.has(raw.reason) ? `/${raw.reason}` : "";
   logFailure(source)(new Error(`${code}${reason}`));
 }
 
@@ -283,38 +333,109 @@ function isAuthorityLossError(raw: unknown): boolean {
   return false;
 }
 
+function serializeDomains(domains: readonly { server: string; domain: string }[]): string {
+  return JSON.stringify(
+    [...new Set(domains.map((one) => JSON.stringify([one.server, one.domain])))].sort(),
+  );
+}
+
 /**
  * Watch every currently held domain's graph while the conversation stone is seen so drive/graph
- * changes invalidate in-memory neighbours even on an otherwise idle stone (B2). Optional-safe when
- * a test's Core client does not expose `watch` or `app.domains`.
+ * changes invalidate in-memory neighbours even on an otherwise idle stone. Re-enumerates held
+ * domains with bounded backoff if a watch ends or fails to start, and advances the shared
+ * environment version whenever the held domain set changes. Optional-safe when a test's Core
+ * client does not expose `watch` or `app.domains`.
  */
-function watchConversationDrives(changed: () => void): () => void {
+function watchConversationDrives(onInvalidate: () => void): () => void {
   const client = coreClient();
   if (typeof client.call !== "function" || typeof client.watch !== "function") {
     return () => {};
   }
   let live = true;
+  let enumerationSeq = 0;
+  let reenumAttempts = 0;
+  let prevDomainsKey: string | null = null;
+  let reenumTimer: ReturnType<typeof setTimeout> | null = null;
   const watches: CoreWatch[] = [];
-  void client.call("app.domains", {}).then(
-    (answer) => {
-      if (!live || !Array.isArray(answer?.domains)) return;
-      for (const target of answer.domains) {
-        if (!live) break;
-        const watch = client.watch("graph.watch", { target }, { onEvent: changed });
-        watch.started.catch((raw: unknown) => {
-          if (live) logCodeOnly("places.conversation.watch", raw);
-        });
-        watches.push(watch);
-      }
-    },
-    (raw: unknown) => {
-      if (live) logCodeOnly("places.conversation.domains", raw);
-    },
-  );
-  return () => {
-    live = false;
+
+  const stopWatches = () => {
     for (const watch of watches) watch.stop();
     watches.length = 0;
+  };
+
+  const scheduleReenum = () => {
+    if (!live || reenumTimer !== null) return;
+    const delayMs = Math.min(
+      NEIGHBOURS_WATCH_REENUM_MS * 2 ** Math.min(reenumAttempts, 4),
+      NEIGHBOURS_WATCH_REENUM_MAX_MS,
+    );
+    reenumAttempts += 1;
+    reenumTimer = setTimeout(() => {
+      reenumTimer = null;
+      enumerate();
+    }, delayMs);
+  };
+
+  const enumerate = () => {
+    if (!live) return;
+    enumerationSeq += 1;
+    const seq = enumerationSeq;
+    void client.call("app.domains", {}).then(
+      (answer) => {
+        if (!live || seq !== enumerationSeq || !Array.isArray(answer?.domains)) return;
+        const nextKey = serializeDomains(answer.domains);
+        if (prevDomainsKey !== null && nextKey !== prevDomainsKey) {
+          prevDomainsKey = nextKey;
+          stopWatches();
+          notifyEnvChanged();
+          return;
+        }
+        prevDomainsKey = nextKey;
+        stopWatches();
+        for (const target of answer.domains) {
+          if (!live || seq !== enumerationSeq) break;
+          const watch = client.watch(
+            "graph.watch",
+            { target },
+            {
+              onEvent: () => {
+                if (!live || seq !== enumerationSeq) return;
+                reenumAttempts = 0;
+                onInvalidate();
+              },
+              onEnd: () => {
+                if (!live || seq !== enumerationSeq) return;
+                onInvalidate();
+                scheduleReenum();
+              },
+            },
+          );
+          watch.started.catch((raw: unknown) => {
+            if (!live || seq !== enumerationSeq) return;
+            logCodeOnly("places.conversation.watch", raw);
+            scheduleReenum();
+          });
+          watches.push(watch);
+        }
+      },
+      (raw: unknown) => {
+        if (!live || seq !== enumerationSeq) return;
+        logCodeOnly("places.conversation.domains", raw);
+        scheduleReenum();
+      },
+    );
+  };
+
+  enumerate();
+
+  return () => {
+    live = false;
+    enumerationSeq += 1;
+    if (reenumTimer !== null) {
+      clearTimeout(reenumTimer);
+      reenumTimer = null;
+    }
+    stopWatches();
   };
 }
 
@@ -343,9 +464,13 @@ export interface ConversationNeighboursState {
 
 const EMPTY: ConversationNeighboursState = { enriched: null, partial: false };
 
+interface RefreshOptions {
+  invalidateDisplayed?: boolean;
+}
+
 interface ActiveRunner {
   identity: string;
-  scheduleRefresh(): void;
+  scheduleRefresh(options?: RefreshOptions): void;
 }
 
 /**
@@ -362,6 +487,11 @@ export function useConversationNeighbours({
   status,
 }: UseConversationNeighboursInput): ConversationNeighboursState {
   const env = useNeighboursEnvVersion();
+  const activeRevision = useCompanion((s) => s.active?.revision ?? null);
+  const otherShelf = useCompanion((s) => s.other?.shelf ?? null);
+  const otherRevision = useCompanion((s) => s.other?.page?.revision ?? null);
+  const companionRevision = `${activeRevision ?? ""}\0${otherShelf ?? ""}\0${otherRevision ?? ""}`;
+
   const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row });
   const environmentId = eligible && row !== null ? row.machine.environmentId : null;
   const threadId = eligible && row !== null ? row.id : null;
@@ -385,6 +515,7 @@ export function useConversationNeighbours({
     env: number;
     updatedAtMs: number;
     working: boolean;
+    companionRevision: string;
   } | null>(null);
 
   useEffect(() => {
@@ -396,9 +527,12 @@ export function useConversationNeighbours({
     }
 
     clearPendingPulls();
+    setState(null);
     let live = true;
     let inFlight = false;
     let dirty = false;
+    let fetchRev = 1;
+    let satisfiedRev = 0;
     let partialNow = false;
     let lastFetchAtMs = 0;
     let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -423,44 +557,55 @@ export function useConversationNeighbours({
       }, delayMs);
     };
 
-    const scheduleRefresh = () => {
-      if (!live) return;
-      if (inFlight) {
-        dirty = true;
-        return;
-      }
-      // Keep any armed cooldown timer in place so churn during cooldown never hammers the backend.
-      if (busyTimer !== null || coalesceTimer !== null) return;
+    const armCoalesce = () => {
+      if (!live || inFlight || busyTimer !== null || coalesceTimer !== null) return;
       coalesceTimer = setTimeout(() => {
         coalesceTimer = null;
         runFetch(0);
       }, NEIGHBOURS_COALESCE_MS);
     };
 
-    const runFetch = (retryStep: 0 | 1 | 2) => {
+    const scheduleRefresh = ({ invalidateDisplayed = false }: RefreshOptions = {}) => {
       if (!live) return;
+      fetchRev += 1;
+      if (invalidateDisplayed) {
+        partialNow = false;
+        clearPendingPulls();
+        setState(null);
+      }
+      if (inFlight || busyTimer !== null) {
+        dirty = true;
+        return;
+      }
+      armCoalesce();
+    };
+
+    const runFetch = (retryStep: 0 | 1 | 2) => {
+      if (!live || env !== envVersion) return;
       if (inFlight) {
         dirty = true;
         return;
       }
       inFlight = true;
       dirty = false;
+      const capturedRev = fetchRev;
       lastFetchAtMs = Date.now();
       void fetchConversationNeighbours(environmentId, threadId).then(
         (answer) => {
           inFlight = false;
-          if (!live) return;
+          if (!live || env !== envVersion) return;
+          if (capturedRev !== fetchRev) {
+            armCoalesce();
+            return;
+          }
+          satisfiedRev = capturedRev;
           partialNow = answer.partial;
           setPendingPulls({ environmentId, threadId }, answer.pulls);
           setState({ of: identity, env, enriched: answer, partial: answer.partial });
-          if (dirty) {
-            dirty = false;
-            scheduleRefresh();
-          }
         },
         (raw: unknown) => {
           inFlight = false;
-          if (!live) return;
+          if (!live || env !== envVersion) return;
           if (isBusyRefusal(raw)) {
             partialNow = true;
             setState((prev) => ({
@@ -473,10 +618,13 @@ export function useConversationNeighbours({
               scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
             } else if (retryStep === 1) {
               scheduleBusyRetry(2, NEIGHBOURS_IDENTITY_RETRY_MS);
-            } else if (dirty) {
-              // Preserve dirty updates that arrived during the 30 s cooldown retry without tight-looping.
+            } else if (dirty || capturedRev !== fetchRev) {
+              // Preserve updates that arrived during the 30 s cooldown retry without tight-looping.
               dirty = false;
               scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
+            } else if (fetchRev > satisfiedRev) {
+              // Retain one pending refresh across sustained contention until answered or left.
+              scheduleBusyRetry(2, NEIGHBOURS_SUSTAINED_RETRY_MS);
             }
             return;
           }
@@ -485,10 +633,16 @@ export function useConversationNeighbours({
             clearTimers();
             dirty = false;
             partialNow = false;
+            satisfiedRev = fetchRev;
             clearPendingPulls();
             setState(null);
             return;
           }
+          if (capturedRev !== fetchRev) {
+            armCoalesce();
+            return;
+          }
+          satisfiedRev = capturedRev;
           partialNow = true;
           setState((prev) => ({
             of: identity,
@@ -496,36 +650,28 @@ export function useConversationNeighbours({
             enriched: prev?.of === identity && prev.env === env ? prev.enriched : null,
             partial: true,
           }));
-          if (dirty) {
-            dirty = false;
-            scheduleRefresh();
-          }
         },
       );
     };
 
     const unsubSessions = sessionLinksStore.subscribe((now, before) => {
       if (!live) return;
-      if (now.gone !== before.gone) {
-        clearPendingPulls();
-        setState(null);
-        scheduleRefresh();
-        return;
-      }
-      if (now.round !== before.round) {
-        scheduleRefresh();
+      if (now.gone !== before.gone || now.round !== before.round) {
+        scheduleRefresh({ invalidateDisplayed: true });
       }
     });
 
     const onFocus = () => {
       if (!live || document.visibilityState === "hidden") return;
       if (partialNow || Date.now() - lastFetchAtMs >= NEIGHBOURS_RETURN_MS) {
-        scheduleRefresh();
+        scheduleRefresh({ invalidateDisplayed: false });
       }
     };
     window.addEventListener("focus", onFocus);
 
-    const stopDrives = watchConversationDrives(scheduleRefresh);
+    const stopDrives = watchConversationDrives(() =>
+      scheduleRefresh({ invalidateDisplayed: true }),
+    );
 
     runnerRef.current = { identity, scheduleRefresh };
     runFetch(0);
@@ -547,14 +693,15 @@ export function useConversationNeighbours({
       return;
     }
     const prev = prevRowRef.current;
-    prevRowRef.current = { identity, env, updatedAtMs, working };
+    prevRowRef.current = { identity, env, updatedAtMs, working, companionRevision };
     if (prev === null || prev.identity !== identity || prev.env !== env) return;
     const updatedChanged = prev.updatedAtMs !== updatedAtMs;
     const runCompleted = prev.working === true && working === false;
-    if (updatedChanged || runCompleted) {
-      runnerRef.current?.scheduleRefresh();
+    const revisionChanged = prev.companionRevision !== companionRevision;
+    if (updatedChanged || runCompleted || revisionChanged) {
+      runnerRef.current?.scheduleRefresh({ invalidateDisplayed: false });
     }
-  }, [identity, env, updatedAtMs, working]);
+  }, [identity, env, updatedAtMs, working, companionRevision]);
 
   if (
     !eligible ||

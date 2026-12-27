@@ -440,12 +440,15 @@ describe("a stone with a drawn face", () => {
     };
 
     await map(realConversation);
+    // Enter a folder first so Back (`Alt+ArrowLeft` / `[`) has a live destination to test against.
+    await enter("Notes");
     act(() => requestRiverPlace("conversation"));
     const stoneBar = await waitFor(() => {
       const el = document.querySelector<HTMLElement>("[data-slot='stone-bar']");
       expect(el).not.toBeNull();
       return el as HTMLElement;
     });
+    expect(back()).toHaveAttribute("title", "Back to Notes");
 
     // DrawnStone forwards face.note to StoneFace's live status region.
     expect(within(stoneBar).getByRole("status")).toHaveTextContent(
@@ -464,11 +467,6 @@ describe("a stone with a drawn face", () => {
         expect(detail).toHaveAttribute("dir", "auto");
       }
     }
-    fireEvent.click(within(stoneBar).getByRole("button", { name: "8 links" }));
-    expect(document.querySelectorAll("[data-stone-link]")).toHaveLength(manyLinks.length);
-    fireEvent.click(screen.getByRole("button", { name: "Back to conversation" }));
-
-    // Clicking the outer <li className="place-link"> for PR #42 opens PullConfirm with Cancel focused.
     const bank42Btn = document.querySelector<HTMLElement>(
       `[data-place-link="${CSS.escape(pr42Id)}"]`,
     ) as HTMLElement;
@@ -477,21 +475,70 @@ describe("a stone with a drawn face", () => {
       `[data-place-link="${CSS.escape(pr41Id)}"]`,
     ) as HTMLElement;
     const bank41Li = bank41Btn.closest("li.place-link") as HTMLElement;
+
+    // With the full list open, clicking the bank restores focus to the bank, while clicking the list restores to the list.
+    fireEvent.click(within(stoneBar).getByRole("button", { name: "8 links" }));
+    expect(document.querySelectorAll("[data-stone-link]")).toHaveLength(manyLinks.length);
+    fireEvent.click(bank42Li);
+    expect(
+      screen.getByRole("alertdialog", { name: "Open pull request in browser?" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(bank42Btn).toHaveFocus();
+
+    const list42Btn = document.querySelector<HTMLElement>(
+      `.stone-links [data-stone-link="${CSS.escape(pr42Id)}"]`,
+    ) as HTMLElement;
+    fireEvent.click(list42Btn);
+    expect(
+      screen.getByRole("alertdialog", { name: "Open pull request in browser?" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(list42Btn).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Back to conversation" }));
+
+    // Clicking the outer <li className="place-link"> for PR #42 opens PullConfirm with Cancel focused.
     fireEvent.click(bank42Li);
 
-    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const dialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
+    const describedIds = dialog.getAttribute("aria-describedby")?.split(" ") ?? [];
+    expect(describedIds).toHaveLength(2);
+    expect(document.getElementById(describedIds[0])).toHaveTextContent(
+      "https://github.com/tgorka/keeper/pull/42",
+    );
+    expect(document.getElementById(describedIds[1])).toHaveTextContent(
+      "This opens GitHub in your default browser outside keeper.",
+    );
     const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
     const openBtn = within(dialog).getByRole("button", { name: "Open in browser" });
     expect(cancelBtn).toHaveFocus();
 
-    // ArrowLeft MUST NOT close the conversation stone; ArrowRight MUST NOT jump focus to the right bank.
+    // Plain and modified River shortcuts MUST NOT bubble out of PullConfirm onto RiverView.
     fireEvent.keyDown(cancelBtn, { key: "ArrowLeft" });
     expect(crumbs()).toEqual(["All drives", "Restore map position"]);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
 
     fireEvent.keyDown(cancelBtn, { key: "ArrowRight" });
     expect(document.activeElement).toBe(cancelBtn);
     expect(bank42Btn).not.toHaveFocus();
+
+    fireEvent.keyDown(cancelBtn, { key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(cancelBtn, { key: "ArrowRight", code: "ArrowRight", altKey: true });
+    fireEvent.keyDown(cancelBtn, { key: "[" });
+    fireEvent.keyDown(cancelBtn, { key: "]" });
+    fireEvent.keyDown(cancelBtn, { key: "1", code: "Digit1", altKey: true });
+    fireEvent.keyDown(cancelBtn, { key: "k", code: "KeyK", altKey: true });
+    platformStore.setState({ desktop: { ...linux, chord: "apple" } as typeof linux });
+    fireEvent.keyDown(cancelBtn, { key: "k", code: "KeyK", ctrlKey: true });
+    fireEvent.keyDown(cancelBtn, { key: "k", code: "KeyK", metaKey: true });
+    platformStore.setState({ desktop: { ...linux, chord: "linux" } as typeof linux });
+    await settle();
+    expect(crumbs()).toEqual(["All drives", "Restore map position"]);
+    expect(document.querySelector(".journey-topline")).not.toHaveAttribute("data-search", "open");
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    expect(cancelBtn).toHaveFocus();
 
     // Tab and Shift+Tab trap focus cleanly inside the confirmation card.
     fireEvent.keyDown(cancelBtn, { key: "Tab" });
@@ -505,23 +552,23 @@ describe("a stone with a drawn face", () => {
     // and restores focus to PR #42's exact bank <button data-place-link>.
     openBtn.blur();
     fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(crumbs()).toEqual(["All drives", "Restore map position"]);
     expect(bank42Btn).toHaveFocus();
 
     // Switching PR #42 -> PR #41 via PR #41's outer <li> remounts PullConfirm focusing Cancel,
     // and Escape restores focus to PR #41's exact bank button.
     fireEvent.click(bank42Li);
-    const firstDialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const firstDialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     within(firstDialog).getByRole("button", { name: "Open in browser" }).focus();
     fireEvent.click(bank41Li);
-    const secondDialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const secondDialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     expect(
       within(secondDialog).getByText("https://github.com/tgorka/keeper/pull/41"),
     ).toBeInTheDocument();
     expect(within(secondDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
     fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(bank41Btn).toHaveFocus();
   });
 });

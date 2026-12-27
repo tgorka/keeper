@@ -7,6 +7,7 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { type CoreFrame, createCoreClient, resetCoreClientForTest } from "@/lib/core";
+import * as crashReport from "@/lib/crash-report";
 import { NO_VIEW } from "@/lib/ipc/companion-inside";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ProjectLinks, SessionHere } from "@/lib/people/sessions";
@@ -34,11 +35,15 @@ import {
 import {
   type CompanionNeighboursVm,
   canonicalGitHubPullUrl,
+  DRIVES_CHANGED_EVENT,
   isNeighboursEligible,
   lookupPendingPull,
   NEIGHBOURS_BUSY_RETRY_MS,
   NEIGHBOURS_COALESCE_MS,
   NEIGHBOURS_IDENTITY_RETRY_MS,
+  NEIGHBOURS_SUSTAINED_RETRY_MS,
+  NEIGHBOURS_WATCH_REENUM_MS,
+  notifyNeighboursBindingChanged,
   resetConversationNeighboursForTest,
 } from "./conversation-neighbours";
 import { publishedStore, showPlaces } from "./published";
@@ -113,19 +118,31 @@ type NeighboursFn = (input: {
   environmentId: string;
   threadId: string;
 }) => Promise<CompanionNeighboursVm>;
+type DomainsFn = () => Promise<{ domains: { server: string; domain: string }[] }>;
 let neighboursCall: ReturnType<typeof vi.fn<NeighboursFn>>;
+let domainsCall: ReturnType<typeof vi.fn<DomainsFn>>;
 let nextWatchId = 1;
 let activeWatches: Map<
   number,
   { operation: string; input: unknown; onFrame: (frame: CoreFrame) => void }
 >;
+let watchStarts: Array<{
+  id: number;
+  operation: string;
+  input: unknown;
+  onFrame: (frame: CoreFrame) => void;
+}>;
 let cancelledWatches: number[];
 
 beforeEach(() => {
   resetConversationNeighboursForTest();
   neighboursCall = vi.fn<NeighboursFn>(async () => EMPTY_NEIGHBOURS);
+  domainsCall = vi.fn<DomainsFn>(async () => ({
+    domains: [{ server: "https://hq.example", domain: "harbor" }],
+  }));
   nextWatchId = 1;
   activeWatches = new Map();
+  watchStarts = [];
   cancelledWatches = [];
   resetCoreClientForTest(
     createCoreClient({
@@ -134,13 +151,15 @@ beforeEach(() => {
           return await neighboursCall(input as { environmentId: string; threadId: string });
         }
         if (operation === "app.domains") {
-          return { domains: [{ server: "https://hq.example", domain: "harbor" }] };
+          return await domainsCall();
         }
         throw new Error(`unexpected core call: ${operation}`);
       },
       watch: async (operation, input, onFrame) => {
         const id = nextWatchId++;
-        activeWatches.set(id, { operation, input, onFrame });
+        const entry = { operation, input, onFrame };
+        activeWatches.set(id, entry);
+        watchStarts.push({ id, ...entry });
         return id;
       },
       cancel: async (id) => {
@@ -614,6 +633,94 @@ describe("its neighbours", () => {
           "Person|https://other.example",
           "person:keeper://d/harbor/node/n-ana@https://other.example",
         ],
+      ]),
+    );
+  });
+
+  it("does not wildcard-merge an unknown-server saved or session node across multiple known servers", () => {
+    const savedNoServer: SavedNodeResolution = {
+      kind: "node",
+      link: "keeper://d/harbor/node/n-1",
+      domain: "harbor",
+      nodeId: "n-1",
+      title: "Saved Plan",
+    };
+    const changedHq = {
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-1",
+      title: "Plan HQ",
+      kind: "changed" as const,
+    };
+    const changedOther = {
+      server: "https://other.example",
+      domain: "harbor",
+      nodeId: "n-1",
+      title: "Plan Other",
+      kind: "changed" as const,
+    };
+    const personHq = {
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-ana",
+      title: "Ana HQ",
+      kind: "person" as const,
+    };
+    const personOther = {
+      server: "https://other.example",
+      domain: "harbor",
+      nodeId: "n-ana",
+      title: "Ana Other",
+      kind: "person" as const,
+    };
+    const sessionNoServer: SessionHere = { ...SESSION, server: undefined };
+    const projectLinksNoServer: ProjectLinks = {
+      sessions: [sessionNoServer],
+      rooms: [],
+      people: [
+        {
+          session: sessionNoServer,
+          written: "20-people/ana.md",
+          state: "here",
+          name: "Ana Unknown",
+          link: "keeper://d/harbor/node/n-ana",
+        },
+      ],
+      more: 0,
+    };
+
+    const forward = neighboursOf(row("t-a"), savedNoServer, projectLinksNoServer, {
+      nodes: [changedHq, changedOther, personHq, personOther],
+      pulls: [],
+      partial: false,
+    });
+    const reversed = neighboursOf(row("t-a"), savedNoServer, projectLinksNoServer, {
+      nodes: [changedOther, changedHq, personOther, personHq],
+      pulls: [],
+      partial: false,
+    });
+
+    const summarize = (list: typeof forward) =>
+      new Map(list.map((one) => [one.id, [one.verb, one.drive?.server, one.detail]]));
+    expect(summarize(reversed)).toEqual(summarize(forward));
+    expect(summarize(forward)).toEqual(
+      new Map([
+        ["saved", ["Saved in", undefined, undefined]],
+        ["changed:harbor:n-1@https://hq.example", ["Changed", "https://hq.example", undefined]],
+        [
+          "changed:harbor:n-1@https://other.example",
+          ["Changed", "https://other.example", undefined],
+        ],
+        [
+          "person:keeper://d/harbor/node/n-ana@https://hq.example",
+          ["Person", "https://hq.example", undefined],
+        ],
+        [
+          "person:keeper://d/harbor/node/n-ana@https://other.example",
+          ["Person", "https://other.example", undefined],
+        ],
+        ["person:keeper://d/harbor/node/n-ana@other", ["Person", undefined, undefined]],
+        ["session:harbor:n-session", ["Works in", undefined, "2026-12-01-field-guide"]],
       ]),
     );
   });
@@ -1128,8 +1235,17 @@ describe("the feed", () => {
     expect(neighboursCall).toHaveBeenCalledTimes(7);
     expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#56")).toBe(true);
 
-    // Further uninterrupted busy chain terminates after step 2 with zero polling.
-    neighboursCall.mockRejectedValue(busyError);
+    // Sustained Busy contention retains one pending refresh at 30.5 s until answered, then stops.
+    neighboursCall
+      .mockRejectedValueOnce(busyError)
+      .mockRejectedValueOnce(busyError)
+      .mockRejectedValueOnce(busyError)
+      .mockRejectedValueOnce(busyError)
+      .mockResolvedValueOnce({
+        nodes: [],
+        pulls: [{ repository: "tgorka/keeper", number: 57 }],
+        partial: false,
+      });
     act(() => {
       companionStore.setState({
         active: companionPage([row("t-a"), row("t-b", { title: " ", updatedAtMs: 700 })]),
@@ -1147,17 +1263,45 @@ describe("the feed", () => {
       await vi.advanceTimersByTimeAsync(NEIGHBOURS_IDENTITY_RETRY_MS);
     });
     expect(neighboursCall).toHaveBeenCalledTimes(10);
+    // Retains one pending refresh at 30.5 s rather than dropping the unsatisfied update or hammering.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(NEIGHBOURS_IDENTITY_RETRY_MS * 3);
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_SUSTAINED_RETRY_MS - 100);
     });
     expect(neighboursCall).toHaveBeenCalledTimes(10);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(11);
+    expect(place()?.face.note).toBe(PARTIAL_NEIGHBOURS_NOTE);
 
-    // Leaving the stone stops any further activity.
+    // Next sustained retry clears once contention ends and stops polling afterwards.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_SUSTAINED_RETRY_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(12);
+    expect(place()?.face.note).toBeNull();
+    expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#57")).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_SUSTAINED_RETRY_MS * 3);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(12);
+
+    // Leaving the stone while a sustained Busy retry is armed cancels it cleanly.
+    neighboursCall.mockRejectedValue(busyError);
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a"), row("t-b", { title: " ", updatedAtMs: 800 })]),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(13);
     act(() => showPlaces([]));
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(NEIGHBOURS_IDENTITY_RETRY_MS * 2);
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_SUSTAINED_RETRY_MS * 2);
     });
-    expect(neighboursCall).toHaveBeenCalledTimes(10);
+    expect(neighboursCall).toHaveBeenCalledTimes(13);
   });
 
   it("refreshes an otherwise idle seen stone on graph.watch events and cancels watches on leave", async () => {
@@ -1207,6 +1351,408 @@ describe("the feed", () => {
     });
     expect(cancelledWatches).toContain(watchId);
     expect(activeWatches.size).toBe(0);
+  });
+
+  it("clears stale links and pending pulls before retry on keeper:drives-changed, ignores stale in-flight replies, and updates useSaved", async () => {
+    vi.useFakeTimers();
+    let resolveStale!: (value: CompanionNeighboursVm) => void;
+    let resolveFresh!: (value: CompanionNeighboursVm) => void;
+    const stalePayload: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-stale",
+          title: "stale.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 88 }],
+      partial: false,
+    };
+    neighboursCall
+      .mockResolvedValueOnce(stalePayload)
+      .mockImplementationOnce(
+        () =>
+          new Promise<CompanionNeighboursVm>((resolve) => {
+            resolveStale = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CompanionNeighboursVm>((resolve) => {
+            resolveFresh = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(EMPTY_NEIGHBOURS);
+
+    render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-stale")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#88")).not.toBeNull();
+    expect(savedNodes.readSavedConversationNodes).toHaveBeenCalledTimes(1);
+
+    // Start an in-flight soft refresh from the old binding version.
+    act(() => {
+      companionStore.setState({
+        active: companionPage([
+          row("t-a", { saved: "keeper://d/harbor/path/a.md", updatedAtMs: 200 }),
+          row("t-b", { title: " " }),
+        ]),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+
+    // Local drive rebind event immediately clears stale links & pending pulls BEFORE retry resolves,
+    // and advances useNeighboursEnvVersion so useSaved re-reads too.
+    act(() => {
+      window.dispatchEvent(new Event(DRIVES_CHANGED_EVENT));
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-stale")).toBe(false);
+    expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#88")).toBe(false);
+    expect(lookupPendingPull("pr:tgorka/keeper#88")).toBeNull();
+    expect(savedNodes.readSavedConversationNodes).toHaveBeenCalledTimes(2);
+    expect(neighboursCall).toHaveBeenCalledTimes(3);
+
+    // Stale in-flight reply from the old revision must be discarded completely.
+    await act(async () => {
+      resolveStale(stalePayload);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-stale")).toBe(false);
+    expect(lookupPendingPull("pr:tgorka/keeper#88")).toBeNull();
+
+    // Fresh retry installs cleanly; explicit binding notification also advances envVersion & refreshes.
+    await act(async () => {
+      resolveFresh(EMPTY_NEIGHBOURS);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    act(() => notifyNeighboursBindingChanged());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(savedNodes.readSavedConversationNodes).toHaveBeenCalledTimes(3);
+    expect(neighboursCall).toHaveBeenCalledTimes(4);
+  });
+
+  it("invalidates immediately on graph.watch event and onEnd, ignores stale replies during Busy, and re-enumerates app.domains", async () => {
+    vi.useFakeTimers();
+    let resolveStale!: (value: CompanionNeighboursVm) => void;
+    const busyError = {
+      code: "REFUSED",
+      reason: "neighbours_busy",
+      message: "Busy.",
+      retryable: true,
+    };
+    const firstPayload: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-old",
+          title: "old.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 90 }],
+      partial: false,
+    };
+    const afterEventPayload: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-after",
+          title: "after.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 91 }],
+      partial: false,
+    };
+    neighboursCall
+      .mockResolvedValueOnce(firstPayload)
+      .mockImplementationOnce(
+        () =>
+          new Promise<CompanionNeighboursVm>((resolve) => {
+            resolveStale = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(busyError)
+      .mockResolvedValueOnce(afterEventPayload)
+      .mockResolvedValue(EMPTY_NEIGHBOURS);
+
+    render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(watchStarts).toHaveLength(1);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-old")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#90")).not.toBeNull();
+
+    // Start a soft refresh, then emit a graph.watch event before it settles.
+    act(() => {
+      companionStore.setState({
+        active: companionPage([
+          row("t-a", { saved: "keeper://d/harbor/path/a.md", updatedAtMs: 250 }),
+        ]),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      watchStarts[0].onFrame({ type: "event", seq: 1, output: { revision: "rev-2" } });
+    });
+    // Hard invalidation drops displayed links and pending pulls before any retry.
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-old")).toBe(false);
+    expect(lookupPendingPull("pr:tgorka/keeper#90")).toBeNull();
+
+    // Stale in-flight reply must be ignored; subsequent Busy retry keeps stale links absent.
+    await act(async () => {
+      resolveStale(firstPayload);
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(3);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-old")).toBe(false);
+    expect(place()?.face.note).toBe(PARTIAL_NEIGHBOURS_NOTE);
+
+    // Busy retry delivers fresh links.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_BUSY_RETRY_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(4);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-after")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#91")).not.toBeNull();
+
+    // Stream end clears displayed links & pending pulls immediately, refreshes, and re-enumerates app.domains after backoff.
+    act(() => {
+      watchStarts[0].onFrame({ type: "end", error: null });
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-after")).toBe(false);
+    expect(lookupPendingPull("pr:tgorka/keeper#91")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(5);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_WATCH_REENUM_MS);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(domainsCall).toHaveBeenCalledTimes(2);
+    expect(watchStarts).toHaveLength(2);
+
+    // When the held domain set changes on re-enumeration, envVersion advances for useSaved and watches rebind to all domains.
+    const savedCallsBefore = vi.mocked(savedNodes.readSavedConversationNodes).mock.calls.length;
+    domainsCall.mockResolvedValue({
+      domains: [
+        { server: "https://hq.example", domain: "harbor" },
+        { server: "https://hq.example", domain: "oak" },
+      ],
+    });
+    act(() => {
+      watchStarts[1].onFrame({ type: "end", error: null });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_WATCH_REENUM_MS * 2);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(vi.mocked(savedNodes.readSavedConversationNodes).mock.calls.length).toBeGreaterThan(
+      savedCallsBefore,
+    );
+    const reboundTargets = watchStarts
+      .slice(-2)
+      .map(({ input }) => (input as { target: unknown }).target);
+    expect(reboundTargets).toEqual([
+      { server: "https://hq.example", domain: "harbor" },
+      { server: "https://hq.example", domain: "oak" },
+    ]);
+
+    // Cleanup cancels the active watches cleanly.
+    act(() => showPlaces([]));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(cancelledWatches).toEqual(
+      expect.arrayContaining([watchStarts[2].id, watchStarts[3].id]),
+    );
+  });
+
+  it("refreshes on companionStore page revision bumps even when updatedAtMs is unchanged and working is false", async () => {
+    vi.useFakeTimers();
+    companionStore.setState({
+      active: companionPage([row("t-b", { title: " ", updatedAtMs: 130, working: false })], {
+        revision: 1,
+      }),
+    });
+    neighboursCall
+      .mockResolvedValueOnce({
+        nodes: [
+          {
+            server: "https://hq.example",
+            domain: "harbor",
+            nodeId: "n-before",
+            title: "before.ts",
+            kind: "changed",
+          },
+        ],
+        pulls: [],
+        partial: false,
+      })
+      .mockResolvedValueOnce({
+        nodes: [
+          {
+            server: "https://hq.example",
+            domain: "harbor",
+            nodeId: "n-after",
+            title: "after.ts",
+            kind: "changed",
+          },
+        ],
+        pulls: [],
+        partial: false,
+      })
+      .mockResolvedValueOnce({
+        nodes: [
+          {
+            server: "https://hq.example",
+            domain: "harbor",
+            nodeId: "n-settled",
+            title: "settled.ts",
+            kind: "changed",
+          },
+        ],
+        pulls: [],
+        partial: false,
+      });
+
+    render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-b");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-before")).toBe(true);
+
+    // Quick run completion bumps page revision while updatedAtMs and working stay unchanged.
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-b", { title: " ", updatedAtMs: 130, working: false })], {
+          revision: 2,
+        }),
+      });
+    });
+    // Soft refresh keeps displayed links visible until the fresh read lands.
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-before")).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-after")).toBe(true);
+
+    // Revision bumps on the non-active (`other`) shelf also refresh cleanly.
+    act(() => {
+      companionStore.setState({
+        other: {
+          shelf: "settled",
+          page: companionPage([row("t-b", { title: " ", updatedAtMs: 130, working: false })], {
+            revision: 3,
+          }),
+          failed: null,
+        },
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(3);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-settled")).toBe(true);
+  });
+
+  it("logs only allowlisted CoreError codes and reasons, never leaking URL canaries in raw.code or raw.reason", async () => {
+    vi.useFakeTimers();
+    const reportSpy = vi.spyOn(crashReport, "reportFrontendError");
+    neighboursCall
+      .mockRejectedValueOnce({
+        code: "https://evil.example/code-canary",
+        reason: "https://evil.example/reason-canary",
+        message: "https://evil.example/msg-canary",
+        retryable: false,
+      })
+      .mockRejectedValueOnce({
+        code: "UNAVAILABLE",
+        reason: "https://evil.example/reason-canary-2",
+        message: "https://evil.example/msg-canary-2",
+        retryable: true,
+      })
+      .mockRejectedValueOnce({
+        code: "TIMEOUT",
+        reason: "disk",
+        message: "https://evil.example/msg-canary-3",
+        retryable: true,
+      });
+
+    render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-b");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-b", { title: " ", updatedAtMs: 200 })]),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-b", { title: " ", updatedAtMs: 300 })]),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+
+    const reported = reportSpy.mock.calls.map(([source, err]) => [
+      source,
+      err instanceof Error ? err.message : String(err),
+    ]);
+    expect(reported).toEqual([
+      ["places.conversation.neighbours", "failed"],
+      ["places.conversation.neighbours", "UNAVAILABLE"],
+      ["places.conversation.neighbours", "TIMEOUT/disk"],
+    ]);
+    const serialized = JSON.stringify(reported);
+    expect(serialized).not.toContain("evil.example");
+    expect(serialized).not.toContain("code-canary");
+    expect(serialized).not.toContain("reason-canary");
+    expect(serialized).not.toContain("msg-canary");
   });
 
   it("coalesces rapid updatedAtMs churn and refreshes on run completion and account changes", async () => {

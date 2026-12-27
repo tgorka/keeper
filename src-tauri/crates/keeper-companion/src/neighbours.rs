@@ -12,8 +12,8 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use keeper_companion_api::{
@@ -100,6 +100,8 @@ impl RowSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CacheKey {
     connection_gen: u64,
+    drives_gen: u64,
+    binding_rev: u64,
     environment_id: String,
     project_id: String,
     thread_id: String,
@@ -142,13 +144,17 @@ struct State {
     in_flight: Option<Arc<InFlight>>,
     /// Recent cache-miss start timestamps within the last 30 s.
     starts: Vec<StartRecord>,
+    /// Coalescing flag ensuring at most one idle expiry timer task runs at a time (S2).
+    prune_scheduled: bool,
 }
 
 /// Cached neighbour state, coalescing slot and cooldown timestamps owned by [`Companion`].
 pub struct Slot {
     state: Mutex<State>,
-    /// Bumped on stop, connect, disconnect, stream loss, row/project change
-    /// or server environment switch to wake and cancel in-flight work.
+    /// Monotonic generation incremented on every drive/shell rebind (B2).
+    drives_gen: AtomicU64,
+    /// Bumped on stop, connect, disconnect, stream loss, row/project change,
+    /// drive rebind, or server environment switch to wake and cancel in-flight work.
     invalidated: watch::Sender<u64>,
 }
 
@@ -156,6 +162,7 @@ impl Default for Slot {
     fn default() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            drives_gen: AtomicU64::new(0),
             invalidated: watch::Sender::new(0),
         }
     }
@@ -184,7 +191,97 @@ fn prune_starts(starts: &mut Vec<StartRecord>, now_ms: u64) {
     starts.retain(|rec| rec.at_ms <= now_ms && now_ms - rec.at_ms < TIMESTAMP_WINDOW_MS);
 }
 
+fn is_authoritative_authority_refusal(reason: CompanionReason) -> bool {
+    matches!(
+        reason,
+        CompanionReason::Revoked
+            | CompanionReason::NotConnected
+            | CompanionReason::Off
+            | CompanionReason::WrongVersion
+            | CompanionReason::NotYours
+    )
+}
+
+fn authoritative_refusal(fault: &Fault) -> Option<CompanionReason> {
+    match *fault {
+        Fault::Unavailable(reason) if is_authoritative_authority_refusal(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+fn key_matches_without_stamp(key: &CacheKey, ctx: &CallContext<'_>) -> bool {
+    key.connection_gen == ctx.gen_before
+        && key.drives_gen == ctx.drives_gen_before
+        && key.binding_rev == ctx.binding_rev_before
+        && key.environment_id == ctx.env
+        && key.project_id == ctx.expected_row.project_id
+        && key.thread_id == ctx.thread_id
+        && key.updated_at_ms == ctx.expected_row.updated_at_ms
+        && key.active == ctx.expected_row.active
+        && key.finished_run_id == ctx.expected_row.finished_run_id
+        && key.workspace_root == ctx.expected_row.workspace_root
+}
+
+/// Schedule at most one lightweight weak-ref timer task to prune expired
+/// [`StartRecord`] entries even while the companion is idle (S2).
+fn schedule_idle_prune(companion: &Companion) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        lock(&companion.neighbours.state).prune_scheduled = false;
+        return;
+    };
+    let weak: Weak<Slot> = Arc::downgrade(&companion.neighbours);
+    let clock = Arc::clone(&companion.lent.clock);
+    handle.spawn(async move {
+        loop {
+            let delay_ms = {
+                let Some(slot) = weak.upgrade() else {
+                    return;
+                };
+                let now_ms = clock.now_ms();
+                let mut state = lock(&slot.state);
+                prune_starts(&mut state.starts, now_ms);
+                let earliest_remaining = state
+                    .starts
+                    .iter()
+                    .map(|rec| {
+                        let age = now_ms.saturating_sub(rec.at_ms);
+                        IDENTITY_COOLDOWN_MS.saturating_sub(age).saturating_add(100)
+                    })
+                    .min();
+                match earliest_remaining {
+                    Some(ms) => ms.min(IDENTITY_COOLDOWN_MS + 100),
+                    None => {
+                        state.prune_scheduled = false;
+                        return;
+                    }
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    });
+}
+
 impl Slot {
+    pub(crate) fn drives_gen(&self) -> u64 {
+        self.drives_gen.load(Ordering::SeqCst)
+    }
+
+    /// Record a drive binding change: advance `drives_gen`, clear cached
+    /// results, cancel any in-flight lookup, and wake waiters (B2).
+    pub(crate) fn rebound(&self) {
+        self.drives_gen.fetch_add(1, Ordering::SeqCst);
+        let active = {
+            let mut state = lock(&self.state);
+            state.cached = None;
+            state.in_flight.take()
+        };
+        if let Some(active) = active {
+            active.cancelled.store(true, Ordering::Release);
+            let _ = active.done.send_replace(Some(Err(Fault::Busy)));
+        }
+        self.invalidated.send_modify(|n| *n = n.saturating_add(1));
+    }
+
     pub(crate) fn fenced_reason(&self) -> Option<CompanionReason> {
         lock(&self.state).fenced
     }
@@ -234,11 +331,53 @@ impl Slot {
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
 
+    /// Close admission and clear cached/in-flight state only if `companion` is
+    /// still on `expected_gen` (B3). A stale refusal from an earlier connection
+    /// generation never fences a newer reconnection.
+    pub(crate) fn fence_and_clear_for_generation(
+        &self,
+        companion: &Companion,
+        expected_gen: u64,
+        reason: CompanionReason,
+    ) -> bool {
+        let active = {
+            let mut state = lock(&self.state);
+            if companion.connection_generation() != expected_gen {
+                return false;
+            }
+            state.fenced = Some(reason);
+            state.cached = None;
+            state.starts.clear();
+            state.in_flight.take()
+        };
+        if let Some(active) = active {
+            active.cancelled.store(true, Ordering::Release);
+            let _ = active
+                .done
+                .send_replace(Some(Err(Fault::Unavailable(reason))));
+        }
+        self.invalidated.send_modify(|n| *n = n.saturating_add(1));
+        true
+    }
+
     /// Reopen admission when fresh authority has been confirmed, unless a
     /// disconnect or stop teardown is actively in progress.
     pub(crate) fn unfence(&self) {
         let mut state = lock(&self.state);
         if state.hold_fence == 0 {
+            state.fenced = None;
+        }
+    }
+
+    /// Reopen only non-authoritative fences: an authoritative credential or
+    /// protocol refusal requires fresh grant evidence to reopen (B3).
+    pub(crate) fn unfence_transient(&self) {
+        let mut state = lock(&self.state);
+        if state.hold_fence == 0
+            && state
+                .fenced
+                .is_some_and(|reason| !is_authoritative_authority_refusal(reason))
+        {
             state.fenced = None;
         }
     }
@@ -352,7 +491,14 @@ impl Slot {
         self.invalidated.subscribe()
     }
 
-    fn acquire(&self, companion: &Companion, key: &CacheKey, now_ms: u64) -> Result<Plan, Fault> {
+    /// Cheap pre-stamp gate (S2): refuse callers that would fail `Busy` (or
+    /// authority checks) before spawning blocking `neighbours_stamp` work.
+    fn check_before_stamp(
+        &self,
+        companion: &Companion,
+        ctx: &CallContext<'_>,
+        now_ms: u64,
+    ) -> Result<(), Fault> {
         let mut state = lock(&self.state);
         prune_starts(&mut state.starts, now_ms);
         if !companion.switched_on() {
@@ -361,19 +507,27 @@ impl Slot {
         if let Some(reason) = state.fenced {
             return Err(Fault::Unavailable(reason));
         }
-        if companion.connection_generation() != key.connection_gen {
+        if companion.connection_generation() != ctx.gen_before {
             return Err(Fault::Unavailable(CompanionReason::NotConnected));
         }
+        if self.drives_gen() != ctx.drives_gen_before
+            || companion.drives().binding_revision() != ctx.binding_rev_before
+        {
+            return Err(Fault::Busy);
+        }
+        // A fresh cached entry matching all non-stamp key fields may still hit
+        // once the stamp is verified, so let it read the stamp even during
+        // cooldown or another thread's in-flight lookup.
         if let Some(entry) = &state.cached {
             let fresh =
                 entry.cached_at_ms <= now_ms && now_ms - entry.cached_at_ms < IDENTITY_COOLDOWN_MS;
-            if entry.key == *key && fresh {
-                return Ok(Plan::Hit(entry.value.clone()));
+            if fresh && key_matches_without_stamp(&entry.key, ctx) {
+                return Ok(());
             }
         }
         if let Some(active) = &state.in_flight {
-            if active.key == *key {
-                return Ok(Plan::Wait(active.done.subscribe()));
+            if key_matches_without_stamp(&active.key, ctx) {
+                return Ok(());
             }
             return Err(Fault::Busy);
         }
@@ -385,24 +539,81 @@ impl Slot {
             return Err(Fault::Busy);
         }
         if state.starts.iter().any(|rec| {
-            rec.environment_id == key.environment_id
-                && rec.thread_id == key.thread_id
+            rec.environment_id == ctx.env
+                && rec.thread_id == ctx.thread_id
                 && now_ms - rec.at_ms < IDENTITY_COOLDOWN_MS
         }) {
             return Err(Fault::Busy);
         }
-        state.starts.push(StartRecord {
-            at_ms: now_ms,
-            environment_id: key.environment_id.clone(),
-            thread_id: key.thread_id.clone(),
-        });
-        let in_flight = Arc::new(InFlight {
-            key: key.clone(),
-            done: watch::Sender::new(None),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        });
-        state.in_flight = Some(Arc::clone(&in_flight));
-        Ok(Plan::Lead(in_flight))
+        Ok(())
+    }
+
+    fn acquire(&self, companion: &Companion, key: &CacheKey, now_ms: u64) -> Result<Plan, Fault> {
+        let (plan, should_schedule_prune) = {
+            let mut state = lock(&self.state);
+            prune_starts(&mut state.starts, now_ms);
+            if !companion.switched_on() {
+                return Err(Fault::Unavailable(CompanionReason::Off));
+            }
+            if let Some(reason) = state.fenced {
+                return Err(Fault::Unavailable(reason));
+            }
+            if companion.connection_generation() != key.connection_gen {
+                return Err(Fault::Unavailable(CompanionReason::NotConnected));
+            }
+            if self.drives_gen() != key.drives_gen
+                || companion.drives().binding_revision() != key.binding_rev
+            {
+                return Err(Fault::Busy);
+            }
+            if let Some(entry) = &state.cached {
+                let fresh = entry.cached_at_ms <= now_ms
+                    && now_ms - entry.cached_at_ms < IDENTITY_COOLDOWN_MS;
+                if entry.key == *key && fresh {
+                    return Ok(Plan::Hit(entry.value.clone()));
+                }
+            }
+            if let Some(active) = &state.in_flight {
+                if active.key == *key {
+                    return Ok(Plan::Wait(active.done.subscribe()));
+                }
+                return Err(Fault::Busy);
+            }
+            if state
+                .starts
+                .iter()
+                .any(|rec| now_ms - rec.at_ms < GLOBAL_COOLDOWN_MS)
+            {
+                return Err(Fault::Busy);
+            }
+            if state.starts.iter().any(|rec| {
+                rec.environment_id == key.environment_id
+                    && rec.thread_id == key.thread_id
+                    && now_ms - rec.at_ms < IDENTITY_COOLDOWN_MS
+            }) {
+                return Err(Fault::Busy);
+            }
+            state.starts.push(StartRecord {
+                at_ms: now_ms,
+                environment_id: key.environment_id.clone(),
+                thread_id: key.thread_id.clone(),
+            });
+            let should_schedule = !state.prune_scheduled;
+            if should_schedule {
+                state.prune_scheduled = true;
+            }
+            let in_flight = Arc::new(InFlight {
+                key: key.clone(),
+                done: watch::Sender::new(None),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+            state.in_flight = Some(Arc::clone(&in_flight));
+            (Plan::Lead(in_flight), should_schedule)
+        };
+        if should_schedule_prune {
+            schedule_idle_prune(companion);
+        }
+        Ok(plan)
     }
 }
 
@@ -422,10 +633,11 @@ impl InFlightGuard<'_> {
         outcome: Outcome,
     ) -> Outcome {
         self.finished = true;
-        // Revalidate listing/row state BEFORE locking `self.slot.state` so
-        // `neighbours.state` always remains a leaf lock.
+        // Revalidate listing/row/binding state BEFORE locking `self.slot.state`
+        // so `neighbours.state` always remains a leaf lock.
         let post_check = recheck_still_valid(companion, key.connection_gen, &key.environment_id)
-            .and_then(|()| ensure_local_row_unchanged(companion, &key.thread_id, expected_row));
+            .and_then(|()| ensure_local_row_unchanged(companion, &key.thread_id, expected_row))
+            .and_then(|()| recheck_drives_binding(companion, key.drives_gen, key.binding_rev));
         let mut state = lock(&self.slot.state);
         let still_ours = state
             .in_flight
@@ -435,11 +647,14 @@ impl InFlightGuard<'_> {
             state.in_flight = None;
         }
         let cancelled = self.in_flight.cancelled.load(Ordering::Acquire);
+        let binding_unchanged = self.slot.drives_gen() == key.drives_gen
+            && companion.drives().binding_revision() == key.binding_rev;
         let valid = still_ours
             && !cancelled
             && state.fenced.is_none()
             && companion.switched_on()
             && companion.connection_generation() == key.connection_gen
+            && binding_unchanged
             && post_check.is_ok();
         let final_outcome = match outcome {
             Ok(vm) if valid => {
@@ -526,10 +741,22 @@ pub async fn neighbours(
 
 struct CallContext<'a> {
     gen_before: u64,
+    drives_gen_before: u64,
+    binding_rev_before: u64,
     env: &'a str,
     thread_id: &'a str,
     expected_row: &'a RowSnapshot,
     deadline: tokio::time::Instant,
+}
+
+/// Ensures a blocking drive-stamp task observes cancellation whenever its
+/// awaiting future finishes, times out, invalidates, or is dropped (S2).
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 async fn neighbours_inner(
@@ -554,6 +781,8 @@ async fn neighbours_inner(
 
     let mut invalidated = companion.neighbours().subscribe_invalidated();
     let gen_before = companion.connection_generation();
+    let drives_gen_before = companion.neighbours().drives_gen();
+    let binding_rev_before = companion.drives().binding_revision();
 
     let (is_live, listed_env, local) = companion.listing(|listing| {
         let is_live = listing.live();
@@ -588,21 +817,27 @@ async fn neighbours_inner(
     let expected_row = RowSnapshot::from_local(&row, project.as_ref());
     let ctx = CallContext {
         gen_before,
+        drives_gen_before,
+        binding_rev_before,
         env,
         thread_id,
         expected_row: &expected_row,
         deadline,
     };
 
-    recheck_still_valid(companion, gen_before, env)?;
+    recheck_all_valid(companion, &ctx)?;
+    companion
+        .neighbours()
+        .check_before_stamp(companion, &ctx, companion.now_ms())?;
 
     let drives_stamp = read_drives_stamp(companion, &ctx, &mut invalidated).await?;
 
-    recheck_still_valid(companion, gen_before, env)?;
-    ensure_local_row_unchanged(companion, thread_id, &expected_row)?;
+    recheck_all_valid(companion, &ctx)?;
 
     let key = CacheKey {
         connection_gen: gen_before,
+        drives_gen: drives_gen_before,
+        binding_rev: binding_rev_before,
         environment_id: env.to_owned(),
         project_id: expected_row.project_id.clone(),
         thread_id: thread_id.to_owned(),
@@ -616,8 +851,7 @@ async fn neighbours_inner(
 
     match companion.neighbours().acquire(companion, &key, now_ms)? {
         Plan::Hit(vm) => {
-            recheck_still_valid(companion, gen_before, env)?;
-            ensure_local_row_unchanged(companion, thread_id, &expected_row)?;
+            recheck_all_valid(companion, &ctx)?;
             Ok(vm)
         }
         Plan::Wait(mut rx) => {
@@ -634,8 +868,7 @@ async fn neighbours_inner(
                             if changed.is_err() {
                                 return Err(invalidated_fault(companion, gen_before, env));
                             }
-                            recheck_still_valid(companion, gen_before, env)?;
-                            ensure_local_row_unchanged(companion, thread_id, &expected_row)?;
+                            recheck_all_valid(companion, &ctx)?;
                         }
                         res = &mut wait_fut => {
                             break match res {
@@ -652,14 +885,12 @@ async fn neighbours_inner(
                 }
             };
             let vm = waited?;
-            recheck_still_valid(companion, gen_before, env)?;
-            ensure_local_row_unchanged(companion, thread_id, &expected_row)?;
+            recheck_all_valid(companion, &ctx)?;
             let fresh_stamp = read_drives_stamp(companion, &ctx, &mut invalidated).await?;
             if fresh_stamp != key.drives_stamp {
                 return Err(Fault::Busy);
             }
-            recheck_still_valid(companion, gen_before, env)?;
-            ensure_local_row_unchanged(companion, thread_id, &expected_row)?;
+            recheck_all_valid(companion, &ctx)?;
             Ok(vm)
         }
         Plan::Lead(in_flight) => {
@@ -687,8 +918,11 @@ async fn read_drives_stamp(
     ctx: &CallContext<'_>,
     invalidated: &mut watch::Receiver<u64>,
 ) -> Result<String, Fault> {
+    let stamp_cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&stamp_cancelled));
     let drives = companion.drives();
-    let handle = tokio::task::spawn_blocking(move || drives.neighbours_stamp());
+    let flag = Arc::clone(&stamp_cancelled);
+    let handle = tokio::task::spawn_blocking(move || drives.neighbours_stamp(&flag));
     let work = tokio::time::timeout_at(ctx.deadline, companion.until_off(handle));
     tokio::pin!(work);
     let res = loop {
@@ -696,20 +930,41 @@ async fn read_drives_stamp(
             biased;
             changed = invalidated.changed() => {
                 if changed.is_err() {
+                    stamp_cancelled.store(true, Ordering::Release);
                     return Err(invalidated_fault(companion, ctx.gen_before, ctx.env));
                 }
-                recheck_still_valid(companion, ctx.gen_before, ctx.env)?;
-                ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row)?;
+                if let Err(fault) = recheck_all_valid(companion, ctx) {
+                    stamp_cancelled.store(true, Ordering::Release);
+                    return Err(fault);
+                }
             }
             res = &mut work => break res,
         }
     };
-    match res {
-        Err(_) => Err(Fault::Unavailable(CompanionReason::Disk)),
-        Ok(Err(reason)) => Err(Fault::Unavailable(reason)),
-        Ok(Ok(Ok(stamp))) => Ok(stamp),
-        Ok(Ok(Err(_))) => Err(Fault::Unavailable(CompanionReason::Disk)),
-    }
+    let stamp = match res {
+        Err(_) => {
+            stamp_cancelled.store(true, Ordering::Release);
+            return Err(Fault::Unavailable(CompanionReason::Disk));
+        }
+        Ok(Err(reason)) => {
+            stamp_cancelled.store(true, Ordering::Release);
+            return Err(Fault::Unavailable(reason));
+        }
+        Ok(Ok(Ok(Some(stamp)))) => stamp,
+        Ok(Ok(Ok(None))) => {
+            if stamp_cancelled.load(Ordering::Acquire) {
+                return Err(cancelled_fault(companion, ctx));
+            }
+            recheck_all_valid(companion, ctx)?;
+            return Err(Fault::Busy);
+        }
+        Ok(Ok(Err(_))) => {
+            stamp_cancelled.store(true, Ordering::Release);
+            return Err(Fault::Unavailable(CompanionReason::Disk));
+        }
+    };
+    recheck_all_valid(companion, ctx)?;
+    Ok(stamp)
 }
 
 fn build_still_eligible(
@@ -718,6 +973,7 @@ fn build_still_eligible(
     cancelled: Arc<AtomicBool>,
 ) -> Arc<dyn Fn() -> bool + Send + Sync> {
     let switch = Arc::clone(&companion.lent.switch);
+    let drives = companion.drives();
     let neighbours_slot = Arc::clone(&companion.neighbours);
     let connection_gen = Arc::clone(&companion.connection_gen);
     let connection_rx = companion.notices.connection();
@@ -725,6 +981,8 @@ fn build_still_eligible(
     let facts_slot = Arc::clone(&companion.facts);
     let listing_slot = Arc::clone(&companion.listing);
     let expected_gen = ctx.gen_before;
+    let expected_drives_gen = ctx.drives_gen_before;
+    let expected_binding_rev = ctx.binding_rev_before;
     let expected_env = ctx.env.to_owned();
     let expected_thread_id = ctx.thread_id.to_owned();
     let expected_row = ctx.expected_row.clone();
@@ -746,6 +1004,12 @@ fn build_still_eligible(
             return false;
         }
         if connection_gen.load(Ordering::SeqCst) != expected_gen {
+            return false;
+        }
+        if neighbours_slot.drives_gen() != expected_drives_gen {
+            return false;
+        }
+        if drives.binding_revision() != expected_binding_rev {
             return false;
         }
         let env_ok = lock(facts_slot.as_ref())
@@ -807,11 +1071,7 @@ async fn fetch_and_resolve(
                         cancelled.store(true, Ordering::Release);
                         return Err(cancelled_fault(companion, ctx));
                     }
-                    if let Err(fault) = recheck_still_valid(companion, ctx.gen_before, ctx.env)
-                        .and_then(|()| {
-                            ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row)
-                        })
-                    {
+                    if let Err(fault) = recheck_all_valid(companion, ctx) {
                         cancelled.store(true, Ordering::Release);
                         return Err(fault);
                     }
@@ -823,12 +1083,14 @@ async fn fetch_and_resolve(
                             if cancelled.load(Ordering::Acquire) {
                                 return Err(cancelled_fault(companion, ctx));
                             }
-                            recheck_still_valid(companion, ctx.gen_before, ctx.env)?;
-                            ensure_local_row_unchanged(
-                                companion,
-                                ctx.thread_id,
-                                ctx.expected_row,
-                            )?;
+                            recheck_all_valid(companion, ctx)?;
+                            if let Some(reason) = authoritative_refusal(&fault) {
+                                companion.neighbours().fence_and_clear_for_generation(
+                                    companion,
+                                    ctx.gen_before,
+                                    reason,
+                                );
+                            }
                             return Err(fault);
                         }
                         Err(_) => {
@@ -844,8 +1106,7 @@ async fn fetch_and_resolve(
     if cancelled.load(Ordering::Acquire) {
         return Err(cancelled_fault(companion, ctx));
     }
-    recheck_still_valid(companion, ctx.gen_before, ctx.env)?;
-    ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row)?;
+    recheck_all_valid(companion, ctx)?;
 
     let (query, pulls, mut partial) = evaluate_facts(
         companion,
@@ -870,11 +1131,7 @@ async fn fetch_and_resolve(
                         cancelled.store(true, Ordering::Release);
                         return Err(cancelled_fault(companion, ctx));
                     }
-                    if let Err(fault) = recheck_still_valid(companion, ctx.gen_before, ctx.env)
-                        .and_then(|()| {
-                            ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row)
-                        })
-                    {
+                    if let Err(fault) = recheck_all_valid(companion, ctx) {
                         cancelled.store(true, Ordering::Release);
                         return Err(fault);
                     }
@@ -903,8 +1160,7 @@ async fn fetch_and_resolve(
     if cancelled.load(Ordering::Acquire) {
         return Err(cancelled_fault(companion, ctx));
     }
-    recheck_still_valid(companion, ctx.gen_before, ctx.env)?;
-    ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row)?;
+    recheck_all_valid(companion, ctx)?;
     if reply.stale || reply.stamp_after != drives_stamp {
         return Err(Fault::Busy);
     }
@@ -959,6 +1215,26 @@ fn recheck_still_valid(companion: &Companion, gen_before: u64, env: &str) -> Res
     if companion.environment().as_deref() != Some(env) {
         return Err(Fault::OtherMachine);
     }
+    Ok(())
+}
+
+fn recheck_drives_binding(
+    companion: &Companion,
+    drives_gen_before: u64,
+    binding_rev_before: u64,
+) -> Result<(), Fault> {
+    if companion.neighbours().drives_gen() != drives_gen_before
+        || companion.drives().binding_revision() != binding_rev_before
+    {
+        return Err(Fault::Busy);
+    }
+    Ok(())
+}
+
+fn recheck_all_valid(companion: &Companion, ctx: &CallContext<'_>) -> Result<(), Fault> {
+    recheck_still_valid(companion, ctx.gen_before, ctx.env)?;
+    ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row)?;
+    recheck_drives_binding(companion, ctx.drives_gen_before, ctx.binding_rev_before)?;
     Ok(())
 }
 
@@ -1312,7 +1588,23 @@ fn valid_base(base: &str) -> bool {
         || base.len() > MAX_OPERAND_BYTES
         || base.chars().any(char::is_control)
         || base.contains('\\')
+        || base.contains("//")
         || has_encoded_traversal(base)
+    {
+        return false;
+    }
+    let rest = if let Some(rest) = base.strip_prefix('/') {
+        rest
+    } else if has_windows_drive_prefix(base) && base.as_bytes().get(2) == Some(&b'/') {
+        &base[3..]
+    } else {
+        return false;
+    };
+    if !rest.is_empty()
+        && (rest.ends_with('/')
+            || rest
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == ".."))
     {
         return false;
     }
@@ -3197,10 +3489,13 @@ mod tests {
 
         // 2. Overlapping older archive response (seq < gone_seq) cannot resurrect `arch1`.
         let epoch = bench.companion.index().epoch();
-        assert!(bench
-            .companion
-            .index()
-            .set_archive(epoch, seq - 1, vec![arch1_row]));
+        assert_eq!(
+            bench
+                .companion
+                .index()
+                .set_archive_checked(epoch, seq - 1, vec![arch1_row]),
+            index::ArchiveSet::Stale
+        );
         assert_eq!(
             neighbours(&bench.companion, input(ENVIRONMENT, "arch1")).await,
             Err(Fault::UnknownThread)
@@ -3471,8 +3766,8 @@ mod tests {
             ) -> Vec<SessionFile> {
                 Vec::new()
             }
-            fn neighbours_stamp(&self) -> String {
-                "stamp-slow".to_owned()
+            fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+                (!cancelled.load(Ordering::Acquire)).then(|| "stamp-slow".to_owned())
             }
             fn resolve_neighbours(
                 &self,
@@ -4130,6 +4425,1187 @@ mod tests {
             assert!(
                 !encoded.contains("SECRET-CANARY"),
                 "serialized VM leaked canary: {encoded}"
+            );
+        }
+    }
+
+    /// B2: `neighbours_rebound()` and `Drives::binding_revision()` invalidate
+    /// warm hits (even when `neighbours_stamp` is paused and returns the old
+    /// stamp), cancel in-flight leaders, and reject coalesced waiters during
+    /// their final stamp read.
+    #[tokio::test]
+    async fn b2_rebind_and_binding_revision_invalidate_hit_leader_and_waiter() {
+        use std::sync::{Condvar, PoisonError};
+
+        use keeper_testkit::companion::FixedDrives;
+        use tokio::sync::Notify;
+
+        struct WaiterStampDrives {
+            inner: Arc<FixedDrives>,
+            resolved: AtomicBool,
+            hold_after_resolve: AtomicBool,
+            waiter_entered: Arc<Notify>,
+            waiter_gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Drives for WaiterStampDrives {
+            fn drives(&self) -> Vec<DriveFacts> {
+                self.inner.drives()
+            }
+            fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
+                self.inner.keeps_path(id, path)
+            }
+            fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile> {
+                self.inner.session_template(title, date, stamp)
+            }
+            fn resolve_neighbours(
+                &self,
+                query: &NeighbourDriveQuery,
+                expected_stamp: &str,
+                cancelled: &AtomicBool,
+            ) -> NeighbourDriveReply {
+                let reply = self
+                    .inner
+                    .resolve_neighbours(query, expected_stamp, cancelled);
+                self.resolved.store(true, Ordering::Release);
+                reply
+            }
+            fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+                if self.hold_after_resolve.load(Ordering::Acquire)
+                    && self.resolved.load(Ordering::Acquire)
+                {
+                    self.hold_after_resolve.store(false, Ordering::Release);
+                    self.waiter_entered.notify_waiters();
+                    let (m, cv) = &*self.waiter_gate;
+                    let mut released = lock(m);
+                    while !*released && !cancelled.load(Ordering::Acquire) {
+                        let (next, _) = cv
+                            .wait_timeout(released, Duration::from_millis(10))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        released = next;
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        return None;
+                    }
+                }
+                self.inner.neighbours_stamp(cancelled)
+            }
+            fn binding_revision(&self) -> u64 {
+                self.inner.binding_revision()
+            }
+        }
+
+        let make_script = || {
+            let mut script = Script::connected();
+            script.projects = vec![project("p1", Some("/drives/work/repo"))];
+            script.threads = vec![thread("t1", "p1", 100)];
+            script.neighbour_facts.insert(
+                "t1".to_owned(),
+                NeighbourFacts {
+                    checkpoint_files: vec![NeighbourCheckpointFile {
+                        scope_cwd: "/drives/work/repo".to_owned(),
+                        path: "src/lib.rs".to_owned(),
+                        at_ms: 100,
+                    }],
+                    ..NeighbourFacts::default()
+                },
+            );
+            script
+        };
+
+        let bench = ready_bench(make_script(), Vec::new()).await;
+        bench.drives.set_neighbours_stamp("stamp-same");
+        bench.drives.resolve_file(
+            NeighbourFileRequest {
+                base: "/drives/work/repo".to_owned(),
+                relative_path: "src/lib.rs".to_owned(),
+            },
+            resolved("n-1", "lib.rs", ResolvedNeighbourKind::Changed),
+        );
+
+        // 1. Warm hit paused in `hold_neighbours_stamp`, cancelled by `neighbours_rebound()`.
+        let first = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
+            .await
+            .expect("warm t1");
+        assert_eq!(first.nodes.len(), 1);
+        assert_eq!(bench.fake.neighbour_calls().len(), 1);
+
+        let (entered, release) = bench.drives.hold_neighbours_stamp();
+        let entered_task = tokio::spawn(async move {
+            entered.notified().await;
+        });
+        settle().await;
+
+        let c = Arc::clone(&bench.companion);
+        let hit_req = tokio::spawn(async move { neighbours(&c, input(ENVIRONMENT, "t1")).await });
+        soon(entered_task).await.expect("entered stamp");
+
+        bench.companion.neighbours_rebound();
+        assert_eq!(
+            soon(hit_req).await.expect("hit join"),
+            Err(Fault::Busy),
+            "rebound during warm-hit stamp must fail Busy immediately"
+        );
+        assert!(lock(&bench.companion.neighbours().state).cached.is_none());
+        assert_eq!(bench.fake.neighbour_calls().len(), 1);
+        release();
+
+        // 2. Warm hit paused in `hold_neighbours_stamp`, invalidated by
+        //    `bump_binding_revision()` even when the stamp string is unchanged.
+        bench.clock.advance(IDENTITY_COOLDOWN_MS);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
+            .await
+            .expect("rewarm t1");
+        assert_eq!(bench.fake.neighbour_calls().len(), 2);
+
+        let (entered, release) = bench.drives.hold_neighbours_stamp();
+        let entered_task = tokio::spawn(async move {
+            entered.notified().await;
+        });
+        settle().await;
+
+        let c = Arc::clone(&bench.companion);
+        let hit_req = tokio::spawn(async move { neighbours(&c, input(ENVIRONMENT, "t1")).await });
+        soon(entered_task).await.expect("entered stamp 2");
+
+        bench.drives.bump_binding_revision();
+        release();
+        assert_eq!(
+            soon(hit_req).await.expect("hit join 2"),
+            Err(Fault::Busy),
+            "binding_revision bump during warm-hit stamp must fail Busy"
+        );
+        assert_eq!(bench.fake.neighbour_calls().len(), 2);
+
+        // 3. `binding_revision` in `CacheKey` misses a warm cache entry even
+        //    when bumped before the call with an unchanged stamp string.
+        bench.clock.advance(IDENTITY_COOLDOWN_MS);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
+            .await
+            .expect("rewarm t1 again");
+        assert_eq!(bench.fake.neighbour_calls().len(), 3);
+        bench.drives.bump_binding_revision();
+        assert_eq!(
+            neighbours(&bench.companion, input(ENVIRONMENT, "t1")).await,
+            Err(Fault::Busy),
+            "same-stamp binding_revision bump must miss warm cache"
+        );
+        assert_eq!(bench.fake.neighbour_calls().len(), 3);
+
+        // 4. Leader + coalesced waiter cancelled by `neighbours_rebound()`
+        //    while blocked in `resolve_neighbours`.
+        bench.clock.advance(IDENTITY_COOLDOWN_MS);
+        let (entered, release) = bench.drives.hold_resolve_neighbours();
+        let entered_task = tokio::spawn(async move {
+            entered.notified().await;
+        });
+        settle().await;
+
+        let c1 = Arc::clone(&bench.companion);
+        let c2 = Arc::clone(&bench.companion);
+        let leader = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t1")).await });
+        soon(entered_task).await.expect("entered resolve");
+        let waiter = tokio::spawn(async move { neighbours(&c2, input(ENVIRONMENT, "t1")).await });
+        settle().await;
+
+        bench.companion.neighbours_rebound();
+        assert_eq!(soon(leader).await.expect("leader"), Err(Fault::Busy));
+        assert_eq!(soon(waiter).await.expect("waiter"), Err(Fault::Busy));
+        assert!(lock(&bench.companion.neighbours().state).cached.is_none());
+        release();
+
+        // 5. Leader + coalesced waiter invalidated by `bump_binding_revision()`
+        //    while blocked in `resolve_neighbours` (same stamp string).
+        bench.clock.advance(IDENTITY_COOLDOWN_MS);
+        let (entered, release) = bench.drives.hold_resolve_neighbours();
+        let entered_task = tokio::spawn(async move {
+            entered.notified().await;
+        });
+        settle().await;
+
+        let c1 = Arc::clone(&bench.companion);
+        let c2 = Arc::clone(&bench.companion);
+        let leader = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t1")).await });
+        soon(entered_task).await.expect("entered resolve 2");
+        let waiter = tokio::spawn(async move { neighbours(&c2, input(ENVIRONMENT, "t1")).await });
+        settle().await;
+
+        bench.drives.bump_binding_revision();
+        release();
+        assert_eq!(soon(leader).await.expect("leader 2"), Err(Fault::Busy));
+        assert_eq!(soon(waiter).await.expect("waiter 2"), Err(Fault::Busy));
+        assert!(lock(&bench.companion.neighbours().state).cached.is_none());
+
+        // 6. Coalesced waiter paused in its final `neighbours_stamp` after
+        //    leader succeeded is rejected when `bump_binding_revision()` fires.
+        let inner_drives = Arc::new(FixedDrives::default());
+        inner_drives.set_neighbours_stamp("stamp-waiter");
+        inner_drives.resolve_file(
+            NeighbourFileRequest {
+                base: "/drives/work/repo".to_owned(),
+                relative_path: "src/lib.rs".to_owned(),
+            },
+            resolved("n-w", "lib.rs", ResolvedNeighbourKind::Changed),
+        );
+        let waiter_entered = Arc::new(Notify::new());
+        let waiter_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let wrapped_drives = Arc::new(WaiterStampDrives {
+            inner: Arc::clone(&inner_drives),
+            resolved: AtomicBool::new(false),
+            hold_after_resolve: AtomicBool::new(false),
+            waiter_entered: Arc::clone(&waiter_entered),
+            waiter_gate: Arc::clone(&waiter_gate),
+        });
+        let fake = FakeCompanionServer::new(make_script());
+        let switch = FakeSwitch::new(true);
+        let clock = FakeClock::at(100_000);
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(fake.clone())),
+            switch: Arc::new(switch),
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::new(clock),
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&wrapped_drives) as Arc<dyn Drives>,
+        });
+        companion.probe().await.expect("probe");
+        companion.listing(|l| {
+            l.replace(
+                Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1", Some("/drives/work/repo"))],
+                    threads: vec![thread("t1", "p1", 100)],
+                    ..Snapshot::default()
+                },
+                100_000,
+            );
+            l.set_live(true, 100_000);
+        });
+
+        let hold_nf = fake.hold("neighbour_facts");
+        let c1 = Arc::clone(&companion);
+        let c2 = Arc::clone(&companion);
+        let leader = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t1")).await });
+        soon(fake.called("neighbour_facts", 1)).await;
+        let waiter = tokio::spawn(async move { neighbours(&c2, input(ENVIRONMENT, "t1")).await });
+        settle().await;
+
+        let waiter_entered_task = tokio::spawn(async move {
+            waiter_entered.notified().await;
+        });
+        settle().await;
+        wrapped_drives
+            .hold_after_resolve
+            .store(true, Ordering::Release);
+        hold_nf.release();
+
+        let leader_vm = soon(leader).await.expect("leader join").expect("leader ok");
+        assert_eq!(leader_vm.nodes.len(), 1);
+        soon(waiter_entered_task)
+            .await
+            .expect("waiter entered final stamp");
+
+        inner_drives.bump_binding_revision();
+        {
+            let (m, cv) = &*waiter_gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            soon(waiter).await.expect("waiter join"),
+            Err(Fault::Busy),
+            "binding_revision bump during waiter's final stamp must reject stale VM"
+        );
+    }
+
+    /// S2: busy callers for a different thread (or within cooldown) return
+    /// `Fault::Busy` without spawning blocking `neighbours_stamp` work, and
+    /// deadline timeout cooperatively cancels a slow `neighbours_stamp` worker.
+    #[tokio::test]
+    async fn s2_busy_different_thread_skips_stamp_and_timeout_cancels_stamp_worker() {
+        use std::sync::atomic::AtomicUsize;
+
+        use keeper_testkit::companion::FixedDrives;
+
+        struct CountingStampDrives {
+            inner: Arc<FixedDrives>,
+            stamp_calls: Arc<AtomicUsize>,
+            slow_stamp: AtomicBool,
+            slow_entered: watch::Sender<bool>,
+            slow_exited: watch::Sender<bool>,
+            slow_saw_cancelled: Arc<AtomicBool>,
+        }
+
+        impl Drives for CountingStampDrives {
+            fn drives(&self) -> Vec<DriveFacts> {
+                self.inner.drives()
+            }
+            fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
+                self.inner.keeps_path(id, path)
+            }
+            fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile> {
+                self.inner.session_template(title, date, stamp)
+            }
+            fn resolve_neighbours(
+                &self,
+                query: &NeighbourDriveQuery,
+                expected_stamp: &str,
+                cancelled: &AtomicBool,
+            ) -> NeighbourDriveReply {
+                self.inner
+                    .resolve_neighbours(query, expected_stamp, cancelled)
+            }
+            fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+                self.stamp_calls.fetch_add(1, Ordering::SeqCst);
+                if self.slow_stamp.load(Ordering::Acquire) {
+                    self.slow_entered.send_replace(true);
+                    let started = std::time::Instant::now();
+                    while !cancelled.load(Ordering::Acquire)
+                        && started.elapsed() < Duration::from_secs(5)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        self.slow_saw_cancelled.store(true, Ordering::SeqCst);
+                    }
+                    self.slow_exited.send_replace(true);
+                    return None;
+                }
+                self.inner.neighbours_stamp(cancelled)
+            }
+            fn binding_revision(&self) -> u64 {
+                self.inner.binding_revision()
+            }
+        }
+
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (exited_tx, mut exited_rx) = watch::channel(false);
+        let stamp_calls = Arc::new(AtomicUsize::new(0));
+        let slow_saw_cancelled = Arc::new(AtomicBool::new(false));
+        let drives = Arc::new(CountingStampDrives {
+            inner: Arc::new(FixedDrives::default()),
+            stamp_calls: Arc::clone(&stamp_calls),
+            slow_stamp: AtomicBool::new(false),
+            slow_entered: entered_tx,
+            slow_exited: exited_tx,
+            slow_saw_cancelled: Arc::clone(&slow_saw_cancelled),
+        });
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t1", "p1", 100), thread("t2", "p1", 100)];
+        script
+            .neighbour_facts
+            .insert("t1".to_owned(), NeighbourFacts::default());
+        script
+            .neighbour_facts
+            .insert("t2".to_owned(), NeighbourFacts::default());
+
+        let fake = FakeCompanionServer::new(script);
+        let switch = FakeSwitch::new(true);
+        let clock = FakeClock::at(100_000);
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(fake.clone())),
+            switch: Arc::new(switch),
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::new(clock.clone()),
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn Drives>,
+        });
+        companion.probe().await.expect("probe");
+        companion.listing(|l| {
+            l.replace(
+                Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1", Some("/drives/work/repo"))],
+                    threads: vec![thread("t1", "p1", 100), thread("t2", "p1", 100)],
+                    ..Snapshot::default()
+                },
+                100_000,
+            );
+            l.set_live(true, 100_000);
+        });
+
+        // 1. Different thread while `t1` is in flight returns Busy without
+        //    spawning `neighbours_stamp`.
+        let hold_nf = fake.hold("neighbour_facts");
+        let c1 = Arc::clone(&companion);
+        let req1 = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t1")).await });
+        soon(fake.called("neighbour_facts", 1)).await;
+        assert_eq!(stamp_calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            neighbours(&companion, input(ENVIRONMENT, "t2")).await,
+            Err(Fault::Busy)
+        );
+        assert_eq!(
+            stamp_calls.load(Ordering::SeqCst),
+            1,
+            "busy caller for different in-flight thread must skip neighbours_stamp"
+        );
+        hold_nf.release();
+        soon(req1).await.expect("req1 join").expect("req1 ok");
+
+        // 2. Cold thread within global cooldown returns Busy without spawning stamp.
+        assert_eq!(
+            neighbours(&companion, input(ENVIRONMENT, "t2")).await,
+            Err(Fault::Busy)
+        );
+        assert_eq!(
+            stamp_calls.load(Ordering::SeqCst),
+            1,
+            "cooldown-blocked cold thread must skip neighbours_stamp"
+        );
+
+        // 3. Slow `neighbours_stamp` worker observes cancellation on deadline timeout.
+        clock.advance(GLOBAL_COOLDOWN_MS);
+        drives.slow_stamp.store(true, Ordering::Release);
+        let c2 = Arc::clone(&companion);
+        let slow_req = tokio::spawn(async move { neighbours(&c2, input(ENVIRONMENT, "t2")).await });
+        soon(entered_rx.wait_for(|&v| v))
+            .await
+            .expect("entered slow stamp");
+
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE + Duration::from_millis(50)).await;
+        assert_eq!(
+            slow_req.await.expect("slow join"),
+            Err(Fault::Unavailable(CompanionReason::Disk))
+        );
+        tokio::time::resume();
+        soon(exited_rx.wait_for(|&v| v))
+            .await
+            .expect("slow stamp exited");
+        assert!(
+            slow_saw_cancelled.load(Ordering::SeqCst),
+            "blocking neighbours_stamp worker must observe cancellation"
+        );
+    }
+
+    /// S2: recent start records expire after 30 s even when completely idle
+    /// (with no subsequent `neighbours()` calls), coalesced under one timer.
+    #[tokio::test]
+    async fn s2_idle_start_records_expire_without_activity() {
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t1", "p1", 100), thread("t2", "p1", 100)];
+        script
+            .neighbour_facts
+            .insert("t1".to_owned(), NeighbourFacts::default());
+        script
+            .neighbour_facts
+            .insert("t2".to_owned(), NeighbourFacts::default());
+
+        let bench = ready_bench(script, Vec::new()).await;
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
+            .await
+            .expect("t1");
+        settle().await;
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert_eq!(state.starts.len(), 1);
+            assert!(state.prune_scheduled);
+        }
+
+        // Record a second start 10 s later while the first timer is active.
+        bench.clock.advance(10_000);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t2"))
+            .await
+            .expect("t2");
+        settle().await;
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert_eq!(state.starts.len(), 2);
+            assert!(state.prune_scheduled);
+        }
+
+        // Pause Tokio time after blocking stamp/resolve work finishes, then
+        // advance past t1's 30 s window with NO further calls: t1 expires, t2 stays.
+        tokio::time::pause();
+        bench.clock.advance(20_100);
+        tokio::time::advance(Duration::from_millis(IDENTITY_COOLDOWN_MS + 200)).await;
+        settle().await;
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert_eq!(state.starts.len(), 1);
+            assert_eq!(state.starts[0].thread_id, "t2");
+            assert!(state.prune_scheduled);
+        }
+
+        // Advance past t2's 30 s window with NO further calls: all starts expire.
+        bench.clock.advance(10_100);
+        tokio::time::advance(Duration::from_millis(10_200)).await;
+        settle().await;
+        tokio::time::resume();
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert!(
+                state.starts.is_empty(),
+                "start records must expire while idle"
+            );
+            assert!(!state.prune_scheduled);
+        }
+    }
+
+    /// B3: an authoritative provider credential refusal (`Revoked` or
+    /// `NotConnected`) on thread B immediately invalidates and fences warm
+    /// cached thread A while the follower stays live and no status check runs;
+    /// stray `WatchEvent::Live` does not reopen the fence, fresh grant checks
+    /// do, and an old error for `gen_before` never fences a newer connection.
+    #[tokio::test]
+    async fn b3_provider_credential_refusal_fences_warm_cache_and_spares_newer_generation() {
+        let make_script = || {
+            let mut script = Script::connected();
+            script.projects = vec![project("p1", Some("/drives/work/repo"))];
+            script.threads = vec![thread("thread-a", "p1", 100), thread("thread-b", "p1", 100)];
+            script.neighbour_facts.insert(
+                "thread-a".to_owned(),
+                NeighbourFacts {
+                    pulls: vec![NeighbourPull {
+                        host: Some("github.com".to_owned()),
+                        repository: "tgorka/keeper".to_owned(),
+                        number: 101,
+                        url: "https://github.com/tgorka/keeper/pull/101".to_owned(),
+                        at_ms: 100,
+                    }],
+                    ..NeighbourFacts::default()
+                },
+            );
+            script
+                .neighbour_facts
+                .insert("thread-b".to_owned(), NeighbourFacts::default());
+            script
+        };
+
+        for (error, expected_reason) in [
+            (CompanionError::Revoked, CompanionReason::Revoked),
+            (CompanionError::NotConnected, CompanionReason::NotConnected),
+        ] {
+            let bench = Bench::redacting(make_script(), Arc::new(Planted(Vec::new())));
+            bench.clock.set(100_000);
+            let running = bench.companion.start();
+            soon(async {
+                while !bench.companion.listing(|l| l.live()) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await;
+            bench.companion.probe().await.expect("probe");
+
+            // Cache thread A at t = 0.
+            let vm_a = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+                .await
+                .expect("warm thread A");
+            assert_eq!(vm_a.pulls.len(), 1);
+            assert_eq!(bench.fake.neighbour_calls().len(), 1);
+
+            // Advance past global cooldown (t = 6 s) while follower stays live
+            // and NO status check runs; thread B fails with credential refusal.
+            bench.clock.advance(6_000);
+            bench.fake.fail_next("neighbour_facts", error);
+            assert_eq!(
+                neighbours(&bench.companion, input(ENVIRONMENT, "thread-b")).await,
+                Err(Fault::Unavailable(expected_reason))
+            );
+            assert_eq!(bench.fake.neighbour_calls().len(), 2);
+            assert!(
+                bench.companion.listing(|l| l.live()),
+                "follower remained live with no intervening status check"
+            );
+
+            // Immediately request thread A: must fail with the refusal and NOT
+            // serve cached thread A.
+            assert_eq!(
+                neighbours(&bench.companion, input(ENVIRONMENT, "thread-a")).await,
+                Err(Fault::Unavailable(expected_reason))
+            );
+            assert_eq!(
+                bench.fake.neighbour_calls().len(),
+                2,
+                "fenced thread A must make zero server calls"
+            );
+            assert!(lock(&bench.companion.neighbours().state).cached.is_none());
+
+            // A stray WatchEvent::Live must NOT reopen an authoritative credential fence.
+            bench.fake.event(WatchEvent::Live { sequence: 1 });
+            settle().await;
+            assert_eq!(
+                neighbours(&bench.companion, input(ENVIRONMENT, "thread-a")).await,
+                Err(Fault::Unavailable(expected_reason))
+            );
+
+            // Fresh grant evidence via status (`GrantState::Valid`) reopens admission.
+            let _ = status::status(&bench.companion).await;
+            let reopened = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+                .await
+                .expect("reopened after fresh grant verification");
+            assert_eq!(reopened.pulls.len(), 1);
+
+            bench.companion.stop(running).await;
+        }
+
+        // An old error from `gen_before` must NOT fence a newer connection generation.
+        let bench = ready_bench(make_script(), Vec::new()).await;
+        let gen_0 = bench.companion.connection_generation();
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+            .await
+            .expect("warm A on gen 0");
+        bench.clock.advance(6_000);
+
+        let hold_nf = bench.fake.hold("neighbour_facts");
+        let c = Arc::clone(&bench.companion);
+        let old_b =
+            tokio::spawn(async move { neighbours(&c, input(ENVIRONMENT, "thread-b")).await });
+        soon(bench.fake.called("neighbour_facts", 2)).await;
+
+        // Reconnect bumps to `gen_1` before old B finishes.
+        connect::connect(&bench.companion).await.expect("reconnect");
+        let gen_1 = bench.companion.connection_generation();
+        assert!(gen_1 > gen_0);
+        hold_nf.release();
+
+        assert_eq!(
+            soon(old_b).await.expect("old b join"),
+            Err(Fault::Unavailable(CompanionReason::NotConnected))
+        );
+        assert_eq!(bench.companion.neighbours().fenced_reason(), None);
+
+        // Warm A under `gen_1`, then verify a late fence for `gen_0` is ignored.
+        let vm_gen1 = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+            .await
+            .expect("warm A on gen 1");
+        assert_eq!(vm_gen1.pulls.len(), 1);
+        let calls_after_gen1 = bench.fake.neighbour_calls().len();
+        assert!(
+            !bench.companion.neighbours().fence_and_clear_for_generation(
+                &bench.companion,
+                gen_0,
+                CompanionReason::Revoked
+            )
+        );
+        assert_eq!(bench.companion.neighbours().fenced_reason(), None);
+        assert_eq!(
+            neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+                .await
+                .expect("gen 1 cache hit preserved"),
+            vm_gen1
+        );
+        assert_eq!(bench.fake.neighbour_calls().len(), calls_after_gen1);
+    }
+
+    /// B4: three-response sequence proving monotonic `archive_floor` per
+    /// listing epoch independent of `behind`:
+    /// held seq 10 archive (with X + unique project P10) -> `RowGone(X, 11)`
+    /// -> seq 11 refresh omitting X (retiring X's fence) -> `RowGone(Y, 12)`
+    /// failing refresh (`behind = true`) -> delayed seq 10 arrives in same
+    /// epoch -> discarded (`ArchiveSet::Stale`), `behind` stays `true`, X is
+    /// not resurrected, P10 is not added, `neighbours(X)` is refused -> fresh
+    /// seq 12 omitting X and Y -> `ArchiveSet::Kept`, `behind` clears, X stays
+    /// absent.
+    #[tokio::test]
+    async fn b4_archive_floor_blocks_delayed_older_archive_after_failed_refresh() {
+        use std::collections::VecDeque;
+
+        use keeper_ports::companion::{
+            Archived, BoxFuture, BoxStream, CompanionServer, Cursor, Grant, Organize, Page,
+            ServerFacts, ThreadWatchEvent, Transcript, WindowCode, WindowPlace, WindowSession,
+            WindowTarget, WorkflowsWatchEvent,
+        };
+        use keeper_testkit::companion::FixedDrives;
+        use tokio::sync::{mpsc, oneshot};
+
+        struct ScriptedArchiveServer {
+            inner: FakeCompanionServer,
+            call_tx: mpsc::UnboundedSender<usize>,
+            call_count: AtomicU64,
+            replies: Mutex<VecDeque<oneshot::Receiver<Result<Archived, CompanionError>>>>,
+        }
+
+        impl CompanionServer for ScriptedArchiveServer {
+            fn probe(&self) -> BoxFuture<'_, Result<ServerFacts, CompanionError>> {
+                self.inner.probe()
+            }
+            fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, CompanionError>> {
+                self.inner.snapshot()
+            }
+            fn watch(&self, sequence: u64) -> BoxStream<'static, WatchEvent> {
+                self.inner.watch(sequence)
+            }
+            fn archived(&self) -> BoxFuture<'_, Result<Archived, CompanionError>> {
+                let n = usize::try_from(self.call_count.fetch_add(1, Ordering::SeqCst) + 1)
+                    .unwrap_or(usize::MAX);
+                let _ = self.call_tx.send(n);
+                let rx = lock(&self.replies).pop_front();
+                match rx {
+                    Some(rx) => {
+                        Box::pin(
+                            async move { rx.await.unwrap_or(Err(CompanionError::Unreachable)) },
+                        )
+                    }
+                    None => self.inner.archived(),
+                }
+            }
+            fn older_settled(
+                &self,
+                cursor: Option<Cursor>,
+                limit: u32,
+            ) -> BoxFuture<'_, Result<Page, CompanionError>> {
+                self.inner.older_settled(cursor, limit)
+            }
+            fn transcript(
+                &self,
+                thread_id: &str,
+                cursor: Option<Cursor>,
+            ) -> BoxFuture<'_, Result<Transcript, CompanionError>> {
+                self.inner.transcript(thread_id, cursor)
+            }
+            fn organize(
+                &self,
+                thread_id: &str,
+                change: Organize,
+            ) -> BoxFuture<'_, Result<(), CompanionError>> {
+                self.inner.organize(thread_id, change)
+            }
+            fn watch_thread(&self, thread_id: &str) -> BoxStream<'static, ThreadWatchEvent> {
+                self.inner.watch_thread(thread_id)
+            }
+            fn send_message(
+                &self,
+                thread_id: &str,
+                command_id: &str,
+                message_id: &str,
+                text: &str,
+            ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+                self.inner
+                    .send_message(thread_id, command_id, message_id, text)
+            }
+            fn stop_thread(
+                &self,
+                thread_id: &str,
+                command_id: &str,
+            ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+                self.inner.stop_thread(thread_id, command_id)
+            }
+            fn watch_workflows(&self) -> BoxStream<'static, WorkflowsWatchEvent> {
+                self.inner.watch_workflows()
+            }
+            fn answer_workflow_question(
+                &self,
+                run_id: &str,
+                name: &str,
+                choice: &str,
+                reason: Option<&str>,
+            ) -> BoxFuture<'_, Result<(), CompanionError>> {
+                self.inner
+                    .answer_workflow_question(run_id, name, choice, reason)
+            }
+            fn cancel_workflow_run(
+                &self,
+                run_id: &str,
+                reason: Option<&str>,
+            ) -> BoxFuture<'_, Result<(), CompanionError>> {
+                self.inner.cancel_workflow_run(run_id, reason)
+            }
+            fn start_workflow(
+                &self,
+                workflow: &str,
+                idempotency_key: &str,
+                input_json: &str,
+            ) -> BoxFuture<'_, Result<String, CompanionError>> {
+                self.inner
+                    .start_workflow(workflow, idempotency_key, input_json)
+            }
+            fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {
+                self.inner.issue()
+            }
+            fn check(&self) -> BoxFuture<'_, Result<GrantState, CompanionError>> {
+                self.inner.check()
+            }
+            fn revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+                self.inner.revoke()
+            }
+            fn window_place(
+                &self,
+                target: WindowTarget,
+            ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>> {
+                self.inner.window_place(target)
+            }
+            fn window_session(&self) -> BoxFuture<'_, Result<WindowSession, CompanionError>> {
+                self.inner.window_session()
+            }
+            fn window_code(&self) -> BoxFuture<'_, Result<WindowCode, CompanionError>> {
+                self.inner.window_code()
+            }
+            fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+                self.inner.window_revoke()
+            }
+            fn neighbour_facts(
+                &self,
+                expected_environment_id: &str,
+                thread_id: &str,
+                expected_project_id: &str,
+                deadline: Duration,
+                still_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
+            ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
+                self.inner.neighbour_facts(
+                    expected_environment_id,
+                    thread_id,
+                    expected_project_id,
+                    deadline,
+                    still_eligible,
+                )
+            }
+        }
+
+        let row_x = ThreadRecord {
+            archived_at_ms: Some(10),
+            ..thread("x", "p10", 10)
+        };
+        let p10 = project("p10", Some("/drives/work/p10"));
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("y", "p1", 100)];
+        script.neighbour_facts.insert(
+            "x".to_owned(),
+            NeighbourFacts {
+                pulls: vec![NeighbourPull {
+                    host: Some("github.com".to_owned()),
+                    repository: "tgorka/keeper".to_owned(),
+                    number: 10,
+                    url: "https://github.com/tgorka/keeper/pull/10".to_owned(),
+                    at_ms: 10,
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+
+        let fake = FakeCompanionServer::new(script);
+        let (call_tx, mut call_rx) = mpsc::unbounded_channel();
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, rx3) = oneshot::channel();
+        let (tx4, rx4) = oneshot::channel();
+        let server = Arc::new(ScriptedArchiveServer {
+            inner: fake.clone(),
+            call_tx,
+            call_count: AtomicU64::new(0),
+            replies: Mutex::new(VecDeque::from([rx1, rx2, rx3, rx4])),
+        });
+        let companion = Companion::new(Lent {
+            server: Some(server as Arc<dyn CompanionServer>),
+            switch: Arc::new(FakeSwitch::new(true)),
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::new(FakeClock::at(100_000)),
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::new(FixedDrives::default()),
+        });
+
+        let running = companion.start();
+        soon(async {
+            while !companion.listing(|l| l.live()) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        companion.probe().await.expect("probe");
+        let epoch = companion.index().epoch();
+        assert!(companion.listing(|l| l.project("p10").is_none()));
+
+        // 1. Hold first-page archive RPC #1 (will reply at seq 10 with X + P10).
+        let c = Arc::clone(&companion);
+        let delayed_page = tokio::spawn(async move {
+            index::threads(
+                &c,
+                ThreadsInput {
+                    shelf: Shelf::Archived,
+                    cursor: None,
+                    limit: Some(50),
+                    machines: None,
+                },
+            )
+            .await
+        });
+        assert_eq!(soon(call_rx.recv()).await, Some(1));
+
+        // 2. Apply RowGone(X, 11) and deliver refresh #2 at seq 11 omitting X
+        //    (retiring X's fence while advancing archive_floor to 11).
+        fake.event(WatchEvent::Changed {
+            sequence: 11,
+            change: Change::RowGone("x".to_owned()),
+        });
+        assert_eq!(soon(call_rx.recv()).await, Some(2));
+        tx2.send(Ok(Archived {
+            sequence: 11,
+            projects: Vec::new(),
+            threads: Vec::new(),
+        }))
+        .expect("send seq 11");
+        soon(async {
+            while companion.index().archive_read() != (true, false) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert!(companion.index().archived("x").is_none());
+
+        // 3. Apply RowGone(Y, 12) whose refresh #3 fails -> marks archive behind
+        //    and advances archive_floor to 12.
+        fake.event(WatchEvent::Changed {
+            sequence: 12,
+            change: Change::RowGone("y".to_owned()),
+        });
+        assert_eq!(soon(call_rx.recv()).await, Some(3));
+        tx3.send(Err(CompanionError::Unreachable))
+            .expect("send failed refresh");
+        soon(async {
+            while companion.index().archive_read() != (true, true) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+
+        // 4. Now deliver delayed seq 10 response (containing X + unique project P10)
+        //    in the SAME epoch -> must be discarded as Stale!
+        assert_eq!(companion.index().epoch(), epoch);
+        tx1.send(Ok(Archived {
+            sequence: 10,
+            projects: vec![p10],
+            threads: vec![row_x.clone()],
+        }))
+        .expect("send delayed seq 10");
+        assert_eq!(
+            soon(delayed_page).await.expect("delayed page join"),
+            Err(Fault::Unavailable(CompanionReason::NotRunning))
+        );
+        assert_eq!(
+            companion.index().archive_read(),
+            (true, true),
+            "behind must stay true after discarding stale seq 10 archive"
+        );
+        assert!(
+            companion.index().archived("x").is_none(),
+            "X must not be resurrected by delayed seq 10 archive"
+        );
+        assert!(
+            companion.listing(|l| l.project("p10").is_none()),
+            "unique project P10 from discarded archive must not enter listing"
+        );
+        assert_eq!(
+            neighbours(&companion, input(ENVIRONMENT, "x")).await,
+            Err(Fault::UnknownThread)
+        );
+        assert!(fake.neighbour_calls().is_empty());
+        assert_eq!(
+            companion
+                .index()
+                .set_archive_checked(epoch, 10, vec![row_x]),
+            index::ArchiveSet::Stale
+        );
+
+        // 5. Deliver fresh seq 12 omitting X and Y -> ArchiveSet::Kept, behind
+        //    clears, and X stays absent.
+        let c = Arc::clone(&companion);
+        let fresh_page = tokio::spawn(async move {
+            index::threads(
+                &c,
+                ThreadsInput {
+                    shelf: Shelf::Archived,
+                    cursor: None,
+                    limit: Some(50),
+                    machines: None,
+                },
+            )
+            .await
+        });
+        assert_eq!(soon(call_rx.recv()).await, Some(4));
+        tx4.send(Ok(Archived {
+            sequence: 12,
+            projects: Vec::new(),
+            threads: Vec::new(),
+        }))
+        .expect("send fresh seq 12");
+        let page = soon(fresh_page)
+            .await
+            .expect("fresh page join")
+            .expect("fresh archive page");
+        assert!(page.rows.is_empty());
+        assert_eq!(companion.index().archive_read(), (true, false));
+        assert!(companion.index().archived("x").is_none());
+        assert!(companion.index().archived("y").is_none());
+        assert!(companion.listing(|l| l.project("p10").is_none()));
+        assert_eq!(
+            neighbours(&companion, input(ENVIRONMENT, "x")).await,
+            Err(Fault::UnknownThread)
+        );
+        assert_eq!(
+            companion.index().set_archive_checked(epoch, 12, Vec::new()),
+            index::ArchiveSet::Kept
+        );
+
+        companion.stop(running).await;
+    }
+
+    /// B5: `valid_base` rejects non-canonical dot, empty, and trailing-slash
+    /// segments (`/drives/work/./repo`, `/drives/work//repo`, `/drives/work/repo/`)
+    /// for both explicit worktrees (`partial = true` + 0 files, keeping PRs
+    /// and notes) and project `workspace_root` (0 files).
+    #[tokio::test]
+    async fn b5_rejects_non_canonical_dot_empty_and_trailing_slash_bases() {
+        assert!(valid_base("/drives/work/repo"));
+        assert!(valid_base("/drives/work/.worktrees/wt-1"));
+        assert!(valid_base("/"));
+        for bad in [
+            "/drives/work/./repo",
+            "/drives/work//repo",
+            "/drives/work/repo/",
+            "/drives/work/../repo",
+            "/drives/work/repo/.",
+            "//drives/work/repo",
+            "/.",
+            "/..",
+        ] {
+            assert!(!valid_base(bad), "expected valid_base({bad:?}) == false");
+        }
+
+        let cases = [
+            ("dot", "/drives/work/./repo"),
+            ("empty", "/drives/work//repo"),
+            ("trail", "/drives/work/repo/"),
+        ];
+        let mut script = Script::connected();
+        script.projects = vec![project("p-clean", Some("/drives/work/main-repo"))];
+        for (tag, bad) in cases {
+            let pid = format!("p-ws-{tag}");
+            script.projects.push(project(&pid, Some(bad)));
+            let tid_wt = format!("t-wt-{tag}");
+            let tid_ws = format!("t-ws-{tag}");
+            script.threads.push(thread(&tid_wt, "p-clean", 100));
+            script.threads.push(thread(&tid_ws, &pid, 100));
+            script.neighbour_facts.insert(
+                tid_wt,
+                NeighbourFacts {
+                    worktree: WorktreeBase::Explicit(bad.to_owned()),
+                    checkpoint_files: vec![
+                        NeighbourCheckpointFile {
+                            scope_cwd: bad.to_owned(),
+                            path: "src/lib.rs".to_owned(),
+                            at_ms: 100,
+                        },
+                        NeighbourCheckpointFile {
+                            scope_cwd: "/drives/work/main-repo".to_owned(),
+                            path: "src/lib.rs".to_owned(),
+                            at_ms: 99,
+                        },
+                    ],
+                    pulls: vec![NeighbourPull {
+                        host: Some("github.com".to_owned()),
+                        repository: "tgorka/keeper".to_owned(),
+                        number: 77,
+                        url: "https://github.com/tgorka/keeper/pull/77".to_owned(),
+                        at_ms: 100,
+                    }],
+                    note_tokens: vec![NeighbourNoteToken {
+                        token: "keeper://d/work/node/n1".to_owned(),
+                        at_ms: 100,
+                    }],
+                    partial: false,
+                },
+            );
+            script.neighbour_facts.insert(
+                tid_ws,
+                NeighbourFacts {
+                    worktree: WorktreeBase::Absent,
+                    checkpoint_files: vec![NeighbourCheckpointFile {
+                        scope_cwd: bad.to_owned(),
+                        path: "src/lib.rs".to_owned(),
+                        at_ms: 100,
+                    }],
+                    ..NeighbourFacts::default()
+                },
+            );
+        }
+
+        let bench = ready_bench(script, Vec::new()).await;
+        bench.drives.resolve_file(
+            NeighbourFileRequest {
+                base: "/drives/work/main-repo".to_owned(),
+                relative_path: "src/lib.rs".to_owned(),
+            },
+            resolved("f-main", "lib.rs", ResolvedNeighbourKind::Changed),
+        );
+        bench.drives.resolve_note(
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n1".to_owned(),
+                },
+            },
+            resolved("n1", "Design Note", ResolvedNeighbourKind::Note),
+        );
+        for (_, bad) in cases {
+            bench.drives.resolve_file(
+                NeighbourFileRequest {
+                    base: bad.to_owned(),
+                    relative_path: "src/lib.rs".to_owned(),
+                },
+                resolved("f-bad", "lib.rs", ResolvedNeighbourKind::Changed),
+            );
+        }
+
+        for (tag, bad) in cases {
+            let wt_facts = NeighbourFacts {
+                worktree: WorktreeBase::Explicit(bad.to_owned()),
+                checkpoint_files: vec![NeighbourCheckpointFile {
+                    scope_cwd: bad.to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    at_ms: 100,
+                }],
+                ..NeighbourFacts::default()
+            };
+            let (q_wt, _, partial_wt) =
+                evaluate_facts(&bench.companion, &wt_facts, Some("/drives/work/main-repo"));
+            assert!(q_wt.files.is_empty(), "explicit {bad}: must emit 0 files");
+            assert!(partial_wt, "explicit {bad}: must set partial = true");
+
+            let ws_facts = NeighbourFacts {
+                worktree: WorktreeBase::Absent,
+                checkpoint_files: vec![NeighbourCheckpointFile {
+                    scope_cwd: bad.to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    at_ms: 100,
+                }],
+                ..NeighbourFacts::default()
+            };
+            let (q_ws, _, _) = evaluate_facts(&bench.companion, &ws_facts, Some(bad));
+            assert!(
+                q_ws.files.is_empty(),
+                "workspace_root {bad}: must emit 0 files"
+            );
+
+            bench.clock.advance(GLOBAL_COOLDOWN_MS);
+            let vm_wt = neighbours(&bench.companion, input(ENVIRONMENT, &format!("t-wt-{tag}")))
+                .await
+                .expect("explicit bad base");
+            assert!(vm_wt.partial, "explicit {bad}: vm.partial must be true");
+            assert!(
+                !vm_wt
+                    .nodes
+                    .iter()
+                    .any(|n| n.kind == NeighbourNodeKind::Changed),
+                "explicit {bad}: must suppress all files"
+            );
+            assert_eq!(vm_wt.nodes.len(), 1);
+            assert_eq!(vm_wt.nodes[0].node_id, "n1");
+            assert_eq!(vm_wt.pulls.len(), 1);
+
+            bench.clock.advance(GLOBAL_COOLDOWN_MS);
+            let vm_ws = neighbours(&bench.companion, input(ENVIRONMENT, &format!("t-ws-{tag}")))
+                .await
+                .expect("workspace_root bad base");
+            assert!(
+                vm_ws.nodes.is_empty(),
+                "workspace_root {bad}: must suppress all files"
             );
         }
     }

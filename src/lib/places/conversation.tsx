@@ -175,7 +175,7 @@ export function neighboursOf(
     enriched?.pulls.filter((p) => canonicalGitHubPullUrl(p.repository, p.number) !== null) ?? [];
 
   // Preserve the exact pre-enrichment order when no enriched facts are present, while keeping
-  // multi-server identities distinct and order-independent (M1).
+  // multi-server identities distinct and order-independent.
   if (enriched == null || (validEnrichedNodes.length === 0 && validEnrichedPulls.length === 0)) {
     const entries: UnresolvedEntry[] = [];
     const seenKeys = new Set<string>();
@@ -266,15 +266,47 @@ export function neighboursOf(
   const fallbackSessions: UnresolvedEntry[] = [];
   const seenFallbacks = new Set<string>();
 
+  // Count distinct known servers per `(domain, nodeId)` across all sources so an unknown-server
+  // entry only merges when at most one known server exists for that target (order-independent).
+  const knownServersByDomainNode = new Map<string, Set<string>>();
+  const recordKnownServer = (domain: string, nodeId: string, server: string | undefined) => {
+    if (server === undefined) return;
+    const key = `${domain}\0${nodeId}`;
+    let servers = knownServersByDomainNode.get(key);
+    if (servers === undefined) {
+      servers = new Set();
+      knownServersByDomainNode.set(key, servers);
+    }
+    servers.add(server);
+  };
+  if (saved?.kind === "node") {
+    recordKnownServer(saved.domain, saved.nodeId, normServer(saved.server));
+  }
+  for (const one of validEnrichedNodes) {
+    recordKnownServer(one.domain, one.nodeId, normServer(one.server));
+  }
+  for (const person of session?.people ?? []) {
+    if (person.state !== "here" || person.link === null) continue;
+    const parsed = parseNodeTarget(person.link);
+    if (parsed !== null) {
+      recordKnownServer(parsed.domain, parsed.nodeId, normServer(person.session.server));
+    }
+  }
+  for (const one of session?.sessions ?? []) {
+    const parsed = parseNodeTarget(one.stone);
+    if (parsed !== null) {
+      recordKnownServer(parsed.domain, parsed.nodeId, normServer(one.server));
+    }
+  }
+
   const registerNode = (candidate: Omit<ResolvedNode, "also">) => {
     const key = `${candidate.domain}\0${candidate.nodeId}`;
     const group = byDomainNode.get(key);
-    const existing = group?.find(
-      (one) =>
-        one.server === undefined ||
-        candidate.server === undefined ||
-        one.server === candidate.server,
-    );
+    const allowUnknownMerge = (knownServersByDomainNode.get(key)?.size ?? 0) <= 1;
+    const existing = group?.find((one) => {
+      if (one.server === candidate.server) return true;
+      return allowUnknownMerge && (one.server === undefined || candidate.server === undefined);
+    });
     if (existing !== undefined) {
       if (existing.server === undefined && candidate.server !== undefined) {
         existing.server = candidate.server;

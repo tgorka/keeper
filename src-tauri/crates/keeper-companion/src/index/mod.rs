@@ -59,6 +59,19 @@ struct Archive {
     behind: bool,
 }
 
+/// Outcome of attempting to store an archive response in [`Slot`] (B4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveSet {
+    /// Stored as the current archive (at or after this epoch's `archive_floor`).
+    Kept,
+    /// Discarded because the listing epoch advanced since the RPC began.
+    EpochChanged,
+    /// Discarded because `sequence` is older than this epoch's monotonic
+    /// `archive_floor` (or a non-behind cached archive at a higher sequence);
+    /// cached rows, project metadata, and `behind` remain untouched.
+    Stale,
+}
+
 /// What was read of the server beside the listing, for a page that asked.
 #[derive(Default)]
 struct Cached {
@@ -66,6 +79,10 @@ struct Cached {
     /// kept beside it.
     epoch: u64,
     archive: Option<Archive>,
+    /// Highest archive or removal sequence observed in this listing epoch,
+    /// independent of [`Archive::behind`] (B4). Reset to `0` only in
+    /// [`Cached::renew`] when `epoch` increments.
+    archive_floor: u64,
     /// The settled conversations older than the snapshot's, as far as read.
     older: Vec<ThreadRecord>,
     more: More,
@@ -180,42 +197,55 @@ impl Slot {
     }
 
     /// Whether the archive was read, and whether it may have changed since.
-    fn archive_read(&self) -> (bool, bool) {
+    pub(crate) fn archive_read(&self) -> (bool, bool) {
         let cached = self.cached();
         let archive = cached.archive.as_ref();
         (archive.is_some(), archive.is_some_and(|had| had.behind))
     }
 
-    /// Keep the archive as read at `sequence`, unless a later one is kept;
-    /// `false` when it was asked for before the list there is now.
-    pub(crate) fn set_archive(
+    /// Keep the archive as read at `sequence`, discarding responses from an
+    /// earlier epoch or below this epoch's monotonic `archive_floor` without
+    /// clearing `behind` (B4).
+    pub(crate) fn set_archive_checked(
         &self,
         epoch: u64,
         sequence: u64,
         mut rows: Vec<ThreadRecord>,
-    ) -> bool {
+    ) -> ArchiveSet {
         let mut cached = self.cached();
         if cached.epoch != epoch {
-            return false;
+            return ArchiveSet::EpochChanged;
+        }
+        if sequence < cached.archive_floor {
+            return ArchiveSet::Stale;
         }
         let later = |had: &Archive| !had.behind && had.sequence > sequence;
-        if !cached.archive.as_ref().is_some_and(later) {
-            rows.retain(|row| {
-                cached
-                    .archive_fenced
-                    .get(&row.id)
-                    .is_none_or(|&fenced_seq| fenced_seq <= sequence)
-            });
+        if cached.archive.as_ref().is_some_and(later) {
+            return ArchiveSet::Stale;
+        }
+        cached.archive_floor = cached.archive_floor.max(sequence);
+        rows.retain(|row| {
             cached
                 .archive_fenced
-                .retain(|_, fenced_seq| *fenced_seq > sequence);
-            cached.archive = Some(Archive {
-                rows,
-                sequence,
-                behind: false,
-            });
-        }
-        true
+                .get(&row.id)
+                .is_none_or(|&fenced_seq| fenced_seq <= sequence)
+        });
+        cached
+            .archive_fenced
+            .retain(|_, fenced_seq| *fenced_seq > sequence);
+        cached.archive = Some(Archive {
+            rows,
+            sequence,
+            behind: false,
+        });
+        ArchiveSet::Kept
+    }
+
+    /// Keep the archive as read at `sequence`, unless a later one is kept;
+    /// `false` when it was asked for before the list there is now.
+    #[cfg(test)]
+    pub(crate) fn set_archive(&self, epoch: u64, sequence: u64, rows: Vec<ThreadRecord>) -> bool {
+        self.set_archive_checked(epoch, sequence, rows) != ArchiveSet::EpochChanged
     }
 
     /// The archive changed and could not be read again.
@@ -278,11 +308,13 @@ impl Slot {
         take_out(&mut cached.older, id).or(archived)
     }
 
-    /// The row `id` left the server's list at `sequence`. Evicts any cached
-    /// older-page or archive copy synchronously and fences `id` against
-    /// archive responses older than `sequence`.
+    /// The row `id` left the server's list at `sequence`. Advances this
+    /// epoch's monotonic `archive_floor`, evicts any cached older-page or
+    /// archive copy synchronously, and fences `id` against archive responses
+    /// older than `sequence`.
     pub(crate) fn gone(&self, id: &str, sequence: u64) -> Option<ThreadRecord> {
         let mut cached = self.cached();
+        cached.archive_floor = cached.archive_floor.max(sequence);
         cached.gone.insert(id.to_owned());
         cached
             .archive_fenced

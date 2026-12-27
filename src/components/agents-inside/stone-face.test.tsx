@@ -375,9 +375,18 @@ describe("pull request confirmation", () => {
     prButton.focus();
     fireEvent.click(prButton);
 
-    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const dialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     expect(dialog).toHaveAttribute("data-over-view");
     expect(dialog).toHaveAttribute("aria-modal", "true");
+    const describedIds = dialog.getAttribute("aria-describedby")?.split(" ") ?? [];
+    expect(describedIds).toHaveLength(2);
+    expect(document.getElementById(describedIds[0])).toHaveTextContent(PR_URL);
+    expect(document.getElementById(describedIds[1])).toHaveTextContent(
+      "This opens GitHub in your default browser outside keeper.",
+    );
+    expect(dialog).toHaveAccessibleDescription(
+      `${PR_URL} This opens GitHub in your default browser outside keeper.`,
+    );
     const address = within(dialog).getByText(PR_URL);
     expect(address).toHaveAttribute("dir", "ltr");
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
@@ -399,7 +408,7 @@ describe("pull request confirmation", () => {
     }
     expect(rootHeard).not.toHaveBeenCalled();
     expect(windowHeard).not.toHaveBeenCalled();
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(prButton).toHaveFocus();
     expect(openUrl).not.toHaveBeenCalled();
   });
@@ -413,7 +422,7 @@ describe("pull request confirmation", () => {
     const opensBefore = calls("open").length;
 
     act(() => requestPullConfirm(PR_ID));
-    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const dialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
     expect(cancelBtn).toHaveFocus();
 
@@ -428,9 +437,9 @@ describe("pull request confirmation", () => {
     fireEvent.click(cancelBtn);
     await waitFor(() => expect(shown()).toBe(true));
     act(() => requestPullConfirm(PR_ID));
-    const reopened = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const reopened = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     fireEvent.click(within(reopened).getByRole("button", { name: "Open in browser" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     await waitFor(() => expect(shown()).toBe(true));
 
     expect(inside.loads()).toBe(loadsBefore);
@@ -452,11 +461,11 @@ describe("pull request confirmation", () => {
 
     act(() => requestPullConfirm(PR_ID));
     await waitFor(() => expect(shown()).toBe(false));
-    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const dialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(bankButton).toHaveFocus();
     await waitFor(() => expect(shown()).toBe(true));
   });
@@ -480,20 +489,76 @@ describe("pull request confirmation", () => {
 
     bank42.focus();
     act(() => requestPullConfirm(PR_ID));
-    const firstDialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const firstDialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     const firstOpen = within(firstDialog).getByRole("button", { name: "Open in browser" });
     firstOpen.focus();
     expect(firstOpen).toHaveFocus();
 
     // Replacing PR #42 with PR #41 while focus is still on Open in browser remounts and focuses Cancel.
     act(() => requestPullConfirm(PR_41_ID));
-    const secondDialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const secondDialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     expect(within(secondDialog).getByText(PR_41_URL)).toBeInTheDocument();
     expect(within(secondDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
     expect(within(secondDialog).getByRole("button", { name: "Open in browser" })).not.toHaveFocus();
 
     press("Escape");
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(bank41).toHaveFocus();
+  });
+
+  it("restores focus to the exact surface that triggered confirmation when both the list and bank are actionable", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+      { repository: "tgorka/keeper", number: 41 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK, PR_41_LINK], onTarget: dispatchTarget });
+
+    const bank42 = document.createElement("button");
+    bank42.type = "button";
+    bank42.dataset.placeLink = PR_ID;
+    bank42.textContent = "tgorka/keeper #42";
+    const bank41 = document.createElement("button");
+    bank41.type = "button";
+    bank41.dataset.placeLink = PR_41_ID;
+    bank41.textContent = "tgorka/keeper #41";
+    document.getElementById("root")?.append(bank42, bank41);
+
+    // Open the full list so both `.stone-links [data-stone-link]` and bank `[data-place-link]` exist.
+    fireEvent.click(button("4 links"));
+    await waitFor(() => expect(shown()).toBe(false));
+    const list42 = document.querySelector<HTMLElement>(
+      `.stone-links [data-stone-link="${CSS.escape(PR_ID)}"]`,
+    ) as HTMLElement;
+    expect(list42).not.toBeNull();
+
+    // Triggering confirmation from the bank while focus stays in the list restores to the bank.
+    list42.focus();
+    expect(list42).toHaveFocus();
+    act(() => requestPullConfirm(PR_ID));
+    expect(
+      screen.getByRole("alertdialog", { name: "Open pull request in browser?" }),
+    ).toBeInTheDocument();
+    press("Escape");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(bank42).toHaveFocus();
+
+    // Clicking the PR inside the list restores focus to the list copy.
+    fireEvent.click(list42);
+    expect(
+      screen.getByRole("alertdialog", { name: "Open pull request in browser?" }),
+    ).toBeInTheDocument();
+    press("Escape");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(list42).toHaveFocus();
+
+    // Replacing a list-opened confirmation with a bank click restores focus to the bank copy.
+    fireEvent.click(list42);
+    expect(
+      screen.getByRole("alertdialog", { name: "Open pull request in browser?" }),
+    ).toBeInTheDocument();
+    act(() => requestPullConfirm(PR_41_ID));
+    press("Escape");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(bank41).toHaveFocus();
   });
 
@@ -524,28 +589,32 @@ describe("pull request confirmation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open in browser" }));
     expect(screen.getByRole("button", { name: "Opening…" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
 
     act(() => requestPullConfirm(PR_ID));
-    const secondInstance = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const secondInstance = screen.getByRole("alertdialog", {
+      name: "Open pull request in browser?",
+    });
     expect(within(secondInstance).getByRole("button", { name: "Cancel" })).toHaveFocus();
     await act(async () => {
       resolveFirst();
       await Promise.resolve();
     });
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     expect(within(secondInstance).getByRole("button", { name: "Open in browser" })).toBeEnabled();
 
     // 2. Late reject from cancelled attempt cannot write a refusal into a reopened confirmation.
     fireEvent.click(within(secondInstance).getByRole("button", { name: "Open in browser" }));
     fireEvent.click(within(secondInstance).getByRole("button", { name: "Cancel" }));
     act(() => requestPullConfirm(PR_ID));
-    const thirdInstance = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const thirdInstance = screen.getByRole("alertdialog", {
+      name: "Open pull request in browser?",
+    });
     await act(async () => {
       rejectSecond(new Error(`boom ${PR_URL}`));
       await Promise.resolve();
     });
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     expect(within(thirdInstance).queryByRole("alert")).toBeNull();
   });
 
@@ -556,12 +625,12 @@ describe("pull request confirmation", () => {
     await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
 
     act(() => requestPullConfirm(PR_ID));
-    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const dialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Open in browser" }));
 
     await waitFor(() => expect(openUrl).toHaveBeenCalledWith(PR_URL));
     expect(openUrl).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     await waitFor(() => expect(shown()).toBe(true));
   });
 
@@ -575,7 +644,7 @@ describe("pull request confirmation", () => {
     await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
 
     act(() => requestPullConfirm(PR_ID));
-    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const dialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Open in browser" }));
 
     const alert = await within(dialog).findByRole("alert");
@@ -598,7 +667,7 @@ describe("pull request confirmation", () => {
     expect(logged).not.toContain("github.com");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     await waitFor(() => expect(shown()).toBe(true));
   });
 
@@ -610,67 +679,67 @@ describe("pull request confirmation", () => {
 
     // Unknown/stale ID does nothing.
     act(() => requestPullConfirm("pr:tgorka/keeper#999"));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(shown()).toBe(true);
 
     // Starting refuses and clears an open confirmation.
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => inside.say({ state: "starting" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // Failed refuses and clears an open confirmation.
     act(() => inside.say({ state: "ready" }));
     await waitFor(() => expect(companionInsideStore.getState().vm.state).toBe("ready"));
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => inside.say({ state: "failed" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // Unknown status refuses and clears an open confirmation.
     act(() => inside.say({ state: "ready" }));
     await waitFor(() => expect(companionInsideStore.getState().vm.state).toBe("ready"));
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => companionStore.setState({ status: null }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // Pending switch (`opening !== null`) refuses and clears an open confirmation.
     act(() => companionStore.setState({ status: companionStatus(null) }));
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => companionInsideStore.setState({ opening: { threadId: "t-b" } }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     act(() => companionInsideStore.setState({ opening: null }));
 
     // Switching threads clears open confirmation.
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => inside.say({ threadId: "t-b" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 
     // Losing access clears open confirmation.
     act(() => inside.say({ threadId: "t-a" }));
     await waitFor(() => expect(companionInsideStore.getState().vm.threadId).toBe("t-a"));
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => companionStore.setState({ status: companionStatus("revoked") }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 
     // Clearing pending pulls clears open confirmation.
     act(() => companionStore.setState({ status: companionStatus(null) }));
     act(() => requestPullConfirm(PR_ID));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => clearPendingPulls());
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 
     // Unmounting unregisters cleanly.
     setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [

@@ -313,29 +313,27 @@ fn select_recent_visible_items<'a>(projection: &'a Value, partial: &mut bool) ->
     positioned.into_iter().map(|(_, entry)| entry).collect()
 }
 
-fn index_recent_by_id<'a>(
+fn index_unique_by_id<'a>(
     projection: &'a Value,
     field: &str,
     cap: usize,
     partial: &mut bool,
-) -> HashMap<&'a str, &'a Value> {
+) -> Option<HashMap<&'a str, &'a Value>> {
     let entries = match projection.get(field) {
         Some(Value::Array(entries)) => entries,
-        None | Some(Value::Null) => return HashMap::new(),
+        None | Some(Value::Null) => return Some(HashMap::new()),
         Some(_) => {
             *partial = true;
-            return HashMap::new();
+            return None;
         }
     };
-    let slice = if entries.len() > cap {
+    if entries.len() > cap {
         *partial = true;
-        &entries[entries.len() - cap..]
-    } else {
-        entries.as_slice()
-    };
-    let mut by_id = HashMap::with_capacity(slice.len());
+        return None;
+    }
+    let mut by_id = HashMap::with_capacity(entries.len());
     let mut ambiguous = HashSet::new();
-    for entry in slice {
+    for entry in entries {
         if !entry.is_object() {
             *partial = true;
             continue;
@@ -354,7 +352,7 @@ fn index_recent_by_id<'a>(
             by_id.insert(id, entry);
         }
     }
-    by_id
+    Some(by_id)
 }
 
 fn parse_omitted_flag(value: &Value, field: &str, partial: &mut bool) -> bool {
@@ -396,18 +394,22 @@ fn extract_checkpoint_files(
     recent_visible: &[&Value],
     partial: &mut bool,
 ) -> Vec<NeighbourCheckpointFile> {
-    let checkpoints = index_recent_by_id(
+    let Some(checkpoints) = index_unique_by_id(
         projection,
         "checkpoints",
         limits::NEIGHBOUR_CHECKPOINTS,
         partial,
-    );
-    let scopes = index_recent_by_id(
+    ) else {
+        return Vec::new();
+    };
+    let Some(scopes) = index_unique_by_id(
         projection,
         "checkpointScopes",
         limits::NEIGHBOUR_CHECKPOINT_SCOPES,
         partial,
-    );
+    ) else {
+        return Vec::new();
+    };
 
     let mut out = Vec::new();
     let mut seen_checkpoints = HashSet::new();
@@ -467,7 +469,27 @@ fn extract_checkpoint_files(
         if decode::text(checkpoint, "status") != Some("ready") {
             continue;
         }
+        let files_slice: &[Value] = match checkpoint.get("files") {
+            Some(Value::Array(files)) => files.as_slice(),
+            None | Some(Value::Null) => &[],
+            Some(_) => {
+                *partial = true;
+                &[]
+            }
+        };
+        let files_len = u64::try_from(files_slice.len()).unwrap_or(u64::MAX);
+        if checkpoint_files_total.is_some_and(|total| total > files_len)
+            || item_files_total.is_some_and(|total| total > files_len)
+        {
+            *partial = true;
+        }
         let Some(scope) = scopes.get(scope_id).copied() else {
+            if !files_slice.is_empty()
+                || checkpoint_files_total.is_some_and(|total| total > 0)
+                || item_files_total.is_some_and(|total| total > 0)
+            {
+                *partial = true;
+            }
             continue;
         };
         if decode::text(scope, "id") != Some(scope_id)
@@ -482,21 +504,6 @@ fn extract_checkpoint_files(
         if !path_within_bounds(scope_cwd) {
             *partial = true;
             continue;
-        }
-
-        let files_slice: &[Value] = match checkpoint.get("files") {
-            Some(Value::Array(files)) => files.as_slice(),
-            None | Some(Value::Null) => &[],
-            Some(_) => {
-                *partial = true;
-                &[]
-            }
-        };
-        let files_len = u64::try_from(files_slice.len()).unwrap_or(u64::MAX);
-        if checkpoint_files_total.is_some_and(|total| total > files_len)
-            || item_files_total.is_some_and(|total| total > files_len)
-        {
-            *partial = true;
         }
 
         let at_ms =
@@ -622,7 +629,7 @@ fn extract_pulls(
             });
             out
         }
-        None | Some(Value::Null) => match thread_obj.get("linkedPullRequest") {
+        None => match thread_obj.get("linkedPullRequest") {
             None | Some(Value::Null) => Vec::new(),
             Some(linked) if linked.is_object() => {
                 parse_pull_entry(linked, Some(expected_project_id), partial)
@@ -654,6 +661,19 @@ fn has_disallowed_provenance(entry: &Value, item: &Value) -> bool {
     DISALLOWED_MESSAGE_PROVENANCE
         .iter()
         .any(|field| is_present_truthy(item.get(*field)) || is_present_truthy(entry.get(*field)))
+}
+
+fn starts_with_keeper_scheme(candidate: &str) -> bool {
+    const PREFIX: &[u8] = b"keeper://";
+    candidate
+        .as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
+fn is_keeper_candidate(word: &str) -> bool {
+    let candidate = word.strip_prefix('(').unwrap_or(word);
+    starts_with_keeper_scheme(candidate)
 }
 
 fn starts_with_keeper_d(candidate: &str) -> bool {
@@ -696,10 +716,11 @@ fn extract_note_tokens(
     partial: &mut bool,
 ) -> Vec<NeighbourNoteToken> {
     let mut out = Vec::new();
+    let mut examined_candidates: usize = 0;
     let mut inspected_bytes: usize = 0;
 
     'messages: for entry in recent_visible.iter().rev() {
-        if out.len() >= limits::NEIGHBOUR_NOTE_TOKENS && *partial {
+        if examined_candidates >= limits::NEIGHBOUR_NOTE_TOKENS && *partial {
             break;
         }
         if decode::text(entry, "visibility") != Some("local")
@@ -739,16 +760,20 @@ fn extract_note_tokens(
 
         let at_ms = decode::item_time(item);
         for word in msg_text.split_whitespace() {
+            if !is_keeper_candidate(word) {
+                continue;
+            }
+            if examined_candidates >= limits::NEIGHBOUR_NOTE_TOKENS {
+                *partial = true;
+                break 'messages;
+            }
+            examined_candidates += 1;
             let Some(token) = extract_keeper_token(word) else {
                 continue;
             };
             if !token_within_bounds(token) {
                 *partial = true;
                 continue;
-            }
-            if out.len() >= limits::NEIGHBOUR_NOTE_TOKENS {
-                *partial = true;
-                break 'messages;
             }
             out.push(NeighbourNoteToken {
                 token: token.to_owned(),
