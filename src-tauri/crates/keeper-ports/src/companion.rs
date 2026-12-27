@@ -398,6 +398,10 @@ impl std::fmt::Debug for ParsedSubjectLine<'_> {
     }
 }
 
+/// Explicit Unicode data version used to generate the shared subject-line
+/// character range tables below (Story 3.4).
+pub const SUBJECT_UNICODE_VERSION: &str = "17.0.0";
+
 /// Sorted, disjoint inclusive Unicode 17.0 code-point ranges for
 /// `(\p{Cc} | \p{Cf} | \p{Default_Ignorable_Code_Point} | U+2028 | U+2029 | U+2800)`
 /// excluding the conditional joiner/variation-selector set
@@ -1959,6 +1963,8 @@ mod tests {
                 cf as u32
             );
         }
+        assert_eq!(SUBJECT_UNICODE_VERSION, "17.0.0");
+        assert!(!is_allowed_joiner_or_vs_predecessor('\u{2605}'));
         assert!(!is_allowed_joiner_or_vs_predecessor('\u{1f1e6}'));
         assert!(is_allowed_joiner_or_vs_predecessor('\u{00a9}'));
         assert!(is_allowed_joiner_or_vs_predecessor('\u{00ae}'));

@@ -206,7 +206,6 @@ import {
   containsEdge,
   type DrawnEdge,
   drawnEdges,
-  FOUND_IN,
   type NameRoom,
   RiverEdges,
   type StoneBox,
@@ -770,54 +769,19 @@ function JourneyMap(
               slot: landscape.parent,
             },
           ];
-    if (riverId === PLACE_STONE) {
-      // A feature in the river; what it is connected to has the bank, and its own edges.
-      return {
-        placed: [
-          { stone: PLACE_STONE_VM, place: "river" as const, slot: landscape.river },
-          ...waiting,
-          ...Array.from({ length: Math.min(neighbours, slotCount) }, (_, i) => ({
-            stone: {
-              ...PLACE_STONE_VM,
-              node: { ...PLACE_STONE_VM.node, id: neighbourId(i) },
-              role: "child" as const,
-              bank: PLACE_STONE,
-            },
-            place: "right" as const,
-            slot: landscape.right[i],
-          })),
-        ],
-        effectiveBank: undefined,
-        effectiveEdges: [],
-        maxScrollOffset: 0,
-        currentScrollOffset: 0,
-      };
+    if (riverId === PLACE_STONE && feature !== null) {
+      return feature.placePlacement(
+        waiting,
+        neighbours,
+        slotCount,
+        landscape,
+        PLACE_STONE_VM,
+        PLACE_STONE,
+        neighbourId,
+      );
     }
-    if (riverId === SEARCH_STONE) {
-      // The answer in the river, and where most of it was found on the other bank.
-      const banked = holding.slice(0, slotCount);
-      return {
-        placed: [
-          { stone: SEARCH_STONE_VM, place: "river" as const, slot: landscape.river },
-          ...waiting,
-          ...banked.map(({ node }, i) => ({
-            stone: { ...SEARCH_STONE_VM, node, role: "child" as const, bank: SEARCH_STONE },
-            place: "right" as const,
-            slot: landscape.right[i],
-          })),
-        ],
-        effectiveBank: undefined,
-        effectiveEdges: banked.map(({ node }) => ({
-          id: `${FOUND_IN}:${node.id}`,
-          relation: FOUND_IN,
-          from: SEARCH_STONE,
-          to: node.id,
-          from_stone: SEARCH_STONE,
-          to_stone: node.id,
-        })),
-        maxScrollOffset: 0,
-        currentScrollOffset: 0,
-      };
+    if (riverId === SEARCH_STONE && answerStone !== null) {
+      return answerStone.searchPlacement(waiting, holding, slotCount, landscape);
     }
     const basePlaced = journeyPlacement(frame, landscape);
     const nonRight = basePlaced.filter((p) => p.place !== "right");
@@ -921,6 +885,8 @@ function JourneyMap(
     cameFrom,
     neighbours,
     holding,
+    feature,
+    answerStone,
     frame,
     landscape,
     filteredCollections,
@@ -2114,17 +2080,17 @@ export default function RiverView({
         (focusAfter.current === INSPECTOR_FOLD ||
           viewRef.current?.querySelector(INSPECTOR)?.contains(document.activeElement))
       ) {
-        const row = picked === null ? null : `[data-row="${CSS.escape(picked.id)}"]`;
-        if (picked !== null && row !== null && mapRef.current?.querySelector(row) === null) {
-          // Scrolled away since: what was inspected comes back into view with the cursor on it.
-          setRevealFound(picked.id);
+        if (picked !== null && answerStone !== null) {
+          const nextFocus = answerStone.searchInspectorCloseTarget(
+            mapRef.current,
+            picked.id,
+            cells.current.at,
+            setRevealFound,
+          );
+          if (nextFocus !== null) focusAfter.current = nextFocus;
         } else {
-          const at = picked === null ? undefined : cells.current.at.get(picked.id);
-          const cell = at === undefined ? null : `${row}[data-at="${at}"]`;
-          // Read again since, it may stand in another cell: then the first that has it.
-          const there = cell !== null && mapRef.current?.querySelector(cell) != null;
           const home = standing ? FOUND_STONE : onPlace === null ? null : RIVER_HOME;
-          focusAfter.current = (there ? cell : row) ?? home ?? stoneButton(frame.focus);
+          focusAfter.current = home ?? stoneButton(frame.focus);
         }
       }
     } else if (!inspectorOpen && !mapRef.current?.contains(document.activeElement)) {
@@ -2897,25 +2863,18 @@ export default function RiverView({
     />
   );
   const canKeep = port !== undefined && places.doc !== null;
-  const keepControl = found !== null && answerStone !== null && canKeep && (
-    <answerStone.KeepSearch
-      question={found.question}
-      kept={keptHere}
-      pinned={keptHere !== null && places.held({ kind: "search", id: keptHere.id }) !== null}
-      onKeep={(name) =>
-        places.change({ kind: "keepSearch", search: newSearch(found.question, name) })
-      }
-      onForget={() =>
-        keptHere === null ? null : places.change({ kind: "forgetSearch", id: keptHere.id })
-      }
-      onPin={() => {
-        if (keptHere !== null) {
-          void pinning.toggle({ pin: { kind: "search", id: keptHere.id }, title: keptHere.name });
-        }
-        return null;
-      }}
-    />
-  );
+  const keepControl =
+    found !== null &&
+    answerStone !== null &&
+    canKeep &&
+    answerStone.keepSearchControl(
+      found.question,
+      keptHere,
+      (pin) => places.held(pin),
+      places.change,
+      pinning.toggle,
+      newSearch,
+    );
 
   const feature = usePressed(
     FEATURE_STONE,
@@ -4064,6 +4023,7 @@ export default function RiverView({
     authorityGen: () => authRef.current.gen,
     getLink: places.links.proof,
     readLink: places.links.read,
+    isFrameDriveFresh: river.isFrameDriveFresh,
     isMenuRestoring: () => menuRestoringRef.current,
     openViewer,
     shell,
@@ -4113,7 +4073,6 @@ export default function RiverView({
   // biome-ignore lint/correctness/useExhaustiveDependencies: cancel queued Ask and prune stale file approval on visit/target/access shift (not on ASK_HANDOFF load).
   useEffect(() => {
     cancelPendingAskRef.current?.();
-    cancelPendingAskRef.current = null;
     ASK_HANDOFF.get()?.pruneFileApproval(currentTicket, openLeaf, rawFile.door.current);
   }, [
     currentTicket,
@@ -4144,6 +4103,7 @@ export default function RiverView({
       return;
     }
     const live = askLiveRef.current;
+    const activationKey = fromMenu && nextOptions?.keyboard ? nextOptions.activationKey : undefined;
     const cold: ColdAskPress = {
       actionId: nextAskActionId(),
       source,
@@ -4158,14 +4118,20 @@ export default function RiverView({
       startLeafEditVersion: live.filed ? (live.rawFile.door.current?.editVersion() ?? null) : null,
       startActive: document.activeElement,
       menuRestore,
+      activationKey,
     };
     cancelPendingAskRef.current?.();
     const ac = new AbortController();
+    const keyAc = activationKey ? new AbortController() : null;
     let gone = false;
+    const stop = () => {
+      ac.abort();
+      keyAc?.abort();
+      if (cancelPendingAskRef.current === cancel) cancelPendingAskRef.current = null;
+    };
     const cancel = () => {
       gone = true;
-      ac.abort();
-      if (cancelPendingAskRef.current === cancel) cancelPendingAskRef.current = null;
+      stop();
     };
     const isRestore = (t: EventTarget | null): t is HTMLElement =>
       cold.menuRestore != null && t === cold.menuRestore && menuRestoringRef.current;
@@ -4194,22 +4160,44 @@ export default function RiverView({
         if (
           next !== null
             ? !isRestore(next) && next !== cold.startActive
-            : !(
-                fromMenu &&
-                (cold.menuRestore !== null || cold.startActive?.closest(MENU) != null)
-              ) &&
+            : !(fromMenu && (cold.menuRestore !== null || cold.startActive?.closest(MENU))) &&
               cold.startActive?.isConnected &&
               e.target === cold.startActive
-        ) {
+        )
           cancel();
-        }
       },
       cap,
     );
+    if (keyAc && activationKey) {
+      const kCap = { capture: true, signal: keyAc.signal };
+      const sameKey = (e: globalThis.KeyboardEvent) =>
+        e.key === activationKey ||
+        (activationKey === " " && e.code === "Space") ||
+        (activationKey === "Enter" && (e.code === "Enter" || e.code === "NumpadEnter"));
+      addEventListener(
+        "keydown",
+        (e) => {
+          if (e.repeat && sameKey(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        },
+        kCap,
+      );
+      addEventListener(
+        "keyup",
+        (e) => {
+          if (sameKey(e)) {
+            cold.activationKey = undefined;
+            keyAc.abort();
+          }
+        },
+        kCap,
+      );
+    }
     cancelPendingAskRef.current = cancel;
     const stillValid = () => {
-      ac.abort();
-      if (cancelPendingAskRef.current === cancel) cancelPendingAskRef.current = null;
+      stop();
       const now = askLiveRef.current;
       return (
         !gone &&
@@ -4403,18 +4391,9 @@ export default function RiverView({
     setInspector,
     inspectorOpen,
     ambience,
-    // Beside a room with free water it toggles in place; otherwise leaving the room opens it on the map.
-    talk:
-      talk === null
-        ? null
-        : room === null || askBeside
-          ? talk
-          : {
-              ...talk,
-              label: `Ask ${talk.name}`,
-              shortcut: undefined,
-              turn: () => room.door.leave(() => talk.ask()),
-            },
+    talk,
+    room,
+    askBeside,
     goPlace,
     within,
     searchChord,
@@ -4424,8 +4403,10 @@ export default function RiverView({
     showOnMap,
     pickFound,
     askAgain,
-    askNode: (resolution: AskNodeResolution, opts?: { keyboard?: boolean }) =>
-      queueAsk(resolution, { ...opts, fromMenu: true }),
+    askNode: (
+      resolution: AskNodeResolution,
+      opts?: { keyboard?: boolean; activationKey?: string },
+    ) => queueAsk(resolution, { ...opts, fromMenu: true }),
     inspectorChoice,
     linuxAskShortcuts,
     openSearch: () => searchRef.current?.open(),

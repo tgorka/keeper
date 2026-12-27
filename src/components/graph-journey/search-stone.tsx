@@ -20,7 +20,12 @@ import {
   useMemo,
   useState,
 } from "react";
-import type { DomainVm, GraphRiverNodeVm, GraphSearchPartVm } from "@/lib/core/gen/operations";
+import type {
+  DomainVm,
+  GraphRiverEdgeVm,
+  GraphRiverNodeVm,
+  GraphSearchPartVm,
+} from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import type { AnswerCopyProps, AnswerTools } from "./answer-table";
@@ -28,13 +33,16 @@ import { type CypherApart, domainOf, type FinderHit, type SearchHit } from "./at
 import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
-import type { KeyAction, Rect } from "./layout";
+import type { KeyAction, Landscape, PlacedStone, Rect } from "./layout";
 import { openNodeWindow } from "./new-window";
 import type { FileOpenMode } from "./open-file-mode";
+import type { Pin, PlacesChange, SavedSearch } from "./places/contract";
+import { KeepSearch } from "./places/keep-search";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
-import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
-import { answerTitle, type FoundIn, hitTitle, SEARCH_STONE } from "./search-found";
+import { FOUND_IN } from "./river-edges";
+import { namedFilters } from "./search-bar";
+import { answerTitle, type FoundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import type { SearchQuestion } from "./search-question";
 import type { JourneyShell } from "./shell-port";
 import { Lantern } from "./stone";
@@ -50,7 +58,74 @@ import {
 
 /** What keeps the answer under a name stands on this stone alone: it comes with it. */
 export { FreshSwitch } from "./places/fresh-switch";
-export { KeepSearch } from "./places/keep-search";
+export { KeepSearch };
+
+/** Build the Keep-search control for a standing answer stone. */
+export function keepSearchControl(
+  question: SearchQuestion,
+  keptHere: SavedSearch | null,
+  held: (pin: Pin) => unknown,
+  change: (change: PlacesChange) => unknown,
+  togglePin: (what: { pin: Pin; title: string }) => Promise<unknown>,
+  makeSearch: (question: SearchQuestion, name: string) => SavedSearch,
+) {
+  return (
+    <KeepSearch
+      question={question}
+      kept={keptHere}
+      pinned={keptHere !== null && held({ kind: "search", id: keptHere.id }) !== null}
+      onKeep={(name) => change({ kind: "keepSearch", search: makeSearch(question, name) })}
+      onForget={() =>
+        keptHere === null ? null : change({ kind: "forgetSearch", id: keptHere.id })
+      }
+      onPin={() => {
+        if (keptHere !== null) {
+          void togglePin({ pin: { kind: "search", id: keptHere.id }, title: keptHere.name });
+        }
+        return null;
+      }}
+    />
+  );
+}
+
+const pluralRows = (count: number, one: string, many: string) =>
+  `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
+
+/** Where something was found: the drive when it is one, else how many. */
+export function whereFound(drives: readonly string[]): string {
+  return drives.length === 1 ? `in ${drives[0]}` : `in ${drives.length} drives`;
+}
+
+/** A sentence of the Cypher engine's: the words of a query it puts in backticks, in quotes. */
+export const quoted = (sentence: string): string => sentence.replace(/`([^`]+)`/g, "“$1”");
+
+/** Which drives are waited for. */
+export function awaited(away: readonly string[]): string {
+  return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
+}
+
+/** How many were found, or that there are more than were counted. */
+export const counted = ({ count, beyond }: Pick<SearchAnswer, "count" | "beyond">): string =>
+  `${beyond ? "more than " : ""}${count.toLocaleString("en")}`;
+
+/** What an answer with nothing in it says. */
+export function nothingFound({ question: { how } }: SearchAnswer): string {
+  if (how === "cypher") return "The query ran and matched nothing.";
+  return how === "words" ? "No file has these words." : "Nothing says or means this.";
+}
+
+/** The answer in one sentence, for a person who does not see the stone. */
+export function announced(answer: SearchAnswer | null): string {
+  if (answer === null) return "";
+  if (answer.status === "failed") return answer.error ?? "";
+  if (answer.problem !== null) return quoted(answer.problem.message);
+  // Else the stone's own sentences say it.
+  if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
+  if (answer.count === 0) return nothingFound(answer);
+  const far = answer.slow.length === 0 ? "" : " so far";
+  if (answer.question.how === "cypher") return pluralRows(answer.count, "row", "rows") + far;
+  return `${counted(answer)} found${far} ${whereFound(answer.drives)}`;
+}
 
 const ORDERS: { id: SearchOrder; label: string }[] = [
   { id: "best", label: "Best match" },
@@ -807,6 +882,57 @@ export function foundIn(
   return [...held.values()]
     .filter(({ node }) => node.id !== here && !isRoot(node.id))
     .sort((a, b) => b.count - a.count);
+}
+
+/** Placement of the search answer stone and where most hits were found on the right bank. */
+export function searchPlacement(
+  waiting: readonly PlacedStone[],
+  holding: readonly FoundIn[],
+  slotCount: number,
+  landscape: Pick<Landscape, "river" | "right">,
+) {
+  const banked = holding.slice(0, slotCount);
+  return {
+    placed: [
+      { stone: SEARCH_STONE_VM, place: "river" as const, slot: landscape.river },
+      ...waiting,
+      ...banked.map(({ node }, i) => ({
+        stone: { ...SEARCH_STONE_VM, node, role: "child" as const, bank: SEARCH_STONE },
+        place: "right" as const,
+        slot: landscape.right[i],
+      })),
+    ],
+    effectiveBank: undefined,
+    effectiveEdges: banked.map(
+      ({ node }): GraphRiverEdgeVm => ({
+        id: `${FOUND_IN}:${node.id}`,
+        relation: FOUND_IN,
+        from: SEARCH_STONE,
+        to: node.id,
+        from_stone: SEARCH_STONE,
+        to_stone: node.id,
+      }),
+    ),
+    maxScrollOffset: 0,
+    currentScrollOffset: 0,
+  };
+}
+
+/** Restore focus target when closing the inspector over a picked search result. */
+export function searchInspectorCloseTarget(
+  map: HTMLElement | null,
+  pickedId: string,
+  cellsAt: ReadonlyMap<string, string>,
+  setRevealFound: (id: string | null) => void,
+): string | null {
+  const row = `[data-row="${CSS.escape(pickedId)}"]`;
+  if (map?.querySelector(row) === null) {
+    setRevealFound(pickedId);
+    return null;
+  }
+  const at = cellsAt.get(pickedId);
+  const cell = at === undefined ? null : `${row}[data-at="${at}"]`;
+  return cell !== null && map?.querySelector(cell) != null ? cell : row;
 }
 
 /** "9 found here"; "9+" while not all of the answer is read. */

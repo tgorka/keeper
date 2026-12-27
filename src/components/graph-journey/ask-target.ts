@@ -174,6 +174,11 @@ export interface PlaceNodeResolverContext {
   frame?: AtlasFrame | null;
   /** Currently resolved live link proof (e.g. `places.links.proof`); never accepts gone, failed, or stale links. */
   getLink?: (link: string) => LinkState | undefined;
+  /**
+   * Whether the currently displayed `frame` holds fresh (non-invalidated) evidence for a drive
+   * (`driveKey(drive)`). When returning `false`, untyped links cannot qualify from the retained frame.
+   */
+  isFrameDriveFresh?: (driveKey: string) => boolean;
 }
 
 function frameHasLivePlace(
@@ -268,12 +273,14 @@ export function resolvePlaceNode(
     );
   }
 
-  // 2. Active live place currently rendered in `frame` (never historical `atlas.placesOf` across `forget()`).
+  // 2. Active live place currently rendered in `frame` (never historical `atlas.placesOf` across
+  //    `forget()`, and never a retained display frame invalidated by a tick, overflow, or watch loss).
   if (context?.atlas != null && context.frame != null) {
     const drive = drives.find(
       (d) => d.domain === parsed.domain && (expectedServer === null || d.server === expectedServer),
     );
     if (drive === undefined) return NONE;
+    if (context.isFrameDriveFresh?.(driveKey(drive)) === false) return NONE;
     if (frameHasLivePlace(context.frame, context.atlas, drive.server, drive.domain, parsed.node)) {
       return validateAskTarget(
         { server: drive.server, domain: drive.domain, nodeId: parsed.node, title: source.title },
@@ -362,6 +369,7 @@ export interface RiverFocusContext {
   openLeaf: OpenLeaf | null;
   fileOwnsEvent: boolean;
   getLink?: (link: string) => LinkState | undefined;
+  isFrameDriveFresh?: (driveKey: string) => boolean;
 }
 
 const rowAtEl = (el: Element | null): HTMLElement | null =>
@@ -419,7 +427,12 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
     const link = ctx.placeHere.face.links.find((l) => l.id === pLink.dataset.placeLink);
     return link === undefined
       ? NONE
-      : resolvePlaceNode(link, drives, { atlas, frame: ctx.frame, getLink: ctx.getLink });
+      : resolvePlaceNode(link, drives, {
+          atlas,
+          frame: ctx.frame,
+          getLink: ctx.getLink,
+          isFrameDriveFresh: ctx.isFrameDriveFresh,
+        });
   }
 
   const ground =
@@ -448,7 +461,12 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
       );
       return row === undefined
         ? NONE
-        : resolvePlaceNode(row, drives, { atlas, frame: ctx.frame, getLink: ctx.getLink });
+        : resolvePlaceNode(row, drives, {
+            atlas,
+            frame: ctx.frame,
+            getLink: ctx.getLink,
+            isFrameDriveFresh: ctx.isFrameDriveFresh,
+          });
     }
     const pLink = active.closest<HTMLElement>("[data-place-link]");
     if (pLink !== null) {
@@ -457,7 +475,12 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
       );
       return link === undefined
         ? NONE
-        : resolvePlaceNode(link, drives, { atlas, frame: ctx.frame, getLink: ctx.getLink });
+        : resolvePlaceNode(link, drives, {
+            atlas,
+            frame: ctx.frame,
+            getLink: ctx.getLink,
+            isFrameDriveFresh: ctx.isFrameDriveFresh,
+          });
     }
     if (active.closest("[data-place-strip]") !== null) return NONE;
     const preview = active.closest<HTMLElement>("[data-preview]");

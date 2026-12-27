@@ -28,7 +28,7 @@ export type RiverMenuEntry =
       stays?: boolean;
       /** One sentence under it. */
       hint?: string;
-      onSelect(meta?: { keyboard?: boolean }): void;
+      onSelect(meta?: { keyboard?: boolean; activationKey?: string }): void;
     }
   | {
       kind: "separator";

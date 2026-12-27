@@ -5,7 +5,7 @@
 import { EditorView } from "@codemirror/view";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
@@ -25,6 +25,9 @@ import type { PlaceVm } from "../places/contract";
 import { ASK_HANDOFF, FEATURE_STONE } from "../pressed";
 import RiverView from "../river-view";
 import type { AboutSectionProps, JourneyShell } from "../shell-port";
+import * as frameStoreMod from "./frame-store";
+import { OpenFile } from "./open-file";
+import { type FileDoor, type OpenLeaf, useOpenFile } from "./use-open-file";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -1757,14 +1760,17 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     await ASK_HANDOFF.load();
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     let resolveLeave: ((may: boolean) => void) | null = null;
+    let canLeaveCalls = 0;
     function PendingLeaveViewer({ frame }: LeafViewerProps) {
       useEffect(() => {
         frame?.say({
           title: { text: "Harbor walk" },
-          canLeave: () =>
-            new Promise<boolean>((resolve) => {
+          canLeave: () => {
+            canLeaveCalls += 1;
+            return new Promise<boolean>((resolve) => {
               resolveLeave = resolve;
-            }),
+            });
+          },
         });
       }, [frame]);
       return <div data-testid="pending-leave-viewer">Viewer</div>;
@@ -1773,8 +1779,25 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     const ask = vi.fn(async () => true);
     rig({});
     const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
-    let captureFocusAdds = 0;
-    let captureFocusRemoves = 0;
+
+    const liveCaptureFocus = new Set<EventListenerOrEventListenerObject>();
+    const liveStoreSubs = new Set<() => void>();
+    const origCreateFrameStore = frameStoreMod.createFrameStore;
+    const createStoreSpy = vi.spyOn(frameStoreMod, "createFrameStore").mockImplementation((on) => {
+      const store = origCreateFrameStore(on);
+      const origSub = store.subscribe;
+      return {
+        ...store,
+        subscribe(changed) {
+          liveStoreSubs.add(changed);
+          const off = origSub(changed);
+          return () => {
+            liveStoreSubs.delete(changed);
+            off();
+          };
+        },
+      };
+    });
     const origAdd = document.addEventListener.bind(document);
     const origRem = document.removeEventListener.bind(document);
     const addSpy = vi.spyOn(document, "addEventListener").mockImplementation(((
@@ -1783,7 +1806,7 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       opts?: boolean | AddEventListenerOptions,
     ) => {
       const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
-      if (type === "focusin" && cap) captureFocusAdds += 1;
+      if (type === "focusin" && cap) liveCaptureFocus.add(fn);
       return origAdd(type, fn, opts);
     }) as typeof document.addEventListener);
     const remSpy = vi.spyOn(document, "removeEventListener").mockImplementation(((
@@ -1792,11 +1815,12 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       opts?: boolean | EventListenerOptions,
     ) => {
       const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
-      if (type === "focusin" && cap) captureFocusRemoves += 1;
+      if (type === "focusin" && cap) liveCaptureFocus.delete(fn);
       return origRem(type, fn, opts);
     }) as typeof document.removeEventListener);
     try {
-      render(
+      // Part 1: Keep ordinary Back assertion on real RiverView (0 capture focusin listeners & 0 extra store subs).
+      const riverView = render(
         <RiverView
           shell={{
             ...shellWith(port),
@@ -1829,28 +1853,158 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       fireEvent.doubleClick(row(WALK));
       await screen.findByTestId("pending-leave-viewer");
 
-      // 1. Ordinary leave via Back -> installs ZERO capture focusin listeners.
-      captureFocusAdds = 0;
-      captureFocusRemoves = 0;
+      const riverBaseFocus = new Set(liveCaptureFocus);
+      const riverBaseSubs = new Set(liveStoreSubs);
       fireEvent.click(inBar("Back to list"));
       await waitFor(() => expect(resolveLeave).not.toBeNull());
-      expect(captureFocusAdds).toBe(0);
-
-      // 2. Replace pending ordinary leave with modal-watching Ask leave -> installs observers cleanly,
-      // then replace back with ordinary Back leave -> immediately tears down the modal observer!
-      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
-      const addsAfterAsk = captureFocusAdds;
-      expect(addsAfterAsk).toBeGreaterThan(0);
-      fireEvent.click(inBar("Back to list"));
-      // Settle the pending leave and verify every capture focusin observer was removed.
+      expect(liveCaptureFocus.size).toBe(riverBaseFocus.size);
+      expect(liveStoreSubs.size).toBe(riverBaseSubs.size);
       await act(async () => {
         resolveLeave?.(false);
         resolveLeave = null;
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(captureFocusRemoves).toBe(captureFocusAdds);
+      riverView.unmount();
+
+      // Part 2: Drive the real OpenFile door directly through:
+      // ordinary leave -> ask(with onModalFocus) on the same unresolved approval -> real modal focusin ->
+      // second ordinary leave replacing the pending approval BEFORE approval settles!
+      canLeaveCalls = 0;
+      resolveLeave = null;
+      let doorRef: FileDoor | null = null;
+      const directLeaf: OpenLeaf = {
+        node: {
+          id: WALK,
+          link: `keeper://d/${RIVER_DOMAIN.domain}/node/${WALK}`,
+          kind: "Resource",
+          title: "Harbor walk",
+          priority: "normal",
+          priority_number: null,
+          importance: null,
+          module: null,
+          tag: null,
+          date: null,
+        },
+        place: { drive: RIVER_DOMAIN, id: WALK },
+        path: [],
+        row: WALK,
+        returnTo: null,
+        over: null,
+        step: false,
+      };
+      function DirectDoorHarness() {
+        const file = useOpenFile(false);
+        const mapRef = useRef<HTMLElement | null>(null);
+        useEffect(() => {
+          file.open(directLeaf);
+        }, [file.open]);
+        useEffect(() => {
+          doorRef = file.door.current;
+        });
+        if (file.leaf === null) return null;
+        return (
+          <div
+            ref={(el) => {
+              mapRef.current = el;
+            }}
+          >
+            <OpenFile
+              file={file}
+              leaf={file.leaf}
+              shown
+              shell={{ ...shellWith(port), LeafViewer: PendingLeaveViewer }}
+              map={mapRef}
+              talk={null}
+              detached={false}
+              windows={false}
+              offFile={() => false}
+              onJump={() => {}}
+              onGo={() => {}}
+              onLink={async () => "gone"}
+              onOpen={() => {}}
+              onMutated={() => {}}
+              refuse={() => {}}
+            />
+            <div role="alertdialog" aria-label="Unsaved changes">
+              <button type="button" data-testid="direct-modal-btn">
+                Discard
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      const direct = render(<DirectDoorHarness />);
+      await screen.findByTestId("pending-leave-viewer");
+      await waitFor(() => expect(doorRef).not.toBeNull());
+      const door = doorRef as unknown as FileDoor;
+      const baseFocus = new Set(liveCaptureFocus);
+      const baseSubs = new Set(liveStoreSubs);
+
+      // 1. Ordinary leave -> installs ZERO capture focusin listeners and ZERO extra frame-store subscriptions.
+      const go1 = vi.fn();
+      const not1 = vi.fn();
+      act(() => door.leave(go1, not1));
+      await waitFor(() => expect(resolveLeave).not.toBeNull());
+      expect(canLeaveCalls).toBe(1);
+      expect(liveCaptureFocus.size).toBe(baseFocus.size);
+      expect(liveStoreSubs.size).toBe(baseSubs.size);
+
+      // 2. Replace with ask({ onModalFocus }) on the SAME unresolved approval -> installs EXACTLY ONE
+      //    capture focusin listener AND EXACTLY ONE extra frame-store subscription, and real modal focus
+      //    fires onModalFocus(true)!
+      const go2 = vi.fn();
+      const not2 = vi.fn();
+      const modalEvents: boolean[] = [];
+      act(() =>
+        door.ask(go2, not2, {
+          onModalFocus: (open) => modalEvents.push(open),
+        }),
+      );
+      expect(not1).toHaveBeenCalledTimes(1);
+      expect(canLeaveCalls).toBe(1);
+      const addedFocus = [...liveCaptureFocus].filter((fn) => !baseFocus.has(fn));
+      const addedSubs = [...liveStoreSubs].filter((fn) => !baseSubs.has(fn));
+      expect(addedFocus).toHaveLength(1);
+      expect(addedSubs).toHaveLength(1);
+
+      const modalBtn = screen.getByTestId("direct-modal-btn");
+      act(() => {
+        fireEvent.focusIn(modalBtn);
+      });
+      expect(modalEvents).toEqual([true]);
+
+      // 3. Replace with a second ordinary leave BEFORE approval settles -> BOTH the exact capture
+      //    focusin listener AND the exact frame-store subscription are removed IMMEDIATELY before
+      //    resolveLeave settles, and onModalFocus(false) fires!
+      const go3 = vi.fn();
+      const not3 = vi.fn();
+      act(() => door.leave(go3, not3));
+      expect(not2).toHaveBeenCalledTimes(1);
+      expect(canLeaveCalls).toBe(1);
+      expect(liveCaptureFocus.has(addedFocus[0])).toBe(false);
+      expect(liveStoreSubs.has(addedSubs[0])).toBe(false);
+      expect(liveCaptureFocus.size).toBe(baseFocus.size);
+      expect(liveStoreSubs.size).toBe(baseSubs.size);
+      expect(modalEvents).toEqual([true, false]);
+
+      // 4. Settle the single unresolved approval cleanly.
+      await act(async () => {
+        resolveLeave?.(false);
+        resolveLeave = null;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(not3).toHaveBeenCalledTimes(1);
+      expect(go1).not.toHaveBeenCalled();
+      expect(go2).not.toHaveBeenCalled();
+      expect(go3).not.toHaveBeenCalled();
+      expect(liveCaptureFocus.size).toBe(baseFocus.size);
+      expect(liveStoreSubs.size).toBe(baseSubs.size);
+      direct.unmount();
     } finally {
+      createStoreSpy.mockRestore();
       addSpy.mockRestore();
       remSpy.mockRestore();
     }

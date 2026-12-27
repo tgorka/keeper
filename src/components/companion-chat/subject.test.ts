@@ -3,21 +3,41 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES,
   aboutSubject,
+  FORBIDDEN_UNSEEN_ALWAYS_RANGES,
   formatAboutSubject,
   MAX_SUBJECT_LINK_BYTES,
   MAX_SUBJECT_TITLE_BYTES,
   NEUTRAL_NODE_LABEL,
   parseSubjectNodeLink,
   readSubject,
+  SUBJECT_UNICODE_VERSION,
   TITLE_MAX,
   withSubject,
 } from "./subject";
+
+const RUST_COMPANION_PATH = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../../../src-tauri/crates/keeper-ports/src/companion.rs",
+);
 
 const SHARED_VECTORS_PATH = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "../../../src-tauri/crates/keeper-ports/tests/subject_vectors.json",
 );
+
+function parseRustRanges(source: string, constName: string): Array<[number, number]> {
+  const match = new RegExp(
+    `const\\s+${constName}:\\s*&\\[\\(u32,\\s*u32\\)\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`,
+  ).exec(source);
+  if (match === null) throw new Error(`Missing Rust constant ${constName}`);
+  const out: Array<[number, number]> = [];
+  for (const entry of match[1].matchAll(/\(\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*\)/g)) {
+    out.push([Number.parseInt(entry[1], 16), Number.parseInt(entry[2], 16)]);
+  }
+  return out;
+}
 
 interface SharedSubjectVectors {
   valid: ReadonlyArray<{
@@ -242,8 +262,13 @@ describe("what a message is about", () => {
   });
 
   it("matches the shared Unicode joiner and variation-selector corpus across reader and formatter", () => {
-    // Disallowed format controls and predecessors for U+200C / U+200D / U+FE0E / U+FE0F and U+FE00..U+FE0D.
+    // Disallowed format controls and predecessors for U+200C / U+200D / U+FE0E / U+FE0F and U+FE00..U+FE0D,
+    // including changed-version U+2605 BLACK STAR + VS16 and range-boundary controls.
     for (const bad of [
+      "\u2605\uFE0F Star",
+      "x\u0605\u200Dy",
+      "x\u061Cy",
+      "x\u{13430}y",
       "x\u0600\u200Dy",
       "x\u06DD\u200Dy",
       "\u{1F1E6}\u200DB",
@@ -261,7 +286,10 @@ describe("what a message is about", () => {
       });
       const formatted = aboutSubject({ ...WALK, title: bad });
       expect(formatted).not.toContain("\u0600");
+      expect(formatted).not.toContain("\u0605");
+      expect(formatted).not.toContain("\u061C");
       expect(formatted).not.toContain("\u06DD");
+      expect(formatted).not.toContain("\u{13430}");
       expect(formatted).not.toContain("\u200D");
       expect(formatted).not.toContain("\uFE0F");
       expect(formatted).not.toContain("\uFE0E");
@@ -269,11 +297,26 @@ describe("what a message is about", () => {
       expect(readSubject(formatted).subject).not.toBeNull();
     }
 
+    // Changed-version BLACK STAR + VS16 (U+2605 U+FE0F) sanitizes cleanly to ★\uFFFD.
+    expect(aboutSubject({ ...WALK, title: "\u2605\uFE0F Star" })).toBe(
+      `About "\u2605\uFFFD Star" (${WALK.link}):\n\n`,
+    );
+
+    // Unpaired UTF-16 surrogates are rejected by reader and replaced by formatter.
+    const loneHigh = `About "a\uD800b" (${WALK.link}):\n\nBody`;
+    expect(readSubject(loneHigh)).toEqual({ subject: null, text: loneHigh });
+    expect(aboutSubject({ ...WALK, title: "a\uD800b" })).toBe(`About "a b" (${WALK.link}):\n\n`);
+
     // Allowed predecessors: Arabic letters (excluding Cf), Extended Pictographic (including ©/®/™),
-    // Emoji Modifier, and U+FE0F.
+    // Emoji Modifier, U+FE0F, and pinned Unicode 17.0 range boundaries.
     for (const good of [
       "\u00A9\uFE0F Notice",
       "\u00AE\uFE0F \u2122\uFE0E Marks",
+      "\u2604\uFE0F Comet",
+      "\u260E\uFE0F Line",
+      "\u0606\u200D\u0647",
+      "\u0606\u200C\u0647",
+      "\u06DE\u200C\u0647",
       "\u0628\u200C\u0647",
       "👩\u200D🔬",
       "☀\uFE0F",
@@ -287,6 +330,27 @@ describe("what a message is about", () => {
         text: "",
       });
     }
+  });
+
+  it("pins the exact Unicode 17.0.0 range tables verbatim with Rust companion.rs (no host \\p{} escapes)", () => {
+    const rustSource = readFileSync(RUST_COMPANION_PATH, "utf8");
+    const tsSource = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "./subject.ts"),
+      "utf8",
+    );
+    expect(SUBJECT_UNICODE_VERSION).toBe("17.0.0");
+    const rustVersionMatch = /const\s+SUBJECT_UNICODE_VERSION:\s*&str\s*=\s*"([^"]+)"/.exec(
+      rustSource,
+    );
+    expect(rustVersionMatch?.[1]).toBe(SUBJECT_UNICODE_VERSION);
+    expect(tsSource).not.toContain("\\p{");
+
+    const rustForbidden = parseRustRanges(rustSource, "FORBIDDEN_UNSEEN_ALWAYS_RANGES");
+    const rustAllowed = parseRustRanges(rustSource, "ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES");
+    expect(rustForbidden).toHaveLength(29);
+    expect(rustAllowed).toHaveLength(211);
+    expect(FORBIDDEN_UNSEEN_ALWAYS_RANGES).toEqual(rustForbidden);
+    expect(ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES).toEqual(rustAllowed);
   });
 
   it("accepts boundary-valid titles (120 scalars / 480 UTF-8 bytes) and round-trips every formatted subject", () => {

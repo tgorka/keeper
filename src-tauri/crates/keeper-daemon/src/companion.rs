@@ -947,6 +947,7 @@ struct AboutSourceStamp {
     actor: String,
     client: String,
     replica: Weak<dyn Replica>,
+    source_write_gen: u64,
     rows: u64,
     outbox: usize,
 }
@@ -956,6 +957,7 @@ impl AboutSourceStamp {
         &self,
         snap: &NeighbourStateSnapshot,
         source: &Source,
+        source_write_gen: u64,
         rows: u64,
         outbox: usize,
     ) -> bool {
@@ -966,6 +968,7 @@ impl AboutSourceStamp {
             && self.domain == source.database
             && self.actor == source.actor
             && self.client == source.client
+            && self.source_write_gen == source_write_gen
             && self.rows == rows
             && self.outbox == outbox
             && self
@@ -1021,13 +1024,15 @@ struct MountObservationState {
 
 /// Shared in-memory live binding/mount state of [`HqDrives`], held behind an
 /// `Arc` so [`HqAboutSourceFreshness`] can hold a non-owning `Weak` handle and
-/// synchronously re-verify source identity and replica `rows`/`outbox` with
-/// zero disk or SQLite I/O.
+/// synchronously re-verify source identity and atomic replica write generation
+/// with zero blocking waits, zero disk I/O, and zero SQLite I/O.
 #[derive(Default)]
 struct HqDrivesLive {
     shell: RwLock<Option<Arc<dyn Shell>>>,
     binding_gen: AtomicU64,
     mount_obs: std::sync::Mutex<MountObservationState>,
+    /// Atomic mirror of `mount_obs.change_seq` updated under `mount_obs`.
+    mount_change_seq: AtomicU64,
     #[cfg(test)]
     extra_hqs: RwLock<Vec<Arc<Hq>>>,
 }
@@ -1044,12 +1049,42 @@ impl HqDrivesLive {
         });
         (binding_gen, bound)
     }
+
+    /// Strictly non-blocking read of `(binding_gen, bound_hq)`. Returns `None`
+    /// immediately if `shell` is write-locked.
+    fn try_shell_state(&self) -> Option<(u64, Option<BoundHq>)> {
+        let guard = match self.shell.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let binding_gen = self.binding_gen.load(Ordering::SeqCst);
+        let shell = guard.clone();
+        drop(guard);
+        let bound = shell.and_then(|shell| {
+            let hq = shell.hq()?;
+            Some((shell, hq))
+        });
+        Some((binding_gen, bound))
+    }
+
+    /// Strictly non-blocking read of `mount_obs.change_seq`. Returns `None`
+    /// immediately if `mount_obs` is currently locked by a mount update.
+    fn try_mount_change_seq(&self) -> Option<u64> {
+        let guard = match self.mount_obs.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(guard.change_seq)
+    }
 }
 
 /// Strictly synchronous, non-blocking, in-memory source freshness token
 /// attached to [`HqDrives::about_node`] replies (Story 3.4). Performs zero
-/// disk I/O and zero SQLite queries; safe to evaluate outside listing and leaf
-/// locks after all `.await` points complete.
+/// disk I/O, zero SQLite queries, zero blocking locks, and zero watch borrows;
+/// safe to evaluate outside listing and leaf locks after all `.await` points
+/// complete.
 struct HqAboutSourceFreshness {
     live: Weak<HqDrivesLive>,
     binding_gen: u64,
@@ -1064,8 +1099,7 @@ struct HqAboutSourceFreshness {
     actor: String,
     client: String,
     replica: Weak<dyn Replica>,
-    rows: u64,
-    outbox: usize,
+    source_write_gen: u64,
 }
 
 impl AboutSourceFreshness for HqAboutSourceFreshness {
@@ -1076,15 +1110,11 @@ impl AboutSourceFreshness for HqAboutSourceFreshness {
         if live.binding_gen.load(Ordering::SeqCst) != self.binding_gen
             || keeper_keyed::generation() != self.keyed_gen
             || keeper_files::read_only::bindings_revision() != self.bindings_rev
+            || live.mount_change_seq.load(Ordering::SeqCst) != self.mount_change_seq
         {
             return false;
         }
-        let mount_seq = live
-            .mount_obs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .change_seq;
-        if mount_seq != self.mount_change_seq {
+        if live.try_mount_change_seq() != Some(self.mount_change_seq) {
             return false;
         }
         let (Some(orig_hq), Some(orig_target_hq), Some(orig_replica)) = (
@@ -1094,35 +1124,40 @@ impl AboutSourceFreshness for HqAboutSourceFreshness {
         ) else {
             return false;
         };
-        let (cur_gen, Some((_shell, cur_hq))) = live.shell_state() else {
+        let Some((cur_gen, Some((_shell, cur_hq)))) = live.try_shell_state() else {
             return false;
         };
         if cur_gen != self.binding_gen || !Arc::ptr_eq(&cur_hq, &orig_hq) {
             return false;
         }
-        let cur_server = cur_hq.status().borrow().server.clone().unwrap_or_default();
+        let Some((cur_server, cur_sources)) = cur_hq.try_server_and_sources() else {
+            return false;
+        };
         if cur_server != self.server {
             return false;
         }
 
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut hqs: Vec<(Arc<Hq>, String)> = vec![(cur_hq, cur_server)];
+        let mut hq_sources: Vec<(Arc<Hq>, String, Vec<Source>)> =
+            vec![(cur_hq, cur_server, cur_sources)];
         #[cfg(test)]
         {
-            let extras = live
-                .extra_hqs
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+            let extras = match live.extra_hqs.try_read() {
+                Ok(guard) => guard.clone(),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            };
             for extra in extras {
-                let extra_srv = extra.status().borrow().server.clone().unwrap_or_default();
-                hqs.push((extra, extra_srv));
+                let Some((extra_srv, extra_sources)) = extra.try_server_and_sources() else {
+                    return false;
+                };
+                hq_sources.push((extra, extra_srv, extra_sources));
             }
         }
 
         let mut matched: Option<(Arc<Hq>, String, Source)> = None;
-        for (hq_ref, hq_srv) in hqs {
-            for source in hq_ref.sources() {
+        for (hq_ref, hq_srv, sources) in hq_sources {
+            for source in sources {
                 if source.database == self.domain {
                     if matched.is_some() {
                         return false;
@@ -1142,19 +1177,16 @@ impl AboutSourceFreshness for HqAboutSourceFreshness {
         {
             return false;
         }
-        let state = matched_source.replica.state();
-        if state.rows != self.rows || state.outbox != self.outbox {
+        let current_write_gen = matched_source.replica.source_write_gen();
+        if (current_write_gen & 1) != 0 || current_write_gen != self.source_write_gen {
             return false;
         }
         live.binding_gen.load(Ordering::SeqCst) == self.binding_gen
             && keeper_keyed::generation() == self.keyed_gen
             && keeper_files::read_only::bindings_revision() == self.bindings_rev
-            && live
-                .mount_obs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .change_seq
-                == self.mount_change_seq
+            && live.mount_change_seq.load(Ordering::SeqCst) == self.mount_change_seq
+            && live.try_mount_change_seq() == Some(self.mount_change_seq)
+            && matched_source.replica.source_write_gen() == self.source_write_gen
     }
 }
 
@@ -1376,6 +1408,14 @@ impl HqDrives {
     }
 
     #[cfg(test)]
+    fn hold_mount_obs_lock_for_test(&self) -> std::sync::MutexGuard<'_, MountObservationState> {
+        self.live
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
     fn mount_observation_snapshot(&self) -> (Option<[u8; 32]>, u64, bool) {
         let state = self
             .live
@@ -1456,6 +1496,9 @@ impl HqDrives {
             state.change_seq = state.change_seq.wrapping_add(1);
             state.pending_foreground_change = false;
         }
+        self.live
+            .mount_change_seq
+            .store(state.change_seq, Ordering::SeqCst);
         Some(state.change_seq)
     }
 
@@ -1512,6 +1555,9 @@ impl HqDrives {
             if changed_since_prior {
                 state.watcher_commit_seq = state.watcher_commit_seq.wrapping_add(1);
             }
+            self.live
+                .mount_change_seq
+                .store(state.change_seq, Ordering::SeqCst);
             Some((state.change_seq, changed_since_prior))
         } else {
             state.binding_gen = expected_gen;
@@ -1520,6 +1566,9 @@ impl HqDrives {
             state.change_seq = state.change_seq.wrapping_add(1);
             state.watcher_commit_seq = state.watcher_commit_seq.wrapping_add(1);
             state.pending_foreground_change = false;
+            self.live
+                .mount_change_seq
+                .store(state.change_seq, Ordering::SeqCst);
             Some((state.change_seq, false))
         }
     }
@@ -1592,19 +1641,20 @@ impl HqDrives {
                 .unwrap_or(u64::MAX)
                 .to_le_bytes(),
         );
-        let server = hq_before
-            .status()
-            .borrow()
-            .server
-            .clone()
-            .unwrap_or_default();
+        let (server, mut primary_sources) = hq_before.server_and_sources();
         feed(&mut hasher, b"S", server.as_bytes());
         let mut mount_hasher = Sha256::new();
         mount_hasher.update(b"MOUNT");
         feed_bytes(&mut mount_hasher, b"S", server.as_bytes());
 
+        primary_sources.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut hq_list: Vec<(Arc<Hq>, String)> = vec![(Arc::clone(&hq_before), server.clone())];
+        let mut all_sources: Vec<(Arc<Hq>, String, Source)> = primary_sources
+            .into_iter()
+            .map(|source| (Arc::clone(&hq_before), server.clone(), source))
+            .collect();
         #[cfg(test)]
         {
             let extras = self
@@ -1614,20 +1664,14 @@ impl HqDrives {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             for extra in extras {
-                let extra_srv = extra.status().borrow().server.clone().unwrap_or_default();
+                let (extra_srv, mut extra_sources) = extra.server_and_sources();
                 feed(&mut hasher, b"X", extra_srv.as_bytes());
-                hq_list.push((extra, extra_srv));
-            }
-        }
-
-        let mut all_sources: Vec<(Arc<Hq>, String, Source)> = Vec::new();
-        for (hq_ref, hq_srv) in &hq_list {
-            let mut sources = hq_ref.sources();
-            sources.sort_by(|a, b| {
-                (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
-            });
-            for source in sources {
-                all_sources.push((Arc::clone(hq_ref), hq_srv.clone(), source));
+                extra_sources.sort_by(|a, b| {
+                    (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+                });
+                for source in extra_sources {
+                    all_sources.push((Arc::clone(&extra), extra_srv.clone(), source));
+                }
             }
         }
 
@@ -1644,11 +1688,16 @@ impl HqDrives {
             {
                 return None;
             }
+            let write_gen = source.replica.source_write_gen();
+            if (write_gen & 1) != 0 {
+                return None;
+            }
             let state = source.replica.state();
             captured_states.push((
                 Arc::clone(&hq_ref),
                 hq_srv.clone(),
                 source.clone(),
+                write_gen,
                 state.rows,
                 state.outbox,
             ));
@@ -1656,6 +1705,8 @@ impl HqDrives {
             feed(&mut hasher, b"D", source.database.as_bytes());
             feed(&mut hasher, b"A", source.actor.as_bytes());
             feed(&mut hasher, b"C", source.client.as_bytes());
+            hasher.update(b"W");
+            hasher.update(write_gen.to_le_bytes());
             hasher.update(b"R");
             hasher.update(state.rows.to_le_bytes());
             hasher.update(
@@ -1753,6 +1804,7 @@ impl HqDrives {
                 hq: hq_ref,
                 server: hq_srv,
                 source,
+                write_gen,
                 rows: state.rows,
                 outbox: state.outbox,
                 drives_state,
@@ -1791,17 +1843,18 @@ impl HqDrives {
         {
             return None;
         }
-        let server_after = hq_after
-            .status()
-            .borrow()
-            .server
-            .clone()
-            .unwrap_or_default();
+        let (server_after, mut primary_sources_after) = hq_after.server_and_sources();
         if server_after != server {
             return None;
         }
+        primary_sources_after.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut hq_list_after: Vec<(Arc<Hq>, String)> = vec![(Arc::clone(&hq_after), server_after)];
+        let mut sources_after: Vec<(Arc<Hq>, String, Source)> = primary_sources_after
+            .into_iter()
+            .map(|source| (Arc::clone(&hq_after), server_after.clone(), source))
+            .collect();
         #[cfg(test)]
         {
             let extras = self
@@ -1811,18 +1864,13 @@ impl HqDrives {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             for extra in extras {
-                let extra_srv = extra.status().borrow().server.clone().unwrap_or_default();
-                hq_list_after.push((extra, extra_srv));
-            }
-        }
-        let mut sources_after: Vec<(Arc<Hq>, String, Source)> = Vec::new();
-        for (hq_ref, hq_srv) in &hq_list_after {
-            let mut sources = hq_ref.sources();
-            sources.sort_by(|a, b| {
-                (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
-            });
-            for source in sources {
-                sources_after.push((Arc::clone(hq_ref), hq_srv.clone(), source));
+                let (extra_srv, mut extra_sources) = extra.server_and_sources();
+                extra_sources.sort_by(|a, b| {
+                    (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+                });
+                for source in extra_sources {
+                    sources_after.push((Arc::clone(&extra), extra_srv.clone(), source));
+                }
             }
         }
         if sources_after.len() != captured_states.len() {
@@ -1830,7 +1878,14 @@ impl HqDrives {
         }
         for (
             (hq_ref_after, srv_after, source_after),
-            (hq_ref_before, srv_before, source_before, rows_before, outbox_before),
+            (
+                hq_ref_before,
+                srv_before,
+                source_before,
+                write_gen_before,
+                rows_before,
+                outbox_before,
+            ),
         ) in sources_after.iter().zip(&captured_states)
         {
             if !Arc::ptr_eq(hq_ref_after, hq_ref_before)
@@ -1838,6 +1893,7 @@ impl HqDrives {
                 || source_after.database != source_before.database
                 || source_after.actor != source_before.actor
                 || source_after.client != source_before.client
+                || !Arc::ptr_eq(&source_after.replica, &source_before.replica)
             {
                 return None;
             }
@@ -1846,6 +1902,10 @@ impl HqDrives {
                 .filter(|(_, state_dir)| keeper_keyed::is_dir_shut(state_dir))
             {
                 keeper_files::read_only::invalidate_bindings(&Layout::under(&state_dir).local_db);
+                return None;
+            }
+            let write_gen_after = source_after.replica.source_write_gen();
+            if (write_gen_after & 1) != 0 || write_gen_after != *write_gen_before {
                 return None;
             }
             let state_after = source_after.replica.state();
@@ -1920,6 +1980,11 @@ impl HqDrives {
         if cancelled.load(Ordering::Acquire) {
             return Err(AboutDriveError::Cancelled);
         }
+        let write_gen_before = source.replica.source_write_gen();
+        if (write_gen_before & 1) != 0 {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
+        }
         let state_before = source.replica.state();
         let source_id = AboutSourceId {
             server: snap.server.clone(),
@@ -1934,10 +1999,13 @@ impl HqDrives {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = cache.entry.as_ref() {
-                if entry
-                    .stamp
-                    .matches(snap, source, state_before.rows, state_before.outbox)
-                {
+                if entry.stamp.matches(
+                    snap,
+                    source,
+                    write_gen_before,
+                    state_before.rows,
+                    state_before.outbox,
+                ) {
                     let (ids, hit_cap) =
                         collect_uri_candidates(entry.by_uri.get(target_uri), target_node_id);
                     return Ok((ids, entry.partial || hit_cap));
@@ -1966,8 +2034,11 @@ impl HqDrives {
         if cancelled.load(Ordering::Acquire) {
             return Err(AboutDriveError::Cancelled);
         }
+        let write_gen_after = source.replica.source_write_gen();
         let state_after = source.replica.state();
-        if state_after.rows != state_before.rows
+        if (write_gen_after & 1) != 0
+            || write_gen_after != write_gen_before
+            || state_after.rows != state_before.rows
             || state_after.outbox != state_before.outbox
             || self.live.binding_gen.load(Ordering::SeqCst) != snap.binding_gen
             || keeper_keyed::generation() != snap.keyed_gen
@@ -1988,6 +2059,7 @@ impl HqDrives {
             actor: source.actor.clone(),
             client: source.client.clone(),
             replica: Arc::downgrade(&source.replica),
+            source_write_gen: write_gen_before,
             rows: state_before.rows,
             outbox: state_before.outbox,
         };
@@ -2518,6 +2590,11 @@ impl Drives for HqDrives {
         let source = domain_snap.source.clone();
         let target_hq = Arc::clone(&domain_snap.hq);
         let target_server = domain_snap.server.clone();
+        let start_write_gen = source.replica.source_write_gen();
+        if (start_write_gen & 1) != 0 || start_write_gen != domain_snap.write_gen {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
+        }
         let start_rows = domain_snap.rows;
         let start_outbox = domain_snap.outbox;
         let manifest = ManifestView::new(source.clone()).without_logs();
@@ -2597,9 +2674,15 @@ impl Drives for HqDrives {
             }
         }
 
-        // 5. Post-check shut, cancellation, and full snapshot stability before returning.
+        // 5. Post-check shut, cancellation, atomic write generation, and full
+        //    snapshot stability before returning.
         if cancelled.load(Ordering::Acquire) {
             return Err(AboutDriveError::Cancelled);
+        }
+        let after_write_gen = source.replica.source_write_gen();
+        if (after_write_gen & 1) != 0 || after_write_gen != start_write_gen {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
         }
         if keeper_keyed::is_dir_shut(&state_dir) {
             keeper_files::read_only::invalidate_bindings(&Layout::under(&state_dir).local_db);
@@ -2662,6 +2745,7 @@ impl Drives for HqDrives {
             || after_domain.source.actor != source.actor
             || after_domain.source.client != source.client
             || !Arc::ptr_eq(&after_domain.source.replica, &source.replica)
+            || after_domain.write_gen != start_write_gen
             || after_domain.rows != start_rows
             || after_domain.outbox != start_outbox
         {
@@ -2682,8 +2766,7 @@ impl Drives for HqDrives {
             actor: source.actor.clone(),
             client: source.client.clone(),
             replica: Arc::downgrade(&source.replica),
-            rows: start_rows,
-            outbox: start_outbox,
+            source_write_gen: start_write_gen,
         });
         if !freshness.is_still_fresh() {
             self.discard_about_map_entry();
@@ -3539,6 +3622,7 @@ struct DomainSnapshot {
     hq: Arc<Hq>,
     server: String,
     source: Source,
+    write_gen: u64,
     rows: u64,
     outbox: usize,
     drives_state: DomainDrivesState,

@@ -47,6 +47,8 @@ rustix = { workspace = true }
 # The companion module of keeper's runtime: the `companion.*` operations, each
 # bound to one function. Off by default; keeper-daemon turns it on.
 module = ["dep:keeper-runtime-api", "dep:serde"]
+# Test-only synchronization hooks (dev-dependencies only; never in release).
+test-support = []
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

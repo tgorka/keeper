@@ -154,29 +154,54 @@ export const desktopConversation: JourneyConversationShell = {
   ask: async (subject, options) => {
     const releaseAuthority = retainDesktopAuthority();
     const startGen = desktopAuthorityGen;
-    let lostFocus = false;
-    const onBlur = () => {
-      lostFocus = true;
+    let abandoned = options?.signal?.aborted === true;
+    let disposed = false;
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      if (typeof window !== "undefined") window.removeEventListener("blur", onBlur);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+      options?.signal?.removeEventListener("abort", onAbort);
+      releaseAuthority();
     };
+    const abandon = () => {
+      abandoned = true;
+      dispose();
+      options?.onAbandoned?.();
+    };
+    const onBlur = () => abandon();
     const onVis = () => {
-      if (document.visibilityState !== "visible") lostFocus = true;
+      if (document.visibilityState !== "visible") abandon();
     };
+    const onAbort = () => abandon();
+    if (abandoned) {
+      dispose();
+      options?.onAbandoned?.();
+      return false;
+    }
     if (typeof window !== "undefined") window.addEventListener("blur", onBlur);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
-    const stillCurrent = () =>
-      !lostFocus &&
-      options?.isCurrent?.() !== false &&
-      desktopAuthorityGen === startGen &&
-      isCompanionUsable(companionStore.getState()) &&
-      (typeof document === "undefined" ||
-        (document.visibilityState === "visible" && document.hasFocus()));
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
+    const stillCurrent = () => {
+      const callerOk = options?.isCurrent?.() !== false;
+      const ok =
+        !abandoned &&
+        options?.signal?.aborted !== true &&
+        callerOk &&
+        desktopAuthorityGen === startGen &&
+        isCompanionUsable(companionStore.getState()) &&
+        (typeof document === "undefined" ||
+          (document.visibilityState === "visible" && document.hasFocus()));
+      if (!ok) abandon();
+      return ok;
+    };
     try {
       if (!stillCurrent()) return false;
       const { formatAboutSubject } = await loadSubjectModule();
       if (!stillCurrent()) return false;
       const prompt = formatAboutSubject(subject);
       if (prompt === null) return false;
-      return await openCompanion(
+      const opening = openCompanion(
         { prompt },
         {
           enters: false,
@@ -185,10 +210,11 @@ export const desktopConversation: JourneyConversationShell = {
           isCurrent: stillCurrent,
         },
       );
+      if (!abandoned) options?.onDispatched?.();
+      dispose();
+      return await opening;
     } finally {
-      if (typeof window !== "undefined") window.removeEventListener("blur", onBlur);
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
-      releaseAuthority();
+      dispose();
     }
   },
   openAboutRow: ({ environmentId, threadId }, options) =>

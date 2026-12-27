@@ -115,6 +115,8 @@ export type AskSource =
 
 export interface AskLaunchOptions {
   keyboard?: boolean;
+  /** Menu activation key currently held at press time (e.g. `"Enter"` or `" "`), consumed on repeat until release. */
+  activationKey?: string;
   fromInspector?: boolean;
   fromMenu?: boolean;
   fromAltA?: boolean;
@@ -138,6 +140,7 @@ export interface ColdAskPress {
   startLeafEditVersion: number | null;
   startActive: Element | null;
   menuRestore?: HTMLElement | null;
+  activationKey?: string;
 }
 
 /** Immutable press-time snapshot captured BEFORE cold imports, key release, or leave approval. */
@@ -145,6 +148,7 @@ export interface CapturedAskPress {
   readonly actionId: number;
   readonly source: AskSource;
   readonly keyboard: boolean;
+  readonly activationKey: string | null;
   readonly fromInspector: boolean;
   readonly fromMenu: boolean;
   readonly fromAltA: boolean;
@@ -199,6 +203,7 @@ export interface AskLiveContext {
   authorityGen(): number;
   getLink(link: string): LinkState | undefined;
   readLink(link: string, options?: ReadLinkOptions): Promise<LinkState>;
+  isFrameDriveFresh?: (driveKey: string) => boolean;
   isMenuRestoring?: () => boolean;
   openViewer(
     target?: GraphRiverNodeVm,
@@ -273,6 +278,11 @@ const isModalElement = (target: EventTarget | null): boolean =>
   target.closest('[role="alertdialog"], [role="dialog"], [aria-modal="true"], dialog[open]') !==
     null;
 
+const matchesActivationKey = (event: globalThis.KeyboardEvent, key: string): boolean =>
+  event.key === key ||
+  (key === " " && event.code === "Space") ||
+  (key === "Enter" && (event.code === "Enter" || event.code === "NumpadEnter"));
+
 function logCodeOnly(source: string, code: string): void {
   const err = new Error(code);
   err.stack = undefined;
@@ -308,6 +318,10 @@ export function captureAskPress(
     actionId: nextAskActionId(),
     source,
     keyboard: options.keyboard === true,
+    activationKey:
+      options.fromMenu === true && options.keyboard === true
+        ? (options.activationKey ?? null)
+        : null,
     fromInspector,
     fromMenu: options.fromMenu === true,
     fromAltA: options.fromAltA === true,
@@ -660,6 +674,7 @@ function resolveFocus(
     openLeaf: cur.openLeaf,
     fileOwnsEvent,
     getLink: cur.getLink,
+    isFrameDriveFresh: cur.isFrameDriveFresh,
   });
 }
 
@@ -701,6 +716,10 @@ export function launchCapturedAsk(
     expectedFocus: press.startActive,
   };
   let pendingMenuRestore: HTMLElement | null = press.fromMenu ? press.menuRestore : null;
+  const askController = new AbortController();
+  let started = false;
+  let dispatched = false;
+  let checkStillValid: (() => boolean) | null = null;
 
   let cancelKeys: (() => void) | null = null;
   const dropPendingKeys = () => {
@@ -709,13 +728,43 @@ export function launchCapturedAsk(
     cancel?.();
   };
 
+  let repeatCleaned = false;
+  const ownedKey = press.fromMenu && press.keyboard ? press.activationKey : null;
+  const onRepeatKeyDown = (event: globalThis.KeyboardEvent) => {
+    if (ownedKey !== null && event.repeat && matchesActivationKey(event, ownedKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+  const onActivationKeyUp = (event: globalThis.KeyboardEvent) => {
+    if (ownedKey !== null && matchesActivationKey(event, ownedKey)) {
+      releaseRepeatGuard();
+    }
+  };
+  const releaseRepeatGuard = () => {
+    if (repeatCleaned) return;
+    repeatCleaned = true;
+    window.removeEventListener("keydown", onRepeatKeyDown, true);
+    window.removeEventListener("keyup", onActivationKeyUp, true);
+  };
+  if (ownedKey !== null) {
+    window.addEventListener("keydown", onRepeatKeyDown, true);
+    window.addEventListener("keyup", onActivationKeyUp, true);
+  }
+
   let cleaned = false;
-  let cancelPending: (() => void) | null = null;
+  const cancelPending = () => {
+    if (started && host.mounted.current) {
+      if (state.awaitingLeave || state.modalOpen || checkStillValid?.() === true) return;
+    }
+    abandon("blur");
+  };
   const cleanupAll = () => {
     if (cleaned) return;
     cleaned = true;
+    releaseRepeatGuard();
     dropPendingKeys();
-    if (cancelPending !== null && cancelRef.current === cancelPending) {
+    if (cancelRef.current === cancelPending) {
       cancelRef.current = null;
     }
     window.removeEventListener("blur", onBlur);
@@ -727,6 +776,9 @@ export function launchCapturedAsk(
   const abandon = (reason: "blur" | "focus") => {
     if (reason === "blur") state.blurred = true;
     else state.focusMoved = true;
+    if (!dispatched && !askController.signal.aborted) {
+      askController.abort();
+    }
     cleanupAll();
   };
 
@@ -788,10 +840,10 @@ export function launchCapturedAsk(
   document.addEventListener("visibilitychange", onVis);
   document.addEventListener("focusin", onFocusIn, true);
   document.addEventListener("focusout", onFocusOut, true);
+  cancelRef.current = cancelPending;
 
   const start = () => {
     cancelKeys = null;
-    cancelRef.current = null;
     if (state.blurred || state.focusMoved || !host.mounted.current) {
       cleanupAll();
       return;
@@ -801,7 +853,17 @@ export function launchCapturedAsk(
       cleanupAll();
       return;
     }
-    runAskDispatch({ press, token, state }, host, cleanupAll);
+    started = true;
+    runAskDispatch({ press, token, state }, host, cleanupAll, {
+      signal: askController.signal,
+      onDispatched: () => {
+        dispatched = true;
+        cleanupAll();
+      },
+      registerValidator: (fn) => {
+        checkStillValid = fn;
+      },
+    });
   };
 
   const waitKeys = cur.shell?.conversation?.afterKeysReleased;
@@ -813,8 +875,6 @@ export function launchCapturedAsk(
     });
     if (!waited) {
       cancelKeys = stopKeys;
-      cancelPending = () => abandon("blur");
-      cancelRef.current = cancelPending;
     }
   } else {
     start();
@@ -839,6 +899,10 @@ export function launchColdAsk(
       actionId: cold.actionId,
       source: cold.source,
       keyboard: cold.options?.keyboard === true,
+      activationKey:
+        cold.options?.fromMenu === true && cold.options?.keyboard === true
+          ? (cold.activationKey ?? null)
+          : null,
       fromInspector,
       fromMenu: cold.options?.fromMenu === true,
       fromAltA: cold.options?.fromAltA === true,
@@ -959,10 +1023,17 @@ function focusStillOwned(press: CapturedAskPress, state: AskCancellationState): 
   );
 }
 
+export interface RunAskDispatchControl {
+  signal?: AbortSignal;
+  onDispatched?: () => void;
+  registerValidator?: (fn: () => boolean) => void;
+}
+
 export function runAskDispatch(
   snap: AskDispatchSnapshot,
   host: AskDispatchHost,
   cleanup: () => void = () => {},
+  control?: RunAskDispatchControl,
 ): void {
   const { press, token, state } = snap;
   const abort = () => {
@@ -1083,6 +1154,7 @@ export function runAskDispatch(
       checkTarget(liveNow, !state.modalEverOpened)
     );
   };
+  control?.registerValidator?.(isCurrent);
 
   const fileDoor = cur.filed && cur.openLeaf !== null ? cur.rawFile.door.current : null;
   const beforeAsk =
@@ -1157,8 +1229,10 @@ export function runAskDispatch(
     {
       token,
       actionId: press.actionId,
+      signal: control?.signal,
       isCurrent,
       ...(beforeAsk === undefined ? {} : { beforeAsk }),
+      onDispatched: control?.onDispatched,
       onSettled: (outcome) => {
         cleanup();
         settleActionState(press.actionId, outcome === "opened");

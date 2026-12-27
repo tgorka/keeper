@@ -53,6 +53,7 @@ import {
   riverViewNode,
 } from "../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
+import { ASK_NOT_OPENED, ASK_TIMED_OUT, ASKS_WITHIN_MS, askAbout } from "./ask-about";
 import { resetAskAboutForTest } from "./ask-gate";
 import { resetAskHandoffForTest } from "./ask-handoff";
 import type { LeafViewerProps } from "./leaf-viewer";
@@ -2075,7 +2076,7 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
       const origDocAdd = document.addEventListener.bind(document);
       const origDocRem = document.removeEventListener.bind(document);
       const isWatched = (target: string, type: string) =>
-        (target === "win" && type === "blur") ||
+        (target === "win" && (type === "blur" || type === "keydown" || type === "keyup")) ||
         (target === "doc" &&
           (type === "visibilitychange" || type === "focusin" || type === "focusout"));
       const record = (
@@ -2169,36 +2170,107 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
 
     const listeners = trackListeners();
     try {
-      // 1. Real RiverMenu + real lost() restoration + real followKeys() held Enter across menu removal!
-      act(() => walkRow.focus());
-      expect(document.activeElement).toBe(walkRow);
-      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
-      const askItem = await screen.findByRole("menuitem", { name: /Ask about this…/ });
-      // Arrow down from first menuitem to Ask about this… (releasing ArrowDown each step as real followKeys expects).
-      for (let i = 0; i < 6 && document.activeElement !== askItem; i += 1) {
-        fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown" });
-        fireEvent.keyUp(window, { key: "ArrowDown", code: "ArrowDown" });
+      // 1. Real RiverMenu + real lost() restoration + real followKeys() held Enter across menu removal,
+      // including Enter auto-repeat events (`repeat: true`) arriving on the restored live row BEFORE keyup
+      // for BOTH unselected AND selected rows, and BOTH warm AND delayed cold ASK_HANDOFF!
+      const verifyHeldEnterWithRepeats = async (
+        selectedBefore: boolean,
+        delayedHandoff: boolean,
+      ) => {
+        askCalls.length = 0;
+        const realHandoff = ASK_HANDOFF.get();
+        let resolveHandoff: (() => void) | null = null;
+        const getSpy = delayedHandoff ? vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null) : null;
+        const loadSpy = delayedHandoff
+          ? vi.spyOn(ASK_HANDOFF, "load").mockImplementation(
+              () =>
+                new Promise<void>((resolve) => {
+                  resolveHandoff = () => {
+                    getSpy?.mockReturnValue(realHandoff);
+                    resolve();
+                  };
+                }),
+            )
+          : null;
+        try {
+          if (selectedBefore) {
+            fireEvent.click(walkRow);
+            await waitFor(() => expect(walkRow).toHaveAttribute("aria-current", "true"));
+          } else {
+            // Ensure walkRow is unselected before starting (first Escape may close Inspector).
+            for (let i = 0; i < 3 && walkRow.getAttribute("aria-current") === "true"; i += 1) {
+              fireEvent.keyDown(walkRow, { key: "Escape", code: "Escape" });
+              fireEvent.keyUp(walkRow, { key: "Escape", code: "Escape" });
+            }
+            await waitFor(() => expect(walkRow).not.toHaveAttribute("aria-current"));
+          }
+          const selBefore = walkRow.getAttribute("aria-current");
+          act(() => walkRow.focus());
+          expect(document.activeElement).toBe(walkRow);
+          fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+          const askItem = await screen.findByRole("menuitem", { name: /Ask about this…/ });
+          // Arrow down from first menuitem to Ask about this… (releasing ArrowDown each step as real followKeys expects).
+          for (let i = 0; i < 6 && document.activeElement !== askItem; i += 1) {
+            fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown" });
+            fireEvent.keyUp(window, { key: "ArrowDown", code: "ArrowDown" });
+          }
+          expect(document.activeElement).toBe(askItem);
+          // Hold Enter down and select Ask via keyboard click (detail === 0).
+          fireEvent.keyDown(askItem, { key: "Enter", code: "Enter" });
+          fireEvent.click(askItem, { detail: 0 });
+          // Menu unmounts and River's real lost() restores focus to walkRow while Enter is STILL held!
+          await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+          await waitFor(() => expect(document.activeElement).toBe(walkRow));
+          // Dispatch repeated Enter keydowns to the restored live row BEFORE keyup!
+          fireEvent.keyDown(walkRow, { key: "Enter", code: "Enter", repeat: true });
+          fireEvent.keyDown(walkRow, { key: "Enter", code: "Enter", repeat: true });
+          // Selection and viewer MUST remain unchanged, and ZERO drafts before release!
+          expect(walkRow.getAttribute("aria-current")).toBe(selBefore);
+          expect(document.querySelector(".journey-file-box")).toBeNull();
+          expect(askCalls).toEqual([]);
+          if (delayedHandoff) {
+            expect(resolveHandoff).not.toBeNull();
+            await act(async () => {
+              resolveHandoff?.();
+              await Promise.resolve();
+              await Promise.resolve();
+            });
+            // More repeated Enter keydowns AFTER cold handoff resolves and STILL BEFORE keyup!
+            fireEvent.keyDown(walkRow, { key: "Enter", code: "Enter", repeat: true });
+            expect(walkRow.getAttribute("aria-current")).toBe(selBefore);
+            expect(document.querySelector(".journey-file-box")).toBeNull();
+            expect(askCalls).toEqual([]);
+          }
+          // Release Enter -> dispatches EXACTLY ONE correct draft and cleans up all listeners!
+          fireEvent.keyUp(walkRow, { key: "Enter", code: "Enter" });
+          await waitFor(() =>
+            expect(askCalls).toEqual([
+              {
+                title: "Harbor walk",
+                link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+              },
+            ]),
+          );
+          expect(walkRow.getAttribute("aria-current")).toBe(selBefore);
+          expect(document.querySelector(".journey-file-box")).toBeNull();
+          expect(listeners.liveCount()).toBe(0);
+        } finally {
+          getSpy?.mockRestore();
+          loadSpy?.mockRestore();
+        }
+      };
+
+      await verifyHeldEnterWithRepeats(false, false);
+      await verifyHeldEnterWithRepeats(true, false);
+      await verifyHeldEnterWithRepeats(false, true);
+      await verifyHeldEnterWithRepeats(true, true);
+
+      // Clear selection before remaining scenarios (first Escape may close Inspector).
+      for (let i = 0; i < 3 && walkRow.getAttribute("aria-current") === "true"; i += 1) {
+        fireEvent.keyDown(walkRow, { key: "Escape", code: "Escape" });
+        fireEvent.keyUp(walkRow, { key: "Escape", code: "Escape" });
       }
-      expect(document.activeElement).toBe(askItem);
-      // Hold Enter down and select Ask via keyboard click (detail === 0).
-      fireEvent.keyDown(askItem, { key: "Enter", code: "Enter" });
-      fireEvent.click(askItem, { detail: 0 });
-      // Menu unmounts and River's real lost() restores focus to walkRow while Enter is STILL held!
-      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-      await waitFor(() => expect(document.activeElement).toBe(walkRow));
-      // Still held -> MUST NOT dispatch yet!
-      expect(askCalls).toEqual([]);
-      // Release Enter -> dispatches EXACTLY ONE correct draft and cleans up all listeners!
-      fireEvent.keyUp(walkRow, { key: "Enter", code: "Enter" });
-      await waitFor(() =>
-        expect(askCalls).toEqual([
-          {
-            title: "Harbor walk",
-            link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
-          },
-        ]),
-      );
-      expect(listeners.liveCount()).toBe(0);
+      await waitFor(() => expect(walkRow).not.toHaveAttribute("aria-current"));
 
       // 2. Pointer menu Ask with delayed cold ASK_HANDOFF.load():
       // (a) undisturbed -> 1 draft, 0 retained listeners;
@@ -2345,6 +2417,348 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
       formatterGate = null;
       listeners.restore();
       stopKeys();
+    }
+  });
+
+  it("disposes real desktopConversation observers and authority subscriptions immediately on blur, focus movement, and watchdog timeout before delayed subject module resolves", async () => {
+    await RIVER_MENU.load();
+    await ASK_HANDOFF.load();
+    const prevCompanion = companionStore.getState();
+    companionStore.setState({
+      on: true,
+      status: {
+        available: true,
+        enabled: true,
+        found: true,
+        version: "1.0.0",
+        connected: true,
+        history: "keeping",
+        reason: null,
+        sentence: "Connected",
+      },
+    });
+
+    const nativeOpens: Array<{ cmd: string; args: unknown }> = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "companion_inside_open" || cmd === "companion_open") {
+        nativeOpens.push({ cmd, args });
+        return true;
+      }
+      return undefined;
+    });
+
+    let resolveSubject: ((mod: typeof subjectModule) => void) | null = null;
+    const armDelayedSubject = () => {
+      resolveSubject = null;
+      setSubjectLoaderForTest(
+        () =>
+          new Promise<typeof subjectModule>((resolve) => {
+            resolveSubject = resolve;
+          }),
+      );
+    };
+
+    // Track exact live window/document observers and store subscriptions.
+    const trackObservers = () => {
+      let nextId = 0;
+      const liveListeners = new Map<number, string>();
+      const byFn = new Map<unknown, Map<string, number[]>>();
+      const liveSubs = new Set<symbol>();
+      const origWinAdd = window.addEventListener.bind(window);
+      const origWinRem = window.removeEventListener.bind(window);
+      const origDocAdd = document.addEventListener.bind(document);
+      const origDocRem = document.removeEventListener.bind(document);
+      const isWatched = (target: string, type: string) =>
+        (target === "win" && (type === "blur" || type === "keeper:drives-changed")) ||
+        (target === "doc" &&
+          (type === "visibilitychange" || type === "focusin" || type === "focusout"));
+      const rec = (
+        target: string,
+        type: string,
+        fn: unknown,
+        opts?: boolean | AddEventListenerOptions,
+      ) => {
+        if (!isWatched(target, type)) return;
+        const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+        const k = `${target}:${type}:${cap ? "c" : "b"}`;
+        const id = ++nextId;
+        liveListeners.set(id, k);
+        let map = byFn.get(fn);
+        if (map === undefined) {
+          map = new Map();
+          byFn.set(fn, map);
+        }
+        const ids = map.get(k) ?? [];
+        ids.push(id);
+        map.set(k, ids);
+        const sig = typeof opts === "object" && opts !== null ? opts.signal : undefined;
+        sig?.addEventListener(
+          "abort",
+          () => {
+            liveListeners.delete(id);
+            const cur = map?.get(k);
+            if (cur !== undefined) {
+              const idx = cur.indexOf(id);
+              if (idx >= 0) cur.splice(idx, 1);
+            }
+          },
+          { once: true },
+        );
+      };
+      const unrec = (
+        target: string,
+        type: string,
+        fn: unknown,
+        opts?: boolean | EventListenerOptions,
+      ) => {
+        if (!isWatched(target, type)) return;
+        const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+        const k = `${target}:${type}:${cap ? "c" : "b"}`;
+        const ids = byFn.get(fn)?.get(k);
+        const id = ids?.pop();
+        if (id !== undefined) liveListeners.delete(id);
+      };
+      const spies: Array<{ mockRestore(): void }> = [
+        vi.spyOn(window, "addEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | AddEventListenerOptions,
+        ) => {
+          rec("win", type, fn, opts);
+          return origWinAdd(type, fn, opts);
+        }) as typeof window.addEventListener),
+        vi.spyOn(window, "removeEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | EventListenerOptions,
+        ) => {
+          unrec("win", type, fn, opts);
+          return origWinRem(type, fn, opts);
+        }) as typeof window.removeEventListener),
+        vi.spyOn(document, "addEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | AddEventListenerOptions,
+        ) => {
+          rec("doc", type, fn, opts);
+          return origDocAdd(type, fn, opts);
+        }) as typeof document.addEventListener),
+        vi.spyOn(document, "removeEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | EventListenerOptions,
+        ) => {
+          unrec("doc", type, fn, opts);
+          return origDocRem(type, fn, opts);
+        }) as typeof document.removeEventListener),
+      ];
+      const watchStore = <TState,>(
+        store: { subscribe: (listener: (state: TState, prevState: TState) => void) => () => void },
+        name: string,
+      ) => {
+        const orig = store.subscribe.bind(store);
+        spies.push(
+          vi.spyOn(store, "subscribe").mockImplementation((listener) => {
+            const sym = Symbol(name);
+            liveSubs.add(sym);
+            const off = orig(listener);
+            return () => {
+              liveSubs.delete(sym);
+              off();
+            };
+          }),
+        );
+      };
+      watchStore(companionStore, "companion");
+      watchStore(accountsStore, "accounts");
+      watchStore(accountStore, "account");
+      watchStore(shellRegistryStore, "registry");
+      return {
+        listeners: () => liveListeners.size,
+        subs: () => liveSubs.size,
+        restore: () => {
+          for (const spy of spies) spy.mockRestore();
+        },
+      };
+    };
+
+    const obs = trackObservers();
+    try {
+      // Part A: Full RiverView wired with the REAL desktopJourneyShell.conversation (desktopConversation)!
+      fakeClient();
+      const view = render(<RiverView shell={{ ...desktopJourneyShell, places: undefined }} />);
+      await waitFor(() => expect(button(RIVER_IDS.notes)).toBeInTheDocument());
+      await travel(RIVER_IDS.notes);
+      await travel(RIVER_IDS.journal);
+      await travel(RIVER_IDS.y2026);
+      const walkRow = document.querySelector<HTMLElement>(
+        `[data-row="${RIVER_IDS.harborWalk}"]`,
+      ) as HTMLElement;
+      const lightRow = document.querySelector<HTMLElement>(
+        `[data-row="${RIVER_IDS.winterLight}"]`,
+      ) as HTMLElement;
+      const baseListeners = obs.listeners();
+      const baseSubs = obs.subs();
+
+      const startMenuAsk = async () => {
+        armDelayedSubject();
+        act(() => walkRow.focus());
+        fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+          detail: 1,
+        });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        await waitFor(() => expect(resolveSubject).not.toBeNull());
+        expect(obs.listeners()).toBeGreaterThan(baseListeners);
+      };
+
+      // River 1: Window blur while delayed subject module is pending -> ALL Ask listeners drop BEFORE resolve,
+      // and resolving later produces 0 late drafts and 0 refusal banners!
+      await startMenuAsk();
+      window.dispatchEvent(new Event("blur"));
+      expect(obs.listeners()).toBe(baseListeners);
+      expect(obs.subs()).toBe(baseSubs);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      // River 2: Focus movement while delayed subject module is pending -> ALL Ask listeners drop BEFORE resolve!
+      await startMenuAsk();
+      act(() => lightRow.focus());
+      expect(obs.listeners()).toBe(baseListeners);
+      expect(obs.subs()).toBe(baseSubs);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      // River 3: Watchdog timeout while delayed subject module is pending -> ALL Ask listeners drop BEFORE resolve,
+      // timeout sentence appears once, and resolving later produces 0 late drafts and NO ASK_NOT_OPENED refusal!
+      act(() => walkRow.focus());
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      const timeoutItem = await screen.findByRole("menuitem", { name: /Ask about this…/ });
+      vi.useFakeTimers();
+      try {
+        armDelayedSubject();
+        fireEvent.click(timeoutItem, { detail: 1 });
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.queryByRole("menu")).toBeNull();
+        expect(resolveSubject).not.toBeNull();
+        expect(obs.listeners()).toBeGreaterThan(baseListeners);
+        await act(async () => {
+          vi.advanceTimersByTime(ASKS_WITHIN_MS);
+          await Promise.resolve();
+        });
+        expect(obs.listeners()).toBe(baseListeners);
+        expect(obs.subs()).toBe(baseSubs);
+        expect(screen.getByRole("alert")).toHaveTextContent(ASK_TIMED_OUT);
+        await act(async () => {
+          resolveSubject?.(subjectModule);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(nativeOpens).toEqual([]);
+        expect(screen.getByRole("alert")).toHaveTextContent(ASK_TIMED_OUT);
+        expect(screen.queryByText(ASK_NOT_OPENED)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // Unmount RiverView -> ALL desktop authority subscriptions and listeners drop to absolute 0!
+      view.unmount();
+      expect(obs.listeners()).toBe(0);
+      expect(obs.subs()).toBe(0);
+
+      // Part B: Direct real desktopConversation + real askAbout from absolute 0 baseline ->
+      // prove desktopConversation's own blur/visibilitychange/keeper:drives-changed listeners AND
+      // all 4 store authority subscriptions (companion, accounts, account, registry) jump > 0 on ask
+      // and drop to EXACTLY 0 BEFORE the delayed subject module resolves on blur, cancellation, and timeout!
+      const subject = {
+        title: "Harbor walk",
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+      };
+      const conv = desktopJourneyShell.conversation;
+      expect(conv).toBeDefined();
+
+      // Direct 1: Blur -> exact 0 listeners and exact 0 store subscriptions BEFORE resolve; 0 drafts, 0 refusals!
+      const refuseBlur = vi.fn();
+      armDelayedSubject();
+      expect(askAbout(subject, conv, refuseBlur)).toBe(true);
+      expect(resolveSubject).not.toBeNull();
+      expect(obs.listeners()).toBeGreaterThan(0);
+      expect(obs.subs()).toBe(4);
+      window.dispatchEvent(new Event("blur"));
+      expect(obs.listeners()).toBe(0);
+      expect(obs.subs()).toBe(0);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(refuseBlur).not.toHaveBeenCalled();
+
+      // Direct 2: Caller cancellation (signal abort, as on focus move) -> exact 0 listeners & exact 0 store subs BEFORE resolve!
+      const refuseCancel = vi.fn();
+      const cancelAc = new AbortController();
+      armDelayedSubject();
+      expect(askAbout(subject, conv, refuseCancel, { signal: cancelAc.signal })).toBe(true);
+      expect(resolveSubject).not.toBeNull();
+      expect(obs.listeners()).toBeGreaterThan(0);
+      expect(obs.subs()).toBe(4);
+      cancelAc.abort();
+      expect(obs.listeners()).toBe(0);
+      expect(obs.subs()).toBe(0);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(refuseCancel).not.toHaveBeenCalled();
+
+      // Direct 3: Watchdog timeout -> exact 0 listeners & exact 0 store subs BEFORE resolve; 0 late drafts, only timeout banner!
+      vi.useFakeTimers();
+      try {
+        const refuseTimeout = vi.fn();
+        armDelayedSubject();
+        expect(askAbout(subject, conv, refuseTimeout)).toBe(true);
+        expect(resolveSubject).not.toBeNull();
+        expect(obs.listeners()).toBeGreaterThan(0);
+        expect(obs.subs()).toBe(4);
+        await act(async () => {
+          vi.advanceTimersByTime(ASKS_WITHIN_MS);
+          await Promise.resolve();
+        });
+        expect(obs.listeners()).toBe(0);
+        expect(obs.subs()).toBe(0);
+        expect(refuseTimeout).toHaveBeenCalledTimes(1);
+        expect(refuseTimeout).toHaveBeenCalledWith(ASK_TIMED_OUT);
+        await act(async () => {
+          resolveSubject?.(subjectModule);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(nativeOpens).toEqual([]);
+        expect(refuseTimeout).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      setSubjectLoaderForTest(null);
+      obs.restore();
+      clearMocks();
+      companionStore.setState(prevCompanion);
     }
   });
 

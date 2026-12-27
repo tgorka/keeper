@@ -186,6 +186,12 @@ export interface AskAttemptOptions {
   actionId?: number;
   /** Returns `false` if this Ask timed out, was superseded, blurred, or lost authority/target. */
   isCurrent?: () => boolean;
+  /** Aborted immediately when the caller cancels or the Ask watchdog expires. */
+  signal?: AbortSignal;
+  /** Called by the adapter when the attempt is abandoned locally (blur, hide, authority shift) rather than refused. */
+  onAbandoned?: () => void;
+  /** Called synchronously once pre-IPC checks pass and native open has been dispatched. */
+  onDispatched?: () => void;
 }
 
 /** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17; story 3.4). */

@@ -10,10 +10,9 @@
 use crate::{ProgressObserver, ProgressPhase, ProgressState};
 use ssp2::encode_message;
 use std::borrow::Cow;
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rusqlite::types::{ToSqlOutput, Value as SqlValue, ValueRef};
@@ -632,6 +631,16 @@ pub struct SyncClient {
     /// A coalesced apply transaction of the current response failed; every
     /// later observation of that response fails until it ends.
     coalesced_failure: Option<String>,
+    /// Optional seqlock write-generation counter (`even` = idle, `odd` = SQLite
+    /// commit in progress) bracketed around every outermost SQLite write commit.
+    write_gen: Option<Arc<AtomicU64>>,
+    /// Nesting depth of explicit savepoints opened from autocommit mode so
+    /// nested `RELEASE` statements inside a coalesced apply or `BEGIN IMMEDIATE`
+    /// transaction never double-bump `write_gen`.
+    outer_savepoint_depth: Cell<u32>,
+    /// Re-entrancy guard ensuring one outermost SQLite commit brackets
+    /// `write_gen` once.
+    write_commit_active: Cell<bool>,
 }
 
 /// SPEC §1.4 rule 4: the frames and blocks of one response share one local
@@ -639,6 +648,7 @@ pub struct SyncClient {
 /// state captured at its `BEGIN` is restored when its `COMMIT` fails.
 struct CoalescedApply {
     rows: usize,
+    dirty: bool,
     rollback: Rollback,
 }
 
@@ -2182,6 +2192,9 @@ impl SyncClient {
             query_failures: Vec::new(),
             coalesced: None,
             coalesced_failure: None,
+            write_gen: None,
+            outer_savepoint_depth: Cell::new(0),
+            write_commit_active: Cell::new(false),
         };
         // The row write path leans on the prepared-statement cache (two
         // insert statements per synced table, plus the bookkeeping
@@ -2654,6 +2667,51 @@ impl SyncClient {
     fn delete_meta(&self, key: &str) -> Result<(), String> {
         meta_delete(&self.conn, key)
             .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))
+    }
+
+    /// Attach an atomic seqlock write-generation counter (`even` = idle,
+    /// `odd` = SQLite write commit in progress). Every outermost SQLite write
+    /// commit advances it `2k -> 2k+1` before committing and `2k+1 -> 2k+2`
+    /// immediately after committing.
+    pub fn set_write_generation(&mut self, write_gen: Arc<AtomicU64>) {
+        self.write_gen = Some(write_gen);
+    }
+
+    fn bracket_commit_slot<T>(
+        write_gen: Option<&Arc<AtomicU64>>,
+        active: &Cell<bool>,
+        is_outermost: bool,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let Some(gen) = write_gen.filter(|_| is_outermost) else {
+            return f();
+        };
+        if active.get() {
+            return f();
+        }
+        struct Guard<'a> {
+            gen: &'a AtomicU64,
+            active: &'a Cell<bool>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.active.set(false);
+                self.gen.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        active.set(true);
+        gen.fetch_add(1, Ordering::SeqCst);
+        let _guard = Guard { gen, active };
+        f()
+    }
+
+    fn bracket_write_commit<T>(&self, is_outermost: bool, f: impl FnOnce() -> T) -> T {
+        Self::bracket_commit_slot(
+            self.write_gen.as_ref(),
+            &self.write_commit_active,
+            is_outermost,
+            f,
+        )
     }
 
     /// §7.1: the durable outbox in FIFO order, in schema-agnostic local form.
@@ -3436,9 +3494,37 @@ impl SyncClient {
         if self.coalesced.is_some() && self.conn.is_autocommit() {
             return Err("the coalesced apply transaction was rolled back".to_owned());
         }
+        let opened_outer = self.conn.is_autocommit();
         self.conn
             .execute_batch(&format!("SAVEPOINT {name}"))
-            .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))
+            .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+        if opened_outer {
+            self.outer_savepoint_depth.set(1);
+        } else {
+            let depth = self.outer_savepoint_depth.get();
+            if depth > 0 {
+                self.outer_savepoint_depth.set(depth + 1);
+            }
+        }
+        Ok(())
+    }
+
+    fn release_observation(&self, name: &str, modified: bool) -> Result<(), String> {
+        let depth = self.outer_savepoint_depth.get();
+        let is_outermost = modified && depth == 1 && self.coalesced.is_none();
+        let res = self.bracket_write_commit(is_outermost, || {
+            self.conn
+                .execute_batch(&format!("RELEASE {name}"))
+                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))
+        });
+        if res.is_ok() {
+            if self.conn.is_autocommit() {
+                self.outer_savepoint_depth.set(0);
+            } else if depth > 0 {
+                self.outer_savepoint_depth.set(depth - 1);
+            }
+        }
+        res
     }
 
     /// SPEC §1.4 rule 4: open a coalesced apply transaction unless a caller
@@ -3452,6 +3538,7 @@ impl SyncClient {
             .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
         self.coalesced = Some(CoalescedApply {
             rows: 0,
+            dirty: false,
             rollback: self.capture(),
         });
         Ok(())
@@ -3519,21 +3606,26 @@ impl SyncClient {
         let Some(open) = self.coalesced.take() else {
             return Ok(());
         };
+        let dirty = open.dirty || open.rows > 0;
         let committed = if self.conn.is_autocommit() {
             Err("the coalesced apply transaction was rolled back".to_owned())
         } else {
-            self.conn
-                .execute_batch("COMMIT")
-                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))
+            self.bracket_write_commit(dirty, || {
+                let res = self
+                    .conn
+                    .execute_batch("COMMIT")
+                    .map_err(|error| Self::sqlite_failure(&self.storage_failure, error));
+                if res.is_err() && !self.conn.is_autocommit() {
+                    if let Err(rollback) = self.conn.execute_batch("ROLLBACK") {
+                        let _ = Self::sqlite_failure(&self.storage_failure, rollback);
+                    }
+                }
+                res
+            })
         };
         let Err(error) = committed else {
             return Ok(());
         };
-        if !self.conn.is_autocommit() {
-            if let Err(rollback) = self.conn.execute_batch("ROLLBACK") {
-                let _ = Self::sqlite_failure(&self.storage_failure, rollback);
-            }
-        }
         self.restore(open.rollback);
         self.coalesced_failure = Some(error.clone());
         Err(error)
@@ -3559,6 +3651,14 @@ impl SyncClient {
                 }
             }
         }
+        if self.conn.is_autocommit() {
+            self.outer_savepoint_depth.set(0);
+        } else {
+            let depth = self.outer_savepoint_depth.get();
+            if depth > 0 {
+                self.outer_savepoint_depth.set(depth - 1);
+            }
+        }
     }
 
     fn finish_observation(
@@ -3577,10 +3677,11 @@ impl SyncClient {
             batch.outcomes = true;
         }
         if !batch.touched() {
-            self.conn
-                .execute_batch(&format!("RELEASE {name}"))
-                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+            self.release_observation(name, false)?;
             return Ok(());
+        }
+        if let Some(open) = &mut self.coalesced {
+            open.dirty = true;
         }
         let revision = self
             .local_revision()?
@@ -3617,9 +3718,7 @@ impl SyncClient {
             outcomes_changed: batch.outcomes,
             applied_commits: Vec::new(),
         };
-        self.conn
-            .execute_batch(&format!("RELEASE {name}"))
-            .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+        self.release_observation(name, true)?;
         let mut diagnostic_tables = event
             .tables
             .iter()
@@ -3911,10 +4010,11 @@ impl SyncClient {
             Ok(())
         })();
         let outcome = match guarded {
-            Ok(()) => self
-                .conn
-                .execute_batch("COMMIT")
-                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error)),
+            Ok(()) => self.bracket_write_commit(true, || {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))
+            }),
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {
@@ -3922,6 +4022,7 @@ impl SyncClient {
                 // Keep a failed rollback's typed storage classification.
                 let _ = Self::sqlite_failure(&self.storage_failure, rollback);
             }
+            self.outer_savepoint_depth.set(0);
             self.schema = prior_schema;
             self.restore(rollback);
             // Prepared insert statements were derived from the reverted schema.
@@ -4479,6 +4580,7 @@ impl SyncClient {
                         failure.get_or_insert_with(|| QueryReadFailure::from(error.clone()));
                     failure.rollback_failure = Some(Box::new(QueryReadFailure::from(rollback)));
                 }
+                self.outer_savepoint_depth.set(0);
             } else {
                 self.rollback_observation("syncular_outbox_drop");
             }
@@ -4755,9 +4857,9 @@ impl SyncClient {
             self.rollback_observation("syncular_fts_schema");
             return Err(error);
         }
-        if let Err(error) = self.conn.execute_batch("RELEASE syncular_fts_schema") {
+        if let Err(error) = self.release_observation("syncular_fts_schema", true) {
             self.rollback_observation("syncular_fts_schema");
-            return Err(error.to_string());
+            return Err(error);
         }
         Ok(())
     }
@@ -5567,9 +5669,7 @@ impl SyncClient {
                 changed |= held;
                 ids.push(id);
             }
-            self.conn
-                .execute_batch("RELEASE syncular_subscribe")
-                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+            self.release_observation("syncular_subscribe", changed)?;
             Ok(ids)
         })();
         let ids = match registered {
@@ -6821,6 +6921,7 @@ impl SyncClient {
                             failure.get_or_insert_with(|| QueryReadFailure::from(error.clone()));
                         failure.rollback_failure = Some(Box::new(QueryReadFailure::from(rollback)));
                     }
+                    self.outer_savepoint_depth.set(0);
                 } else {
                     self.rollback_observation("syncular_value_recovery");
                 }
@@ -12286,8 +12387,13 @@ impl SyncClient {
             rusqlite::params![blob_id, media_type, now],
         )
         .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
-        tx.commit()
-            .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+        let write_gen = self.write_gen.as_ref();
+        let active = &self.write_commit_active;
+        let storage_failure = &self.storage_failure;
+        Self::bracket_commit_slot(write_gen, active, true, || {
+            tx.commit()
+                .map_err(|error| Self::sqlite_failure(storage_failure, error))
+        })?;
         self.enforce_blob_cache_cap();
         let mut obj = Map::new();
         obj.insert("blobId".to_owned(), Value::from(blob_id));
@@ -12910,15 +13016,28 @@ impl SyncClient {
                     self.create_fts_triggers(table, index)?;
                 }
             }
-            self.conn
-                .execute_batch("RELEASE syncular_overlay")
-                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+            self.release_observation("syncular_overlay", true)?;
             Ok(())
         })();
+        if rebuilt.is_ok() {
+            if let Some(open) = &mut self.coalesced {
+                open.dirty = true;
+            }
+        }
         if rebuilt.is_err() {
-            self.conn
+            let rollback_res = self
+                .conn
                 .execute_batch("ROLLBACK TO syncular_overlay; RELEASE syncular_overlay")
-                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error));
+            if self.conn.is_autocommit() {
+                self.outer_savepoint_depth.set(0);
+            } else {
+                let depth = self.outer_savepoint_depth.get();
+                if depth > 0 {
+                    self.outer_savepoint_depth.set(depth - 1);
+                }
+            }
+            rollback_res?;
         } else {
             self.overlay_dirty.set(false);
         }

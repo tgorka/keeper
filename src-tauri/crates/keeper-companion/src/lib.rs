@@ -147,7 +147,7 @@ type SwitchProbeOutcome = Option<Result<(bool, SwitchGen), ()>>;
 struct SwitchProbeFlight {
     gen_before: SwitchGen,
     done: tokio::sync::watch::Sender<SwitchProbeOutcome>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     waiters: tokio::sync::watch::Sender<usize>,
 }
 
@@ -337,7 +337,7 @@ impl Companion {
             let plan = {
                 let mut state = lock(&self.switch_probe.state);
                 if let Some(active) = state.as_ref() {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     active.waiters.send_modify(|n| *n = n.saturating_add(1));
                     Plan::Wait {
                         rx: active.done.subscribe(),
@@ -348,7 +348,7 @@ impl Companion {
                     let flight = Arc::new(SwitchProbeFlight {
                         gen_before: caller_gen,
                         done: tokio::sync::watch::Sender::new(None),
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         waiters: tokio::sync::watch::Sender::new(0),
                     });
                     let rx = flight.done.subscribe();
@@ -388,7 +388,7 @@ impl Companion {
                         let flight = Arc::new(SwitchProbeFlight {
                             gen_before: gen_now,
                             done: tokio::sync::watch::Sender::new(None),
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-support"))]
                             waiters: tokio::sync::watch::Sender::new(0),
                         });
                         let rx = flight.done.subscribe();
@@ -465,8 +465,8 @@ impl Companion {
         Ok(gen_after)
     }
 
-    #[cfg(test)]
-    pub(crate) fn switch_probe_waiters_rx(&self) -> Option<tokio::sync::watch::Receiver<usize>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn switch_probe_waiters_rx(&self) -> Option<tokio::sync::watch::Receiver<usize>> {
         lock(&self.switch_probe.state)
             .as_ref()
             .map(|flight| flight.waiters.subscribe())

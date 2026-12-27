@@ -188,6 +188,8 @@ export interface River extends RiverState {
   stay(): void;
   /** How many stones the right bank draws: flags beside it may leave room for fewer than a page. */
   setBankShown(count: number): void;
+  /** Whether the currently displayed frame holds fresh, non-invalidated evidence for `drive` (`driveKey(drive)`). */
+  isFrameDriveFresh(drive: string): boolean;
   retry(): void;
 }
 
@@ -258,6 +260,16 @@ export function useRiver(start?: RiverFocus, queries = true): River {
   const failures = useRef(0);
   /** The most stones the bank draws at once. */
   const bankShown = useRef(Number.POSITIVE_INFINITY);
+  /** Per-drive invalidation generation (superseding tick, overflow, watch loss, retry). */
+  const driveGen = useRef(new Map<string, number>());
+  /** Drives (`driveKey`) whose currently displayed frame evidence is fresh at the current generation. */
+  const freshFrameDrives = useRef(new Set<string>());
+  const invalidateDrive = useCallback((drive: DomainVm) => {
+    const key = driveKey(drive);
+    driveGen.current.set(key, (driveGen.current.get(key) ?? 0) + 1);
+    freshFrameDrives.current.delete(key);
+  }, []);
+  const isFrameDriveFresh = useCallback((key: string) => freshFrameDrives.current.has(key), []);
 
   /** Read `request` and draw it; what became of it, `null` when another overtook it. */
   const load = useCallback(
@@ -280,8 +292,11 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       setState((s) =>
         s.asked === request ? s : { ...s, asked: request, going: step ? request.focus : s.going },
       );
+      const captureDriveGens = () =>
+        new Map(atlas.drives.map((d) => [driveKey(d), driveGen.current.get(driveKey(d)) ?? 0]));
       try {
         let settled = request;
+        let readGen = captureDriveGens();
         let frame = await frameOf(atlas, settled);
         // Every frame says its own depth: keep it, so a later page size is right. A frame whose landscape holds another page size than the one asked is asked once
         // more (E02-REQ-47) — a cold open below the root.
@@ -289,10 +304,27 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         if (depth !== settled.depth) {
           const resized = pageSizeFor(depth) !== pageSizeFor(settled.depth);
           settled = { ...settled, depth };
-          if (resized && mine === seq.current) frame = await frameOf(atlas, settled);
+          if (resized && mine === seq.current) {
+            readGen = captureDriveGens();
+            frame = await frameOf(atlas, settled);
+          }
         }
         if (mine !== seq.current) return null;
         pending.current = null;
+        const nextFresh = new Set<string>();
+        for (const drive of atlas.drives) {
+          const key = driveKey(drive);
+          if (
+            (driveGen.current.get(key) ?? 0) === readGen.get(key) &&
+            !settled.hidden.includes(key) &&
+            !atlas.absent.has(key) &&
+            !frame.failed.includes(drive.domain) &&
+            key in frame.revisions
+          ) {
+            nextFresh.add(key);
+          }
+        }
+        freshFrameDrives.current = nextFresh;
         const nextBankKey = bankKeyOf(frame, settled.hidden);
         const prevBankKey = bankKey.current;
         if (prevBankKey !== nextBankKey) {
@@ -368,6 +400,8 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     client.call("app.domains", {}).then(
       (answer) => {
         if (!live.current) return;
+        driveGen.current.clear();
+        freshFrameDrives.current.clear();
         const atlas = new Atlas(client, answer.domains, queries);
         const focus = wanted.current;
         let request = FIRST_REQUEST;
@@ -456,14 +490,16 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       }));
     const onEvent = (drive: DomainVm, event: GraphWatchOutput) => {
       if (stopped) return;
+      const key = driveKey(drive);
+      const now = latest.current;
+      const read = now.frame?.revisions[key];
+      const superseded = event.more || event.revision !== read;
+      if (superseded) invalidateDrive(drive);
       if (isQuiet()) {
-        const key = driveKey(drive);
         held.set(key, [drive, held.has(key) ? { ...event, more: true } : event]);
         return;
       }
-      const now = latest.current;
-      const read = now.frame?.revisions[driveKey(drive)];
-      if (event.more || event.revision !== read) atlas.forget(drive);
+      if (superseded) atlas.forget(drive);
       // The panels re-read on every tick, whatever the map does with it (journey E02 S3).
       pushTick(event);
       if (now.status !== "ready") return;
@@ -484,7 +520,10 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       void reread();
     };
     const lost = (drive: DomainVm) => {
-      if (!stopped) pushTick({ domain: drive.domain, revision: "", changed: [], more: true });
+      if (stopped) return;
+      atlas.forget(drive);
+      invalidateDrive(drive);
+      pushTick({ domain: drive.domain, revision: "", changed: [], more: true });
     };
     const open = (drive: DomainVm, again: boolean) => {
       const watch = client.watch(
@@ -528,13 +567,16 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     const wait = Math.min(FIRST_WAIT_MS * 3 ** waits.current, LONGEST_WAIT_MS);
     const timer = setTimeout(() => {
       waits.current += 1;
-      for (const drive of atlas.missing) atlas.forget(drive);
+      for (const drive of atlas.missing) {
+        atlas.forget(drive);
+        invalidateDrive(drive);
+      }
       setWatchEpoch((n) => n + 1);
       // A step on its way is read again, never dropped for the frame on screen.
       void load(atlas, pending.current?.request ?? latest.current.shown, false);
     }, wait);
     return () => clearTimeout(timer);
-  }, [missing, atlas, load, state.frame]);
+  }, [missing, atlas, load, invalidateDrive, state.frame]);
 
   // The paint mark of each settled step, once its frame is in the DOM and the browser has had a
   // frame to draw it. A later step never cancels an earlier one's pending mark; unmount does.
@@ -780,6 +822,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     setBankShown: useCallback((count) => {
       bankShown.current = count;
     }, []),
+    isFrameDriveFresh,
     retry: useCallback(() => {
       const now = latest.current;
       if (now.atlas === null || now.absent !== null) {
@@ -787,9 +830,10 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         return;
       }
       now.atlas.forget();
+      for (const drive of now.atlas.drives) invalidateDrive(drive);
       // A watch that failed or was refused (the graph not here yet) is open again after Retry.
       setWatchEpoch((n) => n + 1);
       void load(now.atlas, now.asked, true);
-    }, [load, loadDomains]),
+    }, [load, loadDomains, invalidateDrive]),
   };
 }

@@ -30,6 +30,7 @@ import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { nodeLink } from "@/lib/links/keeper-link";
+import type { RoomOnRiver } from "@/lib/room/ground";
 import { LIGHT_LABEL } from "./ambience.ts";
 import { ASK_ABOUT, askAboutHint, canAskAbout } from "./ask-gate";
 import { type AskNodeResolution, resolveAtlasNode, resolveSearchHit } from "./ask-target";
@@ -111,6 +112,8 @@ interface MenuTools {
   inspectorOpen: boolean;
   ambience: Ambience;
   talk: TalkState | null;
+  room: RoomOnRiver | null;
+  askBeside: boolean;
   goPlace(id: string): void;
   within: string;
   searchChord: string;
@@ -121,7 +124,10 @@ interface MenuTools {
   showOnMap(hit: FinderHit, drive: DomainVm): void;
   pickFound(id: string): void;
   askAgain(part: Partial<SearchQuestion>): void;
-  askNode(resolution: AskNodeResolution, options?: { keyboard?: boolean }): void;
+  askNode(
+    resolution: AskNodeResolution,
+    options?: { keyboard?: boolean; activationKey?: string },
+  ): void;
   inspectorChoice: { nodeId: string | null; at: Place | null; open: boolean };
   linuxAskShortcuts: boolean;
 }
@@ -158,7 +164,9 @@ function menuFor({
   setInspector,
   inspectorOpen,
   ambience,
-  talk,
+  talk: rawTalk,
+  room,
+  askBeside,
   goPlace,
   within,
   searchChord,
@@ -176,6 +184,17 @@ function menuFor({
   linuxAskShortcuts,
 }: MenuTools) {
   const windows = places.byId.get("windows")?.ties;
+  const talk =
+    rawTalk === null
+      ? null
+      : room === null || askBeside
+        ? rawTalk
+        : {
+            ...rawTalk,
+            label: `Ask ${rawTalk.name}`,
+            shortcut: undefined,
+            turn: () => room.door.leave(() => rawTalk.ask()),
+          };
   const { shown } = river;
   // Where the map is only read, no menu has a way to change it (`lib/viewers/may-change.ts`).
   const mayChange = shell?.changes !== false;

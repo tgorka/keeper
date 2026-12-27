@@ -24,7 +24,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { underDialog } from "@/lib/chord";
-import type { DomainVm } from "@/lib/core/gen/operations";
+import type { DomainVm, GraphRiverEdgeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
   DRAWN_FACE,
@@ -46,6 +46,8 @@ import {
   edgeMiddle,
   edgePath,
   type KeyAction,
+  type Landscape,
+  type PlacedStone,
   type Point,
   type Rect,
   uprightPath,
@@ -1690,6 +1692,38 @@ export function bankEdges(
           : { from: placeStone, to: endId }),
     };
   });
+}
+
+/** Placement of a feature's stone and its neighbours in the river. */
+export function placePlacement(
+  waiting: readonly PlacedStone[],
+  neighbours: number,
+  slotCount: number,
+  landscape: Pick<Landscape, "river" | "right">,
+  placeStoneVm: GraphRiverStoneVm,
+  placeStoneId: string,
+  neighbourId: (at: number) => string,
+) {
+  return {
+    placed: [
+      { stone: placeStoneVm, place: "river" as const, slot: landscape.river },
+      ...waiting,
+      ...Array.from({ length: Math.min(neighbours, slotCount) }, (_, i) => ({
+        stone: {
+          ...placeStoneVm,
+          node: { ...placeStoneVm.node, id: neighbourId(i) },
+          role: "child" as const,
+          bank: placeStoneId,
+        },
+        place: "right" as const,
+        slot: landscape.right[i],
+      })),
+    ],
+    effectiveBank: undefined,
+    effectiveEdges: [] as GraphRiverEdgeVm[],
+    maxScrollOffset: 0,
+    currentScrollOffset: 0,
+  };
 }
 
 /** Whether a captured `place:` edge still matches a live bank link (id, verb, direction, and endpoints). */

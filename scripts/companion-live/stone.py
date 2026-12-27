@@ -5,6 +5,7 @@ asked about. The page and the person's hand are `joint.Whole`'s.
 """
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -392,6 +393,7 @@ ALT_TIDE_TITLE = "Alt harbor tide notes"
 ALT_ROOT_NODE = node_id(23)
 LINKED_OTHERS_SWITCH = "Show conversations of my other machines"
 ABOUT_POLL_INTERVAL_S = 0.30
+ABOUT_COOLDOWN_WINDOW_MS = 250
 
 
 class _LoopbackSpy:
@@ -599,6 +601,70 @@ def _assert_forced_cooldown_busy(said, context=""):
     )
 
 
+def _classify_forced_cooldown_sample(res, window_ms=ABOUT_COOLDOWN_WINDOW_MS):
+    """Classify one back-to-back `companion.about_node` pair sample using the
+    whole-pair elapsed duration (`pairMs`, from before call 1 through completion
+    of call 2) against `window_ms` (250 ms).
+
+    Returns `"busy"` only when call 1 succeeded and call 2 returned
+    `REFUSED / neighbours_busy` strictly inside `window_ms` (`pairMs < window_ms`).
+    Returns `"inconclusive"` (retryable within the caller's deadline) when call 1
+    hit pre-existing `REFUSED / neighbours_busy`, or when `pairMs >= window_ms`
+    and call 2 did not fail with an unexpected error.
+    Raises `AssertionError` immediately on any unexpected error (regardless of
+    timing), any malformed payload/timing, or any in-window success (`pairMs < window_ms`).
+    """
+    assert isinstance(res, dict) and isinstance(res.get("first"), dict), (
+        f"forced cooldown probe did not answer: {res!r}"
+    )
+    first = res["first"]
+    if "error" in first:
+        if _is_busy_error(first["error"]):
+            return "inconclusive"
+        raise AssertionError(
+            f"forced cooldown first call failed unexpectedly: {first['error']!r}"
+        )
+    assert "value" in first, f"forced cooldown first call missing value/error: {res!r}"
+
+    second = res.get("second")
+    assert isinstance(second, dict) and ("error" in second or "value" in second), (
+        f"forced cooldown follow-up missing value/error: {res!r}"
+    )
+    first_ms = res.get("firstMs")
+    second_ms = res.get("secondMs")
+    pair_ms = res.get("pairMs")
+    for label, val in (("firstMs", first_ms), ("secondMs", second_ms), ("pairMs", pair_ms)):
+        assert (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(val)
+            and val >= 0
+        ), f"forced cooldown invalid timing {label}={val!r}: {res!r}"
+    assert pair_ms + 1e-6 >= first_ms and pair_ms + 1e-6 >= second_ms, (
+        f"forced cooldown inconsistent timings "
+        f"(firstMs={first_ms}, secondMs={second_ms}, pairMs={pair_ms}): {res!r}"
+    )
+
+    if "error" in second:
+        if not _is_busy_error(second["error"]):
+            raise AssertionError(
+                f"forced cooldown follow-up returned unexpected error "
+                f"(firstMs={first_ms:.1f}, secondMs={second_ms:.1f}, pairMs={pair_ms:.1f}): "
+                f"{second['error']!r}"
+            )
+        if pair_ms < window_ms:
+            return "busy"
+        return "inconclusive"
+
+    if pair_ms < window_ms:
+        raise AssertionError(
+            f"forced cooldown follow-up succeeded inside {window_ms} ms window "
+            f"(firstMs={first_ms:.1f}, secondMs={second_ms:.1f}, pairMs={pair_ms:.1f}): "
+            f"{second!r}"
+        )
+    return "inconclusive"
+
+
 def _require_visible_composer_text(state, how):
     """Require a present, visible, editable composer returning a concrete string
     (never None). Fails immediately on disappearance instead of coercing to ''."""
@@ -617,6 +683,114 @@ def _assert_composer_cleared(state, how):
     normalized = text.strip()
     assert normalized == "", f"composer not empty after clear ({how}): {text!r}"
     return normalized
+
+
+def _assert_composer_caret_at_end(caret_state, expected_line, how):
+    """Verify the visible editable composer is focused with a collapsed caret placed
+    at the very end of its content (nothing after the caret, and the intact subject
+    line strictly before the caret)."""
+    assert isinstance(caret_state, dict), f"composer caret state unavailable ({how}): {caret_state!r}"
+    assert caret_state.get("present") is True, f"composer missing for caret ({how}): {caret_state!r}"
+    assert caret_state.get("visible") is True, f"composer hidden for caret ({how}): {caret_state!r}"
+    assert caret_state.get("editable") is True, f"composer not editable for caret ({how}): {caret_state!r}"
+    assert caret_state.get("focused") is True, f"composer not focused for caret ({how}): {caret_state!r}"
+    assert caret_state.get("collapsed") is True, f"composer selection not collapsed ({how}): {caret_state!r}"
+    assert caret_state.get("atEnd") is True, f"composer caret not at end ({how}): {caret_state!r}"
+    after_text = caret_state.get("afterText")
+    assert after_text == "", f"composer has text after caret ({how}): {after_text!r}"
+    before_text = caret_state.get("beforeText")
+    assert isinstance(before_text, str), f"composer beforeText missing ({how}): {caret_state!r}"
+    assert expected_line in before_text.replace("\r\n", "\n"), (
+        f"composer caret is not after intact subject line {expected_line!r} ({how}): {before_text!r}"
+    )
+
+
+def _assert_composer_prefix_and_body(state, expected_line, expected_body, how, canary=None):
+    """Before Send, verify the visible editable composer still starts with the exact
+    intact canonical subject line followed by a blank line separator, and carries
+    the appended body text cleanly after it."""
+    assert isinstance(expected_line, str) and expected_line != "" and "\n" not in expected_line, (
+        f"invalid expected_line ({how}): {expected_line!r}"
+    )
+    assert isinstance(expected_body, str) and expected_body.strip() != "", (
+        f"invalid expected_body ({how}): {expected_body!r}"
+    )
+    text = _require_visible_composer_text(state, how)
+    if canary is not None:
+        assert canary not in text, f"content canary leaked into composer ({how}): {text!r}"
+    lines = text.split("\n")
+    assert len(lines) >= 3 and lines[0] == expected_line, (
+        f"composer first line corrupted or split ({how}): expected {expected_line!r}, got {lines[0] if lines else None!r} in {text!r}"
+    )
+    assert lines[1] == "", (
+        f"composer missing blank separator line after subject ({how}): {text!r}"
+    )
+    remainder = text[len(expected_line) + 2 :]
+    assert expected_body in remainder and remainder.strip() == expected_body.strip(), (
+        f"composer body missing or mismatched after subject ({how}): expected {expected_body!r}, got {remainder!r} in {text!r}"
+    )
+    return text
+
+
+def _assert_held_enter_still_closed(state, how):
+    """While Return is held down (before keyup), assert that no conversation stone
+    or stone bar has opened, keeper stayed on the map, T3 is not shown or focused,
+    and no new draft has been populated in the composer."""
+    assert isinstance(state, dict), f"held-Enter observation unavailable ({how}): {state!r}"
+    assert state.get("stands") is False, (
+        f"conversation stone opened while Return was still held ({how}): {state!r}"
+    )
+    assert state.get("bar_visible") is False, (
+        f"stone bar became visible while Return was still held ({how}): {state!r}"
+    )
+    assert state.get("views") in ("River", "Atlas"), (
+        f"keeper left map view while Return was still held ({how}): {state!r}"
+    )
+    assert state.get("on_screen") is False, (
+        f"T3 view became visible while Return was still held ({how}): {state!r}"
+    )
+    assert state.get("in_view") is False, (
+        f"focus entered T3 while Return was still held ({how}): {state!r}"
+    )
+    composer_text = state.get("composer_text")
+    assert isinstance(composer_text, str) and composer_text.strip() == "", (
+        f"new draft populated in composer while Return was still held ({how}): {state!r}"
+    )
+
+
+def _assert_reopened_local_thread(
+    state,
+    body_text,
+    *,
+    expected_thread,
+    expected_env,
+    expected_text,
+    forbidden_texts=(),
+    expected_place="inside",
+    how="reopen",
+):
+    """Verify the native view navigated to the exact local conversation (`state='ready'`,
+    matching `threadId`, `environmentId`, and `place`), shows the local thread body,
+    and shows none of the prior/decoy thread texts."""
+    assert isinstance(state, dict), f"reopen state unavailable ({how}): {state!r}"
+    assert state.get("state") == "ready", f"reopened view not ready ({how}): {state!r}"
+    assert state.get("threadId") == expected_thread, (
+        f"reopened wrong threadId ({how}): got {state.get('threadId')!r}, expected {expected_thread!r}"
+    )
+    assert state.get("environmentId") == expected_env, (
+        f"reopened wrong environmentId ({how}): got {state.get('environmentId')!r}, expected {expected_env!r}"
+    )
+    assert state.get("place") == expected_place, (
+        f"reopened wrong place ({how}): got {state.get('place')!r}, expected {expected_place!r}"
+    )
+    assert isinstance(body_text, str), f"reopened body text missing ({how}): {body_text!r}"
+    assert expected_text in body_text, (
+        f"reopened view missing local text {expected_text!r} ({how})"
+    )
+    for forbidden in forbidden_texts:
+        assert forbidden not in body_text, (
+            f"reopened view unexpectedly shows forbidden text {forbidden!r} ({how})"
+        )
 
 
 def _extract_view_extra(view):
@@ -809,10 +983,334 @@ def self_check_about_helpers():
     dead_binding["lifecycle"] = "deleted"
     must_fail("non-live file binding", lambda: check_meta(valid_view(), dead_binding))
 
-    # 3. Forced cooldown validator must fail if call succeeded or returned a non-busy error.
+    # 3. Composer caret-at-end and prefix+body validators must reject mid-line splits,
+    # missing blank separators, missing/corrupted bodies, and canary leaks.
+    expected_line = f'About "{TIDE_TITLE}" ({TIDE_LINK}):'
+    body = "SAY: Checked winter tides."
+    valid_caret = {
+        "present": True,
+        "visible": True,
+        "editable": True,
+        "focused": True,
+        "collapsed": True,
+        "atEnd": True,
+        "beforeText": expected_line,
+        "afterText": "",
+        "text": f"{expected_line}\n\n",
+    }
+    _assert_composer_caret_at_end(valid_caret, expected_line, "pos caret")
+    must_fail("caret mid-subject", lambda: _assert_composer_caret_at_end(valid_caret | {"atEnd": False, "beforeText": 'About "Tide', "afterText": ' tables"'}, expected_line, "neg"))
+    must_fail("caret unfocused", lambda: _assert_composer_caret_at_end(valid_caret | {"focused": False}, expected_line, "neg"))
+    must_fail("caret non-collapsed", lambda: _assert_composer_caret_at_end(valid_caret | {"collapsed": False}, expected_line, "neg"))
+    must_fail("caret before subject", lambda: _assert_composer_caret_at_end(valid_caret | {"beforeText": ""}, expected_line, "neg"))
+
+    def composer_of(text):
+        return {"present": True, "visible": True, "editable": True, "text": text}
+
+    same(
+        _assert_composer_prefix_and_body(composer_of(f"{expected_line}\n\n{body}"), expected_line, body, "pos lf", canary=TIDE_CANARY),
+        f"{expected_line}\n\n{body}",
+        "valid intact subject + blank line + body passes",
+    )
+    same(
+        _assert_composer_prefix_and_body(composer_of(f"{expected_line}\r\n\r\n{body}\r\n"), expected_line, body, "pos crlf", canary=TIDE_CANARY),
+        f"{expected_line}\n\n{body}\n",
+        "valid CRLF subject + blank line + body passes",
+    )
+    same(
+        _assert_composer_prefix_and_body(composer_of(f"{expected_line}\n\n\n{body}\n"), expected_line, body, "pos extra blank", canary=TIDE_CANARY),
+        f"{expected_line}\n\n\n{body}\n",
+        "valid subject + extra blank line + body passes",
+    )
+    must_fail(
+        "corrupted split first line",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f'About "Tide {body}tables for the winter" ({TIDE_LINK}):\n\n'),
+            expected_line,
+            body,
+            "neg split",
+        ),
+    )
+    must_fail(
+        "body glued onto first line",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f"{expected_line}{body}\n\n"),
+            expected_line,
+            body,
+            "neg glued",
+        ),
+    )
+    must_fail(
+        "missing blank separator line",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f"{expected_line}\n{body}"),
+            expected_line,
+            body,
+            "neg no blank line",
+        ),
+    )
+    must_fail(
+        "missing body after subject",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f"{expected_line}\n\n"),
+            expected_line,
+            body,
+            "neg missing body",
+        ),
+    )
+    must_fail(
+        "whitespace-only body after subject",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f"{expected_line}\n\n   \n"),
+            expected_line,
+            body,
+            "neg blank body",
+        ),
+    )
+    must_fail(
+        "truncated body",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f"{expected_line}\n\nSAY: Checked"),
+            expected_line,
+            body,
+            "neg partial body",
+        ),
+    )
+    must_fail(
+        "corrupted trailing subject fragment on body line",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f"{expected_line}\n\n{body}):"),
+            expected_line,
+            body,
+            "neg trailing fragment",
+        ),
+    )
+    must_fail(
+        "canary leaked into composer",
+        lambda: _assert_composer_prefix_and_body(
+            composer_of(f"{expected_line}\n\n{body} {TIDE_CANARY}"),
+            expected_line,
+            body,
+            "neg canary",
+            canary=TIDE_CANARY,
+        ),
+    )
+    must_fail(
+        "hidden composer fails prefix+body check",
+        lambda: _assert_composer_prefix_and_body(
+            {"present": True, "visible": False, "editable": True, "text": f"{expected_line}\n\n{body}"},
+            expected_line,
+            body,
+            "neg hidden",
+        ),
+    )
+
+    # 4. Held-Enter pre-release guard must reject any opened stone, visible bar, view change,
+    # visible/focused T3 view, or populated draft while Return is still held down.
+    closed_held = {
+        "stands": False,
+        "bar_visible": False,
+        "views": "River",
+        "on_screen": False,
+        "in_view": False,
+        "composer_text": "",
+    }
+    _assert_held_enter_still_closed(closed_held, "pos held")
+    must_fail("held Enter opened stone", lambda: _assert_held_enter_still_closed(closed_held | {"stands": True}, "neg"))
+    must_fail("held Enter showed bar", lambda: _assert_held_enter_still_closed(closed_held | {"bar_visible": True}, "neg"))
+    must_fail("held Enter switched view", lambda: _assert_held_enter_still_closed(closed_held | {"views": "Companion"}, "neg"))
+    must_fail("held Enter showed T3", lambda: _assert_held_enter_still_closed(closed_held | {"on_screen": True}, "neg"))
+    must_fail("held Enter focused T3", lambda: _assert_held_enter_still_closed(closed_held | {"in_view": True}, "neg"))
+    must_fail("held Enter populated draft", lambda: _assert_held_enter_still_closed(closed_held | {"composer_text": f"{expected_line}\n\n"}, "neg"))
+
+    # 5. Reopen verifier must reject reveal-only (wrong threadId / prior text) AND same-ID
+    # remote decoy (wrong environmentId / decoy text) AND wrong placement.
+    reopen_ok_state = {
+        "state": "ready",
+        "threadId": "thr-sent-local",
+        "environmentId": "env-local",
+        "place": "inside",
+    }
+    _assert_reopened_local_thread(
+        reopen_ok_state,
+        "Checked winter tides.",
+        expected_thread="thr-sent-local",
+        expected_env="env-local",
+        expected_text="Checked winter tides.",
+        forbidden_texts=("Pack the sandwiches.", "Remote decoy should never be fetched."),
+        expected_place="inside",
+        how="pos reopen",
+    )
+    must_fail(
+        "reveal-only opener stuck on prior threadId",
+        lambda: _assert_reopened_local_thread(
+            reopen_ok_state | {"threadId": "thr-prior-picnic"},
+            "Pack the sandwiches.",
+            expected_thread="thr-sent-local",
+            expected_env="env-local",
+            expected_text="Checked winter tides.",
+            forbidden_texts=("Pack the sandwiches.", "Remote decoy should never be fetched."),
+            expected_place="inside",
+            how="neg reveal-only",
+        ),
+    )
+    must_fail(
+        "reveal-only wrong threadId even with matching text",
+        lambda: _assert_reopened_local_thread(
+            reopen_ok_state | {"threadId": "thr-prior-picnic"},
+            "Checked winter tides.",
+            expected_thread="thr-sent-local",
+            expected_env="env-local",
+            expected_text="Checked winter tides.",
+            forbidden_texts=("Pack the sandwiches.",),
+            expected_place="inside",
+            how="neg wrong threadId",
+        ),
+    )
+    must_fail(
+        "same-ID remote opener wrong environmentId",
+        lambda: _assert_reopened_local_thread(
+            reopen_ok_state | {"environmentId": "env-remote-birch"},
+            "Checked winter tides.",
+            expected_thread="thr-sent-local",
+            expected_env="env-local",
+            expected_text="Checked winter tides.",
+            forbidden_texts=("Pack the sandwiches.", "Remote decoy should never be fetched."),
+            expected_place="inside",
+            how="neg same-id remote env",
+        ),
+    )
+    must_fail(
+        "same-ID remote opener wrong environmentId and decoy text",
+        lambda: _assert_reopened_local_thread(
+            reopen_ok_state | {"environmentId": "env-remote-birch"},
+            "Remote decoy should never be fetched.",
+            expected_thread="thr-sent-local",
+            expected_env="env-local",
+            expected_text="Checked winter tides.",
+            forbidden_texts=("Pack the sandwiches.", "Remote decoy should never be fetched."),
+            expected_place="inside",
+            how="neg same-id remote decoy",
+        ),
+    )
+    must_fail(
+        "reopen wrong place",
+        lambda: _assert_reopened_local_thread(
+            reopen_ok_state | {"place": "window"},
+            "Checked winter tides.",
+            expected_thread="thr-sent-local",
+            expected_env="env-local",
+            expected_text="Checked winter tides.",
+            forbidden_texts=("Pack the sandwiches.",),
+            expected_place="inside",
+            how="neg wrong place",
+        ),
+    )
+    must_fail(
+        "reopen not ready",
+        lambda: _assert_reopened_local_thread(
+            reopen_ok_state | {"state": "starting"},
+            "Checked winter tides.",
+            expected_thread="thr-sent-local",
+            expected_env="env-local",
+            expected_text="Checked winter tides.",
+            expected_place="inside",
+            how="neg not ready",
+        ),
+    )
+    must_fail(
+        "reopen shows forbidden prior text",
+        lambda: _assert_reopened_local_thread(
+            reopen_ok_state,
+            "Checked winter tides. Pack the sandwiches.",
+            expected_thread="thr-sent-local",
+            expected_env="env-local",
+            expected_text="Checked winter tides.",
+            forbidden_texts=("Pack the sandwiches.",),
+            expected_place="inside",
+            how="neg forbidden text",
+        ),
+    )
+
+    # 6. Forced cooldown validator must fail immediately on an in-window success or any
+    # unexpected error, classify out-of-window slow samples as inconclusive (retryable),
+    # and accept an in-window REFUSED / neighbours_busy.
     must_fail("cooldown returned value instead of busy", lambda: _assert_forced_cooldown_busy({"value": {"rows": []}}))
     must_fail("cooldown returned non-busy error", lambda: _assert_forced_cooldown_busy({"error": {"code": "INTERNAL", "reason": "disk"}}))
     _assert_forced_cooldown_busy({"error": {"code": "REFUSED", "reason": "neighbours_busy"}})
+
+    ok_first = {"value": {"rows": []}}
+    busy_second = {"error": {"code": "REFUSED", "reason": "neighbours_busy"}}
+    ok_second = {"value": {"rows": []}}
+    unexpected_err = {"error": {"code": "INTERNAL", "reason": "disk"}}
+
+    same(
+        _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 25.0, "second": busy_second, "secondMs": 15.0, "pairMs": 40.0}
+        ),
+        "busy",
+        "in-window REFUSED/neighbours_busy accepted",
+    )
+    same(
+        _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 40.0, "second": ok_second, "secondMs": 220.0, "pairMs": 260.0}
+        ),
+        "inconclusive",
+        "out-of-window success (fast first, slow second crossing 250 ms) is inconclusive",
+    )
+    same(
+        _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 100.0, "second": ok_second, "secondMs": 150.0, "pairMs": 250.0}
+        ),
+        "inconclusive",
+        "exact 250 ms boundary success is inconclusive",
+    )
+    same(
+        _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 40.0, "second": busy_second, "secondMs": 220.0, "pairMs": 260.0}
+        ),
+        "inconclusive",
+        "out-of-window busy sample is inconclusive",
+    )
+    same(
+        _classify_forced_cooldown_sample({"first": busy_second, "firstMs": 12.0}),
+        "inconclusive",
+        "pre-existing busy on first call is inconclusive",
+    )
+    must_fail(
+        "in-window success fails immediately",
+        lambda: _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 25.0, "second": ok_second, "secondMs": 15.0, "pairMs": 40.0}
+        ),
+    )
+    must_fail(
+        "near-boundary in-window success (249.5 ms) fails immediately",
+        lambda: _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 120.0, "second": ok_second, "secondMs": 129.5, "pairMs": 249.5}
+        ),
+    )
+    must_fail(
+        "in-window unexpected error fails immediately",
+        lambda: _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 25.0, "second": unexpected_err, "secondMs": 15.0, "pairMs": 40.0}
+        ),
+    )
+    must_fail(
+        "out-of-window unexpected error fails immediately instead of retrying",
+        lambda: _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 40.0, "second": unexpected_err, "secondMs": 260.0, "pairMs": 300.0}
+        ),
+    )
+    must_fail(
+        "unexpected error on first call fails immediately",
+        lambda: _classify_forced_cooldown_sample({"first": unexpected_err, "firstMs": 20.0}),
+    )
+    must_fail(
+        "inconsistent pairMs < firstMs fails immediately",
+        lambda: _classify_forced_cooldown_sample(
+            {"first": ok_first, "firstMs": 50.0, "second": busy_second, "secondMs": 10.0, "pairMs": 30.0}
+        ),
+    )
 
 
 class AboutStone(Stone):
@@ -1099,10 +1597,11 @@ class AboutStone(Stone):
         server=HARBOR_SERVER,
     ):
         """Deterministically prove the shared 250 ms `companion.about_node` cooldown:
-        complete one clean call in < 200 ms, immediately issue a second call within the
-        same JS turn (zero IPC roundtrip gap), ASSERT `REFUSED / neighbours_busy` is
-        returned (failing if it succeeds or returns another error), and record timestamp
-        for subsequent recovery check."""
+        issue two back-to-back calls within one JS turn, measure the whole-pair
+        elapsed duration (`pairMs` from before call 1 through completion of call 2),
+        ASSERT `REFUSED / neighbours_busy` inside the 250 ms window, fail immediately
+        on any in-window success or unexpected error, and retry only inconclusive
+        slow timing samples (`pairMs >= 250`) within the deadline."""
         js = (
             "(async () => {"
             " const invoke = window.__TAURI_INTERNALS__.invoke;"
@@ -1114,9 +1613,8 @@ class AboutStone(Stone):
             f"     input: {{ server, domain, nodeId: {json.dumps(first_target)} }} }});"
             "   first = { value };"
             " } catch (error) {"
-            "   return { first: { error }, firstMs: Math.round(performance.now() - t0) };"
+            "   return { first: { error }, firstMs: performance.now() - t0 };"
             " }"
-            " const firstMs = Math.round(performance.now() - t0);"
             " const t1 = performance.now();"
             " let second;"
             " try {"
@@ -1126,7 +1624,8 @@ class AboutStone(Stone):
             " } catch (error) {"
             "   second = { error };"
             " }"
-            " return { first, firstMs, second, gapMs: Math.round(performance.now() - t1) };"
+            " const t2 = performance.now();"
+            " return { first, firstMs: t1 - t0, second, secondMs: t2 - t1, pairMs: t2 - t0 };"
             "})()"
         )
 
@@ -1136,19 +1635,9 @@ class AboutStone(Stone):
                 time.sleep(ABOUT_POLL_INTERVAL_S - elapsed)
             self._last_about_at = time.monotonic()
             res = self.own(js)
-            assert isinstance(res, dict) and isinstance(res.get("first"), dict), (
-                f"forced cooldown probe did not answer: {res!r}"
-            )
-            first = res["first"]
-            if "error" in first:
-                if self._is_busy_error(first["error"]):
-                    return None
-                raise AssertionError(
-                    f"forced cooldown first call failed unexpectedly: {first['error']!r}"
-                )
-            if res.get("firstMs", 999) >= 200:
-                return None
-            return res
+            outcome = _classify_forced_cooldown_sample(res, ABOUT_COOLDOWN_WINDOW_MS)
+            self._last_about_at = time.monotonic()
+            return res if outcome == "busy" else None
 
         result = wait(
             "controlled forced-cooldown pair inside 250 ms",
@@ -1156,7 +1645,10 @@ class AboutStone(Stone):
             15,
             ABOUT_POLL_INTERVAL_S,
         )
-        _assert_forced_cooldown_busy(result.get("second"), f"firstMs={result.get('firstMs')}")
+        _assert_forced_cooldown_busy(
+            result.get("second"),
+            f"firstMs={result['firstMs']:.1f}, secondMs={result['secondMs']:.1f}, pairMs={result['pairMs']:.1f}",
+        )
         self._last_about_at = time.monotonic()
         return result["first"]["value"]
 
@@ -1318,6 +1810,120 @@ class AboutStone(Stone):
         self.tap(self.one(AWAY))
         self.hidden_now(f"put away discarded draft ({how})")
         wait(f"stone closed ({how})", lambda: not self.own(STANDS), 10)
+
+    def _held_enter_observation(self):
+        bar_visible = bool(
+            self.own(f"Boolean(document.querySelector('{BAR}')?.getClientRects().length)")
+        )
+        stands = bool(self.own(STANDS))
+        views = self.views()
+        on_screen = bool(self.on_screen())
+        in_view = bool(self.in_view())
+        comp = self.composer_state()
+        composer_text = (
+            comp.get("text").replace("\r\n", "\n")
+            if isinstance(comp, dict) and isinstance(comp.get("text"), str)
+            else ""
+        )
+        return {
+            "stands": stands,
+            "bar_visible": bar_visible,
+            "views": views,
+            "on_screen": on_screen,
+            "in_view": in_view,
+            "composer_text": composer_text,
+        }
+
+    def press_inspector_ask_held_enter(self, how, hold_s=0.5):
+        """Focus the Inspector Ask button, hold Return down, assert BEFORE keyup that
+        no stone, bar, visible T3 view, or new draft has opened, then release Return."""
+        ask_btn = self.one('[data-testid="inspector-ask-about"]')
+        wait(f"Inspector Ask button ({how})", lambda: self.own(f"Boolean({ask_btn})"), 15)
+        self.own(f"({ask_btn}.focus(), 1)")
+        self.run("xdotool", "keydown", "Return")
+        try:
+            time.sleep(hold_s)
+            _assert_held_enter_still_closed(self._held_enter_observation(), how)
+        finally:
+            self.run("xdotool", "keyup", "Return")
+
+    def focus_composer_at_end(self, expected_line, how="composer end"):
+        """Give native keyboard focus to T3 without clicking mid-line, move the
+        editable composer's caret explicitly to the end via DOM Selection/Range
+        (or `setSelectionRange` for `<textarea>`), and verify the caret stays
+        collapsed at the end after editor selection reconciliation."""
+        if not self.in_view():
+            self.call("companion_inside_focus")
+        wait(f"native T3 view focused ({how})", self.in_view, 10)
+        js = (
+            "(async () => {"
+            f" const e = {self.COMPOSER};"
+            " if (!e) return { present: false, visible: false, editable: false, focused: false, collapsed: false, atEnd: false, beforeText: null, afterText: null, text: null };"
+            " const r = e.getBoundingClientRect();"
+            " const style = getComputedStyle(e);"
+            " const visible = r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';"
+            " const editable = Boolean(e.isContentEditable || (e.tagName === 'TEXTAREA' && !e.disabled && !e.readOnly));"
+            " if (!visible || !editable) return { present: true, visible, editable, focused: false, collapsed: false, atEnd: false, beforeText: null, afterText: null, text: null };"
+            " const moveToEnd = () => {"
+            "   e.focus();"
+            "   if (e.tagName === 'TEXTAREA') {"
+            "     const len = e.value.length;"
+            "     e.setSelectionRange(len, len);"
+            "     return;"
+            "   }"
+            "   const range = document.createRange();"
+            "   let target = e;"
+            "   while (target.lastChild && target.lastChild.nodeType === 1 && target.lastChild.nodeName !== 'BR') {"
+            "     target = target.lastChild;"
+            "   }"
+            "   if (target !== e && target.childNodes.length === 1 && target.firstChild.nodeType === 1 && target.firstChild.nodeName === 'BR') {"
+            "     range.setStart(target, 0);"
+            "     range.collapse(true);"
+            "   } else if (target.lastChild && target.lastChild.nodeType === 3) {"
+            "     range.setStart(target.lastChild, target.lastChild.nodeValue.length);"
+            "     range.collapse(true);"
+            "   } else {"
+            "     range.selectNodeContents(target);"
+            "     range.collapse(false);"
+            "   }"
+            "   const sel = window.getSelection();"
+            "   if (sel) { sel.removeAllRanges(); sel.addRange(range); }"
+            " };"
+            " moveToEnd();"
+            " await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));"
+            " moveToEnd();"
+            " await new Promise((resolve) => requestAnimationFrame(resolve));"
+            " if (e.tagName === 'TEXTAREA') {"
+            "   const len = e.value.length;"
+            "   const focused = document.activeElement === e;"
+            "   const collapsed = e.selectionStart === e.selectionEnd;"
+            "   const beforeText = e.value.slice(0, e.selectionStart);"
+            "   const afterText = e.value.slice(e.selectionEnd);"
+            "   return { present: true, visible, editable, focused, collapsed, atEnd: focused && collapsed && e.selectionStart === len && afterText === '', beforeText, afterText, text: e.value };"
+            " }"
+            " const focused = document.activeElement === e || e.contains(document.activeElement);"
+            " const sel = window.getSelection();"
+            " const inComposer = Boolean(sel && sel.rangeCount > 0 && sel.focusNode && e.contains(sel.focusNode));"
+            " const collapsed = Boolean(inComposer && sel.isCollapsed);"
+            " let beforeText = null, afterText = null;"
+            " if (inComposer) {"
+            "   const before = document.createRange();"
+            "   before.setStart(e, 0);"
+            "   before.setEnd(sel.focusNode, sel.focusOffset);"
+            "   beforeText = before.toString();"
+            "   const after = document.createRange();"
+            "   after.setStart(sel.focusNode, sel.focusOffset);"
+            "   after.setEnd(e, e.childNodes.length);"
+            "   afterText = after.toString();"
+            " }"
+            " const text = typeof e.innerText === 'string' ? e.innerText : null;"
+            " return { present: true, visible, editable, focused, collapsed, atEnd: focused && collapsed && afterText === '', beforeText, afterText, text };"
+            "})()"
+        )
+        caret = self.view(js)
+        _assert_composer_caret_at_end(caret, expected_line, how)
+        same(self.in_view(), True, f"native T3 view kept focus at composer end ({how})")
+        return caret
 
     def open_file_ask_button(self):
         """Press `Ask about this file` in the open file bar (or its More overflow menu),
@@ -1556,14 +2162,11 @@ def asked_about(world):
     world.discard_draft(returned_draft, "menu")
     assert_unchanged("after menu discard")
 
-    # 2. Inspector path with held Enter: waits for keyup and never sends or repeats into T3.
+    # 2. Inspector path with held Enter: stays closed while held, waits for keyup,
+    # and never sends or repeats into T3.
     world.tap(row)
-    ask_btn = world.one('[data-testid="inspector-ask-about"]')
-    wait("Inspector Ask button", lambda: world.own(f"Boolean({ask_btn})"), 15)
-    world.own(f"({ask_btn}.focus(), 1)")
-    world.run("xdotool", "keydown", "Return")
-    time.sleep(0.5)
-    world.run("xdotool", "keyup", "Return")
+    world.press_inspector_ask_held_enter("inspector held Enter")
+    world.on_the_stone("after inspector held Enter release")
     inspector_draft = world.check_exact_draft("inspector held Enter")
     assert_unchanged("after inspector held Enter")
     world.discard_draft(inspector_draft, "inspector held Enter")
@@ -1673,17 +2276,28 @@ def about_node(world):
     if world.own(f"Boolean({back_btn})"):
         world.tap(back_btn, within=15)
 
-    # Held Enter on Inspector Ask button, then deliberately send in T3's composer.
+    # Held Enter on Inspector Ask button (verified still closed while held), then
+    # explicitly place caret at composer end, verify intact subject + body, and Send.
     world.tap(row)
-    ask_btn = world.one('[data-testid="inspector-ask-about"]')
-    wait("Inspector Ask button", lambda: world.own(f"Boolean({ask_btn})"), 15)
-    world.own(f"({ask_btn}.focus(), 1)")
-    world.run("xdotool", "keydown", "Return")
-    time.sleep(0.5)
-    world.run("xdotool", "keyup", "Return")
+    world.press_inspector_ask_held_enter("about_node inspector held Enter")
+    world.on_the_stone("after about_node inspector held Enter release")
     world.check_exact_draft("about_node inspector held Enter")
-    world.press_in(world.COMPOSER)
-    world.type("SAY: Checked winter tides.")
+    expected_subject_line = f'About "{TIDE_TITLE}" ({TIDE_LINK}):'
+    send_body = "SAY: Checked winter tides."
+    world.focus_composer_at_end(expected_subject_line, "about_node before typing body")
+    world.type(send_body)
+    wait(
+        "typed body present in composer before Send",
+        lambda: send_body in world.raw_draft("about_node waiting for typed body"),
+        15,
+    )
+    _assert_composer_prefix_and_body(
+        world.composer_state(),
+        expected_subject_line,
+        send_body,
+        "about_node before Send",
+        canary=TIDE_CANARY,
+    )
     world.key("Return")
     sent_thread = wait(
         "new conversation thread id after Send",
@@ -1710,7 +2324,9 @@ def about_node(world):
         "Linked decoy same ID",
         f'About "{TIDE_TITLE}" ({TIDE_LINK}):\n\nSAY: Remote decoy should never be fetched.',
     )
+    local_env = world.environment()
     far_env = world.far.environment()
+    assert far_env != local_env, "linked decoy must live on a distinct environmentId"
     wait(
         "linked decoy thread observed on active shelf before about_node check",
         lambda: any(
@@ -1724,12 +2340,53 @@ def about_node(world):
     )
     after_decoy = world.about_node_query(TIDE_NODE)
     same(len(after_decoy["rows"]), 1, "same-ID linked decoy never adds a duplicate row")
-    same(after_decoy["rows"][0]["environmentId"], world.environment(), "row belongs strictly to local environment")
+    same(after_decoy["rows"][0]["environmentId"], local_env, "row belongs strictly to local environment")
     same(world.spy.transcript_calls, 0, "zero remote transcript calls after observed decoy")
+
+    # Navigate native T3 away from `sent_thread` onto a different synthetic thread (`first`)
+    # and prove native T3 genuinely displays `first` (not `sent_thread`) before putting the
+    # stone away, so reopening from Tides's Inspector cannot pass via reveal-only.
+    assert first != sent_thread, "pre-reopen synthetic thread must differ from sent_thread"
+    world.on_the_stone("before switching away from sent_thread")
+    same(
+        world.call("companion_inside_open", threadId=first, environmentId=local_env),
+        True,
+        "switched native T3 to distinct synthetic thread before reopen proof",
+    )
+    away_state = world.state(
+        "ready",
+        threadId=first,
+        environmentId=local_env,
+        place="inside",
+        within=30,
+    )
+    def shows_only(expected, forbidden):
+        text = world.view("document.body.innerText") or ""
+        return text if expected in text and all(bad not in text for bad in forbidden) else None
+
+    away_body = wait(
+        "native T3 shows distinct synthetic thread body without sent_thread text",
+        lambda: shows_only(
+            "Pack the sandwiches.",
+            ("Checked winter tides.", "Remote decoy should never be fetched."),
+        ),
+        30,
+    )
+    _assert_reopened_local_thread(
+        away_state,
+        away_body,
+        expected_thread=first,
+        expected_env=local_env,
+        expected_text="Pack the sandwiches.",
+        forbidden_texts=("Checked winter tides.", "Remote decoy should never be fetched."),
+        expected_place="inside",
+        how="pre-reopen distinct synthetic thread",
+    )
 
     if world.own(STANDS):
         world.tap(world.one(AWAY))
         world.hidden_now("put away observed conversation")
+        wait("stone closed before Inspector reopen", lambda: not world.own(STANDS), 10)
 
     # Return to the node's expanded Inspector and verify the single "About this" result.
     world.tap(row)
@@ -1750,18 +2407,65 @@ def about_node(world):
     )
     world.still("about-node-live")
 
-    # Reopen via keyboard (Enter) (`enters: false`): verify visible stone bar & native view,
-    # focus on keeper's bar/home, F6 into native client, F6 back to bar, Escape to map & Inspector.
+    # Confirm native T3 is still parked on the distinct thread `first` before reopening.
+    pre_reopen_state = world.state()
+    same(
+        (pre_reopen_state.get("threadId"), pre_reopen_state.get("environmentId")),
+        (first, local_env),
+        "native T3 remains parked on distinct thread before Inspector reopen",
+    )
+
+    # Reopen via keyboard (Enter) (`enters: false`): verify visible stone bar & native view
+    # navigated to local `(sent_thread, local_env, inside)` (failing reveal-only and same-ID
+    # remote decoy openers), local text visible without prior/decoy text, unchanged counters
+    # and empty composer, focus on keeper's bar/home, F6 into native client, F6 back to bar,
+    # Escape to map & Inspector.
     counters_before_reopen = world.server_counters()
+    active_before_reopen = (world.active_threads().get("counts") or {}).get("active", 0)
+    spy_calls_before_reopen = world.spy.transcript_calls
     in_bar = f"document.hasFocus() && document.activeElement?.closest('{BAR}') !== null"
     bar_visible = f"Boolean(document.querySelector('{BAR}')?.getClientRects().length)"
     world.own(f"({row_btn}.focus(), 1)")
     world.key("Return")
     world.on_the_stone("reopened from Inspector")
-    world.state("ready", threadId=sent_thread, within=30)
-    world.shows("Checked winter tides.")
-    same(world.state()["threadId"], sent_thread, "opened exact thread")
+    reopened_state = world.state(
+        "ready",
+        threadId=sent_thread,
+        environmentId=local_env,
+        place="inside",
+        within=30,
+    )
+    reopened_body = wait(
+        "reopened local thread body visible without prior or decoy text",
+        lambda: shows_only(
+            "Checked winter tides.",
+            ("Pack the sandwiches.", "Remote decoy should never be fetched."),
+        ),
+        30,
+    )
+    _assert_reopened_local_thread(
+        reopened_state,
+        reopened_body,
+        expected_thread=sent_thread,
+        expected_env=local_env,
+        expected_text="Checked winter tides.",
+        forbidden_texts=("Pack the sandwiches.", "Remote decoy should never be fetched."),
+        expected_place="inside",
+        how="reopened from Tides Inspector",
+    )
     same(world.server_counters(), counters_before_reopen, "server message/run/approval counts unchanged on reopen")
+    same(
+        (world.active_threads().get("counts") or {}).get("active", 0),
+        active_before_reopen,
+        "active shelf count unchanged on reopen",
+    )
+    same(world.spy.transcript_calls, spy_calls_before_reopen, "zero remote transcript calls on reopen")
+    wait(
+        "reopened local thread composer ready",
+        lambda: (world.composer_state() or {}).get("present") is True,
+        10,
+    )
+    _assert_composer_cleared(world.composer_state(), "reopened existing thread has no spurious draft")
     wait(
         "reopened stone bar/home is visible and focused (enters: false)",
         lambda: world.own(f"{bar_visible} && {in_bar}"),

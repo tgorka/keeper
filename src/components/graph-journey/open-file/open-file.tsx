@@ -126,8 +126,6 @@ function Frame(props: OpenFileProps) {
   } | null>(null);
   const ask = useRef<(go: () => void) => void>((go) => go());
   const [asking, setAsking] = useState(false);
-  const askingRef = useRef(false);
-  askingRef.current = asking;
   const editVersionRef = useRef(0);
   const askTakenRef = useRef(false);
   /** The file goes, and nobody is asked any more. */
@@ -270,7 +268,6 @@ function Frame(props: OpenFileProps) {
           clearTimeout(late);
           const taken = way.current;
           way.current = null;
-          askingRef.current = false;
           if (mounted.current) setAsking(false);
           if (!mounted.current || !may || taken === null) {
             taken?.not?.();
@@ -311,7 +308,7 @@ function Frame(props: OpenFileProps) {
       closeApproved: pass,
       editVersion: () => editVersionRef.current,
       penDown: () => down.current || store.said().busy === true,
-      asking: () => way.current !== null || askingRef.current,
+      asking: () => way.current !== null,
       back,
       holds,
       owns: (event) => through.current === event || holds(event.target) || pointing.current,

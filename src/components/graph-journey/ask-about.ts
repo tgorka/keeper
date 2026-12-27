@@ -115,6 +115,8 @@ export interface AskAboutOptions {
   token?: symbol;
   /** Monotonic action id scoped to this single Ask attempt. */
   actionId?: number;
+  /** Aborted immediately when the caller cancels this Ask attempt. */
+  signal?: AbortSignal;
   /**
    * Returns `false` if this Ask was superseded, blurred, lost focus/ownership, changed visit,
    * changed authority generation, lost target validity, or had an intervening file edit.
@@ -125,6 +127,8 @@ export interface AskAboutOptions {
    * the shared single-flight token before native IPC. Returning `false` aborts without refusal.
    */
   beforeAsk?(): Promise<boolean>;
+  /** Called synchronously once the adapter passes pre-IPC checks and dispatches native open. */
+  onDispatched?(): void;
   /** Called once when the attempt settles so caller-scoped transition state can clean up. */
   onSettled?(outcome: AskSettledOutcome): void;
 }
@@ -132,7 +136,7 @@ export interface AskAboutOptions {
 /**
  * Start a new draft conversation about `subject` through `conversation.ask`, guarded by one
  * shared single-flight token and a 60 s watchdog. Covers synchronous throws, `false`, rejections,
- * watchdog expiry, and late results after expiry.
+ * watchdog expiry, external cancellation, and late results after expiry.
  */
 export function askAbout(
   subject: TalkSubject,
@@ -145,9 +149,9 @@ export function askAbout(
     borrowed !== undefined ? (ownsAskToken(borrowed) ? borrowed : null) : claimAskToken();
   if (mine === null) return false;
   const actionId = options?.actionId ?? nextAskActionId();
-  if (options?.isCurrent?.() === false) {
+  if (options?.signal?.aborted || options?.isCurrent?.() === false) {
     releaseAskToken(mine);
-    options.onSettled?.("cancelled");
+    options?.onSettled?.("cancelled");
     return false;
   }
   if (!canAskAbout(conversation)) {
@@ -163,13 +167,31 @@ export function askAbout(
     return false;
   }
 
+  const controller = new AbortController();
   let expired = false;
   let finished = false;
-  let cancelledBeforeIpc = false;
+  let abandoned = false;
+  let dispatched = false;
   let late: ReturnType<typeof setTimeout> | null = null;
+  const abortDownstream = () => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const onExternalAbort = () => {
+    if (dispatched) return;
+    abandoned = true;
+    abortDownstream();
+    if (!finished && ownsAskToken(mine)) {
+      finish("cancelled");
+      conversation?.discardPendingDraft?.(actionId);
+    }
+  };
+  options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
   const finish = (outcome: AskSettledOutcome) => {
     if (finished) return;
     finished = true;
+    options?.signal?.removeEventListener("abort", onExternalAbort);
+    if (outcome !== "opened") abortDownstream();
     if (late !== null) {
       clearTimeout(late);
       late = null;
@@ -177,14 +199,25 @@ export function askAbout(
     releaseAskToken(mine);
     options?.onSettled?.(outcome);
   };
+  const markAbandoned = () => {
+    abandoned = true;
+    abortDownstream();
+  };
   const checkCurrent = () => {
-    const ok = !expired && !finished && ownsAskToken(mine) && options?.isCurrent?.() !== false;
-    if (!ok) cancelledBeforeIpc = true;
+    const ok =
+      !expired &&
+      !finished &&
+      !abandoned &&
+      !controller.signal.aborted &&
+      options?.signal?.aborted !== true &&
+      ownsAskToken(mine) &&
+      options?.isCurrent?.() !== false;
+    if (!ok) markAbandoned();
     return ok;
   };
   const fail = (raw: unknown) => {
-    const active = !expired && ownsAskToken(mine);
-    const stillCurrent = active && !cancelledBeforeIpc;
+    const active = !expired && !finished && ownsAskToken(mine);
+    const stillCurrent = active && !abandoned && !controller.signal.aborted && checkCurrent();
     finish(stillCurrent ? "failed" : "cancelled");
     if (!active) return;
     conversation?.discardPendingDraft?.(actionId);
@@ -205,19 +238,31 @@ export function askAbout(
     late = setTimeout(() => {
       if (finished || !ownsAskToken(mine)) return;
       expired = true;
+      abortDownstream();
       finish("timed_out");
       conversation?.discardPendingDraft?.(actionId);
       refuse(ASK_TIMED_OUT);
     }, ASKS_WITHIN_MS);
     let promise: Promise<boolean>;
     try {
-      promise = Promise.resolve(askFn(subject, { actionId, isCurrent: checkCurrent }));
+      promise = Promise.resolve(
+        askFn(subject, {
+          actionId,
+          isCurrent: checkCurrent,
+          signal: controller.signal,
+          onAbandoned: markAbandoned,
+          onDispatched: () => {
+            dispatched = true;
+            options?.onDispatched?.();
+          },
+        }),
+      );
     } catch (raw: unknown) {
       fail(raw);
       return;
     }
     promise.then((opened) => {
-      const active = !expired && ownsAskToken(mine);
+      const active = !expired && !finished && ownsAskToken(mine);
       if (!active) {
         finish("cancelled");
         return;
@@ -226,7 +271,7 @@ export function askAbout(
         finish("opened");
         return;
       }
-      const stillCurrent = !cancelledBeforeIpc;
+      const stillCurrent = !abandoned && !controller.signal.aborted && checkCurrent();
       finish(stillCurrent ? "failed" : "cancelled");
       conversation?.discardPendingDraft?.(actionId);
       if (stillCurrent) refuse(ASK_NOT_OPENED);

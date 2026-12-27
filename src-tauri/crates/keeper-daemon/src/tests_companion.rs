@@ -11899,6 +11899,9 @@ async fn story_3_4_port_byte_ceiling_keyset_index_plan_and_retained_ram_ceilings
         fn sync_now(&self) {
             self.inner.sync_now();
         }
+        fn source_write_gen(&self) -> u64 {
+            self.inner.source_write_gen()
+        }
         fn state(&self) -> keeper_ports::ReplicaState {
             self.inner.state()
         }
@@ -13053,10 +13056,12 @@ async fn story_3_4_final_settings_read_edge_only_removal_refuses_stale_publicati
         };
 
         // Snapshot exact visibility digest, `binding_revision`, `drives_revision`,
-        // and replica state BEFORE edge-only deletion.
+        // atomic write generation, and replica state BEFORE edge-only deletion.
         let source = hq.sources().into_iter().next().expect("work source");
         let not_cancelled = AtomicBool::new(false);
         let state_before = source.replica.state();
+        let write_gen_before = source.replica.source_write_gen();
+        assert_eq!(write_gen_before & 1, 0, "idle write_gen must be even");
         let vis_before = match compute_source_visibility_hash(&source, state_before, &not_cancelled)
         {
             SourceVisibilityDigest::Exact(digest) => digest,
@@ -13067,6 +13072,8 @@ async fn story_3_4_final_settings_read_edge_only_removal_refuses_stale_publicati
 
         // Remove ONLY the incoming `okf:links_to` edge in real SQLite without
         // touching the Resource node, files, shelf, project, binding, or connection!
+        let mut watch_rx = source.replica.watch();
+        let _ = *watch_rx.borrow_and_update();
         source
             .replica
             .mutate(vec![keeper_ports::RowOp::Delete {
@@ -13076,11 +13083,31 @@ async fn story_3_4_final_settings_read_edge_only_removal_refuses_stale_publicati
             }])
             .expect("delete okf:links_to edge");
 
-        let state_after = source.replica.state();
-        assert!(
-            state_after.rows != state_before.rows || state_after.outbox != state_before.outbox,
-            "edge deletion must advance replica rows/outbox"
+        let write_gen_after = source.replica.source_write_gen();
+        assert_eq!(
+            write_gen_after & 1,
+            0,
+            "write_gen must be even after mutate reply"
         );
+        assert_ne!(
+            write_gen_after, write_gen_before,
+            "edge deletion must synchronously advance source_write_gen before reply"
+        );
+        assert!(
+            !direct_freshness.is_still_fresh(),
+            "synchronous in-memory source freshness token must immediately detect edge-only deletion before watch delivery"
+        );
+        // Wait for the owner's post-reply watch delivery before taking the
+        // visibility hash so the hash check itself does not race publication.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            watch_rx
+                .wait_for(|s| s.rows != state_before.rows || s.outbox != state_before.outbox)
+                .await
+                .expect("watch delivered after local delete");
+        })
+        .await
+        .expect("watch delivery after edge deletion");
+        let state_after = source.replica.state();
         let vis_after = match compute_source_visibility_hash(&source, state_after, &not_cancelled) {
             SourceVisibilityDigest::Exact(digest) => digest,
             _ => panic!("expected exact visibility digest after edge removal"),
@@ -13091,10 +13118,6 @@ async fn story_3_4_final_settings_read_edge_only_removal_refuses_stale_publicati
         );
         assert_eq!(hq_drives.binding_revision(), binding_rev_before);
         assert_eq!(companion.notices().drives_revision(), drives_rev_before);
-        assert!(
-            !direct_freshness.is_still_fresh(),
-            "synchronous in-memory source freshness token must immediately detect edge-only deletion"
-        );
 
         // Release final settings read barrier (device switch remains ON!).
         {
@@ -13123,4 +13146,1504 @@ async fn story_3_4_final_settings_read_edge_only_removal_refuses_stale_publicati
             "fresh read after edge-only deletion must be empty ({scenario:?}): {fresh:?}"
         );
     }
+}
+
+/// Shared harness for Story 3.4 publication-boundary tests that pause BOTH
+/// named recipients (the scan leader and the coalesced joined waiter)
+/// simultaneously inside their own final `Switch::on()` settings reads after
+/// their asynchronous stamp checks have completed.
+mod story_3_4_dual_recipient_harness {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    use keeper_companion::about_node::about_node;
+    use keeper_companion::Fault;
+    use keeper_companion_api::{AboutNodeInput, AboutNodeVm};
+    use keeper_ports::companion::{
+        AboutDriveError, AboutDriveReply, AboutDriveTarget, BoxFuture, DriveError, DriveFacts,
+        NeighbourDriveQuery, NeighbourDriveReply, SessionFile, Switch,
+    };
+    use tokio::sync::{watch, Notify};
+
+    pub(super) struct ReleaseOnDrop(pub(super) Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (m, cv) = &*self.0;
+            *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+    }
+
+    pub(super) type HoldGate = (Arc<Notify>, Arc<(Mutex<bool>, Condvar)>);
+
+    pub(super) struct DualStageSwitch {
+        on: AtomicBool,
+        gen: AtomicU64,
+        block_on_hit: AtomicUsize,
+        active_gate: Mutex<Option<HoldGate>>,
+        changed: watch::Sender<u64>,
+    }
+
+    impl DualStageSwitch {
+        pub(super) fn new() -> Self {
+            Self {
+                on: AtomicBool::new(true),
+                gen: AtomicU64::new(1),
+                block_on_hit: AtomicUsize::new(0),
+                active_gate: Mutex::new(None),
+                changed: watch::Sender::new(0),
+            }
+        }
+
+        pub(super) fn arm(&self, hit: usize, gate: HoldGate) {
+            *self
+                .active_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+            self.block_on_hit.store(hit, Ordering::SeqCst);
+        }
+    }
+
+    impl Switch for DualStageSwitch {
+        fn on(&self) -> bool {
+            let should_block = loop {
+                let cur = self.block_on_hit.load(Ordering::SeqCst);
+                if cur == 0 {
+                    break false;
+                }
+                if self
+                    .block_on_hit
+                    .compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break cur == 1;
+                }
+            };
+            if should_block {
+                if let Some((entered, gate)) = self
+                    .active_gate
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    entered.notify_waiters();
+                    let (m, cv) = &*gate;
+                    let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*released {
+                        released = cv.wait(released).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            }
+            self.on.load(Ordering::SeqCst)
+        }
+
+        fn changed(&self) -> BoxFuture<'static, ()> {
+            let mut rx = self.changed.subscribe();
+            Box::pin(async move {
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            })
+        }
+
+        fn generation(&self) -> u64 {
+            self.gen.load(Ordering::SeqCst)
+        }
+    }
+
+    pub(super) struct DualObservedDrives {
+        pub(super) inner: Arc<HqDrives>,
+        pub(super) about_hold: Mutex<Option<HoldGate>>,
+        pub(super) stamp_calls: AtomicUsize,
+    }
+
+    impl Drives for DualObservedDrives {
+        fn drives(&self) -> Vec<DriveFacts> {
+            self.inner.drives()
+        }
+        fn opening(&self, id: &str) -> bool {
+            self.inner.opening(id)
+        }
+        fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
+            self.inner.keeps_path(id, path)
+        }
+        fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile> {
+            self.inner.session_template(title, date, stamp)
+        }
+        fn resolve_neighbours(
+            &self,
+            query: &NeighbourDriveQuery,
+            expected_stamp: &str,
+            cancelled: &AtomicBool,
+        ) -> NeighbourDriveReply {
+            self.inner
+                .resolve_neighbours(query, expected_stamp, cancelled)
+        }
+        fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+            self.stamp_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.neighbours_stamp(cancelled)
+        }
+        fn binding_revision(&self) -> u64 {
+            self.inner.binding_revision()
+        }
+        fn about_node(
+            &self,
+            target: &AboutDriveTarget,
+            cancelled: &AtomicBool,
+        ) -> Result<AboutDriveReply, AboutDriveError> {
+            if let Some((entered, gate)) = self
+                .about_hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                entered.notify_waiters();
+                let (m, cv) = &*gate;
+                let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*released && !cancelled.load(Ordering::Acquire) {
+                    let (next, _) = cv
+                        .wait_timeout(released, Duration::from_millis(10))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    released = next;
+                }
+            }
+            self.inner.about_node(target, cancelled)
+        }
+    }
+
+    pub(super) struct PausedDualRecipients {
+        pub(super) leader: tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
+        pub(super) waiter: tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
+        pub(super) switch_gate: Arc<(Mutex<bool>, Condvar)>,
+        _release_about: ReleaseOnDrop,
+        _release_rendezvous: ReleaseOnDrop,
+        _release_switch: ReleaseOnDrop,
+    }
+
+    impl PausedDualRecipients {
+        pub(super) fn release_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+            let (m, cv) = &**gate;
+            *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+
+        /// Release the final switch gate and explicitly assert BOTH named
+        /// recipients (the scan leader and the coalesced joined waiter) refuse
+        /// with `Fault::Busy` within `timeout`.
+        pub(super) async fn release_and_assert_both_busy(self, timeout: Duration, context: &str) {
+            assert!(
+                !self.leader.is_finished(),
+                "leader must remain paused in final Switch::on() before gate release ({context})"
+            );
+            assert!(
+                !self.waiter.is_finished(),
+                "joined waiter must remain paused in final Switch::on() before gate release ({context})"
+            );
+
+            Self::release_gate(&self.switch_gate);
+            let deadline = tokio::time::Instant::now() + timeout;
+            let leader_res = tokio::time::timeout_at(deadline, self.leader)
+                .await
+                .unwrap_or_else(|_| panic!("leader timed out ({context})"))
+                .expect("leader join");
+            assert_eq!(
+                leader_res,
+                Err(Fault::Busy),
+                "leader must refuse with Fault::Busy ({context})"
+            );
+            let waiter_res = tokio::time::timeout_at(deadline, self.waiter)
+                .await
+                .unwrap_or_else(|_| panic!("joined waiter timed out ({context})"))
+                .expect("joined waiter join");
+            assert_eq!(
+                waiter_res,
+                Err(Fault::Busy),
+                "joined waiter must refuse with Fault::Busy ({context})"
+            );
+        }
+    }
+
+    /// Spawn a scan leader and a coalesced joined waiter, verify coalescing and
+    /// explicit `(leader, joined waiter)` role identification via
+    /// `set_before_final_switch_hook`, let BOTH complete their asynchronous
+    /// `neighbours_stamp` checks, and park BOTH simultaneously inside their
+    /// final `Switch::on()` settings read (confirmed via `switch_entered` +
+    /// `switch_probe_waiters_rx`).
+    pub(super) async fn pause_leader_and_waiter(
+        companion: &Arc<Companion>,
+        switch: &Arc<DualStageSwitch>,
+        observed: &Arc<DualObservedDrives>,
+        input: AboutNodeInput,
+    ) -> PausedDualRecipients {
+        let about_entered = Arc::new(Notify::new());
+        let about_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_about = ReleaseOnDrop(Arc::clone(&about_gate));
+
+        let switch_entered = Arc::new(Notify::new());
+        let switch_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_switch = ReleaseOnDrop(Arc::clone(&switch_gate));
+
+        // Rendezvous hook right before `check_switched_on_before_deadline`:
+        // ensures BOTH leader (`is_waiter == false`) AND joined waiter
+        // (`is_waiter == true`) have completed `verify_recipient_drive_stamp`
+        // AND `until_off` before arming the final `Switch::on()` gate.
+        let saw_leader = Arc::new(AtomicBool::new(false));
+        let saw_waiter = Arc::new(AtomicBool::new(false));
+        let rendezvous_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_rendezvous = ReleaseOnDrop(Arc::clone(&rendezvous_gate));
+
+        *observed
+            .about_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some((Arc::clone(&about_entered), Arc::clone(&about_gate)));
+
+        {
+            let saw_leader = Arc::clone(&saw_leader);
+            let saw_waiter = Arc::clone(&saw_waiter);
+            let rendezvous_gate = Arc::clone(&rendezvous_gate);
+            let sw = Arc::clone(switch);
+            let switch_entered = Arc::clone(&switch_entered);
+            let switch_gate = Arc::clone(&switch_gate);
+            companion
+                .about_node()
+                .set_before_final_switch_hook(Some(Arc::new(move |is_waiter: bool| {
+                    if is_waiter {
+                        saw_waiter.store(true, Ordering::SeqCst);
+                    } else {
+                        saw_leader.store(true, Ordering::SeqCst);
+                    }
+                    let (m, cv) = &*rendezvous_gate;
+                    let mut both_ready = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    if saw_leader.load(Ordering::SeqCst) && saw_waiter.load(Ordering::SeqCst) {
+                        sw.arm(1, (Arc::clone(&switch_entered), Arc::clone(&switch_gate)));
+                        *both_ready = true;
+                        cv.notify_all();
+                    } else {
+                        while !*both_ready {
+                            both_ready =
+                                cv.wait(both_ready).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    }
+                })));
+        }
+
+        let mut about_wait = Box::pin(about_entered.notified());
+        about_wait.as_mut().enable();
+        let mut switch_wait = Box::pin(switch_entered.notified());
+        switch_wait.as_mut().enable();
+
+        let leader = tokio::spawn({
+            let c = Arc::clone(companion);
+            let inp = input.clone();
+            async move { about_node(&c, inp).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), about_wait)
+            .await
+            .expect("leader entered about_node scan");
+
+        let mut waiters_rx = companion
+            .about_node()
+            .in_flight_waiters_rx()
+            .expect("in-flight active");
+        let waiter = tokio::spawn({
+            let c = Arc::clone(companion);
+            let inp = input;
+            async move { about_node(&c, inp).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            waiters_rx
+                .wait_for(|&n| n >= 1)
+                .await
+                .expect("waiter coalesced onto leader");
+        })
+        .await
+        .expect("waiter coalesced");
+
+        // Release scan: BOTH leader and joined waiter finish their async stamp
+        // checks, meet at `before_final_switch_hook`, arm `switch_gate`, and
+        // enter their final `Switch::on()` read simultaneously.
+        PausedDualRecipients::release_gate(&about_gate);
+        tokio::time::timeout(Duration::from_secs(2), switch_wait)
+            .await
+            .expect("final Switch::on() probe entered switch_gate");
+
+        // Clear the hook so subsequent fresh reads proceed normally.
+        companion.about_node().set_before_final_switch_hook(None);
+
+        // Confirm the second recipient also joined the blocked final
+        // `Switch::on()` probe (deterministic, zero sleeps).
+        let mut probe_waiters_rx = companion
+            .switch_probe_waiters_rx()
+            .expect("final Switch::on() probe active");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            probe_waiters_rx
+                .wait_for(|&n| n >= 1)
+                .await
+                .expect("second recipient joined final Switch::on() probe");
+        })
+        .await
+        .expect("both leader and waiter parked in final Switch::on()");
+
+        assert!(
+            saw_leader.load(Ordering::SeqCst),
+            "leader must be identified"
+        );
+        assert!(
+            saw_waiter.load(Ordering::SeqCst),
+            "joined waiter must be identified"
+        );
+        assert_eq!(observed.stamp_calls.load(Ordering::SeqCst), 2);
+        PausedDualRecipients {
+            leader,
+            waiter,
+            switch_gate,
+            _release_about: release_about,
+            _release_rendezvous: release_rendezvous,
+            _release_switch: release_switch,
+        }
+    }
+
+    pub(super) fn seed_edge_only_replica(
+        path: &Path,
+        root1: &str,
+        e_target: &str,
+        n_target: &str,
+        e_saved: &str,
+        n_saved: &str,
+        edge_id: &str,
+    ) {
+        let conn = rusqlite::Connection::open(path).expect("replica");
+        let drives_json = json!([{"name": "files", "root_id": root1}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, \
+             author_actor, author_client, _syncular_version) VALUES ('work', 'work', '1', \
+             'e1', 'd1', ?1, 'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(&conn, "work", "files", root1, root1, "files", "dir", "live");
+        seed_file_entry(
+            &conn, "work", "files", e_target, root1, "spec.md", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            n_target,
+            "Resource",
+            "Spec Note",
+            &json!({
+                "$locator": {"kind": "internal", "locator": format!("files:work/{e_target}")}
+            })
+            .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", e_target, n_target, "Resource");
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            root1,
+            e_saved,
+            "edge-only-chat.md",
+            n_saved,
+            "Edge Only Saved Chat",
+            "env-saved",
+            "org/repo",
+            "t-edge-only",
+            Some(1),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            edge_id,
+            n_saved,
+            n_target,
+            "okf:links_to",
+            "active",
+        );
+        // Mirror seeded rows into Syncular's base tables so server-pulled and
+        // realtime `Op::Delete` commits satisfy the version guard cleanly.
+        for table in [
+            "files_head",
+            "files_entries",
+            "kg_nodes",
+            "kg_file_refs",
+            "kg_edges",
+        ] {
+            conn.execute_batch(&format!(
+                "INSERT OR REPLACE INTO \"_syncular_base_{table}\" SELECT * FROM \"{table}\""
+            ))
+            .expect("mirror base table");
+        }
+    }
+}
+
+/// Story 3.4: Real `SyncularReplica` + two HTTP pull responses. Pull response 1
+/// commits an edge-only deletion of the sole qualifying incoming `okf:links_to`
+/// edge; pull response 2 (immediately issued by `sync_until_idle` before watch
+/// publication) is held blocked on the network. Both named recipients (leader
+/// and coalesced joined waiter) paused in their final settings reads MUST refuse
+/// with `Fault::Busy` BEFORE response 2 is unblocked, with unchanged visibility
+/// hash, `binding_revision`, and `drives_revision`, and a brand-new fresh read
+/// MUST succeed empty while response 2 is still blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_pulled_edge_deletion_mid_sync_refuses_both_named_recipients() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    use keeper_companion::about_node::{about_node, COOLDOWN_MS};
+    use keeper_companion_api::AboutNodeInput;
+    use keeper_ports::companion::{AboutDriveTarget, Switch};
+    use keeper_replica::test_wire;
+    use keeper_testkit::companion::FakeClock;
+    use story_3_4_dual_recipient_harness::{
+        pause_leader_and_waiter, seed_edge_only_replica, DualObservedDrives, DualStageSwitch,
+        ReleaseOnDrop,
+    };
+    use tokio::sync::Notify;
+
+    let root1 = about_ulid(710);
+    let e_target = about_ulid(711);
+    let n_target = about_ulid(712);
+    let e_saved = about_ulid(713);
+    let n_saved = about_ulid(714);
+    let edge_id = about_ulid(715);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind pull server");
+    let port = listener.local_addr().expect("addr").port();
+    let server = format!("http://127.0.0.1:{port}");
+
+    let delete_armed = Arc::new(AtomicBool::new(false));
+    let armed_step = Arc::new(AtomicUsize::new(0));
+    let pull2_entered = Arc::new(Notify::new());
+    let pull2_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_pull2 = ReleaseOnDrop(Arc::clone(&pull2_gate));
+    let stop_server = Arc::new(AtomicBool::new(false));
+
+    let srv_handle = {
+        let delete_armed = Arc::clone(&delete_armed);
+        let armed_step = Arc::clone(&armed_step);
+        let pull2_entered = Arc::clone(&pull2_entered);
+        let pull2_gate = Arc::clone(&pull2_gate);
+        let stop_server = Arc::clone(&stop_server);
+        let edge_id = edge_id.clone();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        std::thread::spawn(move || {
+            while !stop_server.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let delete_armed = Arc::clone(&delete_armed);
+                        let armed_step = Arc::clone(&armed_step);
+                        let pull2_entered = Arc::clone(&pull2_entered);
+                        let pull2_gate = Arc::clone(&pull2_gate);
+                        let edge_id = edge_id.clone();
+                        std::thread::spawn(move || {
+                            let mut request = Vec::new();
+                            let mut buf = [0u8; 8192];
+                            let head_end = loop {
+                                if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    break Some(at + 4);
+                                }
+                                match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break None,
+                                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                                }
+                            };
+                            let Some(head_end) = head_end else { return };
+                            let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+                            let length: usize = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            while request.len() < head_end + length {
+                                match stream.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            let mut words = head.split_whitespace();
+                            let method = words.next().unwrap_or_default();
+                            let path = words.next().unwrap_or_default();
+                            if method == "POST" && path.ends_with("/sync") {
+                                let body_bytes = &request[head_end..head_end + length];
+                                let progress_ids =
+                                    test_wire::decode_sync_request_progress_ids(body_bytes)
+                                        .unwrap_or_default();
+                                let response_bytes = if !progress_ids.is_empty() {
+                                    test_wire::encode_bootstrap_live_response(
+                                        "epoch-1",
+                                        &progress_ids,
+                                        1,
+                                    )
+                                    .expect("bootstrap response")
+                                } else if delete_armed.load(Ordering::Acquire) {
+                                    let step = armed_step.fetch_add(1, Ordering::SeqCst);
+                                    if step == 0 {
+                                        // Pull response 1: delete ONLY the sole okf:links_to edge.
+                                        test_wire::encode_delete_row_response(
+                                            "epoch-1",
+                                            2,
+                                            "kg_edges",
+                                            &edge_id,
+                                            2,
+                                            vec![("kg_graph".to_owned(), "work".to_owned())],
+                                        )
+                                        .expect("delete response")
+                                    } else {
+                                        // Pull response 2: hold blocked on the network!
+                                        pull2_entered.notify_waiters();
+                                        let (m, cv) = &*pull2_gate;
+                                        let mut released =
+                                            m.lock().unwrap_or_else(PoisonError::into_inner);
+                                        while !*released {
+                                            released = cv
+                                                .wait(released)
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                        }
+                                        test_wire::encode_empty_live_response("epoch-1", 2)
+                                            .expect("empty response 2")
+                                    }
+                                } else {
+                                    test_wire::encode_empty_live_response("epoch-1", 1)
+                                        .expect("idle empty response")
+                                };
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.syncular.sync.v2\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                    response_bytes.len()
+                                );
+                                let _ = stream.write_all(&response_bytes);
+                            } else {
+                                // Keep realtime WS unupgraded so sync rides HTTP pulls.
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                                );
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_opened(
+        (&server, "keeper-test"),
+        dir.path(),
+        "work",
+        |path| {
+            seed_edge_only_replica(
+                path, &root1, &e_target, &n_target, &e_saved, &n_saved, &edge_id,
+            );
+        },
+        crate::test_support::Discovers::of("work"),
+        Arc::new(keeper_replica::SyncularOpener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hq.domain_link("work").is_none()
+        || !hq
+            .status()
+            .borrow()
+            .databases
+            .iter()
+            .any(|db| db.name == "work")
+    {
+        assert!(Instant::now() < deadline, "work was not linked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let source = hq.sources().into_iter().next().expect("work source");
+    source
+        .replica
+        .subscribe(keeper_ports::Unit::of("kg_graph", "work"))
+        .expect("subscribe kg_graph:work");
+    source.replica.sync_now();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !source
+        .replica
+        .granted("kg_edges", "kg_graph")
+        .unwrap_or_default()
+        .iter()
+        .any(|g| g == "work")
+    {
+        assert!(Instant::now() < deadline, "kg_graph:work did not bootstrap");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Wait briefly for the bootstrap round's outer publish() to settle.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let hq_drives = Arc::new(HqDrives::default());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    hq_drives.set_shell(shell);
+
+    let direct_reply = hq_drives
+        .about_node(
+            &AboutDriveTarget {
+                server: server.clone(),
+                domain: "work".to_owned(),
+                node_id: n_target.clone(),
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("direct about_node ok");
+    assert_eq!(direct_reply.candidates.len(), 1);
+    let direct_freshness = direct_reply
+        .source_freshness
+        .expect("source_freshness attached");
+    assert!(direct_freshness.is_still_fresh());
+
+    let switch = Arc::new(DualStageSwitch::new());
+    let observed = Arc::new(DualObservedDrives {
+        inner: Arc::clone(&hq_drives),
+        about_hold: Mutex::new(None),
+        stamp_calls: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(FakeClock::at(100_000));
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+        switch: Arc::clone(&switch) as Arc<dyn Switch>,
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+        history: Arc::new(keeper_testkit::companion::MemoryHistory::default()),
+        drives: Arc::clone(&observed) as Arc<dyn Drives>,
+    });
+
+    let input = AboutNodeInput {
+        server: server.clone(),
+        domain: "work".to_owned(),
+        node_id: n_target.clone(),
+    };
+    let paused = pause_leader_and_waiter(&companion, &switch, &observed, input.clone()).await;
+
+    let not_cancelled = AtomicBool::new(false);
+    let state_before = source.replica.state();
+    let write_gen_before = source.replica.source_write_gen();
+    assert_eq!(write_gen_before & 1, 0);
+    let vis_before = match compute_source_visibility_hash(&source, state_before, &not_cancelled) {
+        SourceVisibilityDigest::Exact(digest) => digest,
+        _ => panic!("expected exact visibility digest before pull"),
+    };
+    let binding_rev_before = hq_drives.binding_revision();
+    let drives_rev_before = companion.notices().drives_revision();
+
+    // Arm the two-response pull and wait until pull response 1 has committed
+    // and pull response 2 is actively blocked on the network!
+    let mut pull2_wait = Box::pin(pull2_entered.notified());
+    pull2_wait.as_mut().enable();
+    delete_armed.store(true, Ordering::Release);
+    source.replica.sync_now();
+    tokio::time::timeout(Duration::from_secs(5), pull2_wait)
+        .await
+        .expect("pull response 2 entered blocked state after response 1 committed");
+
+    // Independent SQLite read confirms the sole qualifying edge is GONE while
+    // pull response 2 is still blocked on the wire.
+    let remaining_edges = source
+        .replica
+        .query("SELECT id FROM kg_edges WHERE id = ?1", &[json!(&edge_id)])
+        .expect("independent edge query");
+    assert!(
+        remaining_edges.is_empty(),
+        "sole incoming okf:links_to edge must already be deleted in SQLite while response 2 is blocked"
+    );
+
+    // Outer watch state (`rows`/`outbox`) has NOT moved yet because the owner is
+    // still inside `sync_until_idle`, yet `source_write_gen()` ALREADY advanced!
+    let state_mid = source.replica.state();
+    assert_eq!(state_mid.rows, state_before.rows);
+    assert_eq!(state_mid.outbox, state_before.outbox);
+    let write_gen_mid = source.replica.source_write_gen();
+    assert_eq!(
+        write_gen_mid & 1,
+        0,
+        "source_write_gen must be even while pull response 2 waits on network"
+    );
+    assert_ne!(
+        write_gen_mid, write_gen_before,
+        "source_write_gen must have advanced after pull response 1 committed"
+    );
+    assert!(
+        !direct_freshness.is_still_fresh(),
+        "freshness token must immediately fail before pull response 2 completes"
+    );
+
+    // Release BOTH named recipients (leader and coalesced joined waiter) BEFORE
+    // unblocking pull response 2.
+    paused
+        .release_and_assert_both_busy(
+            Duration::from_secs(2),
+            "pulled edge deletion with response 2 blocked",
+        )
+        .await;
+
+    let vis_after = match compute_source_visibility_hash(&source, state_mid, &not_cancelled) {
+        SourceVisibilityDigest::Exact(digest) => digest,
+        _ => panic!("expected exact visibility digest mid-sync"),
+    };
+    assert_eq!(vis_after, vis_before);
+    assert_eq!(hq_drives.binding_revision(), binding_rev_before);
+    assert_eq!(companion.notices().drives_revision(), drives_rev_before);
+
+    // Brand-new fresh read MUST succeed empty while pull response 2 is STILL blocked!
+    clock.advance(COOLDOWN_MS + 1);
+    let fresh = tokio::time::timeout(Duration::from_secs(2), about_node(&companion, input))
+        .await
+        .expect("fresh read timed out while pull response 2 blocked")
+        .expect("fresh read must succeed while pull response 2 is blocked");
+    assert!(
+        fresh.rows.is_empty(),
+        "fresh read while pull response 2 is blocked must return empty: {fresh:?}"
+    );
+
+    // Release pull response 2 and shut down cleanly.
+    {
+        let (m, cv) = &*pull2_gate;
+        *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+    stop_server.store(true, Ordering::Release);
+    hq.shutdown().await;
+    let _ = srv_handle.join();
+}
+
+/// Story 3.4: Real `SyncularReplica` + realtime WebSocket binary delta apply
+/// followed immediately by a stalled sync round (before outer watch publication).
+/// Both named recipients (leader and coalesced joined waiter) paused in their
+/// final settings reads MUST refuse with `Fault::Busy` BEFORE the stalled round
+/// finishes, with unchanged visibility hash, `binding_revision`, and
+/// `drives_revision`, and a fresh read MUST succeed empty while the round is
+/// still stalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_realtime_binary_edge_deletion_before_stalled_round_refuses_both_named_recipients(
+) {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    use keeper_companion::about_node::{about_node, COOLDOWN_MS};
+    use keeper_companion_api::AboutNodeInput;
+    use keeper_ports::companion::{AboutDriveTarget, Switch};
+    use keeper_ports::LinkState;
+    use keeper_replica::test_wire;
+    use keeper_testkit::companion::FakeClock;
+    use story_3_4_dual_recipient_harness::{
+        pause_leader_and_waiter, seed_edge_only_replica, DualObservedDrives, DualStageSwitch,
+        ReleaseOnDrop,
+    };
+    use tokio::sync::Notify;
+    use tungstenite::Message;
+
+    let root1 = about_ulid(720);
+    let e_target = about_ulid(721);
+    let n_target = about_ulid(722);
+    let e_saved = about_ulid(723);
+    let n_saved = about_ulid(724);
+    let edge_id = about_ulid(725);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind realtime server");
+    let port = listener.local_addr().expect("addr").port();
+    let server = format!("http://127.0.0.1:{port}");
+
+    let trigger_delta = Arc::new(AtomicBool::new(false));
+    let stalled_round_entered = Arc::new(Notify::new());
+    let stalled_round_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_stalled = ReleaseOnDrop(Arc::clone(&stalled_round_gate));
+    let stop_server = Arc::new(AtomicBool::new(false));
+
+    let srv_handle = {
+        let trigger_delta = Arc::clone(&trigger_delta);
+        let stalled_round_entered = Arc::clone(&stalled_round_entered);
+        let stalled_round_gate = Arc::clone(&stalled_round_gate);
+        let stop_server = Arc::clone(&stop_server);
+        let edge_id = edge_id.clone();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        std::thread::spawn(move || {
+            while !stop_server.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let trigger_delta = Arc::clone(&trigger_delta);
+                        let stalled_round_entered = Arc::clone(&stalled_round_entered);
+                        let stalled_round_gate = Arc::clone(&stalled_round_gate);
+                        let stop_server = Arc::clone(&stop_server);
+                        let edge_id = edge_id.clone();
+                        std::thread::spawn(move || {
+                            // Peek the request line to distinguish HTTP `/sync`
+                            // from WebSocket `/realtime` upgrades.
+                            let mut peek = [0u8; 256];
+                            let Ok(n) = stream.peek(&mut peek) else {
+                                return;
+                            };
+                            let first_line = String::from_utf8_lossy(&peek[..n]);
+                            if first_line.starts_with("GET ") && first_line.contains("/realtime") {
+                                let Ok(mut socket) = tungstenite::accept(stream) else {
+                                    return;
+                                };
+                                let _ = socket
+                                    .get_mut()
+                                    .set_read_timeout(Some(Duration::from_millis(10)));
+                                let mut delta_sent = false;
+                                while !stop_server.load(Ordering::Acquire) {
+                                    if !delta_sent && trigger_delta.load(Ordering::Acquire) {
+                                        delta_sent = true;
+                                        // One single realtime binary delta frame that
+                                        // applies & commits the `kg_edges` delete in
+                                        // SQLite and ends with an in-band error so
+                                        // `Owner::drive()` raises `sync_needed` and
+                                        // enters `self.round()` on the exact same
+                                        // tick BEFORE outer `self.publish()` runs!
+                                        let delta_body =
+                                            test_wire::encode_delete_row_delta_requiring_sync(
+                                                "epoch-1",
+                                                2,
+                                                "kg_edges",
+                                                &edge_id,
+                                                2,
+                                                vec![("kg_graph".to_owned(), "work".to_owned())],
+                                            )
+                                            .expect("binary delta");
+                                        let mut framed = Vec::with_capacity(delta_body.len() + 1);
+                                        framed.push(test_wire::REALTIME_TAG_DELTA);
+                                        framed.extend_from_slice(&delta_body);
+                                        if socket.send(Message::Binary(framed.into())).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    match socket.read() {
+                                        Ok(Message::Binary(bytes)) => {
+                                            if bytes.first() == Some(&test_wire::REALTIME_TAG_ROUND)
+                                            {
+                                                let req = &bytes[1..];
+                                                let progress_ids =
+                                                    test_wire::decode_sync_request_progress_ids(
+                                                        req,
+                                                    )
+                                                    .unwrap_or_default();
+                                                let resp_body = if delta_sent {
+                                                    // Stall this round right after binary apply!
+                                                    stalled_round_entered.notify_waiters();
+                                                    let (m, cv) = &*stalled_round_gate;
+                                                    let mut released = m
+                                                        .lock()
+                                                        .unwrap_or_else(PoisonError::into_inner);
+                                                    while !*released {
+                                                        released =
+                                                            cv.wait(released).unwrap_or_else(
+                                                                PoisonError::into_inner,
+                                                            );
+                                                    }
+                                                    test_wire::encode_empty_live_response(
+                                                        "epoch-1", 2,
+                                                    )
+                                                    .expect("stalled empty response")
+                                                } else if !progress_ids.is_empty() {
+                                                    test_wire::encode_bootstrap_live_response(
+                                                        "epoch-1",
+                                                        &progress_ids,
+                                                        1,
+                                                    )
+                                                    .expect("ws bootstrap response")
+                                                } else {
+                                                    test_wire::encode_empty_live_response(
+                                                        "epoch-1", 1,
+                                                    )
+                                                    .expect("ws idle response")
+                                                };
+                                                let mut out =
+                                                    Vec::with_capacity(resp_body.len() + 1);
+                                                out.push(test_wire::REALTIME_TAG_ROUND);
+                                                out.extend_from_slice(&resp_body);
+                                                if socket.send(Message::Binary(out.into())).is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Ok(Message::Close(_)) => break,
+                                        Ok(_) => {}
+                                        Err(tungstenite::Error::Io(ref err))
+                                            if matches!(
+                                                err.kind(),
+                                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                            ) => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            } else {
+                                // HTTP `POST /work/sync` before WS connects.
+                                let mut request = Vec::new();
+                                let mut buf = [0u8; 8192];
+                                let head_end = loop {
+                                    if let Some(at) =
+                                        request.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break Some(at + 4);
+                                    }
+                                    match stream.read(&mut buf) {
+                                        Ok(0) | Err(_) => break None,
+                                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                                    }
+                                };
+                                let Some(head_end) = head_end else { return };
+                                let head =
+                                    String::from_utf8_lossy(&request[..head_end]).to_string();
+                                let length: usize = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse().ok())?
+                                    })
+                                    .unwrap_or(0);
+                                while request.len() < head_end + length {
+                                    match stream.read(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                                    }
+                                }
+                                let body_bytes = &request[head_end..head_end + length];
+                                let progress_ids =
+                                    test_wire::decode_sync_request_progress_ids(body_bytes)
+                                        .unwrap_or_default();
+                                let resp = if !progress_ids.is_empty() {
+                                    test_wire::encode_bootstrap_live_response(
+                                        "epoch-1",
+                                        &progress_ids,
+                                        1,
+                                    )
+                                    .expect("http bootstrap")
+                                } else {
+                                    test_wire::encode_empty_live_response("epoch-1", 1)
+                                        .expect("http idle")
+                                };
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.syncular.sync.v2\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                    resp.len()
+                                );
+                                let _ = stream.write_all(&resp);
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_opened(
+        (&server, "keeper-test"),
+        dir.path(),
+        "work",
+        |path| {
+            seed_edge_only_replica(
+                path, &root1, &e_target, &n_target, &e_saved, &n_saved, &edge_id,
+            );
+        },
+        crate::test_support::Discovers::of("work"),
+        Arc::new(keeper_replica::SyncularOpener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hq.domain_link("work").is_none()
+        || !hq
+            .status()
+            .borrow()
+            .databases
+            .iter()
+            .any(|db| db.name == "work")
+    {
+        assert!(Instant::now() < deadline, "work was not linked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let source = hq.sources().into_iter().next().expect("work source");
+    source
+        .replica
+        .subscribe(keeper_ports::Unit::of("kg_graph", "work"))
+        .expect("subscribe kg_graph:work");
+    source.replica.sync_now();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while source.replica.state().link != LinkState::Connected
+        || !source
+            .replica
+            .granted("kg_edges", "kg_graph")
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g == "work")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "replica did not connect and bootstrap realtime WS: state={:?}",
+            source.replica.state()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let hq_drives = Arc::new(HqDrives::default());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    hq_drives.set_shell(shell);
+
+    let direct_reply = hq_drives
+        .about_node(
+            &AboutDriveTarget {
+                server: server.clone(),
+                domain: "work".to_owned(),
+                node_id: n_target.clone(),
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("direct about_node ok");
+    assert_eq!(direct_reply.candidates.len(), 1);
+    let direct_freshness = direct_reply
+        .source_freshness
+        .expect("source_freshness attached");
+    assert!(direct_freshness.is_still_fresh());
+
+    let switch = Arc::new(DualStageSwitch::new());
+    let observed = Arc::new(DualObservedDrives {
+        inner: Arc::clone(&hq_drives),
+        about_hold: Mutex::new(None),
+        stamp_calls: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(FakeClock::at(100_000));
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+        switch: Arc::clone(&switch) as Arc<dyn Switch>,
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+        history: Arc::new(keeper_testkit::companion::MemoryHistory::default()),
+        drives: Arc::clone(&observed) as Arc<dyn Drives>,
+    });
+
+    let input = AboutNodeInput {
+        server: server.clone(),
+        domain: "work".to_owned(),
+        node_id: n_target.clone(),
+    };
+    let paused = pause_leader_and_waiter(&companion, &switch, &observed, input.clone()).await;
+
+    let not_cancelled = AtomicBool::new(false);
+    let state_before = source.replica.state();
+    let write_gen_before = source.replica.source_write_gen();
+    assert_eq!(write_gen_before & 1, 0);
+    let vis_before = match compute_source_visibility_hash(&source, state_before, &not_cancelled) {
+        SourceVisibilityDigest::Exact(digest) => digest,
+        _ => panic!("expected exact visibility digest before binary delta"),
+    };
+    let binding_rev_before = hq_drives.binding_revision();
+    let drives_rev_before = companion.notices().drives_revision();
+
+    // Deliver realtime binary deletion immediately followed by a stalled round
+    // BEFORE outer `publish()` can run.
+    let mut stalled_wait = Box::pin(stalled_round_entered.notified());
+    stalled_wait.as_mut().enable();
+    trigger_delta.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), stalled_wait)
+        .await
+        .expect("stalled round entered after realtime binary apply");
+
+    // Independent SQLite read confirms the sole edge is GONE while the stalled
+    // round holds off outer watch publication.
+    let remaining_edges = source
+        .replica
+        .query("SELECT id FROM kg_edges WHERE id = ?1", &[json!(&edge_id)])
+        .expect("independent edge query");
+    assert!(
+        remaining_edges.is_empty(),
+        "sole incoming okf:links_to edge must already be deleted after realtime binary apply"
+    );
+
+    let state_mid = source.replica.state();
+    assert_eq!(
+        state_mid.rows, state_before.rows,
+        "outer watch state must still show pre-delta rows while stalled round is blocked"
+    );
+    assert_eq!(state_mid.outbox, state_before.outbox);
+    let write_gen_mid = source.replica.source_write_gen();
+    assert_eq!(write_gen_mid & 1, 0);
+    assert_ne!(
+        write_gen_mid, write_gen_before,
+        "source_write_gen must advance immediately after realtime binary apply"
+    );
+    assert!(!direct_freshness.is_still_fresh());
+
+    paused
+        .release_and_assert_both_busy(
+            Duration::from_secs(2),
+            "realtime binary edge deletion before stalled round",
+        )
+        .await;
+
+    let vis_after = match compute_source_visibility_hash(&source, state_mid, &not_cancelled) {
+        SourceVisibilityDigest::Exact(digest) => digest,
+        _ => panic!("expected exact visibility digest during stalled round"),
+    };
+    assert_eq!(vis_after, vis_before);
+    assert_eq!(hq_drives.binding_revision(), binding_rev_before);
+    assert_eq!(companion.notices().drives_revision(), drives_rev_before);
+
+    // Fresh read MUST succeed empty while the stalled round is STILL blocked!
+    clock.advance(COOLDOWN_MS + 1);
+    let fresh = tokio::time::timeout(Duration::from_secs(2), about_node(&companion, input))
+        .await
+        .expect("fresh read timed out while stalled round blocked")
+        .expect("fresh read must succeed while stalled round is blocked");
+    assert!(
+        fresh.rows.is_empty(),
+        "fresh read while stalled round is blocked must return empty: {fresh:?}"
+    );
+
+    {
+        let (m, cv) = &*stalled_round_gate;
+        *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+    stop_server.store(true, Ordering::Release);
+    hq.shutdown().await;
+    let _ = srv_handle.join();
+}
+
+/// Story 3.4: Contended `Hq` inner lock (simulating slow background discovery
+/// scanning directories on disk) MUST NOT block `HqAboutSourceFreshness`: both
+/// paused recipients (leader and coalesced joined waiter) MUST refuse promptly
+/// with `Fault::Busy` while the lock remains held, AND the runtime MUST still
+/// service unrelated calls simultaneously.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_contended_hq_inner_lock_refuses_promptly_without_blocking_runtime() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    use keeper_companion::about_node::{about_node, COOLDOWN_MS};
+    use keeper_companion_api::AboutNodeInput;
+    use keeper_ports::companion::Switch;
+    use keeper_testkit::companion::FakeClock;
+    use story_3_4_dual_recipient_harness::{
+        pause_leader_and_waiter, seed_edge_only_replica, DualObservedDrives, DualStageSwitch,
+        ReleaseOnDrop,
+    };
+    use tokio::sync::Notify;
+
+    let server = crate::test_support::TEST_SERVER;
+    let root1 = about_ulid(730);
+    let e_target = about_ulid(731);
+    let n_target = about_ulid(732);
+    let e_saved = about_ulid(733);
+    let n_saved = about_ulid(734);
+    let edge_id = about_ulid(735);
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        seed_edge_only_replica(
+            path, &root1, &e_target, &n_target, &e_saved, &n_saved, &edge_id,
+        );
+    })
+    .await;
+
+    let hq_drives = Arc::new(HqDrives::default());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    hq_drives.set_shell(shell);
+
+    let switch = Arc::new(DualStageSwitch::new());
+    let observed = Arc::new(DualObservedDrives {
+        inner: Arc::clone(&hq_drives),
+        about_hold: Mutex::new(None),
+        stamp_calls: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(FakeClock::at(100_000));
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+        switch: Arc::clone(&switch) as Arc<dyn Switch>,
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+        history: Arc::new(keeper_testkit::companion::MemoryHistory::default()),
+        drives: Arc::clone(&observed) as Arc<dyn Drives>,
+    });
+
+    let (_runtime, dispatcher) = keeper_runtime::Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&companion))),
+        ],
+    )
+    .expect("runtime builds");
+
+    let input = AboutNodeInput {
+        server: server.to_owned(),
+        domain: "work".to_owned(),
+        node_id: n_target.clone(),
+    };
+    let paused = pause_leader_and_waiter(&companion, &switch, &observed, input.clone()).await;
+
+    // Hold `Hq`'s inner mutex on a dedicated blocking thread to simulate slow
+    // background discovery scanning directories on disk.
+    let lock_acquired = Arc::new(Notify::new());
+    let lock_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_hq = ReleaseOnDrop(Arc::clone(&lock_release));
+    let still_held = Arc::new(AtomicBool::new(false));
+
+    let mut acquired_wait = Box::pin(lock_acquired.notified());
+    acquired_wait.as_mut().enable();
+    let locker = std::thread::spawn({
+        let hq = Arc::clone(&hq);
+        let lock_acquired = Arc::clone(&lock_acquired);
+        let lock_release = Arc::clone(&lock_release);
+        let still_held = Arc::clone(&still_held);
+        move || {
+            let _guard = hq.hold_inner_lock_for_test();
+            still_held.store(true, Ordering::SeqCst);
+            lock_acquired.notify_waiters();
+            let (m, cv) = &*lock_release;
+            let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*released {
+                released = cv.wait(released).unwrap_or_else(PoisonError::into_inner);
+            }
+            still_held.store(false, Ordering::SeqCst);
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), acquired_wait)
+        .await
+        .expect("Hq inner lock acquired");
+
+    // Release both recipients AND issue an unrelated runtime call while `Hq`'s
+    // inner lock remains held: everything MUST complete well under 200 ms.
+    let started = Instant::now();
+    let unrelated = tokio::spawn({
+        let dispatcher = dispatcher.clone();
+        async move {
+            dispatcher
+                .call(keeper_companion_api::STATUS, json!({}))
+                .await
+        }
+    });
+    paused
+        .release_and_assert_both_busy(
+            Duration::from_millis(180),
+            "contended Hq inner lock during simulated slow discovery",
+        )
+        .await;
+    let status = tokio::time::timeout(Duration::from_millis(180), unrelated)
+        .await
+        .expect("unrelated runtime call must not block behind Hq inner lock")
+        .expect("unrelated call join")
+        .expect("companion.status must succeed while Hq inner lock is held");
+    assert!(status.is_object(), "{status}");
+    assert!(
+        started.elapsed() < Duration::from_millis(180),
+        "refusal + unrelated call took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        still_held.load(Ordering::SeqCst),
+        "Hq inner lock must STILL be held when both recipients refused"
+    );
+
+    // Release Hq inner lock and confirm subsequent fresh read succeeds cleanly.
+    {
+        let (m, cv) = &*lock_release;
+        *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+    locker.join().expect("locker thread joined");
+
+    clock.advance(COOLDOWN_MS + 1);
+    let fresh = about_node(&companion, input)
+        .await
+        .expect("fresh read succeeds after Hq inner lock releases");
+    assert_eq!(fresh.rows.len(), 1);
+    assert_eq!(fresh.rows[0].thread_id, "t-edge-only");
+}
+
+/// Story 3.4: Contended `mount_obs` snapshot mutex MUST NOT block
+/// `HqAboutSourceFreshness`: both paused recipients (leader and coalesced
+/// joined waiter) MUST refuse promptly with `Fault::Busy` while the lock
+/// remains held, AND the runtime MUST still service unrelated calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_contended_mount_snapshot_lock_refuses_promptly_without_blocking_runtime() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    use keeper_companion::about_node::{about_node, COOLDOWN_MS};
+    use keeper_companion_api::AboutNodeInput;
+    use keeper_ports::companion::Switch;
+    use keeper_testkit::companion::FakeClock;
+    use story_3_4_dual_recipient_harness::{
+        pause_leader_and_waiter, seed_edge_only_replica, DualObservedDrives, DualStageSwitch,
+        ReleaseOnDrop,
+    };
+    use tokio::sync::Notify;
+
+    let server = crate::test_support::TEST_SERVER;
+    let root1 = about_ulid(740);
+    let e_target = about_ulid(741);
+    let n_target = about_ulid(742);
+    let e_saved = about_ulid(743);
+    let n_saved = about_ulid(744);
+    let edge_id = about_ulid(745);
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        seed_edge_only_replica(
+            path, &root1, &e_target, &n_target, &e_saved, &n_saved, &edge_id,
+        );
+    })
+    .await;
+
+    let hq_drives = Arc::new(HqDrives::default());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    hq_drives.set_shell(shell);
+
+    let switch = Arc::new(DualStageSwitch::new());
+    let observed = Arc::new(DualObservedDrives {
+        inner: Arc::clone(&hq_drives),
+        about_hold: Mutex::new(None),
+        stamp_calls: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(FakeClock::at(100_000));
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+        switch: Arc::clone(&switch) as Arc<dyn Switch>,
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+        history: Arc::new(keeper_testkit::companion::MemoryHistory::default()),
+        drives: Arc::clone(&observed) as Arc<dyn Drives>,
+    });
+
+    let (_runtime, dispatcher) = keeper_runtime::Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&companion))),
+        ],
+    )
+    .expect("runtime builds");
+
+    let input = AboutNodeInput {
+        server: server.to_owned(),
+        domain: "work".to_owned(),
+        node_id: n_target.clone(),
+    };
+    let paused = pause_leader_and_waiter(&companion, &switch, &observed, input.clone()).await;
+
+    // Hold `mount_obs` on a dedicated blocking thread after both stamp reads.
+    let lock_acquired = Arc::new(Notify::new());
+    let lock_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_mount = ReleaseOnDrop(Arc::clone(&lock_release));
+    let still_held = Arc::new(AtomicBool::new(false));
+
+    let mut acquired_wait = Box::pin(lock_acquired.notified());
+    acquired_wait.as_mut().enable();
+    let locker = std::thread::spawn({
+        let hq_drives = Arc::clone(&hq_drives);
+        let lock_acquired = Arc::clone(&lock_acquired);
+        let lock_release = Arc::clone(&lock_release);
+        let still_held = Arc::clone(&still_held);
+        move || {
+            let _guard = hq_drives.hold_mount_obs_lock_for_test();
+            still_held.store(true, Ordering::SeqCst);
+            lock_acquired.notify_waiters();
+            let (m, cv) = &*lock_release;
+            let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*released {
+                released = cv.wait(released).unwrap_or_else(PoisonError::into_inner);
+            }
+            still_held.store(false, Ordering::SeqCst);
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), acquired_wait)
+        .await
+        .expect("mount_obs lock acquired");
+
+    let started = Instant::now();
+    let unrelated = tokio::spawn({
+        let dispatcher = dispatcher.clone();
+        async move {
+            dispatcher
+                .call(keeper_companion_api::STATUS, json!({}))
+                .await
+        }
+    });
+    paused
+        .release_and_assert_both_busy(
+            Duration::from_millis(180),
+            "contended mount_obs snapshot lock",
+        )
+        .await;
+    let status = tokio::time::timeout(Duration::from_millis(180), unrelated)
+        .await
+        .expect("unrelated runtime call must not block behind mount_obs lock")
+        .expect("unrelated call join")
+        .expect("companion.status must succeed while mount_obs lock is held");
+    assert!(status.is_object(), "{status}");
+    assert!(
+        started.elapsed() < Duration::from_millis(180),
+        "refusal + unrelated call took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        still_held.load(Ordering::SeqCst),
+        "mount_obs lock must STILL be held when both recipients refused"
+    );
+
+    {
+        let (m, cv) = &*lock_release;
+        *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+    locker.join().expect("locker thread joined");
+
+    clock.advance(COOLDOWN_MS + 1);
+    let fresh = about_node(&companion, input)
+        .await
+        .expect("fresh read succeeds after mount_obs lock releases");
+    assert_eq!(fresh.rows.len(), 1);
+    assert_eq!(fresh.rows[0].thread_id, "t-edge-only");
 }

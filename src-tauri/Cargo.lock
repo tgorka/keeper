@@ -4768,6 +4768,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ts-rs",
+ "tungstenite",
  "ulid 1.2.1",
  "zeroize",
 ]

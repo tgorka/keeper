@@ -112,8 +112,8 @@ type SharedReply = Result<AboutDriveReply, Fault>;
 #[cfg(test)]
 type AfterCaptureHook = Arc<dyn Fn() + Send + Sync>;
 
-#[cfg(test)]
-type BeforeFinalSwitchHook = Arc<dyn Fn(bool) + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
+pub type BeforeFinalSwitchHook = Arc<dyn Fn(bool) + Send + Sync>;
 
 struct AboutFlight {
     key: FlightKey,
@@ -138,7 +138,7 @@ pub struct Slot {
     blocking_permit: Arc<Semaphore>,
     #[cfg(test)]
     after_capture_hook: Mutex<Option<AfterCaptureHook>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     before_final_switch_hook: Mutex<Option<BeforeFinalSwitchHook>>,
 }
 
@@ -149,7 +149,7 @@ impl Default for Slot {
             blocking_permit: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             after_capture_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             before_final_switch_hook: Mutex::new(None),
         }
     }
@@ -300,12 +300,12 @@ impl Slot {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_before_final_switch_hook(&self, hook: Option<BeforeFinalSwitchHook>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_before_final_switch_hook(&self, hook: Option<BeforeFinalSwitchHook>) {
         *lock(&self.before_final_switch_hook) = hook;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn invoke_before_final_switch_hook(&self, is_waiter: bool) {
         let hook = lock(&self.before_final_switch_hook).clone();
         if let Some(hook) = hook {
@@ -1382,7 +1382,7 @@ async fn finalize_about_node(
 
     // 2. Final authoritative switch check OUTSIDE all locks, verifying
     //    `switch_generation()` both BEFORE and AFTER the awaited settings read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     companion
         .about_node()
         .invoke_before_final_switch_hook(is_waiter);

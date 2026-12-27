@@ -72,9 +72,57 @@
       "domain": "harbor",
       "nodeId": "01JH0000000000000000000021",
       "body": "Body"
+    },
+    {
+      "name": "range boundary comet u2604 with vs16",
+      "text": "About \"\u2604\ufe0f Comet\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u2604\ufe0f Comet",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "range boundary telephone u260e with vs16",
+      "text": "About \"\u260e\ufe0f Line\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u260e\ufe0f Line",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "range boundary arabic u0606 before zwnj",
+      "text": "About \"\u0606\u200c\u0647\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u0606\u200c\u0647",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "range boundary arabic u06de after forbidden u06dd before zwnj",
+      "text": "About \"\u06de\u200c\u0647\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u06de\u200c\u0647",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
     }
   ],
   "invalid": [
+    {
+      "name": "changed-version black star u2605 with vs16",
+      "text": "About \"\u2605\ufe0f Star\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "range boundary arabic format control u0605 before zwj",
+      "text": "About \"x\u0605\u200dy\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "range boundary arabic format control u061c standalone",
+      "text": "About \"x\u061cy\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "range boundary egyptian format control u13430 standalone",
+      "text": "About \"x\ud80d\udc30y\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
     {
       "name": "arabic format control u0600 before zwj",
       "text": "About \"x\u0600\u200dy\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"

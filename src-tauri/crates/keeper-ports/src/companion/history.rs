@@ -419,12 +419,13 @@ impl std::fmt::Debug for AboutSavedSelf {
 /// a verified [`AboutDriveReply`] stamp (Story 3.4).
 ///
 /// Implementations MUST perform zero disk I/O, zero SQLite I/O, and zero
-/// blocking waits so the companion module can re-verify source identity and
-/// replica revisions synchronously after its final awaited settings read
+/// blocking waits (no blocking mutex/rwlock acquisitions and no watch borrows)
+/// so the companion module can re-verify source identity and replica write
+/// generations synchronously after its final awaited settings read
 /// (outside listing and leaf locks).
 pub trait AboutSourceFreshness: Send + Sync {
-    /// Returns `true` only if the captured source identity and replica
-    /// `rows`/`outbox` revisions still match their verified values.
+    /// Returns `true` only if the captured source identity and replica write
+    /// generation still match their verified values without blocking.
     fn is_still_fresh(&self) -> bool;
 }
 
