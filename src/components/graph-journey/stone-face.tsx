@@ -372,6 +372,8 @@ export function FaceRow(props: FaceRowProps) {
         <button
           type="button"
           className="journey-face-variants"
+          data-ask-node={props.id}
+          data-ask-title={props.variants.of}
           aria-haspopup="menu"
           aria-label={`${variantsLine(props.variants.count)} of ${props.variants.of}`}
           onClick={(event) => {

@@ -84,6 +84,8 @@ vi.mock("@/lib/ipc/client", () => ({
     }),
   ),
   encryptionPosture: vi.fn(() => Promise.resolve(null)),
+  // The copies of picked files an iPhone still has (Settings › Archive & storage): none here.
+  pickedLeft: vi.fn(() => Promise.resolve({ sentence: null, files: [] })),
   honorRemoteDeletions: vi.fn(() => Promise.resolve(false)),
   setHonorRemoteDeletions: vi.fn(() => Promise.resolve()),
   incognitoGetGlobal: vi.fn(() => Promise.resolve(false)),

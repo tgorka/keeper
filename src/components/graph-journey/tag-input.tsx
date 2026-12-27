@@ -1,6 +1,6 @@
 /**
  * The `#tag` filter combobox shared by the current stone (`filters.tsx`) and the sky search bar
- * (`search-bar.tsx`, loaded via `FACE_FILTER`). Kept in its own module inside the `face-filter`
+ * (`search-where.tsx`). Kept in its own module inside the `face-filter`
  * pressed chunk so opening the river loads zero autocomplete bytes until a filter or search bar
  * unfolds (`check:journey-chunks`).
  */

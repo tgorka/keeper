@@ -108,6 +108,7 @@ export function Breadcrumb({
                   <button
                     type="button"
                     className={SEGMENT_BUTTON}
+                    data-ask-none=""
                     aria-label={`Show the whole path: ${between.join(", ")}`}
                     title={between.join(" › ")}
                     onClick={unfold}
@@ -125,6 +126,8 @@ export function Breadcrumb({
                   <button
                     type="button"
                     className={SEGMENT_BUTTON}
+                    data-crumb-node={node.id}
+                    data-crumb-title={node.title}
                     title={node.title}
                     onClick={() => onJump(node, index + 1)}
                     onContextMenu={(event) => {
@@ -145,6 +148,8 @@ export function Breadcrumb({
                   // biome-ignore lint/a11y/noStaticElementInteractions: context menu on the current crumb complements the button crumbs beside it (E04-REQ-08).
                   <span
                     aria-current="page"
+                    data-crumb-node={node.id}
+                    data-crumb-title={node.title}
                     className="truncate px-1 font-semibold"
                     title={node.title}
                     onContextMenu={(event) => {

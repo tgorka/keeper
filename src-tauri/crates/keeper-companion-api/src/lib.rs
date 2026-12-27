@@ -95,6 +95,9 @@ pub const NEEDS: &str = "companion.needs";
 /// Files, pull requests, notes and people linked to one conversation on this
 /// device, resolved in memory for keeper's main window alone (Story 3.3).
 pub const NEIGHBOURS: &str = "companion.neighbours";
+/// Saved and checked local conversations about or linking to one graph node,
+/// resolved in memory for keeper's main window alone (Story 3.4).
+pub const ABOUT_NODE: &str = "companion.about_node";
 
 /// The operations the detached Atlas window (`journey-*`) may dispatch, by
 /// name (CO/AD-4, CV/AD-3, CV/AD-14): every other `companion.*` is refused to it.
@@ -145,6 +148,13 @@ pub const OTHER_MACHINE: &str = "other_machine";
 /// The reason when a neighbour lookup misses cache during the cooldown window
 /// (Story 3.3).
 pub const NEIGHBOURS_BUSY: &str = "neighbours_busy";
+/// The reason when `companion.about_node` cannot verify or read the requested
+/// target node (unknown, ambiguous, left, locked, unbound, unreadable, or gone;
+/// Story 3.4).
+pub const ABOUT_NODE_UNAVAILABLE: &str = "about_node_unavailable";
+/// The reason when `companion.about_node` exceeds its shared deadline
+/// (Story 3.4).
+pub const ABOUT_TIMEOUT: &str = "about_timeout";
 /// The reason when T3's local transcriber is busy (C2-REQ-21).
 pub const SPEECH_BUSY: &str = "speech_busy";
 /// The reason when no local speech model is installed in T3 yet (C2-REQ-21).
@@ -1632,6 +1642,97 @@ impl std::fmt::Debug for CompanionNeighboursVm {
     }
 }
 
+/// `companion.about_node`'s input (Story 3.4): names one graph node by server,
+/// domain and local node id alone. Never takes a thread, title, project, path,
+/// URL, query or limit.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct AboutNodeInput {
+    pub server: String,
+    pub domain: String,
+    pub node_id: String,
+}
+
+impl std::fmt::Debug for AboutNodeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutNodeInput").finish_non_exhaustive()
+    }
+}
+
+/// How a conversation relates to the inspected node (Story 3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AboutRelation {
+    /// Explicit verified subject of a completed local person message or saved
+    /// `t3_about` frontmatter.
+    About,
+    /// Same-drive saved Chat Log with an active outgoing `okf:links_to` edge.
+    LinksHere,
+}
+
+/// Live companion state for a verified row of [`AboutNodeVm`] (Story 3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AboutLiveVm {
+    pub state: ThreadState,
+    pub needs: Option<ThreadNeeds>,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+}
+
+/// One conversation row returned by `companion.about_node` (Story 3.4).
+/// Every text has passed the redactor; `title` never prints in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AboutRowVm {
+    pub environment_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub relation: AboutRelation,
+    pub saved_node_id: Option<String>,
+    pub live: Option<AboutLiveVm>,
+}
+
+impl std::fmt::Debug for AboutRowVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutRowVm")
+            .field("relation", &self.relation)
+            .field("has_saved_node", &self.saved_node_id.is_some())
+            .field("live", &self.live)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `companion.about_node`'s answer (Story 3.4): bounded join of saved node
+/// references and checked local conversations for keeper's main window alone.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AboutNodeVm {
+    pub rows: Vec<AboutRowVm>,
+    pub partial: bool,
+    #[ts(type = "number")]
+    pub revision: u64,
+    #[ts(type = "number")]
+    pub drives_revision: u64,
+}
+
+impl std::fmt::Debug for AboutNodeVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutNodeVm")
+            .field("rows", &self.rows.len())
+            .field("partial", &self.partial)
+            .field("revision", &self.revision)
+            .field("drives_revision", &self.drives_revision)
+            .finish()
+    }
+}
+
 fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)
 }
@@ -1893,6 +1994,16 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<NeighboursInput>,
         schema::<CompanionNeighboursVm>,
         &["companion", "neighbours"],
+    ),
+    op(
+        ABOUT_NODE,
+        Kind::Query,
+        Effect::Secret,
+        "saved and checked local conversations about or linking to one graph node, \
+         resolved in memory for keeper's main window alone",
+        schema::<AboutNodeInput>,
+        schema::<AboutNodeVm>,
+        &["companion", "about-node"],
     ),
 ];
 

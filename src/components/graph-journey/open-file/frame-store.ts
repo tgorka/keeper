@@ -22,6 +22,8 @@ export interface HostSaid extends FileSaid {
   readonly fileName?: string;
   /** A dialog of the host's is open: nothing else is to be reached. */
   readonly modal?: boolean;
+  /** An interactive unsaved-changes leave confirmation dialog is currently open. */
+  readonly leavePrompt?: boolean;
   /** This file has only the full room, as a page of Keeperbook until its tools stand on the rock. */
   readonly onlyFull?: boolean;
 }
@@ -49,6 +51,8 @@ export interface HostFrame {
   ask(go: () => void): void;
   /** Closes the window whose map this is, where that is the page's to do. */
   readonly closeWindow?: () => void;
+  /** Signals that the viewer's editable content changed (advances the frame's edit version). */
+  markEdited?(): void;
 }
 
 /** What the bar draws. */
@@ -74,6 +78,7 @@ export function createFrameStore(on: {
   openFile(at: FilePlace): void;
   ask(go: () => void): void;
   closeWindow?(): void;
+  markEdited?(): void;
 }): FrameStore {
   let stand = NOWHERE;
   let fromHost: HostSaid | null = null;
@@ -121,6 +126,7 @@ export function createFrameStore(on: {
       viewer,
       ask: on.ask,
       closeWindow: on.closeWindow,
+      markEdited: on.markEdited,
     },
     speaks: () => fromViewer !== null,
     said: () => said,

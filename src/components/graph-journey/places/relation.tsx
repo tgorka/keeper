@@ -17,11 +17,12 @@ import {
   useLayoutEffect,
   useRef,
 } from "react";
-import { driveKey } from "../atlas";
+import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { type Atlas, driveKey } from "../atlas";
 import { DriveLookContext, DriveMark } from "../drive-marks";
-import { relationSentence, verbOf } from "../river-edges";
+import { type DrawnEdge, relationSentence, verbOf } from "../river-edges";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
-import { PLACE_END, type Relation, type RelationEnd } from "./relation-of";
+import { PLACE_END, type Relation, type RelationEnd, relationOf } from "./relation-of";
 
 // ── What can be asked ────────────────────────────────────────────────────────────────────────
 
@@ -141,8 +142,7 @@ function endPress(): void {
   }
 }
 
-export interface RelationNoteProps {
-  relation: Relation;
+interface RelationNoteCommon {
   /** The name that was pressed: the note stands at it, and focus returns to it. */
   anchor: HTMLElement;
   /** Absent where no query is answered: the note then only leads to its ends. */
@@ -151,11 +151,41 @@ export interface RelationNoteProps {
   onClose(): void;
 }
 
+export interface RelationNoteProps extends RelationNoteCommon {
+  relation: Relation;
+}
+
+export interface RelationEdgeProps extends RelationNoteCommon {
+  edge: DrawnEdge;
+  ends: ReadonlyMap<string, GraphRiverNodeVm>;
+  atlas: Pick<Atlas, "placesOf" | "isRoot" | "several"> | null;
+  hidden?: readonly string[];
+}
+
 /**
  * The note at an edge's name, placed over whatever positioned element holds it. It closes itself
  * before it asks or goes; Escape and a press elsewhere close it.
  */
-export function RelationNote({ relation, anchor, onAsk, onGo, onClose }: RelationNoteProps) {
+export function RelationNote(props: RelationNoteProps | RelationEdgeProps) {
+  const relation =
+    "relation" in props
+      ? props.relation
+      : props.atlas === null
+        ? null
+        : relationOf(props.edge, props.ends, props.atlas, props.hidden);
+  if (relation === null) return null;
+  return (
+    <RelationNoteBody
+      relation={relation}
+      anchor={props.anchor}
+      onAsk={props.onAsk}
+      onGo={props.onGo}
+      onClose={props.onClose}
+    />
+  );
+}
+
+function RelationNoteBody({ relation, anchor, onAsk, onGo, onClose }: RelationNoteProps) {
   const { from, name, to, drive } = relation;
   const several = useContext(DriveLookContext).atlas?.several !== false;
   const note = useRef<HTMLDivElement>(null);
@@ -166,7 +196,12 @@ export function RelationNote({ relation, anchor, onAsk, onGo, onClose }: Relatio
     onClose();
     const back = anchor.isConnected
       ? anchor
-      : map.current?.querySelector<HTMLElement>('[data-place="river"] [data-stone-button]');
+      : (map.current?.querySelector<HTMLElement>(
+          '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]',
+        ) ??
+        map.current?.querySelector<HTMLElement>(
+          '[data-place-link], [data-place="parent"] [data-stone-button]',
+        ));
     // Neither this nor the first focus may scroll the map to what it lands on.
     back?.focus({ preventScroll: true });
   };
