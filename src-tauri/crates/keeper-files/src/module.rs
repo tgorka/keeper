@@ -4328,5 +4328,243 @@ mod tests {
                 assert_eq!(filter_page(bad, params.clone(), false), json!([]));
             }
         }
+
+        // Round-14 invariants: required/bounded `op_count`, same-parent & earlier-carry
+        // drive checks, underfilled unfiltered events, and renumbered ordinals after
+        // stripping private ops.
+        {
+            let run_writer = |kind: &str, entity: Option<&str>| -> (Value, Value, String) {
+                let mut m = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m.roles.insert(
+                    "person:ana".into(),
+                    serde_json::from_value(json!("owner")).expect("role"),
+                );
+                let body = if kind == "private" {
+                    "a #private\n"
+                } else {
+                    "old"
+                };
+                let body_cid = cid(body.as_bytes());
+                m.objects.insert(body_cid.clone());
+                let exec = |m: &mut Manifest, n: &str, desc: &str, payload: Value| {
+                    let srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("r14ev{n}")),
+                        "review_id": ulid_of("r14revA"),
+                        "review_ids": [ulid_of("r14revB")],
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        m,
+                        &actor,
+                        desc,
+                        &json!({"version": 1, "request_id": ulid_of(&format!("r14req{n}")), "payload": payload}),
+                        &srv,
+                    )
+                    .expect("evaluate");
+                };
+                exec(
+                    &mut m,
+                    "1",
+                    "files.change",
+                    json!({"operations": [
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14root"), "name": "notes"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14dest"), "name": "dest"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14third"), "name": "third"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r14sub"), "parent_id": ulid_of("r14root"), "name": "sub"},
+                        {"op": "create", "kind": "file", "id": ulid_of("r14child"), "parent_id": ulid_of("r14sub"),
+                         "name": if kind == "private" { "child.md" } else { "old.bin" },
+                         "content_id": body_cid, "size": body.len()}
+                    ]}),
+                );
+                let carry = json!({"op": "move", "id": ulid_of("r14sub"), "parent_id": ulid_of("r14dest"), "name": "sub", "expected_revision": "1"});
+                let mv = |parent: &str| {
+                    json!({"op": "move", "id": ulid_of("r14child"), "parent_id": ulid_of(parent),
+                           "name": if kind == "private" { "new.md" } else { "new.bin" }, "expected_revision": "1"})
+                };
+                let ops = match kind {
+                    "carry-third" => json!([carry, mv("r14third")]),
+                    "carry-rename" => json!([carry, mv("r14sub")]),
+                    _ => json!([mv("r14sub")]),
+                };
+                exec(&mut m, "2", "files.change", json!({"operations": ops}));
+                if kind == "ack" {
+                    let targets = ["r14ev1", "r14ev2"].map(|e| {
+                        json!({"target_event_id": ulid_of(e), "target_delta_digest": m.events[&ulid_of(e)].0.delta_digest})
+                    });
+                    exec(
+                        &mut m,
+                        "3",
+                        "files.acknowledge",
+                        json!({"targets": targets}),
+                    );
+                } else if kind == "reverse" || kind == "private" {
+                    exec(
+                        &mut m,
+                        "3",
+                        "files.reverse",
+                        json!({"event_id": ulid_of("r14ev2")}),
+                    );
+                }
+                let mut params = json!({"version": 1, "after": "0", "limit": 50});
+                if let Some(e) = entity {
+                    params["filter"] = json!({"entity_id": ulid_of(e)});
+                }
+                (
+                    serde_json::to_value(history(&m, &actor, &params).expect("history"))
+                        .expect("json"),
+                    params,
+                    body_cid,
+                )
+            };
+
+            // 1. Valid controls pass verbatim.
+            for kind in ["rename", "carry-third", "carry-rename", "ack", "reverse"] {
+                let (page, params, _) = run_writer(kind, None);
+                assert_eq!(
+                    filter_page(page.clone(), params, false),
+                    page["events"],
+                    "control {kind}"
+                );
+            }
+
+            // 2. Missing, null, or over-bound `op_count` rejected for both entry & review events.
+            for review in [false, true] {
+                let (base, params, _) = if review {
+                    run_writer("ack", Some("r14revB"))
+                } else {
+                    run_writer("carry-third", Some("r14child"))
+                };
+                let idx = usize::from(!review);
+                for mode in ["missing", "null", "over128", "inflated"] {
+                    let mut bad = base.clone();
+                    let ev = &mut bad["events"][idx];
+                    match mode {
+                        "missing" => {
+                            ev["event"].as_object_mut().expect("ev").remove("op_count");
+                        }
+                        "null" => ev["event"]["op_count"] = Value::Null,
+                        "over128" => {
+                            ev["event"]["op_count"] = json!(129);
+                            ev["ops"][0]["ordinal"] = json!(128);
+                            ev["ops"][0]["id"] = json!(format!(
+                                "{}/128",
+                                ev["ops"][0]["event_id"].as_str().expect("id")
+                            ));
+                        }
+                        _ => {
+                            ev["event"]["op_count"] = json!(u32::MAX);
+                            ev["ops"][0]["ordinal"] = json!(u32::MAX - 1);
+                            ev["ops"][0]["id"] = json!(format!(
+                                "{}/{}",
+                                ev["ops"][0]["event_id"].as_str().expect("id"),
+                                u32::MAX - 1
+                            ));
+                        }
+                    }
+                    assert_eq!(
+                        filter_page(bad, params.clone(), false),
+                        json!([]),
+                        "op_count {review} {mode}"
+                    );
+                }
+            }
+
+            // 3. Earlier carry + impossible explicit before_drive_key (`carry-third`, `carry-rename`).
+            for kind in ["carry-third", "carry-rename"] {
+                let (mut bad, params, _) = run_writer(kind, Some("r14child"));
+                let ops = bad["events"][1]["ops"].as_array_mut().expect("ops");
+                ops[1]["before_value"]["drive_key"] = ops[0]["before_value"]["drive_key"].clone();
+                ops[1]["after_value"]["drive_key"] = ops[0]["after_value"]["drive_key"].clone();
+                assert_eq!(
+                    filter_page(bad, params, false),
+                    json!([]),
+                    "earlier carry {kind}"
+                );
+            }
+
+            // 4. Same-parent rename with fabricated drive_key rejected.
+            {
+                let (mut bad, params, _) = run_writer("rename", Some("r14child"));
+                let op = &mut bad["events"][1]["ops"][0];
+                op["before_value"]["drive_key"] = json!("mine/notes");
+                op["after_value"]["drive_key"] = json!("mine/dest");
+                assert_eq!(filter_page(bad, params, false), json!([]));
+            }
+
+            // 5. Underfilled unfiltered events (`ops.len() < op_count`) dropped for ack & reverse.
+            for kind in ["ack", "reverse"] {
+                let (mut bad, params, _) = run_writer(kind, None);
+                bad["events"][2]["ops"]
+                    .as_array_mut()
+                    .expect("ops")
+                    .remove(0);
+                let shown = filter_page(bad, params, false);
+                assert!(
+                    !shown
+                        .as_array()
+                        .expect("events")
+                        .iter()
+                        .any(|e| e["event"]["seq"] == "3"),
+                    "underfilled {kind} must drop seq 3: {shown}"
+                );
+            }
+
+            // 6. Stripping a private op from `files.reverse` renumbers kept ops (`ordinal < op_count`,
+            // matching `id = "<ev>/<ordinal>"`, and valid under `check_event`).
+            {
+                let (page, params, priv_cid) = run_writer("private", None);
+                let tables = Arc::new(Tables::new());
+                for row in [
+                    json!({"id": ulid_of("r14root"), "domain": domain, "drive_key": "mine/notes",
+                           "parent_id": ulid_of("r14root"), "kind": "dir", "name": "notes", "lifecycle": "live"}),
+                    json!({"id": ulid_of("r14sub"), "domain": domain, "drive_key": "mine/notes",
+                           "parent_id": ulid_of("r14root"), "kind": "dir", "name": "sub", "lifecycle": "live"}),
+                    json!({"id": ulid_of("r14child"), "domain": domain, "drive_key": "mine/notes",
+                           "parent_id": ulid_of("r14sub"), "kind": "file", "name": "child.md",
+                           "content_id": priv_cid, "size": 11, "lifecycle": "live"}),
+                ] {
+                    tables.put("files_entries", row);
+                }
+                *tables.remote.lock().expect("remote") =
+                    vec![page.as_object().expect("obj").clone()];
+                let door = Door::new(None, Arc::new(EmptyTexts));
+                let lesser = door.source(
+                    "https://example.invalid",
+                    &Source {
+                        database: domain.to_owned(),
+                        replica: tables,
+                        actor: "ana".to_owned(),
+                        client: "device".to_owned(),
+                    },
+                );
+                let rows = lesser
+                    .replica
+                    .remote_query("files.history", params)
+                    .expect("filtered private reverse");
+                let ev3 = rows[0]["events"]
+                    .as_array()
+                    .expect("events")
+                    .iter()
+                    .find(|e| e["event"]["seq"] == "3")
+                    .expect("seq 3 review survives");
+                assert_eq!(ev3["event"]["op_count"], json!(1));
+                assert_eq!(ev3["ops"].as_array().expect("ops").len(), 1);
+                assert_eq!(ev3["ops"][0]["entity_type"], json!("review"));
+                assert_eq!(ev3["ops"][0]["ordinal"], json!(0));
+                assert_eq!(
+                    ev3["ops"][0]["id"],
+                    json!(format!("{}/0", ulid_of("r14ev3")))
+                );
+                assert!(
+                    keeper_files_api::rules::check_event(&ev3["event"], &ev3["ops"]).is_ok(),
+                    "filtered reversal event must stay valid under check_event: {ev3}"
+                );
+            }
+        }
     }
 }

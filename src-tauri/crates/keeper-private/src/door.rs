@@ -18,7 +18,7 @@ use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
 use crate::told::{
     all_ids, canonical_seq, filter_evidence_snapshot, filter_files_history, validate_history_op,
-    EntryHistory, HistoryReplay, Sight,
+    validated_event_op_count, EntryHistory, HistoryReplay, Sight,
 };
 use crate::{let_in, Agreement};
 
@@ -146,23 +146,14 @@ fn validate_history_page<'a>(
         if ops.is_empty() {
             return None;
         }
-        let mut event_op_count: Option<u32> = None;
-        if let Some(op_count_val) = item.get("event").and_then(|e| e.get("op_count")) {
-            if !op_count_val.is_null() {
-                let op_count = op_count_val
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|n| *n >= 1)?;
-                let op_count_usize = usize::try_from(op_count).ok()?;
-                if expected_entity.is_none() {
-                    if ops.len() != op_count_usize {
-                        return None;
-                    }
-                } else if ops.len() > op_count_usize {
-                    return None;
-                }
-                event_op_count = Some(op_count);
+        let op_count = validated_event_op_count(item.get("event")?)?;
+        let op_count_usize = usize::try_from(op_count).ok()?;
+        if expected_entity.is_none() {
+            if ops.len() != op_count_usize {
+                return None;
             }
+        } else if ops.len() > op_count_usize {
+            return None;
         }
         let mut prev_ordinal: Option<u32> = None;
         let mut saw_entry = false;
@@ -175,9 +166,7 @@ fn validate_history_page<'a>(
                 .get("ordinal")
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())?;
-            if prev_ordinal.is_some_and(|prev| ord <= prev)
-                || event_op_count.is_some_and(|n| ord >= n)
-            {
+            if prev_ordinal.is_some_and(|prev| ord <= prev) || ord >= op_count {
                 return None;
             }
             prev_ordinal = Some(ord);
@@ -1580,7 +1569,14 @@ impl Lesser {
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                filter_files_history(row, &hidden, &self.door.judged, also, &histories)
+                filter_files_history(
+                    row,
+                    &hidden,
+                    &self.door.judged,
+                    also,
+                    &histories,
+                    single_entity,
+                )
             })
             .collect())
     }

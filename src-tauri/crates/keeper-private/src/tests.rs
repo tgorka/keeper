@@ -1387,6 +1387,7 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
 /// sequential `ordinal`, and `id = "<event_id>/<ordinal>"` onto ops that still
 /// carry the placeholder template event id.
 fn history_ev(seq: u128, event_id: &str, mut ops: Value) -> Value {
+    let op_count = ops.as_array().map_or(1, |arr| arr.len().max(1));
     if let Some(arr) = ops.as_array_mut() {
         for (idx, op) in arr.iter_mut().enumerate() {
             if let Some(map) = op.as_object_mut() {
@@ -1400,7 +1401,7 @@ fn history_ev(seq: u128, event_id: &str, mut ops: Value) -> Value {
         }
     }
     json!({
-        "event": {"id": event_id, "seq": seq.to_string()},
+        "event": {"id": event_id, "seq": seq.to_string(), "op_count": op_count},
         "ops": ops
     })
 }
