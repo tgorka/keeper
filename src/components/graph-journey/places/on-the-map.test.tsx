@@ -9,7 +9,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openProposedTexts } from "@/lib/open-setting";
-import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { resetProposedTextsStoneForTest } from "@/lib/stores/proposed-texts";
 import {
@@ -34,6 +34,7 @@ import {
   MODULE_IDS,
   RIVER_IDS,
   shapeRiver,
+  TEAM_DOMAIN,
 } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
 import { RIVER_MENU } from "../pressed";
@@ -681,6 +682,58 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     } finally {
       resetRequestedPlaceForTest();
       resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("brings a hidden drive back for a link into its own folder", async () => {
+    rig();
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages"
+        ? {
+            ...place,
+            face: {
+              ...place.face,
+              rows: [
+                {
+                  id: "home",
+                  title: "The drive of the house",
+                  opens: true,
+                  target: {
+                    to: "node" as const,
+                    link: nodeLink(HOME_DOMAIN.domain, HOME_IDS.folder),
+                  },
+                },
+              ],
+            },
+          }
+        : place,
+    );
+    await opened({ places });
+    const pill = () =>
+      within(screen.getByRole("group", { name: "Drives" })).getByRole("button", {
+        name: HOME_DOMAIN.domain,
+      });
+    fireEvent.click(pill());
+    await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "false"));
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open The drive of the house/ }));
+    await screen.findByRole("list", { name: "All drives entries" });
+    await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "true"));
+  });
+
+  it("names a file in the path when its folder is one stone of several drives", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      await opened();
+      act(() => {
+        landOnRiverNodeNow(nodeLink(TEAM_DOMAIN.domain, "tf-card"));
+      });
+      await waitFor(() => expect(crumbs()).toEqual(["All drives", "settings", "card.toml"]));
+    } finally {
+      resetRequestedPlaceForTest();
     }
   });
 
