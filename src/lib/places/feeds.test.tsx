@@ -1,11 +1,19 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { accountsStore } from "@/lib/stores/accounts";
 import { companionStore } from "@/lib/stores/companion";
+import { homeStore } from "@/lib/stores/hidden-views";
 import { platformStore } from "@/lib/stores/platform";
-import { LateCompanionPlace, LateWindowsPlace } from "./feeds";
+import { homeVm } from "@/test/home-vm";
+import { LateCompanionPlace, LateMessagesPlace, LateWindowsPlace } from "./feeds";
 import { drawnStore, publishedStore, showPlaces } from "./published";
 
-const seen = vi.hoisted(() => ({ loaded: 0, windows: 0, look: vi.fn(async () => {}) }));
+const seen = vi.hoisted(() => ({
+  loaded: 0,
+  windows: 0,
+  messages: 0,
+  look: vi.fn(async () => {}),
+}));
 vi.mock("./companion", () => {
   seen.loaded += 1;
   return { CompanionPlace: () => null };
@@ -13,6 +21,10 @@ vi.mock("./companion", () => {
 vi.mock("./windows", () => {
   seen.windows += 1;
   return { WindowsPlace: () => null };
+});
+vi.mock("./messages", () => {
+  seen.messages += 1;
+  return { MessagesPlace: () => null };
 });
 vi.mock("@/lib/stores/companion", async (original) => ({
   ...(await original<typeof import("@/lib/stores/companion")>()),
@@ -65,5 +77,35 @@ describe("keeper's windows on the map", () => {
     expect(seen.windows).toBe(0);
     act(() => showPlaces([]));
     await vi.waitFor(() => expect(seen.windows).toBe(1));
+  });
+});
+
+describe("Messages on the map", () => {
+  it("come after the map has drawn, and never where neither chats nor agents are shown", async () => {
+    const accounts = accountsStore.getState().accounts;
+    const home = homeStore.getState();
+    try {
+      // Agents are hidden, and there is no account whose chats could be read.
+      homeStore.setState({ home: homeVm({ hiddenViews: ["agents"] }), settled: true });
+      accountsStore.setState({ accounts: [] });
+      render(<LateMessagesPlace />);
+      act(() => showPlaces([]));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(place("messages")).toBeUndefined();
+      expect(seen.messages).toBe(0);
+      cleanup();
+
+      homeStore.setState({ home: homeVm({ hiddenViews: [] }), settled: true });
+      drawnStore.setState({ drawn: false });
+      render(<LateMessagesPlace />);
+      expect(place("messages")?.reading.text).toBe("Loading");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(seen.messages).toBe(0);
+      act(() => showPlaces([]));
+      await vi.waitFor(() => expect(seen.messages).toBe(1));
+    } finally {
+      accountsStore.setState({ accounts });
+      homeStore.setState(home);
+    }
   });
 });

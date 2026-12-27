@@ -782,6 +782,22 @@ front" is `phone_files_all` on launch and `RunEvent::Resumed` plus `files_phone_
 pull-to-refresh — there is no background transfer. When the phone and another device both
 change a file, 119.3's conflict copy is kept beside it instead of merging.
 
+**Picked files.** iOS hands keeper a *copy* of each file a person picks, and takes none back: a
+document's lies in `tmp/<bundle id>-Inbox/`, a photo's from the dialog plugin in `Library/Caches/`,
+and what the web view's own chooser copies in `tmp/WKFileUploadPanel-…/` and its like. An upload
+that waits for the network keeps only the path of its source, so such a copy can be the only one.
+`keeper_files::picked` therefore moves it into `<app data dir>/picked/<ULID>/` as it is picked, and
+deletes it once keeper has its bytes: in an entry the upload made, in the notes vault (compared byte
+for byte), in the message queue, or in an agent's sent message. What waits, was refused, or was
+picked and not sent stays. What waited, and what an earlier run or an earlier keeper left, goes at
+launch, on return to the front and on pull-to-refresh, when a live file in one of the drives has the
+very same content, the server says at that moment that its store holds it, and no put in any queue
+on this phone waits for it, whichever server or account it is of. A document that is a folder (a
+package) is taken too and never deleted. The rest is counted and named under Settings › Privacy &
+diagnostics › Archive & storage, and keeper deletes none of it. An update of the app renames its
+container: a put that still waits then no longer finds its source and is given up, while the copy
+itself stays and is named there.
+
 The fourth item is Notes on the phone (`CapabilitiesVm.notes`, `src/components/notes/**`,
 `src/components/capture/**`, `notes_available` in `crates/keeper/src/ipc.rs`): notes live
 in the drive folder and saves sync in the foreground round while keeper is in front.

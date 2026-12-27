@@ -2,7 +2,7 @@
 
 use std::ffi::c_int;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -89,12 +89,18 @@ pub fn begin() -> Result<Untold, Failed> {
 #[derive(Debug)]
 pub struct Untold(());
 
+/// Lock-free mirror of [`Held::told`], updated under the write lock whenever
+/// keyed state transitions so synchronous freshness checks never block on
+/// [`HELD`].
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 fn held() -> RwLockWriteGuard<'static, Held> {
     HELD.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn tell(held: &mut Held, state: State) {
     held.told += 1;
+    GENERATION.store(held.told, Ordering::SeqCst);
     held.state = state;
 }
 
@@ -182,7 +188,7 @@ pub fn is_dir_shut(dir: &Path) -> bool {
 /// changes (unlock, lock begin, lock finish, or initial decision).
 #[must_use]
 pub fn generation() -> u64 {
-    HELD.read().unwrap_or_else(PoisonError::into_inner).told
+    GENERATION.load(Ordering::SeqCst)
 }
 
 /// Whether the core databases have to be there already.
@@ -289,6 +295,7 @@ impl Keyed {
             let root = || vec![self.root.clone()];
             let before = std::mem::replace(&mut held.state, State::Locked(root()));
             held.told += 1;
+            GENERATION.store(held.told, Ordering::SeqCst);
             match before {
                 State::Open(open) => held.state = State::Closing(open),
                 // Somebody else is at it: its end is waited for below.

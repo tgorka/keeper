@@ -35,6 +35,8 @@ outcome-journal = []
 # A test seam: `SyncularReplica::write_then_fault` ends the owner after a
 # write, as a fault would. Only keeper-core's `[dev-dependencies]` enable it.
 owner-fault = []
+# Test-only SSP2 wire helpers for integration tests (dev-dependencies only).
+test-support = []
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

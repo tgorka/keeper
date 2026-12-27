@@ -4561,6 +4561,7 @@ dependencies = [
  "keeper-companion-api",
  "keeper-files-api",
  "keeper-folder",
+ "keeper-graph-protocol",
  "keeper-link-api",
  "keeper-paths",
  "keeper-ports",
@@ -4768,6 +4769,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ts-rs",
+ "tungstenite",
  "ulid 1.2.1",
  "zeroize",
 ]
@@ -5604,6 +5606,7 @@ dependencies = [
  "hyper-util",
  "keeper-companion",
  "keeper-companion-api",
+ "keeper-link-api",
  "keeper-ports",
  "keeper-testkit",
  "rustix",

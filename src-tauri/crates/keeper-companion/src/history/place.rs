@@ -230,8 +230,21 @@ impl Job {
     /// text in it has passed the redactor; the whole does once more, for what
     /// stands beside each other only there.
     fn part(&self, meta: &Meta, entries: &[Entry], k: u32, at: Pos) -> (Part, Option<Pos>) {
+        self.part_with_about(meta, entries, k, at, true)
+    }
+
+    /// [`Job::part`], optionally omitting `t3_about` to compare a standing
+    /// legacy part in its original format (Story 3.4).
+    fn part_with_about(
+        &self,
+        meta: &Meta,
+        entries: &[Entry],
+        k: u32,
+        at: Pos,
+        include_about: bool,
+    ) -> (Part, Option<Pos>) {
         let clean = |part: &Part| self.redactor.redact(&String::from_utf8_lossy(&part.bytes));
-        let (part, next) = render::render_one(meta, entries, k, at);
+        let (part, next) = render::render_one_with_about(meta, entries, k, at, include_about);
         let found = clean(&part).count;
         if found == 0 {
             return (part, next);
@@ -241,7 +254,7 @@ impl Job {
             redacted: meta.redacted.saturating_add(found),
             ..meta.clone()
         };
-        let (mut part, next) = render::render_one(&meta, entries, k, at);
+        let (mut part, next) = render::render_one_with_about(&meta, entries, k, at, include_about);
         part.bytes = clean(&part).text.into_bytes();
         (part, next)
     }
@@ -388,9 +401,12 @@ fn continued(job: &Job, session: &Folder, written: &Written) -> Result<Outcome, 
     let ours = now
         .as_deref()
         .filter(|bytes| sha(bytes) == written.sha256)
-        .and_then(render::read_back)
-        .and_then(|said| Some((render::starting_at(&job.entries, &said.from)?, said.at)));
-    let Some((from, at)) = ours else {
+        .and_then(|bytes| {
+            let said = render::read_back(bytes)?;
+            let from = render::starting_at(&job.entries, &said.from)?;
+            Some((from, said.at, render::has_about(bytes)))
+        });
+    let Some((from, at, had_about)) = ours else {
         // Edited, or gone: keeper's bytes are not there to go on from.
         return next_part(job, session, &base, written);
     };
@@ -398,7 +414,7 @@ fn continued(job: &Job, session: &Folder, written: &Written) -> Result<Outcome, 
         generated_at: at,
         ..job.meta.clone()
     };
-    if let (same, None) = job.part(&meta, &job.entries, written.part, from) {
+    if let (same, None) = job.part_with_about(&meta, &job.entries, written.part, from, had_about) {
         if sha(&same.bytes) == written.sha256 {
             return Ok(Outcome::Unchanged);
         }

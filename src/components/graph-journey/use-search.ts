@@ -71,8 +71,6 @@ const TICK_LEAST_MS = 1_000;
  * the map has not said first that it came.
  */
 const AGAIN_MS = { words: 2_500, soon: 3_000, meaning: 30_000, away: 30_000 };
-/** Names offered where a query names a thing. */
-const MOST_TITLES = 10;
 
 export type SearchOrder = "best" | "newest" | "name";
 
@@ -217,8 +215,18 @@ export interface SearchState extends Search {
 /** `question` as it is asked: a query has no words, kinds or tags of the bar's to be narrowed by. */
 export function askable(question: SearchQuestion): SearchQuestion {
   const text = question.text.trim();
-  if (question.how !== "cypher") return { ...question, text };
-  return { ...question, text, kind: null, priorities: [], tags: [], properties: [] };
+  if (question.how !== "cypher") {
+    return { ...question, text, excludedTags: question.excludedTags ?? [] };
+  }
+  return {
+    ...question,
+    text,
+    kind: null,
+    priorities: [],
+    tags: [],
+    excludedTags: [],
+    properties: [],
+  };
 }
 
 /** Whether a filter set on the bar narrows `question`. */
@@ -229,6 +237,7 @@ export function narrowedBy(question: SearchQuestion): boolean {
     question.kind !== null ||
     question.priorities.length > 0 ||
     question.tags.length > 0 ||
+    (question.excludedTags?.length ?? 0) > 0 ||
     question.properties.length > 0
   );
 }
@@ -298,6 +307,7 @@ async function askWords(
       kind: question.kind,
       priorities: question.priorities,
       tags: question.tags,
+      excludedTags: question.excludedTags ?? [],
       properties: question.properties,
       limit: SEARCH_PAGE,
       after,
@@ -835,19 +845,6 @@ export interface Question {
   query: string;
 }
 
-/** The panel's questions that these names can ask. They load with the panel, not with the map. */
-const offeredQuestions = async (vocabulary: CypherVocabulary) =>
-  (await byQuery()).questionsOf(vocabulary);
-
-const NO_WORDS: CypherVocabulary = {
-  kinds: [],
-  relations: [],
-  joins: [],
-  properties: [],
-  tags: [],
-  functions: [],
-};
-
 /** Where a query is asked, as the bar's question says. */
 type Where = Pick<SearchQuestion, "drives" | "under">;
 
@@ -865,34 +862,22 @@ export function useCypherHelp(
   const [vocabulary, setVocabulary] = useState<CypherVocabulary | null>(null);
   const [questions, setQuestions] = useState<readonly Question[] | null>(null);
   useEffect(() => {
-    if (vocabulary === null) return;
-    let live = true;
-    offeredQuestions(vocabulary).then(
-      (all) => {
-        if (live) setQuestions(all);
-      },
-      (error: unknown) => {
-        logHelp(error);
-        if (live) setQuestions([]);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [vocabulary]);
-  useEffect(() => {
     if (!active || atlas === null) return;
     let live = true;
-    (atlas.queries ? atlas.vocabulary(where) : Promise.resolve(NO_WORDS)).then(
-      (names) => {
-        if (live) setVocabulary(names);
-      },
-      (error: unknown) => {
-        logHelp(error);
-        // The language itself can still be written.
-        if (live) setVocabulary(NO_WORDS);
-      },
-    );
+    void byQuery()
+      .then((mod) =>
+        mod.loadCypherHelp(
+          atlas,
+          where,
+          (names) => {
+            if (live) setVocabulary(names);
+          },
+          (all) => {
+            if (live) setQuestions(all);
+          },
+        ),
+      )
+      .catch(logHelp);
     return () => {
       live = false;
     };
@@ -903,53 +888,8 @@ export function useCypherHelp(
   );
   /** Names that say `text`; with `collection`, of folders alone or of files alone. */
   const titles = useCallback(
-    async (text: string, collection?: boolean): Promise<CypherTitle[]> => {
-      if (atlas === null) return [];
-      const kind = collection === undefined ? null : collection ? "Collection" : "Resource";
-      const { hidden, drives, under } = where;
-      const placed =
-        text.trim() === ""
-          ? // Nothing said yet: what changed last.
-            (
-              await atlas.search({
-                priorities: ["high", "normal", "low"],
-                ...(kind === null ? {} : { kind }),
-                sort: "date",
-                limit: MOST_TITLES,
-                hidden:
-                  drives === null
-                    ? hidden
-                    : atlas.drives.map(driveKey).filter((one) => !drives.includes(one)),
-                ...(under === null ? {} : { collection: under.id, direct: false }),
-              })
-            ).hits
-          : (
-              await atlas.searchAll({
-                text: text.trim().slice(0, MAX_ASKED),
-                mode: "words",
-                drives,
-                hidden,
-                under,
-                kind,
-                priorities: [],
-                tags: [],
-                properties: [],
-                limit: SEARCH_PAGE,
-              })
-            ).hits.flatMap((hit) =>
-              hit.placed !== null && hit.reasons.includes("name") ? [hit.placed] : [],
-            );
-      return placed.slice(0, MOST_TITLES).map(({ node, path }) => ({
-        title: node.title,
-        where:
-          path
-            .slice(1)
-            .map((one) => one.title)
-            .join(" › ") ||
-          (path[0]?.title ?? ""),
-        collection: node.kind === "Collection",
-      }));
-    },
+    async (text: string, collection?: boolean): Promise<CypherTitle[]> =>
+      atlas === null ? [] : (await byQuery()).cypherTitles(atlas, where, text, collection),
     [atlas, where],
   );
   /** The properties `written` may be, whole. */

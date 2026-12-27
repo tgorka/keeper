@@ -35,9 +35,11 @@ import {
   CONVERSATION_PLACE_ID,
   openOnRiver,
   requestedPlaceStore,
+  withPlaceViewAction,
 } from "@/lib/places/requested-place";
 import { stoneRoom } from "@/lib/places/stone-room";
 import { capabilitiesStore, useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { companionStore } from "@/lib/stores/companion";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
 import { hiddenViews } from "@/lib/stores/hidden-views";
 import {
@@ -270,9 +272,11 @@ export const PLACE_WORDS: Record<CompanionWhere, string> = {
 const names = ({ threadId, prompt, workflowRunId }: CompanionTarget) =>
   threadId !== undefined || prompt !== undefined || workflowRunId !== undefined;
 
-function show(): void {
+function show(actionId?: number): void {
   if (primaryViewStore.getState().view === COMPANION_VIEW) return;
-  leaveKeepingDrafts(() => primaryViewStore.getState().setView(COMPANION_VIEW));
+  withPlaceViewAction(actionId, () =>
+    leaveKeepingDrafts(() => primaryViewStore.getState().setView(COMPANION_VIEW)),
+  );
 }
 
 /**
@@ -288,16 +292,17 @@ export function stoneAnew(): boolean {
   return now;
 }
 
-function toStone(): void {
+function toStone(actionId?: number): void {
   // Under a view of keeper's it stands there still, and nothing comes to stand.
   const opens = primaryViewStore.getState().view !== RIVER_VIEW && !getState().onStone;
   anew = opens ? requestedPlaceStore.getState().seq + 1 : null;
-  if (openOnRiver(CONVERSATION_PLACE_ID)) return;
+  if (openOnRiver(CONVERSATION_PLACE_ID, actionId)) return;
   anew = null;
-  show();
+  show(actionId);
 }
 
-const goTo = (where: "stone" | "here"): void => (where === "stone" ? toStone() : show());
+const goTo = (where: "stone" | "here", actionId?: number): void =>
+  where === "stone" ? toStone(actionId) : show(actionId);
 
 type SayPlace = (place: CompanionInsideRect) => Promise<void>;
 
@@ -383,47 +388,177 @@ function withoutDraft(target: CompanionTarget | null): CompanionTarget | null {
   return names(rest) ? rest : null;
 }
 
+const ALLOWED_CODE_ONLY_CODES = new Set([
+  "UNAVAILABLE",
+  "REFUSED",
+  "INVALID_ARGUMENT",
+  "NOT_FOUND",
+  "PERMISSION_DENIED",
+  "TIMEOUT",
+  "CONFLICT",
+  "INTERNAL",
+  "unsupported",
+]);
+
+const ALLOWED_CODE_ONLY_REASONS = new Set([
+  "unavailable",
+  "off",
+  "no_cli",
+  "not_running",
+  "not_yours",
+  "wrong_version",
+  "not_connected",
+  "revoked",
+  "no_consent",
+  "readers_changed",
+  "zone_not_kept",
+  "disk",
+  "asleep",
+  "busy",
+  "timeout",
+  "peer_unreachable",
+  "about_node_unavailable",
+  "about_timeout",
+  "neighbours_busy",
+]);
+
+const CODE_ONLY_REFUSAL: Readonly<Record<string, string>> = {
+  off: "Companion is switched off on this device.",
+  unavailable: "Companion is not available right now.",
+  no_cli: "Companion is not available right now.",
+  not_running: "Companion is not running on this device.",
+  not_yours: "Companion is not available right now.",
+  wrong_version: "Companion is not available right now.",
+  not_connected: "Keeper is not connected to Companion.",
+  revoked: "Companion access was revoked. Connect again in Settings.",
+};
+
+function sanitizeCodeOnlyError(raw: unknown): {
+  logError: Error;
+  refusal: string;
+  thrown: { code: string; reason?: string; message: string; retryable: boolean };
+} {
+  const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : null;
+  const code =
+    record !== null && typeof record.code === "string" && ALLOWED_CODE_ONLY_CODES.has(record.code)
+      ? record.code
+      : "open_refused";
+  const reason =
+    record !== null &&
+    typeof record.reason === "string" &&
+    ALLOWED_CODE_ONLY_REASONS.has(record.reason)
+      ? record.reason
+      : undefined;
+  const logError = new Error(reason === undefined ? code : `${code}/${reason}`);
+  logError.stack = undefined;
+  const refusal = (reason !== undefined ? CODE_ONLY_REFUSAL[reason] : undefined) ?? NOT_OPENED;
+  const retryable = record !== null && record.retryable === true;
+  return {
+    logError,
+    refusal,
+    thrown: {
+      code,
+      ...(reason === undefined ? {} : { reason }),
+      message: refusal,
+      retryable,
+    },
+  };
+}
+
 let turn = 0;
+let activeOneShot: { turn: number; actionId: number | null } | null = null;
+
+/**
+ * Discard an in-flight one-shot Ask draft on watchdog expiry, failure, or companion disconnect:
+ * advances the store turn fence so late native responses are ignored and clears pending opening
+ * state without affecting unrelated draft workflows or newer Ask actions.
+ */
+export function discardPendingCompanionDraft(actionId?: number): void {
+  if (activeOneShot === null) return;
+  if (actionId !== undefined && activeOneShot.actionId !== actionId) return;
+  turn += 1;
+  activeOneShot = null;
+  // One-shot Ask drafts are never inserted into `last`, so never strip an unrelated draft in `last`.
+  setState({ opening: null, enters: false });
+}
+
+interface GoInsideOptions {
+  oneShotDraft?: boolean;
+  aboutRow?: boolean;
+  actionId?: number;
+  isCurrent?: () => boolean;
+}
 
 /** `where` is `null` where the view is on the screen already. */
 async function goInside(
   target: CompanionTarget,
   enters: boolean,
   where: "stone" | "here" | null,
+  { oneShotDraft = false, aboutRow = false, actionId, isCurrent }: GoInsideOptions = {},
 ): Promise<boolean> {
+  if (isCurrent?.() === false) return false;
+  const codeOnly = oneShotDraft || aboutRow;
   turn += 1;
   const mine = turn;
+  activeOneShot = oneShotDraft ? { turn: mine, actionId: actionId ?? null } : null;
   const named = names(target);
   const { last: before } = getState();
   setState({
     opening: target,
     refusal: null,
     enters: named && enters,
-    ...(named ? { last: target } : {}),
+    ...(named && !oneShotDraft ? { last: target } : {}),
   });
   // The list that covered the last one does not cover this.
   donePicking();
   // Only now: a view that comes up with nothing on its way asks for the companion as it was.
-  if (where !== null) goTo(where);
+  if (where !== null) goTo(where, actionId);
   try {
     const opened = await companionInsideOpen(target);
     if (mine === turn) {
-      if (opened) setState({ opening: null, last: withoutDraft(getState().last) });
-      else refuse(NOT_OPENED, before);
+      if (activeOneShot?.turn === mine) activeOneShot = null;
+      if (opened) {
+        setState({
+          opening: null,
+          ...(oneShotDraft ? {} : { last: withoutDraft(getState().last) }),
+        });
+      } else {
+        refuse(NOT_OPENED, before, oneShotDraft);
+      }
     }
     return opened;
   } catch (raw: unknown) {
+    if (codeOnly) {
+      const safe = sanitizeCodeOnlyError(raw);
+      logFailure("companion.inside.open")(safe.logError);
+      if (mine === turn) {
+        if (activeOneShot?.turn === mine) activeOneShot = null;
+        refuse(safe.refusal, before, oneShotDraft);
+      }
+      throw safe.thrown;
+    }
     logFailure("companion.inside.open")(raw);
-    if (mine === turn) refuse(syncErrorMessage(raw, NOT_OPENED), before);
+    if (mine === turn) {
+      if (activeOneShot?.turn === mine) activeOneShot = null;
+      refuse(syncErrorMessage(raw, NOT_OPENED), before, oneShotDraft);
+    }
     throw raw;
   }
 }
 
 /** Whoever asked says why. The slot keeps it only where no conversation is in it: a live one stays. */
-function refuse(refusal: string, before: CompanionTarget | null): void {
+function refuse(
+  refusal: string,
+  before: CompanionTarget | null,
+  preserveLastOnEmpty = false,
+): void {
   const { state, place } = getState().vm;
   const lives = state === "ready" && place === "inside";
-  setState({ opening: null, enters: false, ...(lives ? { last: before } : { refusal }) });
+  setState({
+    opening: null,
+    enters: false,
+    ...(lives ? { last: before } : preserveLastOnEmpty ? { refusal, last: before } : { refusal }),
+  });
 }
 
 export interface CompanionOpening {
@@ -431,6 +566,36 @@ export interface CompanionOpening {
   where?: CompanionWhere;
   /** `false` keeps the keyboard in keeper though the act names a conversation. */
   enters?: boolean;
+  /**
+   * `true` for one-shot Ask-about-node drafts: never stored in `last` (excluded from `bringBack`,
+   * `detachCompanion`, and history replay), discarded by `actionId` on failure/timeout/disconnect,
+   * and logged with allowlisted codes only.
+   */
+  oneShotDraft?: boolean;
+  /** `true` for opening a verified live row from "Conversations about this" (code-only logging). */
+  aboutRow?: boolean;
+  /** Monotonic action id scoping a single one-shot Ask attempt. */
+  actionId?: number;
+  /** Checked immediately before invoking native IPC; returning `false` aborts without IPC or store turn. */
+  isCurrent?: () => boolean;
+}
+
+async function openSeparateWindow(
+  target: CompanionTarget,
+  codeOnly: boolean,
+  isCurrent?: () => boolean,
+): Promise<boolean> {
+  if (isCurrent?.() === false) return false;
+  try {
+    return await companionOpen(target);
+  } catch (raw: unknown) {
+    if (codeOnly) {
+      const safe = sanitizeCodeOnlyError(raw);
+      logFailure("companion.window.open")(safe.logError);
+      throw safe.thrown;
+    }
+    throw raw;
+  }
 }
 
 /**
@@ -439,25 +604,34 @@ export interface CompanionOpening {
  */
 export async function openCompanion(
   target: CompanionTarget = {},
-  { where, enters = true }: CompanionOpening = {},
+  {
+    where,
+    enters = true,
+    oneShotDraft = false,
+    aboutRow = false,
+    actionId,
+    isCurrent,
+  }: CompanionOpening = {},
 ): Promise<boolean> {
-  if (!opensHere()) return await companionOpen(target);
+  if (isCurrent?.() === false) return false;
+  const codeOnly = oneShotDraft || aboutRow;
+  if (!opensHere()) return await openSeparateWindow(target, codeOnly, isCurrent);
   // The companion itself, with its list, is the whole window's; the stone is for a conversation.
   const by = companionWhere();
   const at = where ?? (by === "stone" && !names(target) ? "here" : by);
   if (at === "window") {
     return where === undefined
-      ? await companionOpen(target)
-      : await chooseWindow(() => companionOpen(target));
+      ? await openSeparateWindow(target, codeOnly, isCurrent)
+      : await chooseWindow(() => openSeparateWindow(target, codeOnly, isCurrent));
   }
   if (where !== undefined) chooseInside(at, names(target));
   // Shown again as it was: the view stands there still, and nothing is loaded.
   const { state, place } = getState().vm;
   if (!names(target) && place === "inside" && (state === "starting" || state === "ready")) {
-    goTo(at);
+    goTo(at, actionId);
     return true;
   }
-  return await goInside(target, enters, at);
+  return await goInside(target, enters, at, { oneShotDraft, aboutRow, actionId, isCurrent });
 }
 
 /** A step back to a stone brings the conversation that stood on it: asked for once, and no draft with it. */
@@ -551,6 +725,8 @@ export const useShrunk = (): boolean => {
 
 const held = new Set<string>();
 let released: (() => void) | null = null;
+/** Cancellable waiters fired only on real key release (never on window blur). */
+const releaseWaiters = new Set<() => void>();
 /** The focus on its way back to a control of keeper's: apart, for it takes no place from the client's. */
 let refocused: HTMLElement | null = null;
 
@@ -582,10 +758,13 @@ export function followKeys(): () => void {
   const done = () => {
     if (held.size > 0) return;
     const [to, run] = [refocused, released];
+    const waiters = [...releaseWaiters];
     refocused = null;
     released = null;
+    releaseWaiters.clear();
     if (to !== null) refocus(to);
     run?.();
+    for (const waiter of waiters) waiter();
   };
   const up = ({ code }: KeyboardEvent) => {
     held.delete(code);
@@ -597,8 +776,10 @@ export function followKeys(): () => void {
     }
     done();
   };
-  // The keys of a window that is left are let go elsewhere.
+  // The keys of a window that is left are let go elsewhere. Cancellable keyboard-open waiters are
+  // dropped on blur so leaving keeper never dispatches a deferred open.
   const gone = () => {
+    releaseWaiters.clear();
     held.clear();
     withCommand.clear();
     done();
@@ -612,6 +793,7 @@ export function followKeys(): () => void {
     window.removeEventListener("blur", gone);
     held.clear();
     released = null;
+    releaseWaiters.clear();
     refocused = null;
   };
 }
@@ -624,6 +806,28 @@ export function onceReleased(run: () => void): void {
   released = null;
   if (held.size === 0) run();
   else released = run;
+}
+
+/**
+ * Queue `run` to execute once all held keys are released via `keyup`, or immediately if no key is
+ * held. Returns a cancel function. Window blur cancels queued waiters instead of running them.
+ */
+export function afterKeysReleased(run: () => void): () => void {
+  if (held.size === 0) {
+    run();
+    return () => {};
+  }
+  let active = true;
+  const entry = () => {
+    if (!active) return;
+    active = false;
+    run();
+  };
+  releaseWaiters.add(entry);
+  return () => {
+    active = false;
+    releaseWaiters.delete(entry);
+  };
 }
 
 /**
@@ -710,8 +914,17 @@ export function followCompanionInside(): () => void {
     if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
     if (view !== before.view) hideIfNotStanding();
   });
+  const offCompanion = companionStore.subscribe(({ on, status }) => {
+    if (
+      on === false ||
+      (status !== null && (!status.enabled || !status.connected || !status.available))
+    ) {
+      discardPendingCompanionDraft();
+    }
+  });
   return () => {
     live = false;
+    offCompanion();
     offView();
     off();
     setState({ main: false });
@@ -721,8 +934,10 @@ export function followCompanionInside(): () => void {
 /** Test-only: as a window that has heard nothing. */
 export function resetCompanionInsideForTest(state: Partial<CompanionInsideStore> = {}): void {
   turn += 1;
+  activeOneShot = null;
   anew = null;
   asked.clear();
+  releaseWaiters.clear();
   hiddenListeners.clear();
   placeInside.reset();
   confirmed = state.window ?? false;

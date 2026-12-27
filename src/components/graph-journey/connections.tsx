@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
+  MessageCirclePlus,
 } from "lucide-react";
 import {
   Fragment,
@@ -19,6 +20,7 @@ import {
 import { flushSync } from "react-dom";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { ASK_ABOUT } from "./ask-gate";
 import type { Atlas, FinderHit } from "./atlas";
 import { connectionFilter, readLinks } from "./connection-read";
 import { NodeDrives } from "./drive-marks";
@@ -124,6 +126,11 @@ interface Props {
   onPosition(position: LinkPosition): void;
   onBack(): void;
   onOpen?(): void;
+  ask?: {
+    title: string;
+    shortcut?: string;
+    onAsk(options?: { keyboard?: boolean }): void;
+  } | null;
   onVisit(hit: FinderHit): void;
   onMenu(event: MouseEvent<HTMLElement>): void;
   children(drawing: StoneDrawing): ReactNode;
@@ -140,6 +147,7 @@ export function Connections({
   onPosition,
   onBack,
   onOpen,
+  ask: askAction = null,
   onVisit,
   onMenu,
   children,
@@ -253,6 +261,7 @@ export function Connections({
       data-placed=""
       data-place="river"
       data-stone={file.id}
+      data-stone-title={file.title}
       style={river}
       onContextMenu={(event) => {
         event.stopPropagation();
@@ -263,13 +272,36 @@ export function Connections({
       <Boulder cutout={cutout} />
       <div className="journey-face connections" data-stone-no-activate="">
         <div className="connections-bar">
-          <button ref={back} type="button" onClick={onBack}>
+          <button ref={back} type="button" data-ask-none="" onClick={onBack}>
             <ArrowLeft size={15} aria-hidden />
             Files
           </button>
           <span className="journey-face-kicker">Connections</span>
+          {askAction !== null && (
+            <button
+              type="button"
+              className="journey-face-minor journey-ask-icon"
+              data-testid="connections-ask-about"
+              data-ask-node={file.id}
+              data-ask-title={file.title}
+              aria-label={ASK_ABOUT}
+              title={askAction.title}
+              aria-keyshortcuts={askAction.shortcut}
+              onClick={(event) => {
+                event.stopPropagation();
+                askAction.onAsk({ keyboard: event.detail === 0 });
+              }}
+            >
+              <MessageCirclePlus className="size-4" aria-hidden />
+            </button>
+          )}
           {onOpen && (
-            <button type="button" onClick={onOpen}>
+            <button
+              type="button"
+              data-ask-node={file.id}
+              data-ask-title={file.title}
+              onClick={onOpen}
+            >
               Open file <ArrowUpRight size={15} aria-hidden />
             </button>
           )}
@@ -319,6 +351,7 @@ export function Connections({
                           <button
                             type="button"
                             className="connections-group"
+                            data-ask-none=""
                             aria-expanded={chosen}
                             aria-label={`${direction} ${group.title}. ${count}`}
                             onClick={() => {
@@ -357,6 +390,8 @@ export function Connections({
                                     className="connections-name"
                                     key={id}
                                     type="button"
+                                    data-ask-node={hit.node.id}
+                                    data-ask-title={hit.node.title}
                                     ref={i === row ? activeRow : undefined}
                                     tabIndex={i === row ? 0 : -1}
                                     data-drawn={
@@ -414,7 +449,13 @@ export function Connections({
     >
       <Boulder cutout="rock-lichen" />
       <Boulder cutout="floor-fern" />
-      <button type="button" onClick={() => follow(start + i)} title={hit.node.title}>
+      <button
+        type="button"
+        data-ask-node={hit.node.id}
+        data-ask-title={hit.node.title}
+        onClick={() => follow(start + i)}
+        title={hit.node.title}
+      >
         <span className="writing-caption">
           <span className="writing-kind">{hit.collection?.title}</span>
           <strong>

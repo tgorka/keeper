@@ -68,6 +68,7 @@ function askedBy(question: SearchQuestion): string {
     list(rest.priorities),
     list(rest.tags),
     list(rest.properties),
+    ...(rest.excludedTags?.length ? [list(rest.excludedTags)] : []),
   ]);
 }
 

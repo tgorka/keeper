@@ -3,24 +3,33 @@
  * before it goes, its place in the walk, and the conversation beside it.
  */
 import { EditorView } from "@codemirror/view";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import { resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { giveFocusBack } from "@/lib/places/question-focus";
 import { requestedPlaceStore, requestRiverPlace } from "@/lib/places/requested-place";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import type { FileFrame, FileSaid } from "@/lib/viewers/file-frame";
-import { back, crumbs, forward, rig, settle, shellWith } from "@/test/river-map-rig";
-import { RIVER_IDS, riverLeafText } from "../../../../dev/river-fixture";
+import { back, crumbs, forward, gate, rig, settle, shellWith } from "@/test/river-map-rig";
+import { RIVER_DOMAIN, RIVER_IDS, riverLeafText } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
+import { resetAskAboutForTest } from "../ask-gate";
+import { resetAskHandoffForTest } from "../ask-handoff";
+import * as driveSave from "../drive-save";
 import { LeafViewer, type LeafViewerProps } from "../leaf-viewer";
 import type { PlaceVm } from "../places/contract";
+import { ASK_HANDOFF, FEATURE_STONE } from "../pressed";
 import RiverView from "../river-view";
-import type { JourneyShell } from "../shell-port";
+import type { AboutSectionProps, JourneyShell } from "../shell-port";
+import * as frameStoreMod from "./frame-store";
+import { OpenFile } from "./open-file";
+import { type FileDoor, type OpenLeaf, useOpenFile } from "./use-open-file";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -64,6 +73,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   platformStore.setState({ desktop: linux });
+  resetAskAboutForTest();
+  resetAskHandoffForTest();
   resetLeafDraftsForTest();
   resetCoreClientForTest();
   vi.unstubAllGlobals();
@@ -905,5 +916,1185 @@ describe("Alt+1..5 flags across sidebar, open files, dialogs, and covered shells
     act(() => setCovered(false));
     pressFlag(externalBtn, "2");
     expect(pressSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
+  it("runs dirty-file leave guard BEFORE native IPC, consumes approval once on conversation stone, and lets Alt+A work on non-editing open files", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const ask = vi.fn(async (_subject, opts?: { actionId?: number }) => {
+      requestRiverPlace("conversation", opts?.actionId);
+      return true;
+    });
+    const conversationPlace: PlaceVm = {
+      id: "conversation",
+      title: "Conversation",
+      icon: "agent",
+      cloth: "jade",
+      folders: [],
+      reading: { tone: "quiet", text: "Ready" },
+      face: { acts: [], rows: [], links: [], empty: "Conversation stone" },
+      ties: [],
+    };
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION, conversationPlace], docFixture(0));
+    render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+    await open();
+
+    // 1. Make file dirty -> click "Ask about this file" in FileBar -> Unsaved changes dialog opens BEFORE native IPC!
+    write("Unsaved draft text.");
+    const askFileBtn = inBar("Ask about this file");
+    expect(askFileBtn).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    fireEvent.click(askFileBtn);
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(ask).not.toHaveBeenCalled();
+
+    // Refusing (Escape / Stay) keeps viewer & draft untouched with zero IPC.
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    await waitFor(() => expect(question()).toBeNull());
+    expect(ask).not.toHaveBeenCalled();
+    expect(box()?.querySelector(".cm-content")).toHaveTextContent("Unsaved draft text.");
+
+    // 2. Non-editing Alt+A on the FileBar button triggers Ask -> Discard approves -> IPC runs once ->
+    // goPlace("conversation") consumes that single-use approval with NO second dialog!
+    askFileBtn.focus();
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    askFileBtn.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(ask).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Harbor walk",
+          link: `keeper://d/tgdrive/node/${WALK}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
+    );
+    await waitFor(() => expect(box()).toBeNull());
+    // No second Unsaved changes dialog!
+    expect(question()).toBeNull();
+  });
+
+  it("begins the conversation after Save & continue too, and not once the person has gone on", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let land!: () => void;
+    vi.spyOn(driveSave, "saveFileText").mockImplementation(
+      async (_client, _domain, entryId) =>
+        new Promise((resolve) => {
+          land = () => resolve({ outcome: "accepted", sentence: "Saved.", entryId });
+        }),
+    );
+    let current: (() => boolean) | undefined;
+    let answer!: (opened: boolean) => void;
+    const ask = vi.fn(
+      (_subject: unknown, options?: { isCurrent?: () => boolean }) =>
+        new Promise<boolean>((resolve) => {
+          current = options?.isCurrent;
+          answer = resolve;
+        }),
+    );
+    await atYear({
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        linuxShortcuts: () => true,
+        openInT3: vi.fn(async () => true),
+        ask,
+      },
+    });
+    await open();
+    const saveAndAsk = async (text: string) => {
+      write(text);
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", { name: "Save & continue" }),
+      );
+      // Outside `act`, as in a window: the page is drawn only after whoever waits has been told.
+      await waitFor(() => expect(land).toBeDefined());
+      land();
+    };
+
+    await saveAndAsk("Kept.");
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    expect(question()).toBeNull();
+    expect(current?.()).toBe(true);
+    // The map gives the focus to its stone; then the person takes it elsewhere.
+    fireEvent.click(screen.getByRole("button", { name: /Change light at the house/ }));
+    await waitFor(() => expect(document.activeElement).toHaveAttribute("data-stone-button"));
+    expect(current?.()).toBe(true);
+    act(() =>
+      within(box() as HTMLElement)
+        .getByRole("button", { name: /Back to/ })
+        .focus(),
+    );
+    expect(current?.()).toBe(false);
+    answer(false);
+    expect(box()).not.toBeNull();
+  });
+
+  it("cancels held-Enter keyboard Ask on focus change from direct FileBar button", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const ask = vi.fn(async () => true);
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+    const renderView = () =>
+      render(
+        <RiverView
+          shell={{
+            ...shellWith(port),
+            LeafViewer,
+            conversation: {
+              localEnvironment: () => "env-local",
+              canChat: () => true,
+              linuxShortcuts: () => true,
+              afterKeysReleased,
+              openInT3: vi.fn(async () => true),
+              ask,
+            },
+          }}
+        />,
+      );
+
+    // 1. Direct FileBar button: held Enter + focus shift to Back button cancels before release.
+    const view1 = renderView();
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+    await open();
+
+    const askFileBtn = inBar("Ask about this file");
+    const backBtn = within(box() as HTMLElement).getByRole("button", { name: /Back to/ });
+    askFileBtn.focus();
+    fireEvent.click(askFileBtn, { detail: 0 });
+    expect(afterKeysReleased).toHaveBeenCalledTimes(1);
+    expect(ask).not.toHaveBeenCalled();
+    // Focus changes while Enter is still held -> cancels queued release!
+    act(() => backBtn.focus());
+    act(() => releaseQueued?.());
+    await Promise.resolve();
+    expect(ask).not.toHaveBeenCalled();
+
+    // Without focus change, releasing Enter dispatches cleanly.
+    askFileBtn.focus();
+    fireEvent.click(askFileBtn, { detail: 0 });
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    view1.unmount();
+  });
+
+  it("cancels held-Enter keyboard Ask on focus change from More overflow", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const ask = vi.fn(async () => true);
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+
+    // Narrow stone moves Ask into More overflow: held Enter + focus change ALSO cancels!
+    wide = 960;
+    const scrollSpy = vi
+      .spyOn(Element.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: Element) {
+        return this.classList.contains("journey-file-title") ? 900 : 0;
+      });
+    const clientSpy = vi
+      .spyOn(Element.prototype, "clientWidth", "get")
+      .mockImplementation(function (this: Element) {
+        if (this.classList.contains("journey-plane")) return wide;
+        if (this.classList.contains("journey-file-title")) return 100;
+        return 0;
+      });
+    const view2 = render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            afterKeysReleased,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    try {
+      await screen.findByRole("list", { name: "All drives entries" });
+      for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+        const stone = await waitFor(() => {
+          const el = document.querySelector<HTMLElement>(
+            `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+          );
+          if (el === null) throw new Error(`no way to ${id}`);
+          return el;
+        });
+        if (stone.dataset.row === undefined) fireEvent.click(stone);
+        else fireEvent.doubleClick(stone);
+        if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+        await waitFor(() => expect(river()).toBe(id));
+      }
+      await screen.findByRole("list", { name: "2026 entries" });
+      await open();
+
+      const moreBtn = inBar("More");
+      fireEvent.click(moreBtn);
+      const overflowAsk = await screen.findByRole("menuitem", { name: /Ask about this file/ });
+      overflowAsk.focus();
+      fireEvent.click(overflowAsk, { detail: 0 });
+      expect(afterKeysReleased).toHaveBeenCalledTimes(1);
+      // Focus changes to Back while Enter is still held -> cancels queued release!
+      const backBtn2 = within(box() as HTMLElement).getByRole("button", { name: /Back to/ });
+      act(() => backBtn2.focus());
+      act(() => releaseQueued?.());
+      await Promise.resolve();
+      expect(ask).not.toHaveBeenCalled();
+
+      // Without focus change, releasing Enter dispatches cleanly from More overflow!
+      fireEvent.click(moreBtn);
+      const overflowAsk2 = await screen.findByRole("menuitem", { name: /Ask about this file/ });
+      overflowAsk2.focus();
+      fireEvent.click(overflowAsk2, { detail: 0 });
+      act(() => releaseQueued?.());
+      await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    } finally {
+      scrollSpy.mockRestore();
+      clientSpy.mockRestore();
+      view2.unmount();
+    }
+  });
+
+  it("handles edit-after-approval, interleaved ordinary Companion visit, delayed stone load + rerender with single leave dialog, and refusal followed by manual navigation", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const conversationPlace: PlaceVm = {
+      id: "conversation",
+      title: "Conversation",
+      icon: "agent",
+      cloth: "jade",
+      folders: [],
+      reading: { tone: "quiet", text: "Ready" },
+      face: { acts: [], rows: [], links: [], empty: "Conversation stone" },
+      ties: [],
+    };
+    let askImpl: NonNullable<NonNullable<JourneyShell["conversation"]>["ask"]> = async () => true;
+    const ask = vi.fn((subject, opts) => askImpl(subject, opts));
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION, conversationPlace], docFixture(0));
+    render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+    await open();
+
+    // 1. Edit after approval invalidates `isCurrent()` before IPC and preserves dirty edits.
+    write("Draft v1.");
+    let releaseAsk!: (ok: boolean) => void;
+    let capturedIsCurrent: (() => boolean) | undefined;
+    askImpl = (_subj, opts) => {
+      capturedIsCurrent = opts?.isCurrent;
+      return new Promise<boolean>((resolve) => {
+        releaseAsk = resolve;
+      });
+    };
+    fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    await waitFor(() => expect(capturedIsCurrent).toBeDefined());
+    expect(capturedIsCurrent?.()).toBe(true);
+    // User edits the file AFTER leave approval!
+    write(" Extra unsaved edit.");
+    expect(capturedIsCurrent?.()).toBe(false);
+    releaseAsk(false);
+    await Promise.resolve();
+    expect(box()?.querySelector(".cm-content")).toHaveTextContent("Extra unsaved edit.");
+
+    // 1b. Interleaving an ordinary Companion visit (no actionId) after Ask file-leave approval
+    // while Ask is paused MUST request its OWN independent leave dialog and NEVER consume the Ask grant!
+    let resolvePausedAsk!: (ok: boolean) => void;
+    let pausedAskIsCurrent: (() => boolean) | undefined;
+    askImpl = (_subj, opts) => {
+      pausedAskIsCurrent = opts?.isCurrent;
+      return new Promise<boolean>((resolve) => {
+        resolvePausedAsk = resolve;
+      });
+    };
+    fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    await waitFor(() => expect(pausedAskIsCurrent).toBeDefined());
+    // The question is gone, and the next time the map is drawn it gives the focus to its stone: the
+    // person moved nowhere.
+    fireEvent.click(screen.getByRole("button", { name: /Change light at the house/ }));
+    await waitFor(() => expect(document.activeElement).toHaveAttribute("data-stone-button"));
+    expect(pausedAskIsCurrent?.()).toBe(true);
+    // Re-dirty before ordinary visit so an independent leave check MUST prompt!
+    write(" Unsaved before ordinary visit.");
+    act(() => requestRiverPlace("conversation"));
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(pausedAskIsCurrent?.()).toBe(false);
+    // Cancel ordinary visit -> source file remains open with edits intact.
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    await waitFor(() => expect(question()).toBeNull());
+    expect(box()).not.toBeNull();
+    resolvePausedAsk(false);
+    await Promise.resolve();
+
+    // 2. Refusal on Ask clears approval so subsequent manual navigation STILL prompts `file.leave`.
+    askImpl = async () => false;
+    fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    await waitFor(() => expect(question()).toBeNull());
+    // Now manually request the conversation stone -> must STILL open leave confirmation!
+    act(() => requestRiverPlace("conversation"));
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    await waitFor(() => expect(question()).toBeNull());
+    expect(box()).not.toBeNull();
+
+    // 3. Delayed FEATURE_STONE load + rerender during transition keeps approval alive across its
+    // own walk.press() ticket and produces ONLY ONE leave dialog, while an intervening edit
+    // during stone load invalidates approval so dirty edits are never silently lost!
+    let resolveStoneLoad!: () => void;
+    const realFeature = FEATURE_STONE.get();
+    const getSpy = vi.spyOn(FEATURE_STONE, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(FEATURE_STONE, "load").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStoneLoad = () => {
+            getSpy.mockReturnValue(realFeature);
+            resolve();
+          };
+        }),
+    );
+    try {
+      askImpl = async (_subj, opts) => {
+        requestRiverPlace("conversation", opts?.actionId);
+        return true;
+      };
+      // 3a. Intervening edit while FEATURE_STONE is loading invalidates approval and re-prompts!
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", {
+          name: /Discard|Don't save|Leave/i,
+        }),
+      );
+      await waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(1));
+      write(" Edited mid-stone-load!");
+      await act(async () => {
+        resolveStoneLoad();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.keyDown(question() as Element, { key: "Escape" });
+      await waitFor(() => expect(question()).toBeNull());
+      expect(box()?.querySelector(".cm-content")).toHaveTextContent("Edited mid-stone-load!");
+
+      // 3b. Delayed FEATURE_STONE load + rerender WITHOUT intervening edit -> single leave dialog!
+      getSpy.mockReturnValue(null);
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", {
+          name: /Discard|Don't save|Leave/i,
+        }),
+      );
+      await waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(2));
+      // Trigger a rerender while FEATURE_STONE is still loading (e.g. light toggle).
+      fireEvent.click(screen.getByRole("button", { name: /Change light at the house/ }));
+      await act(async () => {
+        resolveStoneLoad();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(box()).toBeNull());
+      // ZERO second Unsaved changes dialog!
+      expect(question()).toBeNull();
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+    }
+  });
+
+  it("cancels immediately-approved clean-file Ask when user Tabs away before dispatch, and allows a fresh subsequent Ask", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let resolveDeferredAsk!: (ok: boolean) => void;
+    let seenIsCurrent: (() => boolean) | undefined;
+    let ipcCalls = 0;
+    const ask = vi.fn(
+      (_subject, opts?: { actionId?: number; isCurrent?: () => boolean }) =>
+        new Promise<boolean>((resolve) => {
+          seenIsCurrent = opts?.isCurrent;
+          resolveDeferredAsk = (ok) => {
+            if (opts?.isCurrent?.() === false) {
+              resolve(false);
+              return;
+            }
+            ipcCalls += 1;
+            resolve(ok);
+          };
+        }),
+    );
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+    render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+    await open();
+
+    // Clean file approves immediately with NO leave modal; Tabbing away to Back MUST invalidate!
+    const askFileBtn = inBar("Ask about this file");
+    const backBtn = within(box() as HTMLElement).getByRole("button", { name: /Back to/ });
+    askFileBtn.focus();
+    fireEvent.click(askFileBtn, { detail: 0 });
+    await waitFor(() => expect(seenIsCurrent).toBeDefined());
+    expect(question()).toBeNull();
+    expect(seenIsCurrent?.()).toBe(true);
+    act(() => backBtn.focus());
+    expect(seenIsCurrent?.()).toBe(false);
+    resolveDeferredAsk(true);
+    await Promise.resolve();
+    expect(ipcCalls).toBe(0);
+
+    // A fresh subsequent Ask succeeds cleanly.
+    askFileBtn.focus();
+    fireEvent.click(askFileBtn, { detail: 0 });
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(2));
+    resolveDeferredAsk(true);
+    await waitFor(() => expect(ipcCalls).toBe(1));
+  });
+
+  it("keeps source file open on rejected/blurred/invalidated saved-copy navigation through the real OpenFile door and blocks concurrent activations", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const beginRef: { current: AboutSectionProps["onBeginActivation"] } = { current: undefined };
+    const openSavedRef: { current: AboutSectionProps["onOpenSavedNode"] | null } = {
+      current: null,
+    };
+    const beforeOpenRef: { current: AboutSectionProps["onBeforeOpen"] } = { current: undefined };
+    const aboutSection = vi.fn(async () => {
+      return function RealDoorSection({
+        onBeginActivation,
+        onOpenSavedNode,
+        onBeforeOpen,
+      }: AboutSectionProps) {
+        beginRef.current = onBeginActivation;
+        openSavedRef.current = onOpenSavedNode;
+        beforeOpenRef.current = onBeforeOpen;
+        return (
+          <section data-testid="real-door-about">
+            <button type="button" data-testid="about-saved-trigger">
+              Saved copy
+            </button>
+          </section>
+        );
+      };
+    });
+    const linkGate = gate((op) => op === "link.resolve");
+    linkGate.rig({ linkedFiles: true });
+    let releaseLiveKeys: (() => void) | null = null;
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+    render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            afterKeysReleased: (run) => {
+              releaseLiveKeys = run;
+              return () => {
+                if (releaseLiveKeys === run) releaseLiveKeys = null;
+              };
+            },
+            openInT3: vi.fn(async () => true),
+            aboutSection,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+
+    // Select Harbor walk to open Inspector + About section, then open Harbor walk on the stone and dirty it.
+    fireEvent.click(row(WALK));
+    const inspector = await screen.findByRole("complementary", { name: "Inspector" });
+    fireEvent.click(within(inspector).getByTestId("inspector-conversations-fact"));
+    await screen.findByTestId("real-door-about");
+    await open();
+    expect(box()?.querySelector(".journey-file-title")).toHaveTextContent("Harbor walk");
+    write("Keep me open.");
+
+    const savedTarget = {
+      server: RIVER_DOMAIN.server,
+      domain: RIVER_DOMAIN.domain,
+      nodeId: LIGHT,
+    };
+
+    // 1. Invalidate action while dirty-file Unsaved Changes dialog is open, then click Discard:
+    // source file MUST REMAIN OPEN, no target opens, second activation cannot enter while pending,
+    // and onOpenSavedNode resolves false!
+    let valid1 = true;
+    const act1 = beginRef.current?.();
+    expect(act1).not.toBeNull();
+    const pending1 = Promise.resolve(
+      openSavedRef.current?.(savedTarget, {
+        actionId: act1?.actionId,
+        activation: act1 ?? undefined,
+        keyboard: true,
+        isCurrent: () => valid1,
+      }),
+    );
+    await waitFor(() => expect(question()).not.toBeNull());
+    // While modal is pending, a second activation cannot enter!
+    const actConcurrent = beginRef.current?.();
+    const concurrentResult = await openSavedRef.current?.(savedTarget, {
+      actionId: actConcurrent?.actionId,
+      activation: actConcurrent ?? undefined,
+      keyboard: false,
+      isCurrent: () => true,
+    });
+    expect(concurrentResult).toBe(false);
+    // Invalidate action #1 BEFORE user clicks Discard.
+    valid1 = false;
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    expect(await pending1).toBe(false);
+    await waitFor(() => expect(question()).toBeNull());
+    // Source file Harbor walk MUST STILL BE OPEN — never closed by a rejected saved-copy open!
+    expect(box()).not.toBeNull();
+    expect(box()?.querySelector(".journey-file-title")).toHaveTextContent("Harbor walk");
+
+    // 2. Blur window while dirty-file dialog is open -> Discard resolves false and source stays open!
+    write("Dirty again.");
+    const act2 = beginRef.current?.();
+    const pending2 = Promise.resolve(
+      openSavedRef.current?.(savedTarget, {
+        actionId: act2?.actionId,
+        activation: act2 ?? undefined,
+        keyboard: false,
+        isCurrent: () => true,
+      }),
+    );
+    await waitFor(() => expect(question()).not.toBeNull());
+    window.dispatchEvent(new Event("blur"));
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    expect(await pending2).toBe(false);
+    expect(box()?.querySelector(".journey-file-title")).toHaveTextContent("Harbor walk");
+
+    // 3. Refusing the leave dialog (Escape / Cancel) resolves false and preserves dirty draft!
+    write("Keep edits.");
+    const act3 = beginRef.current?.();
+    const pending3 = Promise.resolve(
+      openSavedRef.current?.(savedTarget, {
+        actionId: act3?.actionId,
+        activation: act3 ?? undefined,
+        keyboard: true,
+        isCurrent: () => true,
+      }),
+    );
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    expect(await pending3).toBe(false);
+    expect(box()?.querySelector(".cm-content")).toHaveTextContent("Keep edits.");
+
+    // 4. Tabbing away during delayed saved link read AND during live-row key-release wait cancels cleanly!
+    const triggerBtn = screen.getByTestId("about-saved-trigger");
+    const closeInspBtn = within(inspector).getByRole("button", { name: "Close inspector" });
+    linkGate.shut();
+    triggerBtn.focus();
+    const act4 = beginRef.current?.();
+    const pendingTabSaved = Promise.resolve(
+      openSavedRef.current?.(savedTarget, {
+        actionId: act4?.actionId,
+        activation: act4 ?? undefined,
+        keyboard: true,
+        isCurrent: () => true,
+      }),
+    );
+    await waitFor(() => expect(linkGate.held()).toBe(1));
+    act(() => closeInspBtn.focus());
+    await linkGate.open();
+    expect(await pendingTabSaved).toBe(false);
+    expect(box()?.querySelector(".journey-file-title")).toHaveTextContent("Harbor walk");
+
+    triggerBtn.focus();
+    const act5 = beginRef.current?.();
+    const pendingTabLive = Promise.resolve(
+      beforeOpenRef.current?.({
+        actionId: act5?.actionId,
+        activation: act5 ?? undefined,
+        keyboard: true,
+        isCurrent: () => true,
+      }),
+    );
+    await waitFor(() => expect(releaseLiveKeys).not.toBeNull());
+    act(() => closeInspBtn.focus());
+    act(() => releaseLiveKeys?.());
+    expect(await pendingTabLive).toBe(false);
+    expect(question()).toBeNull();
+
+    // 4b. The map giving the focus back is no step of the person's: the open goes on to its question.
+    linkGate.shut();
+    triggerBtn.focus();
+    const actGiven = beginRef.current?.();
+    const pendingGiven = Promise.resolve(
+      openSavedRef.current?.(savedTarget, {
+        actionId: actGiven?.actionId,
+        activation: actGiven ?? undefined,
+        keyboard: false,
+        isCurrent: () => true,
+      }),
+    );
+    await waitFor(() => expect(linkGate.held()).toBe(1));
+    const home = document.querySelector<HTMLElement>('[data-place="river"] [data-stone-button]');
+    act(() => giveFocusBack(() => home?.focus()));
+    expect(document.activeElement).toBe(home);
+    await linkGate.open();
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    expect(await pendingGiven).toBe(false);
+    await waitFor(() => expect(question()).toBeNull());
+    expect(box()?.querySelector(".journey-file-title")).toHaveTextContent("Harbor walk");
+
+    // 5. Approved happy path: resolves true ONLY after transition commits, with ZERO second leave dialog!
+    triggerBtn.focus();
+    const act6 = beginRef.current?.();
+    const pendingOk = Promise.resolve(
+      openSavedRef.current?.(savedTarget, {
+        actionId: act6?.actionId,
+        activation: act6 ?? undefined,
+        keyboard: false,
+        isCurrent: () => true,
+      }),
+    );
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    expect(await pendingOk).toBe(true);
+    await waitFor(() =>
+      expect(box()?.querySelector(".journey-file-title")).toHaveTextContent("Winter light"),
+    );
+    expect(question()).toBeNull();
+  });
+
+  it("logs code-only errors with zero path/URI/stack canaries when real open-file leave check rejects during Ask (including after expiry)", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const reported: unknown[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockIPC((command, payload) => {
+      if (command === "frontend_error_report") {
+        reported.push(payload);
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(null);
+    });
+
+    let rejectLeave!: (err: Error) => void;
+    let leaveMode: "immediate-reject" | "deferred-reject" = "immediate-reject";
+    function FailingLeaveViewer({ frame }: LeafViewerProps) {
+      useEffect(() => {
+        frame?.say({
+          title: { text: "Harbor walk" },
+          canLeave: () => {
+            if (leaveMode === "immediate-reject") {
+              const err = new Error(
+                "CANARY_LEAVE_PATH /home/private/vault/secret.md keeper://d/secret/node/9",
+              );
+              err.stack = "Error: CANARY_LEAVE_STACK at /home/private/leave.ts:77";
+              return Promise.reject(err);
+            }
+            return new Promise<boolean>((_resolve, reject) => {
+              rejectLeave = reject;
+            });
+          },
+        });
+      }, [frame]);
+      return <div data-testid="failing-leave-viewer">Viewer</div>;
+    }
+
+    const ask = vi.fn(async () => true);
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+    render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer: FailingLeaveViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    try {
+      await screen.findByRole("list", { name: "All drives entries" });
+      for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+        const stone = await waitFor(() => {
+          const el = document.querySelector<HTMLElement>(
+            `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+          );
+          if (el === null) throw new Error(`no way to ${id}`);
+          return el;
+        });
+        if (stone.dataset.row === undefined) fireEvent.click(stone);
+        else fireEvent.doubleClick(stone);
+        if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+        await waitFor(() => expect(river()).toBe(id));
+      }
+      await screen.findByRole("list", { name: "2026 entries" });
+      fireEvent.doubleClick(row(WALK));
+      await screen.findByTestId("failing-leave-viewer");
+
+      // 1. Active Ask leave rejection logs code-only error, ZERO canaries!
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() =>
+        expect(
+          screen.getByText("This file could not be left just now. Try again."),
+        ).toBeInTheDocument(),
+      );
+      expect(ask).not.toHaveBeenCalled();
+
+      // 2. Deferred Ask leave rejection AFTER window blur/expiry ALSO logs code-only error, ZERO canaries!
+      leaveMode = "deferred-reject";
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() => expect(rejectLeave).toBeDefined());
+      window.dispatchEvent(new Event("blur"));
+      const lateErr = new Error("CANARY_EXPIRED_LEAVE http://127.0.0.1:8888/private/path.md");
+      lateErr.stack = "Error: CANARY_EXPIRED_STACK at /Users/private/late.ts:12";
+      await act(async () => {
+        rejectLeave(lateErr);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const serialized = JSON.stringify({
+        ui: document.body.textContent,
+        reported,
+        consoleErr: errorSpy.mock.calls,
+        consoleWarn: warnSpy.mock.calls,
+      });
+      expect(serialized).toContain("file_leave_failed");
+      expect(serialized).not.toContain("CANARY_");
+      expect(serialized).not.toContain("/home/private");
+      expect(serialized).not.toContain("/Users/private");
+      expect(serialized).not.toContain("127.0.0.1:8888");
+      expect(serialized).not.toContain("keeper://d/secret");
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      clearMocks();
+    }
+  });
+
+  it("installs modal focus observers only when required and cleans them up across pending-leave replacements", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let resolveLeave: ((may: boolean) => void) | null = null;
+    let canLeaveCalls = 0;
+    function PendingLeaveViewer({ frame }: LeafViewerProps) {
+      useEffect(() => {
+        frame?.say({
+          title: { text: "Harbor walk" },
+          canLeave: () => {
+            canLeaveCalls += 1;
+            return new Promise<boolean>((resolve) => {
+              resolveLeave = resolve;
+            });
+          },
+        });
+      }, [frame]);
+      return <div data-testid="pending-leave-viewer">Viewer</div>;
+    }
+
+    const ask = vi.fn(async () => true);
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+
+    const liveCaptureFocus = new Set<EventListenerOrEventListenerObject>();
+    const liveStoreSubs = new Set<() => void>();
+    const origCreateFrameStore = frameStoreMod.createFrameStore;
+    const createStoreSpy = vi.spyOn(frameStoreMod, "createFrameStore").mockImplementation((on) => {
+      const store = origCreateFrameStore(on);
+      const origSub = store.subscribe;
+      return {
+        ...store,
+        subscribe(changed) {
+          liveStoreSubs.add(changed);
+          const off = origSub(changed);
+          return () => {
+            liveStoreSubs.delete(changed);
+            off();
+          };
+        },
+      };
+    });
+    const origAdd = document.addEventListener.bind(document);
+    const origRem = document.removeEventListener.bind(document);
+    const addSpy = vi.spyOn(document, "addEventListener").mockImplementation(((
+      type: string,
+      fn: EventListenerOrEventListenerObject,
+      opts?: boolean | AddEventListenerOptions,
+    ) => {
+      const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+      if (type === "focusin" && cap) liveCaptureFocus.add(fn);
+      return origAdd(type, fn, opts);
+    }) as typeof document.addEventListener);
+    const remSpy = vi.spyOn(document, "removeEventListener").mockImplementation(((
+      type: string,
+      fn: EventListenerOrEventListenerObject,
+      opts?: boolean | EventListenerOptions,
+    ) => {
+      const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+      if (type === "focusin" && cap) liveCaptureFocus.delete(fn);
+      return origRem(type, fn, opts);
+    }) as typeof document.removeEventListener);
+    try {
+      // Part 1: Keep ordinary Back assertion on real RiverView (0 capture focusin listeners & 0 extra store subs).
+      const riverView = render(
+        <RiverView
+          shell={{
+            ...shellWith(port),
+            LeafViewer: PendingLeaveViewer,
+            conversation: {
+              localEnvironment: () => "env-local",
+              canChat: () => true,
+              linuxShortcuts: () => true,
+              openInT3: vi.fn(async () => true),
+              ask,
+            },
+          }}
+        />,
+      );
+      await screen.findByRole("list", { name: "All drives entries" });
+      for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+        const stone = await waitFor(() => {
+          const el = document.querySelector<HTMLElement>(
+            `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+          );
+          if (el === null) throw new Error(`no way to ${id}`);
+          return el;
+        });
+        if (stone.dataset.row === undefined) fireEvent.click(stone);
+        else fireEvent.doubleClick(stone);
+        if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+        await waitFor(() => expect(river()).toBe(id));
+      }
+      await screen.findByRole("list", { name: "2026 entries" });
+      fireEvent.doubleClick(row(WALK));
+      await screen.findByTestId("pending-leave-viewer");
+
+      const riverBaseFocus = new Set(liveCaptureFocus);
+      const riverBaseSubs = new Set(liveStoreSubs);
+      fireEvent.click(inBar("Back to list"));
+      await waitFor(() => expect(resolveLeave).not.toBeNull());
+      expect(liveCaptureFocus.size).toBe(riverBaseFocus.size);
+      expect(liveStoreSubs.size).toBe(riverBaseSubs.size);
+      await act(async () => {
+        resolveLeave?.(false);
+        resolveLeave = null;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      riverView.unmount();
+
+      // Part 2: Drive the real OpenFile door directly through:
+      // ordinary leave -> ask(with onModalFocus) on the same unresolved approval -> real modal focusin ->
+      // second ordinary leave replacing the pending approval BEFORE approval settles!
+      canLeaveCalls = 0;
+      resolveLeave = null;
+      let doorRef: FileDoor | null = null;
+      const directLeaf: OpenLeaf = {
+        node: {
+          id: WALK,
+          link: `keeper://d/${RIVER_DOMAIN.domain}/node/${WALK}`,
+          kind: "Resource",
+          title: "Harbor walk",
+          priority: "normal",
+          priority_number: null,
+          importance: null,
+          module: null,
+          tag: null,
+          date: null,
+        },
+        place: { drive: RIVER_DOMAIN, id: WALK },
+        path: [],
+        row: WALK,
+        returnTo: null,
+        over: null,
+        step: false,
+      };
+      function DirectDoorHarness() {
+        const file = useOpenFile(false);
+        const mapRef = useRef<HTMLElement | null>(null);
+        useEffect(() => {
+          file.open(directLeaf);
+        }, [file.open]);
+        useEffect(() => {
+          doorRef = file.door.current;
+        });
+        if (file.leaf === null) return null;
+        return (
+          <div
+            ref={(el) => {
+              mapRef.current = el;
+            }}
+          >
+            <OpenFile
+              file={file}
+              leaf={file.leaf}
+              shown
+              shell={{ ...shellWith(port), LeafViewer: PendingLeaveViewer }}
+              map={mapRef}
+              talk={null}
+              detached={false}
+              windows={false}
+              offFile={() => false}
+              onJump={() => {}}
+              onGo={() => {}}
+              onLink={async () => "gone"}
+              onOpen={() => {}}
+              onMutated={() => {}}
+              refuse={() => {}}
+            />
+            <div role="alertdialog" aria-label="Unsaved changes">
+              <button type="button" data-testid="direct-modal-btn">
+                Discard
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      const direct = render(<DirectDoorHarness />);
+      await screen.findByTestId("pending-leave-viewer");
+      await waitFor(() => expect(doorRef).not.toBeNull());
+      const door = doorRef as unknown as FileDoor;
+      const baseFocus = new Set(liveCaptureFocus);
+      const baseSubs = new Set(liveStoreSubs);
+
+      // 1. Ordinary leave -> installs ZERO capture focusin listeners and ZERO extra frame-store subscriptions.
+      const go1 = vi.fn();
+      const not1 = vi.fn();
+      act(() => door.leave(go1, not1));
+      await waitFor(() => expect(resolveLeave).not.toBeNull());
+      expect(canLeaveCalls).toBe(1);
+      expect(liveCaptureFocus.size).toBe(baseFocus.size);
+      expect(liveStoreSubs.size).toBe(baseSubs.size);
+
+      // 2. Replace with ask({ onModalFocus }) on the SAME unresolved approval -> installs EXACTLY ONE
+      //    capture focusin listener AND EXACTLY ONE extra frame-store subscription, and real modal focus
+      //    fires onModalFocus(true)!
+      const go2 = vi.fn();
+      const not2 = vi.fn();
+      const modalEvents: boolean[] = [];
+      act(() =>
+        door.ask(go2, not2, {
+          onModalFocus: (open) => modalEvents.push(open),
+        }),
+      );
+      expect(not1).toHaveBeenCalledTimes(1);
+      expect(canLeaveCalls).toBe(1);
+      const addedFocus = [...liveCaptureFocus].filter((fn) => !baseFocus.has(fn));
+      const addedSubs = [...liveStoreSubs].filter((fn) => !baseSubs.has(fn));
+      expect(addedFocus).toHaveLength(1);
+      expect(addedSubs).toHaveLength(1);
+
+      const modalBtn = screen.getByTestId("direct-modal-btn");
+      act(() => {
+        fireEvent.focusIn(modalBtn);
+      });
+      expect(modalEvents).toEqual([true]);
+
+      // 3. Replace with a second ordinary leave BEFORE approval settles -> BOTH the exact capture
+      //    focusin listener AND the exact frame-store subscription are removed IMMEDIATELY before
+      //    resolveLeave settles, and onModalFocus(false) fires!
+      const go3 = vi.fn();
+      const not3 = vi.fn();
+      act(() => door.leave(go3, not3));
+      expect(not2).toHaveBeenCalledTimes(1);
+      expect(canLeaveCalls).toBe(1);
+      expect(liveCaptureFocus.has(addedFocus[0])).toBe(false);
+      expect(liveStoreSubs.has(addedSubs[0])).toBe(false);
+      expect(liveCaptureFocus.size).toBe(baseFocus.size);
+      expect(liveStoreSubs.size).toBe(baseSubs.size);
+      expect(modalEvents).toEqual([true, false]);
+
+      // 4. Settle the single unresolved approval cleanly.
+      await act(async () => {
+        resolveLeave?.(false);
+        resolveLeave = null;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(not3).toHaveBeenCalledTimes(1);
+      expect(go1).not.toHaveBeenCalled();
+      expect(go2).not.toHaveBeenCalled();
+      expect(go3).not.toHaveBeenCalled();
+      expect(liveCaptureFocus.size).toBe(baseFocus.size);
+      expect(liveStoreSubs.size).toBe(baseSubs.size);
+      direct.unmount();
+    } finally {
+      createStoreSpy.mockRestore();
+      addSpy.mockRestore();
+      remSpy.mockRestore();
+    }
   });
 });

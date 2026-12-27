@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { workBegan, workLost } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import type { PageSaveState, PageSession } from "@/lib/keeperbook/types";
 import type { Unkept } from "./leave-dialog";
@@ -15,8 +16,13 @@ export interface Leaving {
   stay(): void;
   /** The person leaves all the same: the question goes, and what was to happen is the answer. */
   goAnyway(): (() => void | Promise<void>) | null;
-  /** Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. */
-  busyWith<T>(work: Promise<T>): Promise<T>;
+  /**
+   * Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. `came` tells from its
+   * answer whether it came to something; what fails did not.
+   */
+  busyWith<T>(work: Promise<T>, came: (answer: T) => boolean): Promise<T>;
+  /** Ends the text at once and waits for that work, not for ever; whether it ended, and all of it came to something. Asks nobody. */
+  putDown(): Promise<boolean>;
   /**
    * Goes when this device has everything, else asks. What the session said last may be older than the last words, so its state is
    * read after it has looked, and never the one on the screen. A second call while the first waits does nothing.
@@ -44,7 +50,9 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     return before;
   }, []);
   const waiting = useRef(false);
-  const work = useRef(new Set<Promise<unknown>>());
+  const work = useRef(new Set<Promise<void>>());
+  /** How much was begun so far, and how much of it came to nothing. */
+  const counts = useRef({ begun: 0, lost: 0 });
   const here = useRef(false);
   useEffect(() => {
     here.current = true;
@@ -57,17 +65,39 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
   const latest = useRef(endText);
   latest.current = endText;
 
-  const busyWith = useCallback(<T>(one: Promise<T>): Promise<T> => {
-    const ended = one.then(
-      () => undefined,
-      () => undefined,
-    );
+  const busyWith = useCallback(<T>(one: Promise<T>, came: (answer: T) => boolean): Promise<T> => {
+    const lost = () => {
+      counts.current.lost += 1;
+      workLost();
+    };
+    const ended = one.then((answer) => {
+      if (!came(answer)) lost();
+    }, lost);
     work.current.add(ended);
+    counts.current.begun += 1;
+    workBegan();
     void ended.then(() => work.current.delete(ended));
     return one;
   }, []);
 
+  /** What the work brings has to be on the page before the page is kept. */
+  const workEnds = useCallback(async () => {
+    while (work.current.size > 0) await Promise.all(work.current);
+  }, []);
+  const putDown = useCallback(async () => {
+    const { lost } = counts.current;
+    latest.current();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const patience = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, LEAVE_WAIT_MS);
+    });
+    await Promise.race([workEnds(), patience]);
+    clearTimeout(timer);
+    return work.current.size === 0 && counts.current.lost === lost;
+  }, [workEnds]);
+
   const unkept = useCallback(async (): Promise<Unkept | null> => {
+    const { lost } = counts.current;
     latest.current();
     const timers: ReturnType<typeof setTimeout>[] = [];
     const told = () => {
@@ -79,9 +109,13 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
       timers.push(setTimeout(() => resolve("late"), LEAVE_WAIT_MS));
     });
     const kept = (async () => {
-      // What it brings has to be on the page before the page is kept.
-      while (work.current.size > 0) await Promise.all(work.current);
-      await session.flush();
+      let seen: number;
+      do {
+        seen = counts.current.begun;
+        await workEnds();
+        await session.flush();
+        // Something may have been begun while the disk was asked.
+      } while (counts.current.begun !== seen);
       return "kept" as const;
     })().catch((error: unknown) => {
       logFailure("keeperbook.leave")(error);
@@ -91,9 +125,10 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     for (const timer of timers) clearTimeout(timer);
     const { save, notice } = session.state;
     if (answer === "failed" || notice === "device_failed") return "failed";
-    const unsure = work.current.size > 0 || save === "saving" || save === "unsaved";
-    return answer === "late" && unsure ? "saving" : null;
-  }, [session]);
+    if (work.current.size > 0) return "saving";
+    if (answer === "late" && (save === "saving" || save === "unsaved")) return "saving";
+    return counts.current.lost === lost ? null : "lost";
+  }, [session, workEnds]);
 
   const leave = useCallback(
     async (go: () => void | Promise<void>) => {
@@ -125,5 +160,5 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
   }, [unkept, ask]);
   const stay = useCallback(() => ask(null)?.stay?.(), [ask]);
   const goAnyway = useCallback(() => ask(null)?.go ?? null, [ask]);
-  return { asked, stay, goAnyway, busyWith, leave, canLeave };
+  return { asked, stay, goAnyway, busyWith, putDown, leave, canLeave };
 }

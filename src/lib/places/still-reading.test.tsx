@@ -10,6 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", async (original) => ({
   ...(await original<typeof import("@tauri-apps/api/core")>()),
   invoke: () => new Promise(() => {}),
+  // The real one needs the shell, and would answer with a failure.
+  Channel: class {
+    onmessage = () => {};
+  },
 }));
 vi.mock("@tauri-apps/api/event", async (original) => ({
   ...(await original<typeof import("@tauri-apps/api/event")>()),

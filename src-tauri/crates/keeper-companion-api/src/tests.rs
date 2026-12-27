@@ -34,6 +34,7 @@ fn every_operation_has_its_effect() {
         (WINDOW_SIGN_IN, Effect::Secret),
         (NEEDS, Effect::Secret),
         (NEIGHBOURS, Effect::Secret),
+        (ABOUT_NODE, Effect::Secret),
     ];
     assert_eq!(OPERATIONS.len(), expected.len());
     for (id, effect) in expected {
@@ -83,6 +84,7 @@ fn the_atlas_list_is_the_five_marked_operations() {
         WINDOW_SIGN_IN,
         NEEDS,
         NEIGHBOURS,
+        ABOUT_NODE,
         SETTINGS,
         OTHER_MACHINES,
         CONNECT,
@@ -92,6 +94,7 @@ fn the_atlas_list_is_the_five_marked_operations() {
         assert!(!DETACHED_ATLAS.contains(&id), "{id}");
     }
     assert!(!NATIVE_ONLY.contains(&NEIGHBOURS));
+    assert!(!NATIVE_ONLY.contains(&ABOUT_NODE));
     for id in DETACHED_ATLAS.iter().chain(NATIVE_ONLY) {
         assert!(OPERATIONS.iter().any(|spec| spec.id == *id), "{id}");
     }
@@ -219,6 +222,13 @@ fn inputs_refuse_unknown_fields() {
         json!({"environmentId": "e", "threadId": "t", "root": "/tmp"})
     )
     .is_err());
+    assert!(serde_json::from_value::<AboutNodeInput>(json!({
+        "server": "https://sync.example",
+        "domain": "work",
+        "nodeId": "01JNODE0000000000000000001",
+        "limit": 10
+    }))
+    .is_err());
     let organize: OrganizeInput =
         serde_json::from_value(json!({"threadId": "t", "change": "snooze", "snoozedUntilMs": 5}))
             .expect("organize");
@@ -329,4 +339,149 @@ fn a_windows_answers_print_nothing() {
     for printed in [format!("{node:?}"), format!("{neighbours:?}")] {
         assert!(!printed.contains("SENTINEL-TITLE"), "{printed}");
     }
+    let about_input = AboutNodeInput {
+        server: "https://SENTINEL-SERVER.example".to_owned(),
+        domain: "SENTINEL-DOMAIN".to_owned(),
+        node_id: "SENTINEL-NODE".to_owned(),
+    };
+    let input_debug = format!("{about_input:?}");
+    for canary in ["SENTINEL-SERVER", "SENTINEL-DOMAIN", "SENTINEL-NODE"] {
+        assert!(!input_debug.contains(canary), "{input_debug}");
+    }
+    let about_row = AboutRowVm {
+        environment_id: "SENTINEL-ENV".to_owned(),
+        project_id: "SENTINEL-PROJECT".to_owned(),
+        thread_id: "SENTINEL-THREAD".to_owned(),
+        title: "SENTINEL-ABOUT-TITLE".to_owned(),
+        relation: AboutRelation::About,
+        saved_node_id: Some("SENTINEL-SAVED-NODE".to_owned()),
+        live: Some(AboutLiveVm {
+            state: ThreadState::NeedsYou,
+            needs: Some(ThreadNeeds::Approval),
+            updated_at_ms: 1_766_400_100_000,
+        }),
+    };
+    let about_vm = AboutNodeVm {
+        rows: vec![about_row.clone()],
+        partial: true,
+        revision: 7,
+        drives_revision: 3,
+    };
+    for printed in [format!("{about_row:?}"), format!("{about_vm:?}")] {
+        for canary in [
+            "SENTINEL-ENV",
+            "SENTINEL-PROJECT",
+            "SENTINEL-THREAD",
+            "SENTINEL-ABOUT-TITLE",
+            "SENTINEL-SAVED-NODE",
+        ] {
+            assert!(!printed.contains(canary), "{printed}");
+        }
+    }
+}
+
+/// Story 3.4: `companion.about_node` serializes with exact camelCase/snake_case
+/// wire shapes, declares `Kind::Query` / `Effect::Secret`, and exports stable
+/// reason constants.
+#[test]
+fn about_node_wire_contract_and_schema() {
+    assert_eq!(ABOUT_NODE, "companion.about_node");
+    assert_eq!(ABOUT_NODE_UNAVAILABLE, "about_node_unavailable");
+    assert_eq!(ABOUT_TIMEOUT, "about_timeout");
+
+    let spec = OPERATIONS
+        .iter()
+        .find(|spec| spec.id == ABOUT_NODE)
+        .expect("companion.about_node declared");
+    assert_eq!(spec.kind, Kind::Query);
+    assert_eq!(spec.effect, Effect::Secret);
+
+    let input: AboutNodeInput = serde_json::from_value(json!({
+        "server": "https://sync.example",
+        "domain": "harbor",
+        "nodeId": "01JNODE0000000000000000001"
+    }))
+    .expect("valid input");
+    assert_eq!(
+        serde_json::to_value(&input).expect("json"),
+        json!({
+            "server": "https://sync.example",
+            "domain": "harbor",
+            "nodeId": "01JNODE0000000000000000001"
+        })
+    );
+
+    assert_eq!(
+        serde_json::to_value(AboutRelation::About).expect("json"),
+        json!("about")
+    );
+    assert_eq!(
+        serde_json::to_value(AboutRelation::LinksHere).expect("json"),
+        json!("links_here")
+    );
+
+    let vm = AboutNodeVm {
+        rows: vec![
+            AboutRowVm {
+                environment_id: "env-1".to_owned(),
+                project_id: "proj-1".to_owned(),
+                thread_id: "thread-1".to_owned(),
+                title: "Tide tables".to_owned(),
+                relation: AboutRelation::About,
+                saved_node_id: None,
+                live: Some(AboutLiveVm {
+                    state: ThreadState::Working,
+                    needs: None,
+                    updated_at_ms: 42,
+                }),
+            },
+            AboutRowVm {
+                environment_id: "env-2".to_owned(),
+                project_id: "proj-2".to_owned(),
+                thread_id: "thread-2".to_owned(),
+                title: "Saved log".to_owned(),
+                relation: AboutRelation::LinksHere,
+                saved_node_id: Some("01JSAVED000000000000000002".to_owned()),
+                live: None,
+            },
+        ],
+        partial: false,
+        revision: 12,
+        drives_revision: 5,
+    };
+    let encoded = serde_json::to_value(&vm).expect("json");
+    assert_eq!(
+        encoded,
+        json!({
+            "rows": [
+                {
+                    "environmentId": "env-1",
+                    "projectId": "proj-1",
+                    "threadId": "thread-1",
+                    "title": "Tide tables",
+                    "relation": "about",
+                    "savedNodeId": null,
+                    "live": {
+                        "state": "working",
+                        "needs": null,
+                        "updatedAtMs": 42
+                    }
+                },
+                {
+                    "environmentId": "env-2",
+                    "projectId": "proj-2",
+                    "threadId": "thread-2",
+                    "title": "Saved log",
+                    "relation": "links_here",
+                    "savedNodeId": "01JSAVED000000000000000002",
+                    "live": null
+                }
+            ],
+            "partial": false,
+            "revision": 12,
+            "drivesRevision": 5
+        })
+    );
+    let roundtrip: AboutNodeVm = serde_json::from_value(encoded).expect("roundtrip");
+    assert_eq!(roundtrip, vm);
 }

@@ -25,20 +25,28 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
-import { type Atlas, domainOf, driveKey } from "./atlas";
+import { type Atlas, domainOf, driveKey, type TagOption } from "./atlas";
 import { CLAUSE, isCommandInput } from "./commands/detect";
 import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
 import { DriveMark } from "./drive-marks";
-import { type Added, withNamedProperty, withTag } from "./find-rules";
-import { AddChip, BANDS, Chip, KINDS } from "./finder";
+import {
+  type Added,
+  addTagFilter,
+  removeTagFilter,
+  toggleTagFilter,
+  withNamedProperty,
+} from "./find-rules";
+import { AddChip, BANDS, Chip, KINDS, TagChip } from "./finder";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
+import { FACE_FILTER, SEARCH_ANSWER } from "./pressed";
 import type { SearchQuestion } from "./search-question";
 import type { JourneyCommandsShell } from "./shell-port";
 import {
@@ -73,52 +81,18 @@ const HOW: { id: SearchQuestion["how"]; label: string }[] = [
 const plural = (count: number, one: string, many: string) =>
   `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
 
-/** Where something was found: the drive when it is one, else how many. */
-export function whereFound(drives: readonly string[]): string {
-  return drives.length === 1 ? `in ${drives[0]}` : `in ${drives.length} drives`;
-}
-
-/** A sentence of the Cypher engine's: the words of a query it puts in backticks, in quotes. */
-export const quoted = (sentence: string): string => sentence.replace(/`([^`]+)`/g, "“$1”");
-
-/** Which drives are waited for. */
-export function awaited(away: readonly string[]): string {
-  return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
-}
-
-/** How many were found, or that there are more than were counted. */
-export const counted = ({ count, beyond }: Pick<SearchAnswer, "count" | "beyond">): string =>
-  `${beyond ? "more than " : ""}${count.toLocaleString("en")}`;
-
-/** What an answer with nothing in it says. */
-export function nothingFound({ question: { how } }: SearchAnswer): string {
-  if (how === "cypher") return "The query ran and matched nothing.";
-  return how === "words" ? "No file has these words." : "Nothing says or means this.";
-}
-
-/** The answer in one sentence, for a person who does not see the stone. */
-export function announced(answer: SearchAnswer | null): string {
-  if (answer === null) return "";
-  if (answer.status === "failed") return answer.error ?? "";
-  if (answer.problem !== null) return quoted(answer.problem.message);
-  // Else the stone's own sentences say it.
-  if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
-  if (answer.count === 0) return nothingFound(answer);
-  const far = answer.slow.length === 0 ? "" : " so far";
-  if (answer.question.how === "cypher") return plural(answer.count, "row", "rows") + far;
-  return `${counted(answer)} found${far} ${whereFound(answer.drives)}`;
-}
-
 /** One filter that is on: what it is called, and the question without it. */
 export interface NamedFilter {
   key: string;
   label: string;
+  excluded?: boolean;
   without: SearchQuestion;
 }
 
 /** Every filter on `question`, each with its name (E05-REQ-02). */
 export function namedFilters(question: SearchQuestion, drives: readonly DomainVm[]): NamedFilter[] {
   const { under, kind, priorities, tags, properties } = question;
+  const excludedTags = question.excludedTags ?? [];
   const { drives: named } = question;
   // Those of the map, all of them, narrow nothing.
   const narrowing =
@@ -162,6 +136,15 @@ export function namedFilters(question: SearchQuestion, drives: readonly DomainVm
       label: `#${tag}`,
       without: { ...question, tags: tags.filter((one) => one !== tag) },
     })),
+    ...excludedTags.map((tag) => ({
+      key: `-#${tag}`,
+      label: `−#${tag}`,
+      excluded: true,
+      without: {
+        ...question,
+        excludedTags: excludedTags.filter((one) => one !== tag),
+      },
+    })),
     ...properties.map((pair) => ({
       key: pair,
       label: pair,
@@ -197,6 +180,7 @@ function drivesOffered(
 }
 
 const logPanel = logFailure("journey.cypherPanel");
+const logTagInput = logFailure("journey.tagInput");
 
 /** The query's text and nothing else: until the panel is here, and when it cannot be. */
 function PlainQuery({ query, onChange, onRun, onLeave }: CypherPanelProps) {
@@ -562,9 +546,12 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     }),
     [search.unfold, unfolded, cypher, focusField, focusPill],
   );
+  const faceFilter = useSyncExternalStore(FACE_FILTER.subscribe, FACE_FILTER.get);
   useEffect(() => {
-    if (unfolded) void loadPanel().catch(logPanel);
-    else setNotice(null);
+    if (unfolded) {
+      void loadPanel().catch(logPanel);
+      void FACE_FILTER.load().catch(logTagInput);
+    } else setNotice(null);
   }, [unfolded]);
 
   // What the pointer is down on, wherever it is: on a Mac a pressed button takes no focus, so a
@@ -588,9 +575,12 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     };
   }, [unfolded]);
 
+  const inPopover = (node: Node | null): boolean =>
+    node instanceof Element && node.closest('[data-tag-popover][data-surface="search"]') !== null;
+
   const onBlur = (event: FocusEvent<HTMLElement>) => {
     const root = event.currentTarget;
-    if (root.contains(event.relatedTarget)) return;
+    if (root.contains(event.relatedTarget) || inPopover(event.relatedTarget)) return;
     if (event.relatedTarget !== null) {
       // The person has gone on: an answer still on its way does not call them back.
       ran.current = null;
@@ -600,7 +590,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       return;
     }
     if (!unfolded) return;
-    const inside = root.contains(pressed.current);
+    const inside = root.contains(pressed.current) || inPopover(pressed.current);
     const control = pressed.current?.closest<HTMLElement>(CONTROL) ?? null;
     // Nothing took focus: the window lost it, a control of the bar's own left, or the person
     // pressed what takes none. Pressed in the bar, the cursor stays in the field. Pressed on a
@@ -620,7 +610,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
         onLeave("bar");
         return;
       }
-      if (!nowhere && root.contains(active)) return;
+      if (!nowhere && (root.contains(active) || inPopover(active))) return;
       ran.current = null;
       if (nowhere) control?.focus({ preventScroll: true });
       resetComposition();
@@ -800,6 +790,11 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     onLeave,
     below,
   };
+
+  const loadSearchTags = useCallback(async (): Promise<readonly TagOption[]> => {
+    if (atlas != null) return atlas.tags(hidden ?? NO_HIDDEN, question.drives);
+    return help.vocabulary?.tags.map(({ text, count }) => ({ text, count })) ?? [];
+  }, [atlas, hidden, question.drives, help.vocabulary]);
 
   // Beside a query that is written it empties the field; anywhere else it ends the search.
   const writing = cypher && unfolded;
@@ -999,6 +994,10 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
               }
             }}
             propertiesCalled={help.propertiesCalled}
+            TagInput={faceFilter?.TagInput ?? null}
+            loadTags={
+              (atlas != null ? atlas.queries : help.vocabulary != null) ? loadSearchTags : undefined
+            }
           />
           {cypher && <div ref={setBelow} className="journey-cypher" />}
           {empty && !cypher && (
@@ -1019,7 +1018,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
         </div>
       )}
       <p className="sr-only" role="status" aria-live="polite">
-        {waiting ? "" : announced(answer)}
+        {waiting || answer === null ? "" : (SEARCH_ANSWER.get()?.announced(answer) ?? "")}
       </p>
     </search>
   );
@@ -1097,6 +1096,8 @@ function Where({
   onNotice,
   onChange,
   propertiesCalled,
+  TagInput,
+  loadTags,
 }: {
   question: SearchQuestion;
   drives: readonly DomainVm[];
@@ -1105,14 +1106,65 @@ function Where({
   onNotice(notice: string | null): void;
   onChange(part: Partial<SearchQuestion>): void;
   propertiesCalled(written: string): Promise<string[]>;
+  TagInput: NonNullable<ReturnType<typeof FACE_FILTER.get>>["TagInput"] | null;
+  loadTags?: () => Promise<readonly TagOption[]>;
 }) {
   const { under, kind, priorities, tags, properties } = question;
+  const excludedTags = question.excludedTags ?? [];
   const latest = useRef(properties);
   latest.current = properties;
+  const latestTags = useRef({ tags, excludedTags });
+  latestTags.current = { tags, excludedTags };
+  const whereRef = useRef<HTMLDivElement>(null);
+  const refocusTag = useRef<string | null>(null);
+  const fallbackTagRef = useRef<HTMLInputElement>(null);
+  const tagHandoff = useRef<{
+    value: string;
+    focused: boolean;
+    start: number | null;
+    end: number | null;
+  } | null>(null);
+  if (TagInput === null) {
+    tagHandoff.current = null;
+  } else if (fallbackTagRef.current !== null && tagHandoff.current === null) {
+    const el = fallbackTagRef.current;
+    tagHandoff.current = {
+      value: el.value,
+      focused: document.activeElement === el,
+      start: el.selectionStart,
+      end: el.selectionEnd,
+    };
+  }
+  useEffect(() => {
+    if (TagInput !== null) tagHandoff.current = null;
+  }, [TagInput]);
+  useLayoutEffect(() => {
+    const tag = refocusTag.current;
+    if (tag === null) return;
+    refocusTag.current = null;
+    const buttons = whereRef.current?.querySelectorAll<HTMLButtonElement>("[data-tag-toggle]");
+    if (buttons === undefined) return;
+    for (const button of buttons) {
+      if (button.dataset.tagToggle === tag) {
+        button.focus({ preventScroll: true });
+        break;
+      }
+    }
+  });
   const cypher = question.how === "cypher";
   const change = (part: Partial<SearchQuestion>) => {
     onNotice(null);
     onChange(part);
+  };
+  const addTag = (raw: string, exclude?: boolean) => {
+    const cur = latestTags.current;
+    const next = addTagFilter(cur, raw, exclude);
+    if (next.tags !== cur.tags || next.excludedTags !== cur.excludedTags) {
+      latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
+      change({ tags: next.tags, excludedTags: next.excludedTags });
+    }
+    onNotice(next.notice);
+    return next.notice === null;
   };
   const offered = drivesOffered(question, drives);
   const asked = question.drives ?? drives.map(driveKey);
@@ -1131,6 +1183,7 @@ function Where({
     <>
       {/* biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset. */}
       <div
+        ref={whereRef}
         role="group"
         aria-label="Where to search"
         className="journey-search-where"
@@ -1204,14 +1257,54 @@ function Where({
               </Chip>
             ))}
             {tags.map((tag) => (
-              <Chip
+              <TagChip
                 key={`#${tag}`}
-                pressed
-                onClick={() => change({ tags: tags.filter((one) => one !== tag) })}
-              >
-                #{tag}
-                <span className="sr-only"> (remove)</span>
-              </Chip>
+                tag={tag}
+                excluded={false}
+                onToggle={() => {
+                  const active = document.activeElement;
+                  const hadFocus =
+                    active instanceof HTMLElement && active.dataset.tagToggle === tag;
+                  const cur = latestTags.current;
+                  const next = toggleTagFilter(cur, tag, false);
+                  if (next.tags !== cur.tags || next.excludedTags !== cur.excludedTags) {
+                    if (hadFocus) refocusTag.current = tag;
+                    latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
+                    change({ tags: next.tags, excludedTags: next.excludedTags });
+                  }
+                  onNotice(next.notice);
+                }}
+                onRemove={() => {
+                  const next = removeTagFilter(latestTags.current, tag, false);
+                  latestTags.current = next;
+                  change(next);
+                }}
+              />
+            ))}
+            {excludedTags.map((tag) => (
+              <TagChip
+                key={`-#${tag}`}
+                tag={tag}
+                excluded
+                onToggle={() => {
+                  const active = document.activeElement;
+                  const hadFocus =
+                    active instanceof HTMLElement && active.dataset.tagToggle === tag;
+                  const cur = latestTags.current;
+                  const next = toggleTagFilter(cur, tag, true);
+                  if (next.tags !== cur.tags || next.excludedTags !== cur.excludedTags) {
+                    if (hadFocus) refocusTag.current = tag;
+                    latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
+                    change({ tags: next.tags, excludedTags: next.excludedTags });
+                  }
+                  onNotice(next.notice);
+                }}
+                onRemove={() => {
+                  const next = removeTagFilter(latestTags.current, tag, true);
+                  latestTags.current = next;
+                  change(next);
+                }}
+              />
             ))}
             {properties.map((pair) => (
               <Chip
@@ -1223,16 +1316,25 @@ function Where({
                 <span className="sr-only"> (remove)</span>
               </Chip>
             ))}
-            <AddChip
-              label="Only with a tag"
-              placeholder="+ #tag"
-              onAdd={(raw) => {
-                const { list, notice } = withTag(tags, raw);
-                if (list !== tags) change({ tags: list });
-                onNotice(notice);
-                return notice === null;
-              }}
-            />
+            {TagInput !== null ? (
+              <TagInput
+                label="Only with a tag"
+                placeholder="+ #tag"
+                selectedTags={tags}
+                excludedTags={excludedTags}
+                loadTags={loadTags}
+                surface="search"
+                initialDraft={tagHandoff.current}
+                onAdd={addTag}
+              />
+            ) : (
+              <AddChip
+                label="Only with a tag"
+                placeholder="+ #tag"
+                inputRef={fallbackTagRef}
+                onAdd={addTag}
+              />
+            )}
             <AddChip
               label="Only with a property"
               placeholder="+ key=value"

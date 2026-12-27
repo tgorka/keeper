@@ -10,6 +10,7 @@
 import { ArrowUpRight, ChevronDown, File as FileIcon, Info, X } from "lucide-react";
 import {
   type ComponentType,
+  type KeyboardEvent,
   lazy,
   type MouseEvent,
   type ReactNode,
@@ -19,19 +20,31 @@ import {
   useMemo,
   useState,
 } from "react";
-import type { DomainVm, GraphSearchPartVm } from "@/lib/core/gen/operations";
+import type {
+  DomainVm,
+  GraphRiverEdgeVm,
+  GraphRiverNodeVm,
+  GraphSearchPartVm,
+} from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import type { AnswerCopyProps, AnswerTools } from "./answer-table";
-import { type CypherApart, domainOf, type SearchHit } from "./atlas";
+import { type CypherApart, domainOf, type FinderHit, type SearchHit } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
-import type { Rect } from "./layout";
+import type { KeyAction, Landscape, PlacedStone, Rect } from "./layout";
+import { openNodeWindow } from "./new-window";
+import type { FileOpenMode } from "./open-file-mode";
+import type { Pin, PlacesChange, SavedSearch } from "./places/contract";
+import { KeepSearch } from "./places/keep-search";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
-import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
-import { answerTitle, hitTitle, SEARCH_STONE } from "./search-found";
+import { FOUND_IN } from "./river-edges";
+import { namedFilters } from "./search-bar";
+import { answerTitle, type FoundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import type { SearchQuestion } from "./search-question";
+import type { JourneyShell } from "./shell-port";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
 import {
@@ -44,7 +57,75 @@ import {
 } from "./use-search";
 
 /** What keeps the answer under a name stands on this stone alone: it comes with it. */
-export { KeepSearch } from "./places/keep-search";
+export { FreshSwitch } from "./places/fresh-switch";
+export { KeepSearch };
+
+/** Build the Keep-search control for a standing answer stone. */
+export function keepSearchControl(
+  question: SearchQuestion,
+  keptHere: SavedSearch | null,
+  held: (pin: Pin) => unknown,
+  change: (change: PlacesChange) => unknown,
+  togglePin: (what: { pin: Pin; title: string }) => Promise<unknown>,
+  makeSearch: (question: SearchQuestion, name: string) => SavedSearch,
+) {
+  return (
+    <KeepSearch
+      question={question}
+      kept={keptHere}
+      pinned={keptHere !== null && held({ kind: "search", id: keptHere.id }) !== null}
+      onKeep={(name) => change({ kind: "keepSearch", search: makeSearch(question, name) })}
+      onForget={() =>
+        keptHere === null ? null : change({ kind: "forgetSearch", id: keptHere.id })
+      }
+      onPin={() => {
+        if (keptHere !== null) {
+          void togglePin({ pin: { kind: "search", id: keptHere.id }, title: keptHere.name });
+        }
+        return null;
+      }}
+    />
+  );
+}
+
+const pluralRows = (count: number, one: string, many: string) =>
+  `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
+
+/** Where something was found: the drive when it is one, else how many. */
+export function whereFound(drives: readonly string[]): string {
+  return drives.length === 1 ? `in ${drives[0]}` : `in ${drives.length} drives`;
+}
+
+/** A sentence of the Cypher engine's: the words of a query it puts in backticks, in quotes. */
+export const quoted = (sentence: string): string => sentence.replace(/`([^`]+)`/g, "“$1”");
+
+/** Which drives are waited for. */
+export function awaited(away: readonly string[]): string {
+  return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
+}
+
+/** How many were found, or that there are more than were counted. */
+export const counted = ({ count, beyond }: Pick<SearchAnswer, "count" | "beyond">): string =>
+  `${beyond ? "more than " : ""}${count.toLocaleString("en")}`;
+
+/** What an answer with nothing in it says. */
+export function nothingFound({ question: { how } }: SearchAnswer): string {
+  if (how === "cypher") return "The query ran and matched nothing.";
+  return how === "words" ? "No file has these words." : "Nothing says or means this.";
+}
+
+/** The answer in one sentence, for a person who does not see the stone. */
+export function announced(answer: SearchAnswer | null): string {
+  if (answer === null) return "";
+  if (answer.status === "failed") return answer.error ?? "";
+  if (answer.problem !== null) return quoted(answer.problem.message);
+  // Else the stone's own sentences say it.
+  if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
+  if (answer.count === 0) return nothingFound(answer);
+  const far = answer.slow.length === 0 ? "" : " so far";
+  if (answer.question.how === "cypher") return pluralRows(answer.count, "row", "rows") + far;
+  return `${counted(answer)} found${far} ${whereFound(answer.drives)}`;
+}
 
 const ORDERS: { id: SearchOrder; label: string }[] = [
   { id: "best", label: "Best match" },
@@ -210,10 +291,11 @@ export function SearchStone(props: SearchStoneProps) {
             {filters.length > 0 && (
               // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
               <div role="group" aria-label="Narrowed to" className="journey-found-filters">
-                {filters.map(({ key, label, without }) => (
+                {filters.map(({ key, label, excluded, without }) => (
                   <Chip
                     key={key}
                     pressed
+                    excluded={excluded}
                     title={`Search without “${label}”`}
                     onClick={() => props.onAsk(without)}
                   >
@@ -712,4 +794,321 @@ export function FileInspector({
       </div>
     </aside>
   );
+}
+
+const logFoundOpen = logFailure("journey.river");
+
+export interface FoundOpenHost {
+  frameFocus: string;
+  shell: JourneyShell | undefined;
+  leaveFilter(): void;
+  uncover(drives: readonly DomainVm[]): void;
+  offAnswer(id: string): void;
+  pick(hit: FinderHit): void;
+  pickFound(id: string): void;
+  openViewer(
+    target?: GraphRiverNodeVm,
+    leafPath?: readonly GraphRiverNodeVm[],
+    mode?: FileOpenMode,
+  ): void;
+  setRefusal(sentence: string | null): void;
+}
+
+export function openFoundHit(hit: SearchHit, host: FoundOpenHost): void {
+  if (hit.placed?.node.kind === "Collection") {
+    host.leaveFilter();
+    host.uncover([hit.drive]);
+    // The search ends when its stone is reached.
+    if (hit.placed.node.id === host.frameFocus) host.offAnswer(hit.id);
+    else host.pick(hit.placed);
+  } else if (hit.placed !== null) {
+    host.pickFound(hit.id);
+    host.openViewer(hit.placed.node, hit.placed.path);
+  } else if (hit.file !== null) {
+    host.pickFound(hit.id);
+    const title = hitTitle(hit);
+    const refused = `keeper could not open ${title} here.`;
+    void host.shell?.openLink?.(hit.file.link).then(
+      (opened) => host.setRefusal(opened ? null : refused),
+      (error: unknown) => {
+        logFoundOpen(error);
+        host.setRefusal(refused);
+      },
+    );
+  }
+}
+
+export interface FoundKeyHost {
+  picked: SearchHit | null;
+  windowsOpen: boolean;
+  inspectorOpen: boolean;
+  frameFocus: string | undefined;
+  openWindow: JourneyShell["openWindow"];
+  canOpen(node: GraphRiverNodeVm | null | undefined): boolean;
+  canOpenFound(hit: SearchHit): boolean;
+  openFound(hit: SearchHit): void;
+  setPickedId(id: string): void;
+  openViewer(
+    target?: GraphRiverNodeVm,
+    leafPath?: readonly GraphRiverNodeVm[],
+    mode?: FileOpenMode,
+  ): void;
+  newWindow(id?: string): void;
+  inspectFound(hit: SearchHit): void;
+  endSearch(): void;
+  focusFound(): void;
+  setInspector(open: boolean): void;
+}
+
+/**
+ * Where most of `hits` are, for the bank: the collections that hold them, fullest first. Nothing
+ * when they are all in one, or in none. The stone the person is on stands on the other bank already
+ * (`here`), and the root holds everything: neither is offered.
+ */
+export function foundIn(
+  hits: readonly SearchHit[],
+  here: string,
+  isRoot: (id: string) => boolean,
+): FoundIn[] {
+  const held = new Map<string, FoundIn>();
+  for (const { placed } of hits) {
+    const node = placed?.collection;
+    if (node == null) continue;
+    const one = held.get(node.id) ?? { node, count: 0 };
+    one.count += 1;
+    held.set(node.id, one);
+  }
+  if (held.size < 2) return [];
+  return [...held.values()]
+    .filter(({ node }) => node.id !== here && !isRoot(node.id))
+    .sort((a, b) => b.count - a.count);
+}
+
+/** Placement of the search answer stone and where most hits were found on the right bank. */
+export function searchPlacement(
+  waiting: readonly PlacedStone[],
+  holding: readonly FoundIn[],
+  slotCount: number,
+  landscape: Pick<Landscape, "river" | "right">,
+) {
+  const banked = holding.slice(0, slotCount);
+  return {
+    placed: [
+      { stone: SEARCH_STONE_VM, place: "river" as const, slot: landscape.river },
+      ...waiting,
+      ...banked.map(({ node }, i) => ({
+        stone: { ...SEARCH_STONE_VM, node, role: "child" as const, bank: SEARCH_STONE },
+        place: "right" as const,
+        slot: landscape.right[i],
+      })),
+    ],
+    effectiveBank: undefined,
+    effectiveEdges: banked.map(
+      ({ node }): GraphRiverEdgeVm => ({
+        id: `${FOUND_IN}:${node.id}`,
+        relation: FOUND_IN,
+        from: SEARCH_STONE,
+        to: node.id,
+        from_stone: SEARCH_STONE,
+        to_stone: node.id,
+      }),
+    ),
+    maxScrollOffset: 0,
+    currentScrollOffset: 0,
+  };
+}
+
+/** Restore focus target when closing the inspector over a picked search result. */
+export function searchInspectorCloseTarget(
+  map: HTMLElement | null,
+  pickedId: string,
+  cellsAt: ReadonlyMap<string, string>,
+  setRevealFound: (id: string | null) => void,
+): string | null {
+  const row = `[data-row="${CSS.escape(pickedId)}"]`;
+  if (map?.querySelector(row) === null) {
+    setRevealFound(pickedId);
+    return null;
+  }
+  const at = cellsAt.get(pickedId);
+  const cell = at === undefined ? null : `${row}[data-at="${at}"]`;
+  return cell !== null && map?.querySelector(cell) != null ? cell : row;
+}
+
+/** "9 found here"; "9+" while not all of the answer is read. */
+export function foundNote(
+  holding: readonly { node: GraphRiverNodeVm; count: number }[],
+  id: string,
+  rest: boolean,
+): string {
+  const count = holding.find(({ node }) => node.id === id)?.count ?? 0;
+  return `${count}${rest ? "+" : ""} found here`;
+}
+
+const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
+const FOUND_STONE = "[data-search-answer]";
+
+/** First focusable target on the standing search stone, or `null` when none stands. */
+export function foundTarget(map: HTMLElement | null, top: string | null) {
+  const answer = map?.querySelector<HTMLElement>(FOUND_STONE) ?? null;
+  if (answer === null) return null;
+  const first = answer.querySelector<HTMLElement>(FIRST_FOUND);
+  const list = answer.querySelector<HTMLElement>(".journey-face-scroller");
+  const table = answer.querySelector<HTMLElement>("[data-answer-table]");
+  const scroll = table === null && first === null && top !== null;
+  return {
+    list,
+    table,
+    scroll,
+    target: scroll
+      ? list === null
+        ? answer
+        : null
+      : (first ?? table?.querySelector<HTMLElement>("[data-row]") ?? table ?? answer),
+  };
+}
+
+/** Focus the first result, or the search stone when it lists none; whether one stands. */
+export function focusFoundOn(
+  map: HTMLElement | null,
+  top: string | null,
+  setRevealFound: (id: string | null) => void,
+): boolean {
+  const at = foundTarget(map, top);
+  if (at === null) return false;
+  if (at.scroll) {
+    at.target?.focus({ preventScroll: true });
+    setRevealFound(top);
+    return true;
+  }
+  for (const one of [at.list, at.table]) if (one !== null) one.scrollTop = 0;
+  at.target?.focus({ preventScroll: true });
+  return true;
+}
+
+/** Restore focus after a background search tick removes or reorders the focused result. */
+export function focusAfterSearchTick(
+  map: HTMLElement | null,
+  focused: string | null,
+  found: SearchAnswer | null,
+  was: SearchAnswer | null,
+  prevOrder: SearchOrder,
+  order: SearchOrder,
+  focusFound: () => void,
+  focusBar: () => void,
+  setRevealFound: (id: string | null) => void,
+): void {
+  if (focused === null || found === null || was?.question !== found.question) return;
+  if (document.activeElement !== document.body) return;
+  if (order !== prevOrder) {
+    focusFound();
+    return;
+  }
+  const has = (id: string) => found.hits.some((hit) => hit.id === id);
+  if (has(focused)) {
+    setRevealFound(focused);
+    return;
+  }
+  const at = was.hits.findIndex(({ id }) => id === focused);
+  const next = was.hits.slice(at + 1).find(({ id }) => has(id));
+  if (next === undefined) {
+    focusBar();
+    return;
+  }
+  const row = map?.querySelector<HTMLElement>(`[data-row="${CSS.escape(next.id)}"]`);
+  if (row == null) setRevealFound(next.id);
+  else row.focus();
+}
+
+/** Travel to the collection holding a search hit and select it there. */
+export function showFoundOnMap(
+  hit: FinderHit,
+  drive: DomainVm,
+  host: {
+    frameFocus: string;
+    leave(through: string | null): void;
+    toMap(holder: string | null): void;
+    leaveFilter(): void;
+    uncover(drives: readonly DomainVm[]): void;
+    clearIncoming(): void;
+    select(next: {
+      id: string;
+      holder: string | null;
+      node: GraphRiverNodeVm;
+      path: readonly GraphRiverNodeVm[];
+    }): void;
+    reveal(id: string): void;
+    endSearch(): void;
+    travel(to: string, depth: number): void;
+  },
+): void {
+  const holder = hit.collection?.id ?? null;
+  host.leave(hit.node.id);
+  host.toMap(holder);
+  host.leaveFilter();
+  host.uncover([drive]);
+  host.clearIncoming();
+  host.select({ id: hit.node.id, holder, node: hit.node, path: hit.path });
+  host.reveal(hit.node.id);
+  if (holder === null || holder === host.frameFocus) host.endSearch();
+  else host.travel(holder, Math.max(hit.path.length, 1));
+}
+
+/** A key on the map while an answer stands; whether it was the search's. */
+export function onFoundKey(
+  event: KeyboardEvent<HTMLElement>,
+  key: KeyAction["type"],
+  target: HTMLElement,
+  hit: SearchHit | undefined,
+  host: FoundKeyHost,
+): boolean {
+  switch (key) {
+    case "open":
+      // On a stone or the arrow at a row's end, Enter presses it.
+      if (hit === undefined || target.dataset.row === undefined) return true;
+      event.preventDefault();
+      if (hit.placed?.node.kind === "Collection" || host.canOpenFound(hit)) host.openFound(hit);
+      else host.setPickedId(hit.id);
+      return true;
+    case "new-window": {
+      event.preventDefault();
+      const on = target.dataset.stoneButton;
+      const one = hit ?? (on === undefined ? host.picked : null);
+      if (one == null) {
+        // The stone it is on, or nothing: what is selected on the map is not seen now.
+        if (on !== undefined && host.windowsOpen) host.newWindow(on);
+      } else if (one.placed?.node.kind !== "Collection") {
+        if (
+          one.placed != null &&
+          one.placed.node.source === undefined &&
+          host.canOpen(one.placed.node)
+        ) {
+          host.setPickedId(one.id);
+          host.openViewer(one.placed.node, one.placed.path, "window");
+        } else if (host.canOpenFound(one)) host.openFound(one);
+      } else if (host.windowsOpen) void openNodeWindow(one.placed.node, host.openWindow ?? null);
+      return true;
+    }
+    case "inspector":
+      if (hit === undefined || (host.inspectorOpen && hit.id === host.picked?.id)) return false;
+      event.preventDefault();
+      host.inspectFound(hit);
+      return true;
+    case "parent":
+      event.preventDefault();
+      host.endSearch();
+      return true;
+    case "move":
+      if (target.dataset.stoneButton !== host.frameFocus) return false;
+      event.preventDefault();
+      host.focusFound();
+      return true;
+    case "deselect":
+      event.preventDefault();
+      if (host.inspectorOpen) host.setInspector(false);
+      else host.endSearch();
+      return true;
+    default:
+      return false;
+  }
 }

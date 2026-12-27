@@ -14,7 +14,7 @@ import {
   Link2,
   MapPin,
 } from "lucide-react";
-import { type CSSProperties, type MouseEvent, useContext, useId } from "react";
+import { type CSSProperties, type MouseEvent, type ReactNode, useContext, useId } from "react";
 import type {
   GraphRiverNodeVm,
   GraphRiverStoneVm,
@@ -23,6 +23,7 @@ import type {
 import { graphemes } from "@/lib/truncate";
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
+import { ASK_ABOUT } from "./ask-gate";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
 import {
   countsLine,
@@ -265,6 +266,13 @@ export interface StoneProps {
   note?: string;
   /** The person is on it, though another stone stands in the river. */
   here?: boolean;
+  /** Optional 32 px icon action to start a conversation about the current stone. */
+  ask?: {
+    title: string;
+    shortcut?: string;
+    icon?: ReactNode;
+    onAsk(options?: { keyboard?: boolean }): void;
+  } | null;
 }
 
 /**
@@ -330,6 +338,7 @@ export function Stone(props: StoneProps) {
     <li
       className="journey-stone"
       data-stone={stone.node.id}
+      data-stone-title={stone.node.title}
       data-place={place}
       data-mode={mode}
       data-placed={props.bounds ? "" : undefined}
@@ -347,20 +356,41 @@ export function Stone(props: StoneProps) {
       {current && <LocationFlag />}
       <div className={cn("journey-label", current && "journey-label-current")} data-scrim={scrim}>
         {eyebrow !== null && (
-          <p className="journey-eyebrow">
-            {current ? (
-              <MapPin className="journey-eyebrow-icon" aria-hidden />
-            ) : (
-              <ArrowLeft className="journey-eyebrow-icon" aria-hidden />
+          <div className="journey-stone-head">
+            <p className="journey-eyebrow">
+              {current ? (
+                <MapPin className="journey-eyebrow-icon" aria-hidden />
+              ) : (
+                <ArrowLeft className="journey-eyebrow-icon" aria-hidden />
+              )}
+              {eyebrow}
+            </p>
+            {current && props.ask != null && (
+              <button
+                type="button"
+                className="journey-stone-ask"
+                data-testid="stone-ask-about"
+                data-ask-node={stone.node.id}
+                data-ask-title={stone.node.title}
+                aria-label={ASK_ABOUT}
+                title={props.ask.title}
+                aria-keyshortcuts={props.ask.shortcut}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  props.ask?.onAsk({ keyboard: event.detail === 0 });
+                }}
+              >
+                {props.ask.icon}
+              </button>
             )}
-            {eyebrow}
-          </p>
+          </div>
         )}
         <h3 className="journey-title">
           <button
             type="button"
             className="journey-stone-button"
             data-stone-button={stone.node.id}
+            data-stone-title={stone.node.title}
             aria-current={current || props.here ? "location" : undefined}
             aria-label={
               props.eyebrow === undefined

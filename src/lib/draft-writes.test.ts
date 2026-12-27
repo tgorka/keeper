@@ -1,5 +1,6 @@
 /** A chat's writes keep their order, one under way at a time, and only the newest that waits is made. */
 import { beforeEach, expect, it, vi } from "vitest";
+import { reportFrontendError } from "@/lib/crash-report";
 import {
   clearDraft,
   draftsWritten,
@@ -23,6 +24,7 @@ const core = vi.hoisted(() => {
     });
   return { asked, ask };
 });
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/lib/ipc/client", () => ({
   saveDraft: core.ask("save"),
   keepDraft: core.ask("keep"),
@@ -115,6 +117,37 @@ it("has every composer write what it waits with, until that one goes", () => {
   expect([one.mock.calls.length, other.mock.calls.length]).toEqual([1, 2]);
   expect(one).toHaveBeenCalledWith("quit");
   expect(other).toHaveBeenLastCalledWith("lock");
+});
+
+it("says whether every one of them has all of it kept, and calls them all in the same task", async () => {
+  const asked: string[] = [];
+  const writer = (name: string, answer: () => unknown) =>
+    writesWhenAsked(() => {
+      asked.push(name);
+      return answer();
+    });
+  const quiet = [writer("nothing", () => undefined), writer("later", async () => 3)];
+  await expect(writeAllNow()).resolves.toBe(true);
+  asked.length = 0;
+  for (const refuses of [
+    () => false,
+    async () => false,
+    async () => Promise.reject(new Error("the disk is full")),
+    () => {
+      throw new Error("the disk is full");
+    },
+  ]) {
+    const stop = writer("refuses", refuses);
+    const after = writer("after", () => true);
+    const all = writeAllNow("lock");
+    expect(asked.splice(0)).toEqual(["nothing", "later", "refuses", "after"]);
+    await expect(all).resolves.toBe(false);
+    stop();
+    after();
+  }
+  expect(reportFrontendError).toHaveBeenCalled();
+  await expect(writeAllNow()).resolves.toBe(true);
+  for (const stop of quiet) stop();
 });
 
 it("tracks failed chat draft names, distinguishable room defaults, and change listeners until recovery", async () => {
