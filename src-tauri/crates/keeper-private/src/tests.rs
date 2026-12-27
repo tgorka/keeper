@@ -3676,3 +3676,139 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         .expect("deadline guard must be popped on panic");
     assert_eq!(rows.len(), 10);
 }
+
+#[test]
+fn names_a_change_warms_unread_open_files_and_refuses_private_ones() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.file("open", "folder", OPEN, false);
+    world.node_of("open", "Resource");
+    world.file("secret", "folder", "secret #private\n", false);
+    world.node_of("secret", "Resource");
+
+    let ev_open = id("evopen");
+    let ev_priv = id("evpriv");
+    world.tables.put(
+        "kg_events",
+        json!({"id": ev_open, "graph": DOMAIN, "graph_seq": "1", "op_count": 1}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_open}/0"), "event_id": ev_open, "ordinal": 0, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nopen"), "operation": "create",
+            "after_value": json!({"id": id("nopen"), "title": "open"}).to_string()}),
+    );
+    world.tables.put(
+        "kg_events",
+        json!({"id": ev_priv, "graph": DOMAIN, "graph_seq": "2", "op_count": 1}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_priv}/0"), "event_id": ev_priv, "ordinal": 0, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nsecret"), "operation": "create",
+            "after_value": json!({"id": id("nsecret"), "title": "secret"}).to_string()}),
+    );
+
+    assert!(
+        !world
+            .door
+            .names_a_change(SERVER, &world.source, &json!({"event_id": ev_open}))
+            .expect("names_a_change open"),
+        "unread open file referenced by event must be fetched, judged open, and admitted"
+    );
+    assert!(
+        world
+            .door
+            .names_a_change(SERVER, &world.source, &json!({"event_id": ev_priv}))
+            .expect("names_a_change private"),
+        "private file referenced by event must still fail closed"
+    );
+}
+
+#[test]
+fn read_all_skips_labelled_and_oversized_unread_files() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.file("labelled", "folder", "labelled open text\n", false);
+    world.tables.put(
+        "files_entry_sources",
+        json!({"id": id("labelled"), "sources": "[\"gmail\"]"}),
+    );
+    let sizeless_cid = content_id(b"sizeless open text\n");
+    world.tables.put(
+        "files_entries",
+        json!({"id": id("sizeless"), "parent_id": id("folder"), "name": "sizeless.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": sizeless_cid, "size": Value::Null}),
+    );
+    let big_cid = content_id(b"oversized-placeholder");
+    world.tables.put(
+        "files_entries",
+        json!({"id": id("big"), "parent_id": id("folder"), "name": "big.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": big_cid, "size": (crate::judged::MOST + 1)}),
+    );
+    world.file("small", "folder", OPEN, false);
+
+    let left = world
+        .door
+        .read_all(SERVER, &world.source, std::time::Duration::from_secs(2))
+        .expect("read_all");
+    assert_eq!(left, 2, "labelled and sizeless stay unread");
+    assert!(world.sees("small"), "small open file behind them is judged");
+    assert!(!world.sees("labelled"), "labelled file is never fetched");
+    assert!(!world.sees("sizeless"), "sizeless file stays hidden");
+    assert!(!world.sees("big"), "oversized file stays hidden");
+    assert_eq!(
+        world.shelf.fetched.load(Ordering::SeqCst),
+        1,
+        "only the small eligible file was fetched"
+    );
+}
+
+#[test]
+fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
+    let world = World::five();
+    let priv_preview = json!({
+        "target_event_id": id("evpriv"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evpriv"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nprops"), "operation": "delete"}]
+        }
+    })
+    .as_object()
+    .expect("preview")
+    .clone();
+    *world.tables.remote.lock().expect("remote") = vec![priv_preview];
+
+    for op in ["graph.preview_reversal", "files.preview_reversal"] {
+        let err = world
+            .lesser()
+            .replica
+            .remote_query(op, json!({}))
+            .expect_err("private preview_reversal must reject");
+        assert!(
+            matches!(
+                err,
+                keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+            ),
+            "{op}: expected private rejection, got {err:?}"
+        );
+    }
+
+    // Genuinely empty server answer stays empty (not disguised as private).
+    world.tables.remote.lock().expect("remote").clear();
+    let empty = world
+        .lesser()
+        .replica
+        .remote_query("graph.preview_reversal", json!({}))
+        .expect("empty server answer passes through");
+    assert!(empty.is_empty());
+}

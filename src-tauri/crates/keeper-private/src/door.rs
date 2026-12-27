@@ -77,6 +77,10 @@ const JUDGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// How many files one call has brought, how large they may be and how long it
 /// goes on starting another one.
 const FETCHES: usize = 4;
+/// How many explicitly referenced unread files a single remote query or
+/// change-admission check may fetch and judge (still bounded by `FETCH_MOST`
+/// and `FETCH_LOOKS`).
+const REMOTE_QUERY_FETCHES: usize = 32;
 const FETCH_MOST: u64 = 1024 * 1024;
 const FETCH_LOOKS: Duration = Duration::from_secs(2);
 /// How long nothing is asked for after the server gave nothing.
@@ -525,10 +529,12 @@ impl Door {
     ) -> Result<bool, ReplicaError> {
         let mut ids = HashSet::new();
         all_ids(input, &mut ids);
-        let ids = json!(json!(ids).to_string());
-        let hidden = self
-            .inner
-            .current(server, &source.database, source.replica.as_ref())?;
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let ids_json = json!(json!(ids).to_string());
+        let replica = source.replica.as_ref();
+        let mut hidden = self.inner.current(server, &source.database, replica)?;
         let lesser = self.source(server, source);
         for (table, id) in [
             ("kg_proposals", "proposal_id"),
@@ -543,11 +549,30 @@ impl Door {
                 "SELECT count(*) AS many FROM {table} \
                  WHERE {id} IN (SELECT value FROM json_each(?1))"
             );
-            let count = |replica: &dyn Replica| -> Result<Option<i64>, ReplicaError> {
-                let rows = replica.query(&sql, std::slice::from_ref(&ids))?;
+            let count = |r: &dyn Replica| -> Result<Option<i64>, ReplicaError> {
+                let rows = r.query(&sql, std::slice::from_ref(&ids_json))?;
                 Ok(rows.first().and_then(|row| row.get("many")?.as_i64()))
             };
-            if count(source.replica.as_ref())? != count(lesser.replica.as_ref())? {
+            if count(replica)? != count(lesser.replica.as_ref())? {
+                if !hidden.unread.is_empty() {
+                    let referenced = change_referenced_ids(replica, &hidden, table, &ids_json)?;
+                    let labelled = labelled_entries(replica, &hidden)?;
+                    let waits = unread_matching(&hidden, &labelled, &referenced);
+                    if !waits.is_empty()
+                        && self.inner.bring(
+                            server,
+                            &source.database,
+                            &waits,
+                            MOST,
+                            waits.len().min(REMOTE_QUERY_FETCHES),
+                        )
+                    {
+                        hidden = self.inner.current(server, &source.database, replica)?;
+                        if count(replica)? == count(lesser.replica.as_ref())? {
+                            continue;
+                        }
+                    }
+                }
                 return Ok(true);
             }
         }
@@ -591,8 +616,9 @@ impl Door {
         Ok(unread.len())
     }
 
-    /// Read what of `source` nobody has read yet, for at most `most` time: for what
-    /// goes over a whole drive again and again. How many are left.
+    /// Read what of `source` nobody has read yet (excluding labelled entries,
+    /// which must not be fetched), for at most `most` time: for what goes over
+    /// a whole drive again and again. How many are left.
     ///
     /// # Errors
     /// The rows could not be read.
@@ -604,14 +630,32 @@ impl Door {
     ) -> Result<usize, ReplicaError> {
         let (started, replica) = (Instant::now(), source.replica.as_ref());
         loop {
+            cancel::check()?;
             let hidden = self.inner.current(server, &source.database, replica)?;
-            let waits: Vec<Unread> = hidden.unread.iter().take(FETCHES).cloned().collect();
-            let more = started.elapsed() < most;
+            let labelled = labelled_entries(replica, &hidden)?;
+            let waits: Vec<Unread> = hidden
+                .unread
+                .iter()
+                .filter(|unread| {
+                    !labelled.contains(&unread.entry)
+                        && unread
+                            .size
+                            .is_some_and(|size| size <= MOST.min(unread.max_bytes))
+                })
+                .take(FETCHES)
+                .cloned()
+                .collect();
+            let remaining = most.saturating_sub(started.elapsed());
             if waits.is_empty()
-                || !more
-                || !self
-                    .inner
-                    .bring(server, &source.database, &waits, MOST, waits.len())
+                || remaining.is_zero()
+                || !self.inner.bring_for(
+                    server,
+                    &source.database,
+                    &waits,
+                    MOST,
+                    waits.len(),
+                    remaining,
+                )
             {
                 return Ok(hidden.unread.len());
             }
@@ -633,10 +677,11 @@ impl Door {
     ) -> Result<usize, ReplicaError> {
         let (started, replica) = (Instant::now(), source.replica.as_ref());
         let want = keeper_paths::names::name_fold(drive);
-        let labelled = labelled_entries(replica);
         loop {
+            cancel::check()?;
             let hidden = self.inner.current(server, &source.database, replica)?;
-            let eligible: Vec<Unread> = hidden
+            let labelled = labelled_entries(replica, &hidden)?;
+            let drive_unread: Vec<Unread> = hidden
                 .unread
                 .iter()
                 .filter(|unread| {
@@ -644,19 +689,33 @@ impl Door {
                         .drive
                         .as_deref()
                         .is_some_and(|d| keeper_paths::names::name_fold(d) == want)
-                        && !labelled.contains(&unread.entry)
                 })
                 .cloned()
                 .collect();
-            let waits: Vec<Unread> = eligible.iter().take(FETCHES).cloned().collect();
-            let more = started.elapsed() < most;
+            let waits: Vec<Unread> = drive_unread
+                .iter()
+                .filter(|unread| {
+                    !labelled.contains(&unread.entry)
+                        && unread
+                            .size
+                            .is_some_and(|size| size <= MOST.min(unread.max_bytes))
+                })
+                .take(FETCHES)
+                .cloned()
+                .collect();
+            let remaining = most.saturating_sub(started.elapsed());
             if waits.is_empty()
-                || !more
-                || !self
-                    .inner
-                    .bring(server, &source.database, &waits, MOST, waits.len())
+                || remaining.is_zero()
+                || !self.inner.bring_for(
+                    server,
+                    &source.database,
+                    &waits,
+                    MOST,
+                    waits.len(),
+                    remaining,
+                )
             {
-                return Ok(eligible.len());
+                return Ok(drive_unread.len());
             }
         }
     }
@@ -1093,7 +1152,21 @@ impl Inner {
         most: u64,
         count: usize,
     ) -> bool {
+        self.bring_for(server, domain, unread, most, count, FETCH_LOOKS)
+    }
+
+    /// Like [`Inner::bring`], bounding fetch starts to `budget.min(FETCH_LOOKS)`.
+    fn bring_for(
+        &self,
+        server: &str,
+        domain: &str,
+        unread: &[Unread],
+        most: u64,
+        count: usize,
+        budget: Duration,
+    ) -> bool {
         let started = Instant::now();
+        let look_limit = budget.min(FETCH_LOOKS);
         let mut judged = false;
         let few = unread
             .iter()
@@ -1104,7 +1177,7 @@ impl Inner {
             })
             .take(count);
         for unread in few {
-            if cancel::is_over() || started.elapsed() > FETCH_LOOKS {
+            if cancel::is_over() || started.elapsed() > look_limit {
                 break;
             }
             let bound = most.min(unread.max_bytes);
@@ -1214,21 +1287,118 @@ fn without_notes(answer: &Value, left: &impl Fn(&str) -> bool) -> Option<Value> 
     }
 }
 
+/// Whether a `files_entry_sources.sources` cell holds a non-empty array (as JSON
+/// or as its text), failing closed on malformed non-null values.
+fn non_empty_sources(cell: &Value) -> bool {
+    match cell {
+        Value::Array(items) => !items.is_empty(),
+        Value::String(text) => {
+            serde_json::from_str::<Value>(text).map_or(true, |parsed| non_empty_sources(&parsed))
+        }
+        Value::Null => false,
+        _ => true,
+    }
+}
+
 /// Entry ids that carry non-empty source labels (`files_entry_sources`) and must
 /// not be fetched eagerly by drive passes.
-fn labelled_entries(replica: &dyn Replica) -> HashSet<String> {
-    let rows = replica.query(
-        "SELECT id FROM files_entry_sources \
-         WHERE sources IS NOT NULL AND sources != '' AND sources != '[]'",
-        &[],
-    );
-    match rows {
-        Ok(rows) => rows
-            .into_iter()
-            .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
-            .collect(),
-        Err(_) => HashSet::new(),
+fn labelled_entries(
+    replica: &dyn Replica,
+    hidden: &Hidden,
+) -> Result<HashSet<String>, ReplicaError> {
+    if !hidden.meta.columns.contains_key("files_entry_sources") {
+        return Ok(HashSet::new());
     }
+    let rows = replica.query("SELECT id, sources FROM files_entry_sources", &[])?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.get("sources").is_some_and(non_empty_sources))
+        .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect())
+}
+
+/// Unread taggable files in `hidden` referenced directly by entry id, through
+/// a bound node, or through their parent folder / folder node in `ids`,
+/// excluding labelled entries so fetching them never trips [`Inner::rests`].
+fn unread_matching(
+    hidden: &Hidden,
+    labelled: &HashSet<String>,
+    ids: &HashSet<String>,
+) -> Vec<Unread> {
+    if hidden.unread.is_empty() || ids.is_empty() {
+        return Vec::new();
+    }
+    let entry_or_node_named = |entry_id: &str| {
+        ids.contains(entry_id)
+            || hidden
+                .of_entry
+                .get(entry_id)
+                .is_some_and(|nodes| nodes.iter().any(|node| ids.contains(node)))
+    };
+    hidden
+        .unread
+        .iter()
+        .filter(|unread| {
+            !labelled.contains(&unread.entry)
+                && (entry_or_node_named(&unread.entry)
+                    || unread.parent.as_deref().is_some_and(entry_or_node_named))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Collect ULIDs referenced by the matching proposal/event rows in `table`
+/// (parsing JSON string columns so `all_ids` can traverse nested payloads).
+fn change_referenced_ids(
+    replica: &dyn Replica,
+    hidden: &Hidden,
+    table: &str,
+    ids_json: &Value,
+) -> Result<HashSet<String>, ReplicaError> {
+    let (target_table, id_col, wanted): (&str, &str, &[&str]) = match table {
+        "kg_proposals" | "files_proposals" => (table, "proposal_id", &["change"]),
+        "kg_events" => (
+            "kg_event_ops",
+            "event_id",
+            &["entity_id", "before_value", "after_value"],
+        ),
+        "files_events" => (
+            "files_event_ops",
+            "event_id",
+            &["entity_id", "before_value", "after_value"],
+        ),
+        _ => return Ok(HashSet::new()),
+    };
+    let Some(cols) = hidden.meta.columns.get(target_table) else {
+        return Ok(HashSet::new());
+    };
+    if !cols.iter().any(|c| c == id_col) {
+        return Ok(HashSet::new());
+    }
+    let present: Vec<&str> = wanted
+        .iter()
+        .copied()
+        .filter(|col| cols.iter().any(|c| c == col))
+        .collect();
+    if present.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "SELECT {} FROM {target_table} WHERE {id_col} IN (SELECT value FROM json_each(?1))",
+        present.join(", ")
+    );
+    let rows = replica.query(&sql, std::slice::from_ref(ids_json))?;
+    let mut found = HashSet::new();
+    for row in rows {
+        for value in row.into_values() {
+            let parsed = match value {
+                Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+                other => other,
+            };
+            all_ids(&parsed, &mut found);
+        }
+    }
+    Ok(found)
 }
 
 /// Every place `input` names, with its drive where it says one.
@@ -2063,13 +2233,25 @@ impl Replica for Lesser {
             also,
             from_elsewhere: true,
         };
-        Ok(rows
+        let kept: Vec<Map<String, Value>> = rows
             .into_iter()
             .filter_map(|row| match sight.without(Value::Object(row)) {
                 Some(Value::Object(row)) => Some(row),
                 _ => None,
             })
-            .collect())
+            .collect();
+        if kept.is_empty()
+            && matches!(
+                operation_id,
+                "graph.preview_reversal" | "files.preview_reversal"
+            )
+        {
+            return Err(ReplicaError::Rejected {
+                code: crate::CODE.to_owned(),
+                message: crate::SENTENCE.to_owned(),
+            });
+        }
+        Ok(kept)
     }
 
     fn remote_command(

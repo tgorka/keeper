@@ -8,9 +8,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use keeper_files::module::{FilesBinding, FilesModule};
-use keeper_ports::Source;
+use keeper_files::{Files, Layout};
+use keeper_ports::{LinkState, Source, Unit};
 use keeper_private::{Door, CODE, SENTENCE};
 use keeper_runtime::{LocalDispatcher, Relayed};
 use keeper_runtime_api::{
@@ -35,6 +37,129 @@ pub(crate) fn door_over(state: &Path, url: &str, sources: &[Source], token: Opti
         state,
         crate::files::door_bindings(state, url, sources, token),
     )
+}
+
+/// Add the graph and files units [`Door`] needs to judge a domain's notes,
+/// preserving any units the verb already subscribed without duplicates.
+pub(crate) fn units_for_door(
+    mut units: Vec<Unit>,
+    domain: &str,
+    actor: &str,
+    client: &str,
+) -> Vec<Unit> {
+    for unit in keeper_files::units(domain, actor, client) {
+        if !units.iter().any(|has| has.scopes == unit.scopes) {
+            units.push(unit);
+        }
+    }
+    units
+}
+
+/// Wait, at most `limit` in total, for each opened `source` to finish its
+/// initial sync round and (when connected and holding drives) pull any pending
+/// drive snapshots so [`Door`] sees both graph nodes and file entries. Returns
+/// immediately when a link is offline, refused, closed, or local.
+pub(crate) async fn settle_for_door(state: &Path, url: &str, sources: &[Source], limit: Duration) {
+    let deadline = tokio::time::Instant::now() + limit;
+    let base = url.trim_end_matches('/');
+    for source in sources {
+        let mut rx = source.replica.watch();
+        source.replica.sync_now();
+        loop {
+            let link = rx.borrow_and_update().link;
+            if link != LinkState::Connecting {
+                break;
+            }
+            let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                break;
+            };
+            if tokio::time::timeout(left, rx.changed()).await.is_err() {
+                break;
+            }
+        }
+        if rx.borrow_and_update().link != LinkState::Connected {
+            continue;
+        }
+        let has_files = source
+            .replica
+            .granted("files_head", keeper_files::DOMAIN_VARIABLE)
+            .is_ok_and(|domains| domains.contains(&source.database));
+        if !has_files {
+            continue;
+        }
+        let dir = state.join(format!("{}.files", source.database));
+        let layout = Layout::under(&dir);
+        let (base_owned, held) = (base.to_owned(), source.clone());
+        let subscribed = tokio::task::spawn_blocking(move || {
+            let files = Files::new(&base_owned, held, None, &layout).ok()?;
+            let drives = files.subscribe_drives().ok()?;
+            Some((files, drives))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((files, drives)) = subscribed else {
+            continue;
+        };
+        if drives.is_empty() {
+            continue;
+        }
+        let files = Arc::new(files);
+        let drives = Arc::new(drives);
+        let mut kicked = false;
+        loop {
+            if rx.borrow_and_update().link != LinkState::Connected {
+                break;
+            }
+            let (f, d) = (Arc::clone(&files), Arc::clone(&drives));
+            let pending = tokio::task::spawn_blocking(move || f.drives_pending(&d).ok())
+                .await
+                .ok()
+                .flatten();
+            if pending.is_none_or(|list| list.is_empty()) {
+                break;
+            }
+            if !kicked {
+                source.replica.sync_now();
+                kicked = true;
+            }
+            let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                break;
+            };
+            if tokio::time::timeout(left, rx.changed()).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Read unread unlabelled taggable files of each connected `source` through
+/// `door` within `limit` in total, caching verdicts in `private.db` so
+/// one-shot CLI verbs do not hide open notes for want of having been read.
+pub(crate) async fn warm_for_door(door: &Door, url: &str, sources: &[Source], limit: Duration) {
+    if limit.is_zero() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + limit;
+    for source in sources {
+        if source.replica.state().link != LinkState::Connected {
+            continue;
+        }
+        let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        let (door, server, source) = (door.clone(), url.to_owned(), source.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = door.read_all(&server, &source, left) {
+                tracing::debug!(
+                    domain = %source.database,
+                    %error,
+                    "cli: unread texts were not read before running verb"
+                );
+            }
+        })
+        .await;
+    }
 }
 
 /// The refusal of what is marked private.
@@ -192,5 +317,53 @@ mod tests {
             .expect_err("undeclared must fail closed");
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
+    }
+
+    #[test]
+    fn units_for_door_adds_graph_and_files_units_without_duplicates() {
+        let base = keeper_graph::client::units("mine", "ana", "cli");
+        let combined = units_for_door(base.clone(), "mine", "ana", "cli");
+        assert!(combined.len() > base.len(), "files units were added");
+        let mut seen = std::collections::HashSet::new();
+        for unit in &combined {
+            let key = serde_json::to_string(&unit.scopes).expect("scopes json");
+            assert!(seen.insert(key), "duplicate unit scope: {:?}", unit.scopes);
+        }
+        assert!(
+            combined.iter().any(|u| {
+                u.scopes
+                    .get(keeper_files::DOMAIN_VARIABLE)
+                    .is_some_and(|v| v == "mine")
+            }),
+            "files_head unit must be present"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_for_door_returns_immediately_when_not_connecting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: tables,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let started = std::time::Instant::now();
+        settle_for_door(
+            dir.path(),
+            "https://hq.example",
+            &[source],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "non-connecting local replica must settle immediately"
+        );
+        assert!(
+            !dir.path().join("mine.files").exists(),
+            "domains without files_head grant must not create .files state"
+        );
     }
 }

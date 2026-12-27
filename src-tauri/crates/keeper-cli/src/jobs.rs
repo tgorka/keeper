@@ -27,13 +27,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
 use keeper_accounts_api::discovery::Discovery;
 use keeper_jobs::module::JobsBinding;
 use keeper_jobs::{held, Jobs};
-use keeper_ports::{Link, LinkState, Replica, ReplicaError, ReplicaSpec, Source, StoreSlot};
+use keeper_ports::{Link, Replica, ReplicaError, ReplicaSpec, Source, StoreSlot};
 use keeper_replica::transfer::discovery_body;
 use keeper_replica::SyncularReplica;
 use keeper_runtime_api::{ErrorCode, OpError};
@@ -186,7 +186,12 @@ fn open(device: &Device<'_>, domain: &str) -> Result<(Jobs, Source), Value> {
             token: device.token.to_owned(),
             store: StoreSlot::default(),
         }),
-        units: Jobs::units(domain, now_ms()),
+        units: crate::shut::units_for_door(
+            Jobs::units(domain, now_ms()),
+            domain,
+            device.actor,
+            device.client,
+        ),
         watch_presence: None,
     })
     .map_err(|e| failure("replica", &e.to_string()))?;
@@ -199,29 +204,6 @@ fn open(device: &Device<'_>, domain: &str) -> Result<(Jobs, Source), Value> {
     };
     let state = device.state.join(format!("{domain}.jobs"));
     Ok((Jobs::new(source.clone(), &state), source))
-}
-
-/// Wait, at most `limit`, for the server's first answer to `replica`.
-fn settle(replica: &dyn Replica, limit: Duration) {
-    let since = replica.state().rows;
-    replica.sync_now();
-    let start = Instant::now();
-    loop {
-        let state = replica.state();
-        match state.link {
-            LinkState::Refused | LinkState::Closed | LinkState::Offline | LinkState::Local => {
-                return;
-            }
-            LinkState::Connected if state.rows != since => return,
-            LinkState::Connected | LinkState::Connecting => {}
-        }
-        let elapsed = start.elapsed();
-        if elapsed >= limit {
-            return;
-        }
-        let remaining = limit.saturating_sub(elapsed);
-        std::thread::sleep(Duration::from_millis(100).min(remaining));
-    }
 }
 
 /// The jobs module of every domain the person serves over `sources` (the
@@ -339,9 +321,10 @@ async fn run(
             Err(err) => return err,
         }
     }
-    for replica in &opened.0 {
-        settle(replica.as_ref(), opening.wait);
-    }
+    let began = std::time::Instant::now();
+    let deadline = deadline_ms.map(Duration::from_millis);
+    let settle_budget = deadline.map_or(opening.wait, |d| opening.wait.min(d));
+    crate::shut::settle_for_door(&local.state, url, &sources, settle_budget).await;
 
     let mut input: Map<String, Value> = parsed.input;
     if let (Some(pointer), Some(domain)) = (&verb.domain, asked) {
@@ -352,6 +335,11 @@ async fn run(
     }
     let config = crate::graph::serve_config(&local.state);
     let door = crate::shut::door_over(&local.state, url, &sources, Some(&token));
+    let warm_budget = deadline
+        .map_or(opening.wait, |d| opening.wait.min(d))
+        .saturating_sub(began.elapsed())
+        .min(Duration::from_secs(2));
+    crate::shut::warm_for_door(&door, url, &sources, warm_budget).await;
     let built = crate::compose::build_searching(
         config,
         Some(url),
@@ -371,16 +359,15 @@ async fn run(
         sources,
     });
     let call = shut.call(&dispatcher, &verb.id, Value::Object(input));
-    let reply = match deadline_ms {
-        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)
-            .await
-            .unwrap_or_else(|_| {
-                Err(OpError::new(
-                    ErrorCode::DeadlineExceeded,
-                    "deadline_exceeded",
-                    "the deadline passed",
-                ))
-            }),
+    let left = deadline.map(|d| d.saturating_sub(began.elapsed()));
+    let reply = match left {
+        Some(left) => tokio::time::timeout(left, call).await.unwrap_or_else(|_| {
+            Err(OpError::new(
+                ErrorCode::DeadlineExceeded,
+                "deadline_exceeded",
+                "the deadline passed",
+            ))
+        }),
         None => call.await,
     };
     drop(dispatcher);
