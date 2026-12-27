@@ -14,6 +14,7 @@ import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
 import { goToView } from "@/lib/go-to-view";
 import { openCompanionConversations } from "@/lib/places/requested-place";
+import { riverFlagsOwnNumberChords } from "@/lib/room/river-state";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 
 export function useViewShortcuts(): void {
@@ -28,6 +29,11 @@ export function useViewShortcuts(): void {
         return;
       }
       if (event.key !== "1" && event.key !== "2" && event.key !== "7") {
+        return;
+      }
+      // On Linux with the River active, Alt+1..5 belong to the River's flags everywhere
+      // (AR/AD-9, E01-REQ-07). Alt+7 (Companion) still belongs here.
+      if ((event.key === "1" || event.key === "2") && riverFlagsOwnNumberChords()) {
         return;
       }
       // Don't hijack the chord while the user is typing in a field — swallowing it

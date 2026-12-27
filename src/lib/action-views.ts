@@ -8,15 +8,24 @@
  * is listed: `actions.test.ts` fails on one that is not.
  */
 import type { PaletteResultsVm } from "@/lib/ipc/client";
-import type { PrimaryView } from "@/lib/stores/primary-view";
+import { type PrimaryView, RIVER_VIEW } from "@/lib/stores/primary-view";
 
 export const ACTION_VIEW: Record<string, PrimaryView | null> = {
+  "open-river": RIVER_VIEW,
+  "open-home": "home",
   "open-inbox": "inbox",
   "open-archive": "archive",
+  "open-agents": "agents",
   "open-approval": "approval",
   "open-bridges": "bridges",
   "open-recording": "recording",
   "open-recordings": "recordings",
+  "open-sync": "sync",
+  "open-files": "files",
+  "open-notes": "notes",
+  "open-keeperbook": "keeperbook",
+  "open-graph": "graph",
+  "open-settings": "settings",
   "recording-start": "recording",
   // Not offered with the rest, but always run: see `dispatchPaletteAction`.
   "recording-stop": "recording",

@@ -50,22 +50,21 @@ export function useNotesOpenNote(): void {
     let cancelled = false;
     try {
       void listenNotesOpenNote((ref) => {
-        if (!goToView("notes")) {
-          return;
-        }
-        if (notesVaultsStore.getState().activeVaultId !== ref.vaultId) {
-          // Tells Rust first and mirrors the answer, so the webview never holds
-          // an active vault the shell disagrees with. A rejection leaves the
-          // previous vault active and the selection below simply does not
-          // render — the note is still on disk and still in the list, but the
-          // person asked to see it, so they hear why they don't.
-          void setActiveVault(ref.vaultId).catch(
-            sayFailure("notes.openNote", "keeper couldn't open the note."),
-          );
-        }
-        panelsStore
-          .getState()
-          .setActiveTarget({ kind: "note", vaultId: ref.vaultId, noteId: ref.id });
+        goToView("notes", () => {
+          if (notesVaultsStore.getState().activeVaultId !== ref.vaultId) {
+            // Tells Rust first and mirrors the answer, so the webview never holds
+            // an active vault the shell disagrees with. A rejection leaves the
+            // previous vault active and the selection below simply does not
+            // render — the note is still on disk and still in the list, but the
+            // person asked to see it, so they hear why they don't.
+            void setActiveVault(ref.vaultId).catch(
+              sayFailure("notes.openNote", "keeper couldn't open the note."),
+            );
+          }
+          panelsStore
+            .getState()
+            .setActiveTarget({ kind: "note", vaultId: ref.vaultId, noteId: ref.id });
+        });
       })
         .then((fn) => {
           if (cancelled) {

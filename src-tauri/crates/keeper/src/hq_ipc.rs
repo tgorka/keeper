@@ -678,7 +678,7 @@ pub(crate) async fn wait_service() -> Option<Arc<Hq>> {
 
 /// [`home_subscribe`]'s stream, until `send` answers `false`: from the moment
 /// the service is there, for before it nothing is known.
-async fn follow_home(send: impl FnMut(&HomeVm) -> bool) {
+pub(crate) async fn follow_home(send: impl FnMut(&HomeVm) -> bool) {
     let Some(hq) = wait_service().await else {
         return;
     };

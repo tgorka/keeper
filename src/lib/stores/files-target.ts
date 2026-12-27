@@ -58,11 +58,11 @@ primaryViewStore.subscribe((state) => {
 
 /**
  * Show `target` in the Files view: switch to it and ask the drive's browser to go there. Where
- * Files is hidden that is said, and no target is left waiting.
+ * Files is hidden that is said, and no target is left waiting; where a standing room vetoes
+ * leaving through `holdViewDoor`, no stale target is parked.
  */
 export function showEntryInFiles(target: Omit<FilesTarget, "seq">): void {
-  if (!goToView("files")) return;
-  filesTargetStore.getState().show(target);
+  goToView("files", () => filesTargetStore.getState().show(target));
 }
 
 /** The target naming this drive, while one waits. */
