@@ -6,6 +6,7 @@
 import { type ComponentType, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { underDialog } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
+import { typesElsewhere } from "@/lib/typing";
 import type { FolderTextsStoneProps, JourneyShell } from "./shell-port";
 
 const FOLDER_TEXTS_CACHE = new WeakMap<
@@ -15,10 +16,9 @@ const FOLDER_TEXTS_CACHE = new WeakMap<
 
 export function FolderTextsPanel({
   load,
-  at,
-  onClose,
-  onChanged,
+  ...props
 }: FolderTextsStoneProps & { load: NonNullable<JourneyShell["folderTexts"]> }) {
+  const { onClose } = props;
   const [loaded, setLoaded] = useState<{
     loader: NonNullable<JourneyShell["folderTexts"]>;
     Component: ComponentType<FolderTextsStoneProps>;
@@ -36,7 +36,9 @@ export function FolderTextsPanel({
   useEffect(() => {
     if (ready) return;
     void failed;
-    const id = requestAnimationFrame(() => backRef.current?.focus());
+    const id = requestAnimationFrame(() => {
+      if (!typesElsewhere(null)) backRef.current?.focus();
+    });
     return () => cancelAnimationFrame(id);
   }, [ready, failed]);
 
@@ -70,7 +72,7 @@ export function FolderTextsPanel({
 
   if (ready) {
     const Panel = loaded.Component;
-    return <Panel at={at} onClose={onClose} onChanged={onChanged} />;
+    return <Panel {...props} />;
   }
   // As on the review itself: what is pressed here is not for the map, or an arrow would leave the folder.
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {

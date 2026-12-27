@@ -627,6 +627,30 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     expect(within(river()).queryByRole("button", { name: says })).toBeNull();
   });
 
+  it.each([
+    ["draws the waiting texts itself", { folderTexts: vi.fn() }, 0],
+    ["has no panel for them", {}, 1],
+  ])("tells of a folder's texts once: the map %s", async (_, shell, lines) => {
+    rig();
+    const says = "20 texts wait for you";
+    const other = "Two things tell of it";
+    const places = placesFixture(0).map((place) =>
+      place.id === "notifications"
+        ? {
+            ...place,
+            ties: [
+              { link: NOTES, verb: "Tells of", kind: "texts" as const, says, run: vi.fn() },
+              { link: NOTES, verb: "Tells of", says: other, run: vi.fn() },
+            ],
+          }
+        : place,
+    );
+    await opened({ places, doc: NO_PINS, shell });
+    await enter("Notes");
+    expect(within(river()).getByRole("button", { name: other })).toBeInTheDocument();
+    expect(within(river()).queryAllByRole("button", { name: says })).toHaveLength(lines);
+  });
+
   it("goes to the window that shows a stone or a row, from its menu (E06-REQ-19)", async () => {
     rig();
     const run = vi.fn();

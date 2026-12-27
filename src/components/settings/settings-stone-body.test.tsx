@@ -587,6 +587,33 @@ describe("SettingsStoneBody section scroll & focus (all-in-river E02-REQ-05)", (
     }
   });
 
+  it("lands nowhere once the person writes or presses a key anywhere else", async () => {
+    const search = document.createElement("input");
+    document.body.append(search);
+    const frame = () => new Promise((r) => requestAnimationFrame(() => r(null)));
+    try {
+      // They were writing before the section came.
+      search.focus();
+      settingsStoneStore.getState().openSection("account", "device-name");
+      const first = render(<SettingsStoneBody bodyKey="account" />);
+      await waitFor(() => expect(settingsStoneStore.getState().focusSection).toBeNull());
+      expect(search).toHaveFocus();
+      first.unmount();
+
+      // Or they press a key outside it while it is on its way; one held down since is no such key.
+      search.blur();
+      settingsStoneStore.getState().openSection("account", "device-name", "never-mounts");
+      render(<SettingsStoneBody bodyKey="account" />);
+      await act(frame);
+      fireEvent.keyDown(document.body, { key: "Enter", repeat: true });
+      expect(settingsStoneStore.getState().focusSection).toBe("device-name");
+      fireEvent.keyDown(document.body, { key: "k" });
+      expect(settingsStoneStore.getState().focusSection).toBeNull();
+    } finally {
+      search.remove();
+    }
+  });
+
   it("cancels pending focus on user pointer or keyboard interaction and clears after the 3 s bound on a missing or disabled target", async () => {
     // 1. User pointerdown cancels pending focus immediately.
     settingsStoneStore.getState().openSection("account", "device-name", "never-mounts");

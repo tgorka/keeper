@@ -312,6 +312,22 @@ describe("openProposedTexts (E02-REQ-06)", () => {
     unmount();
   });
 
+  it("never decides for another server's drive of the same name: Settings has them", async () => {
+    const goNode = vi.fn(async () => ({
+      server: "https://other.example",
+      domain: "alpha",
+      node: "m-study",
+      title: "study",
+    }));
+    const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+    openProposedTexts({ folder: "m-study", domain: "alpha", server: "https://hq.example" });
+    await act(async () => {});
+    expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(askedTextsStore.getState().folder).toBe("m-study");
+    unmount();
+  });
+
   it("leaves zero stale openFolder when holdViewDoor or file.leave refuses", async () => {
     // 1. holdViewDoor refuses:
     const release = holdViewDoor(() => {});

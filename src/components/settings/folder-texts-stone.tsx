@@ -14,29 +14,20 @@ import { ChevronLeft } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef } from "react";
 import { FolderTexts, TEXTS_NOTE, type TextsFolder } from "@/components/settings/proposed-texts";
 import { underDialog } from "@/lib/chord";
+import { isTypingField, typesElsewhere } from "@/lib/typing";
 
 export interface FolderTextsStoneProps {
   /** Exact `(server, domain, folder, title)` of the folder stone being reviewed. */
   at: TextsFolder;
+  /** The map holds several drives: the panel says whose texts these are. */
+  several: boolean;
   /** Return to the folder stone's file list. */
   onClose(): void;
   /** Refresh the folder stone's graph frame immediately after Approve, Refuse, or Undo. */
   onChanged(): void;
 }
 
-const NON_TYPING_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset"]);
-
-function isTypingField(target: EventTarget | null): target is HTMLElement {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  if (target.matches("textarea, select")) return true;
-  if (target instanceof HTMLInputElement) {
-    return !NON_TYPING_INPUT_TYPES.has(target.type.toLowerCase());
-  }
-  return false;
-}
-
-export function FolderTextsStone({ at, onClose, onChanged }: FolderTextsStoneProps) {
+export function FolderTextsStone({ at, several, onClose, onChanged }: FolderTextsStoneProps) {
   const headingId = useId();
   const rootRef = useRef<HTMLElement | null>(null);
   const backRef = useRef<HTMLButtonElement | null>(null);
@@ -46,7 +37,7 @@ export function FolderTextsStone({ at, onClose, onChanged }: FolderTextsStonePro
     const raf = requestAnimationFrame(() => {
       const root = rootRef.current;
       if (root === null) return;
-      if (root.contains(document.activeElement)) return;
+      if (root.contains(document.activeElement) || typesElsewhere(root)) return;
       backRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
@@ -108,6 +99,7 @@ export function FolderTextsStone({ at, onClose, onChanged }: FolderTextsStonePro
         </button>
         <h4 id={headingId} className="folder-texts-title">
           Proposed texts
+          {several && <span className="font-normal text-muted-foreground"> in {at.domain}</span>}
         </h4>
       </div>
       <div className="folder-texts-scroll">
