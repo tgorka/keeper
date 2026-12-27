@@ -56,6 +56,12 @@ pub(crate) struct Arriving {
     pub drive: String,
     /// The recording's identity.
     pub id: String,
+    /// Verified principal that authorized this job when it was queued, so a
+    /// different account reusing the same install `settings-device-id` cannot
+    /// pass worker checkpoints (Round 10, P1 #4).
+    pub principal: crate::account_move::PreviewPrincipal,
+    /// `account_ipc::account_generation()` captured when this job was queued.
+    pub account_gen: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -63,6 +69,9 @@ pub(crate) struct Arriving {
 // ---------------------------------------------------------------------------
 
 static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
+/// Set when a locked-store completion clears an in-memory running mark without
+/// touching disk; flushed on the next unlocked `with_ledger` call (Round 10, P1 #4).
+static LEDGER_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// The ledger on disk. One that cannot be read is begun anew: at worst a recording is
 /// tried twice more, and a text that was left behind stays.
@@ -78,13 +87,30 @@ fn stored(dir: &Path) -> Ledger {
     })
 }
 
-/// Uses the ledger, and keeps what changed in it.
+/// Uses the ledger, and keeps what changed in it (deferring disk persistence
+/// whenever the protected store is locked so locked cancellation never writes
+/// `transcription-arrivals.json`, Round 10 P1 #4).
 fn with_ledger<T>(dir: &Path, with: impl FnOnce(&mut Ledger) -> T) -> T {
     let mut held = lock(&LEDGER);
+    if !crate::ipc::state::may_work_now(dir) {
+        if let Some(ledger) = held.as_mut() {
+            let before = ledger.clone();
+            let answer = with(ledger);
+            if *ledger != before {
+                LEDGER_DIRTY.store(true, Ordering::SeqCst);
+            }
+            return answer;
+        }
+        // Never cache an unhydrated default ledger while locked; once unlocked,
+        // the next call loads the real on-disk ledger from `stored(dir)`.
+        let mut transient = Ledger::default();
+        return with(&mut transient);
+    }
     let ledger = held.get_or_insert_with(|| stored(dir));
     let before = ledger.clone();
     let answer = with(ledger);
-    if *ledger != before {
+    let changed = *ledger != before;
+    if changed || LEDGER_DIRTY.swap(false, Ordering::SeqCst) {
         let kept = ledger
             .text()
             .map_err(|error| error.to_string())
@@ -93,6 +119,7 @@ fn with_ledger<T>(dir: &Path, with: impl FnOnce(&mut Ledger) -> T) -> T {
                     .map_err(|error| error.to_string())
             });
         if let Err(error) = kept {
+            LEDGER_DIRTY.store(true, Ordering::SeqCst);
             tracing::warn!(%error, "transcription: what was tried by itself was not kept");
         }
     }
@@ -479,6 +506,20 @@ fn is_authorized_for_job_at(
     if !crate::ipc::state::may_work_now(data_dir) {
         return false;
     }
+    // Verify BOTH the original account generation AND the exact verified
+    // principal captured at enqueue time so a different account reusing this
+    // installation's `settings-device-id` cannot pass checkpoints (Round 10, P1 #4).
+    if crate::account_ipc::account_generation() != of.account_gen {
+        return false;
+    }
+    let Ok(current_principal) =
+        crate::account_ipc::current_preview_principal_at(platform, account_toml)
+    else {
+        return false;
+    };
+    if current_principal != of.principal {
+        return false;
+    }
     this_device_at(platform, data_dir, account_toml).as_deref() == Some(of.device.as_str())
 }
 
@@ -526,9 +567,18 @@ fn round(app: &AppHandle) -> Result<(), String> {
     if !crate::ipc::state::may_work_now(&dir) {
         return Ok(());
     }
+    let account_gen = crate::account_ipc::account_generation();
+    let Ok(principal) =
+        crate::account_ipc::current_preview_principal_readonly(state.platform.as_ref(), &dir)
+    else {
+        return Ok(());
+    };
     let Some(device) = this_device(state.platform.as_ref(), &dir) else {
         return Ok(());
     };
+    if crate::account_ipc::account_generation() != account_gen {
+        return Ok(());
+    }
     // Nothing touches a recordings folder while something is written into one.
     if crate::ipc::is_recording(&state) {
         return Ok(());
@@ -613,12 +663,17 @@ fn round(app: &AppHandle) -> Result<(), String> {
         if !jobs::audio_is_here(&folder) {
             continue;
         }
-        with_ledger(&dir, |ledger| ledger.begin(drive, recording, now_ms()));
         let arriving = Arriving {
             device: device.clone(),
             drive: drive.to_owned(),
             id: recording.id.clone(),
+            principal: principal.clone(),
+            account_gen,
         };
+        if !is_authorized_for_job(state.platform.as_ref(), &dir, &arriving) {
+            return Ok(());
+        }
+        with_ledger(&dir, |ledger| ledger.begin(drive, recording, now_ms()));
         match jobs::enqueue_arrival(std::sync::Arc::clone(&state.platform), folder, &arriving) {
             Ok(job) => tracing::info!(%job, "transcription: a recording that arrived is queued"),
             Err(error) => {
@@ -633,8 +688,17 @@ fn round(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// A job this module started ended so.
+/// A job this module started ended so. Defers ledger disk persistence while
+/// the protected store is locked (Round 10, P1 #4).
 pub(crate) fn ended(dir: &Path, of: &Arriving, ended: Ended) {
+    if !crate::ipc::state::may_work_now(dir) {
+        let mut held = lock(&LEDGER);
+        if let Some(ledger) = held.as_mut() {
+            ledger.end(&of.drive, &of.id, ended);
+            LEDGER_DIRTY.store(true, Ordering::SeqCst);
+        }
+        return;
+    }
     if ended == Ended::Done {
         // The next one waits no longer than it takes this job to leave the queue.
         come_back(Duration::from_secs(2));
@@ -1135,6 +1199,11 @@ mod tests {
             device: "01JLEGACYALICEDEV000000000".to_owned(),
             drive: "files-a".to_owned(),
             id: "outside.omi.one".to_owned(),
+            principal: PreviewPrincipal::SignedIn(crate::account_ipc::preview_subject_hash(
+                "https://id.example",
+                "alice",
+            )),
+            account_gen: crate::account_ipc::account_generation(),
         };
         assert!(
             !is_still_ours_at(
@@ -1156,5 +1225,150 @@ mod tests {
             ),
             "is_still_ours must fail closed on malformed account.toml"
         );
+
+        // Round 10 (P1 #4):
+        // (a) Even when a second person reuses the SAME installation device ID,
+        //     a mismatched `Arriving.principal` OR stale `Arriving.account_gen`
+        //     MUST fail `is_authorized_for_job_at`.
+        let dir_p = tempfile::tempdir().expect("tempdir principal");
+        let toml_p = dir_p.path().join("account.toml");
+        std::fs::write(
+            &toml_p,
+            "version = 1\nid = \"acme\"\nname = \"Acme\"\n\n[auth]\nissuer = \"https://id.example\"\nclient_id = \"keeper\"\n\n[config]\nurl = \"https://git.example/acme/config.git\"\nbranch = \"main\"\n",
+        )
+        .expect("write valid descriptor");
+        let parsed = keeper_core::org_account::descriptor::load_readonly_nofollow(&toml_p)
+            .expect("parse")
+            .expect("some");
+        let session_b = keeper_core::org_account::session::StoredSession::new(
+            &parsed,
+            keeper_core::org_account::session::SessionDraft {
+                iss: "https://id.example".to_owned(),
+                sub: "bob".to_owned(),
+                login: "bob".to_owned(),
+                display_name: "Bob".to_owned(),
+                email: None,
+                roles: Vec::new(),
+                access_token: "tok".to_owned(),
+                refresh_token: None,
+                access_expires_ms: Some(i64::MAX),
+                id_token: String::new(),
+                sign_in: Some("s2".to_owned()),
+            },
+        );
+        struct SessionPlatform {
+            dir: PathBuf,
+            key: String,
+            val: String,
+        }
+        impl Platform for SessionPlatform {
+            fn data_dir(&self) -> Result<PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn keychain_set(&self, _: &str, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn keychain_get(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok((key == self.key).then(|| self.val.clone()))
+            }
+            fn keychain_delete(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(&self, _: &str) -> Result<PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+        let shared_device_id = "01JSHAREDINSTALLID00000000";
+        keeper_core::registry::set_setting(
+            dir_p.path(),
+            "account.acme.device_id",
+            shared_device_id,
+        )
+        .expect("seed shared install device id");
+        let subject_b_hash = crate::account_ipc::preview_subject_hash("https://id.example", "bob");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::account_ipc::persist_embedded_preview_opt_in_for_test(
+            dir_p.path(),
+            true,
+            None,
+            Some(&subject_b_hash),
+        )
+        .expect("opt in Bob");
+        let plat_b = SessionPlatform {
+            dir: dir_p.path().to_path_buf(),
+            key: keeper_core::org_account::session::session_key("acme"),
+            val: serde_json::to_string(&session_b).expect("json"),
+        };
+        let cur_gen = crate::account_ipc::account_generation();
+        // Positive control: Bob's own job passes.
+        let bob_job = Arriving {
+            device: shared_device_id.to_owned(),
+            drive: "files-a".to_owned(),
+            id: "outside.omi.one".to_owned(),
+            principal: PreviewPrincipal::SignedIn(subject_b_hash.clone()),
+            account_gen: cur_gen,
+        };
+        assert!(
+            is_authorized_for_job_at(&plat_b, dir_p.path(), &toml_p, &bob_job),
+            "positive control: Bob's own job must be authorized"
+        );
+        // Alice's queued job with the SAME device ID fails because `principal` differs!
+        let alice_job_same_dev = Arriving {
+            device: shared_device_id.to_owned(),
+            drive: "files-a".to_owned(),
+            id: "outside.omi.one".to_owned(),
+            principal: PreviewPrincipal::SignedIn(crate::account_ipc::preview_subject_hash(
+                "https://id.example",
+                "alice",
+            )),
+            account_gen: cur_gen,
+        };
+        assert!(
+            !is_authorized_for_job_at(&plat_b, dir_p.path(), &toml_p, &alice_job_same_dev),
+            "Alice's queued job reusing the same installation device ID MUST fail under Bob"
+        );
+        // Stale account_gen fails even for Bob's principal!
+        let stale_gen_job = Arriving {
+            account_gen: cur_gen.wrapping_sub(1),
+            ..bob_job.clone()
+        };
+        assert!(
+            !is_authorized_for_job_at(&plat_b, dir_p.path(), &toml_p, &stale_gen_job),
+            "stale account_gen MUST fail worker checkpoint"
+        );
+
+        // (b) Locked cancellation (`ended()` while `may_work_now == false`)
+        //     MUST defer ledger persistence and write ZERO bytes to disk.
+        let dir_locked = tempfile::tempdir().expect("tempdir locked");
+        let ledger_path = dir_locked.path().join(LEDGER_FILE);
+        assert!(!ledger_path.exists());
+        {
+            let _shut = crate::ipc::state::test_shut::shut(dir_locked.path());
+            ended(dir_locked.path(), &bob_job, Ended::GaveWay);
+            assert!(
+                !ledger_path.exists(),
+                "locked arrival cancellation MUST NOT write transcription-arrivals.json to disk"
+            );
+        }
     }
 }

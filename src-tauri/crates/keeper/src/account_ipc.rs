@@ -1734,10 +1734,12 @@ async fn converge(
     let moved = crate::account_move::has_moved(&data_dir, &d.id);
     if moved {
         let records = {
-            let (data_dir, id) = (data_dir.clone(), d.id.clone());
-            on_blocking_pool(move || crate::account_move::offer_records(&data_dir, &id))
-                .await
-                .unwrap_or_default()
+            let (platform, data_dir, id) = (Arc::clone(&platform), data_dir.clone(), d.id.clone());
+            on_blocking_pool(move || {
+                crate::account_move::offer_records(platform.as_ref(), &data_dir, &id)
+            })
+            .await
+            .unwrap_or_default()
         };
         let mine = {
             let (platform, data_dir, id) = (Arc::clone(&platform), data_dir.clone(), d.id.clone());
@@ -4938,9 +4940,15 @@ pub async fn account_settings_preview(
             .into_iter()
             .map(|(k, source)| (k, source.tier.label().to_owned()))
             .collect();
-        let files_drives = hq
-            .as_ref()
-            .and_then(|service| open_replica_files_references(service));
+        // When effective consent is false, leave replica-backed drive
+        // references unknown so local vault IDs never resolve through another
+        // pairing's open `files_head` rows (Round 10, P0 #2).
+        let files_drives = if effective_opted_in {
+            hq.as_ref()
+                .and_then(|service| open_replica_files_references(service))
+        } else {
+            None
+        };
         let trusted_origins = account_descriptor
             .as_ref()
             .map(AccountDescriptor::trusted_origins)

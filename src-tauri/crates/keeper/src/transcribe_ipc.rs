@@ -2740,6 +2740,10 @@ mod tests {
             device: "01JUNAUTHORIZEDDEV00000000".to_owned(),
             drive: "files-a".to_owned(),
             id: "outside.omi.one".to_owned(),
+            principal: crate::account_move::PreviewPrincipal::SignedIn(
+                crate::account_ipc::preview_subject_hash("https://id.example", "alice"),
+            ),
+            account_gen: crate::account_ipc::account_generation(),
         });
         assert!(matches!(
             re_embed_bank(
@@ -2934,6 +2938,10 @@ mod tests {
             device: "desk".to_owned(),
             drive: "files-a".to_owned(),
             id: "outside.omi.one".to_owned(),
+            principal: crate::account_move::PreviewPrincipal::SignedIn(
+                crate::account_ipc::preview_subject_hash("https://id.example", "alice"),
+            ),
+            account_gen: crate::account_ipc::account_generation(),
         });
         assert!(matches!(transcribe(&job), Err(Stop::GaveWay)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2991,6 +2999,10 @@ mod tests {
             device: "01JUNAUTHORIZEDDEV00000000".to_owned(),
             drive: "files-a".to_owned(),
             id: "outside.omi.one".to_owned(),
+            principal: crate::account_move::PreviewPrincipal::SignedIn(
+                crate::account_ipc::preview_subject_hash("https://id.example", "alice"),
+            ),
+            account_gen: crate::account_ipc::account_generation(),
         });
         assert!(
             matches!(job.check(), Err(Stop::GaveWay)),

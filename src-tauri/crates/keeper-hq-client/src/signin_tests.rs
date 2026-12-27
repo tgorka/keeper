@@ -1889,3 +1889,87 @@ async fn enrollment_excludes_symlinked_listed_domain_from_authorization() {
     );
     hq.shutdown().await;
 }
+
+/// Round 10 (P1 #3): scheduled renewal and in-flight attestation MUST respect
+/// protected-store admission (`may_work_now`):
+/// 1. When locked before a due renewal, `schedule_attest` returns
+///    `Attest::Later` on its non-zero backoff schedule with zero `/auth/config`,
+///    token mint, `/clients/self/attest`, or keychain writes.
+/// 2. When the store locks mid-flight during `/clients/self/attest`,
+///    `keep_attested` refuses persistence (`Attest::Later`) with zero keychain
+///    writes.
+#[tokio::test]
+async fn locked_protected_store_blocks_scheduled_and_in_flight_attestation() {
+    let day = 24 * 60 * 60 * 1000;
+    let due = Bound {
+        attested_at_ms: sessions::now_ms() - 13 * day / 2,
+        window_ms: 7 * day,
+    };
+
+    // Part 1: Already locked when due -> 0 auth_config, 0 token mints, 0 attest
+    // calls, 0 keychain writes.
+    let world = World::new(true);
+    world.holds("device-token-locked", "ana.1", Some(due), false);
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(false));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        world.asked("/auth/config").is_empty(),
+        "locked scheduled renewal must not fetch /auth/config"
+    );
+    assert!(
+        world.asked("/clients/self/attest").is_empty(),
+        "locked scheduled renewal must not send /clients/self/attest"
+    );
+    assert_eq!(
+        world.sign_in.minted.load(Ordering::SeqCst),
+        0,
+        "locked scheduled renewal must not mint OIDC tokens"
+    );
+    assert_eq!(
+        world.kept().and_then(|k| k.bound).map(|b| b.attested_at_ms),
+        Some(due.attested_at_ms),
+        "locked scheduled renewal must not overwrite pairing in keychain"
+    );
+    hq.shutdown().await;
+
+    // Part 2: Unlocks to start an attestation, then locks mid-flight while
+    // `/clients/self/attest` is held on the server -> `keep_attested` MUST
+    // refuse keychain persistence and return `Attest::Later`.
+    let world = World::new(true);
+    world.holds("device-token-midflight", "ana.1", Some(due), false);
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    lock(&world.state)
+        .holds
+        .insert("after /clients/self/attest".to_owned(), release_rx);
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while world.asked("/clients/self/attest").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scheduled due attestation did not reach /clients/self/attest"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Lock BEFORE the server reply returns to `keep_attested`, then release!
+    unlocked.store(false, Ordering::SeqCst);
+    drop(release_tx);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        world.kept().and_then(|k| k.bound).map(|b| b.attested_at_ms),
+        Some(due.attested_at_ms),
+        "mid-flight lock before keep_attested MUST NOT persist updated pairing to keychain"
+    );
+    hq.shutdown().await;
+}

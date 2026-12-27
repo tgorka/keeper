@@ -1781,6 +1781,10 @@ pub(crate) fn decode_header(headers: &tauri::http::HeaderMap, name: &str) -> Opt
 /// `true`; locked protected devices fail closed (`false`).
 #[must_use]
 pub(crate) fn may_work_now(data_dir: &Path) -> bool {
+    #[cfg(test)]
+    if test_shut::is_shut(data_dir) {
+        return false;
+    }
     !keeper_keyed::is_dir_shut(data_dir)
 }
 
@@ -1805,5 +1809,46 @@ pub(crate) fn now_ms() -> i64 {
             tracing::warn!("system clock is before the Unix epoch; clamping timestamp to 0");
             0
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_shut {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static SHUT_DIRS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(crate) struct Guard(PathBuf);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = map.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shut(dir: &Path) -> Guard {
+        let k = key(dir);
+        let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        *map.entry(k.clone()).or_insert(0) += 1;
+        Guard(k)
+    }
+
+    pub(crate) fn is_shut(dir: &Path) -> bool {
+        let k = key(dir);
+        let map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        map.keys().any(|root| k.starts_with(root))
     }
 }

@@ -1736,6 +1736,22 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         row.insert("updated_by_client".into(), Value::String("dev1".into()));
         row.insert("updated_at_ms".into(), json!(102));
         hub.put(VALUES, row);
+        // Also seed `files_head` on Person A's personal domain so we can prove
+        // local-only disqualified preview NEVER enriches local vault IDs using
+        // Person A's replica drive catalog (Round 10, P0 #2).
+        let mut fhead = serde_json::Map::new();
+        fhead.insert("id".into(), Value::String(DOMAIN.into()));
+        fhead.insert("domain".into(), Value::String(DOMAIN.into()));
+        fhead.insert("seq".into(), Value::String("1".into()));
+        fhead.insert("event_id".into(), Value::String("e1".into()));
+        fhead.insert("digest".into(), Value::String("d1".into()));
+        fhead.insert(
+            "drives".into(),
+            Value::String("[{\"name\":\"workdrive\",\"root_id\":\"root1\"}]".into()),
+        );
+        fhead.insert("author_actor".into(), Value::String(ACTOR.into()));
+        fhead.insert("author_client".into(), Value::String("dev1".into()));
+        hub.put("files_head", fhead);
     }
     for rep in opened
         .lock()
@@ -1744,11 +1760,20 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
     {
         rep.sync_now();
     }
+    let workdrive_ref = keeper_files_api::roles::FilesRef::new(TEST_SERVER, DOMAIN, "workdrive");
+    let workdrive_id = workdrive_ref.drive_id();
+    let mut ask_a = crate::window::settings_preview::AccountSettingsPreviewAsk::default();
+    ask_a
+        .local
+        .keeper_settings
+        .insert("notes.active_vault".to_owned(), workdrive_id.clone());
+    ask_a.local.catalog = Some(crate::window::settings_preview::LiveCatalogInputs::default());
+    ask_a.redaction = keeper_settings::policy::RedactionMode::OwnerScreen;
     let preview_a = crate::window::settings_preview::preview_live(
         &hq,
         &store,
         dir.path(),
-        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        ask_a,
         Some(&reader),
     )
     .expect("preview_live under Person A");
@@ -1765,6 +1790,18 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
             .any(|e| e.key == "ui.start_view" && e.value_on_account == "chat"),
         "Person A preview should include Person A's synced remote row, got {:?}",
         preview_a.report.entries
+    );
+    let vault_a = preview_a
+        .report
+        .entries
+        .iter()
+        .find(|e| e.key == "notes.active_vault")
+        .expect("positive control: notes.active_vault entry present under Person A");
+    assert!(
+        vault_a.value_here.contains("workdrive")
+            && vault_a.value_here.contains(TEST_SERVER)
+            && vault_a.value_here.contains(DOMAIN),
+        "positive control: opted-in Person A OwnerScreen preview resolves workdrive from files_head, got: {vault_a:?}"
     );
 
     // Simulate a hard crash after Person B's session replaced Person A's in
@@ -1794,6 +1831,12 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
     );
     let mut ask_b = crate::window::settings_preview::AccountSettingsPreviewAsk::default();
     ask_b.local.device_id = Some("01JSTALEWINDOWID0000000000".to_owned());
+    ask_b
+        .local
+        .keeper_settings
+        .insert("notes.active_vault".to_owned(), workdrive_id);
+    ask_b.local.catalog = Some(crate::window::settings_preview::LiveCatalogInputs::default());
+    ask_b.redaction = keeper_settings::policy::RedactionMode::OwnerScreen;
     let preview = crate::window::settings_preview::preview_live(
         &hq,
         &store,
@@ -1832,9 +1875,27 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         "disqualified preview must expose ZERO remote account records: {:?}",
         preview.report.entries
     );
+    let vault_b = preview
+        .report
+        .entries
+        .iter()
+        .find(|e| e.key == "notes.active_vault")
+        .expect("notes.active_vault entry present in disqualified local preview");
     assert!(
-        !preview.table.contains("ui.start_view") && !preview.table.contains("chat"),
-        "disqualified preview table must not mention Person A's synced records"
+        !vault_b.value_here.contains("workdrive")
+            && !vault_b.value_here.contains(TEST_SERVER)
+            && !vault_b.value_here.contains(DOMAIN)
+            && !vault_b.value_here.contains("files:"),
+        "disqualified OwnerScreen preview must not resolve local vault ID via Person A's files_head, got: {vault_b:?}"
+    );
+    assert!(
+        !preview.table.contains("ui.start_view")
+            && !preview.table.contains("chat")
+            && !preview.table.contains("workdrive")
+            && !preview.table.contains(DOMAIN)
+            && !preview.table.contains("files:"),
+        "disqualified OwnerScreen preview must not leak Person A's synced records, domain, or drive names: {}",
+        preview.table
     );
     assert!(
         preview.report.other_device_records_skipped.is_empty(),

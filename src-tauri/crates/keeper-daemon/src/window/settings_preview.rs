@@ -711,7 +711,12 @@ pub fn preview_live(
 
     if let Some(catalog_inputs) = ask.local.catalog {
         let mut catalog = catalog_inputs.to_catalog();
-        if catalog.files_drives.is_none() {
+        if !opted_in {
+            // When effective consent is false, leave replica-backed drive
+            // references unknown so local vault IDs never resolve through
+            // another pairing's open `files_head` rows (Round 10, P0 #2).
+            catalog.files_drives = None;
+        } else if catalog.files_drives.is_none() {
             catalog.files_drives = open_files_references(hq);
         }
         let adapter = CoreCatalogTranslate(&catalog);

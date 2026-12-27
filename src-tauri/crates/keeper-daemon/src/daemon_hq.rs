@@ -614,6 +614,10 @@ impl DaemonHq {
             move || device_hosts(&hosts_dir),
         );
         let _ = policy_hq.set(Arc::downgrade(&hq));
+        // Guard scheduled/silent attestation and pairing persistence when this
+        // device's protected store is locked (Round 10, P1 #3).
+        let gate_dir = data_dir.to_path_buf();
+        hq.set_may_work_now(Arc::new(move || crate::state::may_work_now(&gate_dir)));
         // A drive-write approval card reads the file from the drive's domain
         // under the download grant (120.2), as the app's window does.
         hq.set_card_files(Arc::new(CardFiles(Arc::downgrade(&hq))));
@@ -623,6 +627,8 @@ impl DaemonHq {
     /// An `Hq` a test already started: ready at once.
     #[must_use]
     pub fn started(hq: Arc<Hq>, data_dir: &Path) -> Self {
+        let gate_dir = data_dir.to_path_buf();
+        hq.set_may_work_now(Arc::new(move || crate::state::may_work_now(&gate_dir)));
         Self::over(
             hq,
             data_dir,

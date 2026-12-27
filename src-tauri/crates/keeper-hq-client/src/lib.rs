@@ -565,6 +565,10 @@ pub struct Hq {
     /// Monotonic counter bumped whenever `inner.pairing`, `inner.server`, or
     /// `inner.authorization.removed` changes pairing ownership.
     pairing_subject_gen: AtomicU64,
+    /// Optional protected-store admission gate checked before scheduled/silent
+    /// attestation and before persisting updated pairing credentials
+    /// (Round 10, P1 #3). Defaults to `true` when unset.
+    may_work: std::sync::OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     contacts: Arc<Contacts>,
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
@@ -783,6 +787,7 @@ impl Hq {
             inner: Mutex::new(Inner::default()),
             pairing_ownership: Mutex::new(PairingOwnership::Unpaired),
             pairing_subject_gen: AtomicU64::new(0),
+            may_work: std::sync::OnceLock::new(),
             contacts: Arc::default(),
             status,
             changes,
@@ -929,6 +934,19 @@ impl Hq {
         self.pairing_subject_gen.load(Ordering::SeqCst)
     }
 
+    /// Registers the protected-store admission callback checked before
+    /// scheduled/silent attestation and before persisting pairing updates
+    /// (Round 10, P1 #3). Call once right after [`Hq::new`].
+    pub fn set_may_work_now(&self, gate: Arc<dyn Fn() -> bool + Send + Sync>) {
+        let _ = self.may_work.set(gate);
+    }
+
+    /// Whether this device's protected store is currently admitted for
+    /// background attestation and pairing persistence.
+    pub(crate) fn may_work_now(&self) -> bool {
+        self.may_work.get().is_none_or(|gate| gate())
+    }
+
     /// Ensures an active OIDC-bound pairing has a server-verified
     /// `subject_hash`: if already recorded, returns it immediately without
     /// network I/O; if `bound` is set but `subject_hash` was not recorded yet
@@ -937,6 +955,9 @@ impl Hq {
     /// the verified hash on success (never stamping a hash if the server
     /// refuses with `hq.attest.other_person` or any other error).
     pub async fn verify_pairing_subject(&self) -> Option<String> {
+        if !self.may_work_now() {
+            return None;
+        }
         let (existing, should_attest, generation) = {
             let inner = lock(&self.inner);
             let existing = inner.pairing.as_ref().and_then(|p| p.subject_hash.clone());

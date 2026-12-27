@@ -1052,13 +1052,31 @@ pub(crate) fn step(
 /// The person's provider and Matrix offer records, as the records the offers
 /// read. Git drives ended with 121.4 and are offered no more. Empty without a
 /// linked personal domain.
+///
+/// Disabled during Story S2 (`legacy_apply_blocked_in_s2`) and always gated by
+/// lock admission, verified principal, and effective pairing-owned consent so
+/// retained `settings_values` rows from a previous person's pairing can never
+/// cross account boundaries after sign-out (Round 10, P0 #1).
 pub(crate) fn offer_records(
+    platform: &dyn Platform,
     data_dir: &Path,
     account_id: &str,
 ) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
+    if legacy_apply_blocked_in_s2(data_dir) || !crate::ipc::state::may_work_now(data_dir) {
+        return Default::default();
+    }
     let Some(hq) = crate::hq_ipc::service() else {
         return Default::default();
     };
+    let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(platform, data_dir)
+    else {
+        return Default::default();
+    };
+    if !crate::account_ipc::embedded_effective_opt_in(data_dir, &principal, Some(&hq))
+        .unwrap_or(false)
+    {
+        return Default::default();
+    }
     let Some((domain, _)) = personal(&hq) else {
         return Default::default();
     };
@@ -2082,6 +2100,24 @@ mod tests {
             crate::account_ipc::current_preview_principal_at(&ro_platform, &ro_toml),
             Ok(PreviewPrincipal::SignedIn(expected_alice)),
             "principal lookup must succeed via keychain_get_readonly without calling keychain_get"
+        );
+
+        // 6. Round 10 (P0 #1): on an already-moved installation where Person A
+        //    signed out (retaining `account.acme.moved = 1` and
+        //    `account.acme.device_id`) and Person B signed into the same
+        //    descriptor, `offer_records` MUST stay disabled in S2 and return
+        //    empty offers without leaking Person A's retained replica rows.
+        registry::set_setting(dir_ro.path(), "account.acme.moved", "1").expect("moved");
+        registry::set_setting(
+            dir_ro.path(),
+            "account.acme.device_id",
+            "01JPERSONADEVICE0000000000",
+        )
+        .expect("legacy bound id");
+        let (providers, matrix) = offer_records(&ro_platform, dir_ro.path(), "acme");
+        assert!(
+            providers.is_empty() && matrix.is_empty(),
+            "legacy offer_records must remain disabled in S2 across sign-out and same-descriptor account switch"
         );
     }
 }

@@ -340,6 +340,7 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         platform: opt_in_platform,
         hq: policy_hq_for_policy,
     }));
+    let gate_platform = Arc::clone(&platform);
     let hq = Hq::new(
         platform,
         Arc::new(opener),
@@ -349,6 +350,14 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         move || crate::account_ipc::device_hosts(host_platform.as_ref()),
     );
     let _ = policy_hq.set(Arc::downgrade(&hq));
+    // Guard scheduled/silent attestation and pairing persistence when this
+    // device's protected store is locked (Round 10, P1 #3).
+    hq.set_may_work_now(Arc::new(move || {
+        gate_platform
+            .data_dir()
+            .ok()
+            .is_some_and(|dir| crate::ipc::state::may_work_now(&dir))
+    }));
     if !set(&hq) {
         return HQ.get().map_or(hq, Arc::clone);
     }

@@ -622,10 +622,33 @@ impl Hq {
     /// attempt running for another account — another one, or another
     /// sign-in of it — is cancelled first, unless its request is sent.
     pub(super) fn consider_sign_in(&self) {
-        let account = self.sign_in.account();
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
+        if !self.may_work_now() {
+            let mut inner = lock(&self.inner);
+            if let Some(running) = &inner.sign_in.running {
+                if !running.committed.load(Ordering::SeqCst) {
+                    inner.sign_in.cancel();
+                }
+            }
+            let needs_sign_in = inner.server.is_some()
+                && inner.sign_in.running.is_none()
+                && inner.sign_in.retry.is_none()
+                && match &inner.pairing {
+                    None => true,
+                    Some(pairing) => {
+                        pairing.bound.is_none()
+                            || inner.authorization.removed
+                            || renamed(pairing, inner.host.as_deref())
+                    }
+                };
+            if needs_sign_in {
+                self.retry_sign_in(&mut inner);
+            }
+            return;
+        }
+        let account = self.sign_in.account();
         let mut inner = lock(&self.inner);
         let Some(server) = inner.server.clone() else {
             return;
@@ -801,6 +824,9 @@ impl Hq {
     /// attempt, and the account is still the one it was started for. If so,
     /// it is marked sent, under the same lock a restart cancels under.
     fn commit(&self, generation: u64, account: &AccountState, committed: &Arc<AtomicBool>) -> bool {
+        if !self.may_work_now() {
+            return false;
+        }
         let now = self.sign_in.account();
         let inner = lock(&self.inner);
         let current = inner.generation == generation
@@ -829,6 +855,11 @@ impl Hq {
         committed: &Arc<AtomicBool>,
     ) -> Attempted {
         let host = server.host().to_owned();
+        if !self.may_work_now() {
+            return Attempted::Done(Outcome::Unanswered(
+                "this device's protected store is locked".to_owned(),
+            ));
+        }
         let (answer, sent_host, _sending) = {
             let _contact = self.contacts.hold(server);
             let config = match self.routes.auth_config(server).await {
@@ -1007,6 +1038,11 @@ impl Hq {
         subject_hash: Option<String>,
     ) -> Result<(), HqError> {
         let lifecycle = self.lifecycle.lock().await;
+        if !self.may_work_now() {
+            return Err(HqError::Sentence(
+                "this device's protected store is locked".to_owned(),
+            ));
+        }
         let key = keychain_key(server);
         let now: Option<String> = match self.platform.keychain_get(&key)? {
             Some(stored) => serde_json::from_str::<Pairing>(&stored)
@@ -1113,14 +1149,23 @@ impl Hq {
                 }
                 let Some(hq) = me.upgrade() else { return };
                 let mut moved = hq.account_moved.subscribe();
-                let tried = hq.sign_in.account();
-                let nobody =
-                    matches!(tried, AccountState::SignedOut(_) | AccountState::NoAccount);
-                if nobody && said.as_ref() != Some(&tried) {
-                    tracing::info!("nobody is signed in to the account, so this device's sign-in to its agents server is not renewed until somebody is");
-                    said = Some(tried.clone());
-                }
-                match hq.attest(generation).await {
+                let (tried, outcome) = if !hq.may_work_now() {
+                    // Protected store is locked: skip session reads, network
+                    // requests, and keyring writes, and retry on the normal
+                    // non-zero exponential backoff schedule (Round 10, P1 #3).
+                    (None, Attest::Later)
+                } else {
+                    let tried = hq.sign_in.account();
+                    let nobody =
+                        matches!(tried, AccountState::SignedOut(_) | AccountState::NoAccount);
+                    if nobody && said.as_ref() != Some(&tried) {
+                        tracing::info!("nobody is signed in to the account, so this device's sign-in to its agents server is not renewed until somebody is");
+                        said = Some(tried.clone());
+                    }
+                    let verdict = hq.attest(generation).await;
+                    (Some(tried), verdict)
+                };
+                match outcome {
                     Attest::Kept(next) => {
                         bound = next;
                         retry = ATTEST_RETRY;
@@ -1139,10 +1184,16 @@ impl Hq {
                                     }
                                     break;
                                 }
-                                // Somebody signed in, or another account: now.
+                                // Somebody signed in, or another account: now
+                                // (only when unlocked so locked stores never
+                                // spin or touch the keyring).
                                 Ok(()) = moved.changed() => {
                                     let Some(hq) = me.upgrade() else { return };
-                                    if hq.sign_in.account() != tried {
+                                    if hq.may_work_now()
+                                        && tried
+                                            .as_ref()
+                                            .is_none_or(|prev| hq.sign_in.account() != *prev)
+                                    {
                                         retry = ATTEST_RETRY;
                                         continue 'due;
                                     }
@@ -1175,6 +1226,9 @@ impl Hq {
     }
 
     pub(super) async fn attest(&self, generation: u64) -> Attest {
+        if !self.may_work_now() {
+            return Attest::Later;
+        }
         let state = self.sign_in.account();
         let account = match &state {
             AccountState::SignedIn(account) => account,
@@ -1221,6 +1275,9 @@ impl Hq {
                 tracing::info!("the account changed while attesting; nothing was sent");
                 return Attest::Later;
             }
+            if !self.may_work_now() {
+                return Attest::Later;
+            }
             if lock(&self.inner).generation != generation {
                 return Attest::Stop;
             }
@@ -1257,6 +1314,9 @@ impl Hq {
             }
             // Paired, never signed in: an enrolment adopts it instead.
             Err(RouteError::Refused { status: 409, code }) if code == "hq.attest.not_enrolled" => {
+                if !self.may_work_now() {
+                    return Attest::Later;
+                }
                 self.forget_bound(generation, &server, &pairing).await;
                 Attest::Stop
             }
@@ -1326,6 +1386,11 @@ impl Hq {
         subject_hash: Option<&str>,
     ) -> Result<bool, HqError> {
         let _lifecycle = self.lifecycle.lock().await;
+        if !self.may_work_now() {
+            return Err(HqError::Sentence(
+                "this device's protected store is locked".to_owned(),
+            ));
+        }
         let mut inner = lock(&self.inner);
         if inner.generation != generation || inner.pairing.as_ref() != Some(pairing) {
             return Ok(false);
@@ -1351,6 +1416,9 @@ impl Hq {
     async fn forget_bound(&self, generation: u64, server: &ServerUrl, pairing: &Pairing) {
         {
             let _lifecycle = self.lifecycle.lock().await;
+            if !self.may_work_now() {
+                return;
+            }
             let mut inner = lock(&self.inner);
             if inner.generation != generation || inner.pairing.as_ref() != Some(pairing) {
                 return;
