@@ -57,9 +57,9 @@ function holderKey(holder: HqHolderVm | undefined): string {
 
 /** Whether the Rust identity mirrors are still waiting, authoritative, or failed. */
 export function principalMirrorStatus(): PrincipalMirrorStatus {
-  const { vm, mirrorStatus: accountStatus } = accountStore.getState();
+  const { vm, mirrorStatus: accountStatus, awaitingSubscription } = accountStore.getState();
   const { holder, status: holderStatus } = hqHolderStore.getState();
-  const accountReady = vm.revision > 0 && accountStatus !== "failed";
+  const accountReady = vm.revision > 0 && accountStatus !== "failed" && !awaitingSubscription;
   const holderReady = holder !== undefined && holder.kind !== "failed" && holderStatus !== "failed";
   if (accountReady && holderReady) return "ready";
   if (accountStatus === "failed" || holderStatus === "failed" || holder?.kind === "failed") {
@@ -76,7 +76,11 @@ export function principalSettled(): boolean {
 /** Restart whichever Rust identity mirror(s) failed or have not answered yet. No-op when both are ready. */
 export function retryPrincipalMirrors(): void {
   const account = accountStore.getState();
-  if (account.vm.revision === 0 || account.mirrorStatus === "failed") {
+  if (
+    account.vm.revision === 0 ||
+    account.mirrorStatus === "failed" ||
+    account.awaitingSubscription
+  ) {
     account.retryMirror();
   }
   const hq = hqHolderStore.getState();
@@ -101,14 +105,13 @@ function named(vm: OrgAccountVm, holder: HqHolderVm | undefined): string | null 
   return last?.startsWith(`${account}:`) && last.endsWith(`|${hq}`) ? last : null;
 }
 
-/** The person at work, `null` while nobody is signed in/paired or before Rust answers. */
+/** The person at work, `null` while nobody is signed in/paired or when either Rust mirror is pending or failed. */
 export function principalNow(): string | null {
+  if (principalMirrorStatus() !== "ready") return null;
   const { vm } = accountStore.getState();
   const { holder } = hqHolderStore.getState();
   const name = named(vm, holder);
-  if (vm.revision > 0 && holder !== undefined && holder.kind !== "failed") {
-    remember(name ?? SIGNED_OUT);
-  }
+  remember(name ?? SIGNED_OUT);
   return name;
 }
 

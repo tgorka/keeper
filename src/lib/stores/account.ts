@@ -58,6 +58,8 @@ export interface AccountState {
   vm: OrgAccountVm;
   /** Whether the account subscription mirror is waiting, authoritative, or failed. */
   mirrorStatus: "pending" | "ready" | "failed";
+  /** True after a subscription failure or explicit retry until `setSubscribedVm` establishes a live stream. */
+  awaitingSubscription: boolean;
   /** Bumped by `retryMirror()` so mirror hooks re-open a failed subscription. */
   mirrorRetryNonce: number;
   /** The link the setup sheet is open on, or `null` while it is closed. */
@@ -88,6 +90,7 @@ export interface AccountState {
 export const accountStore = createStore<AccountState>()((set) => ({
   vm: NO_ACCOUNT,
   mirrorStatus: "pending",
+  awaitingSubscription: false,
   mirrorRetryNonce: 0,
   setupLink: null,
   entryOpen: false,
@@ -98,8 +101,8 @@ export const accountStore = createStore<AccountState>()((set) => ({
         : {
             vm,
             mirrorStatus:
-              state.mirrorStatus === "failed"
-                ? "failed"
+              state.mirrorStatus === "failed" || state.awaitingSubscription
+                ? state.mirrorStatus
                 : vm.revision > 0
                   ? "ready"
                   : state.mirrorStatus,
@@ -109,13 +112,18 @@ export const accountStore = createStore<AccountState>()((set) => ({
     set((state) => ({
       vm: vm.revision < state.vm.revision ? state.vm : vm,
       mirrorStatus: vm.revision > 0 ? "ready" : state.mirrorStatus,
+      awaitingSubscription: vm.revision > 0 ? false : state.awaitingSubscription,
     })),
-  markMirrorFailed: () => set({ mirrorStatus: "failed" }),
+  markMirrorFailed: () => set({ mirrorStatus: "failed", awaitingSubscription: true }),
   retryMirror: () =>
     set((state) =>
-      state.vm.revision > 0 && state.mirrorStatus !== "failed"
+      state.vm.revision > 0 && state.mirrorStatus !== "failed" && !state.awaitingSubscription
         ? state
-        : { mirrorStatus: "pending", mirrorRetryNonce: state.mirrorRetryNonce + 1 },
+        : {
+            mirrorStatus: "pending",
+            awaitingSubscription: true,
+            mirrorRetryNonce: state.mirrorRetryNonce + 1,
+          },
     ),
   openSetup: (link) => set({ setupLink: link, entryOpen: false }),
   closeSetup: () => set({ setupLink: null }),

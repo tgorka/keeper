@@ -84,7 +84,15 @@ type Asking =
   | { readonly kind: "trash"; readonly page: PageEntry; readonly returnFocus: () => void };
 
 /** The shelf: notebooks, their pages with a small picture of each, and the drive's other notes. */
-export function KeeperbookShelf({
+export function KeeperbookShelf(props: KeeperbookShelfProps) {
+  const ownerEpoch = useSyncExternalStore(onOwnerChange, principalEpoch);
+  // Remounting stateful shelf contents on ownership change synchronously tears down open note
+  // readers, rename/trash dialogs, discard confirmations, and errors so nothing leaks across actors.
+  return <KeeperbookShelfInner key={ownerEpoch} ownerEpoch={ownerEpoch} {...props} />;
+}
+
+function KeeperbookShelfInner({
+  ownerEpoch,
   shelf,
   onOpenPage,
   onLeave,
@@ -94,7 +102,7 @@ export function KeeperbookShelf({
   onChooseDrive,
   onSetServer = null,
   draw = drawThumbnail,
-}: KeeperbookShelfProps) {
+}: KeeperbookShelfProps & { readonly ownerEpoch: number }) {
   const themeOfWindow = useWindowTheme();
   const theme = givenTheme ?? themeOfWindow;
   const view = useShelf(shelf);
@@ -105,14 +113,6 @@ export function KeeperbookShelf({
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState<string | null>(null);
   const [legacyBusy, setLegacyBusy] = useState<string | null>(null);
-  const ownerEpoch = useSyncExternalStore(onOwnerChange, principalEpoch);
-
-  // Reset pending discard confirmation and transient errors whenever ownership changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `ownerEpoch` clears confirmation across account switches and rotations.
-  useEffect(() => {
-    setConfirmDiscard(null);
-    setError(null);
-  }, [ownerEpoch]);
   /** The tile Tab leads to. */
   const [tabStop, setTabStop] = useState<string | null>(null);
   const making = useRef(false);
@@ -120,6 +120,7 @@ export function KeeperbookShelf({
   const renameNotebookButton = useRef<HTMLButtonElement>(null);
   const newNotebookButton = useRef<HTMLButtonElement>(null);
   const readBefore = useRef<string | null>(null);
+  const stillMine = useCallback(() => principalEpoch() === ownerEpoch, [ownerEpoch]);
 
   const pages = useMemo(
     () =>
@@ -157,15 +158,18 @@ export function KeeperbookShelf({
 
   const newPage = async () => {
     // A second press while the first is on its way makes no second page.
-    if (making.current || place === null) {
+    if (making.current || place === null || !stillMine()) {
       return;
     }
     making.current = true;
     setError(null);
     try {
-      onOpenPage(await shelf.createPage(place, notebook?.writable ? notebook : null));
+      const made = await shelf.createPage(place, notebook?.writable ? notebook : null);
+      if (stillMine()) onOpenPage(made);
     } catch (raw) {
-      setError(refusal("keeperbook.newPage", "Couldn’t make a new page.", raw));
+      if (stillMine()) {
+        setError(refusal("keeperbook.newPage", "Couldn’t make a new page.", raw));
+      }
     } finally {
       making.current = false;
     }
@@ -184,7 +188,9 @@ export function KeeperbookShelf({
         initial: "",
         fallback: "Couldn’t make the notebook.",
         submit: async (name) => {
+          if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
           const made = await shelf.createNotebook(place, name);
+          if (!stillMine()) return;
           view.chooseNotebook(made.id);
           await refresh();
         },
@@ -200,8 +206,9 @@ export function KeeperbookShelf({
         initial: item.name,
         fallback: "Couldn’t rename the notebook.",
         submit: async (name) => {
+          if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
           await shelf.rename(item, name);
-          await refresh();
+          if (stillMine()) await refresh();
         },
       },
       () => renameNotebookButton.current?.focus(),
@@ -218,7 +225,9 @@ export function KeeperbookShelf({
           initial: page.title,
           fallback: "Couldn’t rename the page.",
           submit: async (name) => {
+            if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
             const now = await shelf.rename(page, name, seen);
+            if (!stillMine()) return;
             await refresh();
             if (now === null) return;
             const theirs = now.title ?? pageTitle(now.file ?? "");
@@ -232,7 +241,7 @@ export function KeeperbookShelf({
         returnFocus: () => focusTile(main.current, page.id),
       });
     },
-    [shelf, refresh],
+    [shelf, refresh, stillMine],
   );
 
   const trashPage = useCallback(
@@ -253,38 +262,44 @@ export function KeeperbookShelf({
   const focusPage = useCallback((page: PageEntry) => setTabStop(page.id), []);
 
   const adoptLegacy = async (owner: string) => {
-    if (!shelf.adoptLegacy || legacyBusy !== null) return;
+    if (!shelf.adoptLegacy || legacyBusy !== null || !stillMine()) return;
     setLegacyBusy(owner);
     setError(null);
     try {
       const ok = await shelf.adoptLegacy(owner);
+      if (!stillMine()) return;
       setConfirmDiscard((prev) => (prev === owner ? null : prev));
       if (!ok) {
         setError("Couldn’t recover these changes right now. They may be open in another window.");
       }
       await refresh();
     } catch (raw) {
-      setError(refusal("keeperbook.adoptLegacy", "Couldn’t recover these changes.", raw));
+      if (stillMine()) {
+        setError(refusal("keeperbook.adoptLegacy", "Couldn’t recover these changes.", raw));
+      }
     } finally {
-      setLegacyBusy(null);
+      if (stillMine()) setLegacyBusy(null);
     }
   };
 
   const discardLegacy = async (owner: string) => {
-    if (!shelf.discardLegacy || legacyBusy !== null) return;
+    if (!shelf.discardLegacy || legacyBusy !== null || !stillMine()) return;
     setLegacyBusy(owner);
     setError(null);
     try {
       const ok = await shelf.discardLegacy(owner);
+      if (!stillMine()) return;
       setConfirmDiscard((prev) => (prev === owner ? null : prev));
       if (!ok) {
         setError("Couldn’t discard these changes right now. They may be open in another window.");
       }
       await refresh();
     } catch (raw) {
-      setError(refusal("keeperbook.discardLegacy", "Couldn’t discard these changes.", raw));
+      if (stillMine()) {
+        setError(refusal("keeperbook.discardLegacy", "Couldn’t discard these changes.", raw));
+      }
     } finally {
-      setLegacyBusy(null);
+      if (stillMine()) setLegacyBusy(null);
     }
   };
 
@@ -429,6 +444,9 @@ export function KeeperbookShelf({
               </ul>
             </section>
           )}
+          <div role="alert" className="mb-3 text-destructive text-sm empty:hidden">
+            {error}
+          </div>
           {noDrive ? (
             <div className="flex flex-col items-start gap-3 text-sm">
               <h1 className="text-display">Keeperbook</h1>
@@ -460,9 +478,6 @@ export function KeeperbookShelf({
                     <Ellipsis aria-hidden="true" />
                   </Button>
                 )}
-              </div>
-              <div role="alert" className="text-destructive text-sm empty:hidden">
-                {error}
               </div>
               {view.problem !== null && (
                 <div role="status" className="mt-2 flex flex-wrap items-center gap-3 text-sm">
@@ -543,8 +558,9 @@ export function KeeperbookShelf({
           page={asking.page}
           returnFocus={asking.returnFocus}
           remove={async (page) => {
+            if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
             await shelf.remove(page);
-            await refresh();
+            if (stillMine()) await refresh();
           }}
           onClose={() => setAsking(null)}
         />

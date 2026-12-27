@@ -138,6 +138,36 @@ describe("usePageSession identity mirror failures & rotation", () => {
     expect(ipcMocks.accountCalls).toBe(2);
   });
 
+  it("blocks page access when accountSubscribe fails even after a positive-revision one-shot setVm", async () => {
+    ipcMocks.accountFail = true;
+    await mountHost();
+
+    await screen.findByRole("button", { name: "Try again" });
+    const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+    const { principalMirrorStatus, principalNow } = await import(
+      "@/lib/keeperbook/session/principal"
+    );
+
+    // Deliver a one-shot command VM with positive revision while accountSubscribe is failed.
+    act(() => {
+      accountStore.getState().setVm({
+        ...NO_ACCOUNT,
+        configured: false,
+        state: "none",
+        revision: 2,
+      });
+    });
+    expect(principalMirrorStatus()).toBe("failed");
+    expect(principalNow()).toBeNull();
+    expect(screen.queryByText("Words on it")).toBeNull();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+
+    // Once accountSubscribe recovers on Try again, the page opens cleanly.
+    ipcMocks.accountFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("Words on it");
+  });
+
   it("shows Try again when hqStatusSubscribe fails and opens after retrying", async () => {
     ipcMocks.hqFail = true;
     await mountHost();

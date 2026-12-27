@@ -201,6 +201,8 @@ async function openPage(
 
 /** Pages whose person left before any disk took their work: in memory, for the same person alone (INV-1, INV-2). */
 const aside = new Map<string, Page>();
+/** In-flight retirements by page key so a replacement opener waits for old orphan locks to release. */
+const retiring = new Map<string, Promise<void>>();
 
 function setAside(page: Page): void {
   const { owner } = page.journal.head;
@@ -219,22 +221,33 @@ function retireShared(key: string, shared: Shared): void {
   shared.linger?.();
   if (open.get(key) === shared) open.delete(key);
   else forget(shared);
+  let done: Promise<void>;
   if (shared.page !== null) {
     const page = shared.page;
     // Put the suspended page in `aside` synchronously so an immediate reopen after credential
     // rotation always awaits `page.keep()` and releases its lock before `orphansOf`.
     const ended = page.suspend();
     setAside(page);
-    void ended.catch(logPage);
+    done = ended.catch(logPage);
   } else {
-    void shared.opening
-      .then((page) => {
-        const ended = page.suspend();
-        setAside(page);
-        return ended;
-      })
+    done = shared.opening
+      .then(
+        (page) => {
+          const ended = page.suspend();
+          setAside(page);
+          return ended;
+        },
+        () => {
+          // The superseded open threw and released its own writer and orphan locks.
+        },
+      )
       .catch(logPage);
   }
+  const previous = retiring.get(key);
+  const settled = (previous ? previous.then(() => done) : done).finally(() => {
+    if (retiring.get(key) === settled) retiring.delete(key);
+  });
+  retiring.set(key, settled);
 }
 
 let watching = false;
@@ -356,20 +369,27 @@ export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
   const key = keyOf(principal, options.target, options.entryId);
   const isStale = (one: Shared): boolean =>
     !one.still() || (one.epoch !== null && epoch !== null && one.epoch !== epoch);
-  let shared = open.get(key);
-  if (shared !== undefined && isStale(shared)) {
-    retireShared(key, shared);
-    shared = undefined;
-  }
-  while (shared?.ending != null) {
-    // Its last strokes go to the journal first: two sessions never write one page at once.
-    await shared.ending;
-    if (!still()) throw new PageOpenFailure("not_held");
+  let shared: Shared | undefined;
+  for (;;) {
+    const pendingRetirement = retiring.get(key);
+    if (pendingRetirement !== undefined) {
+      // Wait for any superseded in-flight opening to settle and release its orphan writer locks.
+      await pendingRetirement;
+      if (!still()) throw new PageOpenFailure("not_held");
+      continue;
+    }
     shared = open.get(key);
     if (shared !== undefined && isStale(shared)) {
       retireShared(key, shared);
-      shared = undefined;
+      continue;
     }
+    if (shared?.ending != null) {
+      // Its last strokes go to the journal first: two sessions never write one page at once.
+      await shared.ending;
+      if (!still()) throw new PageOpenFailure("not_held");
+      continue;
+    }
+    break;
   }
   const mine = shared ?? begin(options, principal, epoch, key);
   mine.users += 1;

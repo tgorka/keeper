@@ -40,11 +40,11 @@ export function usePageSession(
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` retries, `epoch` reopens cleanly across credential rotation, and `principal`/`mirrorStatus` track Rust identity mirrors; a new title does not.
   useEffect(() => {
     if (server === undefined || domain === undefined || entryId === undefined) return;
-    if (principal === null && mirrorStatus === "pending") {
+    if (mirrorStatus === "pending") {
       setOpening({ kind: "opening" });
       return;
     }
-    if (principal === null && mirrorStatus === "failed") {
+    if (mirrorStatus === "failed") {
       setOpening({ kind: "failed", sentence: OPEN_SENTENCE.failed });
       return;
     }

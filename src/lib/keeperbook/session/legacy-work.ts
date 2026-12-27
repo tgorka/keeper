@@ -132,13 +132,18 @@ async function holdLegacyWriters(
 ): Promise<{ readonly heads: readonly JournalHead[]; readonly release: () => void } | null> {
   const matching = (await store.allHeads()).filter((head) => head.owner === legacyOwner);
   const releases: (() => void)[] = [];
-  for (const head of matching) {
-    const release = await locks.take(head.writer);
-    if (release === null) {
-      for (const held of releases) held();
-      return null;
+  try {
+    for (const head of matching) {
+      const release = await locks.take(head.writer);
+      if (release === null) {
+        for (const held of releases) held();
+        return null;
+      }
+      releases.push(release);
     }
-    releases.push(release);
+  } catch (error: unknown) {
+    for (const held of releases) held();
+    throw error;
   }
   return {
     heads: matching,

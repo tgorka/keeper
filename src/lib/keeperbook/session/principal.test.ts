@@ -38,7 +38,7 @@ const FAILED: HqHolderVm = { kind: "failed" };
 
 function setAccount(patch: Partial<OrgAccountVm> = {}): void {
   const prev = accountStore.getState().vm;
-  accountStore.getState().setVm({ ...NO_ACCOUNT, revision: prev.revision + 1, ...patch });
+  accountStore.getState().setSubscribedVm({ ...NO_ACCOUNT, revision: prev.revision + 1, ...patch });
 }
 
 let storageData: Map<string, string>;
@@ -57,7 +57,12 @@ beforeEach(() => {
       storageData.clear();
     },
   });
-  accountStore.setState({ vm: NO_ACCOUNT, mirrorStatus: "pending", mirrorRetryNonce: 0 });
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: false,
+    mirrorRetryNonce: 0,
+  });
   hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
 });
 
@@ -289,20 +294,26 @@ describe("principalNow & principalSettled", () => {
     expect(parseOwner("bad-owner")).toBeNull();
   });
 
-  it("keeps a rejected account subscription retryable even after a one-shot command sets a positive revision", () => {
+  it("keeps a rejected account subscription failed, invalidates principalNow, and holds retry pending until setSubscribedVm arrives", () => {
     hqHolderStore.getState().setHolder(ALICE);
     accountStore.getState().markMirrorFailed();
-    // A one-shot command answer (`setVm`) does not clear the failed subscription state.
+    // A one-shot command answer (`setVm`) must NOT clear the failed subscription or permit a principal.
     accountStore.getState().setVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: 2 });
     expect(principalMirrorStatus()).toBe("failed");
+    expect(principalNow()).toBeNull();
 
+    // Retry keeps status pending and principal null even though `vm.revision === 2`, until live subscription delivers.
     retryPrincipalMirrors();
     expect(accountStore.getState().mirrorRetryNonce).toBe(1);
-    expect(principalMirrorStatus()).toBe("ready");
+    expect(principalMirrorStatus()).toBe("pending");
+    expect(principalNow()).toBeNull();
 
-    // A later subscription rejection still moves back to failed until `setSubscribedVm` delivers.
-    accountStore.getState().markMirrorFailed();
-    expect(principalMirrorStatus()).toBe("failed");
+    // Another one-shot `setVm` during retry still cannot bypass the pending subscription.
+    accountStore.getState().setVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: 3 });
+    expect(principalMirrorStatus()).toBe("pending");
+    expect(principalNow()).toBeNull();
+
+    // Once `setSubscribedVm` establishes the subscription, both mirror status and principal recover.
     accountStore.getState().setSubscribedVm({
       ...NO_ACCOUNT,
       configured: false,
@@ -310,5 +321,6 @@ describe("principalNow & principalSettled", () => {
       revision: 3,
     });
     expect(principalMirrorStatus()).toBe("ready");
+    expect(principalNow()).toContain("hq:");
   });
 });

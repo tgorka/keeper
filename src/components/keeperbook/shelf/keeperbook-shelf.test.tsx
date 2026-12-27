@@ -676,6 +676,125 @@ describe("pre-upgrade legacy work recovery", () => {
     );
   });
 
+  it("shows legacy recovery errors even when no writable drive is present", async () => {
+    const shelf = filled();
+    shelf.drivesHere = [];
+    shelf.legacyWork = vi.fn(async () => [
+      {
+        owner: "device\ns1\nhome\np-nodrive",
+        legacyPrincipal: "device",
+        server: "s1",
+        domain: "home",
+        entryId: "p-nodrive",
+        title: "No Drive Draft",
+        changedMs: 100,
+        pictureCount: 0,
+        unattributed: true,
+      },
+    ]);
+    shelf.adoptLegacy = vi.fn(async () => false);
+
+    await show(shelf);
+    const section = await screen.findByRole("region", {
+      name: "Unsent pages from an earlier version",
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Keep in my account" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Couldn’t recover these changes right now/,
+    );
+  });
+
+  it("closes open note readers and trash dialogs on live account switch and ignores stale recovery completions", async () => {
+    const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+    const setActor = (actorId: string, revision: number) => {
+      accountStore
+        .getState()
+        .setSubscribedVm({ ...NO_ACCOUNT, configured: false, state: "none", revision });
+      hqHolderStore.getState().setHolder({
+        kind: "person",
+        server: "https://hq.example",
+        actorId,
+        clientId: `c-${actorId}`,
+      });
+    };
+
+    try {
+      setActor("alice", 1);
+      const shelf = filled();
+      const removeSpy = vi.spyOn(shelf, "remove").mockResolvedValue();
+      const { container } = await show(shelf);
+
+      // 1. Alice opens a note -> Bob switches in with no drives -> Alice's note disappears immediately.
+      fireEvent.click(screen.getByRole("button", { name: /Route details/ }));
+      expect(await screen.findByText(/The first train leaves/)).toBeInTheDocument();
+      shelf.drivesHere = [];
+      act(() => setActor("bob", 2));
+      expect(screen.queryByText(/The first train leaves/)).toBeNull();
+      expect(screen.queryByText("Route details")).toBeNull();
+
+      // 2. Alice opens a trash confirmation dialog -> Bob switches in -> dialog closes immediately.
+      shelf.drivesHere = [HOME];
+      act(() => setActor("alice", 3));
+      await screen.findByRole("button", { name: /More for North ridge/ });
+      await choose("North ridge", "Move to trash");
+      expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+      act(() => setActor("bob", 4));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(removeSpy).not.toHaveBeenCalled();
+
+      // 3. A delayed Alice adoptLegacy returning false must not cancel Bob's refresh or leave Bob busy.
+      let resolveAliceAdopt: ((ok: boolean) => void) | null = null;
+      shelf.legacyWork = vi.fn(async () => {
+        const holder = hqHolderStore.getState().holder;
+        if (holder?.kind === "person" && holder.actorId === "alice") {
+          return [
+            {
+              owner: "device\nhttps://hq.example\nhome\np-stale",
+              legacyPrincipal: "device",
+              server: "https://hq.example",
+              domain: "home",
+              entryId: "p-stale",
+              title: "Alice Stale",
+              changedMs: 100,
+              pictureCount: 0,
+              unattributed: true,
+            },
+          ];
+        }
+        return [];
+      });
+      shelf.adoptLegacy = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveAliceAdopt = resolve;
+          }),
+      );
+      act(() => setActor("alice", 5));
+      const section = await screen.findByRole("region", {
+        name: "Unsent pages from an earlier version",
+      });
+      fireEvent.click(within(section).getByRole("button", { name: "Keep in my account" }));
+      act(() => setActor("bob", 6));
+      await act(async () => {
+        resolveAliceAdopt?.(false);
+        await Promise.resolve();
+      });
+      await waitFor(() =>
+        expect(container.querySelector("main")).toHaveAttribute("aria-busy", "false"),
+      );
+      expect(screen.queryByRole("alert")?.textContent ?? "").toBe("");
+    } finally {
+      accountStore.setState({
+        vm: NO_ACCOUNT,
+        mirrorStatus: "pending",
+        awaitingSubscription: false,
+        mirrorRetryNonce: 0,
+      });
+      hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
+    }
+  });
+
   it("never flashes cached legacy titles across accounts on remount or live switch and resets discard confirm", async () => {
     const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
     const { hqHolderStore } = await import("@/lib/stores/hq-holder");
@@ -757,7 +876,12 @@ describe("pre-upgrade legacy work recovery", () => {
       act(() => resolveBobLegacy?.([]));
       live.unmount();
     } finally {
-      accountStore.setState({ vm: NO_ACCOUNT, mirrorStatus: "pending", mirrorRetryNonce: 0 });
+      accountStore.setState({
+        vm: NO_ACCOUNT,
+        mirrorStatus: "pending",
+        awaitingSubscription: false,
+        mirrorRetryNonce: 0,
+      });
       hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
     }
   });

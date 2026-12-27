@@ -732,5 +732,65 @@ describe("upgrade recovery for pre-upgrade legacy journals and pictures", () => 
     expect(device.disk.headsKept.has("j-race-2")).toBe(true);
     expect(device.disk.picturesKept.has(`${legacyOwner}|assets/r.png`)).toBe(true);
     releaseActive();
+
+    // 3. If acquiring the second writer lock throws, the first lock is released cleanly.
+    let takeCount = 0;
+    const heldFirst = { released: false };
+    const throwingLocks = {
+      hold: window.locks.hold,
+      take: async () => {
+        takeCount += 1;
+        if (takeCount === 1) {
+          return () => {
+            heldFirst.released = true;
+          };
+        }
+        throw new Error("lock service unavailable");
+      },
+    };
+    await expect(adoptLegacyWork(window.store, throwingLocks, legacyOwner)).rejects.toThrow(
+      "lock service unavailable",
+    );
+    expect(heldFirst.released).toBe(true);
+  });
+
+  it("waits for a retiring sender open to release its orphan lock on rotation so unsent edits are never hidden", async () => {
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+
+    // 1. Persist an offline stroke and close the page so it sits in IndexedDB for the sender.
+    drive.offline = true;
+    const first = await mine();
+    await pass(0);
+    write(first, "sender-race");
+    await pass(10);
+    const closeFirst = first.close();
+    await pass(5_000);
+    await closeFirst;
+
+    // 2. Come online, start sender, and hold its `files.get` AFTER it acquires the orphan writer lock.
+    drive.back();
+    const releaseGet = drive.hold("files.get");
+    const sender = window.sender({ principal: undefined });
+    await pass(50);
+
+    // 3. Rotate clientId and immediately reopen the page while the sender's open is still in flight.
+    hqHolderStore.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "ana",
+      clientId: "client-ana-sender-rot",
+    });
+    const reopening = mine();
+    await pass(50);
+
+    // 4. Release the delayed response; replacement waits for old open to release lock and recovers stroke.
+    releaseGet();
+    const reopened = await reopening;
+    await pass(0);
+    expect(reopened.model.text).toContain(pid("sender-race"));
+    sender.stop();
+    const closeReopened = reopened.close();
+    await pass(5_000);
+    await closeReopened;
   });
 });
