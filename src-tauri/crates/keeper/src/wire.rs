@@ -123,12 +123,10 @@ fn state_for(data_dir: &Path) -> Option<Arc<keeper_daemon::state::StateStore>> {
 }
 
 /// Strictly read-only, fallible lookup of the desktop installation's Story S2
-/// preview opt-in decision (`"1"` = opted in, `"0"` = opted out, `None` =
-/// confirmed absent) from `wire/state.db` (open embedded `StateStore` if
-/// available for `data_dir`, else zero-sidecar read-only SQLite open).
-///
-/// Propagates SQLite/IO errors so callers NEVER fall back to stale `keeper.db`
-/// rows when `wire/state.db` cannot be read.
+/// preview opt-in decision from `wire/state.db` (`Ok(Some(trimmed))` when the
+/// row exists — preserving empty/invalid rows so they never fall back to
+/// `keeper.db` — `Ok(None)` ONLY when the row is confirmed absent, `Err(_)`
+/// on any SQLite/IO failure).
 pub(crate) fn preview_opt_in_raw(data_dir: &Path) -> Result<Option<String>, String> {
     if let Some(store) = state_for(data_dir) {
         return store
@@ -139,7 +137,7 @@ pub(crate) fn preview_opt_in_raw(data_dir: &Path) -> Result<Option<String>, Stri
         data_dir,
         keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
     )
-    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map(|opt| opt.map(|v| v.trim().to_owned()))
     .map_err(|error| error.to_string())
 }
 
@@ -184,9 +182,35 @@ pub(crate) fn clear_preview_state(data_dir: &Path) -> Result<(), String> {
             .clear_account_settings_preview_state()
             .map_err(|error| error.to_string());
     }
-    // Skip creating wire/state.db if it does not exist yet.
-    if std::fs::symlink_metadata(data_dir.join(keeper_daemon::state::STATE_DB)).is_err() {
-        return Ok(());
+    let state_path = data_dir.join(keeper_daemon::state::STATE_DB);
+    if let Some(wire_dir) = state_path.parent() {
+        match std::fs::symlink_metadata(wire_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("could not inspect {}: {error}", wire_dir.display())),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(format!(
+                    "{} is a symbolic link or not a directory",
+                    wire_dir.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    match std::fs::symlink_metadata(&state_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "could not inspect {}: {error}",
+                state_path.display()
+            ))
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(format!(
+                "{} is a symbolic link or not a regular file",
+                state_path.display()
+            ));
+        }
+        Ok(_) => {}
     }
     let lock = DataLock::acquire(data_dir, "keeper (settings preview forget)")
         .map_err(|error| format!("could not lock wire/state.db: {error}"))?;

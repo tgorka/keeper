@@ -572,25 +572,35 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
         }
         "hq_server_forget" => {
             read_args::<NoArgs>(args)?;
-            let forgotten = match host.hq() {
+            let data_dir = host.data_dir.clone();
+            let _guard = host.opt_in_gate.lock().await;
+            if !crate::state::may_work_now(&data_dir) {
+                return Ok(Err(refusal(
+                    "locked",
+                    crate::state::locked_sentence(),
+                    false,
+                )));
+            }
+            // Persist the `"unset"` tombstone and clear binding/fingerprint
+            // BEFORE forgetting the server, propagating any failure so
+            // `hq_server_forget` never reports success while authoritative
+            // consent or binding survives. Hold `opt_in_gate` across `forget`
+            // so no concurrent opt-in or follower bind can rewrite state.
+            if let Err(error) = host.store.clear_account_settings_preview_state() {
+                return Ok(Err(refusal(
+                    "settings_preview_forget",
+                    error.to_string(),
+                    false,
+                )));
+            }
+            match host.hq() {
                 Ok(hq) => hq
                     .forget()
                     .await
                     .map_err(|error| hq_refusal(&error))
                     .and_then(output),
                 Err(error) => Err(error),
-            };
-            if forgotten.is_ok() {
-                let _guard = host.opt_in_gate.lock().await;
-                if let Err(error) = host.store.clear_account_settings_preview_state() {
-                    tracing::warn!(
-                        target: "keeper::daemon",
-                        %error,
-                        "settings preview: could not clear preview state on hq_server_forget"
-                    );
-                }
             }
-            forgotten
         }
         "hq_pair_start" => {
             read_args::<NoArgs>(args)?;

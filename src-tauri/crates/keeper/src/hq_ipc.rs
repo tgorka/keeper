@@ -280,9 +280,29 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     // (R-HQ-94 and amendment 2 (4)).
     let host_platform = Arc::clone(&platform);
     let models_platform = Arc::clone(&platform);
+    let opt_in_platform = Arc::clone(&platform);
+    // Story S2: reconcile any persisted `settings_owner` registration
+    // (completed or pending) out of `_syncular_units` BEFORE the replica
+    // owner thread starts any network pull whenever this device is locked
+    // or not explicitly opted in (`"1"`).
+    let opener = SyncularOpener::excluding_scope_keys(move || {
+        let opted_in = opt_in_platform.data_dir().ok().is_some_and(|dir| {
+            crate::ipc::state::may_work_now(&dir)
+                && crate::account_move::preview_opt_in_decision(&dir)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("1")
+        });
+        if opted_in {
+            Vec::new()
+        } else {
+            vec!["settings_owner".to_owned()]
+        }
+    });
     let hq = Hq::new(
         platform,
-        Arc::new(SyncularOpener),
+        Arc::new(opener),
         Arc::new(HttpRoutes::new()),
         sign_in,
         "keeper".to_owned(),
@@ -758,19 +778,37 @@ async fn held_left() {
     }
 }
 
-/// Forget the server: this device's copies of it, then its pairing.
+/// Forget the server: clear Story S2 preview consent/binding state, then
+/// remove this device's copies of it and its pairing.
 #[tauri::command]
-pub async fn hq_server_forget() -> Result<Relayed<HqStatusVm>, IpcError> {
+pub async fn hq_server_forget(
+    state: tauri::State<'_, crate::ipc::AppState>,
+) -> Result<Relayed<HqStatusVm>, IpcError> {
     // The models come through this server's general domain (story 121.3).
     crate::org_models::interrupt();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if in_daemon_mode() {
-        // Forgetting keeps the address; keeperd's own store already holds it.
+        // Forgetting keeps the address; keeperd's own store already holds it
+        // and clears Story S2 preview state atomically under `opt_in_gate`.
         let status = crate::relay::call("hq_server_forget", serde_json::json!({})).await?;
         held_left().await;
         return Ok(Relayed::Pair(status));
     }
-    let status = hq()?.forget().await.map_err(error)?;
+    // Embedded / mobile: stop the opt-in follower under `RUNTIME.gate` +
+    // `EMBEDDED_OPT_IN_GATE`, clear authoritative preview state (`"unset"`
+    // tombstone in `wire/state.db` + delete `keeper.db` mirror keys) and
+    // release `settings_owner` BEFORE forgetting the server. Propagate any
+    // failure so `hq_server_forget` never reports success while consent or
+    // binding survives.
+    let data_dir = state
+        .platform
+        .data_dir()
+        .map_err(crate::ipc::to_ipc_error)?;
+    let service = hq()?;
+    let status = crate::account_ipc::with_embedded_server_forget(&data_dir, async move {
+        service.forget().await.map_err(error)
+    })
+    .await?;
     mirror_server_url();
     Ok(Relayed::Here(status))
 }

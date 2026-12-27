@@ -1429,9 +1429,11 @@ async fn s2_preview_live_never_creates_device_id_and_refuses_symlinked_identity(
     hq.shutdown().await;
 }
 
-/// Finding #4 regression for `wire/state.db`: reading a checkpointed WAL
+/// Finding #4 + Round 4 #6 regression for `wire/state.db`: explicitly enables
+/// and verifies WAL mode on `wire/state.db`, proves reading a checkpointed WAL
 /// `wire/state.db` in a writable directory creates ZERO `-wal` or `-shm`
-/// sidecars and leaves bytes and mtime untouched.
+/// sidecars and leaves bytes and mtime untouched, AND proves an existing `-shm`
+/// without `-wal` NEVER creates a `-wal` file.
 #[test]
 fn s2_state_read_setting_readonly_creates_zero_wal_sidecars() {
     let dir = private_dir();
@@ -1441,6 +1443,25 @@ fn s2_state_read_setting_readonly_creates_zero_wal_sidecars() {
         store
             .set_account_settings_preview_opt_in(false, None)
             .expect("write opt-out");
+    }
+    let db_path = dir.path().join(crate::state::STATE_DB);
+    // Explicitly enforce and verify WAL journal mode + clean checkpoint.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open state.db");
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .expect("read journal_mode");
+        if !mode.eq_ignore_ascii_case("wal") {
+            let switched: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .expect("switch to WAL");
+            assert!(switched.eq_ignore_ascii_case("wal"));
+        }
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("checkpoint");
     }
     let wire_dir = dir.path().join("wire");
     let list_dir = |p: &std::path::Path| -> Vec<String> {
@@ -1456,10 +1477,13 @@ fn s2_state_read_setting_readonly_creates_zero_wal_sidecars() {
         entries_before
             .iter()
             .all(|name| !name.ends_with("-wal") && !name.ends_with("-shm")),
-        "expected cleanly checkpointed wire/state.db without sidecars, got {entries_before:?}"
+        "expected cleanly checkpointed WAL wire/state.db without sidecars, got {entries_before:?}"
     );
-    let db_path = dir.path().join(crate::state::STATE_DB);
     let bytes_before = std::fs::read(&db_path).expect("bytes before");
+    let mtime_before = std::fs::metadata(&db_path)
+        .expect("meta before")
+        .modified()
+        .expect("mtime before");
 
     let val = crate::state::read_setting_readonly(
         dir.path(),
@@ -1476,6 +1500,32 @@ fn s2_state_read_setting_readonly_creates_zero_wal_sidecars() {
         std::fs::read(&db_path).expect("bytes after"),
         bytes_before,
         "wire/state.db bytes must remain untouched"
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path)
+            .expect("meta after")
+            .modified()
+            .expect("mtime after"),
+        mtime_before,
+        "wire/state.db mtime must remain untouched"
+    );
+
+    // Existing `-shm` with absent `-wal` must NEVER cause SQLite to create `-wal`!
+    let mut shm_name = db_path.as_os_str().to_os_string();
+    shm_name.push("-shm");
+    let shm_path = std::path::PathBuf::from(shm_name);
+    std::fs::write(&shm_path, []).expect("plant shm without wal");
+    let entries_with_shm = list_dir(&wire_dir);
+    let val2 = crate::state::read_setting_readonly(
+        dir.path(),
+        crate::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
+    )
+    .expect("readonly read with shm and no wal");
+    assert_eq!(val2.as_deref(), Some("0"));
+    assert_eq!(
+        list_dir(&wire_dir),
+        entries_with_shm,
+        "existing state.db-shm without -wal must NEVER create state.db-wal"
     );
 }
 

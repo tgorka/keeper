@@ -766,15 +766,16 @@ impl StateStore {
 
     /// Fallible lookup of the raw stored Story S2 opt-in decision
     /// (`Ok(Some("1"))` = opted in, `Ok(Some("0"))` = explicitly opted out,
-    /// `Ok(None)` = confirmed absent, `Err(_)` = SQLite read failure).
+    /// `Ok(Some("unset"))` / `Ok(Some(""))` = present authoritative non-opted-in
+    /// row, `Ok(None)` = confirmed absent row, `Err(_)` = SQLite read failure).
     ///
-    /// Callers deciding whether to fall back to a secondary store MUST use
-    /// this fallible getter so a read failure never resurrects stale consent.
+    /// Preserves the distinction between a confirmed absent row (`Ok(None)`)
+    /// and a present empty/whitespace row (`Ok(Some(""))`) so empty
+    /// authoritative rows never fall back to stale mirrors.
     pub fn try_account_settings_preview_opt_in_raw(&self) -> Result<Option<String>, StateError> {
         Ok(self
             .get(ACCOUNT_SETTINGS_PREVIEW_OPT_IN)?
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()))
+            .map(|value| value.trim().to_owned()))
     }
 
     /// Raw stored Story S2 opt-in decision (`Some("1")` = opted in,
@@ -783,7 +784,6 @@ impl StateStore {
     pub fn account_settings_preview_opt_in_raw(&self) -> Option<String> {
         self.read(ACCOUNT_SETTINGS_PREVIEW_OPT_IN)
             .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
     }
 
     /// Whether this device explicitly opted in to Story S2 `settings_owner`
@@ -1198,7 +1198,7 @@ pub fn read_setting_readonly(data_dir: &Path, key: &str) -> Result<Option<String
         let shm_before = state_file_stamp(&shm_path)?;
         let wal_len_before = wal_before.as_ref().map_or(0, |s| s.len);
 
-        if wal_len_before == 0 && shm_before.is_none() {
+        if wal_before.is_none() || (wal_len_before == 0 && shm_before.is_none()) {
             let uri = state_readonly_uri(&db_path, "mode=ro&immutable=1")?;
             let conn = Connection::open_with_flags(&uri, flags).map_err(sqlite)?;
             let result = query_state_setting(&conn, key);
@@ -1206,10 +1206,12 @@ pub fn read_setting_readonly(data_dir: &Path, key: &str) -> Result<Option<String
             let stamp_after = state_file_stamp(&db_path)?;
             let wal_after = state_file_stamp(&wal_path)?;
             let shm_after = state_file_stamp(&shm_path)?;
-            if stamp_after.as_ref() == Some(&stamp_before)
-                && wal_after.as_ref().map_or(0, |s| s.len) == 0
-                && shm_after.is_none()
-            {
+            let sidecars_unchanged = if wal_before.is_none() {
+                wal_after.is_none() && shm_after == shm_before
+            } else {
+                wal_after.as_ref().map_or(0, |s| s.len) == 0 && shm_after.is_none()
+            };
+            if stamp_after.as_ref() == Some(&stamp_before) && sidecars_unchanged {
                 return result.map_err(sqlite);
             }
             continue;

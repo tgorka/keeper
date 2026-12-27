@@ -1086,10 +1086,12 @@ fn with_readonly_keeper_db<T>(
         let shm_before = db_file_stamp(&shm_path)?;
         let wal_len_before = wal_before.as_ref().map_or(0, |s| s.len);
 
-        if wal_len_before == 0 && shm_before.is_none() {
-            // Checkpointed / clean WAL DB with no active writer: `immutable=1`
-            // skips WAL/SHM creation completely (zero sidecars written). Verify
-            // the file stamp and sidecar absence afterward so a concurrent
+        if wal_before.is_none() || (wal_len_before == 0 && shm_before.is_none()) {
+            // Either `-wal` is absent (even if a leftover `-shm` exists —
+            // opening `readonly_shm=1` without `-wal` would still let SQLite's
+            // `sqlite3WalOpen` create a new `-wal` file!), or `-wal` is 0 bytes
+            // with no `-shm`. Use `immutable=1` (zero WAL/SHM creation) and
+            // verify the file stamp + WAL absence afterward so any concurrent
             // writer starting mid-read forces a retry under WAL locks.
             let uri = sqlite_readonly_uri(&db_path, "mode=ro&immutable=1")?;
             let conn = Connection::open_with_flags(&uri, flags).map_err(|error| {
@@ -1100,10 +1102,12 @@ fn with_readonly_keeper_db<T>(
             let stamp_after = db_file_stamp(&db_path)?;
             let wal_after = db_file_stamp(&wal_path)?;
             let shm_after = db_file_stamp(&shm_path)?;
-            if stamp_after.as_ref() == Some(&stamp_before)
-                && wal_after.as_ref().map_or(0, |s| s.len) == 0
-                && shm_after.is_none()
-            {
+            let sidecars_unchanged = if wal_before.is_none() {
+                wal_after.is_none() && shm_after == shm_before
+            } else {
+                wal_after.as_ref().map_or(0, |s| s.len) == 0 && shm_after.is_none()
+            };
+            if stamp_after.as_ref() == Some(&stamp_before) && sidecars_unchanged {
                 return result.map(Some).map_err(|error| {
                     CoreError::Internal(format!("could not read keeper.db: {error}"))
                 });
@@ -2957,6 +2961,29 @@ mod move_sides_tests {
                 .expect("mtime after"),
             mtime_before,
             "keeper.db mtime must remain untouched"
+        );
+
+        // Also cover `-shm` present with `-wal` absent: must NEVER create `-wal`!
+        let shm_path = dir.path().join("keeper.db-shm");
+        std::fs::write(&shm_path, []).expect("plant shm without wal");
+        let entries_with_shm = list_dir(dir.path());
+        assert_eq!(
+            entries_with_shm,
+            vec!["keeper.db".to_owned(), "keeper.db-shm".to_owned()]
+        );
+        let snap2 = read_keeper_db_readonly(dir.path(), &["account.settings_preview_opt_in"])
+            .expect("readonly snapshot with shm and no wal");
+        assert_eq!(
+            snap2
+                .settings
+                .get("favorites_collapsed")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            list_dir(dir.path()),
+            entries_with_shm,
+            "existing -shm without -wal must NEVER cause SQLite to create keeper.db-wal"
         );
     }
 

@@ -246,7 +246,7 @@ mod drives {
     /// The person's own drives on this Mac; with `recordings`, what arrived in those
     /// it is named for, and what each of `folders` holds.
     pub(super) fn read(
-        dir: Option<&std::path::Path>,
+        dir: &std::path::Path,
         device: &str,
         recordings: bool,
         folders: Vec<(String, String)>,
@@ -268,14 +268,9 @@ mod drives {
         Ok(read.collect())
     }
 
-    fn asked(
-        dir: Option<&std::path::Path>,
-        ask: &ArrivalsAsk,
-    ) -> Result<Vec<ArrivalsDrive>, String> {
-        if let Some(dir) = dir {
-            if !crate::ipc::state::may_work_now(dir) {
-                return Err(crate::ipc::state::locked_sentence().to_owned());
-            }
+    fn asked(dir: &std::path::Path, ask: &ArrivalsAsk) -> Result<Vec<ArrivalsDrive>, String> {
+        if !crate::ipc::state::may_work_now(dir) {
+            return Err(crate::ipc::state::locked_sentence().to_owned());
         }
         if crate::hq_ipc::in_daemon_mode() {
             let args = serde_json::to_value(ask).map_err(|error| error.to_string())?;
@@ -321,7 +316,7 @@ mod drives {
     use super::Drive;
 
     pub(super) fn read(
-        _dir: Option<&std::path::Path>,
+        _dir: &std::path::Path,
         _device: &str,
         _recordings: bool,
         _folders: Vec<(String, String)>,
@@ -414,14 +409,11 @@ fn power() -> Option<bool> {
 }
 
 /// Whether the drive is still named for this Mac.
-pub(crate) fn is_still_ours(of: &Arriving) -> bool {
-    let dir = jobs::app().and_then(|app| app.state::<AppState>().platform.data_dir().ok());
-    if let Some(dir) = dir.as_deref() {
-        if !crate::ipc::state::may_work_now(dir) {
-            return false;
-        }
+pub(crate) fn is_still_ours(data_dir: &Path, of: &Arriving) -> bool {
+    if !crate::ipc::state::may_work_now(data_dir) {
+        return false;
     }
-    match drives::read(dir.as_deref(), &of.device, false, Vec::new()) {
+    match drives::read(data_dir, &of.device, false, Vec::new()) {
         Ok(drives) => drives.iter().any(|drive| {
             drive.id == of.drive && transcriber::named(&drive.words) == Some(of.device.as_str())
         }),
@@ -458,7 +450,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
             .map(|wrote| (wrote.drive.clone(), wrote.folder.clone()))
             .collect()
     });
-    let mut drives = drives::read(Some(&dir), &device, true, folders)?;
+    let mut drives = drives::read(&dir, &device, true, folders)?;
     take_away(&dir, &drives);
 
     let free = || {
@@ -513,7 +505,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
                 return Ok(());
             }
             // Its rows may have moved on while it came: only what they name is heard.
-            let whole = drives::read(Some(&dir), &device, true, Vec::new())?
+            let whole = drives::read(&dir, &device, true, Vec::new())?
                 .into_iter()
                 .filter(|one| one.id == drive)
                 .flat_map(|one| one.arrivals.unwrap_or_default())
@@ -697,7 +689,7 @@ fn settings_vm(dir: &Path) -> ArrivalsVm {
     let Some(device) = this_device(dir) else {
         return refused(NOT_BOUND);
     };
-    match drives::read(Some(dir), &device, false, Vec::new()) {
+    match drives::read(dir, &device, false, Vec::new()) {
         Ok(drives) => ArrivalsVm {
             drives: drives
                 .into_iter()

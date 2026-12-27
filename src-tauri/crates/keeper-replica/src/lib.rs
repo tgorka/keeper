@@ -1185,10 +1185,20 @@ struct Owner {
 }
 
 impl Owner {
+    #[cfg(test)]
     fn open(
         spec: &ReplicaSpec,
         gate: Arc<AtomicBool>,
         wake: Sender<Command>,
+    ) -> Result<Owner, ReplicaError> {
+        Self::open_with_exclusions(spec, gate, wake, &[])
+    }
+
+    fn open_with_exclusions(
+        spec: &ReplicaSpec,
+        gate: Arc<AtomicBool>,
+        wake: Sender<Command>,
+        exclude_scope_keys: &[String],
     ) -> Result<Owner, ReplicaError> {
         let path = spec
             .path
@@ -1240,9 +1250,36 @@ impl Owner {
         if !linked {
             client.set_transport_enabled(&mut transport, false);
         }
+        let units_to_subscribe: Vec<_> = spec
+            .units
+            .iter()
+            .filter(|unit| {
+                !unit
+                    .scopes
+                    .keys()
+                    .any(|key| exclude_scope_keys.iter().any(|excluded| excluded == key))
+            })
+            .map(|unit| unit.scopes.clone())
+            .collect();
         client
-            .subscribe_many(spec.units.iter().map(|unit| unit.scopes.clone()).collect())
+            .subscribe_many(units_to_subscribe)
             .map_err(ReplicaError::Client)?;
+        // Reconcile persisted unit registrations (both completed and pending)
+        // BEFORE the owner thread begins any network pull round.
+        if !exclude_scope_keys.is_empty() {
+            let existing = client.units().map_err(ReplicaError::Client)?;
+            for record in existing {
+                if record
+                    .scopes
+                    .keys()
+                    .any(|key| exclude_scope_keys.iter().any(|excluded| excluded == key))
+                {
+                    client
+                        .unsubscribe(&record.id)
+                        .map_err(ReplicaError::Client)?;
+                }
+            }
+        }
         let outbox = client.status_snapshot().outbox;
         let link = if linked {
             LinkState::Connecting
@@ -2344,9 +2381,31 @@ impl SyncularReplica {
         )
     }
 
+    /// Open a replica while stripping any persisted (completed or pending)
+    /// unit registrations whose scope keys appear in `exclude_scope_keys`
+    /// inside [`Owner::open_with_exclusions`] BEFORE any network pull runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`SyncularReplica::open`].
+    pub fn open_excluding_scope_keys(
+        spec: ReplicaSpec,
+        exclude_scope_keys: Vec<String>,
+    ) -> Result<SyncularReplica, ReplicaError> {
+        Self::open_with_exclusions(spec, None, exclude_scope_keys)
+    }
+
     fn open_with(
         spec: ReplicaSpec,
         pull_only: Option<PullOnly>,
+    ) -> Result<SyncularReplica, ReplicaError> {
+        Self::open_with_exclusions(spec, pull_only, Vec::new())
+    }
+
+    fn open_with_exclusions(
+        spec: ReplicaSpec,
+        pull_only: Option<PullOnly>,
+        exclude_scope_keys: Vec<String>,
     ) -> Result<SyncularReplica, ReplicaError> {
         let only_pull = pull_only.is_some();
         let path = spec
@@ -2376,12 +2435,14 @@ impl SyncularReplica {
         let thread = std::thread::Builder::new()
             .name(format!("hq-{}", spec.database))
             .spawn(move || {
-                let opened = Owner::open(&spec, owner_gate, wake).and_then(|mut owner| {
-                    if only_pull {
-                        owner.admit_pull_only()?;
-                    }
-                    Ok(owner)
-                });
+                let opened =
+                    Owner::open_with_exclusions(&spec, owner_gate, wake, &exclude_scope_keys)
+                        .and_then(|mut owner| {
+                            if only_pull {
+                                owner.admit_pull_only()?;
+                            }
+                            Ok(owner)
+                        });
                 match opened {
                     Ok(owner) => {
                         let _ = ready.send(Ok((
@@ -2978,6 +3039,39 @@ impl Drop for SyncularReplica {
 
 /// Opens [`SyncularReplica`]s.
 pub struct SyncularOpener;
+
+impl SyncularOpener {
+    /// Returns an [`Opener`] that queries `excluded_scope_keys` on every open
+    /// and reconciles persisted (completed or pending) unit registrations out
+    /// of `_syncular_units` BEFORE the owner thread starts any network pull.
+    pub fn excluding_scope_keys<F>(excluded_scope_keys: F) -> FilteringSyncularOpener
+    where
+        F: Fn() -> Vec<String> + Send + Sync + 'static,
+    {
+        FilteringSyncularOpener {
+            excluded_scope_keys: Arc::new(excluded_scope_keys),
+        }
+    }
+}
+
+/// [`Opener`] backed by [`SyncularOpener`] that strips excluded persisted unit
+/// scope keys before network activity begins.
+pub struct FilteringSyncularOpener {
+    excluded_scope_keys: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+}
+
+impl Opener for FilteringSyncularOpener {
+    fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
+        let excluded = (self.excluded_scope_keys)();
+        Ok(Arc::new(SyncularReplica::open_excluding_scope_keys(
+            spec, excluded,
+        )?))
+    }
+
+    fn remove(&self, replica: &Path) -> std::io::Result<()> {
+        SyncularOpener.remove(replica)
+    }
+}
 
 impl Opener for SyncularOpener {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
@@ -5168,5 +5262,96 @@ pub(crate) mod tests {
             "unsubscribed unit must stay absent across replica reopen"
         );
         reopened.stop();
+    }
+
+    /// Reopening a replica that holds BOTH a completed/granted `settings_owner`
+    /// registration AND a pending unpulled `settings_owner` registration with
+    /// `open_with_exclusions(..., &["settings_owner"])` MUST strip BOTH from
+    /// `_syncular_units` BEFORE the owner thread starts any network pull round.
+    #[test]
+    fn open_with_exclusions_strips_persisted_completed_and_pending_settings_owner_before_pull() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = linked(dir.path(), 9);
+        let completed_unit = Unit::of("settings_owner", "ana");
+        let pending_unit = Unit::of("settings_owner", "bob");
+        let keep_unit = Unit::of("actor", "ana");
+
+        {
+            let (wake, _woken) = mpsc::channel();
+            let mut owner =
+                Owner::open(&spec, Arc::new(AtomicBool::new(true)), wake).expect("open");
+            ask(&mut owner, |reply| {
+                Command::Subscribe(completed_unit.clone(), reply)
+            });
+            ask(&mut owner, |reply| {
+                Command::Subscribe(pending_unit.clone(), reply)
+            });
+            ask(&mut owner, |reply| {
+                Command::Subscribe(keep_unit.clone(), reply)
+            });
+            owner.stop();
+        }
+
+        // Simulate one unit already completed/granted (cursor >= 0, echo set)
+        // and the second unit still pending (cursor = -1, never pulled).
+        {
+            let conn = rusqlite::Connection::open(&spec.path).expect("open sqlite");
+            let updated = conn
+                .execute(
+                    "UPDATE _syncular_units \
+                     SET status = 'active', cursor = 5, bootstrap_state = NULL, \
+                         echo = '[{\"table\":\"settings_values\",\"status\":\"active\",\"scopes\":{\"settings_owner\":[\"ana\"]}}]' \
+                     WHERE scopes LIKE '%\"ana\"%' AND scopes LIKE '%settings_owner%'",
+                    [],
+                )
+                .expect("mark completed unit");
+            assert_eq!(updated, 1, "expected completed settings_owner row");
+            let pending_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM _syncular_units \
+                     WHERE scopes LIKE '%\"bob\"%' AND scopes LIKE '%settings_owner%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count pending");
+            assert_eq!(pending_rows, 1, "expected pending settings_owner row");
+        }
+
+        // Reopen with `settings_owner` excluded (unopted S2 device): BOTH rows
+        // must be removed BEFORE `Owner::open_with_exclusions` returns (i.e.
+        // before `owner.run` can issue any network pull).
+        let (wake2, _woken2) = mpsc::channel();
+        let mut reopened = Owner::open_with_exclusions(
+            &spec,
+            Arc::new(AtomicBool::new(true)),
+            wake2,
+            &["settings_owner".to_owned()],
+        )
+        .expect("reopen excluding settings_owner");
+        let remaining = reopened.client.units().expect("remaining units");
+        assert!(
+            !remaining
+                .iter()
+                .any(|u| u.scopes.contains_key("settings_owner")),
+            "both completed and pending settings_owner units must be stripped before pull: {remaining:?}"
+        );
+        assert!(
+            remaining.iter().any(|u| u.scopes == keep_unit.scopes),
+            "unrelated persisted units must remain intact"
+        );
+        reopened.stop();
+
+        // Verify via SyncularOpener::excluding_scope_keys too (no pull ran).
+        let opener = SyncularOpener::excluding_scope_keys(|| vec!["settings_owner".to_owned()]);
+        let replica = opener.open(spec.clone()).expect("opener opens");
+        assert!(
+            replica
+                .granted("settings_values", "settings_owner")
+                .expect("granted")
+                .is_empty(),
+            "reopened unopted replica must report zero settings_owner grants"
+        );
+        replica.close();
+        replica.join();
     }
 }

@@ -99,28 +99,32 @@ pub(crate) fn clear_seeded(data_dir: &Path, account_id: &str) {
 
 /// Canonical read-only lookup of this installation's Story S2 preview opt-in
 /// decision (`Some("1")` = opted in, `Some("0")` = explicitly opted out,
-/// `None` = confirmed unset or explicitly cleared via `"unset"` tombstone).
+/// `None` = confirmed unset, tombstoned `"unset"`, or invalid/empty present
+/// authoritative row).
 ///
 /// On desktop (`macos`/`linux`) `wire/state.db` is checked FIRST via a
 /// fallible getter; fallback to `keeper.db` happens ONLY after a confirmed
-/// missing row (`Ok(None)`), NEVER after a read error or an `"unset"`
-/// tombstone written by daemon-side forget, so neither transient failures nor
-/// daemon-only `hq_server_forget` can resurrect stale `keeper.db` consent.
+/// missing row (`Ok(None)`), NEVER after a read error, an `"unset"` tombstone,
+/// or an existing empty/whitespace row.
 pub(crate) fn preview_opt_in_decision(data_dir: &Path) -> Result<Option<String>, String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(raw) = crate::wire::preview_opt_in_raw(data_dir)? {
-        if raw == "unset" {
-            return Ok(None);
-        }
-        return Ok(Some(raw));
+        return match raw.as_str() {
+            "1" => Ok(Some("1".to_owned())),
+            "0" => Ok(Some("0".to_owned())),
+            _ => Ok(None),
+        };
     }
     keeper_core::org_account::settings_sync::read_setting_readonly(
         data_dir,
         "account.settings_preview_opt_in",
     )
     .map(|opt| {
-        opt.map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty() && v != "unset")
+        opt.and_then(|v| match v.trim() {
+            "1" => Some("1".to_owned()),
+            "0" => Some("0".to_owned()),
+            _ => None,
+        })
     })
     .map_err(|error| error.to_string())
 }
@@ -1254,10 +1258,36 @@ mod tests {
             None
         );
 
-        // 6. Finding #2: unreadable authoritative `wire/state.db` MUST fail
-        //    closed (Err) and NEVER fall back to stale `"1"` in `keeper.db`.
+        // 6. Round 4 #5: an existing empty or whitespace-only authoritative row
+        //    in `wire/state.db` MUST NOT look absent and fall back to stale `"1"`
+        //    in `keeper.db`.
         registry::set_setting(dir.path(), "account.settings_preview_opt_in", "1")
             .expect("stale keeper.db opt-in");
+        for blank in ["", "   "] {
+            {
+                let lock =
+                    keeper_wire_api::DataLock::acquire(dir.path(), "blank-row-test").expect("lock");
+                let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
+                store
+                    .set(keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN, blank)
+                    .expect("write blank authoritative row");
+                assert_eq!(
+                    store
+                        .try_account_settings_preview_opt_in_raw()
+                        .expect("present empty row"),
+                    Some(String::new())
+                );
+                assert!(!store.account_settings_preview_opted_in());
+            }
+            assert_eq!(
+                preview_opt_in_decision(dir.path()).expect("blank authoritative row"),
+                None,
+                "present blank authoritative row ({blank:?}) must NEVER fall back to stale keeper.db '1'"
+            );
+        }
+
+        // 7. Finding #2: unreadable authoritative `wire/state.db` MUST fail
+        //    closed (Err) and NEVER fall back to stale `"1"` in `keeper.db`.
         let state_db = dir.path().join(keeper_daemon::state::STATE_DB);
         std::fs::write(&state_db, b"not a valid sqlite database").expect("corrupt wire/state.db");
         assert!(
@@ -1310,7 +1340,27 @@ mod tests {
             Some("1")
         );
 
-        // Clean up background follower spawned by production opt-in.
-        crate::account_ipc::stop_embedded_opt_in_follower_for_forget();
+        // Clean up background follower spawned by production opt-in, AND verify
+        // `clear_embedded_preview_state` propagates failure on corrupt store
+        // rather than falsely reporting success.
+        crate::account_ipc::clear_embedded_preview_state(&dir_path)
+            .await
+            .expect("embedded clear succeeds on healthy store");
+        assert_eq!(
+            preview_opt_in_decision(&dir_path).expect("cleared to None"),
+            None
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let state_db = dir_path.join(keeper_daemon::state::STATE_DB);
+            std::fs::write(&state_db, b"corrupt sqlite bytes").expect("corrupt state.db");
+            assert!(
+                crate::account_ipc::clear_embedded_preview_state(&dir_path)
+                    .await
+                    .is_err(),
+                "clear_embedded_preview_state must fail loudly when authoritative wire/state.db cannot be cleared"
+            );
+        }
     }
 }

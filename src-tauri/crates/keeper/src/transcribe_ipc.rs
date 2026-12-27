@@ -1386,7 +1386,7 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
     if job
         .arriving
         .as_ref()
-        .is_some_and(|arriving| !arrivals::is_still_ours(arriving))
+        .is_some_and(|arriving| !arrivals::is_still_ours(&data_dir, arriving))
     {
         return Err(Stop::GaveWay);
     }

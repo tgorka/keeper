@@ -428,9 +428,29 @@ impl DaemonHq {
             },
         ));
         let hosts_dir = data_dir.to_path_buf();
+        let opt_in_dir = data_dir.to_path_buf();
+        // Story S2: reconcile any persisted `settings_owner` registration
+        // (completed or pending) out of `_syncular_units` BEFORE the replica
+        // owner thread starts any network pull whenever this device is locked
+        // or not explicitly opted in (`"1"`).
+        let opener = keeper_replica::SyncularOpener::excluding_scope_keys(move || {
+            let opted_in = crate::state::may_work_now(&opt_in_dir)
+                && crate::state::read_setting_readonly(
+                    &opt_in_dir,
+                    crate::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|raw| raw.trim() == "1");
+            if opted_in {
+                Vec::new()
+            } else {
+                vec!["settings_owner".to_owned()]
+            }
+        });
         let hq = Hq::new(
             platform,
-            Arc::new(keeper_replica::SyncularOpener),
+            Arc::new(opener),
             Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
             account,
             "keeper".to_owned(),
