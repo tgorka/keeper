@@ -16,6 +16,7 @@ workspace = true
 futures-core = { workspace = true }
 keeper-link-api = { path = "../keeper-link-api" }
 keeper-ports = { path = "../keeper-ports" }
+keeper-private = { path = "../keeper-private" }
 keeper-rooms-api = { path = "../keeper-rooms-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 serde = { workspace = true }

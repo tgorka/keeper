@@ -159,7 +159,28 @@ pub(crate) fn revisions_in(
         .collect()
 }
 
-/// What a note held at the manifest revision `rev` (its event id).
+/// The raw bytes a note held at the manifest revision `rev` (its event id).
+pub(crate) fn revision_bytes_in(
+    files: &Files,
+    held: &HeldDrive,
+    vault: &Vault,
+    rel: &str,
+    rev: &str,
+) -> Option<Vec<u8>> {
+    let revisions = files
+        .revisions(&held.drive, &drive_rel(vault, rel), HISTORY_MAX)
+        .ok()?;
+    let found = revisions.iter().find(|revision| revision.event_id == rev)?;
+    files
+        .revision_bytes(found)
+        .inspect_err(
+            |error| tracing::info!(%error, "notes: a drive revision's bytes were not read"),
+        )
+        .ok()
+}
+
+/// What a note held at the manifest revision `rev` (its event id), decoded for
+/// editor display.
 pub(crate) fn revision_text_in(
     files: &Files,
     held: &HeldDrive,
@@ -167,16 +188,7 @@ pub(crate) fn revision_text_in(
     rel: &str,
     rev: &str,
 ) -> Option<String> {
-    let revisions = files
-        .revisions(&held.drive, &drive_rel(vault, rel), HISTORY_MAX)
-        .ok()?;
-    let found = revisions.iter().find(|revision| revision.event_id == rev)?;
-    let bytes = files
-        .revision_bytes(found)
-        .inspect_err(
-            |error| tracing::info!(%error, "notes: a drive revision's bytes were not read"),
-        )
-        .ok()?;
+    let bytes = revision_bytes_in(files, held, vault, rel, rev)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -237,6 +249,11 @@ pub(crate) fn revisions(vault: &Vault, rel: &str, limit: u32) -> Vec<NoteRevisio
 
 pub(crate) fn head_rev(vault: &Vault, rel: &str) -> Option<String> {
     revisions(vault, rel, 1).into_iter().next().map(|vm| vm.rev)
+}
+
+pub(crate) fn revision_bytes(vault: &Vault, rel: &str, rev: &str) -> Option<Vec<u8>> {
+    let (held, files, _) = opened(vault)?;
+    revision_bytes_in(&files, &held, vault, rel, rev)
 }
 
 pub(crate) fn revision_text(vault: &Vault, rel: &str, rev: &str) -> Option<String> {

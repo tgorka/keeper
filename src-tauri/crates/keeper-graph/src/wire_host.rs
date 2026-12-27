@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use keeper_files_api::hand_in::HandIn;
 use keeper_ports::Source;
+use keeper_private::Door;
 use keeper_runtime_api::{
-    DomainRef, Door, EdgeFacts, ErrorCode, Facts, FileAt, OpError, OpenProposals, ProposalMade,
-    WireHost, WirePolicy,
+    Addressed, DomainRef, Door as WireDoor, EdgeFacts, ErrorCode, Facts, FileAt, OpError,
+    OpenProposals, ProposalMade, WireHost, WirePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -311,11 +312,11 @@ fn status_in(source: &Source, table: &str, proposal_id: &str, revision: &str) ->
         .map(ToOwned::to_owned)
 }
 
-fn door_name(door: Door) -> &'static str {
+fn door_name(door: WireDoor) -> &'static str {
     match door {
-        Door::Cli => "cli",
-        Door::Mcp => "mcp",
-        Door::Web => "web",
+        WireDoor::Cli => "cli",
+        WireDoor::Mcp => "mcp",
+        WireDoor::Web => "web",
     }
 }
 
@@ -334,7 +335,24 @@ pub struct GraphWireHost {
     data_dir: PathBuf,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     vaults: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    door: Door,
+    /// The drive a vault's notes are of ([`GraphWireHost::with_drives`]).
+    drive_of: Box<DriveOf>,
 }
+
+/// Where a synced notes vault lives inside a domain's drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultPlace {
+    pub domain: DomainRef,
+    pub drive: String,
+    /// Vault root subfolder relative to the drive root (`""` for the drive root).
+    pub subfolder: String,
+    /// Vault's configured default template, when known to this host.
+    pub default_template: Option<String>,
+}
+
+/// The domain, drive, subfolder and optional default template of a vault, by id.
+pub type DriveOf = dyn Fn(&str) -> Option<VaultPlace> + Send + Sync;
 
 impl GraphWireHost {
     /// Creates a new [`GraphWireHost`] from a policy supplier, held domains,
@@ -356,7 +374,18 @@ impl GraphWireHost {
             data_dir,
             clock,
             vaults: Box::new(Vec::new),
+            door: Door::unread(),
+            drive_of: Box::new(|_| None),
         }
+    }
+
+    /// The same host, telling what is marked private by `door`, which its modules
+    /// read their domains through as well. Without one no text can be read, so
+    /// whatever can hold a tag counts as private.
+    #[must_use]
+    pub fn behind(mut self, door: Door) -> Self {
+        self.door = door;
+        self
     }
 
     /// The same host, reaching the notes vaults `vaults` answers at each call
@@ -365,6 +394,18 @@ impl GraphWireHost {
     #[must_use]
     pub fn with_vaults(mut self, vaults: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
         self.vaults = Box::new(vaults);
+        self
+    }
+
+    /// The same host, telling of a vault's notes by the drive and subfolder they
+    /// are of. A note of a synced vault whose drive cannot be resolved counts as
+    /// private: nothing here can tell.
+    #[must_use]
+    pub fn with_drives(
+        mut self,
+        drive_of: impl Fn(&str) -> Option<VaultPlace> + Send + Sync + 'static,
+    ) -> Self {
+        self.drive_of = Box::new(drive_of);
         self
     }
 
@@ -384,6 +425,20 @@ impl GraphWireHost {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// `read` with the server, the replica and the drive place the notes of `vault` are of.
+    fn of_vault<T>(
+        &self,
+        vault: &str,
+        read: impl FnOnce(&str, &Source, &VaultPlace) -> T,
+    ) -> Option<T> {
+        let place = (self.drive_of)(vault)?;
+        Some(read(
+            &place.domain.server,
+            self.source(&place.domain)?,
+            &place,
+        ))
     }
 
     /// Returns the local replica [`Source`] for `domain`, if this device holds it.
@@ -536,6 +591,68 @@ impl WireHost for GraphWireHost {
             Some(source) => Box::new(ReplicaFacts { source }),
             None => Box::new(EmptyFacts),
         }
+    }
+
+    fn names_private(&self, place: &Addressed, input: &Value, changes: bool) -> bool {
+        let named = match place {
+            Addressed::Domain(domain) => self
+                .source(domain)
+                .map(|source| self.door.names(&domain.server, source, input, changes)),
+            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, place| {
+                self.door.names_note(
+                    server,
+                    source,
+                    keeper_private::NoteVault {
+                        drive: &place.drive,
+                        subfolder: &place.subfolder,
+                        default_template: place.default_template.as_deref(),
+                    },
+                    input,
+                    changes,
+                )
+            }) {
+                Some(result) => Some(result),
+                None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
+                    return false;
+                }
+                None => None,
+            },
+        };
+        match named {
+            Some(Ok(named)) => named,
+            Some(Err(error)) => {
+                tracing::warn!(%error, "whether something private was asked for is not known");
+                true
+            }
+            None => true,
+        }
+    }
+
+    fn without_private(&self, place: &Addressed, answer: Value) -> Option<Value> {
+        let told = match place {
+            Addressed::Domain(domain) => self
+                .source(domain)
+                .map(|source| self.door.without(&domain.server, source, answer)),
+            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, place| {
+                self.door.without_notes(
+                    server,
+                    source,
+                    &place.drive,
+                    &place.subfolder,
+                    answer.clone(),
+                )
+            }) {
+                Some(result) => Some(result),
+                None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
+                    return Some(answer);
+                }
+                None => None,
+            },
+        };
+        told?.unwrap_or_else(|error| {
+            tracing::warn!(%error, "whether an answer says something private is not known");
+            None
+        })
     }
 
     fn actor(&self, domain: &DomainRef) -> Option<String> {

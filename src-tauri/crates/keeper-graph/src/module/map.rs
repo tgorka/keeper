@@ -91,12 +91,13 @@ impl Module for GraphMap {
         bind!(b, f, read, "graph.rules", rules);
         let facade = Arc::clone(f);
         b.read("graph.search", move |context, input| {
-            let facade = Arc::clone(&facade);
+            let facade = facade.reads_for(context.caller());
             let local = context.caller().is_local();
             async move { facade.search(context.witness(), local, input).await }
         });
         let facade = Arc::clone(f);
         b.stream("graph.watch", move |context, input| {
+            let facade = facade.reads_for(context.caller());
             facade.watch(context.witness(), input)
         });
     }

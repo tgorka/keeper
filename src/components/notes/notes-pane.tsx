@@ -43,9 +43,18 @@
  */
 
 import { FilterX, Folder, Layers, NotebookPen, NotebookText, Search, Tags } from "lucide-react";
-import { Fragment, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  Fragment,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useStore } from "zustand";
 import { ShareSelection, type ViewPairing } from "@/components/context-view/share-selection";
+import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { type SurfaceRail, useSurfaceColumn } from "@/components/layout/surface-column";
 import { NoteDeleteDialog } from "@/components/notes/note-delete-dialog";
@@ -74,6 +83,8 @@ import { logFailure } from "@/lib/failure";
 import type { NoteRailVaultVm, NoteRowVm, NoteSpaceVm } from "@/lib/ipc/client";
 import { notesSubscribeSearch, notesUnsubscribeChanges } from "@/lib/ipc/client";
 import { ALL_SPACE_ID } from "@/lib/notes/all-spaces";
+import { STONE_BAR_PX } from "@/lib/places/stone-room";
+import { useRoom } from "@/lib/room/room";
 import { columnFoldStore } from "@/lib/stores/column-fold";
 import { documentKey, notesEditorStore } from "@/lib/stores/notes-editor";
 import {
@@ -104,6 +115,7 @@ import {
 } from "@/lib/stores/notes-vaults";
 import { activePanel, panelsStore, usePanelsStore } from "@/lib/stores/panels";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { cn } from "@/lib/utils";
 
 /** What a failed verb reads as when the rejection carries no message. */
 const NOTES_ACTION_FAILED = "keeper could not do that to this note.";
@@ -592,6 +604,118 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
   const rail = useSurfaceColumn("notes-rail", { rail: railRail });
   const list = useSurfaceColumn("notes-list", { rail: listRail });
 
+  // Multi-stone layout over the River (D-123): position the exact same flat siblings directly
+  // onto `room.faces` without adding wrappers or changing keys, so `<PanelStrip />` / the note
+  // editor stays mounted once across 3 stones <-> 2 stones <-> 1 stone <-> full screen.
+  const room = useRoom();
+  const faces =
+    room.size === "stone" &&
+    room.faces !== null &&
+    room.faces.list !== undefined &&
+    room.faces.editor !== undefined
+      ? room.faces
+      : null;
+
+  let railStyle: CSSProperties = rail.rootProps.style;
+  let listStyle: CSSProperties = list.rootProps.style;
+  let editorStyle: CSSProperties | undefined;
+  let dockStyle: CSSProperties | undefined;
+
+  if (faces !== null) {
+    const stripPx = FOLD_STRIP.widthPx;
+    const listFace = faces.list;
+    const editorFace = faces.editor;
+    if (faces.rail !== undefined) {
+      railStyle = {
+        position: "absolute",
+        left: faces.rail.left,
+        top: faces.rail.top,
+        width: rail.folded ? stripPx : faces.rail.width,
+        height: faces.rail.height,
+        minWidth: 0,
+      };
+      listStyle = {
+        position: "absolute",
+        left: listFace.left,
+        top: listFace.top,
+        width: list.folded ? stripPx : listFace.width,
+        height: listFace.height,
+        minWidth: 0,
+      };
+    } else if (!rail.folded && list.folded) {
+      const railWidth = Math.max(0, listFace.width - stripPx);
+      railStyle = {
+        position: "absolute",
+        left: listFace.left,
+        top: listFace.top,
+        width: railWidth,
+        height: listFace.height,
+        minWidth: 0,
+      };
+      listStyle = {
+        position: "absolute",
+        left: listFace.left + railWidth,
+        top: listFace.top,
+        width: stripPx,
+        height: listFace.height,
+        minWidth: 0,
+      };
+    } else if (rail.folded && list.folded) {
+      railStyle = {
+        position: "absolute",
+        left: listFace.left,
+        top: listFace.top,
+        width: stripPx,
+        height: listFace.height,
+        minWidth: 0,
+      };
+      listStyle = {
+        position: "absolute",
+        left: listFace.left + stripPx,
+        top: listFace.top,
+        width: stripPx,
+        height: listFace.height,
+        minWidth: 0,
+      };
+    } else {
+      railStyle = {
+        position: "absolute",
+        left: listFace.left,
+        top: listFace.top,
+        width: stripPx,
+        height: listFace.height,
+        minWidth: 0,
+      };
+      listStyle = {
+        position: "absolute",
+        left: listFace.left + stripPx,
+        top: listFace.top,
+        width: Math.max(0, listFace.width - stripPx),
+        height: listFace.height,
+        minWidth: 0,
+      };
+    }
+    const editorTop = editorFace.top + STONE_BAR_PX;
+    const editorHeight = Math.max(0, editorFace.height - STONE_BAR_PX);
+    const editorWidth = Math.max(0, editorFace.width - stripPx);
+    editorStyle = {
+      position: "absolute",
+      left: editorFace.left,
+      top: editorTop,
+      width: editorWidth,
+      height: editorHeight,
+      minWidth: 0,
+    };
+    dockStyle = {
+      position: "absolute",
+      left: editorFace.left + editorWidth,
+      top: editorTop,
+      width: stripPx,
+      height: editorHeight,
+      minWidth: 0,
+    };
+  }
+
   return (
     // `min-w-0` is the whole of this surface fitting its window, and it is not
     // defensive: measured in Chromium against this exact chain at a 1000px
@@ -613,13 +737,16 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
     // and a `ResizeObserver` re-measure (which cannot help a box that was never
     // given a smaller width). The floor belongs on the item that has the
     // content-based minimum, and that is this row.
-    <div className="flex min-h-0 min-w-0 flex-1">
+    <div className={cn("flex min-h-0 min-w-0 flex-1", faces !== null && "relative")}>
       {/* Pane 1 — the scope column (Story 48.1: it folds, and it resizes). */}
       <nav
         // No `aria-label` here: the column's own chrome draws the visible name
         // and `rootProps` points this region's `aria-labelledby` at it, so the
         // region and the heading a reader hears are one string (Story 48.3).
         {...rail.rootProps}
+        style={railStyle}
+        data-face={faces === null ? undefined : faces.rail !== undefined ? "rail" : "list"}
+        data-face-end={faces?.rail !== undefined ? "" : undefined}
         className="flex h-full min-h-0 flex-col overflow-hidden border-border border-r bg-sidebar last:border-r-0"
       >
         {rail.chrome}
@@ -660,13 +787,16 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
           </>
         )}
       </nav>
-      {rail.seam}
+      {faces === null ? rail.seam : null}
 
       {/* Pane 2 — the list. The primary surface (UX-DR37). */}
       {/* biome-ignore lint/a11y/noStaticElementInteractions: the column hosts the Esc chip-walk so it works from a row as well as from the bar; every control inside stays independently operable. */}
       <div
         onKeyDown={onColumnKeyDown}
         {...list.rootProps}
+        style={listStyle}
+        data-face={faces === null ? undefined : "list"}
+        data-face-end={faces !== null ? "" : undefined}
         className="flex h-full min-h-0 flex-col overflow-hidden border-border border-r bg-background last:border-r-0"
       >
         {list.chrome}
@@ -775,7 +905,7 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
           </>
         )}
       </div>
-      {list.seam}
+      {faces === null ? list.seam : null}
 
       {/* Pane 3 — the panels (Story 46.12).
 
@@ -795,13 +925,21 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
           one. Before this story it was, because a single editor slot had to be
           told which note; now the panel holds the note and the rail filters the
           list. `NotePanelBody` says so out loud if the vault is actually gone. */}
-      <PanelStrip emptySentence={NOTES_PANEL_EMPTY_SENTENCE} />
+      <PanelStrip
+        emptySentence={NOTES_PANEL_EMPTY_SENTENCE}
+        face={faces === null ? undefined : "editor"}
+        style={editorStyle}
+      />
       {/* Pane 4 — the assistant (UX-DR130, 109.28): the default agent's chat
           on the note's drive, docked right of the panels so the note stays in
           the middle. Its seam is on its left, and it starts folded: opening it
           is what ticks the note's drive for the agent, and what you send from
           it tells the agent which note is in front of you. */}
-      <NotesAgentDock />
+      <NotesAgentDock
+        face={faces === null ? undefined : "editor"}
+        style={dockStyle}
+        hideSeam={faces !== null}
+      />
       <NotesRoom />
       {naming !== null && (
         <SpaceNamePopover

@@ -1,5 +1,5 @@
 import { MessagesSquare, Plus } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { NewSession } from "@/components/agents/new-session";
 import { SessionView } from "@/components/agents/session-view";
 import { useSurfaceColumn } from "@/components/layout/surface-column";
@@ -32,7 +32,15 @@ export const NEW_CONVERSATION_LABEL = "New conversation";
 export const DOCK_FOLDS_RAIL_BELOW_PX = 1136;
 export const DRIVE_NOTICE_LABEL = "The note's drive";
 
-export function NotesAgentDock() {
+export function NotesAgentDock({
+  face,
+  style,
+  hideSeam = false,
+}: {
+  face?: string;
+  style?: CSSProperties;
+  hideSeam?: boolean;
+} = {}) {
   const toggle = () => columnFoldStore.getState().toggleColumn("notes-agent");
   const dock = useSurfaceColumn("notes-agent", {
     rail: [
@@ -42,9 +50,11 @@ export function NotesAgentDock() {
   });
   return (
     <>
-      {dock.seam}
+      {hideSeam ? null : dock.seam}
       <aside
         {...dock.rootProps}
+        data-face={face}
+        style={style ? { ...dock.rootProps.style, ...style } : dock.rootProps.style}
         className="flex h-full min-h-0 flex-col overflow-hidden border-border border-l bg-background"
       >
         {dock.chrome}

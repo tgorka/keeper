@@ -9,7 +9,7 @@ import type { MessagesSettleInput } from "@/lib/ipc/gen/MessagesSettleInput";
 import type { MessagesSettledVm } from "@/lib/ipc/gen/MessagesSettledVm";
 
 /** The SHA-256 of `catalogue/modules/messages.json` these types were generated from. */
-export const MODULE_DIGEST = "b4ae4d700827de66d806e46840d7c80ed3bf71dd06b105cfc7b96c111655b037";
+export const MODULE_DIGEST = "13e5188f87c616ec9541d2a1844611ac438b9b27a6078bb48b37e714a5664d77";
 
 export type { MessagesDraftInput };
 export type { MessagesDraftedVm };

@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
+use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -203,6 +203,7 @@ const fn op(
         effect: Effect::Read,
         summary,
         scope: Scope::App,
+        private: Private::Undeclared,
         proposal: ProposalForm::None,
         input: schema::<NoInput>,
         output,
@@ -228,35 +229,41 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "keeper's version, build and catalogue snapshot digest",
         &["app", "version"],
         schema::<VersionVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.modules",
         "each module of this build: ready, absent or failed",
         &["app", "modules"],
         schema::<ModulesVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.health",
         "whether keeper is serving, degraded or stopped",
         &["app", "health"],
         schema::<HealthVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.capabilities",
         "the platform, and which operations are available here and why not",
         &["app", "capabilities"],
         schema::<AppCapabilitiesVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.domains",
         "the caller's visible domains",
         &["app", "domains"],
         schema::<DomainsVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.home",
         "the channel and the features resolved for this device; no domain is named",
         &["app", "home"],
         schema::<AppHomeVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
 ];

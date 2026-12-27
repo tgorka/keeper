@@ -421,6 +421,8 @@ impl Keeper {
             domain: DOMAIN.to_owned(),
             open,
         }]);
+        let door = files.door(None);
+        let files = files.behind(door.clone());
         let graph = GraphModule::new(
             GraphConfig {
                 state: state.path().to_path_buf(),
@@ -437,7 +439,8 @@ impl Keeper {
                 source: Ok(source(&both)),
             }],
         )
-        .tying(state.path().to_path_buf());
+        .tying(state.path().to_path_buf())
+        .behind(door.clone());
         let sender = graph.sender();
         let info = AppInfo {
             version: "test".to_owned(),
@@ -468,13 +471,16 @@ impl Keeper {
             domain: here,
             source: source(&both),
         };
-        let host = Arc::new(GraphWireHost::new(
-            policy,
-            vec![held],
-            |_: &DomainRef| Ok(()),
-            state.path().to_path_buf(),
-            Arc::new(keeper_runtime::system_now_ms),
-        ));
+        let host = Arc::new(
+            GraphWireHost::new(
+                policy,
+                vec![held],
+                |_: &DomainRef| Ok(()),
+                state.path().to_path_buf(),
+                Arc::new(keeper_runtime::system_now_ms),
+            )
+            .behind(door),
+        );
         assert_eq!(host.held().len(), 1);
         let dispatch = Arc::new(runtime.wire_dispatcher(Arc::clone(&host) as _));
         let lock = Arc::new(DataLock::acquire(state.path(), "handed").expect("the lock"));

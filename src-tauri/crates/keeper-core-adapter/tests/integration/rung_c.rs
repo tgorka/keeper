@@ -249,21 +249,15 @@ async fn list_is_the_view_s_default_lens_and_order() {
     assert!(!default_page.rows[2].pinned);
     assert!(default_page.rows.iter().all(|row| !row.archived));
 
-    let with_private: NotesPage = serde_json::from_value(
-        call(
-            &f.dispatcher,
-            "notes.list",
-            json!({"vault": "main", "include_private": true}),
-        )
-        .await
-        .unwrap(),
+    // `include_private` is keeper's window's alone: refused from the socket.
+    let refused = call(
+        &f.dispatcher,
+        "notes.list",
+        json!({"vault": "main", "include_private": true}),
     )
-    .unwrap();
-    assert_eq!(with_private.total, 6);
-    assert_eq!(
-        row_ids(&with_private),
-        vec!["pin-new", "pin-old", "secret", "tie-a", "tie-b", "older"]
-    );
+    .await
+    .expect_err("include_private from wire");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -792,23 +786,24 @@ async fn no_write_follows_a_link_out_of_the_vault() {
         assert_note_refused(&err, dest);
     }
 
+    // A template that links outside the vault cannot be read safely inside the
+    // vault, so the wire gate refuses it before creating a note.
     for template in ["tpl.md", "linked/secret.md"] {
-        let created: CreateAnswer = serde_json::from_value(
-            call(
-                &f.dispatcher,
-                "notes.create",
-                json!({"vault": "main", "title": "From template", "template": template}),
-            )
-            .await
-            .unwrap(),
+        let err = call(
+            &f.dispatcher,
+            "notes.create",
+            json!({"vault": "main", "title": "From template", "template": template}),
         )
-        .unwrap();
-        let text = std::fs::read_to_string(f.main.join(&created.note.path)).unwrap();
-        assert!(!text.contains("OUTSIDE BYTES"), "{template} read: {text}");
+        .await
+        .expect_err(template);
+        assert_eq!(err.code, ErrorCode::Refused, "{template}: {err:?}");
+        assert_eq!(err.reason, "private", "{template}: {err:?}");
     }
 
     // The index lists the note behind the folder link (a stale or swapped
-    // parent); renaming or trashing it must not move the outside file.
+    // parent); renaming or trashing it must not move the outside file. Because
+    // the file cannot be read inside the vault, the wire gate refuses it before
+    // any write runs.
     let rename = call(
         &f.dispatcher,
         "notes.rename",
@@ -816,7 +811,7 @@ async fn no_write_follows_a_link_out_of_the_vault() {
     )
     .await
     .expect_err("rename through a link");
-    assert_note_refused(&rename, "rename");
+    assert_eq!(rename.code, ErrorCode::Refused, "rename: {rename:?}");
     let trash = call(
         &f.dispatcher,
         "notes.trash",
@@ -824,7 +819,7 @@ async fn no_write_follows_a_link_out_of_the_vault() {
     )
     .await
     .expect_err("trash through a link");
-    assert_note_refused(&trash, "trash");
+    assert_eq!(trash.code, ErrorCode::Refused, "trash: {trash:?}");
 
     // keeper's own trash folder linked out of the vault.
     symlink(&outside, f.main.join(".keeper")).unwrap();
@@ -896,5 +891,227 @@ async fn a_rename_racing_another_for_its_name_replaces_nothing() {
     assert!(
         notes.values().any(|bytes| bytes == b"THE OTHER WRITER"),
         "the other writer's note kept"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_refuses_private_template_and_history_omits_private_revisions() {
+    let f = setup().await;
+    write_file(
+        &f.main,
+        "templates/secret-tpl.md",
+        "---\ntags: [private]\n---\nSecret template body\n",
+    );
+    write_file(&f.main, "inline-tpl.md", "Template words #private/team\n");
+    write_file(&f.main, "open.md", "title: Open\n\nopen now\n");
+    write_file(
+        &f.main,
+        ".keeper/history.json",
+        &serde_json::to_string(&json!({
+            "open.md": [
+                {"rev": "r-open", "when_ms": 300, "device": "d1", "origin": "edit", "source": "person", "subject": "open edit"},
+                {"rev": "r-priv", "when_ms": 200, "device": "d1", "origin": "edit", "source": "person", "subject": "secret edit"},
+                {"rev": "r-unreadable", "when_ms": 100, "device": "d1", "origin": "edit", "source": "person", "subject": "missing body"}
+            ]
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &f.main,
+        ".keeper/history_texts.json",
+        &serde_json::to_string(&json!({
+            "open.md": {
+                "r-open": "Open revision body\n",
+                "r-priv": "Formerly #private body\n"
+            }
+        }))
+        .unwrap(),
+    );
+    f.host.set_writes(WriteMode::Apply);
+
+    let before = tree(&f.main);
+    for tpl in ["secret-tpl.md", "templates/secret-tpl.md", "inline-tpl.md"] {
+        let err = call(
+            &f.dispatcher,
+            "notes.create",
+            json!({"vault": "main", "title": "Copy", "template": tpl}),
+        )
+        .await
+        .expect_err(tpl);
+        assert_eq!(err.code, ErrorCode::Refused, "{tpl}: {err:?}");
+        assert_eq!(err.reason, "private", "{tpl}: {err:?}");
+    }
+    assert_eq!(
+        tree(&f.main),
+        before,
+        "no note created from private template"
+    );
+
+    let hist: HistoryAnswer = serde_json::from_value(
+        call(
+            &f.dispatcher,
+            "notes.history",
+            json!({"vault": "main", "note": "open"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let revs: Vec<&str> = hist.revisions.iter().map(|r| r.rev.as_str()).collect();
+    assert_eq!(revs, vec!["r-open"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_filters_out_invalid_utf8_revisions() {
+    let f = setup().await;
+    write_file(&f.main, "open.md", "title: Open\n\nopen now\n");
+    write_file(
+        &f.main,
+        ".keeper/history.json",
+        &serde_json::to_string(&json!({
+            "open.md": [
+                {"rev": "r-open", "when_ms": 200, "device": "d1", "origin": "edit", "source": "person", "subject": "open"},
+                {"rev": "r-bad-utf8", "when_ms": 100, "device": "d1", "origin": "edit", "source": "person", "subject": "bad bytes"}
+            ]
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &f.main,
+        ".keeper/history_texts.json",
+        &serde_json::to_string(&json!({
+            "open.md": {"r-open": "Open revision body\n"}
+        }))
+        .unwrap(),
+    );
+    let raw_dir = f.main.join(".keeper").join("history_bytes");
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    std::fs::write(raw_dir.join("r-bad-utf8"), [0xff, 0xfe, b'h', b'i']).unwrap();
+
+    let hist: HistoryAnswer = serde_json::from_value(
+        call(
+            &f.dispatcher,
+            "notes.history",
+            json!({"vault": "main", "note": "open"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let revs: Vec<&str> = hist.revisions.iter().map(|r| r.rev.as_str()).collect();
+    assert_eq!(
+        revs,
+        vec!["r-open"],
+        "invalid UTF-8 revision must fail closed and be omitted from notes.history"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_create_refuses_initially_empty_private_role_folder_and_default_template() {
+    struct RoleFolderShut {
+        private_prefix: String,
+    }
+    impl keeper_core_adapter::notes::Shut for RoleFolderShut {
+        fn open_text(&self, text: &str) -> bool {
+            keeper_core_adapter::notes::open_text(text)
+        }
+        fn left_out(
+            &self,
+            _: &str,
+            subfolder: Option<&str>,
+            notes: &[&str],
+        ) -> Result<std::collections::HashSet<String>, String> {
+            let sub = subfolder.unwrap_or("").trim().trim_matches('/');
+            let mut out = std::collections::HashSet::new();
+            for rel in notes {
+                let rel_trimmed = rel.trim().trim_matches('/');
+                let full = match (sub.is_empty(), rel_trimmed.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => rel_trimmed.to_owned(),
+                    (false, true) => sub.to_owned(),
+                    (false, false) => format!("{sub}/{rel_trimmed}"),
+                };
+                if full == self.private_prefix
+                    || full.starts_with(&format!("{}/", self.private_prefix))
+                {
+                    out.insert((*rel).to_owned());
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let parent = tempfile::tempdir().unwrap();
+    let priv_vault = parent.path().join("priv_vault");
+    let open_vault = parent.path().join("open_vault");
+    std::fs::create_dir_all(&priv_vault).unwrap();
+    std::fs::create_dir_all(&open_vault).unwrap();
+    // Initially empty private role folder ("Secret/Notes") with no notes inside.
+    write_file(&priv_vault, ".keeper/subfolder", "Secret/Notes\n");
+    // Open role folder ("Public/Notes") whose default template is marked private.
+    write_file(&open_vault, ".keeper/subfolder", "Public/Notes\n");
+    write_file(&open_vault, ".keeper/default_template", "default-tpl.md\n");
+    write_file(
+        &open_vault,
+        "templates/default-tpl.md",
+        "---\ntags: [private]\n---\nDefault secret scaffold\n",
+    );
+
+    let world = world().await;
+    let host = TestHost::new(&["alpha"]);
+    host.tick(&["priv_vault", "open_vault"]);
+    host.set_writes(WriteMode::Apply);
+    let vaults = Arc::new(DirVaults {
+        vaults: vec![
+            ("priv_vault".to_owned(), priv_vault.clone()),
+            ("open_vault".to_owned(), open_vault.clone()),
+        ],
+    });
+    let shut = Arc::new(RoleFolderShut {
+        private_prefix: "Secret".to_owned(),
+    });
+    let (_rt, dispatcher) = support::compose_with_shut(&world, vaults, Arc::clone(&host), shut);
+
+    let before_priv = tree(&priv_vault);
+    for (label, input) in [
+        (
+            "root without dest or template",
+            json!({"vault": "priv_vault", "title": "Root Note"}),
+        ),
+        (
+            "explicit dest",
+            json!({"vault": "priv_vault", "title": "Sub Note", "dest": "nested"}),
+        ),
+        (
+            "explicit template",
+            json!({"vault": "priv_vault", "title": "Tpl Note", "template": "plain.md"}),
+        ),
+    ] {
+        let err = call(&dispatcher, "notes.create", input)
+            .await
+            .expect_err(label);
+        assert_eq!(err.code, ErrorCode::Refused, "{label}: {err:?}");
+        assert_eq!(err.reason, "private", "{label}: {err:?}");
+    }
+    assert_eq!(
+        tree(&priv_vault),
+        before_priv,
+        "nothing written into private role folder"
+    );
+
+    let before_open = tree(&open_vault);
+    let err = call(
+        &dispatcher,
+        "notes.create",
+        json!({"vault": "open_vault", "title": "Uses Default"}),
+    )
+    .await
+    .expect_err("private default template");
+    assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
+    assert_eq!(err.reason, "private", "{err:?}");
+    assert_eq!(
+        tree(&open_vault),
+        before_open,
+        "nothing written from private default template"
     );
 }

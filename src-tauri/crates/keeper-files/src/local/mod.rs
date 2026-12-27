@@ -2083,10 +2083,10 @@ impl Files {
         if !self.pinned_by(&drive, entry, &path)?.is_pinned() {
             self.admit_fetch(&path, needed)?;
         }
-        let transfer = self
-            .transfer
-            .as_ref()
-            .ok_or_else(|| FilesError::Offline(format!("{path} is not on this device")))?;
+        let cached = self.cache.valid(&content_id, size)?;
+        if cached.is_none() && self.transfer.is_none() {
+            return Err(FilesError::Offline(format!("{path} is not on this device")));
+        }
         // The folders down to the file, made where missing, each through the
         // one above it: this handle is the one the bytes are written and
         // published through.
@@ -2114,7 +2114,24 @@ impl Files {
             && content_in(&dir, tmp, &path)?.as_deref() == Some(content_id.as_str());
         let bytes_fetched = if complete {
             0
+        } else if let Some(cached_path) = cached {
+            let mut src = std::fs::File::open(&cached_path).map_err(io("cache"))?;
+            let mut dst = match dir.open_resume(part) {
+                Ok(file) => file,
+                Err(error) if crate::folder::through_link(&error) => return Err(not_ours(&path)),
+                Err(error) => return Err(FilesError::storage("download", &error)),
+            };
+            dst.set_len(0).map_err(io("download"))?;
+            std::io::copy(&mut src, &mut dst).map_err(io("download"))?;
+            dst.sync_data().map_err(io("download"))?;
+            drop(dst);
+            dir.rename_over(part, &dir, tmp).map_err(io("download"))?;
+            0
         } else {
+            let transfer = self
+                .transfer
+                .as_ref()
+                .ok_or_else(|| FilesError::Offline(format!("{path} is not on this device")))?;
             let mut written = on_disk;
             let local = &self.local;
             let id = entry.id.clone();

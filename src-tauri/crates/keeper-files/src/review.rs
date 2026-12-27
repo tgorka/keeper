@@ -585,10 +585,8 @@ impl Files {
                             digests.insert(item.event.id, item.event.delta_digest);
                         }
                     }
-                    if digests.len() == wanted.len()
-                        || count < LIMIT_MAX as usize
-                        || page.scanned_through == cursor
-                    {
+                    let short = count < LIMIT_MAX as usize && !self.lesser;
+                    if digests.len() == wanted.len() || short || page.scanned_through == cursor {
                         break;
                     }
                     cursor = page.scanned_through;
@@ -805,7 +803,8 @@ impl Files {
                             && op.after_content_id.as_deref() == Some(content_id)
                     });
             }
-            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+            let short = page.events.len() < LIMIT_MAX as usize && !self.lesser;
+            if short || page.scanned_through == after {
                 return false;
             }
             after = page.scanned_through;
@@ -924,7 +923,9 @@ impl Files {
                     .into_iter()
                     .filter(|item| item.event.change_set_id.as_deref() == Some(change_set_id)),
             );
-            if count < LIMIT_MAX as usize || page.scanned_through == cursor {
+            // Whoever is not shown every event cannot tell the last page by its length.
+            let short = count < LIMIT_MAX as usize && !self.lesser;
+            if short || page.scanned_through == cursor {
                 return Ok(HistoryPage {
                     events,
                     scanned_through: page.scanned_through,

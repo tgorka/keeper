@@ -53,7 +53,7 @@ export interface Room {
   readonly size: RoomSize;
   /** `true` while the room stands on the stone and makes way for something unfolded on the map. */
   readonly hidden?: boolean;
-  /** Several stones in the one box, by name; `null` where the view has one face. Not drawn yet. */
+  /** Several stones in the one box, by name; `null` where the view has one face. */
   readonly faces: Readonly<Record<string, Rect>> | null;
   /**
    * One step back inside the view: Escape and Back ask it before they leave. `false`: there is none. Of several the one that came
