@@ -41,6 +41,18 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   (quieting any active dictation so returning never auto-restarts the microphone), `Alt+\` / `⌘\` is silenced, and **Options → Ask**
   leaves the room through its leave guard and unfolds the conversation on the map. When focus is inside a `FileWorkspace` with a docked
   aside (`[data-has-aside]`), `Alt+\` / `⌘\` yields to that file's aside while still folding the map conversation when focused outside it.
+- **A room is one step of Back and Forward.** Opening or switching a room over the River records one visit (`{ at: "room", view, place? }`
+  with static view title only for the in-memory arrow tooltip and list, `file: null`, and no underlying map file title or draft), keeping any
+  open file and unsaved draft on the stone mounted untouched underneath. `Map → Files → Chats → Back → Back` returns to Files and then the
+  Map as it stood (stone, scroll, filter, row, open file), and `Forward → Forward` returns to Files and Chats. `Back to river` and unused
+  Escape on the stone still lead directly to the map (pushing the room onto Back); resizing between stone and full screen never alters
+  visits; cancelling a room's `beforeLeave` guard changes neither visits nor view; unavailable rooms are skipped cleanly via `passOver`;
+  `Alt+Left`/`Alt+Right` and mouse buttons 3/4 ask `room.within` first and execute strictly one step whether inside the room, on the river
+  beside the stone, or in full screen; and on-disk kept history (`journey_history`) records zero room titles or user content.
+- **Window place for D-118 lock.** `src/lib/room/place-of-window.ts` holds one small pure `WindowPlace` value of ids and numeric scroll
+  positions alone (map focus id, stand ids, open file `{ domain, node }`, list scroll tops, `bankOffset`, active room view id and sanitized
+  id-only `room.place(ids)`), kept strictly in memory (`windowPlaceStore`, never `localStorage`/`sessionStorage`, never logged), cleared on
+  lock (`clearWindowPlace`), and checked on unlock (`planWindowPlaceRestore`, falling back to the map's start when a room or node is gone).
 - **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
   healthy), `"not-yet"` (shell registry not yet answered), and `"not-here"` (absent, hidden by the home, capability-gated, or failed). In
   `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>` and the side menu stays visible (the override hook Epic 4
@@ -54,5 +66,6 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   where its stone is, the view waits 0.7 s for it and then has full screen until it does.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes and Graph (all desktop views besides Settings, Keeperbook and
-  Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere). Open:
-  Settings on stone/room, Keeperbook/Companion migrations, a room as a step of Back and Forward, the room's bar with a view's own search.
+  Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
+  rooms in Back/Forward and the pure `WindowPlace` contract ready for D-118. Open: Settings on stone/room, Keeperbook/Companion migrations,
+  the room's bar with a view's own search.

@@ -48,6 +48,9 @@ export interface RoomHandle {
   box(): HTMLElement | null;
   /** Asks the view whether it may go; `null` where nobody wants to be asked. */
   ask(why: LeaveWhy): Promise<boolean> | null;
+  /** One step back inside the view (`room.within`); `false` when there is none. */
+  within(): boolean;
+  /** Escape on the map beside the stone: a step inside the view, else straight out to the river. */
   back(): void;
   /** The focus goes into the view, where it was last. */
   focus(): void;
@@ -64,6 +67,12 @@ export interface RoomProps {
   handle: RefObject<RoomHandle | null>;
   /** Off to the map, the focus back on what the room was opened by, unless `focus` says that it goes elsewhere. */
   onLeave(focus?: "elsewhere"): void;
+  /** One history step back once `room.within` returns `false`; falls back to `onLeave` when absent. */
+  onBack?(): void;
+  /** One history step forward from this room. */
+  onForward?(): void;
+  /** Id-only inner place reported by the view via `room.place(ids)`. */
+  onPlace?(view: RoomView, ids: unknown): void;
   /** The size it is drawn in now; `null` as it goes. */
   onSize(size: RoomSize | null): void;
   onNeed(px: number): void;
@@ -138,6 +147,14 @@ export default function RoomOverRiver(props: RoomProps) {
   const back = useCallback(() => {
     if (!stepInside()) latest.current.onLeave();
   }, [stepInside]);
+  const stepBack = useCallback(() => {
+    if (stepInside()) return;
+    if (latest.current.onBack !== undefined) latest.current.onBack();
+    else latest.current.onLeave();
+  }, [stepInside]);
+  const stepForward = useCallback(() => {
+    latest.current.onForward?.();
+  }, []);
   const now = useRef({ stoneThere });
   now.current = { stoneThere };
   const outwards = useCallback(() => {
@@ -176,19 +193,20 @@ export default function RoomOverRiver(props: RoomProps) {
               }
               return true;
             })(),
+      within: stepInside,
       back,
       // Once what stood over it has gone.
       focus: () => void requestAnimationFrame(focusIn),
       owns: (event) =>
         through.current === event ||
         (event.target instanceof Node && box.current?.contains(event.target) === true) ||
-        pointing.current,
+        (pointing.current && (event.target == null || isNowhere(event.target))),
     };
     handle.current = mine;
     return () => {
       if (handle.current === mine) handle.current = null;
     };
-  }, [handle, back, focusIn]);
+  }, [handle, stepInside, back, focusIn]);
 
   /** Of a key that is the room's; whether it was one of its own. */
   const onRoomKey = (event: globalThis.KeyboardEvent): boolean => {
@@ -203,7 +221,12 @@ export default function RoomOverRiver(props: RoomProps) {
     }
     if (key === "ArrowLeft" && altKey && plain && !isField(event.target)) {
       if (event.repeat) return true;
-      back();
+      stepBack();
+      return true;
+    }
+    if (key === "ArrowRight" && altKey && plain && !isField(event.target)) {
+      if (event.repeat) return true;
+      stepForward();
       return true;
     }
     return false;
@@ -216,6 +239,7 @@ export default function RoomOverRiver(props: RoomProps) {
       if (event.defaultPrevented || event.isComposing || !isNowhere(event.target)) return;
       if (underDialog() || !nowhere.current(event)) return;
       event.preventDefault();
+      event.stopPropagation();
     };
     // Before a button that has the focus takes its Enter.
     const hearSize = (event: globalThis.KeyboardEvent) => {
@@ -342,7 +366,7 @@ export default function RoomOverRiver(props: RoomProps) {
         };
       },
       bar: () => {},
-      place: () => {},
+      place: (ids: unknown) => latest.current.onPlace?.(latest.current.view, ids),
       leadToOpen: ({ domain, node, entryId }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
         if (open?.place.drive.domain !== domain) return false;
@@ -410,9 +434,11 @@ export default function RoomOverRiver(props: RoomProps) {
       onMouseUp={(event: MouseEvent<HTMLElement>) => {
         // The mouse's own back and forward: the page's history is not keeper's.
         if (event.defaultPrevented || (event.button !== 3 && event.button !== 4)) return;
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         event.stopPropagation();
-        if (event.button === 3) back();
+        if (event.button === 3) stepBack();
+        else stepForward();
       }}
     >
       <header className="room-bar">

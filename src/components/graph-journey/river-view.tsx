@@ -77,9 +77,9 @@ import {
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
-import type { RoomOnRiver } from "@/lib/room/ground";
+import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
@@ -222,7 +222,7 @@ import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-river";
-import { useBehindRoom, useRoomGivesWay, walkBehind } from "./use-room";
+import { leaveRoomForMap, useBehindRoom, useRoomGivesWay, walkBehind } from "./use-room";
 import { type SearchAnswer, type SearchState, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
@@ -1764,6 +1764,8 @@ export interface RiverViewProps {
   shell?: JourneyShell;
   /** A view of keeper's that the shell lays over the map (D-123); the same object while nothing of it changed. */
   room?: RoomOnRiver | null;
+  /** The shell's room ground bridge, present whenever the map stands inside `Ground` (even when `room === null`). */
+  rooms?: RoomGround | null;
 }
 
 export default function RiverView({
@@ -1773,6 +1775,7 @@ export default function RiverView({
   onFocusTitle,
   shell,
   room = null,
+  rooms = null,
 }: RiverViewProps) {
   // The first frame's focus: the window's, else a journey link opened in keeper's window before the
   // view mounted (it switched to this view), once.
@@ -1790,7 +1793,9 @@ export default function RiverView({
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
   const [inspectIn, setInspectIn] = useState<string | null>(null);
   const [mapFilterOpen, setMapFilterOpen] = useState(false);
-  const file = useBehindRoom(useOpenFile(detached), room);
+  const leavingRoomForMap = useRef(0);
+  const rawFile = useOpenFile(detached);
+  const file = useBehindRoom(rawFile, room, leavingRoomForMap);
   const openLeaf = file.leaf;
   const OpenFile = usePressed(OPEN_FILE, openLeaf !== null, {
     close: () => file.open(null),
@@ -2248,10 +2253,16 @@ export default function RiverView({
   const endsAnswer = (to: string | GraphRiverNodeVm) =>
     standing && (typeof to === "string" ? to : to.id) === frame?.focus;
 
-  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses);
+  const standingRef = useRef(standing);
+  standingRef.current = standing;
+  const roomRef = useRef(room);
+  roomRef.current = room;
+  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses, () => {
+    askedHere.current = !standingRef.current;
+  });
   const walked = useWalk(
     {
-      ...walkFile(file, filed),
+      ...walkFile(rawFile, filed),
       frame,
       river,
       finder,
@@ -2322,10 +2333,73 @@ export default function RiverView({
       placeTitle: (id) => placesNow.current.get(id)?.title ?? "a place",
       placeIsHere: (id) => placesNow.current.has(id),
       drives: atlas?.drives.map(driveKey).join() ?? "",
+      room: room === null ? null : { view: room.view, title: room.title },
+      leavingRoomForMap,
+      isRoomHere: (view) => rooms?.isHere(view) ?? room?.door.open !== undefined,
+      leaveRoom: (commit, stays) => {
+        if (rooms !== null) rooms.mayLeave(commit, stays);
+        else if (room !== null) room.door.leave(commit, stays);
+        else commit();
+      },
+      makeRoomWay: (unfolded) => room?.door.makeWay(unfolded),
+      showRoom: (target) => {
+        if (rooms !== null) rooms.show(target ?? RIVER_VIEW);
+        else if (target !== null) room?.door.open?.(target);
+      },
+      roomPlace: (view) => rooms?.placeOf(view),
     },
     detached ? null : { at: keptWalk, client, resume: initial.focus === undefined },
   );
   const walk = walkBehind(walked, room);
+  const walkedRef = useRef(walked);
+  walkedRef.current = walked;
+  useEffect(() => {
+    if (rooms === null) return;
+    rooms.connect({
+      back: () => {
+        if (walkedRef.current.back === null) return false;
+        walkedRef.current.goBack();
+        return true;
+      },
+      forward: () => walkedRef.current.goForward(),
+      readTops: () => ({ entries: tops.current.entries.top, matches: tops.current.matches.top }),
+    });
+    return () => rooms.connect(null);
+  }, [rooms]);
+  const mapFocus = frame?.focus ?? null;
+  const mapStandId = walk.standing?.id ?? null;
+  const mapOnlyFresh = walk.standing?.onlyFresh ?? false;
+  const mapSavedId = found === null ? null : (keptHere?.id ?? null);
+  const mapHasAnswer = found !== null;
+  const openFileDomain = openLeaf?.place.drive.domain ?? null;
+  const openFileNode = openLeaf?.node.id ?? null;
+  const bankOffset = river.bankOffset;
+  useEffect(() => {
+    rooms?.reportMapPlace?.({
+      focus: mapFocus,
+      stand: mapHasAnswer
+        ? { at: "answer", savedId: mapSavedId }
+        : mapStandId !== null
+          ? { at: "place", id: mapStandId, ...(mapOnlyFresh ? { onlyFresh: true } : {}) }
+          : { at: "map" },
+      openFile:
+        openFileDomain !== null && openFileNode !== null
+          ? { domain: openFileDomain, node: openFileNode }
+          : null,
+      tops: { entries: tops.current.entries.top, matches: tops.current.matches.top },
+      bankOffset,
+    });
+  }, [
+    rooms,
+    mapFocus,
+    mapHasAnswer,
+    mapSavedId,
+    mapStandId,
+    mapOnlyFresh,
+    openFileDomain,
+    openFileNode,
+    bankOffset,
+  ]);
 
   const focusedId = frame?.focus ?? null;
   const onPlace = walk.standing?.id ?? null;
@@ -2537,7 +2611,7 @@ export default function RiverView({
       settleUnder();
       return;
     }
-    if (!askedHere.current) leaveUnder();
+    if (!askedHere.current && roomRef.current === null) leaveUnder();
     askedHere.current = false;
   }, [standing, leaveUnder, settleUnder]);
   /** Stand a question's answer up from where the person is now. */
@@ -3133,10 +3207,10 @@ export default function RiverView({
       followedAgentShow = active.seq;
       // A view that stands over the map may say no: until then the map stays where it is.
       const { room } = agentShowRef.current;
-      if (room === null) lead(active);
-      else room.door.leave(() => lead(active));
+      if (room === null) lead(active, false);
+      else leaveRoomForMap(room.door, leavingRoomForMap, () => lead(active, true));
     };
-    const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>) => {
+    const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>, fromRoom: boolean) => {
       const cur = agentShowRef.current;
       putFile(null);
       if (active.kind === "node") {
@@ -3150,6 +3224,7 @@ export default function RiverView({
         goTo(next);
         return;
       }
+      if (fromRoom) askedHere.current = !standingRef.current;
       const matched = cur.atlas?.drives.find(
         (d) => d.domain === active.domain && (active.server === "" || d.server === active.server),
       );
