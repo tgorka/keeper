@@ -1721,14 +1721,20 @@ export class Page {
     if (live !== null) await live.session.abandon();
   }
 
-  /** Writes down what the disk has not taken of a page that ended; whether it has everything now. */
+  /** Writes down once more what the disk has not taken; whether it has everything now. */
+  async written(): Promise<boolean> {
+    await this.journal.settled();
+    await this.journal.again(this.stand(this.inner.text));
+    return this.journal.kept;
+  }
+
+  /** The same for a page that ended: once the disk has all of it, its name is let go. */
   keep(): Promise<boolean> {
     this.keeping ??= (async () => {
-      await this.journal.settled();
-      await this.journal.again(this.stand(this.inner.text));
+      const kept = await this.written();
       this.letGo();
       this.keeping = null;
-      return this.journal.kept;
+      return kept;
     })();
     return this.keeping;
   }

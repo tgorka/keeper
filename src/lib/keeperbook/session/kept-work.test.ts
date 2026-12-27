@@ -71,6 +71,58 @@ describe("this device", () => {
     expect((await (await device.window()).open()).model.text).toContain(stroke("one"));
   });
 
+  it("tells keeper before it quits or locks whether all of it is kept, and writes what was refused before", async () => {
+    drive.offline = true;
+    expect(await window.asked()).toBe(true);
+    const session = await window.open();
+    await pass(100);
+    expect(await window.asked()).toBe(true);
+    device.disk.slowMs = 30;
+    write(session, "slow");
+    const answer = window.asked();
+    let told = false;
+    void answer.then(() => {
+      told = true;
+    });
+    await pass(29);
+    expect(told).toBe(false);
+    await pass(40);
+    expect(await answer).toBe(true);
+    device.disk.slowMs = 0;
+    device.disk.broken = true;
+    write(session, "refused");
+    await pass(1);
+    expect(await window.asked()).toBe(false);
+    device.disk.broken = false;
+    expect(await window.asked()).toBe(true);
+    device.kill();
+    const again = await (await device.window()).open();
+    expect(again.model.text).toContain(stroke("slow"));
+    expect(again.model.text).toContain(stroke("refused"));
+  });
+
+  it("tells keeper so while the hand has something, and keeps what it puts down late", async () => {
+    drive.offline = true;
+    const session = await window.open();
+    await pass(100);
+    const { inHand } = await import("../in-hand");
+    let put = (_kept: boolean) => {};
+    const gone = inHand(() => new Promise<boolean>((resolve) => (put = resolve)));
+    const answer = window.asked();
+    await pass(50);
+    // The picture is there, and its page was written before it came.
+    write(session, "picture");
+    put(true);
+    expect(await answer).toBe(true);
+    const refused = window.asked();
+    put(false);
+    expect(await refused).toBe(false);
+    gone();
+    expect(await window.asked()).toBe(true);
+    device.kill();
+    expect((await (await device.window()).open()).model.text).toContain(stroke("picture"));
+  });
+
   it("says offline of a page that was opened with its work in this device's queue already", async () => {
     // Without a live service nothing that is asked of the drive tells of the connection then: the link itself does.
     drive.knowsLive = false;

@@ -1982,6 +1982,19 @@ it("draws the wet stroke itself while the native layer still has another tool's 
   up("pen", 1, [200, 200]);
 });
 
+it("puts a stroke down that is under the pen when the page is asked to, and once", () => {
+  const model = new MemoryModel();
+  mount(model);
+  down("pen", 1, [100, 200]);
+  for (const at of line(100, 200, 300, 220)) move("pen", 1, at);
+  expect(strokes(model)).toHaveLength(0);
+  act(() => handle.finishGesture());
+  expect(strokes(model)).toHaveLength(1);
+  up("pen", 1, [320, 220]);
+  act(() => handle.finishGesture());
+  expect(strokes(model)).toHaveLength(1);
+});
+
 describe("the caret and an on-screen keyboard", () => {
   /** What of 800 the keyboard covers, and where the caret's line stands on the page. */
   let covered = 0;

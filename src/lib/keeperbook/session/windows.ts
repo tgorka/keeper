@@ -23,6 +23,7 @@ export class Window {
     private readonly pages: typeof import("./open-page"),
     private readonly shelves: typeof import("./shelf-data"),
     private readonly senders: typeof import("./send-waiting"),
+    private readonly writes: typeof import("@/lib/draft-writes"),
   ) {}
 
   /** What sends the work of closed pages; it ends with the window. */
@@ -40,6 +41,11 @@ export class Window {
     return sender;
   }
   private readonly sending: { stop(): void }[] = [];
+
+  /** keeper quits or locks, and asks every window: whether it says that nothing of it would be lost. */
+  asked(): Promise<boolean> {
+    return this.writes.writeAllNow("lock");
+  }
 
   get client(): CoreClient {
     const { client } = this.device.drive;
@@ -162,7 +168,8 @@ export class Device {
     // The lazy chunk is loaded before a fake clock would have to wait for it.
     await import("@/components/viewers/live/live-file");
     await import("../page-model");
-    const window = new Window(this, pages, shelves, senders);
+    const writes = await import("@/lib/draft-writes");
+    const window = new Window(this, pages, shelves, senders, writes);
     this.windows.push(window);
     return window;
   }

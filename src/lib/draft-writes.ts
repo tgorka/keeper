@@ -23,7 +23,10 @@ export type FlushReason = "quit" | "lock";
 /** What writes the draft a composer still waits to write, by composer. */
 const waiting = new Set<(reason: FlushReason) => unknown>();
 
-/** `write` writes what its composer still waits to write, whenever {@link writeAllNow} asks, until the answer is called. */
+/**
+ * `write` writes what its composer still waits to write, whenever {@link writeAllNow} asks, until the answer is called. One that
+ * answers `false`, or fails, says that not all of it is kept; any other answer says that it is.
+ */
 export function writesWhenAsked(write: (reason: FlushReason) => unknown): () => void {
   waiting.add(write);
   return () => {
@@ -33,17 +36,25 @@ export function writesWhenAsked(write: (reason: FlushReason) => unknown): () => 
 
 /**
  * Hand everything over that still waits, and once more what was refused before: keeper quits or locks.
- * Settles once each that answers with a promise is over.
+ * Settles once each that answers with a promise is over: whether none of them says that something is not kept. What Rust has of
+ * the drafts of chats {@link draftsWritten} knows.
  */
-export async function writeAllNow(reason: FlushReason = "quit"): Promise<void> {
+export async function writeAllNow(reason: FlushReason = "quit"): Promise<boolean> {
   const refused = [...failed];
-  await Promise.allSettled([...waiting].map((write) => write(reason)));
+  // All are called in this very task, also after one that throws.
+  const answers = await Promise.allSettled([...waiting].map(async (write) => write(reason)));
   for (const [key, entry] of refused) {
     // What was asked for since is newer (or already in flight).
     if (failed.get(key) === entry && !chats.has(key)) {
       ask(key, entry.write, entry.label, entry.turn).catch(logFailure("drafts.again"));
     }
   }
+  let all = true;
+  for (const answer of answers) {
+    if (answer.status === "rejected") logFailure("drafts.writer")(answer.reason);
+    if (answer.status === "rejected" || answer.value === false) all = false;
+  }
+  return all;
 }
 
 type Write = () => Promise<void>;

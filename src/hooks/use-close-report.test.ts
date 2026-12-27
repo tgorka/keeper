@@ -976,6 +976,32 @@ it("keeps the words of a note that takes none as keeper ends, until it has them"
   unmount();
 });
 
+it.each([
+  "quitting",
+  "locking",
+] as const)("%s: does not say that all is written where one that was asked says no", async (kind) => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let answer: unknown = false;
+  const forget = writesWhenAsked(async () => {
+    if (answer instanceof Error) throw answer;
+    return answer;
+  });
+  say({ kind, page: 7, token: 31 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 31, false);
+  answer = new Error("the disk is full");
+  say({ kind, page: 7, token: 32 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 32, false);
+  answer = true;
+  say({ kind, page: 7, token: 33 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 33, true);
+  forget();
+  unmount();
+});
+
 it("flushes with reason 'lock' on EditsWordVm::Locking and confirms or names failed drafts (E01-REQ-23, E01-REQ-24)", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();

@@ -201,6 +201,16 @@ describe("work that no disk took", () => {
     expect(device.disk.elements).toEqual([pid("mine")]);
   });
 
+  it("is no answer that all is kept when keeper quits or locks, whoever is at work", async () => {
+    signedIn("bob");
+    await pass(10);
+    expect(await window.asked()).toBe(false);
+    device.disk.broken = false;
+    expect(await window.asked()).toBe(true);
+    expect(device.disk.elements).toEqual([pid("mine")]);
+    expect(owners()).toEqual([ANA]);
+  });
+
   it("is written down as theirs as soon as the disk takes it, whoever is at work", async () => {
     signedIn("bob");
     await pass(10);

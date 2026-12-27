@@ -9,11 +9,13 @@ import {
 } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { finishAll } from "@/lib/keeperbook/in-hand";
 import { KeeperbookPage, type PageHandle } from "./index";
 import * as pictures from "./pictures";
 import { type FakeSession, fakeSession, strokeOn, textOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
 import { freshDevice, key, open, press, texts, type } from "./test/open-page";
+import { LEAVE_WAIT_MS } from "./use-leaving";
 
 const outside = vi.hoisted(() => ({ openKeeperLink: vi.fn(async (_link: string) => true) }));
 vi.mock("@/lib/links/link-opener", () => ({ pressLink: outside.openKeeperLink }));
@@ -316,6 +318,47 @@ describe("leaving a page", () => {
     await waitFor(() =>
       expect(onNewPage).toHaveBeenCalledWith({ template: "grid", title: "Lake · 5" }),
     );
+  });
+});
+
+describe("keeper quits or locks with the page open", () => {
+  it("puts down the stroke and the words at once, and asks nobody anything", async () => {
+    const { session, onClose } = open();
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    const box = screen.getByRole("textbox", { name: "Text box" });
+    fireEvent.compositionStart(box);
+    type(box, "Pier");
+    const kept = act(() => ({ kept: finishAll() })).kept;
+    // In the very task it is asked in: nobody knows whether there is another.
+    expect(callsOf("finishGesture")).toHaveLength(1);
+    expect(texts(session)).toEqual(["Pier"]);
+    expect(screen.queryByRole("textbox", { name: "Text box" })).toBeNull();
+    await act(async () => expect(await kept).toBe(true));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("waits for a picture that is being stored, and says no of one that takes too long", async () => {
+    vi.mocked(pictures.openPicture).mockResolvedValue({ url: "blob:a", width: 100, height: 50 });
+    const { session, unmount } = open();
+    const stored = later<string>();
+    const add = vi.spyOn(session, "addImage").mockReturnValue(stored.promise);
+    const file = new File(["x"], "a.png", { type: "image/png" });
+    fireEvent.paste(document.body, { clipboardData: { files: [file], getData: () => "" } });
+    await waitFor(() => expect(add).toHaveBeenCalled());
+    vi.useFakeTimers();
+    const late = finishAll();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(LEAVE_WAIT_MS)));
+    expect(await late).toBe(false);
+    const kept = finishAll();
+    await act(async () => stored.end("assets/a.png"));
+    await act(async () => expect(await kept).toBe(true));
+    expect(session.model.doc.elements.size).toBe(1);
+    // A page that has gone is asked no more.
+    const asked = callsOf("finishGesture").length;
+    unmount();
+    expect(await finishAll()).toBe(true);
+    expect(callsOf("finishGesture")).toHaveLength(asked);
   });
 });
 

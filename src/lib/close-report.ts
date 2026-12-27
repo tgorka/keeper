@@ -273,7 +273,7 @@ export function startCloseReport(): CloseReport {
     const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
     const remainingMs = () => Math.max(0, deadline - Date.now());
     const runBoundedWriting = () => {
-      const writing = writeAllNow(reason).then(() => draftsWritten());
+      const writing = writeAllNow(reason).then(async (all) => (await draftsWritten()) && all);
       beforeChatRev = chatDraftRevision();
       return remainingMs() <= 0
         ? Promise.resolve(false)

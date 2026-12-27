@@ -17,6 +17,8 @@ export interface Leaving {
   goAnyway(): (() => void | Promise<void>) | null;
   /** Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. */
   busyWith<T>(work: Promise<T>): Promise<T>;
+  /** Ends the text at once and waits for that work, not for ever; whether none is left. Asks nobody. */
+  putDown(): Promise<boolean>;
   /**
    * Goes when this device has everything, else asks. What the session said last may be older than the last words, so its state is
    * read after it has looked, and never the one on the screen. A second call while the first waits does nothing.
@@ -67,6 +69,21 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     return one;
   }, []);
 
+  /** What the work brings has to be on the page before the page is kept. */
+  const workEnds = useCallback(async () => {
+    while (work.current.size > 0) await Promise.all(work.current);
+  }, []);
+  const putDown = useCallback(async () => {
+    latest.current();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const patience = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, LEAVE_WAIT_MS);
+    });
+    await Promise.race([workEnds(), patience]);
+    clearTimeout(timer);
+    return work.current.size === 0;
+  }, [workEnds]);
+
   const unkept = useCallback(async (): Promise<Unkept | null> => {
     latest.current();
     const timers: ReturnType<typeof setTimeout>[] = [];
@@ -79,8 +96,7 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
       timers.push(setTimeout(() => resolve("late"), LEAVE_WAIT_MS));
     });
     const kept = (async () => {
-      // What it brings has to be on the page before the page is kept.
-      while (work.current.size > 0) await Promise.all(work.current);
+      await workEnds();
       await session.flush();
       return "kept" as const;
     })().catch((error: unknown) => {
@@ -93,7 +109,7 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     if (answer === "failed" || notice === "device_failed") return "failed";
     const unsure = work.current.size > 0 || save === "saving" || save === "unsaved";
     return answer === "late" && unsure ? "saving" : null;
-  }, [session]);
+  }, [session, workEnds]);
 
   const leave = useCallback(
     async (go: () => void | Promise<void>) => {
@@ -125,5 +141,5 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
   }, [unkept, ask]);
   const stay = useCallback(() => ask(null)?.stay?.(), [ask]);
   const goAnyway = useCallback(() => ask(null)?.go ?? null, [ask]);
-  return { asked, stay, goAnyway, busyWith, leave, canLeave };
+  return { asked, stay, goAnyway, busyWith, putDown, leave, canLeave };
 }

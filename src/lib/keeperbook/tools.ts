@@ -115,6 +115,8 @@ export interface SurfaceHandle {
   recolourSelection(ink: InkName): void;
   /** Puts rows in at the top of the view, or takes empty ones out there (below 0); answers how many. */
   changeRows(rows: number): number;
+  /** Ends a gesture as when the page is hidden: what was written counts. */
+  finishGesture(): void;
   /** Ends a gesture as if it had not begun; `false` when there was none. For Escape, and for Back but under a pen. */
   cancelGesture(): boolean;
   /** Whether a pen lies on the paper with something under way: Android's Back waits for it to lift. */

@@ -1,5 +1,7 @@
 /** The pages open in this window: one session for each, found again by whoever opens the page once more. */
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { parsePage } from "../format";
+import { finishAll } from "../in-hand";
 import type { PageSessionState } from "../types";
 import { type Orphan, orphansOf } from "./journal";
 import { type JournalHead, journalLocks, journalStore, ownerOf } from "./journal-store";
@@ -208,11 +210,17 @@ function setAside(page: Page): void {
   const { owner } = page.journal.head;
   aside.set(owner, page);
   const look = async (): Promise<void> => {
-    if (aside.get(owner) !== page) return;
-    if (await page.keep()) aside.delete(owner);
-    else setTimeout(() => void look().catch(logPage), HELD_MS);
+    if (!(await isAsideNoMore(owner, page))) setTimeout(() => void look().catch(logPage), HELD_MS);
   };
   void look().catch(logPage);
+}
+
+/** Has the disk take a page that was set aside, unless somebody took it up; whether it is over with it. */
+async function isAsideNoMore(owner: string, page: Page): Promise<boolean> {
+  if (aside.get(owner) === page && (await page.keep()) && aside.get(owner) === page) {
+    aside.delete(owner);
+  }
+  return aside.get(owner) !== page;
 }
 
 function retireShared(key: string, shared: Shared): void {
@@ -259,6 +267,7 @@ let watching = false;
 function watchPrincipal(): void {
   if (watching) return;
   watching = true;
+  writesWhenAsked(keepAll);
   onOwnerChange(() => {
     const principal = principalNow();
     const epoch = principalEpoch();
@@ -487,6 +496,24 @@ export function unsentHere(principal: string | null = principalNow()): JournalHe
 export const mayGo = (): boolean =>
   aside.size === 0 &&
   [...open.values()].every(({ page }) => page === null || !page.hasUnsent || page.journal.kept);
+
+/**
+ * keeper quits or locks: what is in hand goes on its page, and every page of this window on the device's disk, also what the disk
+ * refused before. Whether nothing would be lost if the window went now.
+ */
+export async function keepAll(): Promise<boolean> {
+  const finished = finishAll();
+  const written = () =>
+    Promise.all([
+      ...[...open.values()].map(({ page }) => page?.written()),
+      ...[...aside].map(([owner, page]) => isAsideNoMore(owner, page)),
+    ]);
+  // Not after what is in hand: a picture takes its time, and the ink is safe without it.
+  await written();
+  const had = await finished;
+  await written();
+  return had && mayGo();
+}
 
 /** The pages open here whose work is with the others, though a journal may still wait for the file to have it. */
 export function sentHere(principal: string | null = principalNow()): Set<string> {

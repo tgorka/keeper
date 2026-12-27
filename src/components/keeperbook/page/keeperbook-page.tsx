@@ -16,6 +16,7 @@ import { createPortal } from "react-dom";
 import { useStore } from "zustand";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
+import { inHand } from "@/lib/keeperbook/in-hand";
 import { inkColor } from "@/lib/keeperbook/page-style";
 import { lampWords } from "@/lib/keeperbook/session/sentences";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
@@ -313,8 +314,16 @@ function OpenPage(props: KeeperbookPageProps) {
   useEffect(() => steps.follow(), [steps]);
 
   const commitText = useRef<(() => void) | null>(null);
-  const { asked, stay, goAnyway, busyWith, leave, canLeave } = useLeaving(session, () =>
+  const { asked, stay, goAnyway, busyWith, putDown, leave, canLeave } = useLeaving(session, () =>
     commitText.current?.(),
+  );
+  useEffect(
+    () =>
+      inHand(() => {
+        surface.current?.finishGesture();
+        return putDown();
+      }),
+    [putDown],
   );
   /** Counts what the person did by hand; what ends later may ask whether they have gone on. */
   const doings = useRef(0);
