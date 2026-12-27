@@ -750,7 +750,7 @@ impl<'a> HistoryQuery<'a> {
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| (1..=HISTORY_LIMIT).contains(n))?;
         let (entity_id, actor_id, origin_class, change_set_id) = match obj.get("filter") {
-            None | Some(Value::Null) => (None, None, None, None),
+            None => (None, None, None, None),
             Some(Value::Object(f)) => {
                 const FILTER_KEYS: [&str; 4] =
                     ["entity_id", "actor_id", "origin_class", "change_set_id"];
@@ -810,7 +810,7 @@ enum ValidBasis<'a> {
     Import,
     Approval(&'a str),
     Proposal(&'a str),
-    Grant,
+    Grant(&'a str),
     Release,
 }
 
@@ -854,14 +854,17 @@ fn valid_approval_basis(val: &Value) -> Option<ValidBasis<'_>> {
             }
         }
         "grant" => {
-            let ok = obj.len() == 4
+            if obj.len() == 4
                 && req_str("grant_id").is_some()
                 && req_str("grant_revision").is_some()
-                && matches!(
-                    obj.get("mode").and_then(Value::as_str),
-                    Some("ask" | "propose" | "apply")
-                );
-            ok.then_some(ValidBasis::Grant)
+            {
+                obj.get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|m| matches!(*m, "ask" | "propose" | "apply"))
+                    .map(ValidBasis::Grant)
+            } else {
+                None
+            }
         }
         "release" => {
             let ok = obj.len() == 4
@@ -961,12 +964,22 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
         return None;
     }
     let origin_basis_ok = match origin_class {
-        "human" => matches!(
-            basis,
-            ValidBasis::Direct | ValidBasis::Proposal(_) | ValidBasis::Release
-        ),
-        "import" => matches!(basis, ValidBasis::Import),
-        "agent" | "tool" | "job" => matches!(basis, ValidBasis::Grant | ValidBasis::Approval(_)),
+        "human" => {
+            context_id.is_none()
+                && matches!(
+                    basis,
+                    ValidBasis::Direct | ValidBasis::Proposal(_) | ValidBasis::Release
+                )
+        }
+        "import" => context_id.is_none() && matches!(basis, ValidBasis::Import),
+        "agent" => match basis {
+            ValidBasis::Release => context_id.is_none(),
+            ValidBasis::Grant("apply") | ValidBasis::Approval(_) => context_id.is_some_and(is_ulid),
+            _ => false,
+        },
+        "tool" | "job" => {
+            context_id.is_none() && matches!(basis, ValidBasis::Grant("ask" | "apply"))
+        }
         _ => false,
     };
     if !origin_basis_ok {
@@ -992,7 +1005,7 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
                 return None;
             }
         }
-        ValidBasis::Direct | ValidBasis::Import | ValidBasis::Grant => {
+        ValidBasis::Direct | ValidBasis::Import | ValidBasis::Grant(_) => {
             if approval_id.is_some() || proposal_id.is_some() {
                 return None;
             }

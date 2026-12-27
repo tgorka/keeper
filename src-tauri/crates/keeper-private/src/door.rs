@@ -1289,6 +1289,16 @@ impl Lesser {
         mut hidden: Arc<Hidden>,
         also: &HashSet<String>,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        // A valid `files.history` response carries exactly one `HistoryPage`
+        // row (`keeper-files/src/command.rs:151`); reject empty or multi-row
+        // responses before filtering so a second row can never replace an
+        // invalid first page.
+        if rows.len() != 1 {
+            return Ok(Vec::new());
+        }
+        let Some(query) = HistoryQuery::parse(params) else {
+            return Ok(Vec::new());
+        };
         let mut observed: HashSet<String> = HashSet::new();
         for row in &rows {
             for item in row
@@ -1320,9 +1330,6 @@ impl Lesser {
             }
         }
 
-        let Some(query) = HistoryQuery::parse(params) else {
-            return Ok(Vec::new());
-        };
         let after_is_zero = query.after == "0";
         let has_narrow_filter = query.actor_id.is_some()
             || query.origin_class.is_some()

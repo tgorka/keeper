@@ -5142,6 +5142,176 @@ mod tests {
                     assert_eq!(filter_page(bad, p_ren.clone(), false), json!([]));
                 }
             }
+
+            // Round-18 invariants: agent-origin releases remain visible, multi-row responses
+            // fail closed, explicit `filter: null` is rejected, and authorization matrix forbids
+            // tool/job approvals, agent `ask` grants, and all `propose` grants.
+            {
+                // 1. Real writer agent-origin approval and agent-origin release both remain visible.
+                let corpus: Value =
+                    serde_json::from_str(include_str!("../../../../syncular/files.vectors.json"))
+                        .expect("vectors");
+                let step = &corpus["cases"]
+                    .as_array()
+                    .expect("cases")
+                    .iter()
+                    .find(|c| c["id"] == "release-accepted")
+                    .expect("release-accepted")["steps"][0];
+                for is_release in [false, true] {
+                    let mut m_rel = Manifest {
+                        domain: domain.to_owned(),
+                        ..Default::default()
+                    };
+                    let new_cid = step["params"]["payload"]["operation"]["content_id"]
+                        .as_str()
+                        .expect("cid");
+                    let root_id = step["caller"]["files"][1]["roots"][0].clone();
+                    let child_id = step["params"]["payload"]["operation"]["id"].clone();
+                    m_rel.objects.extend([old.clone(), new_cid.to_owned()]);
+                    let seed_srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of("r18e1"),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        &mut m_rel,
+                        &actor,
+                        "files.change",
+                        &json!({"version": 1, "request_id": ulid_of("r18q1"), "payload": {"operations": [
+                            {"op": "create", "kind": "dir", "id": root_id, "name": "notes"},
+                            {"op": "create", "kind": "file", "id": child_id, "parent_id": root_id,
+                             "name": "old.bin", "content_id": old, "size": 3}
+                        ]}}),
+                        &seed_srv,
+                    )
+                    .expect("seed");
+                    let agent: keeper_files_api::caller::Caller =
+                        serde_json::from_value(step["caller"].clone()).expect("agent");
+                    let mut rel_srv: Server =
+                        serde_json::from_value(step["server"].clone()).expect("srv");
+                    if !is_release {
+                        rel_srv.release = None;
+                    }
+                    evaluate(
+                        &mut m_rel,
+                        &agent,
+                        step["descriptor"].as_str().expect("desc"),
+                        &step["params"],
+                        &rel_srv,
+                    )
+                    .expect("agent write");
+                    let rel_p = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": child_id}});
+                    let rel_page =
+                        serde_json::to_value(history(&m_rel, &actor, &rel_p).expect("history"))
+                            .expect("json");
+                    assert_eq!(
+                        filter_page(rel_page.clone(), rel_p, false),
+                        rel_page["events"],
+                        "agent write (release={is_release}) must remain visible"
+                    );
+                }
+
+                // 2. Explicit `filter: null` rejected (0 rows).
+                {
+                    let tables = Arc::new(Tables::new());
+                    *tables.remote.lock().expect("remote") = vec![json!({
+                        "events": [],
+                        "scanned_through": "0"
+                    })
+                    .as_object()
+                    .expect("obj")
+                    .clone()];
+                    let door = Door::new(None, Arc::new(EmptyTexts));
+                    let lesser = door.source(
+                        "https://example.invalid",
+                        &Source {
+                            database: domain.to_owned(),
+                            replica: tables,
+                            actor: "ana".to_owned(),
+                            client: "device".to_owned(),
+                        },
+                    );
+                    let rows = lesser
+                        .replica
+                        .remote_query(
+                            "files.history",
+                            json!({"version": 1, "after": "0", "limit": 50, "filter": null}),
+                        )
+                        .expect("query");
+                    assert!(rows.is_empty(), "explicit filter: null must return 0 rows");
+                }
+
+                // 3. Multi-row response rejected whole (second row never promoted).
+                {
+                    let (page, mut p_multi, _) = run_writer("ack", Some("r14revB"));
+                    p_multi["after"] = json!("2");
+                    p_multi["limit"] = json!(1);
+                    let mut first = page;
+                    first["scanned_through"] = json!("10");
+                    let second = json!({"events": [], "scanned_through": "99"});
+                    let tables = Arc::new(Tables::new());
+                    *tables.remote.lock().expect("remote") = vec![
+                        first.as_object().expect("first").clone(),
+                        second.as_object().expect("second").clone(),
+                    ];
+                    let door = Door::new(None, Arc::new(EmptyTexts));
+                    let lesser = door.source(
+                        "https://example.invalid",
+                        &Source {
+                            database: domain.to_owned(),
+                            replica: tables,
+                            actor: "ana".to_owned(),
+                            client: "device".to_owned(),
+                        },
+                    );
+                    let rows = lesser
+                        .replica
+                        .remote_query("files.history", p_multi)
+                        .expect("query");
+                    assert!(rows.is_empty(), "multi-row response must fail closed");
+                }
+
+                // 4. Invalid authorization matrix pairings rejected.
+                let (base_mat, p_mat, _) = run_writer("rename", Some("r14child"));
+                for mode in [
+                    "tool-approval",
+                    "job-approval",
+                    "agent-ask",
+                    "tool-propose",
+                    "agent-propose",
+                    "job-propose",
+                ] {
+                    let mut bad = base_mat.clone();
+                    let ev = &mut bad["events"][1]["event"];
+                    let (origin, basis) = mode.split_once('-').expect("pair");
+                    ev["origin_class"] = json!(origin);
+                    ev["actor_id"] = json!(format!("{origin}:test"));
+                    if origin == "job" {
+                        ev["job_id"] = json!(ulid_of("r18jb"));
+                        ev["job_ordinal"] = json!(1);
+                        ev["job_attempt_id"] = json!(ulid_of("r18at"));
+                    }
+                    if origin == "agent" {
+                        ev["context_id"] = json!(ulid_of("r18cx"));
+                    }
+                    if basis == "approval" {
+                        let a = format!("mine/{}", ulid_of("r18ap"));
+                        ev["approval_basis"] = json!({"basis": "approval", "approval_id": a});
+                        ev["approval_id"] = json!(a);
+                    } else {
+                        ev["approval_basis"] = json!({
+                            "basis": "grant", "grant_id": ulid_of("r18gr"),
+                            "grant_revision": "1", "mode": basis
+                        });
+                    }
+                    assert_eq!(
+                        filter_page(bad, p_mat.clone(), false),
+                        json!([]),
+                        "invalid auth pairing `{mode}` must be rejected"
+                    );
+                }
+            }
         }
     }
 }
