@@ -5346,7 +5346,7 @@ esac
         "wire/state.db settings must remain identical"
     );
     assert!(
-        StateHistory(Some(slot))
+        StateHistory(Some(StateHandle::Slot(slot)))
             .consents(CV_AD2_ENV)
             .expect("reads companion_consents")
             .is_empty(),
@@ -10496,10 +10496,10 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     });
     let offline_companion = Companion::new(Lent {
         server: Some(Arc::new(offline_server.clone())),
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(clock.clone()),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives: Arc::clone(&drives) as Arc<dyn Drives>,
     });
     let (_, offline_disp) = Runtime::build(
@@ -10577,10 +10577,10 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     });
     let companion = Companion::new(Lent {
         server: Some(Arc::new(fake.clone())),
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(clock.clone()),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives: Arc::clone(&drives) as Arc<dyn Drives>,
     });
     let (_, disp) = Runtime::build(
@@ -11582,10 +11582,10 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
     let fake = FakeCompanionServer::new(script);
     let companion = Companion::new(Lent {
         server: Some(Arc::new(fake.clone())),
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(clock.clone()),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives: Arc::clone(&drives) as Arc<dyn Drives>,
     });
     companion.probe().await.expect("probe");
@@ -11730,7 +11730,7 @@ fn story_3_4_state_switch_generation_tracks_toggles_without_sqlite_under_locks()
     let dir = tempfile::tempdir().unwrap();
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
-    let switch = StateSwitch(Some(slot));
+    let switch = StateSwitch(Some(StateHandle::Slot(slot)));
 
     let g0 = switch.generation();
     assert!(!switch.on());
@@ -12558,10 +12558,10 @@ async fn story_3_4_dispatcher_distinguishes_malformed_absent_and_valid_node_ids(
     )));
     let companion = Companion::new(Lent {
         server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(clock.clone()),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives: Arc::clone(&drives) as Arc<dyn Drives>,
     });
     let (_, disp) = Runtime::build(

@@ -564,7 +564,8 @@ impl Switch for StateSwitch {
 
     fn generation(&self) -> u64 {
         self.0
-            .and_then(StateSlot::get)
+            .as_ref()
+            .and_then(StateHandle::get)
             .map_or(0, |store| store.switch_generation())
     }
 }
