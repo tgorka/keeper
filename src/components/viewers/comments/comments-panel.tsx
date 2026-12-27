@@ -16,8 +16,8 @@ import {
   useState,
 } from "react";
 import { useUnkeptFile } from "@/lib/close-edits";
+import { KEPT } from "@/lib/field-marks";
 import { HeldWords } from "@/lib/kept-texts";
-import { KEPT } from "@/lib/typed-fields";
 import type {
   PassageComment,
   PassageSelection,

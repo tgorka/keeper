@@ -28,6 +28,7 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { countLabel } from "@/lib/count-label";
+import { KEPT } from "@/lib/field-marks";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { DomainJobsVm } from "@/lib/ipc/gen/DomainJobsVm";
@@ -40,7 +41,6 @@ import type { WorkflowJobProposalVm } from "@/lib/ipc/gen/WorkflowJobProposalVm"
 import type { WorkflowQuestionVm } from "@/lib/ipc/gen/WorkflowQuestionVm";
 import type { WorkflowRunVm } from "@/lib/ipc/gen/WorkflowRunVm";
 import type { WorkflowSummaryVm } from "@/lib/ipc/gen/WorkflowSummaryVm";
-import { KEPT } from "@/lib/typed-fields";
 import { WORKFLOWS_SIGN } from "./later";
 import type { Heard } from "./signals";
 import { jobsIn } from "./within";

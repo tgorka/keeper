@@ -45,6 +45,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { reportFrontendError } from "@/lib/crash-report";
+import { SECRET } from "@/lib/field-marks";
 import {
   type AccountSetupVm,
   accountCancelSignIn,
@@ -56,7 +57,6 @@ import {
 import { accountStore, useAccountStore } from "@/lib/stores/account";
 import { ANDROID_FACTS } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { SECRET } from "@/lib/typed-fields";
 
 export const SETUP_SHEET_TITLE = "Set up an account";
 export const SETUP_RESOLVING = "Reading the setup link…";

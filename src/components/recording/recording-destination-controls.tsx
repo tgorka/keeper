@@ -73,6 +73,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import type {
   RecordingDestinationKind,
   RecordingPathPreviewVm,
@@ -88,7 +89,6 @@ import {
   recordingSettingsStore,
   useRecordingSettings,
 } from "@/lib/stores/recording-settings";
-import { savedWhen } from "@/lib/typed-fields";
 
 /** Field label (recording voice: sentence case). */
 export const DESTINATION_FOLDER_LABEL = "Folder";

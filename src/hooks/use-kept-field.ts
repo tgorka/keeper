@@ -3,9 +3,9 @@
  * unsaved texts of whoever typed it (`kept-drafts.ts`, `kept-texts.ts`). While the person types nothing is written.
  */
 import { type RefObject, useCallback, useEffect, useRef } from "react";
+import { KEPT } from "@/lib/field-marks";
 import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { HeldWords, turnNow } from "@/lib/kept-texts";
-import { KEPT } from "@/lib/typed-fields";
 
 export interface TypedText {
   /** What it belongs to, as no other text does: the same for as long as the editor is there. */

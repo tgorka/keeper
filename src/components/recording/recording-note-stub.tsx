@@ -55,6 +55,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useUnkeptFile } from "@/lib/close-edits";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
 import {
   recordingNoteStub,
@@ -64,7 +65,6 @@ import {
 import { keepDraft, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { HeldWords } from "@/lib/kept-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { KEPT } from "@/lib/typed-fields";
 
 /** The stub's heading — names what the box is for, in the recording voice. */
 export const NOTE_STUB_HEADING = "Note about this recording";

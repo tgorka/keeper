@@ -21,10 +21,10 @@ import type {
   CalendarTiedVm,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { onTied, tieTo, untie, type What } from "@/lib/meetings";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import type { JoinedEvent } from "./calendar-days";
 import type { EventHere } from "./calendar-open";
 

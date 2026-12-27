@@ -26,6 +26,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import {
   type FilesEntryVm,
   type FilesListingVm,
@@ -38,7 +39,6 @@ import {
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { clock } from "./editor/media-playback";
 
 export const MEDIA_PICKER_TITLE = "Insert a media player";

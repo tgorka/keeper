@@ -2,8 +2,8 @@ import { type FormEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
-import { savedWhen } from "@/lib/typed-fields";
 
 /**
  * Another name for the page. The field shows the present one until something is typed. A name that somebody else gave it

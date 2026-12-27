@@ -74,6 +74,7 @@ import { accountHueVar } from "@/lib/account-hue";
 import { initials } from "@/lib/account-initials";
 import { isBeeperAccount } from "@/lib/beeper";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import {
   type AccountVm,
   type ConnectionStatus,
@@ -90,7 +91,6 @@ import { useShowVerifyBadgeForAccount } from "@/lib/stores/encryption-status";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore, useSettingsOpen } from "@/lib/stores/settings-ui";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 interface AccountFooterProps {

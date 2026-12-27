@@ -2,14 +2,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chatDraftRevision, resetDraftWritesForTest, writeAllNow } from "@/lib/draft-writes";
-import {
-  followTypedFields,
-  KEPT,
-  NOTHING_TO_KEEP,
-  SAVED_ON_LEAVING,
-  SECRET,
-  savedWhen,
-} from "@/lib/typed-fields";
+import { KEPT, NOTHING_TO_KEEP, SAVED_ON_LEAVING, SECRET, savedWhen } from "@/lib/field-marks";
+import { followTypedFields } from "@/lib/typed-fields";
 
 let stop: () => void;
 beforeEach(() => {

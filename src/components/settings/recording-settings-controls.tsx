@@ -16,6 +16,7 @@ import { useEffect, useId, useState } from "react";
 import { AfterRecordingSwitch } from "@/components/settings/transcription-section";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { savedWhen } from "@/lib/field-marks";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import {
   ensureRecordingSettingsHydrated,
@@ -29,7 +30,6 @@ import {
   useRecordingSettingsWriter,
 } from "@/lib/stores/recording-settings";
 import { refreshTranscription, useTranscriptionStore } from "@/lib/stores/transcription";
-import { savedWhen } from "@/lib/typed-fields";
 
 /** Segment-size field label (recording voice: sentence case). */
 export const SEGMENT_SIZE_LABEL = "Segment size (MB)";

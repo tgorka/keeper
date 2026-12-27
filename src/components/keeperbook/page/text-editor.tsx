@@ -9,11 +9,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { workBegan } from "@/lib/draft-writes";
+import { KEPT } from "@/lib/field-marks";
 import { newElementId } from "@/lib/keeperbook/format";
 import { TEXT_SIZES } from "@/lib/keeperbook/page-style";
 import { ELEMENT_ATTRIBUTE, type PageView } from "@/lib/keeperbook/tools";
 import { BAND_HEIGHT, type PageModel, type TextElement } from "@/lib/keeperbook/types";
-import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import { FloatingBar } from "./floating-bar";

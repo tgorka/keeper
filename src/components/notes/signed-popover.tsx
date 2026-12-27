@@ -2,9 +2,9 @@ import { Check, Minus, Plus } from "lucide-react";
 import { type ComponentProps, useEffect, useId, useRef } from "react";
 import { Input } from "@/components/ui/input";
 import { PopoverContent } from "@/components/ui/popover";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { NoteTagTerm } from "@/lib/ipc/client";
 import type { TagChip } from "@/lib/stores/notes-filters";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 export const TAG_TERM_PAINT = {

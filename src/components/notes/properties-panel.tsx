@@ -95,6 +95,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { SAVED_ON_LEAVING, savedWhen } from "@/lib/field-marks";
 import {
   type NoteFieldsReq,
   type NoteNodeVm,
@@ -117,7 +118,6 @@ import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { recordingMetaStore } from "@/lib/stores/recording-meta";
 import { truncateGraphemes } from "@/lib/truncate";
-import { SAVED_ON_LEAVING, savedWhen } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Which control the value's shape implies. */

@@ -73,7 +73,7 @@ import { createRoot } from "react-dom/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { IconHint } from "@/components/ui/tooltip";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 
 /** The three flags, as the query carries them. */

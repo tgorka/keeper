@@ -52,6 +52,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ACCOUNT_OFFERS_TITLE, offerUrlHost } from "@/lib/account-offers";
 import { logFailure } from "@/lib/failure";
+import { SECRET } from "@/lib/field-marks";
 import type {
   CredentialSource,
   ModelProviderVm,
@@ -70,7 +71,6 @@ import {
 } from "@/lib/ipc/client";
 import { accountUsable, useAccountStore } from "@/lib/stores/account";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { SECRET } from "@/lib/typed-fields";
 
 /** The section heading, so the dialog and its test cannot disagree about it. */
 export const MODEL_PROVIDERS_SECTION_TITLE = "Model providers";

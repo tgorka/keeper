@@ -28,6 +28,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Lamp, type LampState } from "@/components/ui/lamp";
+import { SECRET } from "@/lib/field-marks";
 import {
   type UnlockMethod,
   type UnlockScreenKind,
@@ -37,7 +38,6 @@ import {
   unlockState,
   unlockSubmit,
 } from "@/lib/lock/unlock-ipc";
-import { SECRET } from "@/lib/typed-fields";
 
 export interface UnlockScreenIpc {
   getState: () => Promise<UnlockStateVm>;

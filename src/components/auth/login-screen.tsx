@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ACCOUNT_OFFERS_TITLE, offerUrlHost } from "@/lib/account-offers";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP, SECRET } from "@/lib/field-marks";
 import type {
   AccountVm,
   IpcError,
@@ -27,7 +28,6 @@ import {
 } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
-import { NOTHING_TO_KEEP, SECRET } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Documentation link surfaced for the non-SSS error (Design Notes). */

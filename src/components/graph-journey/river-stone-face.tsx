@@ -41,7 +41,7 @@ import {
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { StoneNotebook } from "@/components/keeperbook/river/river-parts";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
 import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";

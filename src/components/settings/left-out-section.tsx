@@ -26,10 +26,10 @@ import {
   type LeftOutPort,
   useLeftOut,
 } from "@/hooks/use-left-out";
+import { savedWhen } from "@/lib/field-marks";
 import { searchLeaveOut, searchLeftOut } from "@/lib/ipc/client";
 import type { SearchLeaves } from "@/lib/ipc/gen/SearchLeaves";
 import type { SearchLeftOutVm } from "@/lib/ipc/gen/SearchLeftOutVm";
-import { savedWhen } from "@/lib/typed-fields";
 
 export const LEFT_OUT_TITLE = "What the search leaves out";
 export const LEFT_OUT_NOTE =

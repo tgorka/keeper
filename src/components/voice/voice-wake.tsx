@@ -98,11 +98,11 @@ import { Switch } from "@/components/ui/switch";
 import { VoiceTarget } from "@/components/voice/voice-target";
 import { useVoiceWakeMirror } from "@/hooks/use-voice-facts";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { voiceAuthorize, voiceAvailability, voiceLocaleSet, voiceWakeSet } from "@/lib/ipc/client";
 import { useFailureNotice } from "@/lib/stores/failure-notices";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { isListening, useVoiceStore, voiceStore } from "@/lib/stores/voice";
-import { savedWhen } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** The switch's label. */

@@ -15,8 +15,8 @@
 import { RecordingMetaFieldSet } from "@/components/recording/recording-meta-fields";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { KEPT } from "@/lib/field-marks";
 import { useRecordingMeta } from "@/lib/stores/recording-meta";
-import { KEPT } from "@/lib/typed-fields";
 
 /** The card's heading (recording voice: sentence case). */
 export const META_CARD_TITLE = "Next session";

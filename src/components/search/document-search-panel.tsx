@@ -22,11 +22,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { HighlightedBody } from "@/components/search/search-result-list";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { useNotesSearch } from "@/hooks/use-notes-search";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { goToView } from "@/lib/go-to-view";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
 import type { SearchSource } from "@/lib/stores/search";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Testid prefix for one result row, suffixed with its flat index. */

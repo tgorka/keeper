@@ -10,11 +10,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { logFailure } from "@/lib/failure";
+import { SAVED_ON_LEAVING } from "@/lib/field-marks";
 import { notesServiceFileNamesGet, notesServiceFileNamesSet } from "@/lib/ipc/client";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useNotesSearchState } from "@/lib/stores/notes-search-state";
-import { SAVED_ON_LEAVING } from "@/lib/typed-fields";
 
 export const NOTES_SEARCH_SETTINGS_TITLE = "Notes search";
 export const NOTES_MEANING_OFF_NOTICE =

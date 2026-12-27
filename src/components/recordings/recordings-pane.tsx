@@ -66,6 +66,7 @@ import { useWindowedRows } from "@/components/ui/window-list";
 import { useMeetingsOf } from "@/hooks/use-recording-meetings";
 import { countLabel, SESSIONS } from "@/lib/count-label";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { IpcError, RecordingFilterVm, RecordingHitVm } from "@/lib/ipc/client";
 import {
   listenRecordingsReconciled,
@@ -83,7 +84,6 @@ import {
   useTranscriptionStore,
 } from "@/lib/stores/transcription";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 
 /** Debounce (ms) before a filter change fires `searchRecordings`. */
 const DEBOUNCE_MS = 200;

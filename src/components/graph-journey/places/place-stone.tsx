@@ -26,6 +26,7 @@ import { toast } from "sonner";
 import { underDialog } from "@/lib/chord";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import {
   DRAWN_FACE,
   MULTI_STONE_FACE,
@@ -39,7 +40,6 @@ import {
   stoneRoom,
 } from "@/lib/places/stone-room";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { savedWhen } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";

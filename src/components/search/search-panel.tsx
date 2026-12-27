@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { goToView } from "@/lib/go-to-view";
 import type { IpcError, SearchHitVm } from "@/lib/ipc/client";
 import { searchArchive } from "@/lib/ipc/client";
@@ -40,7 +41,6 @@ import { useNetworksStore } from "@/lib/stores/networks";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import type { SearchScope } from "@/lib/stores/search";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Debounce (ms) before a keystroke fires `searchArchive`. */

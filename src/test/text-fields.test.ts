@@ -1,5 +1,5 @@
 /**
- * Every field a person can type in, by who answers for its words when keeper quits or locks (`src/lib/typed-fields.ts`). Whoever
+ * Every field a person can type in, by who answers for its words when keeper quits or locks (`src/lib/field-marks.ts`, `src/lib/typed-fields.ts`). Whoever
  * adds one decides that here: it keeps its words (`use-kept-field.ts`, and nothing to write here), or it stands on one of these
  * short lists with the reason.
  */

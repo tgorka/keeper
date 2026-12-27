@@ -51,10 +51,10 @@ import {
 import { coreClient, isCoreError } from "@/lib/core";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import { useCompanion } from "@/lib/stores/companion";
 import { openCompanion } from "@/lib/stores/companion-inside";
-import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import {
   type ChatEntry,

@@ -38,12 +38,12 @@ import {
 } from "@/components/ui/sheet";
 import { useBridgeLogin } from "@/hooks/use-bridge-login";
 import { BRIDGE_LOGIN_PHASE_LABEL } from "@/lib/bridges";
+import { SECRET } from "@/lib/field-marks";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
 import type { BridgeLoginVm, LoginFieldVm } from "@/lib/ipc/client";
 import { bridgeBotRoom } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/home";
 import { roomsStore } from "@/lib/stores/rooms";
-import { SECRET } from "@/lib/typed-fields";
 
 /** How long "Linked ✓" shows before the Sheet auto-advances (ms). */
 const SUCCESS_AUTO_ADVANCE_MS = 1500;

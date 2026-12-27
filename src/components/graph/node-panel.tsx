@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import { graphEdit, graphIntentDismiss } from "@/lib/ipc/client";
 import type { GraphConnectionVm } from "@/lib/ipc/gen/GraphConnectionVm";
 import type { GraphEditVm } from "@/lib/ipc/gen/GraphEditVm";
@@ -48,7 +49,6 @@ import { HeldWords, keptTextsStore, type Turn, turnNow } from "@/lib/kept-texts"
 import { showEntryInFiles } from "@/lib/stores/files-target";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import { GraphCombobox } from "./graph-combobox";
 

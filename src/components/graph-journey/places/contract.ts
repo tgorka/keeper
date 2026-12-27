@@ -13,7 +13,7 @@
  * nothing by itself, and taking it down leaves what it leads to alone.
  */
 import type { ComponentType } from "react";
-import type { FieldMark } from "@/lib/typed-fields";
+import type { FieldMark } from "@/lib/field-marks";
 import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────

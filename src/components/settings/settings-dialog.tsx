@@ -39,6 +39,7 @@ import { useTelemetryOpening } from "@/hooks/use-telemetry";
 import { useVoiceFacts } from "@/hooks/use-voice-facts";
 import { type SettingsScope, settingsSectionSlot } from "@/lib/contributions/settings";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { acceleratorFromEvent, DEFAULT_GLOBAL_HOTKEY, formatAccelerator } from "@/lib/hotkey";
 import {
   type DockBadgeMode,
@@ -88,7 +89,6 @@ import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
 import { verificationStore } from "@/lib/stores/verification";
 import { useVoiceStore } from "@/lib/stores/voice";
 import { wizardStore } from "@/lib/stores/wizard";
-import { savedWhen } from "@/lib/typed-fields";
 
 interface SettingsDialogProps {
   /** Whether the dialog is open (controlled by the caller). */

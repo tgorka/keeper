@@ -14,7 +14,7 @@ import { KeepsText } from "@/hooks/use-kept-field";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { KEPT } from "@/lib/typed-fields";
+import { KEPT } from "@/lib/field-marks";
 import { driveKey, type Place } from "./atlas";
 import { sentenceOf } from "./core-sentence";
 import { DriveMark } from "./drive-marks";

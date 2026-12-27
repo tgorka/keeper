@@ -48,8 +48,8 @@ import { Input } from "@/components/ui/input";
 import { IconHint } from "@/components/ui/tooltip";
 import type { EmojiMatch } from "@/lib/emoji/match";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { INSERT_WIDGET_LABEL, NOTE_WIDGETS, type NoteWidgetChoice } from "@/lib/notes/widgets";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import type { FormatAction } from "./editor/format-commands";
 

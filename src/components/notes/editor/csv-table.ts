@@ -43,9 +43,9 @@
  */
 
 import { logFailure } from "@/lib/failure";
+import { SAVED_ON_LEAVING } from "@/lib/field-marks";
 import { type NoteCsvVm, notesCsvRead, notesCsvSetCell } from "@/lib/ipc/client";
 import { withoutTextSubstitution } from "@/lib/text-entry";
-import { SAVED_ON_LEAVING } from "@/lib/typed-fields";
 
 /** What a cell's editor is announced as, so the control has a name. */
 export const CSV_CELL_LABEL = "Edit cell";

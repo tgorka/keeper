@@ -35,6 +35,7 @@ import {
 import { InputGroup, InputGroupTextarea } from "@/components/ui/input-group";
 import { Label } from "@/components/ui/label";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { SECRET } from "@/lib/field-marks";
 import type { IpcError, IpcErrorCode } from "@/lib/ipc/client";
 import {
   backupEnable,
@@ -44,7 +45,6 @@ import {
 } from "@/lib/ipc/client";
 import { keyBackupStore, useKeyBackupModalOpen } from "@/lib/stores/key-backup";
 import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
-import { SECRET } from "@/lib/typed-fields";
 
 /** The recovery key's save control, its done state and its failure, as this
  * device's Rust words them (`DesktopVm`, `AndroidVm`); the Mac's text before

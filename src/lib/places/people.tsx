@@ -23,6 +23,7 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import { companionShell } from "@/lib/contributions/journey-shell";
 import { type CoreWatch, coreClient } from "@/lib/core";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { HandleKindVm } from "@/lib/ipc/gen/HandleKindVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openKeeperLink } from "@/lib/links/open-link";
@@ -52,7 +53,6 @@ import {
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCompanion } from "@/lib/stores/companion";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { loadingPlace, PEOPLE_SIGN } from "./later";
 import { publishedStore, publishPlace } from "./published";
 import { useSeen } from "./views-here";

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import {
   clearPinnedConversation,
   hydratePinnedCompanion,
@@ -18,7 +19,6 @@ import {
   usePinnedCompanion,
 } from "@/lib/stores/pinned-companion";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { savedWhen } from "@/lib/typed-fields";
 
 export function CompanionPinned({ busy }: { busy: boolean }) {
   const id = useId();

@@ -1,27 +1,12 @@
 /**
  * Who answers for what a person types, when keeper quits or locks (`draft-writes.ts`). A field says it by a mark, on itself or on
- * what it stands in. What is typed into one that says nothing is in this page alone: while it stands there keeper does not say
- * that all is kept.
+ * what it stands in (`field-marks.ts`). What is typed into one that says nothing is in this page alone: while it stands there keeper
+ * does not say that all is kept.
  *
  * What stands in a secret's field is never looked at. `src/test/text-fields.test.ts` knows every field, and fails for a new one.
  */
 import { workBegan, writesWhenAsked } from "@/lib/draft-writes";
-
-type Says = "kept" | "nothing" | "secret" | "saved" | "unsaved" | "on-leaving";
-/** The mark, as props of a field or of what it stands in. */
-export type FieldMark = Readonly<{ "data-typed": Says }>;
-const mark = (says: Says): FieldMark => ({ "data-typed": says });
-
-/** Its editor keeps the words and is asked for them. */
-export const KEPT = mark("kept");
-/** A question, a filter, a word typed to confirm: there is nothing to keep. */
-export const NOTHING_TO_KEEP = mark("nothing");
-/** A password, a key, a code: neither read nor kept. */
-export const SECRET = mark("secret");
-/** What is typed is saved as the person leaves the field, and shown on. */
-export const SAVED_ON_LEAVING = mark("on-leaving");
-/** The field shows what is saved, or what is not yet: its form knows which. */
-export const savedWhen = (isSaved: boolean): FieldMark => mark(isSaved ? "saved" : "unsaved");
+import type { Says } from "@/lib/field-marks";
 
 const FIELD =
   "textarea, [contenteditable]:not([contenteditable='false']), input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='button'], [type='submit'], [type='reset'])";

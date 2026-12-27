@@ -14,6 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { DraftedBy, LeadsAndCalls, readersOf, Theirs } from "@/lib/drafted-facts";
 import { isACommand } from "@/lib/drafted-text";
+import { KEPT } from "@/lib/field-marks";
 import { formatDraftAge } from "@/lib/format-time";
 import type { AddressedRoomVm } from "@/lib/ipc/gen/AddressedRoomVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
@@ -32,7 +33,6 @@ import {
   textOf,
   useDrafted,
 } from "@/lib/stores/proposed-drafts";
-import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 export const DRAFTED_TITLE = "From programs on this computer";

@@ -82,6 +82,7 @@ import {
   writesWhenAsked,
 } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import { formatFileSize } from "@/lib/file-size";
 import {
   attachmentPick,
@@ -106,7 +107,6 @@ import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
 import { outboxStore } from "@/lib/stores/outbox";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Derive a chip display name for a pending attachment (its filename). */

@@ -52,9 +52,9 @@ import { Button } from "@/components/ui/button";
 import { type CoreInput, type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import { formatRoomTimestamp } from "@/lib/format-time";
 import { openKeeperLink } from "@/lib/links/open-link";
-import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import {
   clearSentFromDraft,

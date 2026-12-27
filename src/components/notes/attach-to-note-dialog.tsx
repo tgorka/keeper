@@ -44,6 +44,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import {
   type NoteAttachTargetVm,
   notesAttachSources,
@@ -52,7 +53,6 @@ import {
   notesBodyWrite,
 } from "@/lib/ipc/client";
 import { attachmentName, bodyWithAttachments, planAttachments } from "@/lib/notes/attach";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 
 /** The dialog's accessible name, and the word on the control that opens it. */
 export const ATTACH_TO_NOTE_LABEL = "Attach to note";

@@ -12,6 +12,7 @@ import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import {
   accountSignIn,
   type DeviceNameVm,
@@ -23,7 +24,6 @@ import {
   hqStatusUnsubscribe,
 } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { savedWhen } from "@/lib/typed-fields";
 
 export const DEVICE_NAME_TITLE = "This device's name";
 export const DEVICE_NAME_NOTE =

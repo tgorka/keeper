@@ -41,6 +41,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useBridgeCatalog } from "@/hooks/use-bridge-catalog";
 import { useReturnFocus } from "@/hooks/use-return-focus";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { goToView } from "@/lib/go-to-view";
 import type { BridgeNetworkVm, IpcError, ResolveSupportVm } from "@/lib/ipc/client";
 import { bridgeResolveSupport, resolveBridgeIdentifier } from "@/lib/ipc/client";
@@ -48,7 +49,6 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import { composerStore } from "@/lib/stores/composer";
 import { newChatStore, useNewChatStore } from "@/lib/stores/new-chat";
 import { roomsStore } from "@/lib/stores/rooms";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 
 export function NewChatDialog() {
   const isOpen = useNewChatStore((s) => s.isOpen);

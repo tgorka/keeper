@@ -20,9 +20,9 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { MediaClipVm } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { timestamp } from "./transcript-lines";
 
 /** What a Copy clip opens on: a window in seconds, or `null` for the whole meeting. */

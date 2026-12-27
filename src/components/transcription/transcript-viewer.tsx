@@ -53,6 +53,7 @@ import { TextEditorSurface } from "@/components/viewers/text-viewer";
 import { useKeptField } from "@/hooks/use-kept-field";
 import { readChord } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
+import type { FieldMark } from "@/lib/field-marks";
 import {
   dictionaryAcceptSuggestion,
   listenTranscriptWritten,
@@ -88,7 +89,6 @@ import {
   useTranscriptionStore,
 } from "@/lib/stores/transcription";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
-import type { FieldMark } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import { FILE_FORMATS } from "@/lib/viewers/registry";
 import type { ViewerProps } from "@/lib/viewers/types";

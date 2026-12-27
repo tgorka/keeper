@@ -34,7 +34,7 @@ import { Told } from "./told";
 import { useCheck } from "./use-check";
 import { writeName } from "./write-name";
 import "./cypher.css";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 
 const LABEL = "Cypher query";
 

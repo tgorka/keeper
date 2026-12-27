@@ -76,9 +76,9 @@ import type { EditorView } from "@codemirror/view";
 import type { FormatAction } from "@/components/notes/editor/format-commands";
 import type { NoteWidgetOptions } from "@/components/notes/editor/note-widget";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import type { NoteGalleryVm } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
-import { KEPT } from "@/lib/typed-fields";
 import type { LiveEditorBridge, LivePeerCursor } from "./live/types";
 import { applyCodeMirrorExternalContent, footRoom, holdsPlace } from "./minimal-change";
 

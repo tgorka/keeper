@@ -66,6 +66,7 @@ import type { MarkdownPreview } from "@/components/viewers/markdown-preview";
 import { type ViewMode, viewModeCookie, viewModeFor } from "@/components/viewers/view-mode";
 import { useNotesBody } from "@/hooks/use-notes-body";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import {
   mediaBlockCheck,
   mediaBlockFindMarker,
@@ -106,7 +107,6 @@ import { notesFiltersStore } from "@/lib/stores/notes-filters";
 import { ensureNotesVaultsHydrated, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { type PanelHistoryEntry, panelsStore, usePanelsStore } from "@/lib/stores/panels";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
-import { KEPT } from "@/lib/typed-fields";
 import { filePathForNote, SHOW_IN_FILES_LABEL, showNoteInFiles } from "@/lib/vault-link";
 import { ADOPT_MEDIA_BLOCKS_LABEL, AdoptMediaBlocksDialog } from "./adopt-media-blocks";
 import { AttachFileButton } from "./attach-file-button";

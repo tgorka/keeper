@@ -43,10 +43,10 @@ import {
   workOn,
 } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { onInboxChanged } from "@/lib/inbox-signal";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { AGAIN_MS } from "./drive-folders";
 import { driveName } from "./drive-name";
 import { type IntakeState, intakeFace, readyInboxes, useInboxIntake } from "./inbox-intake";

@@ -59,7 +59,7 @@ import {
   useCypherHelp,
 } from "./use-search";
 import "./search-bar.css";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 
 /** Where a query is written, whichever panel holds it. */
 const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";

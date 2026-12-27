@@ -3,9 +3,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { type PushGatewayVm, pushGatewayGet, pushGatewaySet } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { savedWhen } from "@/lib/typed-fields";
 
 /** The field's label (98.1, Q4). */
 export const PUSH_GATEWAY_LABEL = "Push gateway";

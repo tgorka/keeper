@@ -16,12 +16,12 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverAnchor } from "@/components/ui/popover";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { tagsVocabulary } from "@/lib/ipc/client";
 import { type PromptToken, replaceSpan, tokenAtCaret } from "@/lib/notes/prompt-tokens";
 import { notesFiltersStore, type TagChip, useNotesFiltersStore } from "@/lib/stores/notes-filters";
 import { notesVaultsStore, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 export function SearchField({

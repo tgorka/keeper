@@ -12,9 +12,9 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { filesRoles, filesSetRoles } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { savedWhen } from "@/lib/typed-fields";
 
 export const DRIVE_ROLES_LEGEND = "What this drive holds";
 export const DRIVE_ROLES_SAVE_LABEL = "Save roles";

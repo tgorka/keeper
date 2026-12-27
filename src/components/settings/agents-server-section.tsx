@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { SECRET, savedWhen } from "@/lib/field-marks";
 import {
   type HqEnrolmentVm,
   type HqPairCodeVm,
@@ -40,7 +41,6 @@ import {
 import { purgeDrafts } from "@/lib/kept-drafts";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { SECRET, savedWhen } from "@/lib/typed-fields";
 
 export const AGENTS_SERVER_TITLE = "Agents server";
 export const AGENTS_SERVER_NOTE =

@@ -34,6 +34,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { IconHint } from "@/components/ui/tooltip";
 import { offeredResults } from "@/lib/action-views";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { goToView } from "@/lib/go-to-view";
 import type { PaletteChatVm, PaletteMode, PaletteResultsVm } from "@/lib/ipc/client";
 import { paletteQuery } from "@/lib/ipc/client";
@@ -44,7 +45,6 @@ import {
   searchSurfaceStore,
   useSearchSurfaceStore,
 } from "@/lib/stores/search-surface";
-import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Debounce (ms) before a keystroke fires `palette_query` (matches the desktop palette). */
