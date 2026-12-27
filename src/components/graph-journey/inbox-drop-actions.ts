@@ -21,6 +21,7 @@ import {
   type CreatedItem,
   destinationOf,
   INLINE_PUT_MAX_BYTES,
+  NOT_SENT_STOPPED,
   type NodeDriveTarget,
   normalizeSingleName,
   type PickedFile,
@@ -274,9 +275,11 @@ export async function addDroppedFilesToInbox(
   domain: DomainVm,
   placeId: string | null,
   files: readonly PickedFile[],
+  /** Asked before each file: whether the person stopped it. */
+  stopped: () => boolean = () => false,
 ): Promise<AddedFiles> {
   if (placeId !== null) {
-    const result = await addDriveFiles(client, domain, placeId, files);
+    const result = await addDriveFiles(client, domain, placeId, files, {}, stopped);
     if (result.items.length > 0) notifyInboxChanged(domain);
     return result;
   }
@@ -285,6 +288,10 @@ export async function addDroppedFilesToInbox(
   const added: AddedFiles = { items: [], refused: [] };
   const fold = (one: string) => one.normalize("NFC").toLowerCase();
   for (const file of files) {
+    if (stopped()) {
+      added.refused.push({ name: file.name, why: NOT_SENT_STOPPED });
+      continue;
+    }
     try {
       const name = normalizeSingleName(file.name);
       const listed: unknown = await client.call("files.ls", { target, entry: to.folder.entryId });

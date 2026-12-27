@@ -139,9 +139,14 @@ describe("something new where the drive has an inbox", () => {
     expect(await screen.findByRole("button", { name: "Put them there now" })).toBeDefined();
     fireEvent.click(add);
     expect(await screen.findByText(/b\.md: “b\.md” already waits/)).toBeDefined();
-    expect(actions.addDriveFiles).toHaveBeenCalledWith(client, DOMAIN, "notes", files, {
-      now: false,
-    });
+    expect(actions.addDriveFiles).toHaveBeenCalledWith(
+      client,
+      DOMAIN,
+      "notes",
+      files,
+      { now: false },
+      expect.any(Function),
+    );
     expect(onComplete).toHaveBeenCalledTimes(1);
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -269,6 +274,66 @@ describe("an address added where a place is in several drives (E07-REQ-16)", () 
     ]);
     expect(uploadRun).toHaveBeenCalledTimes(1);
     expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(["while keeper looks at them", "while they go"])("can be stopped %s", async (when) => {
+    const planning = when.includes("looks");
+    vi.mocked(inboxDropActions.resolveInboxDestination).mockResolvedValue({
+      folder: { entryId: "e-new", drive: "main", path: "inbox/new" },
+      meantFor: "notes",
+      waits: true,
+    });
+    vi.mocked(inboxDropActions.finalizeUploadedPaths).mockResolvedValue({
+      items: [made("a.txt")],
+      refused: [{ name: "inbox/new/b.txt", why: "Not sent: the upload was cancelled." }],
+    });
+    let go: () => void = () => {};
+    const held = new Promise<void>((done) => {
+      go = done;
+    });
+    const uploadPlan = vi.fn(async () => {
+      if (planning) await held;
+      return { refusal: null } as never;
+    });
+    const uploadRun = vi.fn(async () => {
+      await held;
+      return { summary: "1 file sent, 1 not sent. The upload was cancelled." } as never;
+    });
+    const uploadCancel = vi.fn(async () => {});
+    const onClose = vi.fn();
+    render(
+      <JourneyActionDialog
+        request={{ kind: "add-files", parentId: "notes", parentTitle: "Notes" }}
+        client={client}
+        domain={DOMAIN}
+        filesShell={{
+          rename: vi.fn(),
+          deletePlan: vi.fn(),
+          delete: vi.fn(),
+          pickSources: async () => ["/tmp/a.txt", "/tmp/b.txt"],
+          uploadPlan,
+          uploadRun,
+          uploadCancel,
+        }}
+        onClose={onClose}
+        onComplete={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+    await screen.findByText("2 items selected");
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(planning ? uploadPlan : uploadRun).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Stop after this file" }));
+    go();
+    if (planning) {
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      expect(uploadRun).not.toHaveBeenCalled();
+      return;
+    }
+    expect(uploadCancel).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/^1 file sent, 1 not sent\./)).toBeDefined();
+    expect(screen.getByText(/b\.txt: Not sent/)).toBeDefined();
     expect(onClose).not.toHaveBeenCalled();
   });
 });

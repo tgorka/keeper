@@ -496,6 +496,24 @@ describe("the feed", () => {
     expect(inNotes).toEqual([]);
   });
 
+  it("says that an item was filed before the cancel, and offers its undo", async () => {
+    render(<InboxPlace at={[MINE]} />);
+    await pass();
+    await press(rowOf("Idea"), "elsewhere");
+    act(() => place()?.face.fields?.[0].change("not"));
+    await pass(250);
+    act(() => place()?.face.choices?.[0].choose("n-notes"));
+    let said: unknown;
+    await act(async () => {
+      const filing = Promise.resolve(place()?.face.acts[0].run());
+      place()?.face.cancel?.();
+      said = await filing;
+    });
+    await pass();
+    expect(said).toBe("“Idea” was filed in n-notes before you cancelled. Undo takes it back.");
+    expect(rowOf("Idea").acts?.[0].label).toBe("Undo");
+  });
+
   it("lists an item whose file left without the map, and lets the map follow", async () => {
     onMap = ["Idea", "n-gone"];
     core.call.mockClear();

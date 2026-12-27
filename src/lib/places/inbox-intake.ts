@@ -60,6 +60,8 @@ export interface IntakeConnections {
 
 export type IntakeAsk =
   | { kind: "drive"; sources: string[]; chosen: string | null }
+  /** What was picked is looked at: nothing is sent before that ends, and never after a Cancel. */
+  | { kind: "planning" }
   | {
       kind: "collide";
       ready: ReadyInbox;
@@ -67,7 +69,14 @@ export type IntakeAsk =
       plan: UploadPlanVm;
       chosen: Collide;
     }
-  | { kind: "running"; plan: UploadPlanVm; progress: UploadProgressVm | null; runId: string }
+  | {
+      kind: "running";
+      plan: UploadPlanVm;
+      progress: UploadProgressVm | null;
+      runId: string;
+      /** The person asked it to stop: the file under way still goes. */
+      stopping: boolean;
+    }
   | { kind: "result"; summary: string; failed: readonly { name: string; why: string }[] }
   | {
       kind: "address";
@@ -167,6 +176,16 @@ export function intakeFace(
     };
   }
 
+  if (ask.kind === "planning") {
+    return {
+      lead: "Looking at what you picked…",
+      cancel: acts.cancel,
+      acts: [],
+      rows: [],
+      empty: "",
+    };
+  }
+
   if (ask.kind === "collide") {
     return {
       lead: ask.plan.question ?? `${ask.plan.summary} Some names are already in the inbox.`,
@@ -209,12 +228,13 @@ export function intakeFace(
           ? ask.progress.sentence
           : `${ask.progress.sentence} (${pct}%)`;
     return {
-      lead,
+      lead: ask.stopping ? `Stopping after this file. ${lead}` : lead,
       acts: [
         {
           id: "stop-upload",
           label: "Stop after this file",
           icon: "stop",
+          off: ask.stopping ? "It stops after this file." : null,
           run: () => {
             acts.stop();
             return null;
@@ -248,6 +268,8 @@ export function intakeFace(
     if (ask.phase === "sending") {
       return {
         lead: `Sending to ${ask.connectionName}… keeper will confirm once the server accepts this change.`,
+        // It is on its way: closing the question does not take it back.
+        cancelLabel: "Close",
         cancel: acts.cancel,
         acts: [
           {
@@ -337,6 +359,7 @@ export function intakeFace(
     return {
       lead: outcome.sentence,
       note: outcome.phase === "waiting" ? outcome.pickerNotice : null,
+      cancelLabel: "Close",
       cancel: acts.cancel,
       acts: [
         {
@@ -569,6 +592,13 @@ export function useInboxIntake(
     setAsk(next);
   }, []);
   const activeRunId = useRef<string | null>(null);
+  // Which answer is at work. A Cancel ends it: what it still waits for changes nothing any more.
+  const turn = useRef(0);
+  const begin = useCallback(() => {
+    turn.current += 1;
+    const mine = turn.current;
+    return () => turn.current !== mine;
+  }, []);
 
   const [connections, setConnections] = useState<IntakeConnections>({ vm: null, error: null });
   const connectionsRef = useRef(connections);
@@ -632,7 +662,8 @@ export function useInboxIntake(
     ): Promise<string | null> => {
       const runId = makeRunId();
       activeRunId.current = runId;
-      put({ kind: "running", plan, progress: null, runId });
+      put({ kind: "running", plan, progress: null, runId, stopping: false });
+      const stopping = () => askRef.current?.kind === "running" && askRef.current.stopping;
       try {
         const into = target.inbox.lists.new;
         const run = await filesUploadRun(
@@ -644,10 +675,11 @@ export function useInboxIntake(
           runId,
           (progress) => {
             if (activeRunId.current === runId) {
-              put({ kind: "running", plan, progress, runId });
+              put({ kind: "running", plan, progress, runId, stopping: stopping() });
             }
           },
         );
+        const stopped = run.cancelled || stopping();
         const { items, refused } = await finalizeUploadedPaths(
           coreClient(),
           target.at,
@@ -659,7 +691,8 @@ export function useInboxIntake(
           item.notice === undefined ? [] : [{ name: item.name, why: item.notice }],
         );
         const failed = [...refused, ...notices];
-        if (failed.length > 0) {
+        // Stopped, it says what went all the same.
+        if (failed.length > 0 || stopped) {
           put({ kind: "result", summary: run.summary, failed });
         } else {
           put(null);
@@ -678,9 +711,12 @@ export function useInboxIntake(
 
   const planForDrive = useCallback(
     async (target: ReadyInbox, sources: string[]): Promise<string | null> => {
+      const takenBack = begin();
+      put({ kind: "planning" });
       try {
         const into = target.inbox.lists.new;
         const plan = await filesUploadPlan(target.at.domain, into.drive, into.path, sources);
+        if (takenBack()) return null;
         if (plan.refusal !== null) {
           put(null);
           return plan.refusal;
@@ -704,11 +740,12 @@ export function useInboxIntake(
         return await runUpload(target, sources, plan, "keep_both");
       } catch (raw: unknown) {
         logFailure("places.inbox.uploadPlan")(raw);
+        if (takenBack()) return null;
         put(null);
         return syncErrorMessage(raw, "keeper could not inspect what you picked.");
       }
     },
-    [put, runUpload],
+    [begin, put, runUpload],
   );
 
   const pick = useCallback(
@@ -773,15 +810,21 @@ export function useInboxIntake(
               ? available[0]
               : available.find(({ at }) => at.domain === domain);
           if (target === undefined) return "Choose a drive.";
+          const takenBack = begin();
           try {
             const added = await addAddressToInbox(coreClient(), target.at, cur.address, cur.title, {
               drive: target.inbox.drive,
             });
             readAgain(target.at);
+            if (takenBack()) {
+              const went = `“${added.title}” was in the inbox before you cancelled.`;
+              return added.notice === undefined ? went : `${went} ${added.notice}`;
+            }
             put(null);
             return added.notice ?? null;
           } catch (raw: unknown) {
             logFailure("places.inbox.addAddress")(raw);
+            if (takenBack()) return null;
             return syncErrorMessage(raw, "keeper could not add this address to the inbox.");
           }
         }
@@ -862,13 +905,18 @@ export function useInboxIntake(
       },
       stop() {
         const id = activeRunId.current;
+        const cur = askRef.current;
+        if (cur?.kind === "running") put({ ...cur, stopping: true });
         if (id !== null) {
           void filesUploadCancel(id).catch(logFailure("places.inbox.uploadCancel"));
         }
       },
-      cancel: () => put(null),
+      cancel() {
+        turn.current += 1;
+        put(null);
+      },
     }),
-    [planForDrive, put, readAgain, runUpload],
+    [begin, planForDrive, put, readAgain, runUpload],
   );
 
   // Close drive-specific prompt if all drives disappear.

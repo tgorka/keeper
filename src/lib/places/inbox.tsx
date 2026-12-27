@@ -496,6 +496,8 @@ function useFiling(at: readonly NodeAt[], readAgain: (at: NodeAt) => void): Fili
     asked.current = next;
     setAsk(next);
   }, []);
+  // Which answer is at work: a Cancel ends it, though what it sent may have been done already.
+  const turn = useRef(0);
   const looking = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(looking.current), []);
   const stands = useRef(at);
@@ -520,17 +522,28 @@ function useFiling(at: readonly NodeAt[], readAgain: (at: NodeAt) => void): Fili
         if (one !== undefined) readAgain(one);
       }
     };
-    const file = (inbox: Inbox, item: InboxItem, place: Place, name?: string) =>
+    const file = (
+      inbox: Inbox,
+      item: InboxItem,
+      place: Place,
+      name?: string,
+      takenBack: () => boolean = () => false,
+    ) =>
       doing(item, "This item could not be filed.", async () => {
         const came = await fileItem(coreClient(), inbox, item, place, name);
         if (came.kind === "taken") {
+          if (takenBack()) return null;
           put({ kind: "name", inbox, item, place, taken: came.name, name: name ?? item.name });
           return null;
         }
-        put(null);
+        if (!takenBack()) put(null);
         if (came.kind === "filed") {
           forget([came.item]);
           filedStore.setState(({ items }) => ({ items: [came.item, ...items] }));
+          if (takenBack()) {
+            const went = `“${item.title}” was filed in ${place.title} before you cancelled. Undo takes it back.`;
+            return came.said === null ? went : `${went} ${came.said}`;
+          }
         }
         return came.said;
       });
@@ -569,10 +582,17 @@ function useFiling(at: readonly NodeAt[], readAgain: (at: NodeAt) => void): Fili
       async answer() {
         const now = asked.current;
         if (now === null) return null;
-        if (now.kind === "name") return file(now.inbox, now.item, now.place, now.name);
-        return now.chosen === null ? null : file(now.inbox, now.item, now.chosen);
+        turn.current += 1;
+        const mine = turn.current;
+        const takenBack = () => turn.current !== mine;
+        if (now.kind === "name") return file(now.inbox, now.item, now.place, now.name, takenBack);
+        if (now.chosen === null) return null;
+        return file(now.inbox, now.item, now.chosen, undefined, takenBack);
       },
-      cancel: () => put(null),
+      cancel() {
+        turn.current += 1;
+        put(null);
+      },
       undo: (item) =>
         doing(item, "This item could not be taken back.", async () => {
           const { undone, said } = await undoFiling(coreClient(), item);

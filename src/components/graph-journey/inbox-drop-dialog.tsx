@@ -43,7 +43,8 @@ type Phase =
   | { phase: "choose-drive" }
   | { phase: "planning" }
   | { phase: "collide"; destination: InboxDestination; plan: UploadPlanVm; collide: Collide }
-  | { phase: "running"; plan: UploadPlanVm; progress: UploadProgressVm | null; runId: string }
+  /** Under way: closing it would not take it back, so it is stopped, and says what went. */
+  | { phase: "running"; plan: UploadPlanVm | null; progress: UploadProgressVm | null }
   | { phase: "done"; summary: string; failed: { name: string; why: string }[] }
   | { phase: "address" }
   | { phase: "error"; message: string };
@@ -82,6 +83,7 @@ export function InboxDropDialog({
   );
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const stopRef = useRef(false);
   const runIdRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
 
@@ -121,8 +123,7 @@ export function InboxDropDialog({
       }
       const runId = makeRunId();
       runIdRef.current = runId;
-      setStopping(false);
-      setState({ phase: "running", plan, progress: null, runId });
+      setState({ phase: "running", plan, progress: null });
       try {
         const run = await filesShell.uploadRun(
           place.drive.domain,
@@ -133,7 +134,7 @@ export function InboxDropDialog({
           runId,
           (progress) => {
             if (aliveRef.current && runIdRef.current === runId) {
-              setState({ phase: "running", plan, progress, runId });
+              setState({ phase: "running", plan, progress });
             }
           },
         );
@@ -149,7 +150,7 @@ export function InboxDropDialog({
           item.notice === undefined ? [] : [{ name: item.name, why: item.notice }],
         );
         const failed = [...refused, ...notices];
-        if (failed.length === 0 && !run.cancelled) {
+        if (failed.length === 0 && !run.cancelled && !stopRef.current) {
           onClose();
         } else {
           setState({ phase: "done", summary: run.summary, failed });
@@ -170,13 +171,14 @@ export function InboxDropDialog({
   const startForPlace = useCallback(
     async (place: InboxDropPlace) => {
       if (request.kind === "files") {
-        setState({ phase: "planning" });
+        setState({ phase: "running", plan: null, progress: null });
         try {
           const { items, refused } = await addDroppedFilesToInbox(
             client,
             place.drive,
             place.id,
             request.files,
+            () => stopRef.current,
           );
           if (!aliveRef.current) return;
           onDone();
@@ -184,14 +186,17 @@ export function InboxDropDialog({
             item.notice === undefined ? [] : [{ name: item.name, why: item.notice }],
           );
           const failed = [...refused, ...notices];
-          if (failed.length === 0) {
+          if (failed.length === 0 && !stopRef.current) {
             onClose();
           } else {
             const sentCount = items.length;
+            const added = `${sentCount} ${sentCount === 1 ? "file" : "files"} added`;
             const summary =
               sentCount === 0
                 ? "Nothing was added to the inbox."
-                : `${sentCount} ${sentCount === 1 ? "file" : "files"} added, ${failed.length} not added.`;
+                : failed.length === 0
+                  ? `${added}, all of them.`
+                  : `${added}, ${failed.length} not added.`;
             setState({ phase: "done", summary, failed });
           }
         } catch (err: unknown) {
@@ -537,7 +542,9 @@ export function InboxDropDialog({
             {state.phase === "running" && (
               <>
                 <div className="journey-action-body">
-                  <p className="journey-action-hint">{state.plan.summary}</p>
+                  {state.plan !== null && (
+                    <p className="journey-action-hint">{state.plan.summary}</p>
+                  )}
                   <p className="journey-action-hint" role="status">
                     <Loader2 className="size-3.5 journey-spin" aria-hidden />
                     {state.progress === null
@@ -553,6 +560,7 @@ export function InboxDropDialog({
                     className="journey-action-btn"
                     disabled={stopping}
                     onClick={() => {
+                      stopRef.current = true;
                       setStopping(true);
                       if (runIdRef.current !== null) {
                         void filesShell?.uploadCancel?.(runIdRef.current);

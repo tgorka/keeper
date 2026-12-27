@@ -447,3 +447,126 @@ describe("InboxPlace picker and address intake (Story 4.1)", () => {
     expect(primaryViewStore.getState().view).toBe("settings");
   });
 });
+
+describe("taking an upload into the inbox back", () => {
+  const PLAN = {
+    domain: "alpha",
+    drive: "main",
+    folder: "inbox/new",
+    items: [{ target: "inbox/new/a.txt", size: 10, collides: false, refusal: null }],
+    files: 1,
+    folders: 0,
+    bytes: 10,
+    collisions: 0,
+    refused: 0,
+    refusal: null,
+    summary: "1 file, 10 bytes, into “new”.",
+    question: null,
+    choices: [],
+  };
+  const RUN = {
+    folders: [],
+    outcomes: [{ target: "inbox/new/a.txt", kind: "sent", sentence: "Sent.", entryId: "e-a" }],
+    sent: 1,
+    waiting: 0,
+    unconfirmed: 0,
+    refused: 0,
+    skipped: 0,
+    cancelled: false,
+    summary: "1 file sent.",
+  };
+  /** An answer that comes when the test says so. */
+  function later<T>() {
+    let come: (value: T) => void = () => {};
+    const promise = new Promise<T>((done) => {
+      come = done;
+    });
+    return { promise, come };
+  }
+  const face = () => inboxPlace()?.face;
+  const press = (id: string) =>
+    act(
+      async () =>
+        void face()
+          ?.acts.find((a) => a.id === id)
+          ?.run(),
+    );
+  async function shown(at: NodeAt[]) {
+    mocks.openDialog.mockResolvedValue(["/tmp/a.txt"]);
+    render(<InboxPlace at={at} />);
+    await waitFor(() => expect(face()?.acts[0]?.id).toBe("add-files"));
+    await press("add-files");
+  }
+
+  it.each([
+    ["one drive", [ALPHA]],
+    ["a drive that was chosen", [ALPHA, BETA]],
+  ])("sends nothing when it is cancelled while keeper looks at it, with %s", async (_, at) => {
+    const plan = later<typeof PLAN>();
+    mocks.uploadPlan.mockReturnValue(plan.promise);
+    await shown(at);
+    if (at.length > 1) {
+      act(() => face()?.choices?.[0].choose("alpha"));
+      await press("continue");
+    }
+    expect(mocks.uploadPlan).toHaveBeenCalledTimes(1);
+    expect(face()?.lead).toBe("Looking at what you picked…");
+    act(() => face()?.cancel?.());
+    await act(async () => plan.come(PLAN));
+    expect(mocks.uploadRun).not.toHaveBeenCalled();
+    expect(face()?.acts[0]?.id).toBe("add-files");
+  });
+
+  it("does not take the next question away when an old plan comes late", async () => {
+    const plan = later<typeof PLAN>();
+    mocks.uploadPlan.mockReturnValue(plan.promise);
+    await shown([ALPHA]);
+    act(() => face()?.cancel?.());
+    await press("add-address");
+    await act(async () => plan.come({ ...PLAN, refusal: "Read only." } as never));
+    expect(face()?.fields?.[0]).toBeDefined();
+  });
+
+  it("says that it is stopping, and what went though it was the last file", async () => {
+    const run = later<typeof RUN>();
+    mocks.uploadPlan.mockResolvedValue(PLAN);
+    mocks.uploadCancel.mockResolvedValue(undefined);
+    mocks.uploadRun.mockReturnValue(run.promise);
+    await shown([ALPHA]);
+    await press("stop-upload");
+    expect(mocks.uploadCancel).toHaveBeenCalledTimes(1);
+    expect(face()?.lead).toMatch(/^Stopping after this file\./);
+    await act(async () => run.come(RUN));
+    expect(face()).toMatchObject({ lead: "1 file sent.", done: true });
+  });
+
+  it("says that an address was added before the cancel", async () => {
+    await shown([]).catch(() => {});
+    cleanup();
+    render(<InboxPlace at={[ALPHA]} />);
+    await waitFor(() => expect(face()?.acts.some((a) => a.id === "add-address")).toBe(true));
+    await press("add-address");
+    act(() => face()?.fields?.[0].change("https://example.org/spec"));
+    act(() => face()?.fields?.[1].change("The spec"));
+    const wait = later<void>();
+    const answer = mocks.call.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+    mocks.call.mockImplementation(async (op: string, input: Record<string, unknown>) => {
+      if (op === "graph.edit") await wait.promise;
+      return answer(op, input);
+    });
+    let said: unknown;
+    const add = face()?.acts.find((a) => a.id === "add-address-submit");
+    let adding: Promise<void> = Promise.resolve();
+    await act(async () => {
+      adding = Promise.resolve(add?.run()).then((sentence) => {
+        said = sentence;
+      });
+    });
+    act(() => face()?.cancel?.());
+    await act(async () => {
+      wait.come();
+      await adding;
+    });
+    expect(said).toMatch(/^“The spec” was in the inbox before you cancelled\./);
+  });
+});
