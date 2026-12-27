@@ -92,32 +92,59 @@ export function NodePanel({
   const panelMountedRef = useRef(true);
   const editSeqRef = useRef(0);
   const reloadSeqRef = useRef(0);
+  const loadInFlightRef = useRef(false);
+  const hasAnswerRef = useRef(false);
+  const waitingRef = useRef(false);
+  const pollTimerRef = useRef<number | null>(null);
+  const reloadRef = useRef<() => void>(() => {});
 
-  useEffect(() => {
-    panelMountedRef.current = true;
-    let lastEpoch = currentBaselineEpoch();
-    const onEpochChange = () => {
-      const next = currentBaselineEpoch();
-      if (sameBaselineEpoch(next, lastEpoch)) return;
-      lastEpoch = next;
-      reloadSeqRef.current += 1;
-      setBusy(false);
-      setSaid(null);
-    };
-    const unsubStore = keptTextsStore.subscribe(onEpochChange);
-    const unsubPurge = followDraftsPurge(onEpochChange);
-    return () => {
-      panelMountedRef.current = false;
-      unsubStore();
-      unsubPurge();
-    };
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
   }, []);
 
+  const schedulePollIfWaiting = useCallback(
+    (expectedSeq: number, expectedEpoch: BaselineEpoch) => {
+      clearPollTimer();
+      if (
+        !panelMountedRef.current ||
+        !waitingRef.current ||
+        loadInFlightRef.current ||
+        reloadSeqRef.current !== expectedSeq ||
+        !sameBaselineEpoch(expectedEpoch, currentBaselineEpoch())
+      ) {
+        return;
+      }
+      pollTimerRef.current = window.setTimeout(() => {
+        pollTimerRef.current = null;
+        // Single-flight periodic polling: never supersede an in-flight read or stale epoch.
+        if (
+          !panelMountedRef.current ||
+          !waitingRef.current ||
+          loadInFlightRef.current ||
+          reloadSeqRef.current !== expectedSeq ||
+          !sameBaselineEpoch(expectedEpoch, currentBaselineEpoch())
+        ) {
+          return;
+        }
+        reloadRef.current();
+      }, WAITING_POLL_MS);
+    },
+    [clearPollTimer],
+  );
+
   const reload = useCallback(() => {
+    clearPollTimer();
     const seq = ++reloadSeqRef.current;
     const epoch = currentBaselineEpoch();
+    loadInFlightRef.current = true;
     load()
       .then((next) => {
+        if (reloadSeqRef.current === seq) {
+          loadInFlightRef.current = false;
+        }
         if (
           !panelMountedRef.current ||
           reloadSeqRef.current !== seq ||
@@ -125,10 +152,19 @@ export function NodePanel({
         ) {
           return;
         }
+        hasAnswerRef.current = true;
+        const nextWaiting = next.node?.intents.some((intent) => !intent.resolved) ?? false;
+        waitingRef.current = nextWaiting;
         setAnswer(next);
         setFailed(null);
+        if (nextWaiting) {
+          schedulePollIfWaiting(seq, epoch);
+        }
       })
       .catch((raw: unknown) => {
+        if (reloadSeqRef.current === seq) {
+          loadInFlightRef.current = false;
+        }
         logFailure("graph.node")(raw);
         if (
           !panelMountedRef.current ||
@@ -138,23 +174,61 @@ export function NodePanel({
           return;
         }
         setFailed(syncErrorMessage(raw, "This node could not be read here."));
+        if (waitingRef.current) {
+          schedulePollIfWaiting(seq, epoch);
+        }
       });
-  }, [load]);
+  }, [load, clearPollTimer, schedulePollIfWaiting]);
+  reloadRef.current = reload;
+
+  useEffect(() => {
+    panelMountedRef.current = true;
+    let lastEpoch = currentBaselineEpoch();
+    const onEpochChange = () => {
+      const next = currentBaselineEpoch();
+      if (sameBaselineEpoch(next, lastEpoch)) return;
+      lastEpoch = next;
+      clearPollTimer();
+      const hadInFlightLoad = loadInFlightRef.current;
+      const needsInitialLoad = !hasAnswerRef.current;
+      const seq = ++reloadSeqRef.current;
+      loadInFlightRef.current = false;
+      setBusy(false);
+      setSaid(null);
+      if (!panelMountedRef.current) return;
+      if (hadInFlightLoad || needsInitialLoad) {
+        // Reissue a fresh read for the new epoch so a pending initial load never leaves the
+        // panel stuck on "Reading the graph…", while old-epoch completions stay rejected.
+        reloadRef.current();
+      } else if (waitingRef.current) {
+        schedulePollIfWaiting(seq, next);
+      }
+    };
+    const unsubStore = keptTextsStore.subscribe(onEpochChange);
+    const unsubPurge = followDraftsPurge(onEpochChange);
+    return () => {
+      panelMountedRef.current = false;
+      clearPollTimer();
+      unsubStore();
+      unsubPurge();
+    };
+  }, [clearPollTimer, schedulePollIfWaiting]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `loadKey` names what `load` reads.
   useEffect(() => {
+    clearPollTimer();
+    hasAnswerRef.current = false;
+    waitingRef.current = false;
     setAnswer(null);
+    setFailed(null);
     setSaid(null);
     reload();
+    return () => {
+      clearPollTimer();
+    };
   }, [loadKey]);
 
   const node = answer?.node ?? null;
-  const waiting = node?.intents.some((intent) => !intent.resolved) ?? false;
-  useEffect(() => {
-    if (!waiting) return;
-    const timer = window.setInterval(reload, WAITING_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [waiting, reload]);
 
   const domain = answer?.domain ?? "";
   const edit = useCallback(

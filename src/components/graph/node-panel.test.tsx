@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GraphEditResultVm } from "@/lib/ipc/gen/GraphEditResultVm";
 import type { GraphEditVm } from "@/lib/ipc/gen/GraphEditVm";
@@ -437,6 +437,7 @@ describe("the node panel", () => {
     });
 
     afterEach(() => {
+      cleanup();
       purgeDrafts();
       resetKeptTextsForTest();
     });
@@ -839,7 +840,7 @@ describe("the node panel", () => {
       const load3 = vi
         .fn<() => Promise<GraphNodeAnswerVm>>()
         .mockResolvedValueOnce(answer(withValue(initialA)))
-        .mockImplementationOnce(() => new Promise<GraphNodeAnswerVm>(() => {}));
+        .mockImplementation(() => new Promise<GraphNodeAnswerVm>(() => {}));
       graphEdit.mockResolvedValueOnce(kept());
 
       render(<NodePanel load={load3} loadKey="N1" />);
@@ -851,7 +852,9 @@ describe("the node panel", () => {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => expect(screen.queryByRole("textbox", { name: label })).toBeNull());
 
-      purgeDrafts();
+      act(() => {
+        purgeDrafts();
+      });
       // Reopening after purgeDrafts() compares against prop A (no stale accepted baseline B).
       fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
       fireEvent.change(screen.getByRole("textbox", { name: label }), {
@@ -959,6 +962,135 @@ describe("the node panel", () => {
       });
       rescueAllKeptDrafts();
       expect(rescuedTextsFor(field)).toContain(editedB);
+    });
+
+    it("(j) reissues a deferred initial load on purgeDrafts() or confirmed turn and discards stale responses arriving after FRESH", async () => {
+      let resolveStale1 = (_next: GraphNodeAnswerVm) => {};
+      let resolveFresh1 = (_next: GraphNodeAnswerVm) => {};
+      const load1 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<GraphNodeAnswerVm>((done) => {
+              resolveStale1 = done;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<GraphNodeAnswerVm>((done) => {
+              resolveFresh1 = done;
+            }),
+        );
+
+      const panel1 = render(<NodePanel load={load1} loadKey="N1" />);
+      expect(screen.getByText("Reading the graph…")).toBeInTheDocument();
+      expect(load1).toHaveBeenCalledTimes(1);
+
+      // Epoch changes via purgeDrafts() while initial load is still deferred and loadKey is unchanged.
+      act(() => {
+        purgeDrafts();
+      });
+      expect(load1).toHaveBeenCalledTimes(2);
+
+      // Reissued read settles with FRESH; panel leaves "Reading the graph…" and renders FRESH.
+      await act(async () => {
+        resolveFresh1(answer(node({ title: "FRESH" })));
+      });
+      expect(screen.queryByText("Reading the graph…")).toBeNull();
+      expect(screen.getByRole("region", { name: "Node FRESH" })).toBeInTheDocument();
+
+      // Old invalidated initial load settles AFTER FRESH with STALE: MUST be discarded!
+      await act(async () => {
+        resolveStale1(answer(node({ title: "STALE" })));
+      });
+      expect(screen.getByRole("region", { name: "Node FRESH" })).toBeInTheDocument();
+      expect(screen.queryByText("STALE")).toBeNull();
+      panel1.unmount();
+
+      // Also verify first confirmed turn arriving during a deferred initial load reissues cleanly.
+      purgeDrafts();
+      resetKeptTextsForTest();
+      let resolveStale2 = (_next: GraphNodeAnswerVm) => {};
+      let resolveFresh2 = (_next: GraphNodeAnswerVm) => {};
+      const load2 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<GraphNodeAnswerVm>((done) => {
+              resolveStale2 = done;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<GraphNodeAnswerVm>((done) => {
+              resolveFresh2 = done;
+            }),
+        );
+
+      render(<NodePanel load={load2} loadKey="N1" />);
+      expect(screen.getByText("Reading the graph…")).toBeInTheDocument();
+      act(() => {
+        setOffers({ turn: 1, texts: [] });
+      });
+      expect(load2).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        resolveFresh2(answer(node({ title: "FRESH TURN" })));
+      });
+      expect(screen.getByRole("region", { name: "Node FRESH TURN" })).toBeInTheDocument();
+      await act(async () => {
+        resolveStale2(answer(node({ title: "STALE TURN" })));
+      });
+      expect(screen.getByRole("region", { name: "Node FRESH TURN" })).toBeInTheDocument();
+      expect(screen.queryByText("STALE TURN")).toBeNull();
+    });
+
+    it("(k) does not let a slow periodic poll (> 1500ms) supersede itself before resolving", async () => {
+      let resolveSlowPoll = (_next: GraphNodeAnswerVm) => {};
+      const load = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(node({ intents: [intent({})] })))
+        .mockImplementationOnce(
+          () =>
+            new Promise<GraphNodeAnswerVm>((done) => {
+              resolveSlowPoll = done;
+            }),
+        )
+        .mockImplementation(() => new Promise<GraphNodeAnswerVm>(() => {}));
+
+      render(<NodePanel load={load} loadKey="N1" />);
+      await screen.findByText(/Waiting to sync/);
+      expect(load).toHaveBeenCalledTimes(1);
+
+      // First periodic poll starts after WAITING_POLL_MS (1500ms).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(WAITING_POLL_MS + 10);
+      });
+      expect(load).toHaveBeenCalledTimes(2);
+
+      // Poll takes 2000ms (> 1500ms): MUST NOT fire an overlapping 3rd poll or supersede it!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(load).toHaveBeenCalledTimes(2);
+
+      // Slow poll resolves with the finished intent: renders cleanly and stops polling.
+      await act(async () => {
+        resolveSlowPoll(
+          answer(
+            node({
+              intents: [
+                intent({ state: "accepted", resolved: true, tone: "saved", sentence: "Saved." }),
+              ],
+            }),
+          ),
+        );
+      });
+      expect(await screen.findByText("Saved.")).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(WAITING_POLL_MS * 3);
+      });
+      expect(load).toHaveBeenCalledTimes(2);
     });
   });
 });
