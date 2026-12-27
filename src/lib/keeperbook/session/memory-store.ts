@@ -14,6 +14,9 @@ import type {
   KeptJournal,
 } from "./journal-store";
 
+/** Keep `memory-store.ts` free of runtime imports from `journal-store.ts` (tests mock `journal-store` with `MemoryDisk`). */
+const LEGACY_HEADS_CHANGED = "legacy journal heads changed";
+
 /** The window that wrote is no more. */
 const GONE = new Error("the window ended");
 
@@ -85,11 +88,17 @@ export class MemoryDisk implements JournalStore {
         this.picturesKept.set(`${to}|${one.src}`, { ...one, owner: to });
       }
     }
+    const sameIds = (matching: readonly JournalHead[], expected: readonly string[]): boolean => {
+      if (matching.length !== expected.length) return false;
+      const want = new Set(expected);
+      return want.size === expected.length && matching.every((head) => want.has(head.id));
+    };
     if (change.adoptOwner !== undefined) {
-      const { from, to, principal } = change.adoptOwner;
-      for (const [id, head] of [...this.headsKept]) {
-        if (head.owner !== from) continue;
-        this.headsKept.set(id, { ...head, owner: to, principal });
+      const { from, to, principal, headIds } = change.adoptOwner;
+      const matching = [...this.headsKept.values()].filter((head) => head.owner === from);
+      if (!sameIds(matching, headIds)) throw new Error(LEGACY_HEADS_CHANGED);
+      for (const head of matching) {
+        this.headsKept.set(head.id, { ...head, owner: to, principal });
       }
       for (const [key, one] of [...this.picturesKept]) {
         if (one.owner !== from) continue;
@@ -101,12 +110,13 @@ export class MemoryDisk implements JournalStore {
       }
     }
     if (change.discardOwner !== undefined) {
-      const owner = change.discardOwner;
-      for (const [id, head] of [...this.headsKept]) {
-        if (head.owner !== owner) continue;
-        this.headsKept.delete(id);
-        this.texts.delete(id);
-        drop(id, 0, Number.MAX_SAFE_INTEGER);
+      const { owner, headIds } = change.discardOwner;
+      const matching = [...this.headsKept.values()].filter((head) => head.owner === owner);
+      if (!sameIds(matching, headIds)) throw new Error(LEGACY_HEADS_CHANGED);
+      for (const head of matching) {
+        this.headsKept.delete(head.id);
+        this.texts.delete(head.id);
+        drop(head.id, 0, Number.MAX_SAFE_INTEGER);
       }
       for (const [key, one] of [...this.picturesKept]) {
         if (one.owner !== owner) continue;

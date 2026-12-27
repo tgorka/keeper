@@ -1,6 +1,11 @@
 /** The connection to the device's journals: it stands in nobody's way, and says so when somebody stands in its own. */
 import { describe, expect, it, vi } from "vitest";
-import { indexedDbStore, type JournalHead, type JournalPicture } from "./journal-store";
+import {
+  indexedDbStore,
+  type JournalHead,
+  type JournalPicture,
+  LEGACY_HEADS_CHANGED,
+} from "./journal-store";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
@@ -206,9 +211,28 @@ describe("the connection", () => {
       expect((await store.allHeads()).map((h) => h.id)).toEqual(["j1"]);
       expect(await store.allPictureOwners()).toEqual([legacyOwner, targetOwner]);
 
+      // Adopt aborts cleanly without mutating if headIds does not match the current heads for that owner.
+      await expect(
+        store.write({
+          adoptOwner: {
+            from: legacyOwner,
+            to: targetOwner,
+            principal: targetPrincipal,
+            headIds: ["stale-id"],
+          },
+        }),
+      ).rejects.toThrow(LEGACY_HEADS_CHANGED);
+      expect(conn.heads.get("j1")?.owner).toBe(legacyOwner);
+      expect(conn.pictures.has(`${legacyOwner}\0assets/a.png`)).toBe(true);
+
       // Adopt re-keys head and moves pictures without overwriting newer dest picture of same src.
       await store.write({
-        adoptOwner: { from: legacyOwner, to: targetOwner, principal: targetPrincipal },
+        adoptOwner: {
+          from: legacyOwner,
+          to: targetOwner,
+          principal: targetPrincipal,
+          headIds: ["j1"],
+        },
       });
       expect(conn.heads.get("j1")?.owner).toBe(targetOwner);
       expect(conn.heads.get("j1")?.principal).toBe(targetPrincipal);
@@ -216,8 +240,14 @@ describe("the connection", () => {
       expect(conn.pictures.has(`${targetOwner}\0assets/a.png`)).toBe(true);
       expect(await conn.pictures.get(`${targetOwner}\0assets/keep.png`)?.blob.text()).toBe("newer");
 
+      // Discard aborts cleanly if headIds changed.
+      await expect(
+        store.write({ discardOwner: { owner: targetOwner, headIds: [] } }),
+      ).rejects.toThrow(LEGACY_HEADS_CHANGED);
+      expect(conn.heads.size).toBe(1);
+
       // Discard removes head, text, acts, and pictures for that owner.
-      await store.write({ discardOwner: targetOwner });
+      await store.write({ discardOwner: { owner: targetOwner, headIds: ["j1"] } });
       expect(conn.heads.size).toBe(0);
       expect(conn.texts.size).toBe(0);
       expect(conn.acts.size).toBe(0);

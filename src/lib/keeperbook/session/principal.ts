@@ -59,13 +59,10 @@ function holderKey(holder: HqHolderVm | undefined): string {
 export function principalMirrorStatus(): PrincipalMirrorStatus {
   const { vm, mirrorStatus: accountStatus } = accountStore.getState();
   const { holder, status: holderStatus } = hqHolderStore.getState();
-  const accountReady = vm.revision > 0;
-  const holderReady = holder !== undefined && holder.kind !== "failed";
+  const accountReady = vm.revision > 0 && accountStatus !== "failed";
+  const holderReady = holder !== undefined && holder.kind !== "failed" && holderStatus !== "failed";
   if (accountReady && holderReady) return "ready";
-  if (
-    (!accountReady && accountStatus === "failed") ||
-    (!holderReady && (holderStatus === "failed" || holder?.kind === "failed"))
-  ) {
+  if (accountStatus === "failed" || holderStatus === "failed" || holder?.kind === "failed") {
     return "failed";
   }
   return "pending";
@@ -79,7 +76,7 @@ export function principalSettled(): boolean {
 /** Restart whichever Rust identity mirror(s) failed or have not answered yet. No-op when both are ready. */
 export function retryPrincipalMirrors(): void {
   const account = accountStore.getState();
-  if (account.vm.revision === 0) {
+  if (account.vm.revision === 0 || account.mirrorStatus === "failed") {
     account.retryMirror();
   }
   const hq = hqHolderStore.getState();
@@ -195,6 +192,8 @@ export function onPrincipalMirror(changed: () => void): () => void {
 export interface Owner {
   /** `null` for nobody. */
   readonly principal: string | null;
+  /** Ownership generation captured when this `Owner` was created. */
+  readonly epoch: number;
   /** Whether they are at work still, without having left meanwhile: another sign-in or pairing finishes nothing of an earlier one. */
   still(): boolean;
 }
@@ -203,7 +202,11 @@ export interface Owner {
 export function ownerNow(whose: () => string | null = principalNow): Owner {
   const since = syncChanges();
   const principal = whose();
-  return { principal, still: () => syncChanges() === since && whose() === principal };
+  return {
+    principal,
+    epoch: since,
+    still: () => syncChanges() === since && whose() === principal,
+  };
 }
 
 /** Whether `principal` came from an earlier version of keeper before HQ-actor binding. */

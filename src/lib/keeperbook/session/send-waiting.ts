@@ -133,6 +133,7 @@ export function createSender(client: CoreClient, options: SenderOptions = {}): S
       store,
       locks,
       principal: own.principal,
+      epoch: options.principal === undefined ? own.epoch : null,
       still: own.still,
       reads: options.reads,
       createModel: options.createModel,

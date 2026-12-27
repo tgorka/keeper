@@ -7,7 +7,13 @@
  * re-keyed into the current principal — or discarded — on the person's explicit action.
  */
 import type { LegacyWork } from "../shelf";
-import { type JournalHead, type JournalLocks, type JournalStore, ownerOf } from "./journal-store";
+import {
+  type JournalHead,
+  type JournalLocks,
+  type JournalStore,
+  LEGACY_HEADS_CHANGED,
+  ownerOf,
+} from "./journal-store";
 import { pagesChanged } from "./open-page";
 import {
   isLegacyPrincipal,
@@ -159,11 +165,20 @@ export async function adoptLegacyWork(
   const held = await holdLegacyWriters(store, locks, legacyOwner);
   if (held === null) return false;
   try {
-    if (!own.still()) return false;
     const pics = await store.pictures(legacyOwner);
     if (held.heads.length === 0 && pics.length === 0) return false;
+    // Re-verify ownership synchronously immediately before initiating the atomic write.
+    if (!own.still()) return false;
     const to = ownerOf(own.principal, parsed.server, parsed.domain, parsed.entryId);
-    await store.write({ adoptOwner: { from: legacyOwner, to, principal: own.principal } });
+    const headIds = held.heads.map(({ id }) => id);
+    try {
+      await store.write({
+        adoptOwner: { from: legacyOwner, to, principal: own.principal, headIds },
+      });
+    } catch (error: unknown) {
+      if (error instanceof Error && error.message === LEGACY_HEADS_CHANGED) return false;
+      throw error;
+    }
     pagesChanged();
     tellAdopted();
     return true;
@@ -189,10 +204,17 @@ export async function discardLegacyWork(
   const held = await holdLegacyWriters(store, locks, legacyOwner);
   if (held === null) return false;
   try {
-    if (!own.still()) return false;
     const pics = await store.pictures(legacyOwner);
     if (held.heads.length === 0 && pics.length === 0) return false;
-    await store.write({ discardOwner: legacyOwner });
+    // Re-verify ownership synchronously immediately before initiating the atomic write.
+    if (!own.still()) return false;
+    const headIds = held.heads.map(({ id }) => id);
+    try {
+      await store.write({ discardOwner: { owner: legacyOwner, headIds } });
+    } catch (error: unknown) {
+      if (error instanceof Error && error.message === LEGACY_HEADS_CHANGED) return false;
+      throw error;
+    }
     pagesChanged();
     return true;
   } finally {

@@ -5000,3 +5000,19 @@ async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() 
 
     hq.shutdown().await;
 }
+
+#[tokio::test]
+async fn mark_holder_failed_publishes_failed_before_start_and_recovers_on_start() {
+    let w = World::new();
+    let hq = w.hq();
+    assert_eq!(hq.status().borrow().holder, None);
+
+    hq.mark_holder_failed();
+    assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Failed));
+
+    hq.start()
+        .await
+        .expect("start succeeds once preflight finishes");
+    assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Nobody));
+    hq.shutdown().await;
+}

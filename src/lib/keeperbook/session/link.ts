@@ -9,7 +9,6 @@ import {
 } from "@/lib/ipc/client";
 import type { DomainsState } from "@/lib/ipc/gen/DomainsState";
 import type { HqDatabaseState } from "@/lib/ipc/gen/HqDatabaseState";
-import { hqHolderStore } from "@/lib/stores/hq-holder";
 
 const logLink = logFailure("keeperbook.link");
 
@@ -76,9 +75,6 @@ export function followServer(
     followStream(
       () =>
         hqStatusSubscribe((status) => {
-          if (status.holder !== undefined) {
-            hqHolderStore.getState().setHolder(status.holder);
-          }
           databases = status.databases;
           tell();
         }),

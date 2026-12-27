@@ -122,15 +122,22 @@ export interface JournalChange {
   readonly gone?: readonly string[];
   readonly picturesGone?: readonly { readonly owner: string; readonly src: string }[];
   readonly picturesMove?: { readonly from: string; readonly to: string };
-  /** Atomically re-key every legacy head and picture under `from` to `to` (`principal`). */
+  /** Atomically re-key every legacy head and picture under `from` to `to` (`principal`); aborts if matching heads differ from `headIds`. */
   readonly adoptOwner?: {
     readonly from: string;
     readonly to: string;
     readonly principal: string;
+    readonly headIds: readonly string[];
   };
-  /** Atomically delete every legacy head, text, act and picture under `owner`. */
-  readonly discardOwner?: string;
+  /** Atomically delete every legacy head, text, act and picture under `owner`; aborts if matching heads differ from `headIds`. */
+  readonly discardOwner?: {
+    readonly owner: string;
+    readonly headIds: readonly string[];
+  };
 }
+
+/** Error message emitted when `adoptOwner`/`discardOwner` aborts because the matching head set changed. */
+export const LEGACY_HEADS_CHANGED = "legacy journal heads changed";
 
 export interface KeptJournal {
   readonly head: JournalHead;
@@ -185,7 +192,17 @@ const picturesOf = (owner: string): IDBKeyRange =>
 const picturesFor = (principal: string): IDBKeyRange =>
   IDBKeyRange.bound([`${principal}\n`, ""], [`${principal}\n\uffff`, "\uffff"]);
 
-function change(transaction: IDBTransaction, what: JournalChange): void {
+function sameHeadIds(heads: readonly JournalHead[], expected: readonly string[]): boolean {
+  if (heads.length !== expected.length) return false;
+  const want = new Set(expected);
+  return want.size === expected.length && heads.every((head) => want.has(head.id));
+}
+
+function change(
+  transaction: IDBTransaction,
+  what: JournalChange,
+  abortWith: (reason: Error) => void,
+): void {
   const [heads, texts, acts, pictures] = ALL.map((name) => transaction.objectStore(name));
   if (what.heads !== undefined) {
     // Asked before anything goes, and within the one transaction: no other window writes between the look and the number.
@@ -228,39 +245,47 @@ function change(transaction: IDBTransaction, what: JournalChange): void {
     };
   }
   if (what.adoptOwner !== undefined) {
-    const { from, to, principal } = what.adoptOwner;
+    const { from, to, principal, headIds } = what.adoptOwner;
     const allHeads = heads.getAll() as IDBRequest<JournalHead[]>;
     allHeads.onsuccess = () => {
-      for (const head of allHeads.result) {
-        if (head.owner !== from) continue;
+      const matching = allHeads.result.filter((head) => head.owner === from);
+      if (!sameHeadIds(matching, headIds)) {
+        abortWith(new Error(LEGACY_HEADS_CHANGED));
+        return;
+      }
+      for (const head of matching) {
         heads.put({ ...head, owner: to, principal });
       }
-    };
-    const allPics = pictures.getAll(picturesOf(from)) as IDBRequest<JournalPicture[]>;
-    allPics.onsuccess = () => {
-      for (const one of allPics.result) {
-        const dest = pictures.get([to, one.src]) as IDBRequest<JournalPicture | undefined>;
-        dest.onsuccess = () => {
-          if (dest.result === undefined) pictures.put({ ...one, owner: to });
-          pictures.delete([from, one.src]);
-        };
-      }
+      const allPics = pictures.getAll(picturesOf(from)) as IDBRequest<JournalPicture[]>;
+      allPics.onsuccess = () => {
+        for (const one of allPics.result) {
+          const dest = pictures.get([to, one.src]) as IDBRequest<JournalPicture | undefined>;
+          dest.onsuccess = () => {
+            if (dest.result === undefined) pictures.put({ ...one, owner: to });
+            pictures.delete([from, one.src]);
+          };
+        }
+      };
     };
   }
   if (what.discardOwner !== undefined) {
-    const owner = what.discardOwner;
+    const { owner, headIds } = what.discardOwner;
     const allHeads = heads.getAll() as IDBRequest<JournalHead[]>;
     allHeads.onsuccess = () => {
-      for (const head of allHeads.result) {
-        if (head.owner !== owner) continue;
+      const matching = allHeads.result.filter((head) => head.owner === owner);
+      if (!sameHeadIds(matching, headIds)) {
+        abortWith(new Error(LEGACY_HEADS_CHANGED));
+        return;
+      }
+      for (const head of matching) {
         heads.delete(head.id);
         texts.delete(head.id);
         acts.delete(actsOf(head.id));
       }
-    };
-    const allPics = pictures.getAll(picturesOf(owner)) as IDBRequest<JournalPicture[]>;
-    allPics.onsuccess = () => {
-      for (const one of allPics.result) pictures.delete([owner, one.src]);
+      const allPics = pictures.getAll(picturesOf(owner)) as IDBRequest<JournalPicture[]>;
+      allPics.onsuccess = () => {
+        for (const one of allPics.result) pictures.delete([owner, one.src]);
+      };
     };
   }
 }
@@ -310,11 +335,16 @@ export function indexedDbStore(factory: IDBFactory, outrun: () => void = () => {
   const writeTo = (opened: IDBDatabase, what: JournalChange): Promise<void> =>
     new Promise((resolve, reject) => {
       const transaction = opened.transaction(ALL, "readwrite", { durability: "strict" });
+      let abortReason: Error | null = null;
       transaction.oncomplete = () => resolve();
-      const failed = () => reject(transaction.error ?? new Error("the journal was not written"));
+      const failed = () =>
+        reject(abortReason ?? transaction.error ?? new Error("the journal was not written"));
       transaction.onabort = failed;
       transaction.onerror = failed;
-      change(transaction, what);
+      change(transaction, what, (reason) => {
+        abortReason = reason;
+        transaction.abort();
+      });
     });
   const reading = async (name: string) =>
     (await open()).transaction(name, "readonly").objectStore(name);

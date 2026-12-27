@@ -17,11 +17,15 @@ import {
 import { accountStore } from "@/lib/stores/account";
 import { hqHolderStore } from "@/lib/stores/hq-holder";
 
+let activeHolderGen = 0;
+let activeSecondaryAccountGen = 0;
+
 export function useHqHolderMirror(): void {
   const retryNonce = useStore(hqHolderStore, (state) => state.retryNonce);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `retryNonce` restarts a failed subscription on explicit retry.
   useEffect(() => {
+    const gen = ++activeHolderGen;
     let cancelled = false;
     let subscriptionId: string | null = null;
     const { setHolder, markFailed } = hqHolderStore.getState();
@@ -29,16 +33,17 @@ export function useHqHolderMirror(): void {
     void (async () => {
       try {
         const id = await hqStatusSubscribe((status) => {
+          if (cancelled || gen !== activeHolderGen) return;
           setHolder(status.holder);
         });
-        if (cancelled) {
+        if (cancelled || gen !== activeHolderGen) {
           void hqStatusUnsubscribe(id).catch(logFailure("hq.holderUnsubscribe"));
         } else {
           subscriptionId = id;
         }
       } catch (error) {
         logFailure("hq.holderSubscribe")(error);
-        if (!cancelled) {
+        if (!cancelled && gen === activeHolderGen) {
           markFailed();
         }
       }
@@ -46,6 +51,7 @@ export function useHqHolderMirror(): void {
 
     return () => {
       cancelled = true;
+      if (gen === activeHolderGen) activeHolderGen += 1;
       if (subscriptionId !== null) {
         void hqStatusUnsubscribe(subscriptionId).catch(logFailure("hq.holderUnsubscribe"));
       }
@@ -60,21 +66,25 @@ export function usePrincipalMirrors(): void {
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `retryNonce` restarts a failed subscription on explicit retry.
   useEffect(() => {
+    const gen = ++activeSecondaryAccountGen;
     let cancelled = false;
     let subscriptionId: string | null = null;
-    const { setVm, markMirrorFailed } = accountStore.getState();
+    const { setSubscribedVm, markMirrorFailed } = accountStore.getState();
 
     void (async () => {
       try {
-        const id = await accountSubscribe(setVm);
-        if (cancelled) {
+        const id = await accountSubscribe((vm) => {
+          if (cancelled || gen !== activeSecondaryAccountGen) return;
+          setSubscribedVm(vm);
+        });
+        if (cancelled || gen !== activeSecondaryAccountGen) {
           void accountUnsubscribe(id).catch(logFailure("account.unsubscribe"));
         } else {
           subscriptionId = id;
         }
       } catch (error) {
         logFailure("account.subscribe")(error);
-        if (!cancelled) {
+        if (!cancelled && gen === activeSecondaryAccountGen) {
           markMirrorFailed();
         }
       }
@@ -82,6 +92,7 @@ export function usePrincipalMirrors(): void {
 
     return () => {
       cancelled = true;
+      if (gen === activeSecondaryAccountGen) activeSecondaryAccountGen += 1;
       if (subscriptionId !== null) {
         void accountUnsubscribe(subscriptionId).catch(logFailure("account.unsubscribe"));
       }

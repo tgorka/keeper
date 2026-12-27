@@ -1040,6 +1040,21 @@ impl Hq {
         }
     }
 
+    /// Record that startup cannot read this device's holder yet (for example,
+    /// daemon preflight found an unavailable secret store) without setting
+    /// `local_open` to `Failed`, so windows show a retryable state instead of
+    /// spinning while the caller manages retries.
+    pub fn mark_holder_failed(&self) {
+        {
+            let mut inner = lock(&self.inner);
+            if inner.holder.is_none() {
+                inner.holder = Some(HqHolderVm::Failed);
+            }
+        }
+        self.publish();
+        self.status.send_modify(|_| {});
+    }
+
     /// Retry local startup in the background when an earlier start failed
     /// before this device's holder could be read. A no-op once open or stopped.
     pub fn retry_failed(self: &Arc<Self>) {

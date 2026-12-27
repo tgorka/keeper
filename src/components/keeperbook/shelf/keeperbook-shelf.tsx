@@ -1,9 +1,18 @@
 import { Ellipsis, LibraryBig, Plus } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { Lamp } from "@/components/ui/lamp";
 import { pageTitle } from "@/lib/keeperbook/page-name";
 import type { PaperTheme } from "@/lib/keeperbook/page-style";
+import { onOwnerChange, principalEpoch } from "@/lib/keeperbook/session/principal";
 import {
   type Notebook,
   type OrdinaryNote,
@@ -96,6 +105,14 @@ export function KeeperbookShelf({
   const [error, setError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState<string | null>(null);
   const [legacyBusy, setLegacyBusy] = useState<string | null>(null);
+  const ownerEpoch = useSyncExternalStore(onOwnerChange, principalEpoch);
+
+  // Reset pending discard confirmation and transient errors whenever ownership changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `ownerEpoch` clears confirmation across account switches and rotations.
+  useEffect(() => {
+    setConfirmDiscard(null);
+    setError(null);
+  }, [ownerEpoch]);
   /** The tile Tab leads to. */
   const [tabStop, setTabStop] = useState<string | null>(null);
   const making = useRef(false);
@@ -240,8 +257,11 @@ export function KeeperbookShelf({
     setLegacyBusy(owner);
     setError(null);
     try {
-      await shelf.adoptLegacy(owner);
+      const ok = await shelf.adoptLegacy(owner);
       setConfirmDiscard((prev) => (prev === owner ? null : prev));
+      if (!ok) {
+        setError("Couldn’t recover these changes right now. They may be open in another window.");
+      }
       await refresh();
     } catch (raw) {
       setError(refusal("keeperbook.adoptLegacy", "Couldn’t recover these changes.", raw));
@@ -255,8 +275,11 @@ export function KeeperbookShelf({
     setLegacyBusy(owner);
     setError(null);
     try {
-      await shelf.discardLegacy(owner);
+      const ok = await shelf.discardLegacy(owner);
       setConfirmDiscard((prev) => (prev === owner ? null : prev));
+      if (!ok) {
+        setError("Couldn’t discard these changes right now. They may be open in another window.");
+      }
       await refresh();
     } catch (raw) {
       setError(refusal("keeperbook.discardLegacy", "Couldn’t discard these changes.", raw));

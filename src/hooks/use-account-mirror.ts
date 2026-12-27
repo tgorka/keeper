@@ -29,15 +29,18 @@ import {
 } from "@/lib/ipc/client";
 import { accountStore, useAccountStore } from "@/lib/stores/account";
 
+let activeAccountGen = 0;
+
 export function useAccountMirror(): void {
   const retryNonce = useAccountStore((state) => state.mirrorRetryNonce);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `retryNonce` restarts a failed initial subscription on explicit retry.
   useEffect(() => {
+    const gen = ++activeAccountGen;
     let cancelled = false;
     let subscriptionId: string | null = null;
     let unlisten: (() => void) | undefined;
-    const { setVm, openSetup, markMirrorFailed } = accountStore.getState();
+    const { setVm, setSubscribedVm, openSetup, markMirrorFailed } = accountStore.getState();
 
     // The listener is registered BEFORE the subscription is opened, and the
     // order is load-bearing: the shell holds a setup link that started keeper
@@ -46,7 +49,7 @@ export function useAccountMirror(): void {
     void (async () => {
       try {
         const fn = await listenAccountSetup(openSetup);
-        if (cancelled) {
+        if (cancelled || gen !== activeAccountGen) {
           fn();
           return;
         }
@@ -56,8 +59,11 @@ export function useAccountMirror(): void {
         logFailure("account.listenSetup")(error);
       }
       try {
-        const id = await accountSubscribe(setVm);
-        if (cancelled) {
+        const id = await accountSubscribe((vm) => {
+          if (cancelled || gen !== activeAccountGen) return;
+          setSubscribedVm(vm);
+        });
+        if (cancelled || gen !== activeAccountGen) {
           void accountUnsubscribe(id).catch(logFailure("account.unsubscribe"));
         } else {
           subscriptionId = id;
@@ -67,7 +73,7 @@ export function useAccountMirror(): void {
         // failed so surfaces waiting on initial settlement can show a retryable
         // error rather than spinning indefinitely.
         logFailure("account.subscribe")(error);
-        if (!cancelled) {
+        if (!cancelled && gen === activeAccountGen) {
           markMirrorFailed();
         }
       }
@@ -94,6 +100,7 @@ export function useAccountMirror(): void {
 
     return () => {
       cancelled = true;
+      if (gen === activeAccountGen) activeAccountGen += 1;
       window.removeEventListener("focus", onReturn);
       document.removeEventListener("visibilitychange", onVisibility);
       unlisten?.();

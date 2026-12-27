@@ -185,4 +185,76 @@ describe("usePageSession identity mirror failures & rotation", () => {
       ]),
     );
   });
+
+  it("ignores delayed callbacks from stopped link or retired mirror subscriptions so an obsolete HQ actor never returns", async () => {
+    const callbacks: ((holder: HqHolderVm | undefined) => void)[] = [];
+    const ipc = await import("@/lib/ipc/client");
+    const subSpy = vi.spyOn(ipc, "hqStatusSubscribe").mockImplementation(async (onStatus) => {
+      const push = (holder: HqHolderVm | undefined) =>
+        onStatus({ phase: "paired", databases: [], holder } as unknown as Parameters<
+          typeof onStatus
+        >[0]);
+      callbacks.push(push);
+      push(ALICE_1);
+      return `spy-${callbacks.length}`;
+    });
+    try {
+      const { followStatus } = await import("@/lib/keeperbook/session/link");
+      const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+      const { principalNow } = await import("@/lib/keeperbook/session/principal");
+      const { useHqHolderMirror: holderMirror } = await import("@/hooks/use-hq-holder-mirror");
+      const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+      accountStore.getState().setSubscribedVm({
+        ...NO_ACCOUNT,
+        configured: false,
+        state: "none",
+        revision: 1,
+      });
+
+      const BOB: HqHolderVm = {
+        kind: "person",
+        server: TARGET.server,
+        actorId: "bob",
+        clientId: "c-bob",
+      };
+
+      // Mount mirror #1, open & stop a link subscription, then unmount mirror #1 and mount mirror #2.
+      function MirrorOnly() {
+        holderMirror();
+        return null;
+      }
+      const beforeMirror1 = callbacks.length;
+      const first = render(<MirrorOnly />);
+      await waitFor(() => expect(callbacks.length).toBeGreaterThan(beforeMirror1));
+      const mirror1Push = callbacks[beforeMirror1];
+      await waitFor(() => expect(hqHolderStore.getState().holder).toEqual(ALICE_1));
+
+      const beforeLink = callbacks.length;
+      const stopLink = followStatus(() => {});
+      await waitFor(() => expect(callbacks.length).toBeGreaterThan(beforeLink));
+      const linkPush = callbacks[beforeLink];
+      stopLink();
+
+      first.unmount();
+      const beforeMirror2 = callbacks.length;
+      render(<MirrorOnly />);
+      await waitFor(() => expect(callbacks.length).toBeGreaterThan(beforeMirror2));
+      const mirror2Push = callbacks[beforeMirror2];
+
+      // Mirror #2 switches live actor to Bob.
+      act(() => mirror2Push(BOB));
+      expect(hqHolderStore.getState().holder).toEqual(BOB);
+      const bobPrincipal = principalNow();
+
+      // Delayed Alice callbacks from both the stopped link and retired mirror #1 must be ignored.
+      act(() => {
+        linkPush(ALICE_1);
+        mirror1Push(ALICE_1);
+      });
+      expect(hqHolderStore.getState().holder).toEqual(BOB);
+      expect(principalNow()).toBe(bobPrincipal);
+    } finally {
+      subSpy.mockRestore();
+    }
+  });
 });

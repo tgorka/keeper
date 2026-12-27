@@ -466,4 +466,271 @@ describe("upgrade recovery for pre-upgrade legacy journals and pictures", () => 
     expect(device.disk.headsKept.has("j-device")).toBe(false);
     expect(device.disk.texts.has("j-device")).toBe(false);
   });
+
+  it("retires shelf-opened and offline-created sessions across credential rotation", async () => {
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+
+    // 1. Open through shelf().open(), edit offline, rotate clientId, reopen normally -> rename works.
+    drive.offline = true;
+    const [entry] = await shelf().pages(PLACE, null);
+    const viaShelf = await shelf().open(entry);
+    await pass(0);
+    viaShelf.model.apply({
+      kind: "add",
+      elements: [(await import("./page-fixture")).strokeElement("shelf-rot", "b1")],
+    });
+    await pass(10);
+
+    hqHolderStore.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "ana",
+      clientId: "client-ana-rot-2",
+    });
+    await pass(0);
+
+    drive.offline = false;
+    const reopened = await mine();
+    await pass(0);
+    expect(reopened.still()).toBe(true);
+    expect(reopened.model.text).toContain(pid("shelf-rot"));
+    const renamed = await reopened.rename("RenamedAfterRot.page.html", "RenamedAfterRot", {
+      title: "One",
+      file: "One.page.html",
+    });
+    expect(renamed).toBeNull();
+    expect([...drive.files.values()].map((f) => f.path)).toContain(
+      `${FOLDER}/RenamedAfterRot.page.html`,
+    );
+    const closeReopened = reopened.close();
+    await pass(5_000);
+    await closeReopened;
+
+    // 2. Create a new page offline via shelf().createPage(), rotate clientId, reopen & sync to drive.
+    drive.offline = true;
+    const created = await shelf().createPage(PLACE, null, "dots", "OfflineBorn");
+    hqHolderStore.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "ana",
+      clientId: "client-ana-rot-3",
+    });
+    await pass(0);
+
+    drive.back();
+    const born = await window.open(created.id, { principal: undefined, pictureTools: small });
+    await pass(0);
+    const firstBand = born.model.doc.bands[0].id;
+    born.model.apply({
+      kind: "add",
+      elements: [
+        { ...(await import("./page-fixture")).strokeElement("born-stroke"), band: firstBand },
+      ],
+    });
+    await pass(2_000);
+    const closeBorn = born.close();
+    await pass(5_000);
+    await closeBorn;
+    expect(
+      [...drive.files.values()].map((f) => ({
+        path: f.path,
+        has: f.text.includes(pid("born-stroke")),
+      })),
+    ).toContainEqual(expect.objectContaining({ has: true }));
+  });
+
+  it("never resurrects deleted edits after repeated credential rotations with a broken disk", async () => {
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+
+    // 1. Persist stroke S1 to disk while offline, then close so S1 sits in an orphan journal on disk.
+    drive.offline = true;
+    const initial = await mine();
+    await pass(0);
+    write(initial, "s-orig");
+    await pass(10);
+    const closeInitial = initial.close();
+    await pass(5_000);
+    await closeInitial;
+    expect(device.disk.headsKept.size).toBe(1);
+    const origJournalId = [...device.disk.headsKept.keys()][0];
+
+    // 2. Break the disk, open page (adopting origJournal into owed.gone), add S2, rotate TWICE.
+    device.disk.broken = true;
+    const s1 = await mine();
+    await pass(0);
+    write(s1, "s-mem");
+    await pass(10);
+
+    hqHolderStore.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "ana",
+      clientId: "client-ana-brk-1",
+    });
+    await pass(0);
+    const s2 = await mine();
+    await pass(0);
+    expect(s2.model.text).toContain(pid("s-orig"));
+    expect(s2.model.text).toContain(pid("s-mem"));
+
+    hqHolderStore.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "ana",
+      clientId: "client-ana-brk-2",
+    });
+    await pass(0);
+    const s3 = await mine();
+    await pass(0);
+    expect(s3.model.text).toContain(pid("s-orig"));
+    expect(s3.model.text).toContain(pid("s-mem"));
+
+    // 3. Remove the original stroke, restore the disk, come online, save and close.
+    s3.model.apply({ kind: "remove", ids: [pid("s-orig")] });
+    await pass(10);
+    device.disk.broken = false;
+    drive.offline = false;
+    await s3.retry();
+    await pass(5_000);
+    const closeS3 = s3.close();
+    await pass(5_000);
+    await closeS3;
+
+    // Ancestor journal must be removed on disk and its writer lock released.
+    expect(device.disk.headsKept.has(origJournalId)).toBe(false);
+    expect(drive.files.get("p1")?.text).not.toContain(pid("s-orig"));
+    expect(drive.files.get("p1")?.text).toContain(pid("s-mem"));
+
+    // 4. Simulate process termination (release all locks) and reopen -> deleted S1 never comes back!
+    device.locks.kill();
+    window.kill();
+    window = await device.window();
+    const { accountStore: nextAcc, NO_ACCOUNT: NEXT_NONE } = await import("@/lib/stores/account");
+    const { hqHolderStore: nextHq } = await import("@/lib/stores/hq-holder");
+    nextAcc.getState().setVm({
+      ...NEXT_NONE,
+      id: "org",
+      configured: true,
+      revision: 1,
+      state: "syncing",
+      identity: { login: "ana" },
+    } as OrgAccountVm);
+    nextHq.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "ana",
+      clientId: "client-ana-brk-3",
+    });
+    const afterRestart = await mine();
+    await pass(0);
+    expect(afterRestart.model.text).not.toContain(pid("s-orig"));
+    expect(afterRestart.model.text).toContain(pid("s-mem"));
+    const closeAfter = afterRestart.close();
+    await pass(5_000);
+    await closeAfter;
+  });
+
+  it("aborts legacy adoption and discard if ownership changes mid-read or a newly locked legacy writer appears", async () => {
+    const { ownerOf } = await import("./journal-store");
+    const { adoptLegacyWork, discardLegacyWork } = await import("./legacy-work");
+    const legacyOwner = ownerOf("device", TARGET.server, TARGET.domain, "p1");
+    await device.disk.write({
+      heads: [
+        {
+          id: "j-race-1",
+          owner: legacyOwner,
+          principal: "device",
+          server: TARGET.server,
+          domain: TARGET.domain,
+          entryId: "p1",
+          writer: "old-race-1",
+          title: "Race",
+          place: { drive: "main", path: `${FOLDER}/One.page.html` },
+          unborn: false,
+          gone: false,
+          mark: pid("b1"),
+          handed: [],
+          live: 0,
+          within: 0,
+          erased: {},
+          strays: [],
+          changedMs: 100,
+        },
+      ],
+      pictures: [{ owner: legacyOwner, src: "assets/r.png", blob: picture() }],
+    });
+
+    // 1. Ownership switches from Ana to Bob during `store.pictures()` -> both adopt and discard abort untouched.
+    const switchDuringPictures = {
+      ...window.store,
+      pictures: async (owner: string) => {
+        const pics = await window.store.pictures(owner);
+        signedIn("bob");
+        return pics;
+      },
+    };
+    signedIn("ana");
+    expect(await adoptLegacyWork(switchDuringPictures, window.locks, legacyOwner)).toBe(false);
+    expect(device.disk.headsKept.get("j-race-1")?.principal).toBe("device");
+    expect(device.disk.picturesKept.has(`${legacyOwner}|assets/r.png`)).toBe(true);
+
+    signedIn("ana");
+    expect(await discardLegacyWork(switchDuringPictures, window.locks, legacyOwner)).toBe(false);
+    expect(device.disk.headsKept.get("j-race-1")?.principal).toBe("device");
+    expect(device.disk.picturesKept.has(`${legacyOwner}|assets/r.png`)).toBe(true);
+
+    // 2. A second, actively locked legacy writer arrives after `holdLegacyWriters` -> adopt & discard abort untouched.
+    signedIn("ana");
+    const releaseActive = await device.locks.hold("live-legacy-writer");
+    let injected = false;
+    const injectHeadDuringPictures = {
+      ...window.store,
+      pictures: async (owner: string) => {
+        const pics = await window.store.pictures(owner);
+        if (!injected) {
+          injected = true;
+          await device.disk.write({
+            heads: [
+              {
+                id: "j-race-2",
+                owner: legacyOwner,
+                principal: "device",
+                server: TARGET.server,
+                domain: TARGET.domain,
+                entryId: "p1",
+                writer: "live-legacy-writer",
+                title: "Race 2",
+                place: { drive: "main", path: `${FOLDER}/One.page.html` },
+                unborn: false,
+                gone: false,
+                mark: pid("b1"),
+                handed: [],
+                live: 0,
+                within: 0,
+                erased: {},
+                strays: [],
+                changedMs: 200,
+              },
+            ],
+          });
+        }
+        return pics;
+      },
+    };
+    expect(await adoptLegacyWork(injectHeadDuringPictures, window.locks, legacyOwner)).toBe(false);
+    expect(device.disk.headsKept.get("j-race-1")?.principal).toBe("device");
+    expect(device.disk.headsKept.get("j-race-2")?.principal).toBe("device");
+    expect(device.disk.picturesKept.has(`${legacyOwner}|assets/r.png`)).toBe(true);
+
+    // Also verify discard rejects when a new head appears before write.
+    await device.disk.write({ gone: ["j-race-2"] });
+    injected = false;
+    expect(await discardLegacyWork(injectHeadDuringPictures, window.locks, legacyOwner)).toBe(
+      false,
+    );
+    expect(device.disk.headsKept.has("j-race-1")).toBe(true);
+    expect(device.disk.headsKept.has("j-race-2")).toBe(true);
+    expect(device.disk.picturesKept.has(`${legacyOwner}|assets/r.png`)).toBe(true);
+    releaseActive();
+  });
 });

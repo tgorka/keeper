@@ -27,6 +27,8 @@ interface Shared {
   readonly principal: string;
   /** Ownership generation when opened with the app's own principal; `null` for explicit test overrides. */
   readonly epoch: number | null;
+  /** Whether the owner that opened this shared session is still current. */
+  readonly still: () => boolean;
   readonly target: DomainTarget;
   readonly opening: Promise<Page>;
   /** Once it is open. */
@@ -92,6 +94,8 @@ const TROUBLE: Partial<Record<FileRefusal["kind"], Trouble>> = {
 export interface PageAsked extends PageSessionOptions {
   /** Whether `principal` is at work still, without having left meanwhile; the app's own account tells, unless given. */
   readonly still?: () => boolean;
+  /** Ownership generation captured by the caller's `ownerNow()`, when passing `principal`/`still` explicitly. */
+  readonly epoch?: number | null;
   /** Opened to send what waits, not to be looked at: it is closed at once, nobody comes right back to it. */
   readonly passing?: boolean;
 }
@@ -209,6 +213,30 @@ function setAside(page: Page): void {
   void look().catch(logPage);
 }
 
+function retireShared(key: string, shared: Shared): void {
+  if (shared.retired) return;
+  shared.retired = true;
+  shared.linger?.();
+  if (open.get(key) === shared) open.delete(key);
+  else forget(shared);
+  if (shared.page !== null) {
+    const page = shared.page;
+    // Put the suspended page in `aside` synchronously so an immediate reopen after credential
+    // rotation always awaits `page.keep()` and releases its lock before `orphansOf`.
+    const ended = page.suspend();
+    setAside(page);
+    void ended.catch(logPage);
+  } else {
+    void shared.opening
+      .then((page) => {
+        const ended = page.suspend();
+        setAside(page);
+        return ended;
+      })
+      .catch(logPage);
+  }
+}
+
 let watching = false;
 /**
  * Nobody sees or sends another account's pages, and a credential rotation retires open sessions so
@@ -222,28 +250,12 @@ function watchPrincipal(): void {
     const principal = principalNow();
     const epoch = principalEpoch();
     for (const [key, shared] of [...open]) {
-      if (shared.principal === principal && (shared.epoch === null || shared.epoch === epoch)) {
-        continue;
-      }
-      shared.retired = true;
-      shared.linger?.();
-      open.delete(key);
-      if (shared.page !== null) {
-        const page = shared.page;
-        // Put the suspended page in `aside` synchronously so an immediate reopen after credential
-        // rotation always awaits `page.keep()` and releases its lock before `orphansOf`.
-        const ended = page.suspend();
-        setAside(page);
-        void ended.catch(logPage);
-      } else {
-        void shared.opening
-          .then((page) => {
-            const ended = page.suspend();
-            setAside(page);
-            return ended;
-          })
-          .catch(logPage);
-      }
+      const current =
+        shared.principal === principal &&
+        (shared.epoch === null || shared.epoch === epoch) &&
+        shared.still();
+      if (current) continue;
+      retireShared(key, shared);
     }
     pagesChanged();
   });
@@ -268,6 +280,7 @@ function begin(
   const mine: Shared = {
     principal,
     epoch,
+    still: options.still,
     target: options.target,
     opening: openPage(options, principal, moved),
     page: null,
@@ -333,19 +346,30 @@ export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
   watchPrincipal();
   const owner = ownerNow();
   const principal = asked.principal === undefined ? owner.principal : asked.principal;
-  const epoch = asked.principal === undefined ? principalEpoch() : null;
+  const epoch =
+    asked.epoch !== undefined ? asked.epoch : asked.principal === undefined ? owner.epoch : null;
   const still = asked.still ?? (asked.principal === undefined ? owner.still : () => true);
   // Nobody is signed in: nothing is read, shown or sent.
   if (principal === null || !still()) throw new PageOpenFailure("not_held");
   const entryId = presentId(asked.target, asked.entryId, principal);
   const options = { ...asked, entryId, still };
   const key = keyOf(principal, options.target, options.entryId);
+  const isStale = (one: Shared): boolean =>
+    !one.still() || (one.epoch !== null && epoch !== null && one.epoch !== epoch);
   let shared = open.get(key);
+  if (shared !== undefined && isStale(shared)) {
+    retireShared(key, shared);
+    shared = undefined;
+  }
   while (shared?.ending != null) {
     // Its last strokes go to the journal first: two sessions never write one page at once.
     await shared.ending;
     if (!still()) throw new PageOpenFailure("not_held");
     shared = open.get(key);
+    if (shared !== undefined && isStale(shared)) {
+      retireShared(key, shared);
+      shared = undefined;
+    }
   }
   const mine = shared ?? begin(options, principal, epoch, key);
   mine.users += 1;

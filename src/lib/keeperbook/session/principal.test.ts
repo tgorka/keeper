@@ -288,4 +288,27 @@ describe("principalNow & principalSettled", () => {
     });
     expect(parseOwner("bad-owner")).toBeNull();
   });
+
+  it("keeps a rejected account subscription retryable even after a one-shot command sets a positive revision", () => {
+    hqHolderStore.getState().setHolder(ALICE);
+    accountStore.getState().markMirrorFailed();
+    // A one-shot command answer (`setVm`) does not clear the failed subscription state.
+    accountStore.getState().setVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: 2 });
+    expect(principalMirrorStatus()).toBe("failed");
+
+    retryPrincipalMirrors();
+    expect(accountStore.getState().mirrorRetryNonce).toBe(1);
+    expect(principalMirrorStatus()).toBe("ready");
+
+    // A later subscription rejection still moves back to failed until `setSubscribedVm` delivers.
+    accountStore.getState().markMirrorFailed();
+    expect(principalMirrorStatus()).toBe("failed");
+    accountStore.getState().setSubscribedVm({
+      ...NO_ACCOUNT,
+      configured: false,
+      state: "none",
+      revision: 3,
+    });
+    expect(principalMirrorStatus()).toBe("ready");
+  });
 });

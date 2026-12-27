@@ -64,11 +64,13 @@ export interface AccountState {
   setupLink: string | null;
   /** Whether the keeper-account entry dialog is open. */
   entryOpen: boolean;
-  /** Record a snapshot from the subscription or a command's answer, unless a newer one is held. */
+  /** Record a snapshot from a command's answer, unless a newer one is held (does not clear a failed subscription). */
   setVm: (vm: OrgAccountVm) => void;
-  /** Record that the initial `account_subscribe` failed before any authoritative snapshot arrived. */
+  /** Record a snapshot delivered over `account_subscribe` and mark the subscription ready. */
+  setSubscribedVm: (vm: OrgAccountVm) => void;
+  /** Record that `account_subscribe` failed so surfaces can expose retry even if a one-shot command answered. */
   markMirrorFailed: () => void;
-  /** Ask mirror hooks to tear down and retry a failed initial subscription. */
+  /** Ask mirror hooks to tear down and retry a failed or unsettled subscription. */
   retryMirror: () => void;
   /**
    * Open the confirmation sheet on a pasted, scanned or deep-linked setup
@@ -93,13 +95,25 @@ export const accountStore = createStore<AccountState>()((set) => ({
     set((state) =>
       vm.revision < state.vm.revision
         ? state
-        : { vm, mirrorStatus: vm.revision > 0 ? "ready" : state.mirrorStatus },
+        : {
+            vm,
+            mirrorStatus:
+              state.mirrorStatus === "failed"
+                ? "failed"
+                : vm.revision > 0
+                  ? "ready"
+                  : state.mirrorStatus,
+          },
     ),
-  markMirrorFailed: () =>
-    set((state) => (state.vm.revision > 0 ? state : { mirrorStatus: "failed" })),
+  setSubscribedVm: (vm) =>
+    set((state) => ({
+      vm: vm.revision < state.vm.revision ? state.vm : vm,
+      mirrorStatus: vm.revision > 0 ? "ready" : state.mirrorStatus,
+    })),
+  markMirrorFailed: () => set({ mirrorStatus: "failed" }),
   retryMirror: () =>
     set((state) =>
-      state.vm.revision > 0
+      state.vm.revision > 0 && state.mirrorStatus !== "failed"
         ? state
         : { mirrorStatus: "pending", mirrorRetryNonce: state.mirrorRetryNonce + 1 },
     ),

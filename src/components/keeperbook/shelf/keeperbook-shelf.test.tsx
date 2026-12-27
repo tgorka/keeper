@@ -641,4 +641,124 @@ describe("pre-upgrade legacy work recovery", () => {
       ).toBeNull(),
     );
   });
+
+  it("shows an actionable error when adoptLegacy or discardLegacy returns false", async () => {
+    const shelf = filled();
+    shelf.legacyWork = vi.fn(async () => [
+      {
+        owner: "device\ns1\nhome\np-busy",
+        legacyPrincipal: "device",
+        server: "s1",
+        domain: "home",
+        entryId: "p-busy",
+        title: "Busy Draft",
+        changedMs: 100,
+        pictureCount: 0,
+        unattributed: true,
+      },
+    ]);
+    shelf.adoptLegacy = vi.fn(async () => false);
+    shelf.discardLegacy = vi.fn(async () => false);
+
+    await show(shelf);
+    const section = await screen.findByRole("region", {
+      name: "Unsent pages from an earlier version",
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Keep in my account" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Couldn’t recover these changes right now/,
+    );
+
+    fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Discard for good" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Couldn’t discard these changes right now/,
+    );
+  });
+
+  it("never flashes cached legacy titles across accounts on remount or live switch and resets discard confirm", async () => {
+    const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+    const setActor = (actorId: string, revision: number) => {
+      accountStore
+        .getState()
+        .setSubscribedVm({ ...NO_ACCOUNT, configured: false, state: "none", revision });
+      hqHolderStore.getState().setHolder({
+        kind: "person",
+        server: "https://hq.example",
+        actorId,
+        clientId: `c-${actorId}`,
+      });
+    };
+
+    try {
+      setActor("alice", 1);
+      const shelf = filled();
+      let resolveBobLegacy:
+        | ((items: readonly import("@/lib/keeperbook/shelf").LegacyWork[]) => void)
+        | null = null;
+      shelf.legacyWork = vi.fn(
+        (): Promise<readonly import("@/lib/keeperbook/shelf").LegacyWork[]> => {
+          const holder = hqHolderStore.getState().holder;
+          if (holder?.kind === "person" && holder.actorId === "alice") {
+            return Promise.resolve([
+              {
+                owner: "account:org:alice\nhttps://hq.example\nhome\np-priv",
+                legacyPrincipal: "account:org:alice",
+                server: "https://hq.example",
+                domain: "home",
+                entryId: "p-priv",
+                title: "Alice Private Legacy Title",
+                changedMs: 100,
+                pictureCount: 0,
+                unattributed: false,
+              },
+            ]);
+          }
+          return new Promise((resolve) => {
+            resolveBobLegacy = resolve;
+          });
+        },
+      );
+      shelf.discardLegacy = vi.fn(async () => true);
+
+      // 1. Alice sees her legacy item and opens the discard confirmation.
+      const first = await show(shelf);
+      expect(await screen.findByText(/Alice Private Legacy Title/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+      expect(screen.getByRole("button", { name: "Discard for good" })).toBeInTheDocument();
+
+      // 2. Unmount, switch to Bob, remount the SAME singleton shelf -> Bob's very first render
+      //    (while Bob's async legacyWork is still pending!) must NOT show Alice's title.
+      first.unmount();
+      setActor("bob", 2);
+      const bobView = render(
+        <KeeperbookShelf shelf={shelf} onOpenPage={vi.fn()} onLeave={null} draw={draw} />,
+      );
+      expect(screen.queryByText(/Alice Private Legacy Title/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Discard for good" })).toBeNull();
+      act(() => resolveBobLegacy?.([]));
+      await waitFor(() =>
+        expect(bobView.container.querySelector("main")).toHaveAttribute("aria-busy", "false"),
+      );
+      expect(screen.queryByText(/Alice Private Legacy Title/)).toBeNull();
+      bobView.unmount();
+
+      // 3. Live switch while mounted: Alice opens discard confirm, switches directly to Bob ->
+      //    synchronous render hides Alice's title and clears discard confirm immediately.
+      setActor("alice", 3);
+      const live = await show(shelf);
+      expect(await screen.findByText(/Alice Private Legacy Title/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+      expect(screen.getByRole("button", { name: "Discard for good" })).toBeInTheDocument();
+      act(() => setActor("bob", 4));
+      expect(screen.queryByText(/Alice Private Legacy Title/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Discard for good" })).toBeNull();
+      act(() => resolveBobLegacy?.([]));
+      live.unmount();
+    } finally {
+      accountStore.setState({ vm: NO_ACCOUNT, mirrorStatus: "pending", mirrorRetryNonce: 0 });
+      hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
+    }
+  });
 });
