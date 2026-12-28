@@ -152,12 +152,15 @@ const LateLine = lazy(async (): Promise<{ default: ComponentType }> => {
 });
 const loadPlacesList = async () =>
   (await import("@/components/graph-journey/places/places-list")).PlacesList;
-/** The list is drawn by then, and has taken what was typed for it: else it was not wanted any more, or did not come. */
+/** The list is drawn by then, and has taken what was typed for it: else it was not wanted any more. */
 const DRAWN_MS = 300;
 /** By a press: what is typed until the list is there chooses a row of it, and is no key of the map's. */
 const placesList = () => {
   const over = awaitField();
-  return loadPlacesList().finally(() => void setTimeout(over, DRAWN_MS));
+  const list = loadPlacesList();
+  // One that does not come leaves nothing for the field that had the cursor before.
+  list.then(() => void setTimeout(over, DRAWN_MS), over);
+  return list;
 };
 
 /** Not every webview tells when it is idle: then this long after the map has drawn. */

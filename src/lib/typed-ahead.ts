@@ -32,6 +32,9 @@ const OWN_LETTERS =
 const isField = (target: EventTarget | null | undefined): target is HTMLElement =>
   target instanceof HTMLElement && target.closest(OWN_LETTERS) !== null;
 
+const isButton = (target: EventTarget | null | undefined): boolean =>
+  target instanceof HTMLElement && target.closest("button, summary, [role='button']") !== null;
+
 interface Kept {
   key: string;
   code: string;
@@ -149,13 +152,12 @@ const writes = (event: KeyboardEvent): boolean =>
   !event.metaKey &&
   (!event.altKey || event.getModifierState("AltGraph") || event.key > "\x7f");
 
-/** One more letter that may have overtaken the press, or was made after it for what that opens. */
+/** Half of a letter: what is held for it, or goes before it. */
+const isHalf = ({ key }: KeyboardEvent): boolean => /^(Alt|Control|Meta|Shift|Dead)/.test(key);
+
+/** One more letter, for a press that is on its way still or for what that opens. */
 const joins = (event: KeyboardEvent): boolean =>
-  waiting !== null &&
-  !waiting.promised &&
-  !event.repeat &&
-  writes(event) &&
-  (waiting.pressed || isLate(event));
+  waiting !== null && !waiting.promised && !event.repeat && writes(event);
 
 function keep(event: KeyboardEvent, does: Kept["does"]): void {
   const { key, code } = event;
@@ -175,7 +177,10 @@ function onKey(event: KeyboardEvent): void {
   if (!waiting.promised) {
     // The map took it first ({@link onceSure}), or it is kept here, and goes on to whoever wants it; any other comes after what waits.
     if (waiting.keys.some((one) => one.event === event)) return;
-    const own = isField(event.composedPath()[0] as EventTarget | undefined) || underDialog();
+    if (isHalf(event)) return;
+    const on = event.composedPath()[0] as EventTarget | undefined;
+    // Space on a button presses that.
+    const own = isField(on) || (event.key === " " && isButton(on)) || underDialog();
     if (!own && joins(event)) keep(event, null);
     else giveBack();
     return;
@@ -190,7 +195,7 @@ function onKey(event: KeyboardEvent): void {
   const chord = event.ctrlKey || event.metaKey || event.altKey;
   // It takes the press back, or is a press of its own: whose it is, is somebody else's to say.
   if (key === "Escape" || (chord && !letter)) {
-    if (!/^(Alt|Control|Meta|Shift)/.test(key)) end();
+    if (!isHalf(event)) end();
     return;
   }
   // Enter held down is still the press that asked for the field.
@@ -252,8 +257,9 @@ export function onceSure(event: KeyboardEvent, does: () => void): void {
     keep(event, does);
     return;
   }
-  if (waiting?.promised && letter) {
-    waiting.keys.push({ key: event.key, code: event.code, does: null });
+  // No key of the map's but its chords while a field is promised.
+  if (waiting?.promised && (writes(event) || !(event.ctrlKey || event.metaKey || event.altKey))) {
+    if (letter) waiting.keys.push({ key: event.key, code: event.code, does: null });
     return;
   }
   if (waiting !== null && !waiting.promised) giveBack();
@@ -278,4 +284,4 @@ export function awaitField(): () => void {
 }
 
 /** What was typed for something that takes letters and is no field, the list of places, key by key. It begins to hear them itself. */
-export const typedAhead = (): string[] => end().map(({ key }) => key);
+export const typedAhead = (): string[] => end().flatMap((one) => (isTaken(one) ? [] : one.key));

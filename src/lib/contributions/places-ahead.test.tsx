@@ -61,6 +61,22 @@ it("keeps what is typed after a press for the list, until it takes them", async 
   expect(key()).toBe(false);
 });
 
+it("lets go of what was typed at once where the list does not come", async () => {
+  vi.resetModules();
+  vi.doMock("@/components/graph-journey/places/places-list", () => {
+    throw new Error("offline");
+  });
+  const { desktopJourneyShell: shell } = await import("./journey-shell");
+  const { typedAhead: left } = await import("@/lib/typed-ahead");
+  const coming = shell.placesList?.();
+  document.body.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true }),
+  );
+  await expect(coming).rejects.toThrow();
+  expect(left()).toEqual([]);
+  vi.doUnmock("@/components/graph-journey/places/places-list");
+});
+
 it("gives the map what puts the river out of reach from the press on that list on", () => {
   const view = document.createElement("div");
   view.innerHTML = '<div class="journey-plane"><ul><li data-place="river"></li></ul></div>';

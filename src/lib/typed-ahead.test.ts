@@ -164,7 +164,7 @@ describe("a letter of the map's that comes late", () => {
     expect(did).toEqual(["p"]);
   });
 
-  it.each(["Escape", "Home", "x"])("has its turn before %s, which is pressed after it", (key) => {
+  it.each(["Escape", "Home"])("has its turn before %s, which is pressed after it", (key) => {
     type("p", 900);
     let before = "";
     const hear = () => {
@@ -174,7 +174,7 @@ describe("a letter of the map's that comes late", () => {
     type(key);
     window.removeEventListener("keydown", hear);
     expect(before).toMatch(/^p/);
-    expect(did).toEqual(key === "x" ? ["p"] : ["p", key]);
+    expect(did).toEqual(["p", key]);
   });
 
   it("waits together with the next late one, as long again, and each then sees what the one before it did", () => {
@@ -197,6 +197,62 @@ describe("a letter of the map's that comes late", () => {
     expect(did).toEqual([]);
     // Whoever wanted them heard them all.
     expect(heard).toEqual(["p", "r", "i", "x"]);
+  });
+
+  const ALT_GR = { modifierAltGraph: true, ctrlKey: true, altKey: true };
+  it.each<[string, string, () => void]>([
+    ["comes in time", "pr", () => type("r", 50)],
+    [
+      "is written with Shift",
+      "pR",
+      () => {
+        type("Shift", 700, { shiftKey: true });
+        type("R", 600, { shiftKey: true });
+      },
+    ],
+    [
+      "is written with AltGr",
+      "pó",
+      () => {
+        type("AltGraph", 700, ALT_GR);
+        type("ó", 600, { modifierAltGraph: true });
+      },
+    ],
+    [
+      "comes after half a one that was not finished",
+      "pr",
+      () => {
+        type("Dead", 700);
+        type("r", 600);
+      },
+    ],
+  ])("is kept while the next one %s, before the press and after it", async (_, word, next) => {
+    type("p", 900);
+    next();
+    await pressInto(field, 0, 1_000);
+    written();
+    expect(field.value).toBe(word);
+
+    field.value = "";
+    elsewhere.focus();
+    type("p", 900);
+    press(field, 1_000);
+    next();
+    field.focus();
+    written();
+    expect(field.value).toBe(word);
+    expect(did).toEqual([]);
+  });
+
+  it("is not joined by Space that presses the button it is on", () => {
+    elsewhere.focus();
+    type("p", 900);
+    expect(type(" ", 800).defaultPrevented).toBe(false);
+    expect(did).toEqual(["p"]);
+    press(field, 1_000);
+    field.focus();
+    written();
+    expect(field.value).toBe("");
   });
 
   it("does what it does where the press was made after it, and the next one is for what that opens", async () => {
@@ -397,6 +453,8 @@ describe("a field that is on its way", () => {
     window.addEventListener("keydown", first, true);
     awaitField();
     type("p");
+    type("Home");
+    type("p", 0, { repeat: true });
     window.removeEventListener("keydown", first, true);
     type("l");
     field.focus();

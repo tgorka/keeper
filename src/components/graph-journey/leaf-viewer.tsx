@@ -80,7 +80,7 @@ import {
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
-import { followPresses, heldSince, meantForAnother } from "@/lib/presses";
+import { followPresses, heldSince, RIPE_MS } from "@/lib/presses";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -1590,7 +1590,7 @@ export function LeafViewer({
       const byPointer = (made as globalThis.MouseEvent).detail > 0;
       if (
         byPointer
-          ? !meantForAnother(askedAtMs.current)
+          ? Date.now() - askedAtMs.current >= RIPE_MS
           : answered.current || !heldSince(askedAtMs.current)
       )
         return;

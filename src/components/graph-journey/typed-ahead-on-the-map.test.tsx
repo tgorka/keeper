@@ -72,22 +72,22 @@ describe("a letter that overtook the press on the search", () => {
   ])("changes the light a moment later, with the focus %s, and once for each", async (_, on) => {
     await inTheShell();
     const before = light();
-    const lights = new Set([before]);
     act(() => on()?.focus());
     late(key("l"), 900);
     expect(light()).toBe(before);
     // The second waits with it, and then sees what the first did.
     late(key("l"), 850);
     expect(light()).toBe(before);
-    const seen = new MutationObserver(() => lights.add(light()));
+    const lights: (string | null | undefined)[] = [];
+    const seen = new MutationObserver((all) => lights.push(...all.map((one) => one.oldValue)));
     seen.observe(document.querySelector(".journey-view") as Element, {
       attributeFilter: ["data-light"],
       attributeOldValue: true,
     });
     await settle(200);
     seen.disconnect();
-    expect(light()).not.toBe(before);
-    expect([...lights]).toHaveLength(2);
+    expect(lights).toHaveLength(2);
+    expect(new Set([...lights, light()]).size).toBe(3);
   });
 
   it("has its turn before Escape, which drops it as little as any other key", async () => {
