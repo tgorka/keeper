@@ -207,7 +207,7 @@ describe.skipIf(missing !== null)(
     }, 90_000);
 
     it("keeps its node through rename, delete and Undo, including Undo while the graph refuses", async () => {
-      const { client, place, folder, title, first, save, follow, states, titled, leading } =
+      const { client, files, place, folder, title, first, save, follow, states, titled, leading } =
         await begin();
       const saved = await save(first);
       await follow([saved.id]);
@@ -243,8 +243,8 @@ describe.skipIf(missing !== null)(
       const acts = rowActs({
         gate: { busy: false, alone: async (run) => run() },
         reload: async () => {},
-        say: ({ undo }) => {
-          if (undo !== undefined) undoFn = undo;
+        say: (notice) => {
+          if (notice?.undo !== undefined) undoFn = notice.undo;
         },
         goTo: () => {},
         hide: () => {},

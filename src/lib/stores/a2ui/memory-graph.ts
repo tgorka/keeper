@@ -116,9 +116,15 @@ export function createMemoryGraph(
   const conversations = new Map<string, readonly (readonly [string, unknown, string | null])[]>();
   let mood: GraphMood = "well";
   let ambiguousLinks = false;
-  const of = (entry: string) =>
-    nodes.find((node) => node.entry === entry && node.active) ??
-    nodes.findLast((node) => node.entry === entry);
+  const of = (entry: string): MemoryNode | undefined => {
+    let latest: MemoryNode | undefined;
+    for (const node of nodes) {
+      if (node.entry !== entry) continue;
+      if (node.active) return node;
+      latest = node;
+    }
+    return latest;
+  };
   const byId = (id: string) => nodes.find((node) => node.id === id);
 
   const settle = () => {

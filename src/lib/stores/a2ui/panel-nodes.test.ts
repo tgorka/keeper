@@ -16,14 +16,22 @@ const node = (n: number) => `01JQ0KF00000000000000${String(n).padStart(5, "0")}`
 const text = (more: object = {}, n = 1) =>
   `${JSON.stringify({ format: 1, panel_id: PANEL, title: "Agent’s words", state: { n }, ...more })}\n`;
 
+const readsOf = (drive: ReturnType<typeof createMemoryDrive>) => ({
+  get: drive.shell.filesReadonlyGet,
+  text: drive.shell.filesReadonlyText,
+  bytes: async () => new ArrayBuffer(0),
+});
+
 function begin(own = true, hasGraph = true) {
   const drive = createMemoryDrive([
     { name: "harbor", displayName: "Harbor", kind: "personal", readers: ["Wren"], hasGraph },
   ]);
   const graph = createMemoryGraph(drive, "harbor");
-  const { filesReadonlyGet: get, filesReadonlyText: read } = drive.shell;
-  const reads = { get, text: read, bytes: async () => new ArrayBuffer(0) };
-  const files = pageFiles(graph.client, { server: MEMORY_SERVER, domain: "harbor" }, reads);
+  const files = pageFiles(
+    graph.client,
+    { server: MEMORY_SERVER, domain: "harbor" },
+    readsOf(drive),
+  );
   const place: DrivePlace = {
     ...{ server: MEMORY_SERVER, domain: "harbor", drive: "harbor", label: "Harbor" },
     ...{ own, readers: [], writable: true, hasGraph },
@@ -649,7 +657,7 @@ describe("what follows a saved panel (D-125)", () => {
     const firstFiles = pageFiles(
       heldClient,
       { server: MEMORY_SERVER, domain: "harbor" },
-      a.drive.shell,
+      readsOf(a.drive),
     );
     const first = panelFollows(heldClient, a.place, FOLDER, [], firstFiles);
     const second = panelFollows(a.graph.client, a.place, FOLDER, [annEntry], a.files);
@@ -721,7 +729,11 @@ describe("what follows a saved panel (D-125)", () => {
         return origC(op as never, input as never);
       },
     } as typeof c.graph.client;
-    const slowFiles = pageFiles(slowC, { server: MEMORY_SERVER, domain: "harbor" }, c.drive.shell);
+    const slowFiles = pageFiles(
+      slowC,
+      { server: MEMORY_SERVER, domain: "harbor" },
+      readsOf(c.drive),
+    );
     const runningFollow = panelFollows(slowC, c.place, FOLDER, [], slowFiles);
     const queuedRename = nodeChanged(
       c.graph.client,

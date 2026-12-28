@@ -583,7 +583,7 @@ async function followOnce(
         nodes = false;
         continue;
       }
-      const { about } = owed ?? { about: [] };
+      const about: readonly string[] = owed?.about ?? [];
       const stateTied = !node.active || (await tie(graph, node.id, about));
       if (!owner.still()) return { page: false, nodes: false };
       const pageTied = !pageNode?.active || (await tie(graph, pageNode.id, about));
