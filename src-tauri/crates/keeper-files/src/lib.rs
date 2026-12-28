@@ -704,13 +704,18 @@ impl Files {
             let kept = std::fs::File::options().write(true).open(&path);
             kept.and_then(|file| file.sync_all()).map_err(fail)?;
         } else {
-            let staging = path.with_extension("inline");
-            let mut file = std::fs::File::create(&staging).map_err(fail)?;
-            std::io::Write::write_all(&mut file, bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(fail)?;
-            drop(file);
-            std::fs::rename(&staging, &path).map_err(fail)?;
+            // Of its own: the same text may be kept twice at one moment.
+            let staging = path.with_extension(format!("{}.inline", ulid::Ulid::new()));
+            let placed = std::fs::File::create_new(&staging).and_then(|mut file| {
+                std::io::Write::write_all(&mut file, bytes)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&staging, &path)
+            });
+            if let Err(error) = placed {
+                let _ = std::fs::remove_file(&staging);
+                return Err(fail(error));
+            }
         }
         // The cache's own folder may be new as well.
         for dir in path.ancestors().skip(1).take(2) {

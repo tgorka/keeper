@@ -3272,8 +3272,15 @@ fn is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// What a [`FilesError::Storage`] says where another handle had the store for longer than
+/// [`BUSY_TIMEOUT`]: nothing is broken, and the same goes through when it is asked again.
+pub(crate) const BUSY_STORE: &str = "local: database is locked";
+
 pub(crate) fn db_err(e: rusqlite::Error) -> FilesError {
-    FilesError::Storage(format!("local: {e}"))
+    match is_busy(&e) {
+        true => FilesError::Storage(BUSY_STORE.to_owned()),
+        false => FilesError::Storage(format!("local: {e}")),
+    }
 }
 
 pub(super) fn u64_to_i64(value: u64) -> Result<i64, FilesError> {

@@ -543,6 +543,9 @@ pub fn failure_answer(error: &FilesError) -> Value {
     answer
 }
 
+/// What a caller hears where another part of keeper had the files store for too long.
+pub const BUSY_SENTENCE: &str = "keeper was busy with its files; try again";
+
 /// Sanitized error document for maintenance operations (`flush`, `on_round`)
 /// that run on the unfiltered store when answering a restricted view.
 /// Preserves [`FilesError::Private`] verbatim and replaces all other error
@@ -557,6 +560,7 @@ pub fn restricted_maintenance_failure(error: &FilesError) -> Value {
     let sentence = match error {
         FilesError::Offline(_) => "offline",
         FilesError::Unanswered(_) => "sent; no receipt yet",
+        FilesError::Storage(why) if why == crate::local::store::BUSY_STORE => BUSY_SENTENCE,
         FilesError::Storage(_) => "local storage operation failed",
         FilesError::Row(_) => "replica row could not be read",
         FilesError::Marked(_) => "file mark prevented update",
@@ -2475,6 +2479,42 @@ mod tests {
             }
         }
         assert!(files.stage_bytes(b"not kept").is_ok());
+    }
+
+    /// The same text kept twice at one moment: both are told that it is there, and nothing else is
+    /// left beside it.
+    #[test]
+    fn one_text_kept_twice_at_one_moment_is_kept_for_both() {
+        let (_state, files, _, _) = context_fixture();
+        for n in 0..40 {
+            let text = format!("text {n} ").repeat(2_000);
+            let (files, text) = (&files, text.as_bytes());
+            let start = std::sync::Barrier::new(4);
+            let kept: Vec<_> = std::thread::scope(|scope| {
+                let all: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            files.stage_bytes(text)
+                        })
+                    })
+                    .collect();
+                all.into_iter()
+                    .map(|one| one.join().expect("a save"))
+                    .collect()
+            });
+            for path in kept {
+                let path = path.expect("kept");
+                assert_eq!(std::fs::read(&path).expect("body"), text);
+                let beside = std::fs::read_dir(path.parent().expect("folder")).expect("folder");
+                let name =
+                    |item: std::io::Result<std::fs::DirEntry>| item.expect("item").file_name();
+                let left = beside
+                    .map(name)
+                    .filter(|name| name.to_string_lossy().contains("inline"));
+                assert_eq!(left.count(), 0, "nothing half made is left");
+            }
+        }
     }
 
     /// CR-5: `files.put`'s `to_proposal` over its committed vectors is the

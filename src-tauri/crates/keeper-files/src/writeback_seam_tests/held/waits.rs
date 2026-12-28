@@ -752,3 +752,57 @@ fn a_save_of_a_drive_that_is_looked_at_does_not_wait_for_the_network() {
     here.passes(3);
     assert_eq!((here.queue_len(), here.times_sent(FROM_THE_MAP)), (0, 1));
 }
+
+/// Another handle writes in the store for longer than a choice waits for it: the choice is not
+/// made, for no file or for some, and nothing is lost by it. Asked again it is made for the rest.
+#[test]
+fn a_choice_that_meets_a_busy_store_is_made_when_it_is_asked_again() {
+    for after in [0, 1] {
+        let mut here = Here::pinned(false);
+        let names = ["a.md", "b.md"];
+        let whole =
+            names.map(|name| format!("what {name} says from the first word to the last one"));
+        let half = whole.each_ref().map(|text| &text[..text.len() / 2]);
+        let ids = [0, 1].map(|n| here.file(names[n], whole[n].as_bytes()));
+        here.passes(2);
+        fs::write(here.path("b.md"), half[1]).unwrap();
+        here.tear("a.md", Torn::Half);
+        here.passes(3);
+        assert_eq!(here.to_check(), names);
+        if after == 1 {
+            assert_eq!(here.choose(Some("a.md"), HeldChoice::Theirs), 1);
+        }
+
+        let store = here.dev._state.path().join("files.sqlite");
+        let other = rusqlite::Connection::open(store).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let files = &here.dev.files;
+        let chosen = files.choose_held(DRIVE, None, HeldChoice::Theirs, None);
+        let refused = chosen.expect_err("the store is busy");
+        assert!(
+            matches!(&refused, FilesError::Storage(why) if why == crate::local::store::BUSY_STORE),
+            "{refused:?}"
+        );
+        #[cfg(feature = "module")]
+        {
+            use crate::module::{restricted_command_failure, BUSY_SENTENCE};
+            let told = restricted_command_failure(&refused);
+            assert_eq!(told["error"], BUSY_SENTENCE, "{told}");
+        }
+        other.execute_batch("ROLLBACK").unwrap();
+        for (name, half) in names.iter().zip(half) {
+            assert_eq!(here.read(name).as_deref(), Some(half.as_bytes()));
+        }
+        assert_eq!(here.to_check(), &names[after..], "still held");
+
+        assert_eq!(here.choose(None, HeldChoice::Theirs), 2 - after as u32);
+        here.passes(4);
+        for n in [0, 1] {
+            let drives = whole[n].as_bytes();
+            assert_eq!(here.read(names[n]).as_deref(), Some(drives));
+            assert_eq!(here.on_the_drive(&ids[n]), Some(cid(drives)));
+            assert_eq!(live_with(&here.world, half[n].as_bytes()), 1, "beside it");
+        }
+        assert_eq!((here.to_check(), here.queue_len()), (Vec::new(), 0));
+    }
+}
