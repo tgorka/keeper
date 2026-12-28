@@ -12,7 +12,7 @@ use std::sync::Arc;
 use keeper_accounts::view::DomainsState;
 use keeper_daemon_api::window::HeldDriveVm;
 use keeper_files::readonly::Writes;
-use keeper_hq_client::vm::HqHolderVm;
+use keeper_hq_client::vm::{HqHolderVm, HqPhase};
 use keeper_hq_client::Hq;
 
 use crate::ports;
@@ -59,14 +59,26 @@ pub fn held_drives(hq: &Hq) -> Vec<HeldDriveVm> {
 /// the drives, so that those which open in between are among them.
 #[must_use]
 pub fn are_all(hq: &Hq) -> bool {
-    let holder = hq.status().borrow().holder.clone();
+    let (holder, phase) = {
+        let status = hq.status();
+        let status = status.borrow();
+        (status.holder.clone(), status.phase)
+    };
     if matches!(holder, None | Some(HqHolderVm::Failed)) {
         return false;
     }
     let view = hq.domains().borrow().clone();
     match view.state {
-        DomainsState::NotConnected | DomainsState::Removed => return true,
-        DomainsState::Reading | DomainsState::Offline if view.domains.is_empty() => return false,
+        // The status is said a moment before the domains: a device that is paired has some
+        // server to ask.
+        DomainsState::NotConnected => return phase != HqPhase::Paired,
+        DomainsState::Removed => return true,
+        // The server never said which domains there are.
+        DomainsState::Reading | DomainsState::Offline
+            if view.domains.is_empty() && view.read_at_ms.is_none() =>
+        {
+            return false
+        }
         DomainsState::Reading | DomainsState::Offline | DomainsState::Current => {}
     }
     let has_none = |domain: &str| {

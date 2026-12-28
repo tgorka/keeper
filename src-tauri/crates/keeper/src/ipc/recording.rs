@@ -1579,7 +1579,19 @@ pub(crate) async fn bound_for(
     let resolve = || {
         let (data_dir, platform) = (data_dir.clone(), Arc::clone(platform));
         off_async_runtime(move || {
-            effective_recording_destination(&data_dir, &|| destination_profile_table(&platform))
+            let table = || destination_profile_table(&platform);
+            #[cfg(desktop)]
+            let are_all = crate::files_drives::are_listed();
+            let destination = effective_recording_destination(&data_dir, &table);
+            // Another drive is open, and the chosen one may be on its way.
+            #[cfg(desktop)]
+            if destination.missed == Some(MissedDestination::NotHere) && !are_all {
+                return RecordingDestination {
+                    missed: Some(MissedDestination::NotListed),
+                    ..destination
+                };
+            }
+            destination
         })
     };
     let until = tokio::time::Instant::now() + DRIVES_WITHIN;

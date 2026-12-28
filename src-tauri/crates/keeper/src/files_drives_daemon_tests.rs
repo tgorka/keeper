@@ -542,7 +542,14 @@ async fn a_recording_begun_before_the_drives_are_listed_goes_into_the_drive() {
     assert_eq!(unseen_roots(&platform), [recordings]);
     assert!(unseen_roots(&platform).is_empty());
 
-    // One that is chosen and takes none: nobody waits, and it is said beside what else is.
+    // One that is chosen and takes none, where keeperd said that these are all: nobody
+    // waits, and it is said beside what else is.
+    super::daemon::follow_held();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !super::are_listed() {
+        assert!(std::time::Instant::now() < deadline, "keeperd says so");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     keeper_core::registry::set_recording_destination_profile(own.path(), "files-gone")
         .expect("chosen");
     let mut asked = SessionStart::nothing_asked();

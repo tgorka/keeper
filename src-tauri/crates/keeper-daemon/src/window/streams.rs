@@ -24,6 +24,7 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_accounts::view::DomainsState;
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{
     WindowEnd, WindowError, WindowItem, WindowItems, WindowSubscribe, WindowSubscribed,
@@ -70,8 +71,9 @@ pub const STREAMS: &[&str] = &[
 /// listing a drive).
 pub const HELD_EVERY: Duration = Duration::from_secs(10);
 
-/// How often the `files_held_all` stream looks again while some drives may not be open yet:
-/// nothing says that a domain is linked now.
+/// How often the `files_held_all` stream looks again once the server has answered and some
+/// drives may not be open yet: nothing says that a domain is linked now. Before that answer
+/// there is nothing to look for, and it is said.
 pub const ALL_HELD_EVERY: Duration = Duration::from_secs(1);
 
 /// The reason a queue stream ends with when the window fell behind.
@@ -585,7 +587,12 @@ pub fn subscribe(
                                 }
                                 last = Some(current);
                             }
-                            let again = if current { HELD_EVERY } else { ALL_HELD_EVERY };
+                            let links = domains.borrow().state == DomainsState::Current;
+                            let again = if links && !current {
+                                ALL_HELD_EVERY
+                            } else {
+                                HELD_EVERY
+                            };
                             tokio::select! {
                                 changed = domains.changed() => if changed.is_err() { return },
                                 changed = status.changed() => if changed.is_err() { return },
