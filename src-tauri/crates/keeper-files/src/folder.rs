@@ -246,8 +246,17 @@ pub(crate) fn write_marker(folder: &Path, name: &str, generation: &str) -> io::R
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&staged);
+        return written;
     }
-    written
+    // Its name as well, before the store goes by it: that one may be on another disk, and a stop
+    // of the system that took the name from this one would leave the folder unproven for good.
+    for dir in [dir.as_path(), folder] {
+        if let Err(error) = crate::local::sync_dir(dir) {
+            // Not every volume can: the folder is bound all the same.
+            tracing::debug!(%error, "files: a folder's marker was not flushed with its name");
+        }
+    }
+    Ok(())
 }
 
 fn parse_marker(bytes: &[u8]) -> Option<String> {
