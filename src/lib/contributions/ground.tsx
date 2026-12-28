@@ -246,11 +246,11 @@ function Standing({
   const id = over?.id ?? null;
   const roomIdRef = useRef<Over | null>(id);
   roomIdRef.current = id;
-  // Mirror `<Ground>`'s live mount state so Linux `Alt+1..5` yield to River flags only
-  // while `river-view.tsx` is actually mounted to handle them (never in Keeperbook).
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
+  // Mirror `<Ground>`'s live mount state so Linux `Alt+1..5` yield to River flags only
+  // while `river-view.tsx` is actually mounted to handle them (never in Keeperbook).
   useLayoutEffect(() => {
     if (!map) return;
     riverGroundStore.getState().setMounted(true);

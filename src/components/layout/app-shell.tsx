@@ -310,7 +310,7 @@ export function AppShell() {
       : null;
   // The side menu is hidden where `Places` holds all of it, unless this device's person wants it; never where nothing else leads out.
   // The companion's own view stands over the River too, and has `Places` in its bar.
-  const menuShows = useSideMenuShows(inGround || (companionHere && riverHere));
+  const menuShows = useSideMenuShows(inGround || (companionHere && riverHere), !phoneLayout);
   useSideMenuShortcut(!phoneLayout);
   const menuSaid = useSideMenu((s) => s.said);
   // Whether ANY panel is holding something (Story 59.13).

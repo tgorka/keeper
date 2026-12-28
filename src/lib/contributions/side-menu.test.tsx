@@ -500,6 +500,24 @@ describe("without the menu, by the keyboard alone", () => {
   });
 });
 
+describe("a phone and a tablet", () => {
+  it("have their drawer, and hear and say nothing of this", async () => {
+    // What a phone's build can do: none of a computer's own.
+    drawShell({ view: "inbox", can: { trayIcon: false, notes: false }, says: true });
+    act(() => drawnStore.setState({ drawn: true }));
+    menuChord();
+    await settle();
+    expect(document.querySelector("[data-level]")).not.toBeNull();
+    expect(menu.drawn).toBe(0);
+    expect(sideMenuStore.getState()).toMatchObject({
+      shown: false,
+      told: false,
+      stands: false,
+      forced: false,
+    });
+  });
+});
+
 describe("the room it leaves", () => {
   const band = () => [...document.querySelectorAll("[data-tauri-drag-region]")];
 

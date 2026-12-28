@@ -10,8 +10,11 @@ import { riverGroundStore, useRiverState } from "@/lib/room/river-state";
 import { tellOfHiddenMenu, toggleSideMenu } from "@/lib/side-menu";
 import { MAP_COMES_MS, sideMenuShows, sideMenuStore, useSideMenu } from "@/lib/stores/side-menu";
 
-/** `inGround`: what the person is in stands over the map (`ground.tsx`), whose bars have `Places`. */
-export function useSideMenuShows(inGround: boolean): boolean {
+/**
+ * `inGround`: what the person is in stands over the map (`ground.tsx`), whose bars have `Places`. `here`: this window has room for a menu
+ * at all; the phone's stack has a drawer in its place, and nothing of this is said there.
+ */
+export function useSideMenuShows(inGround: boolean, here: boolean): boolean {
   const setting = useSideMenu((s) => s.shown);
   const state = useRiverState();
   // The map leads somewhere once its bar stands, and a view that is drawn without its room has no bar at all.
@@ -19,7 +22,7 @@ export function useSideMenuShows(inGround: boolean): boolean {
   const roomless = useStore(riverGroundStore, (s) => s.roomless);
   const over = inGround && !roomless;
   const river = state === "there" && over && !bar ? "not-yet" : state;
-  const waits = river === "not-yet";
+  const waits = here && river === "not-yet";
   const [notYetMs, setNotYetMs] = useState(0);
   useEffect(() => {
     if (!waits) return;
@@ -30,13 +33,13 @@ export function useSideMenuShows(inGround: boolean): boolean {
     };
   }, [waits]);
   const asked = { river, inGround: over, notYetMs };
-  const stands = sideMenuShows({ ...asked, setting });
-  const forced = sideMenuShows({ ...asked, setting: false });
+  const stands = here && sideMenuShows({ ...asked, setting });
+  const forced = here && sideMenuShows({ ...asked, setting: false });
   useLayoutEffect(() => {
     sideMenuStore.setState({ stands, forced });
     return () => sideMenuStore.setState({ stands: false, forced: false });
   }, [stands, forced]);
-  useFirstTime(river === "there" && !stands);
+  useFirstTime(here && river === "there" && !stands);
   return stands;
 }
 
