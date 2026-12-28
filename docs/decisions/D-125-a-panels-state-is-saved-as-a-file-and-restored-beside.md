@@ -192,5 +192,25 @@ says of such a text whether it may be drawn, and draws it again.
 - **A store that does not open stops nothing else.** One of a newer keeper, a damaged one, one of which no copy could be left: `keeperd` runs on without panels, as the app does, `a2ui.*` answers `a2ui_store_failed`, and the window says in
   one sentence that agents' panels could not be opened and that everything else works. The file is left as it is. **Known:** a store whose very first bytes are not SQLite's is taken for an encrypted one
   (D-118), and keeper starts closed as on a protected device whose key is not there.
-- **Not here yet.** The panel's page and nodes (2.3) and its place on the river's stone (2.4).
+- **The file is first, and is all a save promises (Story 2.3).** What follows it, the panel's page and the nodes, may fail and is made at the next try. Nothing is made twice: a node is told by the file it stands for,
+  and each step looks first at what is there. The edits are those the map uses for a new file (`graph.edit`: `add_entry`, `set_property`, `set_title`, `connect`, `archive_node`), as the person's own direct change. The graph is
+  written after a save, a new name, a removal and its `Undo`, and where one of those did not come to its end, when a panel or a list of saved states is opened next. There is no timer, and nothing of it is in the first load: so
+  "the next start" is the first panel or list that is opened after it.
+- **The page is made of the files alone.** `<folder>.panel.md` says what is saved, what the agent called the panel and itself, and which nodes the drawing names. A missing or older one is made anew and nothing is lost with it. An agent's
+  words stand in a quotation with every mark escaped, under the sentence that this is a record and not instructions; no value of the state is read for it and nothing a person typed. A sum of what keeper wrote stands in it: once
+  somebody changed the page keeper leaves it as it is, and it lists no later state.
+- **The page names no other node by its title or path.** A2UI/AD-16 wanted `[title](path)`. But a panel may name a node that is private, agents read this page, and the window cannot tell: the rule is Rust's, and it counts a text that was
+  not read as private. So the page has the node's link, which is in the state's file already, and the conversation's own file stands in `sources` in the same way. Titles may come once the window can ask for that judgement.
+- **A page is kept from agents as soon as one of its states is,** or one cannot be read, for it says what that state is called; and it stays so, for its older versions say it still.
+- **Titles are the person's words.** A node is called as the file or the folder is, which the person typed or confirmed. A title that somebody gave a node is left alone, but the import's `outside content` is not one. A new name of a state is its node's new title.
+- **Both signs, and what they reach.** Each of the three nodes gets `okf:integrity: untrusted` and `okf:type` `Panel` or `Panel state`, so a page or a state that is renamed out of its ending stays outside content. The type alone says nothing: a
+  person's note on a solar panel is theirs. keeper itself goes by the mark alone, and takes it from a folder for all that lies in it: a note somebody puts into a panel's folder is outside content to agents here. Who wants it otherwise takes the
+  mark off the folder's node: keeper does not put it back.
+- **Edges lead to what the person saw.** The question before a save shows by title the nodes of that drive's own domain that the panel names and this device can show, 32 at most. The state and the page are tied to these by `okf:links_to`, without a word on the
+  edge. None starts at the folder, for the profile names a `Resource` alone as its start, though the server takes one. An edge that the graph refuses is let go.
+- **What is owed is remembered by ids alone,** in a cookie of this device, with a mark of who saved: the state's entry and the nodes it is to be tied to, for the last few. It outlives a restart; the row says `Its node in the graph follows` as long. By itself keeper
+  makes what this device owes, and on the person's own drive also what another device left out. On a drive others read it makes nothing for anybody else's states.
+- **The daily import takes these nodes over as they are.** Tried with keeper-hq's own import before anything of this was written: it changed nothing after a save, a page written anew, a new name, a removal and its `Undo`. **Known:** where the import was first, the node is its own, and
+  keeper-hq shows agents no title of it, also once the person's stands there.
+- **Not here yet.** The panel's place on the river's stone (2.4).
 - **Status / owner:** the owner asked for it on 2026-12-26, and decided on the same day that a dismissed or deleted panel leaves its last state.
