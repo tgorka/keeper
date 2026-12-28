@@ -6,6 +6,7 @@
 import type { CoreClient } from "@/lib/core";
 import { isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
+import { toBase64 } from "@/lib/ipc/binary-body";
 import { filesReadonlyBytes, filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
 
 export interface DomainTarget {
@@ -175,14 +176,6 @@ export type PutPlace =
 /** The most bytes `files.put` takes inline (3 MiB less 64 KiB), and the most a page is read back of. */
 export const PUT_MAX_BYTES = 3 * 1024 * 1024 - 64 * 1024;
 export const PAGE_MAX_BYTES = 2 * 1024 * 1024;
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let at = 0; at < bytes.length; at += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-  }
-  return btoa(binary);
-}
 
 function putResult(answer: unknown): PutResult {
   const bag = isBag(answer) ? answer : {};

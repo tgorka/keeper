@@ -1006,6 +1006,142 @@ async fn a_logind_that_restarts_locks_nobody_out() {
     assert!(since.elapsed() >= Duration::from_secs(3));
 }
 
+/// The bus goes and does not come back: no logout could be heard, so the key goes too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bus_that_dies_takes_the_key_with_it() {
+    let mut machine = Machine::new().await;
+    machine.unlock().await.unwrap();
+    machine.becomes(is_open).await;
+    let since = Instant::now();
+    machine.bus.0.kill().unwrap();
+    assert_eq!(machine.ended().await, Ended::Renew);
+    // Not at the first silence, which an update of the bus is as well.
+    assert!(since.elapsed() >= Duration::from_secs(3));
+}
+
+/// A program of the person's that speaks to the bus byte by byte.
+struct Raw(std::os::unix::net::UnixStream);
+
+impl Raw {
+    fn on(bus: &Bus) -> Self {
+        use std::io::{Read as _, Write as _};
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixStream};
+        let part = |name: &str| {
+            let parts = bus.1.split([':', ',']);
+            parts
+                .filter_map(|part| part.strip_prefix(name))
+                .next()
+                .map(str::to_owned)
+        };
+        let at = match part("path=") {
+            Some(path) => SocketAddr::from_pathname(path),
+            None => SocketAddr::from_abstract_name(part("abstract=").expect("a local bus")),
+        };
+        let mut stream = UnixStream::connect_addr(&at.unwrap()).unwrap();
+        let uid = rustix::process::geteuid().as_raw().to_string();
+        let hex: String = uid.bytes().map(|digit| format!("{digit:02x}")).collect();
+        write!(stream, "\0AUTH EXTERNAL {hex}\r\n").unwrap();
+        let mut said = String::new();
+        std::io::BufReader::with_capacity(1, &stream)
+            .read_line(&mut said)
+            .unwrap();
+        assert!(said.starts_with("OK "), "{said}");
+        stream.write_all(b"BEGIN\r\n").unwrap();
+        let mut raw = Self(stream);
+        let hello = zbus::Message::method_call("/org/freedesktop/DBus", "Hello")
+            .and_then(|hello| hello.destination("org.freedesktop.DBus"))
+            .and_then(|hello| hello.interface("org.freedesktop.DBus"))
+            .and_then(|hello| hello.build(&()));
+        raw.send(&hello.unwrap(), 0);
+        // Its name is on the bus once the answer says it.
+        let mut said = Vec::new();
+        while !said.windows(3).any(|part| part == b":1.") {
+            let mut part = [0; 512];
+            let read = raw.0.read(&mut part).unwrap();
+            assert!(read > 0, "the bus hung up");
+            said.extend_from_slice(&part[..read]);
+        }
+        raw
+    }
+
+    /// `message`, with `flags` beside its own.
+    fn send(&mut self, message: &zbus::Message, flags: u8) {
+        use std::io::Write as _;
+        let mut bytes = message.data().to_vec();
+        // The third byte of a header, after the byte order and the type.
+        bytes[2] |= flags;
+        self.0.write_all(&bytes).unwrap();
+    }
+}
+
+/// Who is on the bus, by the names it gave them.
+async fn on_it(asks: &fdo::DBusProxy<'_>) -> Vec<String> {
+    let names = asks.list_names().await.unwrap();
+    let names = names.iter().map(|name| name.as_str().to_owned());
+    names.filter(|name| name.starts_with(':')).collect()
+}
+
+/// RUSTSEC-2026-0724: zbus 5 reads no further on a connection once a message with a flag it does not
+/// know came on it, and a local program may send one. The holder connects again by itself: the key stays
+/// where it is, a keeperd still gets its line, and logind's word of a logout is heard on the new
+/// connection, with the next poll 60 seconds away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_silences_a_connection_hides_no_logout() {
+    let slow_poll = Pace {
+        look: Duration::from_secs(60),
+        ..Machine::default_pace()
+    };
+    let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
+    machine.unlock().await.unwrap();
+    let open = machine.becomes(is_open).await;
+    // Let session_ends install its AddMatch rules.
+    sleep(Duration::from_millis(200)).await;
+    let mut raw = Raw::on(&machine.bus);
+    let own = zbus::connection::Builder::address(machine.bus.1.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let asks = fdo::DBusProxy::new(&own).await.unwrap();
+    let spared = [&own, machine.services.as_ref().unwrap()]
+        .map(|one| one.unique_name().unwrap().as_str().to_owned());
+    let before = on_it(&asks).await;
+    for name in before.iter().filter(|name| !spared.contains(name)) {
+        let signal = zbus::Message::signal("/a", "a.b", "C")
+            .and_then(|signal| signal.destination(name.as_str()))
+            .and_then(|signal| signal.build(&()));
+        raw.send(&signal.unwrap(), 0x80);
+    }
+    let again = async {
+        while on_it(&asks).await.iter().all(|name| before.contains(name)) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(SOON, again)
+        .await
+        .expect("a cut connection is made again; or zbus reads on now, and the waiver can go");
+    assert_eq!(*machine.reported.borrow(), open);
+    // The other bus was cut as well.
+    let line = machine.line().await.unwrap();
+    database(&line).await.unwrap();
+    drop(line);
+
+    sleep(Duration::from_millis(500)).await;
+    machine.said.lock().unwrap().sessions.clear();
+    let services = machine.services.as_ref().unwrap();
+    let logind = services
+        .object_server()
+        .interface::<_, Logind>("/org/freedesktop/login1")
+        .await
+        .unwrap();
+    let session = ObjectPath::try_from("/session/1").unwrap();
+    Logind::session_removed(logind.signal_emitter(), "1", session)
+        .await
+        .unwrap();
+    assert_eq!(machine.ended().await, Ended::Renew);
+}
+
 /// Where nobody sits, no key is taken: there would be no logout to end it.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_session_no_key_is_taken() {

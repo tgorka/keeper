@@ -15,6 +15,7 @@ vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
 import {
   COMPANION_PLACE_ID,
+  requestedNodeStore,
   requestedPlaceStore,
   resetRequestedPlaceForTest,
 } from "@/lib/places/requested-place";
@@ -229,6 +230,23 @@ describe("openKeeperLink", () => {
       entryId: "E1",
       open: true,
     });
+  });
+
+  it("opens a path whose entry has a node over its stone, also where Files is hidden (E03-REQ-01)", async () => {
+    resetRequestedPlaceForTest();
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] }));
+    ipc.list.mockResolvedValue({
+      path: "reports",
+      entries: [
+        { id: "E1", path: "reports/Q4 report.md", node: { id: "n-4", lifecycle: "active" } },
+      ],
+    });
+    expect(await openKeeperLink(LINK)).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedNodeStore.getState().link).toBe("keeper://d/tgdrive/node/n-4");
+    expect(filesTargetStore.getState().target).toBeNull();
+    resetRequestedPlaceForTest();
   });
 
   it("lists the drive's top for a path with no folder", async () => {
