@@ -133,6 +133,10 @@ export interface GroundProps {
   under?: UnderFullScreen;
 }
 
+/** Whatever stands on the map itself and waits for an answer. Those that stand beside the page's root lie over a view too. */
+const DIALOG_ON_MAP =
+  '[data-covered] :is([role="dialog"], [role="alertdialog"], [aria-modal="true"])';
+
 /** What the map is told of the companion's view. Its rock, while the list of places stands over it, is one of a single column. */
 const WHOLE = { id: COMPANION_VIEW, title: "Companion" };
 const WHOLE_ASKS: RoomAsked = { width: 640 };
@@ -464,17 +468,29 @@ function Standing({
     [leave, open, makeWay],
   );
   const isCovered = useRef(false);
-  /** Opens something of the map's from a view: in full screen the map has to be in reach before anything in it can have the focus. */
+  /**
+   * Opens something of the map's from a view: in full screen the map has to be in reach before anything in it can have the focus. A
+   * question or a dialog that was left standing there asks first: it is led to, and nothing is opened over it or under it.
+   */
   const overView = useCallback(
     (open: (() => void) | undefined) => {
       if (open === undefined) return;
       if (!isCovered.current) return open();
+      const dialog = ground.current?.querySelector<HTMLElement>(DIALOG_ON_MAP) ?? null;
+      if (dialog !== null) {
+        leave(() => {
+          // The dialog and none of its buttons: the first may be the one that deletes.
+          if (!dialog.hasAttribute("tabindex")) dialog.tabIndex = -1;
+          dialog.focus({ preventScroll: true });
+        });
+        return;
+      }
       flushSync(() => makeWay(true));
       open();
       // By then what was opened holds the way itself.
       requestAnimationFrame(() => makeWay(false));
     },
-    [makeWay],
+    [makeWay, leave],
   );
   const rooms = useMemo<RoomGround>(
     () => ({
@@ -654,12 +670,11 @@ function Whole({
     const mine: RoomHandle = {
       box: () => box.current,
       ask: () => null,
-      // The step before it on the map is where the map stands: Back leads there, and no further.
-      within: () => {
-        now.current.onLeave();
-        return true;
+      // It has no step inside. While something of the map's stands over it, that one's Back is the map's own.
+      within: () => false,
+      back: () => {
+        if (!now.current.makesWay) now.current.onLeave();
       },
-      back: () => now.current.onLeave(),
       // Once what stood over it has gone.
       focus: () =>
         void requestAnimationFrame(() => {

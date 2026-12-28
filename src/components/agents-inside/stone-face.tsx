@@ -544,6 +544,16 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   // Its own flag it has none: Companion's brings it back, where that stands.
   const flag = useSyncExternalStore(keptPlaces.doc.subscribe, companionFlag);
 
+  // Whoever goes on to the whole window goes to the conversation: it is what stands here when they are back, and no question about
+  // another one's pull request.
+  useEffect(() => {
+    if (!inWhole) return;
+    setListing(false);
+    restoreRef.current = null;
+    confirmRef.current = null;
+    setConfirming(null);
+  }, [inWhole]);
+
   // Nothing leads anywhere any more: there is no list of it.
   if (listing && links.length === 0) setListing(false);
   const toConversation = useCallback(() => {

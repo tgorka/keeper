@@ -1942,6 +1942,11 @@ export default function RiverView({
     .join("\n");
   const stoneCame = SEARCH_ANSWER.get() !== null;
   const search = useSearch(atlas, shown.hidden, river.tick, readFrom, stoneCame);
+  // A view that comes while the search is unfolded, as by a press on a notice, would come to stand hidden under it.
+  const { fold } = search;
+  useEffect(() => {
+    if (roomView !== undefined) fold();
+  }, [roomView, fold]);
   const answerStone = usePressed(SEARCH_ANSWER, search.waiting, {
     refuse: (sentence) => {
       setRefusal(sentence);

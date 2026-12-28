@@ -13,8 +13,8 @@ export const BarEnd = createContext<ReactNode>(null);
 
 /** The room's side of it, the same one for as long as the map stands. */
 export interface RoomDoor {
-  /** Out of the room once its view may be left, and then `go`; `stays` when it did not go. */
-  leave(go: () => void, stays?: () => void): void;
+  /** Out of the room once its view may be left, and then `go`, else the focus back on what opened it; `stays` when it did not go. */
+  leave(go?: () => void, stays?: () => void): void;
   /** Into another room `view` once the current view may be left; `stays` when it did not go. */
   open?(view: string, stays?: () => void): void;
   /** One step back inside the current view (`room.within`); `false` when there is none. */

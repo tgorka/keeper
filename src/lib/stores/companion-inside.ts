@@ -912,6 +912,9 @@ export function followCompanionInside(): () => void {
       setState({ cameFrom: before.view, fromStone, stood: "here" });
     }
     if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
+    // The stone lies mounted under every view, so it is not come to stand anew when it is in sight again.
+    if (view === RIVER_VIEW && before.view !== view && getState().onStone)
+      setState({ stood: "stone" });
     if (view !== before.view) hideIfNotStanding();
   });
   const offCompanion = companionStore.subscribe(({ on, status }) => {

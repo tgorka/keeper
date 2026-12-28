@@ -7,7 +7,7 @@ import { useStore } from "zustand";
 import { readChord, underDialog } from "@/lib/chord";
 import { drawnStore } from "@/lib/places/published";
 import { riverGroundStore, useRiverState } from "@/lib/room/river-state";
-import { tellOfHiddenMenu, toggleSideMenu } from "@/lib/side-menu";
+import { hiddenMenuIsBack, tellOfHiddenMenu, toggleSideMenu } from "@/lib/side-menu";
 import { MAP_COMES_MS, sideMenuShows, sideMenuStore, useSideMenu } from "@/lib/stores/side-menu";
 
 /**
@@ -35,6 +35,9 @@ export function useSideMenuShows(inGround: boolean, here: boolean): boolean {
   const asked = { river, inGround: over, notYetMs };
   const stands = here && sideMenuShows({ ...asked, setting });
   const forced = here && sideMenuShows({ ...asked, setting: false });
+  useEffect(() => {
+    if (stands) hiddenMenuIsBack();
+  }, [stands]);
   useLayoutEffect(() => {
     sideMenuStore.setState({ stands, forced });
     return () => sideMenuStore.setState({ stands: false, forced: false });

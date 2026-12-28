@@ -15,13 +15,19 @@ const SHOWN = "The side menu is shown.";
 /** How long the notice of the first time stands: two sentences and a decision. */
 export const FIRST_TIME_MS = 15_000;
 
+/** Apart from what the chord says: the one takes no place of the other. */
+const FIRST_TIME = "side-menu-hidden";
+
+/** The menu stands, by whatever way: the notice says something that is no longer so. */
+export const hiddenMenuIsBack = (): void => void toast.dismiss(FIRST_TIME);
+
 /** Once for each device, on the first start without the menu. It goes by itself, and asks nothing. */
 export function tellOfHiddenMenu(): void {
   toldOfSideMenu();
   toast(
     `The side menu is hidden. Places has every view, and ${sideMenuKeys()} brings the menu back.`,
     {
-      id: "side-menu",
+      id: FIRST_TIME,
       duration: FIRST_TIME_MS,
       action: { label: "Show it", onClick: () => showSideMenu(true, SHOWN) },
     },

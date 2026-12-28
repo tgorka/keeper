@@ -150,7 +150,7 @@ describe("a start", () => {
 });
 
 describe("the first time", () => {
-  const notice = () => toast.getToasts().find(({ id }) => id === "side-menu");
+  const notice = () => toast.getToasts().find(({ id }) => id === "side-menu-hidden");
   const told = () => screen.queryByText(/^The side menu is hidden\. Places has every view/);
   /** The map says that it has drawn through the port of its places. */
   const start = () => drawShell({ beside: <AppToaster />, says: true });
@@ -183,6 +183,19 @@ describe("the first time", () => {
     expect(readSidebarFold(document.cookie)).toEqual(fold);
     readSideMenuForTest();
     expect(sideMenuStore.getState()).toMatchObject({ shown: true, told: true });
+  });
+
+  it.each([
+    ["the chord", () => menuChord()],
+    ["the setting", () => showSideMenu(true)],
+    ["the rule, for the map failed", () => riverFailureStore.getState().setFailed(true)],
+  ])("goes at once as the menu is shown by %s", async (_, show) => {
+    start();
+    await mapStands();
+    expect(await screen.findByText(/^The side menu is hidden/)).toBeInTheDocument();
+    act(() => void show());
+    expect(sideMenu()).toBeInTheDocument();
+    await waitFor(() => expect(told()).toBeNull());
   });
 
   it("is not said where the menu stands, nor to whoever has moved it", async () => {

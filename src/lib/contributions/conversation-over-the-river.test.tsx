@@ -35,7 +35,7 @@ import { sideMenuStore } from "@/lib/stores/side-menu";
 import { homeVm } from "@/test/home-vm";
 import { list, onAWideMap, ownBack, press, standsOn } from "@/test/places-list-rig";
 import { roomBox } from "@/test/river-in-the-shell-rig";
-import { NOTES, settle } from "@/test/river-map-rig";
+import { back, crumbs, enter, NOTES, settle } from "@/test/river-map-rig";
 import {
   drawShell,
   mapStands,
@@ -106,9 +106,16 @@ const PLACE: PlaceVm = {
   ties: [],
 };
 
-/** keeper with T3 Code's client loaded once, as `where` has it. */
-async function converse(where: "here" | "stone" = "here", asked: ShellAsked = {}) {
-  const threads = manyThreads(Date.now());
+const threads = manyThreads(Date.now());
+/** The first conversation, in the whole window or on the stone. */
+async function openHere(where: "here" | "stone" = "here") {
+  const { id, machine } = threads[0];
+  await act(async () => {
+    await openCompanion({ threadId: id, environmentId: machine.environmentId }, { where });
+  });
+  await waitFor(() => expect(shown()).toBe(true));
+}
+function drawConversing(asked: ShellAsked = {}) {
   const companion = companionFake("on", Date.now(), threads);
   drawShell({
     can: { companionInside: true },
@@ -118,13 +125,12 @@ async function converse(where: "here" | "stone" = "here", asked: ShellAsked = {}
     },
     ...asked,
   });
+}
+/** keeper with T3 Code's client loaded once, as `where` has it. */
+async function converse(where: "here" | "stone" = "here", asked: ShellAsked = {}) {
+  drawConversing(asked);
   if (asked.hides === undefined) await mapStands();
-  const { id, machine } = threads[0];
-  await act(async () => {
-    await openCompanion({ threadId: id, environmentId: machine.environmentId }, { where });
-  });
-  await waitFor(() => expect(shown()).toBe(true));
-  return threads;
+  await openHere(where);
 }
 
 const shown = () => inside.place()?.shown;
@@ -294,7 +300,7 @@ describe("the conversation on its stone and in the whole window", () => {
   });
 
   it("is seen when it opens while the River's search is unfolded, as by a press on a notice", async () => {
-    const threads = await converse();
+    await converse();
     act(() => shrinkCompanion());
     await waitFor(() => expect(view()).toBe(RIVER_VIEW));
     const field = document.querySelector<HTMLElement>(".journey-search input") as HTMLElement;
@@ -417,11 +423,58 @@ describe("the keys of the conversation without the rail", () => {
     expect(companionInsideStore.getState().folded).toBe(folded);
   });
 
+  it("leads back by the arrow beside the search to where that says, over the conversation too", async () => {
+    drawConversing();
+    await mapStands();
+    await enter("Notes");
+    await openHere();
+    press("k", { altKey: true });
+    await waitFor(() => expect(whole()).toHaveAttribute("inert"));
+    expect(back()).toHaveAccessibleName(/^Back to All drives/);
+    fireEvent.click(back());
+    await mapStands();
+    expect(view()).toBe(RIVER_VIEW);
+    expect(crumbs()).toEqual(["All drives"]);
+
+    // With nothing behind it is the river, and it is that.
+    cleanup();
+    await converse();
+    press("k", { altKey: true });
+    await waitFor(() => expect(whole()).toHaveAttribute("inert"));
+    expect(back()).toHaveAccessibleName(/^Back to river/i);
+    fireEvent.click(back());
+    await waitFor(() => expect(view()).toBe(RIVER_VIEW));
+  });
+
   it("leads to a flag by its key, as from any view in full screen", async () => {
     await converse();
     press("1", { altKey: true });
     await waitFor(() => expect(view()).toBe(RIVER_VIEW));
     await waitFor(() => expect(standsOn()).toBe("recordings"));
+  });
+});
+
+describe("a dialog that was left standing on the map", () => {
+  it.each([
+    ["Places", async () => void fireEvent.click(await places())],
+    ["the search", async () => void press("k", { altKey: true })],
+  ])("is led to by %s, and nothing opens over it or under it", async (_, ask) => {
+    drawConversing();
+    await mapStands();
+    fireEvent.click(screen.getByRole("button", { name: "New folder in All drives" }));
+    const dialog = await screen.findByRole("dialog");
+    // As a press on a notice does.
+    await openHere();
+    expect(dialog.closest("[data-covered]")).not.toBeNull();
+    bar().getByRole("button", { name: "Conversations" }).focus();
+    await ask();
+    await waitFor(() => expect(view()).toBe(RIVER_VIEW));
+    await settle();
+    expect(list()).toBeNull();
+    expect(document.querySelector(".journey-topline")).not.toHaveAttribute("data-search");
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(shown()).toBe(false);
   });
 });
 
