@@ -1,13 +1,15 @@
 /**
  * keeper's bar at an agent's panel, with saved states, over invented data and no Rust (D-125): `bun run dev`,
  * then `/dev/a2ui-saved-study.html`. The panel strip, the slot, the bar and everything it opens are the app's
- * own; the store is `createMemoryA2uiTransport` and the drives are `createMemoryDrive`.
+ * own; the store is `createMemoryA2uiTransport`, the drives are `createMemoryDrive` and the graph is `createMemoryGraph`.
  *
  * - `place=slot` stands the panel in the journey's finder slot; `width` is the strip's in pixels.
  * - `drive=none|old|offline|unknown` is what no drive can be saved to for; `drive=group` holds a group's alone.
  * - `states=0` begins with nothing saved; `light` shows the day's theme.
  * - `states=20` is a long list, on the own drive and on a group's; `big=2` gives each file that many MiB, to measure with,
  *   and `long` long names.
+ *
+ * - `nodes` draws a panel that names nodes of the drive's graph; `graph=refuse` is a graph that takes nothing.
  *
  * What a panel of another keeper or a damaged one looks like is among the kept states, and in the list of every
  * panel two that could not be kept.
@@ -16,6 +18,7 @@ import "@/index.css";
 import "@/components/graph-journey/river.css";
 import { ThemeProvider } from "next-themes";
 import { createRoot } from "react-dom/client";
+import { KEEPER_GRAPH_CATALOG_ID } from "@/components/a2ui/graph-catalog-api";
 import { AgentSlot } from "@/components/graph-journey/agent-slot";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { Toaster } from "@/components/ui/sonner";
@@ -26,6 +29,7 @@ import {
   MEMORY_SERVER,
   type MemoryDomain,
 } from "@/lib/stores/a2ui/memory-drive";
+import { createMemoryGraph } from "@/lib/stores/a2ui/memory-graph";
 import { rememberPlace } from "@/lib/stores/a2ui/saved-places";
 import { resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
@@ -55,7 +59,10 @@ const DRIVES: Record<string, readonly MemoryDomain[]> = {
 const drive = createMemoryDrive(DRIVES[how] ?? [HARBOR, MARSH]);
 if (how === "none") drive.setState("notConnected");
 if (how === "offline") drive.setState("offline");
-installCoreClient(drive.client);
+const domainOfGraph = how === "group" ? MARSH.name : HARBOR.name;
+const graph = createMemoryGraph(drive, domainOfGraph);
+if (params.get("graph") === "refuse") graph.setMood("refuse");
+installCoreClient(graph.client);
 
 // The shell's reads beside the Core API: the drive's own, and the mock shell's for everything else.
 type Invoke = (
@@ -71,16 +78,35 @@ internals.invoke = async (command, args = {}, options) => {
   if (command === "files_readonly_roots") return drive.shell.filesReadonlyRoots();
   if (command === "files_readonly_get") return drive.shell.filesReadonlyGet(domain, entry);
   if (command === "files_readonly_text") return drive.shell.filesReadonlyText(domain, entry);
+  if (command === "wire_settings_get") {
+    const domains = [{ server: MEMORY_SERVER, domain: domainOfGraph, listed: true }];
+    return { ...((await shell(command, args, options)) as object), domains };
+  }
   return shell(command, args, options);
 };
 shellRegistryStore.setState({ registry: registry as ShellRegistryVm, failed: false });
 
 const store = createMemoryA2uiTransport();
 const at = (clock: string) => new Date(`2026-06-18T${clock}:00`).getTime();
+const NAMED = ["Reed beds", "Tide tables, June", "The north hide and who has its key this week"];
+const links = NAMED.map((title, n) => {
+  const { id } = graph.add({ id: `01JQ0KF000000000000000000${n + 1}`, title });
+  return `keeper://d/${domainOfGraph}/node/${id}`;
+});
+/** The fixture's drawing, with a list of nodes at its end where the page asks for one. */
+const COMPONENTS = params.has("nodes")
+  ? [
+      ...BIRDS_COMPONENTS.map((one) =>
+        one.id === "root" ? { ...one, children: [...(one.children as string[]), "named"] } : one,
+      ),
+      { id: "named", component: "NodeList", nodes: links },
+    ]
+  : BIRDS_COMPONENTS;
 const drawn = (state: Record<string, unknown>) =>
   store.agent.upsert(BIRDS_ID, {
     title: BIRDS_TITLE,
-    components: BIRDS_COMPONENTS,
+    components: COMPONENTS,
+    ...(params.has("nodes") && { catalogId: KEEPER_GRAPH_CATALOG_ID }),
     state,
     ...(slot && { slot }),
   });
@@ -199,4 +225,4 @@ void begin().then(() => {
   );
 });
 // For the page's own pictures: what an agent, the drive or a clock does meanwhile.
-Object.assign(window, { study: { store, drive, birds, draw: drawn } });
+Object.assign(window, { study: { store, drive, graph, birds, draw: drawn } });
