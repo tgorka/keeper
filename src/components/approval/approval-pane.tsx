@@ -482,6 +482,13 @@ function ApprovalRow({
     [onApprove, onDiscard, onEnterEdit],
   );
 
+  // Said here and not by the row that is drawn without its editor: an emptied draft takes its row along.
+  const { settle } = kept;
+  const saveEdit = useCallback(() => {
+    settle();
+    onSaveEdit(editValue);
+  }, [settle, editValue, onSaveEdit]);
+
   const onEditorKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (event.key === "Escape") {
@@ -496,10 +503,10 @@ function ApprovalRow({
         event.preventDefault();
         // Mark committed before saving so the unmount blur doesn't save again.
         committedRef.current = true;
-        onSaveEdit(editValue);
+        saveEdit();
       }
     },
-    [editValue, onCancelEdit, onSaveEdit],
+    [onCancelEdit, saveEdit],
   );
 
   // Blur commits the edit — unless an explicit Enter/Escape already committed it,
@@ -509,8 +516,8 @@ function ApprovalRow({
       committedRef.current = false;
       return;
     }
-    onSaveEdit(editValue);
-  }, [editValue, onSaveEdit]);
+    saveEdit();
+  }, [saveEdit]);
 
   return (
     <li

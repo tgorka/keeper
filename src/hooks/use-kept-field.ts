@@ -64,10 +64,14 @@ interface One {
   wasTyped: boolean;
 }
 
+/** Whether somebody would miss what stands here: blanks alone are nothing, but for a text that was emptied. */
+const isTyped = ({ text, base, over }: One): boolean =>
+  text !== null && text !== base && text !== over && (text.trim() !== "" || base !== "");
+
 /** The words that are typed here and not over, with the value that has them from now on and their version. */
 function hold(one: One): Held | null {
-  const { of, account, base, over, text } = one;
-  if (text === null || text === base || text === over) return null;
+  const { of, account, text } = one;
+  if (text === null || !isTyped(one)) return null;
   const words = one.held?.words ?? new HeldWords(TYPED, of, () => one.name);
   const owner = account === undefined ? words.nodeId : ofAccounts([account]);
   if (one.held?.text !== text || words.nodeId !== owner) {
@@ -99,7 +103,7 @@ export function useKeptField(typed: TypedText, putBack?: (text: string) => void)
   }
   const one = here.current;
   if (one.over !== text) one.over = null;
-  const isTyped = text !== null && text !== one.base && one.over === null;
+  const isWritten = isTyped(one);
 
   const isGivenUp = useContext(GivenUp);
   const taker = useRef(putBack);
@@ -115,14 +119,14 @@ export function useKeptField(typed: TypedText, putBack?: (text: string) => void)
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: said anew at each change, and for another account
   useEffect(() => {
-    if (isTyped) {
+    if (isWritten) {
       // Its words are of whoever works here now, whatever is known of them by then.
       void hold(one)?.words.turn;
       bind();
     } else if (one.wasTyped && one.held !== null) settleOne(one);
-    one.wasTyped = isTyped;
-  }, [one, isTyped, text, account, bind]);
-  useEffect(() => (isTyped ? hasWords() : undefined), [isTyped]);
+    one.wasTyped = isWritten;
+  }, [one, isWritten, text, account, bind]);
+  useEffect(() => (isWritten ? hasWords() : undefined), [isWritten]);
 
   const claimant = useRef({});
   useEffect(() => {

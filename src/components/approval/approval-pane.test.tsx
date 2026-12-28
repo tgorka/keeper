@@ -33,7 +33,7 @@ vi.mock("sonner", () => ({
 import { ApprovalPane } from "@/components/approval/approval-pane";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { rescueAllKeptDrafts } from "@/lib/kept-drafts";
-import { keptTextsStore, untold } from "@/lib/kept-texts";
+import { keptTextsStore, resetKeptTextsForTest, untold } from "@/lib/kept-texts";
 import { draftsStore } from "@/lib/stores/drafts";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import { draftsFake } from "../../../dev/messenger/drafts";
@@ -65,6 +65,8 @@ beforeEach(() => {
   saveDraft.mockResolvedValue(undefined);
   mirrorDraft.mockResolvedValue(undefined);
   draftsStore.getState().clear();
+  // What an earlier test left in its editor waits with the unsaved texts.
+  resetKeptTextsForTest();
   // No program left a draft.
   const { operations } = draftsFake([]);
   resetCoreClientForTest({

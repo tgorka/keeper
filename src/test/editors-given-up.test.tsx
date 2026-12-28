@@ -108,7 +108,12 @@ const approval: Form = {
     });
     return box("Edit draft for Crew");
   },
-  out: { Escape: escapes },
+  out: {
+    Escape: escapes,
+    // An emptied draft is discarded, and its row goes with the very same render.
+    "Enter over blanks": [(it) => type(it, "  "), (it) => fireEvent.keyDown(it, { key: "Enter" })],
+    "leaving it with blanks": [(it) => type(it, "  "), (it) => fireEvent.blur(it)],
+  },
 };
 const transcript = () => <TranscriptViewer path={TRANSCRIPT_FIXTURE.path} profileId="drive" />;
 const rules = (): ReactNode => (

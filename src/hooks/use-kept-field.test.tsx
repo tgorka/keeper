@@ -121,6 +121,17 @@ it("says at each change that there is something to hand over, and writes nothing
   stop();
 });
 
+it("is nothing to keep where it is blanks alone, but for a text that was emptied", () => {
+  const { rerender, unmount } = render(<Field text="a" />);
+  handOver();
+  rerender(<Field text="  " />);
+  expect(told()).toEqual([[ANA, [], 1]]);
+  unmount();
+  expect(offers()).toEqual([]);
+  render(<Field text="" base="was" />).unmount();
+  expect(offers()).toEqual([""]);
+});
+
 it("is not handed over again once it was settled, though it stands in the field still", () => {
   render(<Field text="sent" />);
   handOver();
