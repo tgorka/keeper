@@ -17,7 +17,6 @@
  * Renders only the Add account menu when there are no accounts.
  */
 import { CloudOff, Loader2, MoreVertical, Plus } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,6 +34,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Lamp } from "@/components/ui/lamp";
 import { IconHint, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useKept } from "@/hooks/use-kept";
 import {
   type AccountChoice,
   type AccountPress,
@@ -111,44 +111,6 @@ function AccountAvatar({ account }: { account: AccountVm }) {
       </AvatarFallback>
     </Avatar>
   );
-}
-
-/**
- * How something kept in Rust stands (`undefined` until that was read), and the way
- * to change it: it is shown at once, and taken back where it was not kept. The
- * newest press counts, so neither a slow read nor a slow write that failed can
- * clobber a newer selection (mirrors PrivacySection).
- */
-function useKept<T>(
-  subject: string,
-  read: () => Promise<T>,
-  write: (next: T) => Promise<void>,
-): [T | undefined, (next: T, before: T) => void] {
-  const [value, setValue] = useState<T | undefined>(undefined);
-  const writeId = useRef(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: read once for each subject; the acts are made anew by every render.
-  useEffect(() => {
-    let cancelled = false;
-    void read().then((v) => {
-      if (!cancelled && writeId.current === 0) {
-        setValue(v);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [subject]);
-  const change = (next: T, before: T) => {
-    writeId.current += 1;
-    const id = writeId.current;
-    setValue(next);
-    write(next).catch(() => {
-      if (id === writeId.current) {
-        setValue(before);
-      }
-    });
-  };
-  return [value, change];
 }
 
 /** One of several for one account, as a submenu of radio items. */

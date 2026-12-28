@@ -13,7 +13,9 @@ import {
   dndGetGlobal,
   dndSetGlobal,
   incognitoGetAccount,
+  incognitoGetGlobal,
   incognitoSetAccount,
+  incognitoSetGlobal,
 } from "@/lib/ipc/client";
 import { accountStore } from "@/lib/stores/account";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
@@ -21,6 +23,7 @@ import { accountsStore } from "@/lib/stores/accounts";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { verificationStore } from "@/lib/stores/verification";
 
 interface Act {
   id: string;
@@ -92,6 +95,15 @@ export const settingsAct = (needsVerification: boolean): AccountPress => ({
   run: () => primaryViewStore.getState().setView("settings"),
 });
 
+/** To the verification of this device for that account, as the banner's `Verify`. The menu has a lamp on Settings instead. */
+export const verifyAct = ({ accountId }: AccountVm): AccountPress => ({
+  kind: "press",
+  id: "verify",
+  label: "Verify this device…",
+  mark: ShieldAlert,
+  run: () => verificationStore.getState().openFor(accountId),
+});
+
 /** What keeper can and cannot sync of a Beeper account; `null` for any other. */
 export const coverageAct = (account: AccountVm): AccountPress | null =>
   isBeeperAccount(account)
@@ -156,6 +168,50 @@ export const DO_NOT_DISTURB: AccountSwitch = {
       return false;
     }),
   turn: (on) => kept(dndSetGlobal(on), "dnd.setGlobal"),
+};
+
+let turned = 0;
+/** The default for every chat (Story 8.1), as Settings › Privacy has it. The chats and the line at the right of the bar follow. */
+export const INCOGNITO_FOR_EVERYONE: AccountSwitch = {
+  kind: "switch",
+  id: "incognito-everyone",
+  label: "Incognito for everyone",
+  mark: VenetianMask,
+  read: async () => {
+    const asked = turned;
+    try {
+      const on = await incognitoGetGlobal();
+      if (asked === turned) incognitoStore.getState().applyGlobal(on);
+    } catch (raw) {
+      logFailure("incognito.getGlobal")(raw);
+    }
+    // Where it cannot be read it stays as it was last known, never off by itself.
+    return incognitoStore.getState().global;
+  },
+  turn: async (on) => {
+    turned += 1;
+    const mine = turned;
+    const { global: was, applyGlobal, bumpPolicyVersion } = incognitoStore.getState();
+    // That it is on is said at once, that it is off only once it is.
+    if (on) applyGlobal(true);
+    try {
+      await kept(incognitoSetGlobal(on), "incognito.setGlobal");
+    } catch (raw) {
+      if (mine === turned) applyGlobal(was);
+      throw raw;
+    }
+    if (mine !== turned) return;
+    applyGlobal(on);
+    bumpPolicyVersion();
+  },
+};
+
+export const EXIT_FULL_SCREEN: AccountPress = {
+  kind: "press",
+  id: "exit-fullscreen",
+  label: "Exit full screen",
+  mark: Minimize2,
+  run: () => void exitFullscreen(),
 };
 
 /**

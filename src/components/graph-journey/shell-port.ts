@@ -23,6 +23,7 @@ import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
 import type { FileFrame } from "@/lib/viewers/file-frame";
 import type { OwnInBarProps } from "./commands/keepers-own";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
+import type { MenuPartProps } from "./context-menu";
 
 export type {
   AboutActivationToken,
@@ -296,6 +297,11 @@ export interface JourneyShell {
    * web, in a node's own window and on a phone and a tablet: no such button stands there, and Options lists the map's places.
    */
   placesList?(): Promise<ComponentType<PlacesListProps>>;
+  /**
+   * The person's accounts and their acts, a group of Options (E04-REQ-03). Absent on the web, in a node's own window, where the
+   * dialogs that ask do not stand, and on a phone and a tablet, whose drawer has them.
+   */
+  Accounts?: ComponentType<MenuPartProps>;
   /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
   Line?: ComponentType;
   /**

@@ -22,6 +22,7 @@ import type { StandaloneFileWindowProps } from "@/components/graph-journey/stand
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { closeThisWindow } from "@/lib/close-report";
+import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import {
   companionShell,
   desktopConversation,
@@ -278,6 +279,7 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   placesList,
   Line,
+  Accounts: AccountsInOptions,
   say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
@@ -349,6 +351,7 @@ export const phoneJourneyShell: JourneyShell = {
   ),
   placesList: undefined,
   Line: undefined,
+  Accounts: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -392,6 +395,7 @@ export const detachedJourneyShell: JourneyShell = {
   nodeOfEntry: undefined,
   placesList: undefined,
   Line: undefined,
+  Accounts: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   notes: undefined,

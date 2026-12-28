@@ -130,8 +130,6 @@ describe("what else the menu's foot held", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     act(() => accountDialogsStore.getState().close());
     act(() => accountDialogsStore.getState().ask({ what: "coverage", accountId: carol.accountId }));
-    expect(
-      await screen.findByRole("dialog", { name: `Beeper coverage for ${carol.userId}` }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "Beeper coverage" })).toBeInTheDocument();
   });
 });

@@ -884,6 +884,12 @@ function menuFor({
               }),
             ),
           ]),
+      ...(shell?.Accounts === undefined
+        ? []
+        : [
+            { kind: "separator" as const, id: "sep-map-accounts" },
+            { kind: "part" as const, id: "map-accounts", Part: shell.Accounts },
+          ]),
       { kind: "separator", id: "sep-map-look" },
       {
         kind: "item",

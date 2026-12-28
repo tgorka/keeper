@@ -1,0 +1,291 @@
+/**
+ * The person's accounts in Options of the map (all-in-river E04-REQ-03): each with how it stands, unfolding into its acts, then what
+ * is done with all of them. The acts are those of the menu's rows (`account-acts.ts`), and what they ask is asked by the same dialogs
+ * (`account-dialogs.tsx`): nothing here signs out, forgets or deletes by itself.
+ *
+ * Its rows are the accounts there were at the press. One that comes meanwhile stands here the next time, one that goes can no more be
+ * pressed, and no row takes another's place under the pointer. How each stands is said as it changes.
+ */
+import "./accounts-in-options.css";
+import { Check, ChevronRight, type LucideIcon, Plus } from "lucide-react";
+import {
+  createContext,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { MenuPartProps } from "@/components/graph-journey/context-menu";
+import { FILE_CONTROLLED_LABEL } from "@/components/settings/config-source-section";
+import { useKept } from "@/hooks/use-kept";
+import {
+  type AccountChoice,
+  type AccountPress,
+  type AccountSwitch,
+  addAccountActs,
+  coverageAct,
+  DO_NOT_DISTURB,
+  EXIT_FULL_SCREEN,
+  filterAct,
+  INCOGNITO_FOR_EVERYONE,
+  incognitoAct,
+  SHARE_SETUP,
+  settingsAct,
+  signOutAct,
+  verifyAct,
+} from "@/lib/account-acts";
+import type { AccountVm } from "@/lib/ipc/client";
+import { followPresses, meantForAnother } from "@/lib/presses";
+import { useAccountStore } from "@/lib/stores/account";
+import { useAccountStatus } from "@/lib/stores/account-status";
+import { accountsStore, useAccountsStore } from "@/lib/stores/accounts";
+import { refreshConfigLayers, useSettingLocked } from "@/lib/stores/config-layers";
+import { useEncryptionStatus } from "@/lib/stores/encryption-status";
+import { useFullscreen } from "@/lib/stores/fullscreen";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
+import { useGlobalIncognito } from "@/lib/stores/incognito";
+
+export const ACCOUNTS_HEADING = "Accounts";
+export const ADD_ACCOUNT_LABEL = "Add account";
+export const SHARE_SETUP_LABEL = "Share this setup";
+
+/** What an item needs of the menu, and when a group last unfolded: rows moved then. */
+const Menu = createContext<MenuPartProps & { grewAt: { current: number } }>({
+  leave: (then) => then(),
+  grewAt: { current: 0 },
+});
+
+export function AccountsInOptions({ leave }: MenuPartProps) {
+  const heading = useId();
+  const [accounts] = useState(() => accountsStore.getState().accounts);
+  const configured = useAccountStore((s) => s.vm.configured);
+  const signedIn = useAccountStore((s) => s.vm.identity !== null);
+  const incognito = useGlobalIncognito();
+  const fullscreen = useFullscreen();
+  const locked = useSettingLocked("incognito.global");
+  const grewAt = useRef(0);
+  useEffect(followPresses, []);
+  useEffect(() => void refreshConfigLayers(), []);
+  return (
+    <Menu.Provider value={{ leave, grewAt }}>
+      {/* biome-ignore lint/a11y/useSemanticElements: a group of a menu, not a form's fieldset. */}
+      <div role="group" aria-labelledby={heading}>
+        <div id={heading} className="accounts-head">
+          {ACCOUNTS_HEADING}
+        </div>
+        {accounts.map((account) => (
+          <AccountInOptions key={account.accountId} account={account} />
+        ))}
+        <Unfolding label={ADD_ACCOUNT_LABEL} mark={Plus}>
+          {addAccountActs(configured).map((act) => (
+            <Press key={act.id} act={act} />
+          ))}
+        </Unfolding>
+        {signedIn && <Press act={{ ...SHARE_SETUP, label: SHARE_SETUP_LABEL }} />}
+        {/* Without an account there are no chats to be incognito in. What is on can always be turned off. */}
+        {(accounts.length > 0 || incognito) && (
+          <Switch
+            act={INCOGNITO_FOR_EVERYONE}
+            known={incognito}
+            why={locked ? FILE_CONTROLLED_LABEL : undefined}
+          />
+        )}
+        {accounts.length > 0 && <Switch act={DO_NOT_DISTURB} known={false} />}
+        {fullscreen && <Press act={EXIT_FULL_SCREEN} />}
+      </div>
+    </Menu.Provider>
+  );
+}
+
+function AccountInOptions({ account }: { account: AccountVm }) {
+  const { accountId, userId } = account;
+  const here = useAccountsStore((s) => s.accounts.some((one) => one.accountId === accountId));
+  const filtered = useAccountsStore((s) => s.filterAccountId === accountId);
+  const status = useAccountStatus(accountId);
+  const unverified = useEncryptionStatus(accountId) === "unverified";
+  const chats = !useHiddenViews().includes("inbox");
+  const coverage = coverageAct(account);
+  const said = !here
+    ? "signed out"
+    : [
+        status === undefined ? "syncing" : status === "offline" ? "offline" : null,
+        unverified ? "needs verification" : null,
+      ]
+        .filter((word) => word !== null)
+        .join(", ");
+  return (
+    <Unfolding label={userId} said={said} gone={!here}>
+      {chats && <Press act={filterAct(account, filtered)} />}
+      <Press act={settingsAct(false)} />
+      {unverified && <Press act={verifyAct(account)} />}
+      {coverage !== null && <Press act={coverage} />}
+      <Choice act={incognitoAct(account)} accountId={accountId} />
+      <Press act={signOutAct(account)} />
+    </Unfolding>
+  );
+}
+
+/** One of the menu's items, as `river-menu.tsx` draws its own. */
+function Item({
+  label,
+  mark: Mark,
+  said,
+  end,
+  className,
+  onPress,
+  ...aria
+}: {
+  label: string;
+  mark?: LucideIcon;
+  /** Words at its right, which are part of what it is called. */
+  said?: string;
+  end?: ReactNode;
+  className?: string;
+  disabled?: boolean;
+  onPress(): void;
+  onKeyDown?(event: KeyboardEvent<HTMLButtonElement>): void;
+} & (
+  | { role: "menuitem"; "aria-expanded"?: boolean }
+  | { role: "menuitemcheckbox" | "menuitemradio"; "aria-checked": boolean; "aria-disabled"?: true }
+)) {
+  const { grewAt } = useContext(Menu);
+  return (
+    <button
+      type="button"
+      {...aria}
+      aria-label={said ? `${label}, ${said}` : undefined}
+      className={`journey-context-item ${className ?? ""}`}
+      onClick={(event: MouseEvent) => {
+        event.stopPropagation();
+        // The second press of two was meant for the row that unfolded, and not for what came under the pointer.
+        if (event.detail > 0 && meantForAnother(grewAt.current)) return;
+        if (aria.role === "menuitem" || !aria["aria-disabled"]) onPress();
+      }}
+    >
+      <span className="journey-context-icon" aria-hidden>
+        {Mark !== undefined && <Mark className="size-3.5" />}
+      </span>
+      <span className="journey-context-label">{label}</span>
+      {said !== undefined && said !== "" && <span className="accounts-said">{said}</span>}
+      {aria.role !== "menuitem" && aria["aria-checked"] && (
+        <Check className="journey-context-check size-3.5" aria-hidden />
+      )}
+      {end}
+    </button>
+  );
+}
+
+/** One that is a choice stays, with its mark turned; any other closes the menu, and what it opens gives the focus back there. */
+function Press({ act: { label, mark, on, danger, run } }: { act: AccountPress }) {
+  const { leave } = useContext(Menu);
+  return on === undefined ? (
+    <Item
+      role="menuitem"
+      label={label}
+      mark={mark}
+      // The menu is dark in either theme, and so is its red.
+      className={danger ? "dark text-destructive" : undefined}
+      onPress={() => leave(run)}
+    />
+  ) : (
+    <Item role="menuitemcheckbox" aria-checked={on} label={label} mark={mark} onPress={run} />
+  );
+}
+
+/** A switch the menu stays open after. `known` is how it stood last, until that was read. */
+function Switch({ act, known, why }: { act: AccountSwitch; known: boolean; why?: string }) {
+  const [value, turn] = useKept(act.id, act.read, act.turn);
+  const on = value ?? known;
+  return (
+    <Item
+      role="menuitemcheckbox"
+      aria-checked={on}
+      aria-disabled={why === undefined ? undefined : true}
+      label={act.label}
+      mark={act.mark}
+      said={why}
+      onPress={() => turn(!on, on)}
+    />
+  );
+}
+
+function Choice({ act, accountId }: { act: AccountChoice; accountId: string }) {
+  const [value, choose] = useKept(accountId, act.read, act.choose);
+  const chosen = value === undefined ? undefined : act.options.find((one) => one.value === value);
+  return (
+    <Unfolding label={act.label} mark={act.mark} said={chosen?.label}>
+      {act.options.map((option) => (
+        <Item
+          key={option.id}
+          role="menuitemradio"
+          aria-checked={option === chosen}
+          label={option.label}
+          onPress={() => choose(option.value, value ?? null)}
+        />
+      ))}
+    </Unfolding>
+  );
+}
+
+/** A row that unfolds in place into what is under it, by a press or by the arrow that points there. */
+function Unfolding({
+  label,
+  mark,
+  said,
+  gone = false,
+  children,
+}: {
+  label: string;
+  mark?: LucideIcon;
+  said?: string;
+  gone?: boolean;
+  children: ReactNode;
+}) {
+  const { grewAt } = useContext(Menu);
+  const [open, setOpen] = useState(false);
+  const row = useRef<HTMLDivElement>(null);
+  const under = useRef<HTMLDivElement>(null);
+  const unfolded = open && !gone;
+  useLayoutEffect(() => {
+    if (!unfolded) return;
+    grewAt.current = Date.now();
+    under.current?.lastElementChild?.scrollIntoView?.({ block: "nearest" });
+  }, [unfolded, grewAt]);
+  const onKeyDown = (event: KeyboardEvent) => {
+    const { key } = event;
+    if (key !== "ArrowRight" && key !== "ArrowLeft") return;
+    // The map has a meaning for them too.
+    event.stopPropagation();
+    event.preventDefault();
+    const inside = under.current?.contains(event.target as Node) === true;
+    if (key === "ArrowRight") return inside ? undefined : setOpen(true);
+    if (inside) row.current?.querySelector("button")?.focus();
+    setOpen(false);
+  };
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: the arrows of the buttons in it, which are pressed by themselves.
+    <div ref={row} onKeyDown={onKeyDown}>
+      <Item
+        role="menuitem"
+        aria-expanded={unfolded}
+        disabled={gone}
+        label={label}
+        mark={mark}
+        said={said}
+        end={<ChevronRight className="accounts-fold size-3.5" aria-hidden />}
+        onPress={() => setOpen(!open)}
+      />
+      {unfolded && (
+        // biome-ignore lint/a11y/useSemanticElements: as above.
+        <div ref={under} role="group" aria-label={label} className="accounts-in">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}

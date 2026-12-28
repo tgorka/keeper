@@ -34,6 +34,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const heldKeyRef = useRef<string | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const [came, setCame] = useState(NONE);
   /** What an entry is called by now, by its id. */
@@ -86,6 +87,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     if (menu === null) return;
     heldKeyRef.current = null;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    openerRef.current = opener;
     const first = ref.current?.querySelector<HTMLButtonElement>(
       'button[role^="menuitem"]:not(:disabled)',
     );
@@ -164,6 +166,13 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   }, [menu]);
 
   if (menu === null) return null;
+  const leave = (then: () => void) => {
+    onCloseRef.current();
+    openerRef.current?.focus({ preventScroll: true });
+    then();
+  };
+  // What unfolds in it grows down to the window's edge and scrolls there: nothing above it moves.
+  const grows = pos !== null && menu.entries.some(({ kind }) => kind === "part");
 
   return (
     <div
@@ -175,6 +184,9 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
       style={{
         left: `${pos?.left ?? menu.x}px`,
         top: `${pos?.top ?? menu.y}px`,
+        ...(grows
+          ? { maxHeight: `calc(100dvh - ${pos.top + PAD}px - var(--safe-bottom, 0px))` }
+          : {}),
       }}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -186,6 +198,8 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
         .map((entry) =>
           entry.kind === "separator" ? (
             <hr key={entry.id} className="journey-context-sep" />
+          ) : entry.kind === "part" ? (
+            <entry.Part key={entry.id} leave={leave} />
           ) : entry.kind === "later" ? null : (
             <button
               key={entry.id}
