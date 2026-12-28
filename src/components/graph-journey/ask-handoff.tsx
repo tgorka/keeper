@@ -17,6 +17,7 @@ import type {
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { leafKey } from "@/lib/leaf-key";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
 import { givesFocusBack } from "@/lib/places/question-focus";
 import { currentPlaceViewActionId } from "@/lib/places/requested-place";
@@ -66,8 +67,7 @@ const SYNTH = new Set(["", SEARCH_STONE, "journey-place", "journey-came-from"]);
 const isSamePlace = (a: Place, b: Place): boolean =>
   a.drive.server === b.drive.server && a.drive.domain === b.drive.domain && a.id === b.id;
 
-export const leafKeyOf = (leaf: OpenLeaf): string =>
-  `${leaf.place.drive.server}\0${leaf.place.drive.domain}\0${leaf.place.id}`;
+export const leafKeyOf: (leaf: OpenLeaf) => string = leafKey;
 
 export const askFileHint = (domain: string, linux: boolean): string =>
   askAboutHint({ domain, linux });

@@ -10,6 +10,7 @@ import { createStore } from "zustand/vanilla";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import type { BareFile, NamedFile } from "@/lib/leaf-key";
 import { currentRiverState } from "@/lib/room/river-state";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
@@ -48,6 +49,12 @@ export interface RequestRiverNodeOptions {
    * before the map moves and again before the file opens: `false`, and neither happens any more.
    */
   open?: boolean | (() => boolean);
+  /**
+   * The file to open there, for which the map has no node. The link asked for is its folder's then, and `""`
+   * where that has none either: the file opens over the stone they stand on. As a function it makes the file
+   * first, once the open one lets them go: whoever stays has none made. `null`: none was, which was said.
+   */
+  bare?: BareFile | (() => Promise<NamedFile | null>);
   /** Runs instead of the map's own refusal where it does not know the node, or not on this device. */
   onMissing?: () => void;
   /** Runs once the River actually arrives on the target node (`located !== null` and matching `seq`). */
@@ -390,6 +397,7 @@ export function useRequestedNode(
     link: string,
     onMissing?: () => void,
     open?: RequestRiverNodeOptions["open"],
+    bare?: RequestRiverNodeOptions["bare"],
   ) => Promise<LocatedRiverNode | null>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
@@ -423,11 +431,13 @@ export function useRequestedNode(
         (() => {
           if (requestedNodeStore.getState().seq === seq) missing();
         });
-      const going = meta?.open
-        ? goNodeRef.current(link, onMissing, meta.open)
-        : onMissing === undefined
-          ? goNodeRef.current(link)
-          : goNodeRef.current(link, onMissing);
+      const going = meta?.bare
+        ? goNodeRef.current(link, onMissing, meta.open, meta.bare)
+        : meta?.open
+          ? goNodeRef.current(link, onMissing, meta.open)
+          : onMissing === undefined
+            ? goNodeRef.current(link)
+            : goNodeRef.current(link, onMissing);
       void going.then(
         (located) => {
           if (inFlightNodeSeq === seq) inFlightNodeSeq = null;

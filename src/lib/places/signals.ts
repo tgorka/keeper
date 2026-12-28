@@ -5,6 +5,7 @@
  * do, one question at a time, and only while a person can see a place that shows the answer.
  */
 import { useMemo, useSyncExternalStore } from "react";
+import { createStore } from "zustand/vanilla";
 import type { Live } from "@/components/graph-journey/places/contract";
 import { isLiveRecording } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
@@ -45,7 +46,7 @@ import { platformStore } from "@/lib/stores/platform";
 import { useDrafted } from "@/lib/stores/proposed-drafts";
 import { proposedTextsStoneStore, registerTextsRefresher } from "@/lib/stores/proposed-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { type PLACE_ORDER, showingStore } from "./published";
+import { type PLACE_ORDER, showingStore, THE_LINE } from "./published";
 import { titleOf } from "./recording-title";
 import {
   type Conflict,
@@ -61,7 +62,7 @@ import {
   type SyncRead,
 } from "./sync-state";
 
-type PlaceId = (typeof PLACE_ORDER)[number];
+type PlaceId = (typeof PLACE_ORDER)[number] | typeof THE_LINE;
 
 // ── One read, many listeners ─────────────────────────────────────────────────────────────────
 
@@ -253,6 +254,20 @@ export async function readSyncAgain(): Promise<void> {
   await readSync?.();
 }
 
+/** Every answer to the overview, also one that says what the last one said: what is read beside it is read again then. */
+export const syncAnswers = createStore<{ count: number }>(() => ({ count: 0 }));
+
+/** The domains whose drive is open on the stone: there every file in two versions is listed, and so looked up. */
+const listedWhole = new Set<string>();
+let lookUp: (() => void) | null = null;
+
+/** Look up every file in two versions of `domain` until the answer is called. */
+export function lookUpAll(domain: string): () => void {
+  listedWhole.add(domain);
+  lookUp?.();
+  return () => void listedWhole.delete(domain);
+}
+
 export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
   let vm: DrivesSyncVm | null = null;
   let failed: string | null = null;
@@ -283,6 +298,7 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
       [vm, failed] = [next, null];
       runs = offlineRuns(runs, next, heardMs);
       tell();
+      syncAnswers.setState(({ count }) => ({ count: count + 1 }));
       void look(next);
     } catch (raw: unknown) {
       logFailure("places.sync")(raw);
@@ -295,22 +311,29 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
     }
   };
   readSync = ask;
+  lookUp = () => {
+    if (vm !== null) void look(vm);
+  };
   const late = () => {
     if (Date.now() - heardMs < SYNC_LATE_MS) return;
     failed = SYNC_NOT_READ;
     tell();
   };
-  const stop = polled(["sync", "notifications", "activity"], SYNC_EVERY_MS, ask, late, true);
+  const seenIn = ["sync", "notifications", "activity", THE_LINE] as const;
+  const stop = polled(seenIn, SYNC_EVERY_MS, ask, late, true);
   return () => {
     stop();
     readSync = null;
+    lookUp = null;
   };
 });
 
 /** The conflicts of `vm` that were not looked up yet, or had no node a while ago. */
 function toLookUp(vm: DrivesSyncVm): Conflict[] {
   const listed = vm.domains.flatMap(({ domain, drives }) =>
-    drives.flatMap((drive) => conflictsOf(domain, drive).slice(0, CONFLICTS_LISTED)),
+    drives.flatMap((drive) =>
+      conflictsOf(domain, drive).slice(0, listedWhole.has(domain) ? undefined : CONFLICTS_LISTED),
+    ),
   );
   // What was settled is forgotten.
   const keys = new Set(listed.map(({ key }) => key));

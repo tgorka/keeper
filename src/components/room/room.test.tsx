@@ -8,6 +8,7 @@ import { isQuiet } from "@/lib/quiet";
 import { type Rect, type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { platformStore } from "@/lib/stores/platform";
 import RoomOverRiver, { type RoomHandle, type RoomProps, STONE_COMES_MS } from "./room";
 
@@ -349,6 +350,23 @@ describe("focus, and whose a key is", () => {
     expect(mounts).toBe(1);
   });
 
+  it("hears none of its keys while something of the map's stands over it", () => {
+    const onBack = vi.fn();
+    const { again, onLeave } = drawn({ onBack });
+    fireEvent.click(button("Full screen"));
+    again({ makesWay: true });
+    const hidden = document.querySelector<HTMLElement>(".room");
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "ArrowLeft", altKey: true });
+    sizeKey();
+    expect(hidden?.dataset.size).toBe("full");
+    expect(onBack).not.toHaveBeenCalled();
+    expect(onLeave).not.toHaveBeenCalled();
+    again({ makesWay: false });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(size()).toBe("stone");
+  });
+
   it("matches wrapped Notes columns with transparent background on the stone and not in full screen", () => {
     const css = readFileSync(resolve(__dirname, "./room.css"), "utf8");
     const match = css.match(/([^}]+)\{\s*background:\s*transparent;\s*\}/);
@@ -425,6 +443,34 @@ describe("what a view may ask", () => {
     expect(room.leadToOpen({ domain: "harbor", entryId: "entry-42" })).toBe(true);
     expect(onLeave).toHaveBeenCalledTimes(2);
     expect(onLeave).toHaveBeenLastCalledWith("elsewhere");
+  });
+
+  it("leads to one the map had no node for by the node it got since, and before by where it lies", () => {
+    const { onLeave } = drawn();
+    const drive = { server: "https://hq.example.org", domain: "harbor" };
+    // The folder is written in other letters in Settings than on the drive.
+    const vault = { id: "v1", profileId: "p1", subfolder: "notes" };
+    notesVaultsStore.getState().setVaults([vault as never]);
+    const note = { vaultId: "v1", noteId: "n1", path: "Week plan.md" };
+    const found = { node: { id: "k" }, place: { drive, id: "k" }, path: [] };
+    const id = "note v1 n1";
+    const link = "keeper://d/harbor/path/notes/Week%20plan.md";
+    const open = { node: { id, link }, place: { drive, id }, path: [], bare: true, note };
+    const inFiles = { domain: "harbor", entryId: "e-1", path: "Notes/Week plan.md" };
+    // A note whose vault is in no drive here is no file of this one, though its path is the same.
+    const inNoDrive = { ...open, node: { id, link: "" } };
+    act(() => leafDraftsStore.setState({ openLeaf: inNoDrive as never }));
+    expect(room.leadToOpen(inFiles)).toBe(false);
+    act(() => leafDraftsStore.setState({ openLeaf: open as never }));
+    expect(room.leadToOpen({ ...inFiles, path: "Notes/Other.md" })).toBe(false);
+    expect(room.leadToOpen({ ...inFiles, path: "Week plan.md" })).toBe(false);
+    expect(room.leadToOpen({ ...inFiles, domain: "highlands" })).toBe(false);
+    expect(room.leadToOpen({ domain: "harbor", node: "k" })).toBe(false);
+    expect(onLeave).not.toHaveBeenCalled();
+    expect(room.leadToOpen(inFiles)).toBe(true);
+    act(() => leafDraftsStore.setState({ openLeaf: { ...open, found } as never }));
+    expect(room.leadToOpen({ domain: "harbor", node: "k" })).toBe(true);
+    expect(onLeave).toHaveBeenCalledTimes(2);
   });
 
   it("asks for quiet while somebody types in it, and gives it back", () => {

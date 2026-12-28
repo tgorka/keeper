@@ -20,11 +20,13 @@
 import { isLiveRecording } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
 import { viewIsThere } from "@/lib/go-to-view";
-import { recordingStart, recordingStatus, recordingStop } from "@/lib/ipc/client";
-import { captureSourcesForStart } from "@/lib/stores/recording-capture-sources";
-import { micDeviceId } from "@/lib/stores/recording-mic";
-import { selectedRecordingTarget } from "@/lib/stores/recording-source";
-import { cameraDeviceId } from "@/lib/stores/recording-webcam";
+import {
+  type RecordingStatusVm,
+  recordingStart,
+  recordingStatus,
+  recordingStop,
+} from "@/lib/ipc/client";
+import { type RecordingChoices, recordingChoices } from "@/lib/recording-choices";
 
 /**
  * Start a recording session with the CURRENT capture selections, read
@@ -33,8 +35,16 @@ import { cameraDeviceId } from "@/lib/stores/recording-webcam";
  * permission-blocked pre-flight) is logged and swallowed — the 18.4 pipeline
  * has already surfaced it loudly; this caller never crashes. Where Recording is
  * hidden it says so and starts nothing: nobody could see it run.
+ *
+ * `choices` are those of the press that asked, where it was a while ago. Answers
+ * the session it started, and nothing where it started none: `refused` hears why.
+ * Rust refuses some starts before there is a session to mark as failed, and those
+ * nobody else tells the person of.
  */
-export async function startRecordingWithCurrentSelections(): Promise<void> {
+export async function startRecordingWithCurrentSelections(
+  choices: RecordingChoices = recordingChoices(),
+  refused?: (raw: unknown) => void,
+): Promise<RecordingStatusVm | undefined> {
   if (!viewIsThere("recording")) {
     return;
   }
@@ -45,18 +55,19 @@ export async function startRecordingWithCurrentSelections(): Promise<void> {
     // a source nobody has answered yet is sent as `undefined` and decided in
     // Rust from what this device last chose — rather than blocking the start on
     // a read that may be slow or may never answer.
-    const capture = captureSourcesForStart();
-    await recordingStart(
-      selectedRecordingTarget(),
-      capture.systemAudio,
-      capture.microphone,
-      micDeviceId(),
-      capture.camera,
-      cameraDeviceId(),
+    const { target, on, microphone, camera } = choices;
+    return await recordingStart(
+      target,
+      on.systemAudio,
+      on.microphone,
+      microphone,
+      on.camera,
+      camera,
     );
   } catch (error) {
     logFailure("recording.start")(error);
     console.warn("recording-control: start failed (surfaced via the loud-failure pipeline)", error);
+    refused?.(error);
   }
 }
 

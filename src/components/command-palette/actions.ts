@@ -29,7 +29,7 @@
  */
 
 import { toggleVoiceListening } from "@/components/voice/listening-toggle";
-import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
+import { showCapture } from "@/hooks/use-notes-actions";
 import { isPhoneTier } from "@/hooks/use-shell-layout";
 import { ACTION_VIEW } from "@/lib/action-views";
 import { contributedActionHandlers } from "@/lib/contributions/actions";
@@ -52,9 +52,13 @@ import {
   unfavoriteRoom,
   unpinRoom,
 } from "@/lib/ipc/client";
-import { startRecordingWithCurrentSelections, stopRecording } from "@/lib/recording-control";
+import { newNote, todaysJournal } from "@/lib/open-note";
+import { openRecording } from "@/lib/open-recording";
+import { openThing } from "@/lib/places/go-there";
+import { stopRecording } from "@/lib/recording-control";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { exportStore } from "@/lib/stores/export";
+import { incognitoStore } from "@/lib/stores/incognito";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { notesFiltersStore } from "@/lib/stores/notes-filters";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
@@ -81,42 +85,40 @@ export type PaletteActionHandler = (context: PaletteActionContext | null) => voi
  * (`palette_actions`); a missing handler is a programmer error surfaced at dispatch.
  */
 export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
-  // --- Navigation (view switches) ---
+  // --- Navigation --- `openThing` leads where the thing's row in the list of all places does
+  // (all-in-river E04-REQ-01): to its stone where the map has one, else to its view.
   "open-river": () => primaryViewStore.getState().setView(RIVER_VIEW),
   "open-home": () => primaryViewStore.getState().setView("home"),
-  "open-inbox": () => primaryViewStore.getState().setView("inbox"),
+  "open-inbox": () => void openThing("inbox"),
   "open-archive": () => primaryViewStore.getState().setView("archive"),
   "open-agents": () => primaryViewStore.getState().setView("agents"),
-  "open-approval": () => primaryViewStore.getState().setView("approval"),
+  "open-approval": () => void openThing("approval"),
   "open-bridges": () => primaryViewStore.getState().setView("bridges"),
   // Story 16.3: switch to the Recording view. The action is registry-gated on the
   // `recording` capability in Rust, so it only reaches this dispatch when recording
   // is available (desktop macOS ≥ 13.0).
-  "open-recording": () => primaryViewStore.getState().setView("recording"),
+  "open-recording": () => void openRecording("room"),
   // Story 45.20: the Recordings ARCHIVE (Story 42.3), which is a different
   // surface from the capture pane above and had no entry outside the sidebar —
   // so the menu bar and the palette could start a recording and not open the
   // place recordings land. Registry-gated on the same `recording` capability,
   // in Rust, for the same reason.
-  "open-recordings": () => primaryViewStore.getState().setView("recordings"),
-  "open-sync": () => primaryViewStore.getState().setView("sync"),
+  "open-recordings": () => void openThing("recordings"),
+  "open-sync": () => void openThing("sync"),
   "open-files": () => primaryViewStore.getState().setView("files"),
   "open-notes": () => primaryViewStore.getState().setView("notes"),
   "open-keeperbook": () => primaryViewStore.getState().setView("keeperbook"),
   "open-graph": () => primaryViewStore.getState().setView("graph"),
-  "open-settings": () => primaryViewStore.getState().setView("settings"),
+  "open-settings": () => void openThing("settings"),
 
   // --- Recording verbs (Story 20.4, FR-48) --- registry-gated on the
   // `recording` capability in Rust (dropped, not disabled, when off), and
   // routed through the SAME shared recording-control module the global
   // recording hotkey uses, so palette and hotkey provably behave identically.
-  "recording-start": async () => {
-    // Land on the Recording surface first (the banner/meter renders there),
-    // then start with the CURRENT capture selections read from the
-    // module-level stores — never a silent revert to defaults.
-    primaryViewStore.getState().setView("recording");
-    await startRecordingWithCurrentSelections();
-  },
+  // It lands where the session is seen first — the Recordings stone, or the
+  // Recording view — and then starts with the CURRENT capture selections read
+  // from the module-level stores, never a silent revert to defaults.
+  "recording-start": () => void openRecording("new"),
   // Idempotent in Rust: a stop with no live session is a no-op, never an error.
   "recording-stop": () => stopRecording(),
   // Reveal the effective destination folder (or its nearest existing ancestor
@@ -140,20 +142,12 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // can exist. Each routes through the SAME module the ⌘⌥ cluster and the row
   // controls use, so the palette, the cheat sheet, the native menu and the keys
   // provably do one thing.
-  "notes-new": async () => {
-    // The view first: a note created behind whatever is on screen is a note the
-    // user has to go looking for.
-    primaryViewStore.getState().setView("notes");
-    await createNote();
-  },
+  "notes-new": () => newNote(),
   // The in-app twin of the global capture hotkey, and the reason that hotkey is
   // never a single point of failure on a compositor that hands out no global
   // shortcuts.
   "notes-capture": () => showCapture(),
-  "notes-journal-today": async () => {
-    primaryViewStore.getState().setView("notes");
-    await openJournalToday();
-  },
+  "notes-journal-today": () => todaysJournal(),
   "notes-back": () => panelsStore.getState().back(),
   "notes-forward": () => panelsStore.getState().forward(),
   // Open Note… and Search Notes both land on the vault's one find surface. There
@@ -191,6 +185,9 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   "toggle-incognito-global": async () => {
     const current = await incognitoGetGlobal();
     await incognitoSetGlobal(!current);
+    // As the switch in Settings does: whatever shows it follows.
+    incognitoStore.getState().applyGlobal(!current);
+    incognitoStore.getState().bumpPolicyVersion();
   },
   // The non-gesture twin of pull-to-refresh (Story 13.6): resume every live
   // account's sync loop through the single Rust `sync_now` entry.

@@ -20,6 +20,7 @@
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
 import { viewIsThere } from "@/lib/go-to-view";
+import { viewIsUnderMap } from "@/lib/room/river-state";
 import { hiddenViews } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
@@ -68,8 +69,12 @@ export function useSearchShortcuts(): void {
       // ⌘F — in-chat search, only when a Chat is open. Always preventDefault so the
       // webview's native find never triggers, even in the no-op case.
       event.preventDefault();
-      // A chat left selected when Chats was hidden is not open.
-      if (roomsStore.getState().selected !== null && !hiddenViews().includes("inbox")) {
+      // A chat left selected when Chats was hidden is not open, nor is one searched that nobody sees.
+      if (
+        !viewIsUnderMap() &&
+        roomsStore.getState().selected !== null &&
+        !hiddenViews().includes("inbox")
+      ) {
         searchStore.getState().open("chat", "messages");
       }
     };

@@ -13,6 +13,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
+import { bareLeaf } from "@/lib/bare-leaf";
 import { openEntry } from "@/lib/open-entry";
 import {
   type LocatedRiverNode,
@@ -25,20 +26,23 @@ import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { filesTargetStore } from "@/lib/stores/files-target";
 import { homeStore } from "@/lib/stores/home";
+import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 
 const AT = { domain: "alpha", drive: "notes", folder: "docs", entryId: "e-1" };
 const LINK = "keeper://d/alpha/node/n-1";
+const BARE = { domain: "alpha", entryId: "e-1", path: "docs/guide.md" };
 const LOCATED: LocatedRiverNode = {
   server: "https://hq.example",
   domain: "alpha",
   node: "n-1",
   title: "Guide",
 };
-const listing = (node: { id: string; lifecycle: string } | null) => ({
+const listing = (node: { id: string; lifecycle: string } | null, collection?: string) => ({
   path: "docs",
+  collection,
   entries: [
     { id: "e-0", path: "docs/other.md", node: { id: "n-0", lifecycle: "active" } },
     { id: "e-1", path: "docs/guide.md", node },
@@ -64,6 +68,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetLeafDraftsForTest();
   resetRequestedPlaceForTest();
   riverFailureStore.getState().setFailed(false);
 });
@@ -82,10 +87,42 @@ describe("openEntry", () => {
   });
 
   it.each([
-    ["the entry has no node", () => ipc.list.mockResolvedValue(listing(null))],
+    ["the entry has no node", listing(null), ""],
+    ["its node is archived", listing({ id: "n-1", lifecycle: "archived" }), ""],
+    ["it has none and its folder has", listing(null, "n-docs"), "keeper://d/alpha/node/n-docs"],
+  ])("opens it as the entry it is where %s", async (_, listed, folder) => {
+    ipc.list.mockResolvedValue(listed);
+    const goNode = vi.fn(async () => LOCATED);
+    const { unmount } = river(goNode);
+    await act(async () => openEntry(AT));
+    expect(view()).toBe(RIVER_VIEW);
+    expect(goNode).toHaveBeenCalledExactlyOnceWith(folder, expect.any(Function), true, BARE);
+    expect(target()).toBeNull();
+    unmount();
+  });
+
+  it("asks for one that is open as an entry by that, though the map has its node by now", async () => {
+    const drive = { server: "https://hq.example", domain: "alpha" };
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf(BARE, drive));
+    const goNode = vi.fn(async () => LOCATED);
+    const { unmount } = river(goNode);
+    await act(async () => openEntry(AT));
+    expect(goNode).toHaveBeenCalledExactlyOnceWith("", expect.any(Function), true, BARE);
+    unmount();
+  });
+
+  it.each([
     [
-      "its node is archived",
-      () => ipc.list.mockResolvedValue(listing({ id: "n-1", lifecycle: "archived" })),
+      "it is a folder without a node",
+      () =>
+        ipc.list.mockResolvedValue({
+          path: "docs",
+          entries: [{ id: "e-1", path: "docs/plans", kind: "folder", node: null }],
+        }),
+    ],
+    [
+      "its folder does not list it",
+      () => ipc.list.mockResolvedValue({ path: "docs", entries: [] }),
     ],
     ["its folder cannot be listed", () => ipc.list.mockRejectedValue(new Error("offline"))],
     ["the river failed", () => riverFailureStore.getState().setFailed(true)],
@@ -109,14 +146,17 @@ describe("openEntry", () => {
     expect(target()).toMatchObject(AT);
   });
 
-  it("goes to Files when the map does not know the node, and not once another was asked for", async () => {
+  it("opens as an entry when the map does not know the node, goes to Files when it has not the drive, and not once another was asked for", async () => {
     let miss = () => {};
-    const goNode: Parameters<typeof useRequestedNode>[0] = (_, onMissing) => {
+    const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>((_, onMissing) => {
       miss = onMissing ?? miss;
       return new Promise(() => {});
-    };
+    });
     const { unmount } = river(goNode);
     await act(async () => openEntry(AT));
+    act(() => miss());
+    expect(view()).toBe(RIVER_VIEW);
+    expect(goNode).toHaveBeenLastCalledWith("", expect.any(Function), true, BARE);
     act(() => miss());
     expect(view()).toBe("files");
     expect(target()).toMatchObject(AT);

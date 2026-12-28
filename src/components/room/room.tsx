@@ -22,6 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useStore } from "zustand";
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
 import { keepQuiet } from "@/lib/quiet";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
@@ -33,9 +34,11 @@ import {
   RoomContext,
   type RoomSize,
 } from "@/lib/room/room";
-import { chooseRoomSize, type RoomView, roomSizeStore } from "@/lib/room/rooms";
+import { chooseRoomSize, fullOnceStore, type RoomView, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { cn } from "@/lib/utils";
+import { notePathForFile } from "@/lib/vault-link";
 
 /** How long a map that is only just coming may take to say where its stone is, before the view has all of it. */
 export const STONE_COMES_MS = 700;
@@ -78,6 +81,8 @@ export interface RoomProps {
   /** The size it is drawn in now; `null` as it goes. */
   onSize(size: RoomSize | null): void;
   onNeed(px: number): void;
+  /** What stands at the right of the bar in full screen, where the map's own bar is covered. */
+  end?: ReactNode;
   children: ReactNode;
 }
 
@@ -105,6 +110,12 @@ export default function RoomOverRiver(props: RoomProps) {
   const [asked, setAsked] = useState<RoomSize>(() =>
     roomSizeStore.getState().full[view] ? "full" : "stone",
   );
+  const once = useStore(fullOnceStore, (s) => s.view === view);
+  useLayoutEffect(() => {
+    if (!once) return;
+    fullOnceStore.setState({ view: null });
+    setAsked("full");
+  }, [once]);
   const choose = useCallback((size: RoomSize) => {
     chooseRoomSize(latest.current.view, size === "full");
     setAsked(size);
@@ -203,14 +214,19 @@ export default function RoomOverRiver(props: RoomProps) {
               }
               return true;
             })(),
-      within: stepInside,
-      back,
+      // Nor is there a step inside what nobody sees: it might be the Cancel of a draft.
+      within: () => !latest.current.makesWay && stepInside(),
+      back: () => {
+        if (!latest.current.makesWay) back();
+      },
       // Once what stood over it has gone.
       focus: () => void requestAnimationFrame(focusIn),
+      // Nobody is in it while something of the map's stands over it, wherever the pointer was last.
       owns: (event) =>
-        through.current === event ||
-        (event.target instanceof Node && box.current?.contains(event.target) === true) ||
-        (pointing.current && (event.target == null || isNowhere(event.target))),
+        !latest.current.makesWay &&
+        (through.current === event ||
+          (event.target instanceof Node && box.current?.contains(event.target) === true) ||
+          (pointing.current && (event.target == null || isNowhere(event.target)))),
     };
     handle.current = mine;
     return () => {
@@ -244,16 +260,24 @@ export default function RoomOverRiver(props: RoomProps) {
   const nowhere = useRef(onRoomKey);
   nowhere.current = onRoomKey;
   useEffect(() => {
-    // With the focus nowhere a key goes to the page, and the map under full screen does not listen.
+    // With the focus nowhere a key goes to the page, and the map under full screen does not listen. While something of the map's
+    // stands over the room, it is that one's.
     const hear = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || !isNowhere(event.target)) return;
+      if (
+        latest.current.makesWay ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        !isNowhere(event.target)
+      )
+        return;
       if (underDialog() || !nowhere.current(event)) return;
       event.preventDefault();
       event.stopPropagation();
     };
     // Before a button that has the focus takes its Enter.
     const hearSize = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Enter" || !event.shiftKey || event.isComposing) return;
+      if (latest.current.makesWay || event.key !== "Enter" || !event.shiftKey) return;
+      if (event.isComposing) return;
       const { mod, option } = readChord(event);
       if (!mod || option || underDialog()) return;
       event.preventDefault();
@@ -286,7 +310,7 @@ export default function RoomOverRiver(props: RoomProps) {
       (size === "stone" ? fullButton : backButton).current?.focus({ preventScroll: true });
   }, [size]);
   // Whoever folds the search again goes on where they were.
-  const hidden = makesWay && onStone;
+  const hidden = makesWay;
   const wasHidden = useRef(hidden);
   useEffect(() => {
     if (wasHidden.current === hidden) return;
@@ -377,12 +401,22 @@ export default function RoomOverRiver(props: RoomProps) {
       },
       bar: () => {},
       place: (ids: unknown) => latest.current.onPlace?.(latest.current.view, ids),
-      leadToOpen: ({ domain, node, entryId }: EntryRef) => {
+      leadToOpen: ({ domain, node, entryId, path }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
         if (open?.place.drive.domain !== domain) return false;
-        const matchesNode = node !== undefined && (open.place.id === node || open.node.id === node);
+        const its = [open.place.id, open.node.id, open.found?.place.id];
+        const matchesNode = node !== undefined && its.includes(node);
         const matchesEntry = entryId !== undefined && open.entryId === entryId;
-        if (!matchesNode && !matchesEntry) return false;
+        // A note is open before its drive has said which entry it is. One without a link is in no drive here.
+        const { note } = open;
+        const vault = notesVaultsStore.getState().vaults?.find(({ id }) => id === note?.vaultId);
+        const liesThere =
+          path !== undefined &&
+          open.node.link !== "" &&
+          note?.path !== undefined &&
+          vault !== undefined &&
+          notePathForFile([vault], vault.profileId, path)?.vaultPath === note.path;
+        if (!matchesNode && !matchesEntry && !liesThere) return false;
         latest.current.onLeave("elsewhere");
         return true;
       },
@@ -498,6 +532,7 @@ export default function RoomOverRiver(props: RoomProps) {
             <Maximize2 aria-hidden="true" />
           </button>
         )}
+        {!onStone && props.end !== undefined && <div className="room-end">{props.end}</div>}
         <p role="status" className="sr-only">
           {title}, {onStone ? "on the stone" : "full screen"}
         </p>
