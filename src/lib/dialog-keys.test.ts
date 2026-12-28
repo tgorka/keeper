@@ -97,7 +97,14 @@ describe("whatever draws a dialog on the map", () => {
     expect(only.map(({ name }) => name)).toEqual(["relation.tsx"]);
   });
 
-  it.each(drawn)("hears no key of the window by itself: $name", ({ text }) => {
+  // The open file hears its keys on its own element, where nothing reaches it once that is out of reach.
+  const ON_ITSELF = "leaf-viewer.tsx";
+  it.each(drawn)("hears its keys by the helper, and none of the window by itself: $name", ({
+    name,
+    text,
+  }) => {
+    if (name === ON_ITSELF) expect(text).not.toContain("dialog-keys");
+    else expect(text).toMatch(/\b(dialogEscape|keysInReach)\(/);
     expect(text).not.toMatch(/(window|document)\s*\.addEventListener\(\s*"key/);
     // What it gives the helper is the element it draws.
     for (const [, ref] of text.matchAll(/(?:dialogEscape|keysInReach)\(\s*(\w+)/g))
