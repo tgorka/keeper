@@ -3115,13 +3115,14 @@ fn repair(
     let resting = crate::unfinished_recordings::resting(data_dir, now);
     let records = |folder: &Path| plain_lock(&state.reserved_recording_folders).contains(folder);
     let left_alone = |folder: &Path| resting.contains(folder) || records(folder);
-    let device = device_ulid(data_dir).ok();
+    // Without a name of its own it takes no session that has one for its own.
+    let device = device_ulid(data_dir).unwrap_or_default();
     let asked = |records| Asked {
         locks: &locks,
         records,
         // The Mac's recorder is a program of its own.
         outlives: cfg!(target_os = "macos"),
-        device: device.as_deref(),
+        device: Some(&device),
     };
     let mut looked = crate::unfinished_recordings::Look::default();
     // First those that are known by their own folders, wherever they are.

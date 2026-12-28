@@ -657,9 +657,18 @@ async fn recordings_wait_for_the_servers_word(
     }
     discovers.speak_again();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !blocking(|| super::are_listed() && !held().is_empty()).await {
+    loop {
+        // Asked first, as whoever reads the drives asks it: it is never said too early.
+        let (are_listed, is_empty) = blocking(|| (super::are_listed(), held().is_empty())).await;
+        assert!(
+            !(are_listed && is_empty),
+            "listed, and the drive is not open"
+        );
+        if are_listed {
+            break;
+        }
         assert!(std::time::Instant::now() < deadline, "the drive opened");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     for chosen in [id, ""] {
         keeper_core::registry::set_recording_destination_profile(own, chosen).unwrap();

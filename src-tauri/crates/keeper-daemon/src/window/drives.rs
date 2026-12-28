@@ -9,8 +9,10 @@
 
 use std::sync::Arc;
 
+use keeper_accounts::view::DomainsState;
 use keeper_daemon_api::window::HeldDriveVm;
 use keeper_files::readonly::Writes;
+use keeper_hq_client::vm::HqHolderVm;
 use keeper_hq_client::Hq;
 
 use crate::ports;
@@ -48,6 +50,34 @@ pub fn held_drives(hq: &Hq) -> Vec<HeldDriveVm> {
         }
     }
     out
+}
+
+/// Whether [`held_drives`] names every drive there is here, or some may only not be open
+/// yet. A drive opens once its domain is linked, and that takes the agents server's word in
+/// this run: so not while keeper starts, nor all the while the server is out of reach. One
+/// that is not linked and has no drive on this device keeps nobody waiting. Ask this before
+/// the drives, so that those which open in between are among them.
+#[must_use]
+pub fn are_all(hq: &Hq) -> bool {
+    let holder = hq.status().borrow().holder.clone();
+    if matches!(holder, None | Some(HqHolderVm::Failed)) {
+        return false;
+    }
+    let view = hq.domains().borrow().clone();
+    match view.state {
+        DomainsState::NotConnected | DomainsState::Removed => return true,
+        DomainsState::Reading | DomainsState::Offline if view.domains.is_empty() => return false,
+        DomainsState::Reading | DomainsState::Offline | DomainsState::Current => {}
+    }
+    let has_none = |domain: &str| {
+        ports::open_files_here(hq, domain)
+            .and_then(|files| files.held_drives().map_err(|error| error.to_string()))
+            .is_ok_and(|drives| drives.is_empty())
+    };
+    let domains = view.domains.iter().map(|entry| entry.name.as_str());
+    domains
+        .into_iter()
+        .all(|domain| hq.domain_link(domain).is_some() || has_none(domain))
 }
 
 /// `writes` as discovery's word for it (`open`, `shadow`).

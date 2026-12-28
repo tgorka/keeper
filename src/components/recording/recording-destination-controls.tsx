@@ -380,7 +380,7 @@ export function RecordingDestinationControls({
     const refused = await applyRecordingSettings({
       ...live,
       // From here on it is a choice, whatever stood here for one.
-      destinationStandsIn: false,
+      destinationStandsIn: undefined,
       ...patch,
     });
     setDestinationRefusal(refused);

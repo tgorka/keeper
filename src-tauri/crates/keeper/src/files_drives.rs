@@ -263,27 +263,17 @@ pub(crate) fn held() -> Vec<HeldDrive> {
     out
 }
 
-/// Whether [`held`] says which drives there are, or nobody knows yet. A drive opens only
-/// once the agents server has said in this run that its domain is this device's
-/// ([`is_settled`]), so until then, and all the while the server is not reached, one that
-/// is not among them may be there all the same.
+/// Whether [`held`] names every drive there is here, or some may only not be open yet
+/// (`keeper_daemon::window::drives::are_all`): keeper has just started, or the agents server
+/// is out of reach. Ask this before the drives.
+#[cfg(desktop)]
 pub(crate) fn are_listed() -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         return daemon::keeperds::are_listed();
     }
     crate::hq_ipc::started()
-        && crate::hq_ipc::service().is_none_or(|hq| is_settled(hq.domains().borrow().state))
-}
-
-/// Whether the domains are what they will be for now: the server has said them, or there is
-/// none to ask.
-pub(crate) fn is_settled(state: keeper_accounts::view::DomainsState) -> bool {
-    use keeper_accounts::view::DomainsState;
-    match state {
-        DomainsState::Reading | DomainsState::Offline => false,
-        DomainsState::NotConnected | DomainsState::Current | DomainsState::Removed => true,
-    }
+        && crate::hq_ipc::service().is_none_or(|hq| keeper_daemon::window::drives::are_all(&hq))
 }
 
 /// `domain` opened with a transfer (a fetch may follow). In daemon mode the

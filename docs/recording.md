@@ -381,7 +381,9 @@ that too: a recording that begins is worth more than one that does not. Changing
 another recording setting meanwhile never changes where recordings go.
 
 A drive brings what other computers record into it, unfinished sessions among
-them. keeper finishes after a crash only the sessions this computer began.
+them. keeper finishes after a crash only the sessions this computer began. If
+keeper's own data is made anew here, it is another computer to itself, and what
+it left unfinished before stays so.
 
 ### The whole path, in one card
 
