@@ -39,6 +39,7 @@ import {
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
 import { FACE_FILTER, RIVER_MENU, SEARCH_ANSWER } from "../pressed";
 import RiverView from "../river-view";
+import type { JourneyShell } from "../shell-port";
 import type { PlaceVm } from "./contract";
 
 // A menu comes with its press (`pressed.test.tsx`): here it is there at once.
@@ -682,6 +683,51 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     } finally {
       resetRequestedPlaceForTest();
       resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("opens the file of a row over the feature it is a row of, and goes to what is a folder (E03-REQ-01)", async () => {
+    rig();
+    const LeafViewer: JourneyShell["LeafViewer"] = ({ node }) => <p>{`The file ${node.id}`}</p>;
+    const row = (id: string, title: string) => ({
+      id,
+      title,
+      opens: true,
+      target: { to: "file" as const, link: nodeLink("tgdrive", id) },
+    });
+    const rows = [row("f-notes-0", "A conflict"), row(RIVER_IDS.notes, "What became a folder")];
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages" ? { ...place, face: { ...place.face, rows } } : place,
+    );
+    await opened({ places, shell: { LeafViewer } });
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open What became a folder/ }));
+    await screen.findByRole("list", { name: "Notes entries" });
+    fireEvent.click(back());
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open A conflict/ }));
+    expect(await screen.findByText("The file f-notes-0")).toBeInTheDocument();
+  });
+
+  it("says nothing itself of a node it does not know when somebody else has the file", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      await opened();
+      const onMissing = vi.fn();
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-nowhere"), { open: true, onMissing });
+      });
+      await waitFor(() => expect(onMissing).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("alert")).toBeNull();
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-nowhere"));
+      });
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+    } finally {
+      resetRequestedPlaceForTest();
     }
   });
 

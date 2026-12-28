@@ -166,7 +166,11 @@ function itemRow(
     target:
       nodeId === null
         ? leadTo({ to: "files", domain, drive, folder, entryId })
-        : { to: "node", link: nodeLink(domain, nodeId) },
+        : // A kept page is pressed to see it here, not to go to its address.
+          {
+            to: item.folder || item.source !== undefined ? "node" : "file",
+            link: nodeLink(domain, nodeId),
+          },
     acts,
   };
 }
@@ -202,7 +206,7 @@ function doneRows(filing: FilingState | undefined, left: readonly LeftBehind[]):
       target:
         nodeId === null
           ? leadTo({ to: "files", domain, drive: into.drive, folder: into.path, entryId })
-          : { to: "node", link: nodeLink(domain, nodeId) },
+          : { to: item.folder ? "node" : "file", link: nodeLink(domain, nodeId) },
       acts,
     });
   }

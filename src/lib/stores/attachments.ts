@@ -4,12 +4,11 @@
  * A vanilla zustand store (created outside React, like {@link composerStore}) that
  * holds the composer's ephemeral tray of attachments awaiting Send. It is pure UI
  * state — never a source of truth, never anything from Rust, and it never issues
- * IPC. Attachments enter as one of two ingestion shapes and never as base64/JSON
- * media over IPC:
+ * IPC. Attachments enter as one of two ingestion shapes:
  *  - `path`: an OS file path (composer attach button + native drag-drop) — the Rust
  *    core reads the file itself, so no bytes cross IPC.
  *  - `bytes`: raw bytes for a path-less pasted clipboard image — dispatched as a
- *    raw binary IPC body (never base64/JSON).
+ *    raw binary IPC body (`@/lib/ipc/binary-body`).
  *
  * Each entry carries an opaque client `id` so a chip can be removed (a pre-upload
  * cancel) without needing the path/bytes to be unique.
@@ -33,7 +32,7 @@ export interface BytesAttachment {
   /** Opaque client id for removal (a pre-upload cancel). */
   id: string;
   kind: "bytes";
-  /** The raw image bytes; dispatched as a raw binary IPC body (never base64). */
+  /** The raw image bytes; dispatched as a raw binary IPC body. */
   bytes: ArrayBuffer;
   /** The (synthesized) display filename for the chip and the sent event. */
   filename: string;

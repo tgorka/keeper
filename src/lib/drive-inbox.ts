@@ -7,6 +7,7 @@
  * and its domain declares `keeper:target`. One that is not shaped so yet, an older `00-inbox` too, has
  * none, and everything there goes where it always went (E04-REQ-04).
  */
+import { askGraph } from "@/lib/ask-graph";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphFindOutput, GraphViewNodeOutput } from "@/lib/core/gen/operations";
 
@@ -167,7 +168,7 @@ export const liesIn = (inbox: Pick<Inbox, "path">, path: string): boolean =>
 
 /** Where each item of the domain is meant to go, by its node. */
 async function targets(client: CoreClient, at: DomainVm) {
-  const answer = await client.call("graph.cypher", {
+  const answer = await askGraph(client, {
     target: { server: at.server, domain: at.domain },
     query: `MATCH (item)-[:\`${TARGET}\`]->(place) RETURN item, place`,
     limit: MOST_TARGETS,
