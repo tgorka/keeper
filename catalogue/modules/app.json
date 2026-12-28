@@ -533,6 +533,15 @@
                   "null"
                 ]
               },
+              "folders": {
+                "description": "Places in the drives' folders with a change that is not sent, a deletion or a move too.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "graph": {
                 "format": "uint32",
                 "minimum": 0,

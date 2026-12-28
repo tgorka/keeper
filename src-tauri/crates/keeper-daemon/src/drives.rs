@@ -201,6 +201,14 @@ impl Drives {
         cards.get(drive).cloned()
     }
 
+    /// How many places in the folders of `domain`'s drives have a change that is not sent;
+    /// `None` before write-back came to the domain.
+    pub(crate) fn unsent(&self, domain: &str) -> Option<u32> {
+        let cards = self.cards().get(domain).cloned()?;
+        let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+        u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
+    }
+
     /// The domains write-back follows now.
     #[must_use]
     pub fn followed(&self) -> Vec<String> {
@@ -457,6 +465,50 @@ mod tests {
     use super::{
         next_write_back_wait, Drives, Pass, Said, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP,
     };
+
+    /// Asked whether keeper may be closed, a card says what it still owes the drive, and not
+    /// what waits for a person alone.
+    #[test]
+    fn safe_to_close_counts_what_the_cards_of_a_domain_owe() {
+        use keeper_files::writeback::{WriteBackProblem, WriteBackProblemVm, WriteBackVm};
+        let drives = Drives::default();
+        assert_eq!(drives.unsent("alpha"), None, "nobody looked");
+        let cards = WriteBack::new().cards();
+        drives.cards().insert("alpha".to_owned(), cards.clone());
+        assert_eq!(drives.unsent("alpha"), Some(0));
+        let line = |problem: WriteBackProblem| WriteBackProblemVm {
+            path: "a.txt".to_owned(),
+            escaped: None,
+            problem,
+            sentence: problem.sentence().to_owned(),
+        };
+        let card = |problems: &[WriteBackProblem], settling: usize| WriteBackVm {
+            domain: "alpha".to_owned(),
+            drive: "own".to_owned(),
+            warning: None,
+            error: None,
+            problems: problems.iter().copied().map(line).collect(),
+            settling: vec!["b.txt".to_owned(); settling],
+            uploading: None,
+            conflicts: vec!["c.txt".to_owned()],
+        };
+        let theirs = card(
+            &[WriteBackProblem::NameRefused, WriteBackProblem::HeldDeleted],
+            0,
+        );
+        cards.lock().unwrap().insert("theirs".to_owned(), theirs);
+        assert_eq!(drives.unsent("alpha"), Some(0));
+        let own = card(
+            &[
+                WriteBackProblem::WaitingForNetwork,
+                WriteBackProblem::Failed,
+            ],
+            1,
+        );
+        cards.lock().unwrap().insert("own".to_owned(), own);
+        assert_eq!(drives.unsent("alpha"), Some(3));
+        assert_eq!(drives.unsent("beta"), None);
+    }
 
     #[test]
     fn a_failed_pass_is_said_once_until_it_is_another_or_one_ran() {

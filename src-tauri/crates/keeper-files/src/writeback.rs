@@ -172,6 +172,24 @@ impl WriteBackProblem {
             Self::MovedElsewhere => MOVED_ELSEWHERE_SENTENCE,
         }
     }
+
+    /// Whether keeper still has something to send of it by itself. The others stay as they
+    /// are until a person does something, whether keeper runs or not.
+    fn is_unsent(self) -> bool {
+        match self {
+            Self::ChangedWhileUploading | Self::WaitingForNetwork | Self::Failed => true,
+            Self::Unspellable
+            | Self::CaseCollision
+            | Self::NameRefused
+            | Self::MovedAsNew
+            | Self::KeptOnDisk
+            | Self::Unlistable
+            | Self::OpenUnknown
+            | Self::KeptLocally
+            | Self::HeldDeleted
+            | Self::MovedElsewhere => false,
+        }
+    }
 }
 
 /// One line of the folder card.
@@ -243,6 +261,14 @@ impl WriteBackVm {
             uploading: None,
             conflicts: Vec::new(),
         }
+    }
+
+    /// How many places of the folder have a change that is not sent, as the last pass found
+    /// them. A new file is in the queue as well.
+    #[must_use]
+    pub fn unsent(&self) -> usize {
+        let named = self.problems.iter().filter(|line| line.problem.is_unsent());
+        named.count() + self.settling.len()
     }
 }
 

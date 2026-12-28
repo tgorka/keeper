@@ -83,6 +83,11 @@ pub trait Shell: Send + Sync + 'static {
     fn close_facts(&self) -> crate::shell::WindowFacts {
         crate::shell::WindowFacts::default()
     }
+    /// How many places in the folders of `domain`'s drives have a change that is not sent;
+    /// `None` where this process does not know.
+    fn folder_changes(&self, _domain: &str) -> Option<u32> {
+        None
+    }
     /// This process's own window, which its socket opens at an `open_window`
     /// frame ([`Core::follow_switch`]; companion E04 S4). A shell with none:
     /// `None`, and the socket does not know the frame.

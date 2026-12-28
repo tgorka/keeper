@@ -562,7 +562,7 @@ that closing cuts or loses. The changes of `15` are on this device's disk and ar
 promises that nothing else is in the way: where a change waits and one of the others is unknown, the answer is `3`.
 
 ```json
-{"status":"blocked","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":2,"unsaved_drafts":0,"uploads":0},"waits":[{"files":3,"graph":0,"jobs":0,"outbox":1,"live_drafts":0}]}
+{"status":"blocked","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":2,"unsaved_drafts":0,"uploads":0},"waits":[{"files":3,"folders":0,"graph":0,"jobs":0,"outbox":1,"live_drafts":0}]}
 ```
 
 - A fact that is not known is `null`.
@@ -570,11 +570,13 @@ promises that nothing else is in the way: where a change waits and one of the ot
   `unsaved_drafts` are session texts, threads, message edits, files not sent with a message, approval edits and a room
   that is not made yet. They are the counts the quit question goes by. What is typed into a field that keeps nothing
   (the name of a new group, a setting) is not counted.
-- `waits` has one entry for each domain this device works in, without its name: file changes, graph changes, jobs,
-  commits, and live files that owe their server something. A file change counts until the server has its bytes, also
-  while it pauses after a refusal or nobody said what became of it. One change can be in two of these counts. Domains
-  that are not in the socket's reach are in it too. A domain that should be open and is not has five `null`s. A domain
-  the person left has no entry: nothing is sent from its copy any more.
+- `waits` has one entry for each domain this device works in, without its name: file changes, changes in the drives'
+  folders, graph changes, jobs, commits, and live files that owe their server something. A file change counts until the
+  server has its bytes, also while it pauses after a refusal or nobody said what became of it. `folders` is what the
+  drives' cards say is not sent yet, a deletion and a move too, as the last look at the folders found it; it is `null`
+  until keeper has looked. What only a person can settle, as a name the drive cannot have, is not in it. One change can
+  be in two of these counts. Domains that are not in the socket's reach are in it too. A domain that should be open and
+  is not has six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
 - Behind the window's lock page nothing can be typed, so such a window holds nothing, but for a text the disk refused.
 - The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
 

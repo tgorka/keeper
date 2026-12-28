@@ -77,6 +77,10 @@ impl keeper_daemon::Shell for ShellPorts {
             .unwrap_or_default()
     }
 
+    fn folder_changes(&self, domain: &str) -> Option<u32> {
+        crate::files_ipc::unsent_in_folders(domain)
+    }
+
     fn window(&self) -> Option<Arc<dyn keeper_daemon::Launcher>> {
         let app = crate::module_ports::app()?.clone();
         Some(Arc::new(crate::wire_open::OwnWindow(app)))

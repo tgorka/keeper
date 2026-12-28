@@ -476,6 +476,7 @@ pub(crate) struct CloseWindow {
     starting: Arc<Mutex<Starting>>,
     data: PathBuf,
     uploads: crate::window::Uploads,
+    pub(crate) drives: Arc<Drives>,
 }
 
 impl CloseWindow {
@@ -1551,6 +1552,7 @@ impl Headless {
                 starting: Arc::clone(&starting),
                 data: data_dir.clone(),
                 uploads: window_host.uploads().clone(),
+                drives: Arc::clone(&drives),
             },
             hq.as_ref().map(DaemonHq::hq),
         )?;
@@ -2344,6 +2346,7 @@ mod cooldown_tests {
             starting: Arc::default(),
             data: dir.path().to_owned(),
             uploads: Default::default(),
+            drives: Arc::default(),
         };
         assert_eq!(window.clone().facts().await.recording, Some(false));
         window.starting.lock().unwrap().active = true;

@@ -1208,9 +1208,14 @@ fn an_offline_delete_of_a_pinned_file_survives_the_reconnect_round() {
     a.replica.set_online(false);
     fs::remove_file(a.path("Docs/gone.txt")).expect("deleted offline");
     let _ = settle(&a, &mut wb);
+    // Whoever asks whether keeper may be closed hears of it from the card alone.
+    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent();
+    assert!(a.files.pending().expect("queue").is_empty());
+    assert_eq!(owes(&wb), 1);
     a.replica.set_online(true);
     let _ = a.files.on_round().expect("round");
     let _ = settle(&a, &mut wb);
+    assert_eq!(owes(&wb), 0);
     assert!(
         !a.path("Docs/gone.txt").exists(),
         "the deleted file came back"

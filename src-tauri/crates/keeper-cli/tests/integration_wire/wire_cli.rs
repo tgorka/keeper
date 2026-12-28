@@ -1304,6 +1304,7 @@ fn at_rest() -> keeper_app_api::CloseBlockers {
 fn nothing_waits() -> keeper_app_api::WaitingChanges {
     keeper_app_api::WaitingChanges {
         files: Some(0),
+        folders: Some(0),
         graph: Some(0),
         jobs: Some(0),
         outbox: Some(0),
@@ -1397,6 +1398,13 @@ async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
             "file change",
             rest(),
             waits(|w| w.files = Some(1)),
+            15,
+            "blocked",
+        ),
+        (
+            "folder change",
+            rest(),
+            waits(|w| w.folders = Some(1)),
             15,
             "blocked",
         ),
@@ -1525,13 +1533,13 @@ async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
         waits(|w| w.files = Some(3)),
     );
     let (_, out, _) = safe_to_close(dir.path(), &["--json"]).await;
-    let nothing = json!({"files":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0});
+    let nothing = json!({"files":0,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0});
     assert_eq!(
         doc(&out),
         json!({"status":"blocked",
             "blocks":{"recording":false,"device_fetch":false,"unsaved_files":2,"unsaved_drafts":0,
                 "transcription":false,"uploads":null},
-            "waits":[nothing, {"files":3,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]})
+            "waits":[nothing, {"files":3,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]})
     );
     let (code, words, _) = safe_to_close(dir.path(), &[]).await;
     assert_eq!(code, Some(12));

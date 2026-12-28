@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/app.json` these types were generated from. */
-export const MODULE_DIGEST = "cd73bb3ca6a7062b8a6141cc7a096cdc632a96124642f74b07df58c7024bf5c8";
+export const MODULE_DIGEST = "ac018aa3ae59b3ed4fcd17d65610fc42568cfa80a6969afde9967360ad78d902";
 
 export type AppCapabilitiesVm = {
   operations: Array<OperationAvailabilityVm>;
@@ -154,6 +154,10 @@ export type VersionVm = {
  */
 export type WaitingChanges = {
   files?: number | null;
+  /**
+   * Places in the drives' folders with a change that is not sent, a deletion or a move too.
+   */
+  folders?: number | null;
   graph?: number | null;
   jobs?: number | null;
   live_drafts?: number | null;

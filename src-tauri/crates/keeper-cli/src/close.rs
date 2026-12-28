@@ -213,6 +213,7 @@ fn human(report: Option<&SafeToCloseVm>) -> String {
         "Changes not sent yet, kept on this device (one can be in two counts)",
         &[
             (of(|domain| domain.files), "file changes"),
+            (of(|domain| domain.folders), "changes in folders"),
             (of(|domain| domain.graph), "graph changes"),
             (of(|domain| domain.jobs), "jobs"),
             (of(|domain| domain.outbox), "commits"),

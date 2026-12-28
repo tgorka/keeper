@@ -13,19 +13,33 @@ pub(crate) enum Window {
     Embedded(Arc<dyn crate::Shell>),
 }
 
+impl Window {
+    fn folder_changes(&self, domain: &str) -> Option<u32> {
+        match self {
+            Self::Attached(window) => window.drives.unsent(domain),
+            Self::Embedded(shell) => shell.folder_changes(domain),
+        }
+    }
+}
+
 pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::CloseProvider {
     Arc::new(move || {
         let hq = hq.clone();
         let window = window.clone();
         Box::pin(async move {
+            let folders = window.clone();
             let waits = tokio::task::spawn_blocking(move || {
-                let domains = hq?.domain_queues()?;
-                Some(
-                    domains
-                        .into_iter()
-                        .map(|domain| domain.map(counts).unwrap_or_default())
-                        .collect(),
-                )
+                let domains = hq?.domain_queues()?.into_iter();
+                let waiting = domains.map(|domain| {
+                    let domain = domain?;
+                    // What was written here for no server is in no drive.
+                    let folders = domain
+                        .name
+                        .as_deref()
+                        .map_or(Some(0), |name| folders.folder_changes(name));
+                    Some(counts(domain, folders))
+                });
+                Some(waiting.map(Option::unwrap_or_default).collect())
             })
             .await
             .ok()
@@ -54,7 +68,7 @@ pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::C
     })
 }
 
-fn counts(domain: DomainQueues) -> WaitingChanges {
+fn counts(domain: DomainQueues, folders: Option<u32>) -> WaitingChanges {
     let layout = keeper_files::Layout::under(&domain.files);
     let files = keeper_files::queue::Queue::new(layout.queue_file.clone());
     let jobs = keeper_jobs::queue::Queue::new(domain.jobs.join(keeper_jobs::QUEUE_FILE));
@@ -63,6 +77,7 @@ fn counts(domain: DomainQueues) -> WaitingChanges {
             .load()
             .ok()
             .and_then(|puts| u32::try_from(puts.iter().filter(|put| !put.landed).count()).ok()),
+        folders,
         graph: databases::unresolved_graph_intents_untouched(&domain.graph).ok(),
         jobs: jobs.load().ok().and_then(|kept| {
             u32::try_from(

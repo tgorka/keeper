@@ -1740,6 +1740,14 @@ async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings
     drop(headless.stop().await);
 }
 
+/// Soon after its start keeper knows of the sound device and of the drives' folders.
+async fn has_looked(headless: &Headless) -> bool {
+    eventually(Duration::from_secs(5), || {
+        crate::device_source::here().is_some() && !headless.drives().followed().is_empty()
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     use crate::shell::WindowFacts;
@@ -1754,6 +1762,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
         .await;
     let wire = Client::connect(dir.path(), "close-test").await.unwrap();
     let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    assert!(has_looked(&headless).await);
     let absent = check().await.unwrap();
     assert_eq!(absent["status"], "safe", "{absent}");
     assert!(!dir.path().join("shell.lock").exists());
@@ -1852,7 +1861,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
             "status":"safe",
             "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
                 "unsaved_drafts":0,"transcription":false,"uploads":0},
-            "waits":[{"files":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]
+            "waits":[{"files":0,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]
         })
     );
     let ticket = headless
@@ -1978,7 +1987,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
             "status":"blocked",
             "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
                 "unsaved_drafts":0,"transcription":false,"uploads":0},
-            "waits":[{"files":1,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":2}]
+            "waits":[{"files":1,"folders":0,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":2}]
         })
     );
     let after = beside();
@@ -2013,11 +2022,7 @@ async fn safe_to_close_is_not_safe_over_a_queue_that_waits_or_cannot_be_read() {
     .await;
     let wire = Client::connect(dir.path(), "close-test").await.unwrap();
     let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
-    assert!(
-        eventually(Duration::from_secs(5), || crate::device_source::here()
-            .is_some())
-        .await
-    );
+    assert!(has_looked(&headless).await);
     assert_eq!(check().await.unwrap()["status"], "safe");
 
     let files = replica.with_extension("files");
@@ -2094,6 +2099,7 @@ async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
     };
     let channel = attach_window(&headless, report(), Window(Box::new(move || facts))).await;
     let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    assert!(has_looked(&headless).await);
     let answer = wire
         .call("app.safe_to_close", json!({}), door(Door::Cli))
         .await
@@ -2102,8 +2108,8 @@ async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
     assert_eq!(
         answer["waits"],
         json!([
-            {"files":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0},
-            {"files":null,"graph":null,"jobs":null,"outbox":null,"live_drafts":null}
+            {"files":0,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0},
+            {"files":null,"folders":null,"graph":null,"jobs":null,"outbox":null,"live_drafts":null}
         ])
     );
     drop(channel);

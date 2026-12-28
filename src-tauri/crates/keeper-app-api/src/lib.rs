@@ -223,6 +223,8 @@ impl CloseBlockers {
 #[serde(deny_unknown_fields)]
 pub struct WaitingChanges {
     pub files: Option<u32>,
+    /// Places in the drives' folders with a change that is not sent, a deletion or a move too.
+    pub folders: Option<u32>,
     pub graph: Option<u32>,
     pub jobs: Option<u32>,
     pub outbox: Option<u32>,
@@ -235,6 +237,7 @@ impl WaitingChanges {
     pub fn any(&self) -> Option<bool> {
         let counts = [
             self.files,
+            self.folders,
             self.graph,
             self.jobs,
             self.outbox,

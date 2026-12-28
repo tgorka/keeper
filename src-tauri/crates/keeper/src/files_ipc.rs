@@ -137,6 +137,15 @@ pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> 
     cards.get(drive).cloned()
 }
 
+/// How many places in the folders of `domain`'s drives have a change that is not sent, as this
+/// process' own write-back found them; `None` before it came to the domain.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn unsent_in_folders(domain: &str) -> Option<u32> {
+    let cards = write_back_cards().get(domain).cloned()?;
+    let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+    u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
+}
+
 fn refusal(message: String) -> IpcError {
     IpcError {
         code: IpcErrorCode::Internal,

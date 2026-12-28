@@ -312,6 +312,8 @@ impl std::fmt::Debug for DomainLink {
 /// A mounted domain's durable queues, all from one configuration. The
 /// replica's own count is the one its owner publishes, even when offline.
 pub struct DomainQueues {
+    /// Which domain it is, for its host alone; `None` of what was written here for no server.
+    pub name: Option<String>,
     pub files: PathBuf,
     pub graph: PathBuf,
     pub jobs: PathBuf,
@@ -821,8 +823,9 @@ impl Hq {
         if self.stopped.load(Ordering::SeqCst) || !matches!(inner.local_open, LocalOpen::Open) {
             return None;
         }
-        let queues = |file: PathBuf, state: ReplicaState| {
+        let queues = |name: Option<&String>, file: PathBuf, state: ReplicaState| {
             (state.link != LinkState::Closed).then(|| DomainQueues {
+                name: name.cloned(),
                 files: file.with_extension("files"),
                 graph: file.with_extension("graph-queue"),
                 jobs: file.with_extension("jobs"),
@@ -838,12 +841,12 @@ impl Hq {
             let of = inner.holding.as_ref().zip(inner.pairing.as_ref());
             let held = of.and_then(|(server, pairing)| {
                 let file = databases::replica(&data, server, &db.name, &pairing.actor_id);
-                queues(file, db.replica.state())
+                queues(Some(&db.name), file, db.replica.state())
             });
             slots.insert(&db.name, held);
         }
         let local = inner.local.as_ref();
-        let local = local.map(|local| queues(databases::local_replica(&data), local.state()));
+        let local = local.map(|local| queues(None, databases::local_replica(&data), local.state()));
         Some(slots.into_values().chain(local).collect())
     }
 
