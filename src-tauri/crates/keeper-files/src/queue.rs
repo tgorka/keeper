@@ -452,21 +452,22 @@ pub(crate) fn lock_queue_file(queue_file: &std::path::Path) -> Result<QueueLock,
 /// iPhone gives an app another one with an update, and a build with another signature may take
 /// keeper's own data into a folder of its own. So each folder that has the name of one keeper is in
 /// now, the one of its `state` or `tmp` and `Library` beside it, is looked for under that one.
+///
+/// The queue is read all the time, also while the disk of a person's file is away and does not answer.
+/// So names are compared first, then keeper's own side is asked, and the old folder last.
 fn moved_with_the_app(file: &Path, state: &Path, tmp: &Path) -> Option<PathBuf> {
-    if file.is_file() {
-        return None;
-    }
     let library = tmp.with_file_name("Library");
     for new in state.ancestors().chain([tmp, library.as_path()]) {
         let Some(name) = new.file_name() else {
             continue;
         };
         for old in file.ancestors().skip(1) {
-            if old.file_name() != Some(name) {
+            if old == new || old.file_name() != Some(name) {
                 continue;
             }
             let now = new.join(file.strip_prefix(old).ok()?);
-            if now.is_file() && !old.exists() {
+            // One that cannot be asked about is not gone.
+            if now.is_file() && matches!(old.try_exists(), Ok(false)) {
                 return Some(now);
             }
         }
@@ -1244,9 +1245,33 @@ mod tests {
         assert_eq!(moved_with_the_app(&gone, &state, Path::new("/tmp")), None);
     }
 
+    /// Permission denied is what a disk says that is there and not to be read.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_asked_about_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = Phone(tempfile::tempdir().expect("a home"));
+        let state = home.at("ana", "keeper/one/alpha/ana.files");
+        home.has("ana", "keeper/one/notes/a.md");
+        let file = home.has("disk", "keeper/one/notes/a.md");
+        let mode = |mode| {
+            let disk = home.0.path().join("disk");
+            std::fs::set_permissions(disk, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        mode(0o000);
+        let is_closed = file.try_exists().is_err();
+        let now = moved_with_the_app(&file, &state, Path::new("/tmp"));
+        mode(0o755);
+        // Root may read all the same, and then there is nothing to try.
+        assert!(!is_closed || now.is_none(), "{now:?}");
+    }
+
     #[test]
     fn the_queue_tells_where_a_moved_body_lies_now() {
-        let phone = Phone(tempfile::tempdir().expect("a phone"));
+        // Not below `tmp`, or that would be one of its own folders.
+        let tests = std::env::current_exe().expect("this test");
+        let tests = tests.parent().expect("its folder");
+        let phone = Phone(tempfile::tempdir_in(tests).expect("a phone"));
         let cached = format!(
             "{}/hq/servers/one/alpha/ana.files/cache/sha256/ab",
             Phone::DATA
@@ -1255,12 +1280,23 @@ mod tests {
         put.body = Some(PendingBody::Source(phone.has("group/G1", &cached)));
         let mut gone = pending("r2", "gone.jpg");
         gone.body = Some(PendingBody::Source(phone.at("group/G1", "tmp/gone.jpg")));
-        let puts = [put, gone];
+        // A document that the system had laid in the app's own `tmp`.
+        let inbox = tempfile::tempdir().expect("an inbox");
+        std::fs::write(inbox.path().join("a.pdf"), "a").expect("a document");
+        let tmp = std::env::temp_dir();
+        let laid = inbox.path().strip_prefix(tmp.parent().expect("a parent"));
+        let laid = laid.expect("below tmp").join("a.pdf");
+        let mut document = pending("r3", "a.pdf");
+        document.body = Some(PendingBody::Source(
+            phone.0.path().join("app/A1").join(laid),
+        ));
+        let puts = [put, gone, document];
         let queue = |container| Queue::new(phone.state(container).join("files-queue.json"));
         queue("group/G1")
             .write_atomic(&puts, None)
             .expect("written");
-        assert_eq!(queue("group/G1").load_raw().expect("queue"), puts);
+        let now = queue("group/G1").load_raw().expect("queue");
+        assert_eq!(now[..2], puts[..2], "they lie where they were");
         phone.renamed("group/G1", "group/G2");
         let now = queue("group/G2").load_raw().expect("queue");
         assert_eq!(
@@ -1268,6 +1304,10 @@ mod tests {
             Some(PendingBody::Source(phone.at("group/G2", &cached)))
         );
         assert_eq!(now[1], puts[1], "what is nowhere keeps the path it had");
+        assert_eq!(
+            now[2].body,
+            Some(PendingBody::Source(inbox.path().join("a.pdf")))
+        );
     }
 
     /// A put as keeper kept it before a refusal had a place in it.
