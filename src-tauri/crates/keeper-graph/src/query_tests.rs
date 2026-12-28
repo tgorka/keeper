@@ -1,14 +1,14 @@
 //! The query path end to end on this host: real on-disk replicas seeded with
 //! accepted events (the shared algebra's), the real export and the real
-//! worker (`--profile graph-worker`, built once by cargo) as builder, query
-//! and inspect processes, real publication and recovery. The runtime class
-//! is the test class: a dev host is never the measured Linux class (Q6),
-//! which `runtime`'s and `ledger`'s guards cover.
+//! worker (`worker_for_tests`) as builder, query and inspect processes, real
+//! publication and recovery. The runtime class is the test class: a dev host
+//! is never the measured Linux class (Q6), which `runtime`'s and `ledger`'s
+//! guards cover.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 
@@ -21,60 +21,14 @@ use crate::protocol::change::{Change, ChangeOp, NodeFields};
 use crate::protocol::delta::Op;
 use crate::protocol::scope::event_op_id;
 use crate::protocol::worker::InspectEntity;
-use crate::runtime::VerifiedWorker;
 use crate::source::{Checkpoint, PrefixBatch, SourceError};
+use crate::worker_for_tests::worker;
 use keeper_graph_protocol::tag::normalise;
 use keeper_ports::Source;
 use keeper_ports::{ReplicaSpec, RowOp};
 use keeper_replica::SyncularReplica;
 
 const DB: &str = "work";
-
-static WORKER: LazyLock<PathBuf> = LazyLock::new(|| {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = std::process::Command::new(cargo)
-        .args([
-            "build",
-            "--quiet",
-            "--profile",
-            "graph-worker",
-            "-p",
-            "keeper-graph-query",
-            "--bins",
-            "--manifest-path",
-        ])
-        .arg(&manifest)
-        .status()
-        .expect("cargo runs");
-    assert!(status.success(), "the graph worker builds");
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/graph-worker/keeper-graph-query")
-        .canonicalize()
-        .expect("worker built")
-});
-
-/// The worker as shipped: `cargo build --profile graph-worker -p
-/// keeper-graph-query --bins`, once per test process (cargo serialises
-/// concurrent builds itself).
-fn worker() -> Arc<Runtime> {
-    let path: &Path = &WORKER;
-    let digest = {
-        use sha2::{Digest, Sha256};
-        let bytes = std::fs::read(path).expect("worker bytes");
-        Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    // The worker corroborates `no_new_privs` itself (its execution-class
-    // check), so the spawning test thread carries it, as agentd's do.
-    #[cfg(target_os = "linux")]
-    rustix::thread::set_no_new_privs(true).expect("no_new_privs");
-    Arc::new(Runtime::for_tests(
-        VerifiedWorker::open(path, Some(&digest)).expect("verified worker"),
-    ))
-}
 
 fn ulid(n: u32) -> String {
     format!("01JG{n:022}")
