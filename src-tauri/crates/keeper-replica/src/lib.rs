@@ -2560,8 +2560,14 @@ fn file_inode(path: &Path) -> Option<(u64, u64)> {
 }
 
 impl ReaderPool {
+    /// The file is there by now. Its folder is looked up once, here: a reader opens
+    /// with `SQLITE_OPEN_NOFOLLOW`, which a link above the file would refuse too.
     fn new(path: impl Into<String>) -> Self {
         let path = path.into();
+        let path = keeper_paths::sqlite::behind_its_links(Path::new(&path))
+            .into_os_string()
+            .into_string()
+            .unwrap_or(path);
         #[cfg(unix)]
         let expected_inode = file_inode(Path::new(&path));
         Self {
@@ -5636,6 +5642,14 @@ pub(crate) mod tests {
             "unexpected error: {text}"
         );
 
+        // Nor behind a linked folder, as a phone's is: only the links above it are followed.
+        let linked = dir.path().join("user0");
+        std::os::unix::fs::symlink(dir.path(), &linked).expect("a linked folder");
+        let pool = ReaderPool::new(linked.join("real.sqlite").to_str().expect("utf8"));
+        assert!(pool
+            .with_reader(|reader| reader.query_snapshot("SELECT id FROM messages", &[], &[]))
+            .is_err());
+
         // Also prove `FileQuerySnapshotReader` itself refuses a symlink via
         // `SQLITE_OPEN_NOFOLLOW` even without `ReaderPool`'s inode guard.
         let mut raw = FileQuerySnapshotReader::new(real_spec.path.to_str().expect("utf8"));
@@ -5645,6 +5659,54 @@ pub(crate) mod tests {
             "FileQuerySnapshotReader must open with SQLITE_OPEN_NOFOLLOW"
         );
 
+        replica.close();
+        replica.join();
+    }
+
+    /// Android's `/data/user/0` and an iPhone's `/var` are links, and keeper's data lies below them.
+    #[cfg(unix)]
+    #[test]
+    fn a_replica_whose_folder_lies_behind_a_link_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("data");
+        std::fs::create_dir(&real).expect("a folder");
+        let link = dir.path().join("user0");
+        std::os::unix::fs::symlink(&real, &link).expect("a link");
+
+        let replica = SyncularReplica::open(local(link.join("ann.sqlite"))).expect("opens");
+        replica.mutate(vec![message("m-1")]).expect("writes");
+        let rows = replica
+            .query("SELECT id FROM messages", &[])
+            .expect("reads behind the link");
+        assert_eq!(rows.len(), 1);
+        replica.close();
+        replica.join();
+    }
+
+    /// The folder is looked up once, at the opening: where its link leads later is nobody's way in.
+    #[cfg(unix)]
+    #[test]
+    fn a_folders_link_that_is_turned_after_the_opening_leads_nobody_elsewhere() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = dir.path().join("user0");
+        for (folder, id) in [("decoy", "decoy-1"), ("data", "real-1")] {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).expect("a folder");
+            let made = SyncularReplica::open(local(folder.join("ann.sqlite"))).expect("opens");
+            made.mutate(vec![message(id)]).expect("writes");
+            made.close();
+            made.join();
+        }
+        std::os::unix::fs::symlink(dir.path().join("data"), &link).expect("a link");
+        let replica = SyncularReplica::open(local(link.join("ann.sqlite"))).expect("opens");
+
+        std::fs::remove_file(&link).expect("unlinks");
+        std::os::unix::fs::symlink(dir.path().join("decoy"), &link).expect("turned");
+        let rows = replica
+            .query("SELECT id FROM messages", &[])
+            .expect("reads on");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "real-1");
         replica.close();
         replica.join();
     }

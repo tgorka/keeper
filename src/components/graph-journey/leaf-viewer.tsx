@@ -402,7 +402,8 @@ async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
 
 /**
  * Read what the viewer shows for `node`: its entry, the body brought into the cache (reporting the
- * downloading phase when it is not here), then its text, PDF bytes or media viewer.
+ * downloading phase when it is not here), then its text, PDF bytes or media viewer. `ofEntry` is a file
+ * the map has no node for: what it is, its own name and media type say.
  *
  * A body that is here is handed out only once the server lets this person have it, and that is asked
  * for the file and again for its text (`Files::may_hand_out`, 119.6). So both are asked at once where the
@@ -415,17 +416,21 @@ async function read(
   node: GraphRiverNodeVm,
   onPhase: (phase: LoadingPhase) => void,
   onEntryId?: (entryId: string) => void,
+  ofEntry?: string,
 ): Promise<Shown> {
   onPhase("resolving");
-  const answer = await client.call("graph.view_node", {
-    target: { server: domain.server, domain: domain.domain },
-    node: node.id,
-  });
-  const entryId = answer.locator?.entry_id ?? null;
+  const { locator } =
+    ofEntry === undefined
+      ? await client.call("graph.view_node", {
+          target: { server: domain.server, domain: domain.domain },
+          node: node.id,
+        })
+      : { locator: { entry_id: ofEntry, format: null } };
+  const entryId = locator?.entry_id ?? null;
   if (entryId === null || entryId === "") return { kind: "no-file" };
   onEntryId?.(entryId);
 
-  const locatorFormat = answer.locator?.format ?? null;
+  const locatorFormat = locator?.format ?? null;
   // When the drive's locator format itself names a format keeper cannot draw from cache (e.g.
   // `docx`, `pptx`, `xlsx`), skip bringing bytes to this device. Never decide from `node.title`:
   // a title like `Release 0.14.2` is not a file extension (C1-REQ-07).
@@ -463,7 +468,19 @@ async function read(
   early?.catch((error: unknown) => {
     if (coming && notHere(error)) onPhase("downloading");
   });
-  const meta = await filesReadonlyGet(domain.domain, entryId);
+  const got = await filesReadonlyGet(domain.domain, entryId);
+  // Of a file without a node the title is its own name in the drive, and no words of a person's.
+  const meta =
+    ofEntry === undefined || got?.name
+      ? got
+      : {
+          media_type: null,
+          size_bytes: null,
+          fetched: false,
+          drive_id: null,
+          ...got,
+          name: node.title,
+        };
   coming = false;
   const viewerName = leafViewerName(locatorFormat, meta);
   const name = leafFileName(node.title, locatorFormat, meta);
@@ -540,6 +557,12 @@ export interface LeafViewerProps {
   domain: DomainVm;
   /** The row opened. */
   node: GraphRiverNodeVm;
+  /**
+   * It was opened as this entry of its drive, for the map had no node for it: then `node` above is its name
+   * alone, and stays what it is for as long as the file is open (`src/lib/leaf-key.ts`). `node` here is what the
+   * map has got for it since. Until then nothing is offered that acts on a node.
+   */
+  entry?: { readonly id: string; readonly node: GraphRiverNodeVm | null };
   /** The path from the domain's root to the row's stone: the breadcrumb ends with the row. */
   path: readonly GraphRiverNodeVm[];
   /** Esc, the close button or Back to river (ignored when `standalone` is true unless provided). */
@@ -811,6 +834,7 @@ type PendingNav =
 export function LeafViewer({
   domain,
   node,
+  entry,
   path,
   onClose,
   onJump,
@@ -918,6 +942,11 @@ export function LeafViewer({
   shownRef.current = shown;
   const nodeRef = useRef(node);
   nodeRef.current = node;
+  const entryRef = useRef(entry);
+  entryRef.current = entry;
+  /** The file's node on the map; `null` while it has none. */
+  const known = entry === undefined ? node : entry.node;
+  const itself = known ?? node;
   const onFileResolvedRef = useRef(onFileResolved);
   onFileResolvedRef.current = onFileResolved;
   const onFileAccessLostRef = useRef(onFileAccessLost);
@@ -929,13 +958,11 @@ export function LeafViewer({
   /** The text an older version was put back over: its node hears of the new one once that is read. */
   const restoredOverRef = useRef<string | null>(null);
 
-  const nodeId = useCallback(
-    () =>
-      recreatedRef.current?.of === nodeRef.current.id
-        ? recreatedRef.current.id
-        : nodeRef.current.id,
-    [],
-  );
+  const nodeId = useCallback((): string | null => {
+    if (recreatedRef.current?.of === nodeRef.current.id) return recreatedRef.current.id;
+    const { current: entry } = entryRef;
+    return entry === undefined ? nodeRef.current.id : (entry.node?.id ?? null);
+  }, []);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset display name override when opening a different node.
   useEffect(() => {
@@ -1002,6 +1029,8 @@ export function LeafViewer({
             .setOpenLeafEntryId(domain.domain, nodeRef.current.id, resolvedEntryId);
         }
       },
+      // A save may have made it again as another entry.
+      entryRef.current && (openedRef.current?.entryId ?? entryRef.current.id),
     ).then(
       (next) => {
         if (!live) return;
@@ -1012,7 +1041,8 @@ export function LeafViewer({
         restoredOverRef.current = null;
         if (next.kind === "text") {
           onFileResolvedRef.current?.({ entryId: next.entryId, fileName: next.file.name });
-          const held = holdFile(domain.domain, next.entryId, nodeId(), next.file.name);
+          const its = nodeId();
+          const held = holdFile(domain.domain, next.entryId, its ?? next.entryId, next.file.name);
           heldRef.current = held;
           const keptComments = held.comments;
           setComments(keptComments);
@@ -1035,9 +1065,9 @@ export function LeafViewer({
             setDraft(next.text);
             setSavedText(next.text);
           }
-          if (before !== null) {
+          if (before !== null && its !== null) {
             const at = { server: domain.server, domain: domain.domain };
-            describeAnew(client, at, { nodeId: nodeId(), before }, next.text).then((notice) => {
+            describeAnew(client, at, { nodeId: its, before }, next.text).then((notice) => {
               if (live && notice !== null) setSaveError(notice);
             }, logLeafFailure);
           }
@@ -1096,11 +1126,15 @@ export function LeafViewer({
           (err.code === "NOT_FOUND" || err.code === "PERMISSION_DENIED" || err.code === "FORBIDDEN")
         ) {
           try {
-            const answer = await client.call("graph.view_node", {
-              target: { server: domain.server, domain: domain.domain },
-              node: nodeId(),
-            });
-            if (answer.locator?.entry_id) {
+            const node = nodeId();
+            const answer =
+              node === null
+                ? null
+                : await client.call("graph.view_node", {
+                    target: { server: domain.server, domain: domain.domain },
+                    node,
+                  });
+            if (answer?.locator?.entry_id) {
               entryId = answer.locator.entry_id;
               await filesReadonlyGet(domain.domain, entryId);
             } else {
@@ -1141,7 +1175,7 @@ export function LeafViewer({
       if (nextText === savedTextRef.current) return;
 
       if (entryId !== current.entryId) {
-        heldRef.current?.moved(entryId, nodeId());
+        heldRef.current?.moved(entryId, nodeId() ?? entryId);
         if (!standalone) {
           leafDraftsStore.getState().setOpenLeafEntryId(domain.domain, nodeRef.current.id, entryId);
         }
@@ -1182,10 +1216,12 @@ export function LeafViewer({
       {
         onEvent: (event) => {
           if (!live) return;
+          const node = nodeId();
           if (
             event.more ||
             event.changed.length === 0 ||
-            event.changed.includes(nodeId()) ||
+            node === null ||
+            event.changed.includes(node) ||
             event.changed.includes(nodeRef.current.id)
           ) {
             void refreshInPlace();
@@ -1537,7 +1573,7 @@ export function LeafViewer({
     shown.kind === "asset" ||
     shown.kind === "refused"
       ? shown.file.name
-      : node.title;
+      : itself.title;
   const name = displayNameOverride ?? baseName;
 
   useEffect(() => {
@@ -1630,7 +1666,8 @@ export function LeafViewer({
       setSaveError(null);
       setSaveMessage(null);
       try {
-        const document = { nodeId: nodeId(), before: savedText };
+        const its = nodeId();
+        const document = its === null ? undefined : { nodeId: its, before: savedText };
         const { entryId } = shown;
         const res = await saveFileText(client, domain, entryId, nextText, document, unsent);
         // Said of the text that was saved, whoever is here and whatever is open by now.
@@ -1961,7 +1998,7 @@ export function LeafViewer({
         onSelect: () => guardNav({ kind: "jump", node: parent, depth: path.length }),
       });
     }
-    const manageEntries: RiverMenuEntry[] = [
+    const manageEntries = (node: GraphRiverNodeVm): RiverMenuEntry[] => [
       { kind: "separator", id: "sep-manage" },
       {
         kind: "item",
@@ -1981,7 +2018,7 @@ export function LeafViewer({
       },
     ];
     entries.push(
-      ...(mayChange ? manageEntries : []),
+      ...(mayChange && known !== null ? manageEntries(known) : []),
       { kind: "separator", id: "sep-copy" },
       {
         kind: "item",
@@ -1995,19 +2032,19 @@ export function LeafViewer({
         id: "copy-link",
         label: "Copy keeper link",
         icon: <Copy className="size-3.5" />,
-        onSelect: () => void navigator.clipboard?.writeText(node.link).catch(logLeafFailure),
+        onSelect: () => void navigator.clipboard?.writeText(itself.link).catch(logLeafFailure),
       },
     );
     // Of a file that is open: a variant has no row of its own on the map (D-90).
-    if (mayChange) {
+    if (mayChange && known !== null) {
       entries.push({
         kind: "later",
         id: "variants",
         async load() {
           const { variantEntries } = await import("./variant-entries");
-          const place = { drive: domain, id: nodeId() };
+          const place = { drive: domain, id: nodeId() ?? known.id };
           // A file a save made again stands for another node by now.
-          const make = () => setActionDialog({ kind: "variant", node: { ...node, id: place.id } });
+          const make = () => setActionDialog({ kind: "variant", node: { ...known, id: place.id } });
           const acts = { open() {}, make };
           const entries = await variantEntries(client, [place], acts, "make");
           return dirtyRef.current
@@ -2033,15 +2070,15 @@ export function LeafViewer({
     },
     comments: () => setCommentsOpen((open) => !open),
     reload: () => guardNav({ kind: "reload" }),
-    rename: () => setActionDialog({ kind: "rename", node, currentName: name }),
-    remove: () => setActionDialog({ kind: "delete", node }),
+    rename: () => known && setActionDialog({ kind: "rename", node: known, currentName: name }),
+    remove: () => known && setActionDialog({ kind: "delete", node: known }),
     window: () => guardNav({ kind: "window" }),
   };
   const said = useMemo(() => {
     const act = (what: keyof LeafActs) => () => acts.current?.[what]();
     return leafSays(
       {
-        title: displayNameOverride ?? node.title,
+        title: displayNameOverride ?? itself.title,
         fileName: name,
         page: shown.kind === "asset" && shown.entry.viewer === "keeperbook-page",
         text: shown.kind === "text",
@@ -2053,6 +2090,7 @@ export function LeafViewer({
         live: liveState,
         managed: canManageFile,
         fixed: !mayChange,
+        bare: known === null,
         versionsOpen,
         commentsOpen,
         comments: comments.length,
@@ -2074,7 +2112,8 @@ export function LeafViewer({
     );
   }, [
     displayNameOverride,
-    node.title,
+    itself.title,
+    known,
     name,
     shown,
     savable,
@@ -2172,14 +2211,16 @@ export function LeafViewer({
               <History className="size-3.5" aria-hidden />
               Versions
             </button>
-            {mayChange && (
+            {mayChange && known !== null && (
               <>
                 <button
                   type="button"
                   className="journey-viewer-button"
                   aria-label="Rename file"
                   disabled={!canManageFile}
-                  onClick={() => setActionDialog({ kind: "rename", node, currentName: name })}
+                  onClick={() =>
+                    setActionDialog({ kind: "rename", node: known, currentName: name })
+                  }
                 >
                   <Pencil className="size-3.5" aria-hidden />
                   Rename
@@ -2189,7 +2230,7 @@ export function LeafViewer({
                   className="journey-viewer-button"
                   aria-label="Delete file"
                   disabled={!canManageFile}
-                  onClick={() => setActionDialog({ kind: "delete", node })}
+                  onClick={() => setActionDialog({ kind: "delete", node: known })}
                 >
                   <Trash2 className="size-3.5" aria-hidden />
                   Delete
@@ -2244,7 +2285,7 @@ export function LeafViewer({
         <div className="journey-viewer-crumbs" inert={modalLocked}>
           <Breadcrumb
             path={path}
-            row={displayNameOverride === null ? node : { ...node, title: displayNameOverride }}
+            row={displayNameOverride === null ? itself : { ...itself, title: displayNameOverride }}
             domain={domain.domain}
             onJump={(crumb, depth) => guardNav({ kind: "jump", node: crumb, depth })}
           />
@@ -2301,7 +2342,7 @@ export function LeafViewer({
           <KeptOffer
             domain={domain.domain}
             entryId={shownEntryId}
-            fileLink={node.link}
+            fileLink={itself.link}
             showFileOffer={textEntryId !== null}
             current={savedText}
             live={!notLive || liveState?.active === true}
@@ -2548,7 +2589,7 @@ export function LeafViewer({
             </div>
             {commentsOpen && shown.kind === "text" && CommentsPanelView !== null && (
               <CommentsPanelView
-                fileLink={node.link}
+                fileLink={itself.link}
                 fileName={name}
                 selection={passageSelection}
                 composing={commentComposing}
@@ -2613,7 +2654,9 @@ export function LeafViewer({
                 setDisplayNameOverride(outcome.name);
                 heldRef.current?.renamed(outcome.name);
                 if (!standalone) {
-                  leafDraftsStore.getState().renameOpenLeaf(domain.domain, nodeId(), outcome.name);
+                  leafDraftsStore
+                    .getState()
+                    .renameOpenLeaf(domain.domain, nodeId() ?? node.id, outcome.name);
                 }
                 setSaveMessage(`Renamed to “${outcome.name}”.`);
                 if (prevExt !== nextExt && !dirty) {

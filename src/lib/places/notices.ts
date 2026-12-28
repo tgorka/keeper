@@ -209,7 +209,8 @@ function draftNotices({ drafts, hidden }: NoticeSignals): Notice[] {
       tone: "warn",
       atMs: Math.max(...all.map(({ atMs }) => atMs)),
       domain: null,
-      lead: { to: "view", view: "approval" },
+      // One is opened; of several the person picks.
+      lead: { to: "drafts", id: all.length === 1 ? all[0].id : null },
       from: null,
     },
   ];

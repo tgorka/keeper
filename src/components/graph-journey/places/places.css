@@ -1450,6 +1450,8 @@
 
 .place-stone-acts-main .place-stone-act {
   flex: 1 1 8em;
+  /* As wide as its words where the rock is: the acts fold into another line before one is cut. */
+  min-width: fit-content;
   min-height: clamp(32px, 6.4cqw, 40px);
   font-size: clamp(13px, 2.75cqw, 16.5px);
 }

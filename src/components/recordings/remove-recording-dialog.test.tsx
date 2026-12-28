@@ -65,7 +65,10 @@ describe("RemoveRecordingDialog", () => {
       "local",
       "This recording has not reached tgdrive's history yet — removing it deletes the only copy.",
     ],
-    ["committed", "This recording has not left this Mac yet — removing it deletes the only copy."],
+    [
+      "committed",
+      "This recording has not left this device yet — removing it deletes the only copy.",
+    ],
   ])("never promises the history keeps a %s recording", async (durability, sentence) => {
     preview.mockResolvedValue({ ...PLAN, durability });
     render(<RemoveRecordingDialog sessionId="S1" onClose={vi.fn()} onRemoved={vi.fn()} />);

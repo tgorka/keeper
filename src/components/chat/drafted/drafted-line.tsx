@@ -1,13 +1,17 @@
 /**
  * One line above the composer while another program's draft waits for this room (D-53): that there is
- * one, whose it is and how it begins. It leads to that draft in Approvals, where the person reads it
- * whole and sends or discards it. Nothing here touches the draft or the person's message.
+ * one, whose it is and how it begins. It leads to that draft on the Drafts stone of the map, or in
+ * Approvals where there is no such map, where the person reads it whole and sends or discards it.
+ * Nothing here touches the draft or the person's message.
  */
 import { FilePenLine } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { DraftedBy } from "@/lib/drafted-facts";
-import { openInApprovals, textOf, useDrafted } from "@/lib/stores/proposed-drafts";
+import { openDraft } from "@/lib/open-draft";
+import { canLandOnRiverNow } from "@/lib/places/requested-place";
+import { useRiverState } from "@/lib/room/river-state";
+import { textOf, useDrafted } from "@/lib/stores/proposed-drafts";
 
 export interface DraftedLineProps {
   accountId: string;
@@ -31,6 +35,8 @@ export function DraftedLine({ accountId, roomId }: DraftedLineProps) {
   const edits = useDrafted((state) => state.edits);
   const hasApprovals = useDrafted((state) => state.hasApprovals);
   const { phone } = useShellLayout();
+  // Asked at every drawing: the button names the place it leads to.
+  const onStone = useRiverState() === "there" && canLandOnRiverNow();
 
   // One that is being sent is on its way into the room.
   const here = (drafts ?? []).filter(
@@ -66,9 +72,9 @@ export function DraftedLine({ accountId, roomId }: DraftedLineProps) {
             variant="outline"
             size="xs"
             className={phone ? "h-11" : undefined}
-            onClick={() => openInApprovals(draft.id)}
+            onClick={() => openDraft(draft.id)}
           >
-            Open in Approvals
+            {onStone ? "Open the draft" : "Open in Approvals"}
           </Button>
         ) : (
           <span>{IN_THE_MAIN_WINDOW}</span>

@@ -111,7 +111,7 @@ describe("what each cause says, and where it leads", () => {
     expect(said(of({ agents: { value: rows, failed: null } }))).toEqual(["Nixi needs you"]);
   });
 
-  it("messages a program drafted wait together in Approvals, and none of their words are here", () => {
+  it("messages a program drafted wait together, lead to where they are read, and none of their words are here", () => {
     const draft = (id: string, atMs: number) =>
       ({ id, atMs, text: "SENTINEL", from: "SENTINEL", room: "matrix:roomid/SENTINEL" }) as never;
     const drafts = { value: [draft("d1", NOW - HOUR), draft("d2", NOW)], failed: null };
@@ -121,8 +121,13 @@ describe("what each cause says, and where it leads", () => {
       title: "2 messages wait for you to send",
       tone: "warn",
       atMs: NOW,
-      lead: { to: "view", view: "approval" },
+      // Of several the person picks; one is opened.
+      lead: { to: "drafts", id: null },
       covers: ["draft:d1", "draft:d2"],
+    });
+    expect(of({ drafts: { value: [draft("d1", NOW)], failed: null } })[0].lead).toEqual({
+      to: "drafts",
+      id: "d1",
     });
     expect(JSON.stringify(notice)).not.toContain("SENTINEL");
     expect(said(of({ drafts: { value: [draft("d1", NOW)], failed: null } }))).toEqual([

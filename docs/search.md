@@ -280,6 +280,10 @@ keeper builds a new one. One that is damaged, or was made by another version, is
 
 ## Commands in the bar
 
+The bar also finds keeper's own places by name, under `Places`, before what is in the drives, and has the commands
+of the palette behind `>` (all-in-river Story 4.1). Both are of keeper's app window alone; a text after `>` is asked of
+no drive.
+
 The bar also takes commands. Tab completes one step at a time; Enter opens what the command prepares,
 and nothing is recorded, sent or changed before you say so there.
 

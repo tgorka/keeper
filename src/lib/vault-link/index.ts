@@ -13,6 +13,7 @@ export {
   noteNotIndexedSentence,
   OPEN_IN_NOTES_LABEL,
   openNoteForFile,
+  provideNoteLead,
   SHOW_IN_FILES_LABEL,
   showNoteInFiles,
 } from "./actions";

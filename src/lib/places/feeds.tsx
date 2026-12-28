@@ -11,6 +11,7 @@
  */
 import { type ComponentType, useEffect, useMemo, useState } from "react";
 import { useStore } from "zustand";
+import { useDraftsWanted } from "@/components/approval/own-drafts";
 import { Slot } from "@/components/layout/slot";
 import {
   moduleOf,
@@ -29,6 +30,7 @@ import { usePlatformStore } from "@/lib/stores/platform";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import {
   COMPANION_SIGN,
+  DRAFTS_SIGN,
   laterFeed,
   MESSAGES_SIGN,
   PEOPLE_SIGN,
@@ -92,6 +94,11 @@ const LateRoomsPlace = laterFeed(ROOMS_SIGN, async () => ({
 const LateWorkflowsPlace = laterFeed(WORKFLOWS_SIGN, async () => ({
   default: (await import("./workflows")).WorkflowsPlace,
 }));
+export const LateDraftsPlace = laterFeed(
+  DRAFTS_SIGN,
+  async () => ({ default: (await import("./drafts")).DraftsPlace }),
+  useDraftsWanted,
+);
 const useSettingsWanted = (): boolean => !useHiddenViews().includes("settings");
 export const LateSettingsPlace = laterFeed(
   SETTINGS_SIGN,
@@ -109,6 +116,7 @@ export const LateWindowsPlace = laterFeed(
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["messages", LateMessagesPlace],
+  ["drafts", LateDraftsPlace],
   ["rooms", LateRoomsPlace],
   ["companion", LateCompanionPlace],
   ["pinned-companion", LatePinnedCompanionPlace],
