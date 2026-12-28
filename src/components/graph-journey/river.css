@@ -2595,7 +2595,8 @@
   cursor: progress;
   animation: journey-going 700ms ease-in-out 250ms infinite alternate;
 }
-.journey-face-row[data-going] {
+.journey-face-row[data-going],
+.journey-map button[data-going] {
   background: var(--river-row-selected);
 }
 @keyframes journey-going {
