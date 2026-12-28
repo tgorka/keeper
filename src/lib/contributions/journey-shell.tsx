@@ -14,6 +14,7 @@ import {
   Suspense,
   useEffect,
 } from "react";
+import { useStore } from "zustand";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
@@ -60,7 +61,7 @@ import { openSetting } from "@/lib/open-setting";
 import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
-import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
@@ -133,6 +134,22 @@ const baseJourneyRecovery: JourneyRecovery = {
     openSetting("about");
   },
 };
+
+/** The line beside Options (E04-REQ-02). It comes once the map has drawn, and one that does not come takes nothing down. */
+const LateLine = lazy(() =>
+  import("./needs-line").catch((raw: unknown) => {
+    logFailure("journey.needsLine")(raw);
+    return { default: () => null };
+  }),
+);
+function Line() {
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  return drawn ? (
+    <Suspense fallback={null}>
+      <LateLine />
+    </Suspense>
+  ) : null;
+}
 
 const placesList = async () =>
   (await import("@/components/graph-journey/places/places-list")).PlacesList;
@@ -254,6 +271,7 @@ export const desktopJourneyShell: JourneyShell = {
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   placesList,
+  Line,
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
     // An archived node is not on the map.
@@ -309,6 +327,7 @@ export const phoneJourneyShell: JourneyShell = {
     </Suspense>
   ),
   placesList: undefined,
+  Line: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -350,6 +369,7 @@ export const detachedJourneyShell: JourneyShell = {
   openLink: undefined,
   nodeOfEntry: undefined,
   placesList: undefined,
+  Line: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   playsMedia: undefined,

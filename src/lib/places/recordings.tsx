@@ -58,7 +58,7 @@ import { type DriveHere, driveName } from "./drive-name";
 import { loadingPlace, RECORDINGS_SIGN } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
-import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
+import { createsStore, drawnStore, type NodeCreate, publishPlace, THE_LINE } from "./published";
 import { titleOf, whenLabel } from "./recording-title";
 import {
   forgetRecordingsHere,
@@ -813,7 +813,9 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   }, [presses]);
   // Nobody sees the flag or the stone: nothing is asked but once, for whether there is a place.
   const seen = useSeen(ID);
-  const polled = useRecordingSession(presses > 0 ? 1_000 : IDLE_POLL_MS, seen).status;
+  // The line at the right of a bar says of one that runs, wherever it was started; it wants nothing of the archive.
+  const spoken = useSeen(THE_LINE);
+  const polled = useRecordingSession(presses > 0 ? 1_000 : IDLE_POLL_MS, seen || spoken).status;
   const polledNow = useRef(polled);
   polledNow.current = polled;
   useEffect(() => {

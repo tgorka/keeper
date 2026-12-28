@@ -5065,6 +5065,8 @@ export default function RiverView({
                   <button
                     type="button"
                     className="journey-places"
+                    id="journey-places"
+                    aria-labelledby="journey-places journey-places-need"
                     aria-expanded={listing}
                     // Pressed with a mouse it leaves the cursor where it was, for the way back.
                     onMouseDown={(event) => search.unfolded || event.preventDefault()}
@@ -5095,9 +5097,11 @@ export default function RiverView({
                   }}
                   onLeave={leaveBar}
                 />
+                {shell?.Line && <shell.Line />}
                 <button
                   type="button"
                   className="journey-map-options"
+                  aria-describedby="journey-options-need"
                   aria-haspopup="menu"
                   aria-expanded={contextMenu?.label === OPTIONS}
                   onClick={openMapContextMenu}

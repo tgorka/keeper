@@ -79,6 +79,17 @@ function generation(): LazyRoom {
 
 let roomOverRiver = generation();
 
+/** The line of the map's bar, which full screen covers (E04-REQ-02). One that does not come leaves the bar as it was. */
+const RoomLine = lazy(() =>
+  import("./needs-line").then(
+    (module) => ({ default: module.RoomLine }),
+    (raw: unknown) => {
+      logFailure("shell.roomLine")(raw);
+      return { default: () => null };
+    },
+  ),
+);
+
 /** A view that has not answered for this long whether it may go is left by the next press, with what can be kept kept. */
 export const VIEW_THINKS_MS = 3_000;
 
@@ -528,6 +539,11 @@ function Standing({
               onForward={onForward}
               onPlace={onPlace}
               onSize={setSize}
+              end={
+                <Suspense fallback={null}>
+                  <RoomLine />
+                </Suspense>
+              }
               onNeed={(px) =>
                 setNeed((was) => (was?.of === view.id && was.px === px ? was : { of: view.id, px }))
               }

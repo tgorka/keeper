@@ -78,6 +78,8 @@ export interface RoomProps {
   /** The size it is drawn in now; `null` as it goes. */
   onSize(size: RoomSize | null): void;
   onNeed(px: number): void;
+  /** What stands at the right of the bar in full screen, where the map's own bar is covered. */
+  end?: ReactNode;
   children: ReactNode;
 }
 
@@ -498,6 +500,7 @@ export default function RoomOverRiver(props: RoomProps) {
             <Maximize2 aria-hidden="true" />
           </button>
         )}
+        {!onStone && props.end !== undefined && <div className="room-end">{props.end}</div>}
         <p role="status" className="sr-only">
           {title}, {onStone ? "on the stone" : "full screen"}
         </p>

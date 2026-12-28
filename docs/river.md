@@ -79,6 +79,12 @@ comes back with its cursor; a row leads to another view in its place, after the 
 no step of Back. If the map cannot be opened, `Places` is in what stands instead of it. In a node's own window, on a phone and on a
 tablet `Options` lists the places of the map.
 
+**What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
+recording that runs, with its time and `Stop`; one that was paused by itself; a drive that is offline for long, was not read, or has files in
+two versions or not sent; incognito for every chat. A press leads there. On an ordinary day nothing stands there. On a map narrower than
+1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
+its own bar. The button `Places` says to who hears the screen how many places need them.
+
 **Settings stays on the River.** Opening the Settings stone lists the categories available on this device after any
 unapplied-setting warnings and their folder links, keeping the map's light, motion and pinned flags at the top level.
 Choosing a category with short sections (`Account & device`, `Notifications & dock`, `Agents & voice`, `Notes`,

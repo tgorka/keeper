@@ -54,6 +54,7 @@ import {
 } from "@/lib/stores/proposed-texts";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { overviewFixture } from "@/test/drives-sync-fixture";
 import {
   findNodes,
   HOME_DOMAIN,
@@ -2844,6 +2845,8 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
         nativeOpens.push({ cmd, args });
         return true;
       }
+      // The line beside Options reads how the drives sync.
+      if (cmd === "files_sync_overview") return overviewFixture();
       return undefined;
     });
 

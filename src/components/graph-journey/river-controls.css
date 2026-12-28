@@ -248,6 +248,7 @@
  * neither. On a wide map some air stands before the search, as it does after it. */
 .journey-topline {
   --places-width: 98px;
+  --places-air: clamp(0px, 50cqw - 624px, 84px);
 }
 
 .journey-topline .journey-places {
@@ -256,7 +257,7 @@
   justify-content: space-between;
   box-sizing: border-box;
   width: var(--places-width);
-  margin-inline-end: clamp(0px, 50cqw - 624px, 84px);
+  margin-inline-end: var(--places-air);
   border: 1px solid color-mix(in srgb, var(--journey-ink) 20%, transparent);
   font-weight: 600;
 }
@@ -272,8 +273,29 @@
     var(--journey-visits-width) -
     var(--places-width) -
     8px -
-    clamp(0px, 50cqw - 624px, 84px)
+    var(--places-air)
   );
+}
+
+/* What stands left and right of the search is no longer alike. Where the map is not wide the path gets what Options does not need. The
+ * right column is as wide with the line as without it: what comes and goes there moves nothing (`needs-line.css`). */
+@container (min-width: 1021px) and (max-width: 1299px) {
+  .journey-topline:has(> .journey-places) {
+    grid-template-columns: minmax(0, 1fr) minmax(180px, 400px) 98px;
+  }
+}
+
+@container (min-width: 1150px) and (max-width: 1299px) {
+  .journey-topline:has(> .journey-places) {
+    grid-template-columns: minmax(0, 1fr) minmax(180px, 380px) 316px;
+  }
+}
+
+@container (min-width: 1021px) {
+  .journey-topline:has(> .journey-places):has(.journey-search:not([data-state="folded"])) {
+    --places-air: 0px;
+    grid-template-columns: minmax(316px, 1fr) min(760px, 100% - 440px) minmax(98px, 1fr);
+  }
 }
 
 /* Blended into the scenery until it is used: the art shows through, the words stay readable. How it
@@ -502,7 +524,7 @@
     grid-template: auto 1fr auto / minmax(0, 1fr) auto;
     align-items: end;
   }
-  .journey-topline .journey-breadcrumb {
+  .journey-topline :is(.journey-breadcrumb, .journey-places) {
     grid-column: 1 / -1;
   }
   .journey-topline .journey-search {

@@ -265,6 +265,8 @@ export interface JourneyShell {
    * web, in a node's own window and on a phone and a tablet: no such button stands there, and Options lists the map's places.
    */
   placesList?(): Promise<ComponentType<PlacesListProps>>;
+  /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
+  Line?: ComponentType;
   /**
    * Show the drive's file a `keeper://` link names where keeper shows files, for one that is no node
    * of the map (epic-journey-search, E05-REQ-07): a window opens nodes alone. Answers whether it did.

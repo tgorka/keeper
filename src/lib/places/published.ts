@@ -113,6 +113,9 @@ export function showPlaces(ids: readonly string[]): void {
   sayShown();
 }
 
+/** What the line at the right of a bar shows itself as: what it speaks of is asked for wherever the person is. */
+export const THE_LINE = "the-line";
+
 /** Somebody sees how `ids` are though the map shows no flag or stone of theirs, until the answer is called. */
 export function showAlso(ids: readonly string[]): () => void {
   const one = { ids };

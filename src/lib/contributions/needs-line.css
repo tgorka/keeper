@@ -1,0 +1,139 @@
+/* The one thing that needs the person, at the right of a bar (`needs-line.tsx`; pictures 3 and 4). It has its own place before Options:
+ * coming and going it moves neither that, nor the search, nor the path. */
+.needs-line {
+  --needs-ink: var(--journey-ink, var(--foreground));
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--needs-ink);
+  font-size: 13px;
+}
+
+.needs-line > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  box-sizing: border-box;
+  min-width: 0;
+  height: 34px;
+  border: 1px solid color-mix(in srgb, var(--needs-ink) 30%, transparent);
+  border-radius: 9px;
+  padding: 5px 10px;
+  background: color-mix(in srgb, var(--river-pill, var(--background)) 86%, transparent);
+  color: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.needs-line > button:hover {
+  border-color: color-mix(in srgb, var(--needs-ink) 62%, transparent);
+}
+
+.needs-line > button:focus-visible {
+  outline: 2px solid var(--river-lantern, var(--ring));
+  outline-offset: 2px;
+}
+
+.needs-line svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+
+.needs-words {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.needs-clock {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A shape and words say what it is; the colour only finds it sooner. */
+.needs-line[data-what="recording"] .needs-go > svg {
+  color: var(--recording-red);
+}
+
+.needs-line:is([data-what="stands"], [data-what="sync"]) .needs-go > svg {
+  color: var(--river-lantern, var(--held));
+}
+
+.needs-stop {
+  flex: none;
+}
+
+.needs-mark {
+  display: none;
+}
+
+/* ── In the map's bar ───────────────────────────────────────────────────────────────────── */
+
+.journey-topline > .needs-line {
+  --options-width: 90px;
+  grid-area: 1 / 3;
+  justify-self: end;
+  max-width: calc(100% - var(--options-width) - 8px);
+  margin-inline-end: calc(var(--options-width) + 8px);
+  pointer-events: none;
+}
+
+.journey-topline > .needs-line > button {
+  pointer-events: auto;
+}
+
+.journey-topline:has(> .needs-line) > .journey-map-options {
+  box-sizing: border-box;
+  justify-content: center;
+  min-width: 90px;
+}
+
+/* Where there is no room for the words, and while the search is unfolded, it is a mark on Options, whose menu begins with it then. */
+.journey-topline > .needs-line[data-folded] > button,
+.journey-topline[data-search="open"] > .needs-line > button {
+  display: none;
+}
+
+.journey-topline > .needs-line[data-folded] > .needs-mark,
+.journey-topline[data-search="open"] > .needs-line > .needs-mark {
+  position: absolute;
+  z-index: 2;
+  top: -6px;
+  right: calc(-1 * var(--options-width) - 14px);
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid color-mix(in srgb, var(--needs-ink) 40%, transparent);
+  border-radius: 50%;
+  background: var(--river-pill, var(--background));
+}
+
+.needs-mark > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.needs-line[data-what="recording"] > .needs-mark {
+  color: var(--recording-red);
+}
+
+.needs-line:is([data-what="stands"], [data-what="sync"]) > .needs-mark {
+  color: var(--river-lantern, var(--held));
+}
+
+@container (max-width: 1020px) {
+  .journey-topline[data-search="open"] > .needs-line {
+    display: none;
+  }
+}
+
+/* A phone's Options is under the thumb. */
+@container (max-width: 630px) {
+  .journey-topline > .needs-line {
+    grid-area: 3 / 2;
+  }
+}

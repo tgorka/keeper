@@ -30,6 +30,7 @@ import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { lineStore } from "@/lib/places/line-now";
 import type { RoomOnRiver } from "@/lib/room/ground";
 import { LIGHT_LABEL } from "./ambience.ts";
 import { ASK_ABOUT, askAboutHint, canAskAbout } from "./ask-gate";
@@ -64,6 +65,13 @@ import type { River } from "./use-river";
 import type { VariantActs } from "./variant-entries";
 
 const logRiverFailure = logFailure("journey.river");
+/** The map has no mask among its icons: incognito is the person's own. */
+const NEED_ICON = {
+  recording: "mic",
+  stands: "warning",
+  sync: "warning",
+  incognito: "person",
+} as const;
 
 interface MenuTools {
   atlas: Atlas | null;
@@ -751,10 +759,37 @@ function menuFor({
     ];
     return entries;
   };
+  /** What the line beside Options says, while there is no room for it. */
+  const needEntries = (): RiverMenuEntry[] => {
+    const { need, folded, lead, stop } = lineStore.getState();
+    if (need === null || !folded) return [];
+    return [
+      {
+        kind: "item",
+        id: "map-need",
+        label: need.text,
+        icon: <PlaceGlyph icon={NEED_ICON[need.what]} className="size-3.5" />,
+        onSelect: lead,
+      },
+      ...(need.stop === undefined
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              id: "map-need-stop",
+              label: "Stop the recording",
+              icon: <PlaceGlyph icon="stop" className="size-3.5" />,
+              onSelect: stop,
+            },
+          ]),
+      { kind: "separator", id: "sep-map-need" },
+    ];
+  };
   const options = (file: GraphRiverNodeVm | null): RiverMenuEntry[] => {
     const drives = atlas?.several ? atlas.drives : [];
     const kept = atlas === null || frame === null ? [] : onMap(atlas.placesOf(frame.focus));
     const entries: RiverMenuEntry[] = [
+      ...needEntries(),
       ...(file !== null && file.kind !== "Collection" && canOpen(file)
         ? [
             ...fileOpenMenuItems({

@@ -57,6 +57,7 @@ import { openThing } from "@/lib/places/go-there";
 import { stopRecording } from "@/lib/recording-control";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { exportStore } from "@/lib/stores/export";
+import { incognitoStore } from "@/lib/stores/incognito";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { notesFiltersStore } from "@/lib/stores/notes-filters";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
@@ -191,6 +192,9 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   "toggle-incognito-global": async () => {
     const current = await incognitoGetGlobal();
     await incognitoSetGlobal(!current);
+    // As the switch in Settings does: whatever shows it follows.
+    incognitoStore.getState().applyGlobal(!current);
+    incognitoStore.getState().bumpPolicyVersion();
   },
   // The non-gesture twin of pull-to-refresh (Story 13.6): resume every live
   // account's sync loop through the single Rust `sync_now` entry.

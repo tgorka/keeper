@@ -46,7 +46,7 @@ import { platformStore } from "@/lib/stores/platform";
 import { useDrafted } from "@/lib/stores/proposed-drafts";
 import { proposedTextsStoneStore, registerTextsRefresher } from "@/lib/stores/proposed-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { type PLACE_ORDER, showingStore } from "./published";
+import { type PLACE_ORDER, showingStore, THE_LINE } from "./published";
 import { titleOf } from "./recording-title";
 import {
   type Conflict,
@@ -62,7 +62,7 @@ import {
   type SyncRead,
 } from "./sync-state";
 
-type PlaceId = (typeof PLACE_ORDER)[number];
+type PlaceId = (typeof PLACE_ORDER)[number] | typeof THE_LINE;
 
 // ── One read, many listeners ─────────────────────────────────────────────────────────────────
 
@@ -319,7 +319,8 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
     failed = SYNC_NOT_READ;
     tell();
   };
-  const stop = polled(["sync", "notifications", "activity"], SYNC_EVERY_MS, ask, late, true);
+  const seenIn = ["sync", "notifications", "activity", THE_LINE] as const;
+  const stop = polled(seenIn, SYNC_EVERY_MS, ask, late, true);
   return () => {
     stop();
     readSync = null;
