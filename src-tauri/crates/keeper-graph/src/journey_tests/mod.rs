@@ -444,6 +444,8 @@ pub(crate) struct Recording {
     pub(crate) graphs: Vec<String>,
     /// The drives whose files are, each `<domain>/<drive>`.
     pub(crate) drives: Vec<String>,
+    /// How long the next question to the rows takes, once.
+    pub(crate) held_up: Mutex<Option<Duration>>,
     commands: Mutex<Vec<(String, Value)>>,
     queries: AtomicUsize,
 }
@@ -459,6 +461,7 @@ impl Recording {
             directories: Vec::new(),
             graphs: Vec::new(),
             drives: Vec::new(),
+            held_up: Mutex::default(),
             commands: Mutex::new(Vec::new()),
             queries: AtomicUsize::new(0),
         }
@@ -478,6 +481,9 @@ impl Replica for Recording {
         self.inner.mutate(ops)
     }
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        if let Some(long) = self.held_up.lock().expect("lock").take() {
+            std::thread::sleep(long);
+        }
         self.inner.query(sql, params)
     }
     fn query_covered(

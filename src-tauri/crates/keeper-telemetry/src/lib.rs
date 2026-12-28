@@ -155,7 +155,7 @@ impl MicLossCause {
         match code {
             "micLost" => Some(Self::Removed),
             "micStalled" => Some(Self::Stalled),
-            "micSilent" => Some(Self::Silent),
+            "micSilent" | "nothingHeard" => Some(Self::Silent),
             _ => None,
         }
     }

@@ -30,6 +30,7 @@ import type {
 } from "@/lib/ipc/client";
 import {
   recordingAcknowledge,
+  recordingQuietAlarm,
   recordingStart,
   recordingStatus,
   recordingStop,
@@ -169,6 +170,8 @@ export interface UseRecordingSession {
    * idle (error/warning dropped — the tray hold releases too) and the returned
    * snapshot is adopted; a live session is a Rust-side no-op. */
   acknowledge: () => Promise<void>;
+  /** Go on without the microphone that is silent: its alarm is quiet from here on. */
+  quietAlarm: () => Promise<void>;
   /** Adopt the summary a rename resolved (Story 40.4): the session is now at
    * `summary.sessionFolder`, so the snapshot's `outputPath` — and every later
    * snapshot that still names the folder it left — points there instead. The
@@ -379,6 +382,18 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
     }
   }, []);
 
+  // The person knows that the microphone is silent and records on without it.
+  const quietAlarm = useCallback(async () => {
+    try {
+      const vm = await recordingQuietAlarm();
+      if (mounted.current) {
+        setStatus(vm);
+      }
+    } catch (error) {
+      sayFailure("recording.quietAlarm", "keeper couldn't quiet the alarm.")(error);
+    }
+  }, []);
+
   const adoptRetitled = useCallback((summary: RecordingSummaryVm) => {
     const current = outputPathRef.current;
     // Nothing to correct when there is no session, or when Rust already reports
@@ -412,5 +427,5 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
     return folders;
   }, [status.outputPath]);
 
-  return { status, sessionFolders, elapsed, start, stop, acknowledge, adoptRetitled };
+  return { status, sessionFolders, elapsed, start, stop, acknowledge, quietAlarm, adoptRetitled };
 }

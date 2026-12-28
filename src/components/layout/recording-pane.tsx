@@ -23,6 +23,7 @@ import { AudioLines, NotebookText } from "lucide-react";
 import { useEffect } from "react";
 import { RecordingSummaryCard } from "@/components/layout/recording-summary-card";
 import { ActiveRecordingBanner } from "@/components/recording/active-recording-banner";
+import { useLidQuestion } from "@/components/recording/lid-question";
 import { RecordingAdvancedControls } from "@/components/recording/recording-advanced-controls";
 import { RecordingAudioControls } from "@/components/recording/recording-audio-controls";
 import { RecordingDestinationControls } from "@/components/recording/recording-destination-controls";
@@ -51,7 +52,7 @@ import { openRecordingsSpace, useRecordingsSpace } from "@/lib/recordings-space"
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { systemAudioEnabled, useSystemAudioEnabled } from "@/lib/stores/recording-audio";
 import { consumeRecordingMeta } from "@/lib/stores/recording-meta";
-import { micDeviceId, micEnabled, useMicEnabled } from "@/lib/stores/recording-mic";
+import { micDeviceId, useMicEnabled } from "@/lib/stores/recording-mic";
 import { selectedRecordingTarget, useSelectedRecordingTarget } from "@/lib/stores/recording-source";
 import { cameraDeviceId, webcamEnabled } from "@/lib/stores/recording-webcam";
 import { openTranscribeAFile, TRANSCRIBE_A_FILE_LABEL } from "@/lib/stores/transcription";
@@ -158,7 +159,7 @@ export const HIDDEN_RECORDING_POLL_MS = 5_000;
 export function HiddenRecordingBanner() {
   // Asked while idle too: a start under way when the view was hidden goes live
   // later, and no one else on screen would say so.
-  const { status, elapsed, stop } = useRecordingSession(HIDDEN_RECORDING_POLL_MS);
+  const { status, elapsed, stop, quietAlarm } = useRecordingSession(HIDDEN_RECORDING_POLL_MS);
   if (!isLiveRecording(status)) {
     return null;
   }
@@ -169,6 +170,7 @@ export function HiddenRecordingBanner() {
       onStop={() => void stop()}
       onRestart={() => {}}
       onDismiss={() => {}}
+      onQuietAlarm={() => void quietAlarm()}
     />
   );
 }
@@ -203,9 +205,23 @@ export function RecordingPane() {
     openCameraSettings,
     refresh,
   } = useRecordingPermission();
-  const { status, sessionFolders, elapsed, start, stop, acknowledge, adoptRetitled } =
+  const { status, sessionFolders, elapsed, start, stop, acknowledge, quietAlarm, adoptRetitled } =
     useRecordingSession();
   const live = isLiveRecording(status);
+  /** Start with the selections as they stand, consuming the Next-session fields. */
+  const begin = (microphone: boolean) =>
+    void start(
+      selectedRecordingTarget(),
+      systemAudioEnabled(),
+      microphone,
+      microphone ? micDeviceId() : null,
+      webcamEnabled(),
+      cameraDeviceId(),
+      // Story 21.5: consume the Next-session fields (clears the form; an untouched form
+      // ships no meta at all).
+      consumeRecordingMeta(),
+    );
+  const lid = useLidQuestion(begin);
   // The Recordings space in Notes, when the vault has one (Story 45.19).
   const recordingsSpace = useRecordingsSpace();
   // A recording made elsewhere can be transcribed from here too (the menu's
@@ -306,17 +322,7 @@ export function RecordingPane() {
                 // sources are on*); the device ids stay per-session, `null`
                 // meaning the system default. A source that is off ships no
                 // fields for it at all.
-                void start(
-                  selectedRecordingTarget(),
-                  systemAudioEnabled(),
-                  micEnabled(),
-                  micDeviceId(),
-                  webcamEnabled(),
-                  cameraDeviceId(),
-                  // Story 21.5: consume the Next-session fields (clears the
-                  // form; an untouched form ships no meta at all).
-                  consumeRecordingMeta(),
-                );
+                lid.start();
               }}
             >
               {START_RECORDING_LABEL}
@@ -333,6 +339,8 @@ export function RecordingPane() {
               consolidation. */}
         </div>
       </header>
+
+      {lid.question}
 
       {/* The in-app active-recording banner + segment meter (Story 18.3):
           pinned between the header and the scrolling body, persistent while
@@ -355,18 +363,13 @@ export function RecordingPane() {
           // resets the hook's local state but never the stores, so Restart can
           // never silently revert a chosen app/mic/webcam/display to the
           // defaults.
-          void start(
-            selectedRecordingTarget(),
-            systemAudioEnabled(),
-            micEnabled(),
-            micDeviceId(),
-            webcamEnabled(),
-            cameraDeviceId(),
-            consumeRecordingMeta(),
-          );
+          lid.start();
         }}
         onDismiss={() => {
           void acknowledge();
+        }}
+        onQuietAlarm={() => {
+          void quietAlarm();
         }}
       />
 
@@ -386,6 +389,7 @@ export function RecordingPane() {
               title={terminalSummary?.title ?? null}
               screenSegmentCount={terminalSummary?.screenSegmentCount ?? null}
               totalBytes={terminalSummary?.totalBytes ?? null}
+              microphoneSilentSeconds={terminalSummary?.microphoneSilentSeconds ?? null}
               // Story 40.4: a rename MOVES the session, and this card's folder
               // comes from the snapshot. Hand the move to the hook that owns the
               // snapshot — the card's own override dies with this pane, which is
@@ -417,6 +421,7 @@ export function RecordingPane() {
                   title={session.title}
                   screenSegmentCount={session.screenSegmentCount}
                   totalBytes={session.totalBytes}
+                  microphoneSilentSeconds={session.microphoneSilentSeconds ?? null}
                   // The card hands back the folder the session is at NOW; a
                   // latch keyed on the path a rename invalidated loads no
                   // manifest and dismisses nothing.
