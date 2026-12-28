@@ -13,6 +13,7 @@
  */
 import { ArrowLeft } from "lucide-react";
 import {
+  type FocusEvent,
   type KeyboardEvent,
   type RefObject,
   useEffect,
@@ -29,6 +30,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import { ago } from "@/lib/places/ago";
+import { followPresses, meantForAnother } from "@/lib/presses";
 import { plainLine } from "@/lib/stores/a2ui/saved-names";
 import { a2uiApp, heldBeside } from "@/lib/stores/a2ui-app";
 import type { A2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
@@ -113,7 +115,11 @@ export function SurfacesFace({ title, kept, onKept }: DrawnFaceProps) {
     say.current(open === null ? null : { environmentId: null, threadId: open });
   }, [open]);
 
-  useGoneSurface(face, here, stone.open, open, isSeen);
+  useEffect(followPresses, []);
+  // When a surface went from under the person's hands: another thing stands there now. Whoever was writing writes on
+  // for a moment, and a space would press the row that has the focus.
+  const wentMs = useRef(0);
+  useGoneSurface(face, here, stone.open, open, isSeen, wentMs);
   useFocusOnChange(face, open);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -145,7 +151,7 @@ export function SurfacesFace({ title, kept, onKept }: DrawnFaceProps) {
       onKeyDown={onKeyDown}
     >
       {!isSeen ? null : shown === null ? (
-        <SurfaceList title={title} surfaces={here} isSettled={isSettled} />
+        <SurfaceList title={title} surfaces={here} isSettled={isSettled} wentMs={wentMs} />
       ) : (
         // Another surface is another panel: nothing of one reaches the next.
         <OpenSurface
@@ -163,6 +169,13 @@ const home = (face: HTMLElement | null) =>
 const rowOf = (face: HTMLElement | null, surfaceId: string) =>
   face?.querySelector<HTMLElement>(`[data-surface-row="${CSS.escape(surfaceId)}"]`) ?? null;
 
+/** The one that has the place of `gone` in `ids`: the next that is still `here`, else the last before it. */
+function nextOf(ids: readonly string[], gone: string, here: readonly string[]): string | null {
+  const at = Math.max(0, ids.indexOf(gone));
+  const isHere = (id: string) => here.includes(id);
+  return ids.slice(at).find(isHere) ?? ids.slice(0, at).reverse().find(isHere) ?? null;
+}
+
 /**
  * The surface that is open went: the list is back. The focus goes to the row that has its place, where it is
  * lost; and what became of the panel is said, with the way back.
@@ -173,25 +186,30 @@ function useGoneSurface(
   wanted: string | null,
   open: string | null,
   isSeen: boolean,
+  wentMs: RefObject<number>,
 ): void {
   const last = useRef<{ open: string | null; ids: readonly string[] }>({ open: null, ids: [] });
-  const next = useRef<string | null>(null);
+  const went = useRef<{ gone: string; ids: readonly string[] } | null>(null);
   useLayoutEffect(() => {
     const was = last.current;
     if (wanted !== null && open === null && was.open === wanted) {
-      const at = Math.max(0, was.ids.indexOf(wanted));
-      next.current = (here[at] ?? here[here.length - 1])?.surfaceId ?? "";
+      went.current = { gone: wanted, ids: was.ids };
+      wentMs.current = Date.now();
       openSurface(null);
       // Under a view it went from nobody's eyes, and one that moved to a slot of the map is there still.
       const isGone = a2uiApp().store.getState().surfaces[wanted] === undefined;
       if (isSeen && isGone) void sayTaken(wanted).catch(logFailure("a2ui.taken"));
     }
-    last.current = { open, ids: here.map(({ surfaceId }) => surfaceId) };
-    const to = next.current;
-    if (to === null || open !== null || wanted !== null) return;
-    next.current = null;
-    // With no other left the way back has the focus after a `Dismiss` by the keyboard (`say.tsx`).
-    if (isLost() && to !== "") rowOf(face.current, to)?.focus({ preventScroll: true });
+    const ids = here.map(({ surfaceId }) => surfaceId);
+    last.current = { open, ids };
+    if (went.current === null || open !== null || wanted !== null) return;
+    const { gone, ids: before } = went.current;
+    went.current = null;
+    if (!isLost()) return;
+    // Others may have gone with it. With none left the title has the focus, and no letter falls to the map; after a
+    // `Dismiss` by the keyboard the way back takes it from there (`say.tsx`).
+    const to = nextOf(before, gone, ids);
+    (to === null ? home(face.current) : rowOf(face.current, to))?.focus({ preventScroll: true });
   });
 }
 
@@ -248,15 +266,51 @@ function useKeptScroll(find: () => HTMLElement | null, of: string): void {
   }, [of]);
 }
 
+/**
+ * `surfaces` as the list had them when it was opened. One that comes while it stands is the last: no row moves from
+ * under a pointer that is about to press it. Opened anew, the list has the newest first again.
+ */
+function useSteadyRows(
+  surfaces: readonly A2uiSurfaceEntry[],
+  list: RefObject<HTMLElement | null>,
+  wentMs: RefObject<number>,
+) {
+  const order = useRef<readonly string[]>([]);
+  const here = new Map(surfaces.map((entry) => [entry.surfaceId, entry]));
+  const ids = [...new Set([...order.current, ...here.keys()])].filter((id) => here.has(id));
+  /** The row that has the focus. What is taken from the page says no blur; a person who goes elsewhere does. */
+  const at = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const before = order.current;
+    order.current = ids;
+    if (before.some((id) => !ids.includes(id))) wentMs.current = Date.now();
+    if (at.current === null || ids.includes(at.current) || !isLost()) return;
+    const to = nextOf(before, at.current, ids);
+    at.current = null;
+    const face = list.current?.parentElement ?? null;
+    (to === null ? home(face) : rowOf(face, to))?.focus({ preventScroll: true });
+  });
+  const onFocus = (event: FocusEvent<HTMLElement>) => {
+    at.current = event.target.dataset.surfaceRow ?? null;
+  };
+  const onBlur = () => {
+    at.current = null;
+  };
+  return { rows: ids.flatMap((id) => here.get(id) ?? []), onFocus, onBlur };
+}
+
 function SurfaceList({
   title,
   surfaces,
   isSettled,
+  wentMs,
 }: {
   title: string;
   surfaces: readonly A2uiSurfaceEntry[];
   /** It stands: no other thing is opened in its place as the person comes. */
   isSettled: boolean;
+  /** When something of it went. */
+  wentMs: RefObject<number>;
 }) {
   const { came, fresh } = useStore(a2uiStoneStore);
   useEffect(() => (isSettled ? seeList() : undefined), [isSettled]);
@@ -266,35 +320,54 @@ function SurfaceList({
     return () => clearInterval(timer);
   }, []);
   const list = useRef<HTMLDivElement>(null);
+  const { rows, ...hears } = useSteadyRows(surfaces, list, wentMs);
   useKeptScroll(() => list.current, "");
   const heading = useId();
   return (
     <>
       <header className="flex shrink-0 flex-col gap-1 px-3 pt-2 pb-3">
-        <h3
-          id={heading}
-          tabIndex={-1}
-          data-focus-home=""
-          className="text-title outline-none focus-visible:underline"
-        >
-          {title}
-        </h3>
-        <p role="status" className="text-sm text-muted-foreground">
-          {surfaces.length === 0 ? NONE_OPEN : LIST_LEAD}
-        </p>
+        <div className="flex items-baseline justify-between gap-3">
+          <h3
+            id={heading}
+            tabIndex={-1}
+            data-focus-home=""
+            className="text-title outline-none focus-visible:underline"
+          >
+            {title}
+          </h3>
+          {rows.length > 0 && (
+            <span className="shrink-0 text-meta text-muted-foreground tabular-nums">
+              {rows.length} open
+            </span>
+          )}
+        </div>
+        {/* No live region: an agent that opens and closes one would have it read out each time. What the person does
+            moves their focus, or has a notice. */}
+        <p className="text-sm text-muted-foreground">{rows.length === 0 ? NONE_OPEN : LIST_LEAD}</p>
       </header>
       <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-        {surfaces.length > 0 && (
-          <ul aria-labelledby={heading} className="m-0 flex list-none flex-col p-0">
-            {surfaces.map((entry) => {
+        {rows.length > 0 && (
+          <ul
+            aria-labelledby={heading}
+            className="m-0 flex list-none flex-col p-0"
+            onFocus={hears.onFocus}
+            onBlur={hears.onBlur}
+          >
+            {rows.map((entry) => {
               const { surfaceId } = entry;
               return (
                 <li key={surfaceId} className="border-t border-border/40">
                   <button
                     type="button"
                     data-surface-row={surfaceId}
-                    onClick={() => openSurface(surfaceId)}
-                    onKeyDown={onRowKey}
+                    onClick={(event) => {
+                      if (!meantForAnother(wentMs.current, event)) openSurface(surfaceId);
+                    }}
+                    onKeyDown={(event) => {
+                      onRowKey(event);
+                      // They are still writing what they wrote when their panel went.
+                      if (/^\S$/u.test(event.key)) wentMs.current = Date.now();
+                    }}
                     // The map draws the ring, as for every button on it.
                     className="flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-secondary focus-visible:bg-secondary"
                   >

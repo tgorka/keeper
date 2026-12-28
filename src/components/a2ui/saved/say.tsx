@@ -13,8 +13,8 @@ import {
   whyNot,
   whyNoUndo,
 } from "@/lib/stores/a2ui/saved-states";
-import { holdBeside } from "@/lib/stores/a2ui-app";
-import { a2uiStoneStore, noNews, openSurface, showOnStone } from "@/lib/stores/a2ui-stone";
+import { a2uiApp, holdBeside } from "@/lib/stores/a2ui-app";
+import { broughtBack, showOnStone } from "@/lib/stores/a2ui-stone";
 import { A2UI_PANEL_KIND } from "@/lib/stores/a2ui-transport";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { hiddenViews } from "@/lib/stores/hidden-views";
@@ -51,6 +51,9 @@ const onScreen = (surfaceId: string): boolean =>
     (one) => one.dataset.a2uiDrawing === surfaceId,
   );
 
+/** What `Show` says where the panel went before it was pressed. */
+export const GONE_SENTENCE = "This panel is gone.";
+
 export interface ShowAction {
   readonly label: string;
   readonly onClick: () => void;
@@ -69,6 +72,10 @@ export async function wayTo(surfaceId: string): Promise<ShowAction | null> {
   return {
     label: "Show",
     onClick: () => {
+      if (a2uiApp().store.getState().surfaces[surfaceId] === undefined) {
+        toast(GONE_SENTENCE);
+        return;
+      }
       const { registry } = shellRegistryStore.getState();
       const views = presentViews(registry, capabilitiesStore.getState(), hiddenViews());
       const beside = views.find(({ documentArea }) => documentArea === "beside");
@@ -95,7 +102,7 @@ export async function sayOver({ text, undo, surfaceId }: Notice): Promise<void> 
 
 /** `copy` was drawn beside; `name` is the state's. */
 export async function sayBeside(name: string, copy: string): Promise<void> {
-  noNews(copy);
+  broughtBack(copy);
   const show = await wayTo(copy);
   toast(`“${apart(name)}” is restored beside.`, {
     description: "No agent is listening to the new panel.",
@@ -191,10 +198,7 @@ export async function sayDismissed(
       const back = await undoDismissal(state);
       // Made anew it has no slot of its own, and belongs where the dismissed one stood.
       if (slot !== null && back !== surfaceId) holdBeside(back, slot);
-      noNews(back);
-      // Where they stand at the list it stood on, it is open again; one they opened since stays.
-      const { standing, open } = a2uiStoneStore.getState();
-      if (slot === null && standing && open === null) openSurface(back);
+      broughtBack(back, slot === null);
       if (withKey) focusBar(back);
     } catch (error: unknown) {
       logSaved("a2ui.dismissed", error);

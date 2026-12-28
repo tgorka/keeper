@@ -3,7 +3,7 @@
  * without Rust: what an agent opens moves nobody, and one surface stands in one place.
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { StrictMode, useRef } from "react";
+import { StrictMode, useMemo, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useStore } from "zustand";
 
@@ -26,7 +26,7 @@ vi.mock("@/lib/contributions/journey-companion-desktop", () => ({
 }));
 
 import { UNSENT_SENTENCE } from "@/components/a2ui/saved/panel-bar";
-import { sayBeside } from "@/components/a2ui/saved/say";
+import { GONE_SENTENCE, sayBeside } from "@/components/a2ui/saved/say";
 import { LIST_LEAD, NONE_OPEN } from "@/components/a2ui/stone-body";
 import { resetAskAboutForTest } from "@/components/graph-journey/ask-about";
 import type { ThreadAt } from "@/components/graph-journey/places/contract";
@@ -40,6 +40,7 @@ import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import {
   a2uiStoneStore,
+  broughtBack,
   openSurface,
   resetA2uiStoneForTest,
   showOnStone,
@@ -53,7 +54,11 @@ import { HARBOR } from "../../../dev/a2ui-saved-fixture";
 import { AgentSurfacesPlace } from "./agent-surfaces";
 import { LateSurfacesPlace } from "./feeds";
 import { publishedStore, showPlaces } from "./published";
-import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
+import {
+  requestedPlaceStore,
+  resetRequestedPlaceForTest,
+  useRequestedPlace,
+} from "./requested-place";
 
 const SECRET = "Egrets at the north hide";
 const field = (label = "Field note") => ({
@@ -155,6 +160,8 @@ const press = (name: RegExp) =>
     row(name).focus();
     fireEvent.click(row(name));
   });
+/** What came in the place of something that went may be pressed again. */
+const ripe = () => act(async () => new Promise((resolve) => setTimeout(resolve, 520)));
 const noteField = () => screen.findByLabelText<HTMLInputElement>("Field note");
 const view = (id: string) => act(async () => primaryViewStore.setState({ view: id as never }));
 /** The words a notice was given last, and its button. */
@@ -391,6 +398,27 @@ describe("on the stone", () => {
     expect(mapKeys.mock.calls.flat()).toEqual(["Escape", "1"]);
   });
 
+  it("moves no row while it stands: what comes is the last, until the list is opened anew", async () => {
+    startA2uiSurfaces();
+    await draws("one");
+    await draws("two");
+    const map = onTheMap();
+    await map.stand();
+    const listed = () =>
+      [...document.querySelectorAll<HTMLElement>("[data-surface-row]")].map(
+        (one) => one.dataset.surfaceRow,
+      );
+    const before = listed();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 5)));
+    await draws("three");
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 5)));
+    await draws("four");
+    expect(listed()).toEqual([...before, "three", "four"]);
+    await press(/^four/);
+    await press(/All surfaces/);
+    expect(listed().slice(0, 2)).toEqual(["four", "three"]);
+  });
+
   it("walks the rows by the arrows", async () => {
     startA2uiSurfaces();
     for (const id of ["one", "two", "three"]) await draws(id);
@@ -434,11 +462,77 @@ describe("a surface that goes", () => {
     expect(place()?.reading.text).toBe("3 open");
   });
 
+  it("gives the focus to the next one that is still there, though two go at once", async () => {
+    const { ids } = await three();
+    await press(new RegExp(`^${ids[0]}`));
+    (await noteField()).focus();
+    await act(async () => {
+      store.agent.remove(ids[0] ?? "");
+      store.agent.remove(ids[1] ?? "");
+    });
+    expect(document.activeElement).toHaveAttribute("data-surface-row", ids[2]);
+  });
+
+  it("gives it to the next row as well where a row that had it goes, else to the title", async () => {
+    const { ids } = await three();
+    const at = () => document.activeElement?.getAttribute("data-surface-row") ?? null;
+    act(() => row(new RegExp(`^${ids[1]}`)).focus());
+    await takes(ids[1] ?? "");
+    expect(at()).toBe(ids[2]);
+    await takes(ids[2] ?? "");
+    expect(at()).toBe(ids[0]);
+    await takes(ids[0] ?? "");
+    expect(screen.getByRole("heading", { name: "Agent surfaces" })).toHaveFocus();
+  });
+
+  it("presses nothing for a person who writes on, until they have stopped", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { ids } = await three();
+      await press(new RegExp(`^${ids[0]}`));
+      (await noteField()).focus();
+      await takes(ids[0] ?? "");
+      const next = row(new RegExp(`^${ids[1]}`));
+      expect(next).toHaveFocus();
+      const types = (key: string) => {
+        fireEvent.keyDown(next, { key });
+        if (key === " ") fireEvent.click(next, { detail: 0 });
+        fireEvent.keyUp(next, { key });
+      };
+      for (const key of "ets on the mud") {
+        await act(async () => void (await vi.advanceTimersByTimeAsync(300)));
+        types(key);
+      }
+      expect(document.querySelector("[data-a2ui-drawing]")).toBeNull();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(1_200)));
+      act(() => types(" "));
+      expect(screen.getByRole("heading", { name: ids[1] })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is read out to nobody: an agent may open and close one all day", async () => {
+    startA2uiSurfaces();
+    await draws("birds");
+    const map = onTheMap();
+    await map.stand();
+    await press(/All surfaces/);
+    expect(screen.getByText("1 open")).toBeInTheDocument();
+    const live = () =>
+      document.querySelectorAll("[data-agent-surfaces] :is([role=status], [aria-live])");
+    expect(live()).toHaveLength(0);
+    await takes("birds");
+    expect(screen.getByText(NONE_OPEN)).toBeInTheDocument();
+    expect(live()).toHaveLength(0);
+  });
+
   it("says nothing of one that moved to a slot, or went under a view", async () => {
     const { ids } = await three();
     await press(new RegExp(`^${ids[0]}`));
     await draws(ids[0] ?? "", "Found", JOURNEY_FINDER_AGENT_SLOT);
     expect(row(new RegExp(`^${ids[1]}`))).toHaveFocus();
+    await ripe();
     await press(new RegExp(`^${ids[1]}`));
     await view("chats");
     await takes(ids[1] ?? "");
@@ -569,6 +663,88 @@ describe("one place at a time", () => {
     expect(screen.getByRole("heading", { name: "copy_of_birds" })).toBeInTheDocument();
     act(() => openSurface(null));
     expect(showOnStone("birds")).toBe(true);
+  });
+});
+
+describe("what the person brings back", () => {
+  /** The map, with the person elsewhere on it until it leads them to the stone, as `river-view.tsx` does. */
+  function Elsewhere() {
+    const places = useStore(publishedStore, (state) => state.places);
+    const [stands, setStands] = useState(false);
+    useRequestedPlace(
+      useMemo(() => new Map(places.map((one) => [one.id, one])), [places]),
+      async (id) => {
+        if (id !== "agent-surfaces") return false;
+        setStands(true);
+        return true;
+      },
+      false,
+    );
+    return stands ? <Stone /> : <p>Elsewhere</p>;
+  }
+  /** `copy` is said to be restored; `Show` is pressed after `meanwhile`. */
+  const shows = async (copy: string, meanwhile: () => Promise<unknown> = async () => {}) => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        const said = sayBeside("First sweep", copy);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await said;
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    const show = notice().action as unknown as { onClick: () => void };
+    await meanwhile();
+    await act(async () => show.onClick());
+  };
+
+  it("leads from `Show` to the very panel for whoever is elsewhere on the map", async () => {
+    startA2uiSurfaces();
+    onTheMap(<Elsewhere />);
+    await draws("birds");
+    await draws("copy_of_birds");
+    expect(screen.getByText("Elsewhere")).toBeInTheDocument();
+    await shows("copy_of_birds");
+    expect(await screen.findByRole("heading", { name: "copy_of_birds" })).toBeInTheDocument();
+    expect(screen.queryByText("Elsewhere")).toBeNull();
+  });
+
+  it("opens nothing for a wish that is over: the panel is gone, and another gets its id", async () => {
+    startA2uiSurfaces();
+    onTheMap(<Elsewhere />);
+    await draws("birds");
+    await draws("copy_of_birds");
+    await shows("copy_of_birds", () => takes("copy_of_birds"));
+    expect(notice().head).toBe(GONE_SENTENCE);
+    expect(screen.getByText("Elsewhere")).toBeInTheDocument();
+    act(() => openSurface("copy_of_birds"));
+    expect(a2uiStoneStore.getState().open).toBeNull();
+    await draws("copy_of_birds");
+    expect(a2uiStoneStore.getState()).toMatchObject({
+      open: null,
+      fresh: expect.arrayContaining(["copy_of_birds"]),
+    });
+  });
+
+  it("is no news and opens again though its batch comes after Rust's answer, and not much later", async () => {
+    startA2uiSurfaces();
+    await draws("tides");
+    const map = onTheMap();
+    await map.stand();
+    await press(/All surfaces/);
+    act(() => broughtBack("birds", true));
+    expect(a2uiStoneStore.getState().open).toBeNull();
+    await draws("birds");
+    expect(screen.getByRole("heading", { name: "birds" })).toBeInTheDocument();
+    expect(a2uiStoneStore.getState().fresh).toEqual([]);
+    await press(/All surfaces/);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    act(() => broughtBack("late", true));
+    vi.setSystemTime(Date.now() + 3_500);
+    await draws("late");
+    vi.useRealTimers();
+    expect(a2uiStoneStore.getState()).toMatchObject({ open: null, fresh: ["late"] });
   });
 });
 

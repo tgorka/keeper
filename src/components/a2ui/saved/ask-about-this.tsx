@@ -1,7 +1,8 @@
 /**
  * `Ask about this…` at a saved state and at a panel that was saved (D-125, *On the River*): one line in the draft
- * of a new conversation, by the very door the map has for a stone (D-122). It holds the name the person gave on
- * the drive and the link, and nothing is sent. No text, value or title of the agent's goes along.
+ * of a new conversation, by the very door the map has for a stone (D-122). It holds the name on the drive and the
+ * link, and nothing is sent. The person gave a state its name. A folder's they confirmed at the first save, and it
+ * was proposed from the agent's title: so its words may be the agent's. No text and no value of the panel goes along.
  */
 import { useEffect, useRef } from "react";
 import {

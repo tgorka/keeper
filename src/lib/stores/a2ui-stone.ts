@@ -69,6 +69,11 @@ export const surfacesOnStone = (): readonly A2uiSurfaceEntry[] =>
 const without = <T>(all: Readonly<Record<string, T>>, gone: readonly string[]) =>
   Object.fromEntries(Object.entries(all).filter(([id]) => !gone.includes(id)));
 
+/** How long a surface that the person brought back may take to come. */
+const COMES_MS = 3_000;
+/** Those that Rust has made at the person's word and no batch has named yet: until when, and whether they open. */
+const expected = new Map<string, { readonly untilMs: number; readonly opens: boolean }>();
+
 let watching: (() => void) | null = null;
 
 /**
@@ -91,24 +96,54 @@ export function watchArrivals(): void {
     if (arrived.length === 0 && gone.length === 0) return;
     for (const id of gone) tops.delete(id);
     const atMs = Date.now();
+    const theirs = arrived.filter((id) => atMs <= (expected.get(id)?.untilMs ?? 0));
+    const opens = theirs.find((id) => expected.get(id)?.opens);
+    for (const id of arrived) expected.delete(id);
     a2uiStoneStore.setState(({ came, fresh, subjects }) => ({
       came: { ...without(came, gone), ...Object.fromEntries(arrived.map((id) => [id, atMs])) },
-      fresh: [...fresh.filter((id) => !gone.includes(id)), ...arrived],
+      fresh: [
+        ...fresh.filter((id) => !gone.includes(id)),
+        ...arrived.filter((id) => !theirs.includes(id)),
+      ],
       subjects: without(subjects, gone),
     }));
+    if (opens !== undefined) openOnList(opens);
   };
   look(store.getState());
   watching = store.subscribe(look);
 }
 
-/** The person brought `surfaceId` here themselves, by a restore or an undo, or has seen it: it is no news. */
-export function noNews(surfaceId: string): void {
+/**
+ * The person brought `surfaceId` here themselves, by a restore or an undo: it is no news, also where its batch comes
+ * only after Rust's answer. `opens`: where they stand at the list it is open again; one they opened since stays.
+ */
+export function broughtBack(surfaceId: string, opens = false): void {
+  if (a2uiApp().store.getState().surfaces[surfaceId] === undefined) {
+    expected.set(surfaceId, { untilMs: Date.now() + COMES_MS, opens });
+    return;
+  }
+  noNews(surfaceId);
+  if (opens) openOnList(surfaceId);
+}
+
+function noNews(surfaceId: string): void {
   a2uiStoneStore.setState(({ fresh }) => ({ fresh: fresh.filter((id) => id !== surfaceId) }));
 }
 
-/** Opens `surfaceId` on the stone; `null` leads to the list. */
+function openOnList(surfaceId: string): void {
+  const { standing, open } = a2uiStoneStore.getState();
+  if (standing && open === null) openSurface(surfaceId);
+}
+
+/**
+ * Opens `surfaceId` on the stone; `null` leads to the list. One that is not there opens nothing, now or later: an
+ * agent that made another under its id would have moved the person.
+ */
 export function openSurface(surfaceId: string | null, fromList = true): void {
-  if (surfaceId !== null) noNews(surfaceId);
+  if (surfaceId !== null) {
+    if (!surfacesOnStone().some((one) => one.surfaceId === surfaceId)) return;
+    noNews(surfaceId);
+  }
   a2uiStoneStore.setState({ open: surfaceId, fromList: surfaceId !== null && fromList });
 }
 
@@ -168,5 +203,6 @@ export function resetA2uiStoneForTest(): void {
   watching?.();
   watching = null;
   tops.clear();
+  expected.clear();
   a2uiStoneStore.setState(EMPTY, true);
 }
