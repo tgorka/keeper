@@ -9,12 +9,14 @@
 //!
 //! What is keeper's own rides on the batch, never inside a message
 //! (E03-REQ-40): the panel's `title`, `newerCatalog` on a surface drawn
-//! from a catalog this keeper does not know, and the `slot` a surface asks
-//! for (RJ/AD-7).
+//! from a catalog this keeper does not know, the `slot` a surface asks
+//! for (RJ/AD-7) and who drew it as it was told, its `origin` (A2UI/AD-19).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
+
+use crate::origin::A2uiPanelOrigin;
 
 /// One surface's step: the messages that take a renderer from the
 /// revision before to `revision`.
@@ -65,6 +67,15 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional)]
     pub restored: Option<bool>,
+    /// `true` on a batch that carries the definition of a surface no agent can hear
+    /// of here: a restored one, or one that came from another device, whose row
+    /// has no owner token. `a2ui.action_emit` refuses both, so its buttons rest
+    /// (D-125). Omitted otherwise; on a `/state`-only batch a renderer keeps what
+    /// it last saw. Left out of the operation's schema, as `newer_catalog` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub unheard: Option<bool>,
     // The active signed-in account and panel document turn token for this
     // live surface, delivered to the person's local watch stream only so the
     // renderer can invalidate stale drafts immediately on account or document
@@ -74,6 +85,23 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional, type = "number")]
     pub turn: Option<u64>,
+    // Who drew the surface, as it was told, on a batch that carries its
+    // definition (A2UI/AD-19): absent on such a one, that is not known; on a
+    // `/state`-only batch a renderer keeps what it last saw. For the person's
+    // own window, never delivered to an agent. Left out of the operation's
+    // schema, as `turn` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub origin: Option<A2uiPanelOrigin>,
+    // `true` where what stands in the surface came from a saved state, beside
+    // or in the surface's own place, until its agent draws it anew: `origin` is
+    // then what the saved state says and nobody's word else, T3's neither. On
+    // the batches `origin` is on, and like it never delivered to an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub from_saved: Option<bool>,
 }
 
 /// The A2UI protocol version every message names.
@@ -247,7 +275,10 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: None,
+            origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -290,7 +321,10 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: None,
+            origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert!(wire.get("title").is_none());
@@ -320,7 +354,10 @@ mod tests {
             newer_catalog: Some(true),
             slot: None,
             restored: None,
+            unheard: None,
             turn: None,
+            origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -372,7 +409,10 @@ mod tests {
             newer_catalog: None,
             slot: Some("graph/journey-finder-agent/v1".to_owned()),
             restored: None,
+            unheard: None,
             turn: None,
+            origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["slot"], json!("graph/journey-finder-agent/v1"));
@@ -403,23 +443,27 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: Some(true),
+            unheard: Some(true),
             turn: None,
+            origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["restored"], json!(true));
-        assert!(!wire["messages"].to_string().contains("restored"));
+        assert_eq!(wire["unheard"], json!(true));
+        let messages = wire["messages"].to_string();
+        assert!(!messages.contains("restored") && !messages.contains("unheard"));
         assert_eq!(
             serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
             batch
         );
         let drawn = A2uiBatchVm {
             restored: None,
+            unheard: None,
             ..batch
         };
-        assert!(serde_json::to_value(&drawn)
-            .expect("json")
-            .get("restored")
-            .is_none());
+        let wire = serde_json::to_value(&drawn).expect("json");
+        assert!(wire.get("restored").is_none() && wire.get("unheard").is_none());
     }
 
     /// Story 1.4: the local account/document turn token rides on the batch
@@ -438,7 +482,10 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: Some(42),
+            origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["turn"], json!(42));
@@ -455,5 +502,47 @@ mod tests {
             .expect("json")
             .get("turn")
             .is_none());
+    }
+
+    /// A2UI/AD-19: who drew a surface rides on the batch alone, and a batch
+    /// without it serializes no key for it.
+    #[test]
+    fn an_origin_rides_on_the_batch_only() {
+        let batch = A2uiBatchVm {
+            surface_id: "orders".to_owned(),
+            title: None,
+            revision: 1,
+            messages: vec![A2uiMessage::create_surface("orders", crate::CATALOG_ID)],
+            newer_catalog: None,
+            slot: None,
+            restored: None,
+            unheard: None,
+            turn: None,
+            origin: Some(A2uiPanelOrigin {
+                told_by: crate::A2uiToldBy::T3,
+                agent: None,
+                t3_environment: None,
+                t3_thread: Some("thread-1".to_owned()),
+            }),
+            from_saved: Some(true),
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert_eq!(
+            wire["origin"],
+            json!({"told_by": "t3", "t3_thread": "thread-1"})
+        );
+        assert!(!wire["messages"].to_string().contains("thread-1"));
+        assert_eq!(wire["fromSaved"], json!(true));
+        assert_eq!(
+            serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
+            batch
+        );
+        let unknown = A2uiBatchVm {
+            origin: None,
+            from_saved: None,
+            ..batch
+        };
+        let unknown = serde_json::to_value(&unknown).expect("json");
+        assert!(unknown.get("origin").is_none() && unknown.get("fromSaved").is_none());
     }
 }

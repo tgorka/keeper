@@ -176,6 +176,7 @@ import type {
 } from "@/lib/ipc/client";
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
@@ -10887,9 +10888,13 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
  * `a2ui.*` calls the webview makes and `core_watch` for `a2ui.state_watch`, over 3.1a's in-memory
  * store, so the mirror, the opener and the `a2ui` panel run in the browser with no Rust.
  * `?a2ui=triage` has an agent draw the triage surface once the watch has opened, as a live create —
- * the opener shows it in a panel. Any other operation answers the runtime's unknown-operation error.
+ * the opener shows it in a panel. `&told=<JSON>` says who drew it, as Rust would (A2UI/AD-19), and
+ * `&slot=<slot>` has it ask for a slot of the journey's. Any other operation answers the runtime's
+ * unknown-operation error.
  */
-const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
+const a2uiAsked = new URLSearchParams(window.location.search);
+const a2uiParam = a2uiAsked.get("a2ui");
+const a2uiTold = a2uiAsked.get("told");
 
 /**
  * The River view's operations (journey E02 S2, S3) over the fixture drive
@@ -11451,7 +11456,20 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
-    if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
+    // What the window calls; an agent's own calls come from the panel's stand-in agent.
+    const asked: (keyof A2uiCalls)[] = [
+      "a2ui.action_emit",
+      "a2ui.state_get",
+      "a2ui.surface_delete",
+      "a2ui.typed_keep",
+      "a2ui.typed_get",
+      "a2ui.state_export",
+      "a2ui.state_check",
+      "a2ui.surface_restore",
+      "a2ui.state_keep",
+      "a2ui.kept_list",
+    ];
+    if (!(asked as string[]).includes(operation)) {
       return Promise.reject(unknownOperation());
     }
     return a2uiFake.transport.call(
@@ -11528,6 +11546,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
               components: TRIAGE_COMPONENTS,
               state: TRIAGE_STATE,
               title: TRIAGE_TITLE,
+              slot: a2uiAsked.get("slot") ?? undefined,
+              origin: a2uiTold === null ? undefined : (JSON.parse(a2uiTold) as A2uiPanelOrigin),
             });
           }, 300);
         }

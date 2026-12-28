@@ -345,6 +345,29 @@ fn keep_holds_exactly_the_rule_set_and_fetches_nothing_else() {
     assert!(!f.root.join("logs").join(".keeper-logs").exists());
 }
 
+/// A state that another verb marked as left is refused, and kept again by `keep` alone once the
+/// server lists the domain: no other verb has to run first.
+#[test]
+fn keep_goes_on_when_the_person_is_let_in_again() {
+    let f = fixture(&[("notes.md", &pattern_bytes(5_000, 2))]);
+    let url = f.store.server_url();
+    let url = url.trim_end_matches('/');
+    let layout = keeper_files::Layout::under(&f.state);
+    keeper_files::local::leave(&layout, url, "alpha").expect("marked");
+
+    f.store.set_listed(false);
+    let (refused, output) = once(&f.state, &f.store, &f.token, &f.folder);
+    assert_eq!(output.status.code(), Some(2), "{refused}");
+    assert_eq!(refused["code"], "left", "{refused}");
+    assert!(keeper_files::local::has_left(&layout, url, "alpha"));
+
+    f.store.set_listed(true);
+    let (kept, output) = once(&f.state, &f.store, &f.token, &f.folder);
+    assert_eq!(output.status.code(), Some(0), "{kept}");
+    assert_eq!(paths(&regular_files(&f.folder)).len(), 1, "{kept}");
+    assert!(!keeper_files::local::has_left(&layout, url, "alpha"));
+}
+
 /// 119.6-AC8: a labelled entry the rule selects is neither pinned nor
 /// fetched and is listed as left out, in the report and in one `anomaly:`
 /// line; the other selected files are pinned. A private note is left out

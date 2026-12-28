@@ -109,6 +109,10 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
             return EXIT_CONFIG;
         }
     };
+    if let Err(refused) = super::rejoin(args, &token) {
+        answer(&refused);
+        return super::exit_code(&refused);
+    }
     // keep pulls only: its replica is opened to pull only, refused when it
     // holds anything waiting to be sent, and never sends anything.
     let source = match open_pull_only(args, &token, &[Unit::of(SOURCES_VARIABLE, &args.database)]) {

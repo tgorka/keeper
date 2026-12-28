@@ -227,6 +227,7 @@ async fn decide_on_the_pair_is_local_and_not_found_on_the_wire() {
             "a2ui.action_emit",
             "a2ui.state_check",
             "a2ui.surface_restore",
+            "a2ui.state_keep",
             "a2ui.kept_list",
             "a2ui.kept_remove",
             "a2ui.typed_keep",

@@ -1181,6 +1181,101 @@ async fn ac6_holds_no_credential() {
     door.close().await;
 }
 
+/// The T3 conversations the calls of `tools/list` and one call more were told
+/// in, by a program started with `t3_thread` and `more` in its environment; and
+/// that environment as it is once the program answers.
+async fn started_in_t3(t3_thread: &str, more: &[(&str, &str)]) -> (Vec<Option<String>>, String) {
+    let fx = FixtureListener::start(Fixture::default());
+    let mut cmd = door_command(fx.path(), None);
+    // Nothing but what the program keeps, so that only `more` makes it clear.
+    cmd.env_clear()
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .env("PATH", "/usr/bin:/bin");
+    cmd.env("T3CODE_THREAD_ID", t3_thread)
+        .envs(more.iter().copied());
+    let door = McpDoor::start_with(cmd, Mode::Discover).await;
+    let _ = door.tools().await;
+    let answered = door
+        .call("call_operation", json!({"operation": "app.domains"}))
+        .await;
+    assert!(!is_error(&answered), "{}", text(&answered));
+    let environ = environment_of(door.child.id().unwrap());
+    door.close().await;
+    let told = std::mem::take(&mut *fx.fixture.t3_threads.lock().unwrap());
+    assert!(told.len() > 1, "both were calls");
+    (told, environ)
+}
+
+/// A2UI/AD-19: T3 names the conversation in the environment of the program an
+/// agent starts. It is there before the program clears that, of all that is
+/// T3's it alone passes, and every call's connection says it. What is no
+/// conversation's id is a stranger's text: it passes nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_t3s_environment_the_conversation_alone_passes() {
+    // As T3 nests them: a delegated conversation's holds its parent's.
+    let thread = "thread:delegated-task:command%3Amcp%3A0b7c2f4e-1111-4222-8333-944455556666";
+    let secrets = [
+        (
+            "T3CODE_RELAY_URL",
+            "https://relay.example.test/relay-secret",
+        ),
+        ("T3CODE_THREAD_ID_2", "second-secret"),
+        ("T3CODE_TOKEN", "token-secret"),
+        ("ANTHROPIC_API_KEY", "model-secret"),
+    ];
+    for more in [&secrets[..], &[]] {
+        let (told, environ) = started_in_t3(thread, more).await;
+        assert!(told.iter().all(|one| one.as_deref() == Some(thread)));
+        assert!(environ.contains(&format!("T3CODE_THREAD_ID={thread}")));
+        assert!(!environ.contains("-secret"), "{environ}");
+        #[cfg(target_os = "linux")]
+        {
+            let mut names: Vec<&str> = environ
+                .split('\0')
+                .filter_map(|entry| entry.split_once('=').map(|(name, _)| name))
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, ["HOME", "PATH", "T3CODE_THREAD_ID"]);
+        }
+    }
+    let too_long = "a".repeat(keeper_wire_api::T3_THREAD_MAX_BYTES + 1);
+    for other in [
+        "two words",
+        "Bearer=abc",
+        "\u{202e}abc",
+        "",
+        too_long.as_str(),
+    ] {
+        let (told, environ) = started_in_t3(other, &secrets).await;
+        assert!(told.iter().all(Option::is_none), "{other:?}: {told:?}");
+        assert!(!environ.contains("T3CODE_THREAD_ID"), "{environ}");
+    }
+}
+
+/// The listener looks at the shape itself, for any program may say `hello`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_of_another_shape_is_passed_over() {
+    let fx = FixtureListener::start(Fixture::default());
+    for (said, told) in [
+        (Some("thread-1"), Some("thread-1")),
+        (Some("a b"), None),
+        (Some(""), None),
+        (None, None),
+    ] {
+        let client = keeper_wire_api::client::Client::connect_from(fx.path(), "origin test", said)
+            .await
+            .expect("connects whatever it says");
+        let options = keeper_wire_api::client::CallOptions::default();
+        client
+            .call("app.domains", json!({}), options)
+            .await
+            .expect("answered");
+        client.close().await;
+        let heard = std::mem::take(&mut *fx.fixture.t3_threads.lock().unwrap());
+        assert_eq!(heard, [told.map(str::to_owned)], "{said:?}");
+    }
+}
+
 /// The program's environment as the OS reports it. Linux: `/proc/<pid>/environ`,
 /// NUL-separated. macOS has no `/proc`; `ps -wwE` prints the command line and
 /// then the environment, which the caller's `LC_TIME=C` check proves was read.

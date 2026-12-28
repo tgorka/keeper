@@ -388,7 +388,8 @@ together on the right bank.
   rooms opened over the River. What is gone
   or not here now says so when you press it.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
-- **Marking a notice seen** is about you: what caused it stays until it is settled.
+- **Marking a notice seen** is about you: what caused it stays until it is settled. A failed job is told there until a later
+  run of the same job succeeds, and for a day at most; Jobs lists it for a week.
 - **On a drive's node stands what is that drive's.** Activity, Sync, Jobs and Notifications say on the stone of some of your
   drives nothing of another one, and what they do there, they do for those. `All of …` opens the feature's own stone,
   which has every drive, each row with its mark, and what is about none, as a new keeper. A flag speaks for all of them:

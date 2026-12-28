@@ -514,6 +514,7 @@ fn only_a_personal_domain_is_the_persons_own() {
         store: None,
         delegated_keys: None,
         program_locators: false,
+        saved_panels_outside: false,
     };
     let kinds = [
         ("alpha", DomainKind::Personal),

@@ -4849,6 +4849,7 @@ fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     drive.files.settle_live_drafts().expect("settle");
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
         drive.replica.source("alpha"),
@@ -5079,6 +5080,7 @@ fn another_process_may_leave_while_copies_are_put_in_the_queue() {
     let settled = drive.files.settle_live_drafts();
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
         drive.replica.source("alpha"),
@@ -5330,6 +5332,7 @@ fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     drop(conn);
     // Rejoin at generation 1: departed words must be purged and never sent or recovered.
     server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("joined again");
     let fresh = tablet.start(&server);
     assert!(
         !tablet.keeps_a_draft(),
@@ -5403,7 +5406,8 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         .expect("mark_left");
     assert!(layout.queue_file.exists());
     assert!(!drive.drafts("json").is_empty());
-    // 5. Rejoin directly via `Files::new` (generation 1): all stale queue & drafts are purged.
+    // 5. The server lists it again (generation 1): all stale queue & drafts are purged.
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let token = drive
         .live
         .add_actor("ana", "tab-2", "person", "owner", "Ana");
@@ -5753,7 +5757,7 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     .expect("set legacy left");
     drop(conn);
 
-    // 3. Open via `Files::new`: must upgrade legacy left -> bump departures >= 1, purge all state,
+    // 3. Rejoin: must upgrade legacy left -> bump departures >= 1, purge all state,
     //    and never replay the unstamped queue or draft.
     let token = drive
         .live
@@ -5762,6 +5766,7 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     let live_source = drive
         .live
         .open_sqlite_client(&fresh_dir, "ana", "tab-legacy", &token);
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
         Source {
@@ -6788,6 +6793,7 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     );
     std::fs::remove_dir(&layout.queue_file).expect("unblock");
     std::fs::rename(saved, &layout.queue_file).expect("restore");
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let rejoined = Files::new(
         SERVER,
         drive.replica.source("alpha"),

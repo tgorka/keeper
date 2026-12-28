@@ -159,12 +159,12 @@ fn storage_err(error: impl Display) -> JobsError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
 
-    fn sample_job(state: &str, revision: u64) -> Job {
+    pub(crate) fn sample_job(state: &str, revision: u64) -> Job {
         serde_json::from_value::<Job>(json!({
             "id": "01JABCDEFGHJKMNPQRSTVWXYZ0",
             "domain": "d",

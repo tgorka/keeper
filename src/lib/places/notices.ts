@@ -30,7 +30,7 @@ import {
   serverOffline,
   versionsWords,
 } from "./sync-state";
-import { failedJobs, failureWords, jobName, sessionName } from "./work";
+import { failuresToSay, failureWords, jobName, sessionName } from "./work";
 
 export interface Notice {
   id: string;
@@ -311,7 +311,7 @@ function jobNotices({ jobs, nowMs }: NoticeSignals): Notice[] {
     lead: { to: "section" as const, section: "jobs" as const },
     from: "activity" as const,
   };
-  const failed = failedJobs(jobs.value, nowMs).map(
+  const failed = failuresToSay(jobs.value, nowMs).map(
     ({ domain, job, atMs }): Notice => ({
       ...base,
       id: `job:${job.id}`,

@@ -30,6 +30,7 @@ fn entry(name: &str, kind: DomainKind) -> DomainEntry {
         store: None,
         delegated_keys: None,
         program_locators: false,
+        saved_panels_outside: false,
     }
 }
 
