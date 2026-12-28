@@ -2,9 +2,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ComponentType, useLayoutEffect } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { chooseRoomSize } from "@/lib/room/rooms";
 import { awaitField } from "@/lib/typed-ahead";
 import { button, list, onAWideMap, press, standsOn } from "@/test/places-list-rig";
-import { inTheShell } from "@/test/river-in-the-shell-rig";
+import { goToView, inTheShell, leaveRoom, roomBox } from "@/test/river-in-the-shell-rig";
 import { crumbs, gate, river, settle } from "@/test/river-map-rig";
 import { RIVER_IDS } from "../../../dev/river-fixture";
 import { PlacesList, type PlacesListProps } from "./places/places-list";
@@ -98,6 +99,24 @@ describe("a letter that overtook the press on the search", () => {
     expect(light()).toBe(before);
     late(key("Escape"), 0);
     expect(light()).not.toBe(before);
+  });
+
+  it("does nothing any more under a view that covered the map meanwhile", async () => {
+    await inTheShell();
+    act(() => chooseRoomSize("files", true));
+    // Once before, so that its code is there and it opens within the wait.
+    goToView("files");
+    await waitFor(() => expect(roomBox()?.dataset.size).toBe("full"));
+    await leaveRoom();
+    const before = light();
+    act(() => river().querySelector<HTMLElement>("[data-stone-button]")?.focus());
+    late(key("l"), 900);
+    expect(light()).toBe(before);
+    late(new MouseEvent("pointerdown", { bubbles: true }), 1_900, document.body);
+    goToView("files");
+    await waitFor(() => expect(roomBox()?.dataset.size).toBe("full"));
+    await settle(600);
+    expect(light()).toBe(before);
   });
 
   it("does nothing in a dialog's place, and touches none of a dialog's keys", async () => {
