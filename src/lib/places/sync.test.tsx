@@ -35,6 +35,7 @@ import {
   putFixture,
   queueFixture,
   SYNC_SERVER,
+  versionThere,
 } from "@/test/drives-sync-fixture";
 import { homeVm } from "@/test/home-vm";
 import { followedStore, SAID_MS } from "./followed";
@@ -91,8 +92,8 @@ describe("syncVm", () => {
       folderLink: null,
       entry: null,
       there: [
-        { path: "10-projects/harbor/brief.md", entryId: "e1", link: BRIEF_NODE, atMs: 7 },
-        { path: BRIEF, entryId: "e2", link: null, atMs: 8 },
+        versionThere("10-projects/harbor/brief.md", { link: BRIEF_NODE, mtimeMs: 7 }),
+        versionThere(BRIEF),
       ],
     };
     const vm = vmOf({ vm: conflicted(BRIEF), originals: { [BRIEF_KEY]: original } });
@@ -153,7 +154,7 @@ describe("syncVm", () => {
   });
 
   it("opens a file that has no node all the same, and draws no edge to it", () => {
-    const there = [{ path: "10-projects/harbor/brief.md", entryId: "e1", link: null, atMs: null }];
+    const there = [versionThere("10-projects/harbor/brief.md")];
     const original = { title: "brief.md", link: null, folderLink: null, entry: null, there };
     const vm = vmOf({ vm: conflicted(BRIEF), originals: { [BRIEF_KEY]: original } });
     expect(vm?.face.rows[2].target).toMatchObject({ to: "elsewhere" });
@@ -356,9 +357,7 @@ describe("SyncPlace", () => {
   });
 
   const entry = (path: string, node: { id: string; title: string; lifecycle?: string } | null) => ({
-    id: `e:${path}`,
-    name: path.slice(path.lastIndexOf("/") + 1),
-    path,
+    ...versionThere(path).entry,
     node: node === null ? null : { lifecycle: "active", kind: "Resource", ...node },
   });
   /** The drive's listings, by folder. */
@@ -465,7 +464,7 @@ describe("SyncPlace", () => {
     });
     render(<SyncPlace />);
     await later(0);
-    expect(row("Harbor project brief")?.target).toEqual({ to: "file", link: BRIEF_NODE });
+    expect(row("Harbor project brief")?.target).toMatchObject({ to: "file", link: BRIEF_NODE });
     expect(graphNodeOfEntry).not.toHaveBeenCalled();
     // The same conflicts are looked up once, however often the overview is read.
     await later(SYNC_EVERY_MS * 3);
@@ -510,7 +509,10 @@ describe("SyncPlace", () => {
     const node = { id: "n-a", title: "A", lifecycle: "active" };
     vi.mocked(graphNodeOfEntry).mockResolvedValue({ node } as never);
     await later(60_000);
-    expect(row("A")?.target).toEqual({ to: "file", link: "keeper://d/neuradrive/node/n-a" });
+    expect(row("A")?.target).toMatchObject({
+      to: "file",
+      link: "keeper://d/neuradrive/node/n-a",
+    });
   });
 
   it.each([

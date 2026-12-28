@@ -231,6 +231,7 @@ interface SyncStands {
   followed?: FollowedOf | null;
   /** The versions of a file that has two; `null` while that code is not here either. */
   versions?: VersionsOf | null;
+  refused?: PlaceFace["refused"];
   /** The drive open on it, and where its list goes on after that. */
   open?: SyncAt | null;
   returnTo?: PlaceReturn | null;
@@ -248,6 +249,7 @@ export function syncVm(
     of = null,
     followed = null,
     versions = null,
+    refused,
     open = null,
     returnTo = null,
     go = syncDrill,
@@ -332,7 +334,7 @@ export function syncVm(
     ...SYNC_SIGN,
     folders: stonesOf(at, []),
     reading: readingWith(syncReading(read), follows),
-    face,
+    face: { ...face, refused },
     ties: conflicts.map(({ link }): PlaceTie => ({ link, verb: "Two versions" })),
     within(domains): PlaceSaid | null {
       const vm = syncVm(syncIn(read, domains), runs, run, {
@@ -341,6 +343,7 @@ export function syncVm(
         of: domains,
         followed,
         versions,
+        refused,
         go,
       });
       return vm && { reading: vm.reading, face: settingsIn(vm.face, domains) };
@@ -354,7 +357,7 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
   const read = useSignal(syncSignal);
   const hidden = useHiddenViews().includes("sync");
   const settings = useSettingsHere("sync");
-  const { of: followed, versions } = useStore(followedStore);
+  const { of: followed, versions, refused } = useStore(followedStore);
   const { at: open, returnTo } = useDrill(syncDrill);
   // Its drive is not among them any more: the list stands again.
   const gone =
@@ -392,8 +395,8 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
       timers.current.add(timer);
       return refused;
     };
-    return syncVm(read, runs, run, { at, settings, followed, versions, open, returnTo });
-  }, [read, runs, hidden, at, settings, followed, versions, open, returnTo]);
+    return syncVm(read, runs, run, { at, settings, followed, versions, refused, open, returnTo });
+  }, [read, runs, hidden, at, settings, followed, versions, refused, open, returnTo]);
   useEffect(() => publishPlace("sync", vm), [vm]);
   useEffect(() => () => publishPlace("sync", null), []);
   return hidden ? null : <LateConnections />;

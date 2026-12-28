@@ -1,23 +1,31 @@
 /** `Compare` on a file in two versions: the file and its copy, line by line, in the frame a conflict of two sources has (D-95). */
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { CompareAnswer, FileVersion } from "@/lib/core/gen/operations";
+import { filesReadonlyList, notesVaults, notesWidget } from "@/lib/ipc/client";
+import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
+import { versionThere } from "@/test/drives-sync-fixture";
 import { SyncOpen } from "./sync-open";
-import { PAIR_NOT_READ, PAIR_UNREACHABLE } from "./two-versions-open";
-import { pairId } from "./version-pair";
+import { PAIR_NOT_READ, PAIR_UNREACHABLE, PAIR_WENT, PRIVACY_NOT_KNOWN } from "./two-versions-open";
+import { NOT_HERE_NOT_READ, PRIVATE_NOT_READ, pairId } from "./version-pair";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   connectionsSubscribe: vi.fn(async () => "c1"),
   connectionsUnsubscribe: vi.fn(async () => undefined),
   frontendErrorReport: vi.fn(async () => undefined),
+  filesReadonlyList: vi.fn(),
+  notesVaults: vi.fn(async () => []),
+  filesDriveOf: vi.fn(async () => ({ domain: "alpha", drive: "main" })),
+  notesWidget: vi.fn(async () => []),
 }));
 
 const PAIR = {
   domain: "alpha",
-  kept: { path: "plans/week 1.md", entryId: "e1" },
-  copy: { path: "plans/week 1.sync-conflict-20261221-101500-ana.9f8e7d6c.md", entryId: "e2" },
+  drive: "main",
+  kept: { path: "plans/week 1.md", id: "e1" },
+  copy: { path: "plans/week 1.sync-conflict-20261221-101500-ana.9f8e7d6c.md", id: "e2" },
   from: "The version from Ana's Mac",
 };
 const version = (revision: string, by: string): FileVersion => ({
@@ -66,11 +74,26 @@ const answers = (versions: (entry: string) => unknown) =>
   } as unknown as CoreClient);
 const opens = () =>
   render(
-    <SyncOpen opened={{ module: "sync", id: pairId(PAIR), title: "Week 1" }} {...({} as never)} />,
+    <SyncOpen
+      module="sync"
+      space="viewer"
+      settings={[]}
+      at={[]}
+      opened={{ module: "sync", id: pairId(PAIR), title: "Week 1" }}
+    />,
   );
 
+const KEPT = versionThere(PAIR.kept.path, { id: "e1" }).entry;
+const COPY = versionThere(PAIR.copy.path, { id: "e2" }).entry;
+/** What their folder has as they are opened. */
+const lie = (...entries: ReadOnlyEntryVm[]) =>
+  vi.mocked(filesReadonlyList).mockResolvedValue({ entries } as never);
+const compared = () => calls.some(([operation]) => operation === "files.compare");
+
+beforeEach(() => void lie(KEPT, COPY));
 afterEach(() => {
   cleanup();
+  vi.mocked(notesVaults).mockResolvedValue([]);
   calls.length = 0;
   resetCoreClientForTest();
 });
@@ -102,9 +125,39 @@ describe("a file and its copy", () => {
     ]);
   });
 
+  it.each<[string, ReadOnlyEntryVm[], string]>([
+    ["one of them went since its row was read", [KEPT], PAIR_WENT],
+    ["one is private by its node", [{ ...KEPT, tags: ["private"] }, COPY], PRIVATE_NOT_READ],
+    [
+      "one is not on this device",
+      [KEPT, { ...COPY, local: { ...COPY.local, state: { kind: "virtual" } } }],
+      NOT_HERE_NOT_READ,
+    ],
+  ])("are not read where %s", async (_, entries, said) => {
+    answers(() => ({ newest: "1", versions: [] }));
+    lie(...entries);
+    opens();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(said));
+    expect(compared()).toBe(false);
+  });
+
+  it("are not read where the note says itself that it is private, nor before that is known", async () => {
+    const vault = { id: "v1", profileId: "p1", subfolder: "plans", indexed: true };
+    vi.mocked(notesVaults).mockResolvedValue([vault] as never);
+    vi.mocked(notesWidget).mockResolvedValue([{ path: "week 1.md" }] as never);
+    answers(() => ({ newest: "1", versions: [] }));
+    opens();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(PRIVATE_NOT_READ));
+    cleanup();
+    vi.mocked(notesVaults).mockResolvedValue([{ ...vault, indexed: false }] as never);
+    opens();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(PRIVACY_NOT_KNOWN));
+    expect(compared()).toBe(false);
+  });
+
   it.each([
     ["the server is away", { code: "UNAVAILABLE", reason: "offline" }, PAIR_UNREACHABLE],
-    ["one of them is gone", { code: "NOT_FOUND", reason: "not_found" }, PAIR_NOT_READ],
+    ["one of them has no history", { code: "NOT_FOUND", reason: "not_found" }, PAIR_NOT_READ],
   ])("say so where %s", async (_, refusal, said) => {
     answers(() => {
       throw { ...refusal, message: "", retryable: false };

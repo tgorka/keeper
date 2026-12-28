@@ -286,7 +286,15 @@ import {
 import { sourcesFake } from "./sources-fake";
 import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
-import { isTwice, twiceCopies, twiceDelete, twiceEntries, twiceText } from "./two-versions-fixture";
+import {
+  isTwice,
+  twiceCopies,
+  twiceDelete,
+  twiceEntries,
+  twiceLocal,
+  twiceTags,
+  twiceText,
+} from "./two-versions-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
 
@@ -9292,7 +9300,7 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
   const listed = path === "Plans" ? twiceEntries() : (MOCK_READ_ONLY_TREE[path] ?? []);
   return listed.map((entry) => ({
     ...entry,
-    local: mockLocal(entry),
+    local: path === "Plans" ? twiceLocal(entry.path) : mockLocal(entry),
     node:
       entry.id === "ro-plan"
         ? {
@@ -9319,7 +9327,7 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
                 titleGenerated: false,
               }
             : null,
-    tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
+    tags: entry.id === "ro-plan" ? ["planning", "2026"] : twiceTags(entry.path),
   }));
 }
 function mockReadOnlyRoot(): ReadOnlyRootVm {

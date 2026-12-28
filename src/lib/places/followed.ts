@@ -4,7 +4,7 @@
  * under the drives by `sync.tsx`. This much is in the map's own chunk.
  */
 import { createStore } from "zustand/vanilla";
-import type { PlaceReading, PlaceRow } from "@/components/graph-journey/places/contract";
+import type { PlaceFace, PlaceReading, PlaceRow } from "@/components/graph-journey/places/contract";
 import { laterCode } from "./later";
 import type { ListedDrive, SyncRead } from "./sync-state";
 
@@ -25,9 +25,12 @@ export type FollowedOf = (domains: readonly string[] | null) => Followed;
 /** The rows of the first `most` files in two versions of a drive, each file with its versions together. */
 export type VersionsOf = (read: SyncRead, one: ListedDrive, most: number) => PlaceRow[];
 
-export const followedStore = createStore<{ of: FollowedOf | null; versions: VersionsOf | null }>(
-  () => ({ of: null, versions: null }),
-);
+export const followedStore = createStore<{
+  of: FollowedOf | null;
+  versions: VersionsOf | null;
+  /** Why a version was not opened, for a while. */
+  refused: PlaceFace["refused"];
+}>(() => ({ of: null, versions: null, refused: null }));
 
 export const giveFollowed = (of: FollowedOf | null): void => followedStore.setState({ of });
 

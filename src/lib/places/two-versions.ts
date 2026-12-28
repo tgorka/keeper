@@ -7,18 +7,21 @@
  * server, or, where the editor of notes kept what lay on the disk, that device's name. What the person's
  * devices do not answer to is another version, and no more is said of it.
  */
+import type { FileToDelete } from "@/components/graph-journey/drive-actions";
 import type { PlaceAct, PlaceRow, PlaceTarget } from "@/components/graph-journey/places/contract";
 import { bareLeaf } from "@/lib/bare-leaf";
+import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
+import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { isPageName } from "@/lib/keeperbook/page-name";
 import { parseKeeperLink } from "@/lib/links/keeper-link";
-import { openInFiles } from "@/lib/open-entry";
+import { asking, openInFiles } from "@/lib/open-entry";
 import { platformStore } from "@/lib/stores/platform";
-import type { VersionsOf } from "./followed";
+import { followedStore, SAID_MS, type VersionsOf } from "./followed";
 import { leadTo } from "./leads";
 import { landOnRiverNodeNow } from "./requested-place";
-import { readSyncAgain } from "./signals";
+import { lookAgain, readSyncAgain } from "./signals";
 import {
   type Conflict,
   conflictLead,
@@ -32,10 +35,15 @@ import {
   type VersionThere,
   versionsWords,
 } from "./sync-state";
-import { pairId } from "./version-pair";
+import { pairId, whyNotRead } from "./version-pair";
 
 export const COMPARE_LABEL = "Compare";
 export const DELETE_LABEL = "Delete…";
+export const WENT = "This version is not there any more. The list was read again.";
+export const CHANGED =
+  "This version has changed since it was listed. The list was read again: look at it before you go on.";
+export const NOT_LOOKED =
+  "keeper could not look whether this version is still as it was listed. Try again.";
 export const LAST_LEFT = "This is the only version of this file that is left, so it stays.";
 export const ANOTHER_VERSION = "Another version";
 
@@ -84,42 +92,104 @@ export function versionFrom(copy: string, kept: string, devices: readonly HqDevi
 
 // ── The rows ─────────────────────────────────────────────────────────────────────────────────
 
+/** Says on the stone why a version was not opened, for long enough to read; `null` as another is pressed. */
+let refusals = 0;
+let said: ReturnType<typeof setTimeout> | undefined;
+function refuse(text: string | null): void {
+  clearTimeout(said);
+  refusals += 1;
+  followedStore.setState({ refused: text === null ? null : { text, at: refusals } });
+  if (text !== null) said = setTimeout(() => followedStore.setState({ refused: null }), SAID_MS);
+}
+
+const isAsListed = (now: ReadOnlyEntryVm, was: ReadOnlyEntryVm): boolean =>
+  now.id === was.id && now.size === was.size && now.mtimeMs === was.mtimeMs;
+
+/**
+ * What the folder has this moment, and whether `version` still is what its row says: nothing is opened or
+ * deleted by what stood on the screen before. If it is not, the file is looked up anew.
+ */
+async function lookNow({ domain, drive, key }: Conflict, { entry: was }: VersionThere) {
+  const { entries } = await filesReadonlyListAll(domain, drive, folderOf(was.path));
+  const now = entries.find(({ path }) => path === was.path);
+  const why = now === undefined ? WENT : isAsListed(now, was) ? null : CHANGED;
+  if (why !== null) void lookAgain(key);
+  return { entries, why };
+}
+
 /** Opens the version over the stone its row is on, whether or not the map has a node for it. */
-function opens(domain: string, drive: string, version: VersionThere): PlaceTarget {
-  const { path, entryId, link } = version;
-  if (link !== null) return leadTo({ to: "file", link });
+function opens(conflict: Conflict, version: VersionThere): PlaceTarget {
+  const { domain, drive } = conflict;
+  const { path, id: entryId } = version.entry;
+  const sure = async (): Promise<boolean> => {
+    refuse(null);
+    const why = await lookNow(conflict, version).then(
+      (now) => now.why,
+      (raw: unknown) => {
+        logFailure("places.versions.look")(raw);
+        return NOT_LOOKED;
+      },
+    );
+    if (why !== null) refuse(why);
+    return why === null;
+  };
+  if (version.link !== null) return { to: "file", link: version.link, sure };
   const inFiles = () => openInFiles({ domain, drive, folder: folderOf(path), entryId });
   return {
     to: "elsewhere",
     run() {
-      const bare = { domain, entryId, path };
-      if (!landOnRiverNodeNow("", { open: true, bare, onMissing: inFiles })) inFiles();
+      // Whoever goes on meanwhile is not called back.
+      const still = asking();
+      void sure().then((is) => {
+        if (!is || !still()) return;
+        const bare = { domain, entryId, path };
+        if (!landOnRiverNodeNow("", { open: true, bare, onMissing: inFiles })) inFiles();
+      });
     },
   };
 }
 
-/** The map's own question for `copy`. It goes only while another of `versions` lies in the folder. */
+/** The versions at `paths` as one names them in a sentence, and that they stay. */
+function staysWords(paths: readonly string[], kept: string, devices: readonly HqDeviceVm[]) {
+  const names = paths.map((path) => {
+    if (path === kept) return `“${fileName(path)}”`;
+    const name = versionFrom(path, kept, devices);
+    return name.charAt(0).toLowerCase() + name.slice(1);
+  });
+  const last = names.pop() ?? "";
+  const all = names.length === 0 ? last : `${names.join(", ")} and ${last}`;
+  return `${all.charAt(0).toUpperCase()}${all.slice(1)} ${names.length === 0 ? "stays" : "stay"}.`;
+}
+
+/** The map's own question for `copy`. It goes only as it was listed, and while another of `versions` lies in the folder. */
 function deletes(
   read: SyncRead,
   { domain }: ListedDrive,
-  drive: string,
+  conflict: Conflict,
   copy: VersionThere,
   versions: readonly VersionThere[],
+  devices: readonly HqDeviceVm[],
 ): PlaceAct {
-  const { path, entryId, link } = copy;
+  const { drive, copies } = conflict;
+  const { path, id: entryId, name } = copy.entry;
   const at = { server: read.vm?.server ?? "", domain: domain.domain };
   const { node } = bareLeaf({ domain: domain.domain, entryId, path }, at);
-  const id = (link === null ? undefined : parseKeeperLink(link)?.node) ?? node.id;
-  const others = versions.filter((one) => one !== copy).map((one) => one.path);
-  const file = {
+  const id = (copy.link === null ? undefined : parseKeeperLink(copy.link)?.node) ?? node.id;
+  const others = versions.filter((one) => one !== copy).map(({ entry }) => entry.path);
+  const kept = others.find((one) => !copies.includes(one)) ?? conflict.path;
+  const file: FileToDelete = {
     entryId,
     drive,
     path,
-    name: fileName(path),
-    bare: link === null,
-    async refuse() {
-      const { entries } = await filesReadonlyListAll(domain.domain, drive, folderOf(path));
-      return entries.some((entry) => others.includes(entry.path)) ? null : LAST_LEFT;
+    name,
+    bare: copy.link === null,
+    async check() {
+      const { entries, why } = await lookNow(conflict, copy);
+      if (why !== null) return { refusal: why };
+      const left = others.filter((one) => entries.some((entry) => entry.path === one));
+      return left.length === 0
+        ? { refusal: LAST_LEFT }
+        : { stays: staysWords(left, kept, devices) };
     },
     gone: () => void readSyncAgain(),
   };
@@ -142,11 +212,11 @@ export function versionRows(
   one: ListedDrive,
   devices: readonly HqDeviceVm[],
 ): PlaceRow[] {
-  const { domain, drive, key, copies } = conflict;
+  const { domain, key, copies } = conflict;
   const listed = read.originals[key]?.there;
   // A listing that has none of them is not of now: it says nothing of the file.
   const there = listed?.length ? listed : undefined;
-  const kept = there?.find(({ path }) => !copies.includes(path));
+  const kept = there?.find(({ entry }) => !copies.includes(entry.path));
   const title = conflictTitle(conflict, read);
   const folder = folderOf(conflict.path);
   const said =
@@ -160,7 +230,7 @@ export function versionRows(
   // A phone's map deletes nothing (D-116).
   const mayDelete = platformStore.getState().disclosure === null;
   const newest = [...copies].sort((a, b) => (copiedAtMs(b) ?? 0) - (copiedAtMs(a) ?? 0));
-  const names = newest.map((copy) => versionFrom(copy, kept?.path ?? conflict.path, devices));
+  const names = newest.map((copy) => versionFrom(copy, kept?.entry.path ?? conflict.path, devices));
   return [
     {
       ...look,
@@ -169,47 +239,45 @@ export function versionRows(
       detail: folder === "" ? said : `${said}, in ${folder}`,
       icon: "conflict",
       tone: "warn",
-      atMs: kept?.atMs ?? null,
+      atMs: kept?.entry.mtimeMs ?? null,
       // Not looked up yet, or its folder could not be read: then to where it most likely is.
       target:
-        there === undefined
-          ? leadTo(conflictLead(conflict, read))
-          : kept && opens(domain, drive, kept),
+        there === undefined ? leadTo(conflictLead(conflict, read)) : kept && opens(conflict, kept),
     },
     ...newest.map((path, at): PlaceRow => {
       const atMs = copiedAtMs(path);
-      const copy = there?.find((version) => version.path === path);
+      const copy = there?.find(({ entry }) => entry.path === path);
       const alike = atMs !== null && names.filter((name) => name === names[at]).length > 1;
       const time = { hour: "2-digit", minute: "2-digit" } as const;
       const acts: PlaceAct[] = [];
       // What lies in a page's file is no matter of the person's.
-      if (copy !== undefined && kept !== undefined && !isPageName(kept.path)) {
-        const what = {
-          module: "sync",
-          id: pairId({ domain, kept, copy, from: names[at] }),
-          title,
-        };
+      if (copy !== undefined && kept !== undefined && !isPageName(kept.entry.path)) {
+        const { drive } = conflict;
+        const pair = { domain, drive, kept: kept.entry, copy: copy.entry, from: names[at] };
+        const what = { module: "sync", id: pairId(pair), title };
         acts.push({
           id: "compare",
           label: COMPARE_LABEL,
+          off: whyNotRead([kept.entry, copy.entry]),
           target: { to: "open", what },
           run: () => null,
         });
       }
       if (copy !== undefined && there !== undefined && there.length > 1 && mayDelete) {
-        acts.push(deletes(read, one, drive, copy, there));
+        acts.push(deletes(read, one, conflict, copy, there, devices));
       }
       return {
         ...look,
         inset: 2,
         id: `${id}/${fileName(path)}`,
         title: names[at],
-        detail: `Beside ${title}${
-          alike ? `, set aside at ${new Date(atMs).toLocaleTimeString(undefined, time)}` : ""
-        }`,
+        // What tells two of them apart stands first: a narrow row cuts the end.
+        detail: alike
+          ? `Set aside at ${new Date(atMs).toLocaleTimeString(undefined, time)}, beside ${title}`
+          : `Beside ${title}`,
         icon: "file",
         atMs,
-        target: copy && opens(domain, drive, copy),
+        target: copy && opens(conflict, copy),
         acts,
       };
     }),

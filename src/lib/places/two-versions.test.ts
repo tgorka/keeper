@@ -12,19 +12,31 @@ vi.mock("./requested-place", async (original) => ({
   landOnRiverNodeNow: land,
 }));
 
+import type { FileToDelete } from "@/components/graph-journey/drive-actions";
 import type { PlaceRow } from "@/components/graph-journey/places/contract";
 import { filesReadonlyList } from "@/lib/ipc/client";
 import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
+import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { platformStore } from "@/lib/stores/platform";
 import {
   domainFixture,
   driveFixture,
   overviewFixture,
   SYNC_SERVER,
+  versionThere,
 } from "@/test/drives-sync-fixture";
+import { followedStore, SAID_MS } from "./followed";
 import { listedDrives, NOT_READ, type SyncRead, type VersionThere } from "./sync-state";
-import { ANOTHER_VERSION, LAST_LEFT, versionFrom, versionsWith } from "./two-versions";
-import { pairOf } from "./version-pair";
+import {
+  ANOTHER_VERSION,
+  CHANGED,
+  LAST_LEFT,
+  NOT_LOOKED,
+  versionFrom,
+  versionsWith,
+  WENT,
+} from "./two-versions";
+import { NOT_HERE_NOT_READ, PRIVATE_NOT_READ, pairOf } from "./version-pair";
 
 const device = (clientId: string, name: string, thisDevice = false): HqDeviceVm => ({
   clientId,
@@ -47,16 +59,7 @@ const copyOf = (from: string, stamp = "20261221-101500") =>
 const HERE = copyOf("ana.0a1b2c3d");
 const THERE = copyOf("ana.9f8e7d6c", "20261222-080000");
 
-const there = (
-  path: string,
-  link: string | null = null,
-  atMs: number | null = 5,
-): VersionThere => ({
-  path,
-  entryId: `e:${path}`,
-  link,
-  atMs,
-});
+const there = (path: string, link: string | null = null) => versionThere(path, { link });
 const readOf = (conflicts: string[], versions?: VersionThere[], writable = true): SyncRead => ({
   ...NOT_READ,
   vm: overviewFixture(
@@ -79,10 +82,14 @@ const readOf = (conflicts: string[], versions?: VersionThere[], writable = true)
 const rowsOf = (read: SyncRead, most = 9): PlaceRow[] =>
   versionsWith(DEVICES)(read, listedDrives(read)[0], most);
 const act = (row: PlaceRow, id: string) => row.acts?.find((one) => one.id === id);
-const listing = (...paths: string[]) =>
+/** What the folder has now. */
+const lies = (...now: (string | Partial<ReadOnlyEntryVm>)[]) =>
   vi.mocked(filesReadonlyList).mockResolvedValue({
-    entries: paths.map((path) => ({ id: `e:${path}`, path, kind: "file" })),
+    entries: now.map((one) =>
+      typeof one === "string" ? there(one).entry : { ...there(one.path ?? "").entry, ...one },
+    ),
   } as never);
+const refused = () => followedStore.getState().refused?.text ?? null;
 
 const phone = platformStore.getState().disclosure;
 beforeEach(() => void land.mockClear());
@@ -123,7 +130,7 @@ describe("whose a copy is", () => {
 });
 
 describe("a file in two versions", () => {
-  it("stands with its versions under it, the newest first, each opened over the stone", () => {
+  it("stands with its versions under it, the newest first, each opened over the stone", async () => {
     const link = "keeper://d/alpha/node/n-1";
     const rows = rowsOf(readOf([HERE, THERE], [there(PLAN), there(HERE), there(THERE, link)]));
     expect(rows.map(({ title, detail, inset }) => [title, detail, inset])).toEqual([
@@ -136,12 +143,14 @@ describe("a file in two versions", () => {
       Date.UTC(2026, 11, 22, 8),
       Date.UTC(2026, 11, 21, 10, 15),
     ]);
-    expect(rows[1].target).toEqual({ to: "file", link });
+    expect(rows[1].target).toMatchObject({ to: "file", link });
     // Without a node it opens as the entry it is, and the map goes nowhere for it.
+    lies(PLAN, HERE, THERE);
     const { target } = rows[2];
     if (target?.to !== "elsewhere") throw new Error("it opens nothing");
     target.run();
-    expect(land).toHaveBeenCalledExactlyOnceWith(
+    await vi.waitFor(() => expect(land).toHaveBeenCalledOnce());
+    expect(land).toHaveBeenCalledWith(
       "",
       expect.objectContaining({
         open: true,
@@ -154,7 +163,7 @@ describe("a file in two versions", () => {
     const later = copyOf("ana.0a1b2c3d", "20261221-150000");
     const rows = rowsOf(readOf([HERE, later], [there(PLAN), there(HERE), there(later)]));
     expect(rows[1].title).toBe(rows[2].title);
-    expect(rows[1].detail).toMatch(/^Beside Week 1, set aside at /);
+    expect(rows[1].detail).toMatch(/^Set aside at .+, beside Week 1$/);
     expect(rows[1].detail).not.toBe(rows[2].detail);
   });
 
@@ -180,8 +189,56 @@ describe("a file in two versions", () => {
   });
 });
 
+describe("a version that is no more what its row says", () => {
+  const link = "keeper://d/alpha/node/n-2";
+  const press = async (rows: PlaceRow[], at: number) => {
+    const { target } = rows[at];
+    if (target?.to === "file") return await target.sure?.();
+    if (target?.to === "elsewhere") target.run();
+    await new Promise((done) => setTimeout(done));
+    return land.mock.calls.length > 0;
+  };
+  it.each([
+    ["with a node", link],
+    ["without one", null],
+  ])("is not opened, %s, and that is said for a while", async (_, its) => {
+    const rows = rowsOf(readOf([HERE], [there(PLAN), there(HERE, its)]));
+    lies(PLAN, HERE);
+    expect(await press(rows, 1)).toBe(true);
+    expect(refused()).toBeNull();
+    land.mockClear();
+    lies(PLAN, { path: HERE, size: 41 });
+    expect(await press(rows, 1)).toBe(false);
+    expect(refused()).toBe(CHANGED);
+    lies(PLAN);
+    expect(await press(rows, 1)).toBe(false);
+    expect(refused()).toBe(WENT);
+    vi.mocked(filesReadonlyList).mockRejectedValue(new Error("offline"));
+    expect(await press(rows, 1)).toBe(false);
+    expect(refused()).toBe(NOT_LOOKED);
+    // The next press begins without it, and it goes by itself.
+    lies(PLAN, HERE);
+    await press(rows, 0);
+    expect(refused()).toBeNull();
+    vi.useFakeTimers();
+    lies();
+    const pressed = press(rows, 1);
+    await vi.advanceTimersByTimeAsync(1);
+    await pressed;
+    expect(refused()).toBe(WENT);
+    await vi.advanceTimersByTimeAsync(SAID_MS);
+    expect(refused()).toBeNull();
+    vi.useRealTimers();
+  });
+});
+
 describe("what can be done with a copy", () => {
   const read = readOf([HERE], [there(PLAN), there(HERE)]);
+  const fileOf = (of: SyncRead): FileToDelete => {
+    const target = act(rowsOf(of)[1], "delete")?.target;
+    if (target?.to !== "delete" || target.request.file === undefined) throw new Error("no file");
+    return target.request.file;
+  };
 
   it("compares it with the file, but no pages", () => {
     const target = act(rowsOf(read)[1], "compare")?.target;
@@ -189,8 +246,9 @@ describe("what can be done with a copy", () => {
     expect(target.what).toMatchObject({ module: "sync", title: "Week 1" });
     expect(pairOf(target.what.id)).toEqual({
       domain: "alpha",
-      kept: { path: PLAN, entryId: `e:${PLAN}` },
-      copy: { path: HERE, entryId: `e:${HERE}` },
+      drive: "main",
+      kept: { path: PLAN, id: `e:${PLAN}` },
+      copy: { path: HERE, id: `e:${HERE}` },
       from: "The version from this device",
     });
     const page = "plans/Ridge.page.html";
@@ -226,15 +284,49 @@ describe("what can be done with a copy", () => {
     expect(alone[1].acts).toEqual([]);
     expect(alone[1].target).toBeDefined();
 
-    const target = act(rowsOf(read)[1], "delete")?.target;
-    const file = target?.to === "delete" ? target.request.file : undefined;
-    listing(PLAN, HERE);
-    expect(await file?.refuse()).toBeNull();
+    lies(PLAN, HERE);
+    expect(await fileOf(read).check()).toEqual({ stays: "“week 1.md” stays." });
     // The other was deleted meanwhile, wherever that was.
-    listing(HERE, "plans/week 2.md");
-    expect(await file?.refuse()).toBe(LAST_LEFT);
+    lies(HERE, "plans/week 2.md");
+    expect(await fileOf(read).check()).toEqual({ refusal: LAST_LEFT });
     vi.mocked(filesReadonlyList).mockRejectedValue(new Error("offline"));
-    await expect(file?.refuse()).rejects.toThrow("offline");
+    await expect(fileOf(read).check()).rejects.toThrow("offline");
+  });
+
+  it("says which of the others stay", async () => {
+    const versions = [there(PLAN), there(HERE), there(THERE)];
+    const three = readOf([HERE, THERE], versions);
+    lies(PLAN, HERE, THERE);
+    // The newest is the first copy.
+    expect(await fileOf(three).check()).toEqual({
+      stays: "“week 1.md” and the version from this device stay.",
+    });
+    lies(HERE, THERE);
+    expect(await fileOf(three).check()).toEqual({ stays: "The version from this device stays." });
+  });
+
+  it("deletes nothing that is another than the row says", async () => {
+    lies(PLAN, { path: HERE, mtimeMs: 6 });
+    expect(await fileOf(read).check()).toEqual({ refusal: CHANGED });
+    lies(PLAN, { path: HERE, id: "another entry of that name" });
+    expect(await fileOf(read).check()).toEqual({ refusal: CHANGED });
+    lies(PLAN);
+    expect(await fileOf(read).check()).toEqual({ refusal: WENT });
+  });
+
+  it("compares no text that is private or not on this device", () => {
+    const off = (kept: Partial<ReadOnlyEntryVm>, copy: Partial<ReadOnlyEntryVm> = {}) =>
+      act(
+        rowsOf(readOf([HERE], [versionThere(PLAN, kept), versionThere(HERE, copy)]))[1],
+        "compare",
+      )?.off;
+    expect(off({})).toBeNull();
+    expect(off({ tags: ["private/ledger"] })).toBe(PRIVATE_NOT_READ);
+    expect(off({}, { tags: ["private"] })).toBe(PRIVATE_NOT_READ);
+    expect(off({ tags: ["privateer"] })).toBeNull();
+    const away = { ...there(HERE).entry.local, state: { kind: "virtual" as const } };
+    expect(off({}, { local: away })).toBe(NOT_HERE_NOT_READ);
+    expect(off({ local: away })).toBe(NOT_HERE_NOT_READ);
   });
 
   it("is off with its reason where the drive is only read, and is not there on a phone", () => {

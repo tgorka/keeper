@@ -13,18 +13,16 @@ import { countLabel } from "@/lib/count-label";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
+import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { WriteBackProblem } from "@/lib/ipc/gen/WriteBackProblem";
 import { type DriveHere, driveName } from "./drive-name";
 import type { Lead } from "./leads";
 
-/** A version of a file that its folder lists: the one that kept its name, or a conflict copy. */
+/** A version of a file as its folder listed it: the one that kept its name, or a conflict copy. */
 export interface VersionThere {
-  path: string;
-  entryId: string;
+  entry: ReadOnlyEntryVm;
   /** Its node's link; `null` while it has none. */
   link: string | null;
-  /** When it was changed last, as the drive says. */
-  atMs: number | null;
 }
 
 /** Where the original of a conflict is, once it was looked up. */

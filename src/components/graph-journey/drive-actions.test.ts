@@ -26,11 +26,13 @@ import {
   createDriveFile,
   createDriveFolder,
   deleteJourneyNode,
+  type FileToDelete,
   makeVariant,
   normalizeSingleName,
   type PickedFile,
   planDeleteJourneyNode,
   renameJourneyNode,
+  STAYS_OTHER,
   saveFileText,
   utf8ToBase64,
   withKeptExtension,
@@ -626,30 +628,30 @@ describe("drive-actions operations", () => {
       })),
       delete: vi.fn(async () => undefined),
     };
-    const refuse = vi.fn(async (): Promise<string | null> => null);
+    const stays = "“week 1.md” stays.";
+    const check = vi.fn<FileToDelete["check"]>(async () => ({ stays }));
     const gone = vi.fn();
     const path = "plans/week 1.sync-conflict-20261221-101500-mac2.md";
-    const file = { entryId: "e-2", drive: "main", path, name: "week 1", bare: true, refuse, gone };
+    const file = { entryId: "e-2", drive: "main", path, name: "week 1", bare: true, check, gone };
     const node = makeNode({ id: "entry tgdrive e-2" });
 
     const plan = await planDeleteJourneyNode(client, DOMAIN, node, shell, file);
     expect(plan).toMatchObject({ question: `Delete “${path}”?`, refusal: null });
-    expect(plan.detail).toBe("It is deleted from the drive “main”.");
-    // The other version went while the question stood.
-    refuse.mockResolvedValueOnce("It is the last.");
-    await expect(deleteJourneyNode(client, DOMAIN, node, plan, shell, file)).rejects.toThrow(
-      "It is the last.",
-    );
+    expect(plan.detail).toBe(`It is deleted from the drive “main”. ${stays}`);
+    // The other version went while the question stood, or another one stays than was said.
+    const answer = () => deleteJourneyNode(client, DOMAIN, node, plan, shell, file);
+    check.mockResolvedValueOnce({ refusal: "It is the last." });
+    await expect(answer()).rejects.toThrow("It is the last.");
+    check.mockResolvedValueOnce({ stays: "The version from this device stays." });
+    await expect(answer()).rejects.toThrow(STAYS_OTHER);
     expect(shell.delete).not.toHaveBeenCalled();
-    expect(await deleteJourneyNode(client, DOMAIN, node, plan, shell, file)).toEqual({
-      proposed: false,
-    });
+    expect(await answer()).toEqual({ proposed: false });
     expect(shell.delete).toHaveBeenCalledExactlyOnceWith("tgdrive", "main", path);
     expect(gone).toHaveBeenCalledOnce();
     // There is nothing of it on the map to take away, and nothing to look up.
     expect(calls).toEqual([]);
 
-    refuse.mockResolvedValue("It is the last.");
+    check.mockResolvedValue({ refusal: "It is the last." });
     const refused = await planDeleteJourneyNode(client, DOMAIN, node, shell, file);
     expect(refused).toMatchObject({ question: "Delete “week 1”?", refusal: "It is the last." });
   });

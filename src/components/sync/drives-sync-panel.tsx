@@ -440,7 +440,10 @@ function DriveSync({
             />
           )}
           {writeBack.conflicts.length > 0 && (
-            <div className="flex flex-col gap-1" data-shown={shown?.conflicts || undefined}>
+            <div
+              className="flex flex-col gap-1 outline-none"
+              data-shown={shown?.conflicts || undefined}
+            >
               <p className="font-medium">{SYNC_CONFLICT_TITLE}</p>
               {versions === undefined ? (
                 <>

@@ -166,8 +166,11 @@ export interface Opened {
 export type PlaceTarget =
   /** A folder or a file on the map: the map travels there, and Back returns. */
   | { to: "node"; link: string }
-  /** The file itself, as its own press opens it: over the map, in its own window, or in the browser. */
-  | { to: "file"; link: string }
+  /**
+   * The file itself, as its own press opens it: over the map, in its own window, or in the browser. `sure` is asked
+   * first: `false`, and it stays shut, which whoever gave the target has said.
+   */
+  | { to: "file"; link: string; sure?(): Promise<boolean> }
   /** `own`: its own stone, though it lives in a folder. `first` is said to it before that. */
   | { to: "place"; id: string; own?: boolean; first?(): void }
   | { to: "search"; id: string }

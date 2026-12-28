@@ -77,8 +77,11 @@ export interface NodeDriveTarget {
 export interface FileToDelete extends Pick<NodeDriveTarget, "entryId" | "drive" | "path" | "name"> {
   /** The map has no node for it. */
   bare: boolean;
-  /** Why it may not go: asked before the question, and again as it is answered. `null`: it may. */
-  refuse(): Promise<string | null>;
+  /**
+   * Whether it may go: why not, or in a sentence what stays when it does. Asked before the question, and again as it
+   * is answered.
+   */
+  check(): Promise<{ refusal: string } | { stays: string }>;
   /** The drive has it no more. */
   gone(): void;
 }
@@ -121,7 +124,12 @@ export interface DeleteNodePlan {
   detail: string;
   refusal: string | null;
   driveTarget: NodeDriveTarget | null;
+  /** What the person was told stays ({@link FileToDelete.check}). */
+  stays?: string;
 }
+
+export const STAYS_OTHER =
+  "What stays beside it is not what it was when you were asked, so nothing was deleted. Ask once more.";
 
 function readListedTarget(raw: unknown): NodeDriveTarget | null {
   if (!isRecord(raw)) return null;
@@ -798,10 +806,13 @@ export async function planDeleteJourneyNode(
     file?.bare === true
       ? { view: null, driveTarget: { ...file, kind: "file" as const, isRoot: false } }
       : await resolveNodeDriveTarget(client, domain, node.id, false);
-  const refusal = (await file?.refuse()) ?? null;
-  if (refusal !== null) {
+  const checked = await file?.check();
+  if (checked !== undefined && "refusal" in checked) {
+    const { refusal } = checked;
     return { question: `Delete “${file?.name}”?`, detail: "", refusal, driveTarget };
   }
+  const stays = checked?.stays;
+  const beside = stays === undefined ? "" : ` ${stays}`;
 
   if ((view !== null && isProtectedRootView(view)) || driveTarget?.isRoot === true) {
     return {
@@ -832,9 +843,10 @@ export async function planDeleteJourneyNode(
         const plan = await shell.deletePlan(domain.domain, driveTarget.drive, driveTarget.path);
         return {
           question: plan.question,
-          detail: `${plan.detail}${linked}${left}`.trim(),
+          detail: `${plan.detail}${linked}${left}${beside}`.trim(),
           refusal: plan.refusal ?? null,
           driveTarget,
+          stays,
         };
       } catch (error: unknown) {
         logDriveAction(error);
@@ -866,9 +878,10 @@ export async function planDeleteJourneyNode(
     }
     return {
       question: `Delete “${driveTarget.name}”?`,
-      detail: `It will be removed from the drive on every device that holds it.${linked}${left}`,
+      detail: `It will be removed from the drive on every device that holds it.${linked}${left}${beside}`,
       refusal: null,
       driveTarget,
+      stays,
     };
   }
 
@@ -894,9 +907,11 @@ export async function deleteJourneyNode(
   shell?: JourneyFilesShell,
   file?: FileToDelete,
 ): Promise<{ proposed?: boolean; notice?: string }> {
+  if (plan.refusal !== null) throw new Error(plan.refusal);
   // What was so as the question came may be over by the time it is answered.
-  const refusal = plan.refusal ?? (await file?.refuse()) ?? null;
-  if (refusal !== null) throw new Error(refusal);
+  const checked = await file?.check();
+  if (checked !== undefined && "refusal" in checked) throw new Error(checked.refusal);
+  if (checked?.stays !== plan.stays) throw new Error(STAYS_OTHER);
   const target = { server: domain.server, domain: domain.domain };
   const { driveTarget } = plan;
 

@@ -137,8 +137,10 @@ function Version({
   const { id, title, detail, atMs, target, acts = [] } = row;
   const words = (
     <>
-      <span className="min-w-0 truncate">{title}</span>
-      {detail && <span className="min-w-0 truncate text-muted-foreground text-xs">{detail}</span>}
+      <span className="min-w-0 break-words">{title}</span>
+      {detail && (
+        <span className="min-w-0 break-words text-muted-foreground text-xs">{detail}</span>
+      )}
     </>
   );
   return (

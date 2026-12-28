@@ -96,7 +96,7 @@ of `Filter inside …`, or chooses a row under `Places`, and never pins or steps
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
 there); one that was paused by itself; a drive that is offline for long, was not read, or has files
 that were not sent; incognito for every chat. A file in two versions waits without harm, so the line does not say it: the flag of Sync, its
-row under `Places` and the notices do, and the stone of Sync says over such files what happened and what a press does. A press leads there. On an ordinary day nothing stands there. On a map narrower than
+row under `Places` and the notices do, and the stone of Sync has its versions together ([below](#a-file-in-two-versions)). A press leads there. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
 its own bar, beside `Places`. That button says to who hears the screen how many places need them.
 
@@ -129,6 +129,15 @@ Files stays there; pressing a file in Files that is open on the stone leads back
 **A file the map does not know yet opens the same way**, over its folder's stone, or where the map has no such folder over the stone you
 stand on. You read it, write in it and save it as any other. Renaming, deleting, a variant, a window of its own and asking about it need
 its place on the map: they come by themselves as soon as the map has the file, and your text, your cursor and where you were in it stay.
+
+<a id="a-file-in-two-versions"></a>
+**A file in two versions stands with both.** When two devices changed the same file, the one version kept its name and the other was set
+aside beside it. On the stone of Sync the file is a row, and under it is each copy with what is known of it: *The version from this device*,
+*from* another one by its name, or *Another version* where the drive does not say whose. The newest three files stand there; the account of
+their drive has them all. A press opens a version over the stone. `Compare` shows both texts line by line, who changed each and when; the
+text of a file marked `private` is not read for that, nor of one that is not on this device. `Delete…` is the map's own question, for one
+copy at a time: it says which of the others stays, and the last version there is stays always. What has changed or gone since its row was
+read is neither opened nor deleted: the stone says so and has read it again.
 
 **New notes and today's journal open here too.** `New Note`, `Today's Journal` and a recent note, from the menu, the palette, a shortcut or
 the tray, open over the stone you stand on with the cursor in the text, also without a connection. A note that the map has already opens over
@@ -166,7 +175,7 @@ together on the right bank.
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections, Home's channel and features, and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
-| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive, which opens there with all that waits, was refused or is going up; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
+| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive, which opens there with all that waits, was refused or is going up; a file in two versions with [its versions under it](#a-file-in-two-versions); what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
 | Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
 | Logs | the module `logs` of your own drive, else a stone of its own | how many logs were sent, and how old the newest is | your devices, this one first: when it wrote its last line, and when each other one sent its log; each opens as its newest 500 lines; whether this device sends its own daily, and `Send log now` |

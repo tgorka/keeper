@@ -240,7 +240,7 @@ export const SYNC_NOT_READ = "The drives on this device could not be read.";
 
 /** How many files in two versions a drive's row lists, and so how many are looked up. */
 export const CONFLICTS_LISTED = 20;
-/** A file that had no node is looked for again after this long: one may have been made. */
+/** A file in two versions is looked for again after this long: a node may have been made, or a version is gone. */
 const LOOK_AGAIN_MS = 60_000;
 
 // Kept past the signal: how long a drive has been offline and where a file is do not start over
@@ -252,6 +252,13 @@ let readSync: (() => Promise<void>) | null = null;
 
 /** Read the overview again now: what *Sync now* did is on the flag at once. */
 export async function readSyncAgain(): Promise<void> {
+  await readSync?.();
+}
+
+/** The versions of the file `key` are not as they were listed: they are looked up anew. */
+export async function lookAgain(key: string): Promise<void> {
+  const known = found.get(key);
+  if (known !== undefined) known.of = "";
   await readSync?.();
 }
 
@@ -332,7 +339,7 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
 /** The copies that were looked for: with another one, or one less, a file is looked up again. */
 const copiesOf = (conflict: Conflict): string => conflict.copies.join("\n");
 
-/** The conflicts of `vm` that were not looked up as they are now, or had no node a while ago. */
+/** The conflicts of `vm` that were not looked up as they are now, or not for a while: any version may go or change. */
 function toLookUp(vm: DrivesSyncVm): Conflict[] {
   const listed = vm.domains.flatMap(({ domain, drives }) =>
     drives.flatMap((drive) =>
@@ -345,9 +352,7 @@ function toLookUp(vm: DrivesSyncVm): Conflict[] {
   const before = Date.now() - LOOK_AGAIN_MS;
   return listed.filter((conflict) => {
     const known = found.get(conflict.key);
-    return (
-      known?.of !== copiesOf(conflict) || (known.original?.link == null && known.atMs < before)
-    );
+    return known?.of !== copiesOf(conflict) || known.atMs < before;
   });
 }
 
@@ -391,10 +396,10 @@ async function findInFolder(
     const there: VersionThere[] = [];
     for (const entry of [file, ...conflict.copies.map(at)]) {
       if (entry === undefined) continue;
-      const { path, id: entryId, mtimeMs: atMs, node: mark } = entry;
+      const mark = entry.node;
       // Of a copy the listing's mark is enough: without one it opens as the entry it is.
       const its = mark?.lifecycle === "active" ? nodeLink(domain, mark.id) : null;
-      there.push({ path, entryId, link: entry === file ? (node?.link ?? null) : its, atMs });
+      there.push({ entry, link: entry === file ? (node?.link ?? null) : its });
     }
     if (node === null) folderNode ??= nodeOfFolder(domain, drive, folder).catch(noAnswer);
     found.set(conflict.key, {

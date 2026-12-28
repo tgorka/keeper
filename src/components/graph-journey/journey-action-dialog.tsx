@@ -28,6 +28,7 @@ import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { splitEnding } from "@/lib/keeperbook/page-naming";
+import { followPresses, meantForAnother } from "@/lib/presses";
 import { keptAddress, programScheme } from "@/lib/sources/program";
 import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";
@@ -189,6 +190,9 @@ export function JourneyActionDialog({
   const [notice, setNotice] = useState<string | null>(null);
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
+  /** When `Delete` could first be pressed: a press begun before that, or the second of two, was for what stood there. */
+  const deletableAt = useRef(0);
+  useEffect(followPresses, []);
   const [files, setFiles] = useState<readonly File[]>([]);
   /** Absolute paths chosen via the desktop OS picker (files or folders, streamed by path). */
   const [sourcePaths, setSourcePaths] = useState<readonly string[]>([]);
@@ -304,6 +308,7 @@ export function JourneyActionDialog({
     void planDeleteJourneyNode(client, domain, { ...node, id: target }, filesShell, file).then(
       (plan) => {
         if (!live) return;
+        deletableAt.current = Date.now();
         setDeletePlan(plan);
         setPlanningDelete(false);
       },
@@ -383,7 +388,10 @@ export function JourneyActionDialog({
     if (busyRef.current || notice !== null) return;
     if (
       request.kind === "delete" &&
-      (planningDelete || deletePlan === null || deletePlan.refusal !== null)
+      (planningDelete ||
+        deletePlan === null ||
+        deletePlan.refusal !== null ||
+        meantForAnother(deletableAt.current))
     ) {
       return;
     }

@@ -2907,8 +2907,12 @@ export default function RiverView({
     return located || null;
   };
   /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
-  const goFile = async (link: string, through: string | null) => {
+  const goFile = async (
+    { link, sure }: Extract<PlaceTarget, { to: "file" }>,
+    through: string | null,
+  ) => {
     const asked = walk.press();
+    if (sure && !(await sure())) return;
     const state = await places.links.read(link);
     if (asked !== walk.ticket()) return;
     if (typeof state === "string") {
@@ -2989,7 +2993,7 @@ export default function RiverView({
         void goLink(target.link, through);
         return;
       case "file":
-        void goFile(target.link, through);
+        void goFile(target, through);
         return;
       case "place":
         target.first?.();

@@ -3,7 +3,9 @@ import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { QueuedPutVm } from "@/lib/ipc/gen/QueuedPutVm";
+import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { WriteBackVm } from "@/lib/ipc/gen/WriteBackVm";
+import type { VersionThere } from "@/lib/places/sync-state";
 
 export const SYNC_SERVER = "https://hq.example.org";
 
@@ -93,3 +95,24 @@ export function overviewFixture(...domains: DomainSyncVm[]): DrivesSyncVm {
     empty: domains.length === 0 ? "This device holds no drive yet." : null,
   };
 }
+
+/** A version of a file as its folder lists it: on this device, and with no node unless `link` says one. */
+export const versionThere = (
+  path: string,
+  { link = null, ...entry }: Partial<ReadOnlyEntryVm> & { link?: string | null } = {},
+): VersionThere => ({
+  entry: {
+    id: `e:${path}`,
+    name: path.slice(path.lastIndexOf("/") + 1),
+    path,
+    kind: "file",
+    size: 40,
+    mediaType: "text/markdown",
+    mtimeMs: 5,
+    local: { state: { kind: "materialized" }, pinned: "none", releaseAtMs: null, arriving: false },
+    node: null,
+    tags: [],
+    ...entry,
+  },
+  link,
+});

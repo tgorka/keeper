@@ -45,6 +45,7 @@ import {
   overviewFixture,
   putFixture,
   queueFixture,
+  versionThere,
 } from "@/test/drives-sync-fixture";
 import { DRIVES_SYNC_REVEAL_LABEL } from "./drives-sync-panel";
 import { AS_READ_LAST } from "./sync-stone-body";
@@ -298,13 +299,16 @@ describe("a drive on the Sync stone", () => {
     const copy = "wharf/plan.sync-conflict-20261221-101510-mac2.md";
     vi.mocked(filesReadonlyList).mockResolvedValue({
       entries: [
-        {
-          id: "e1",
-          name: "plan.md",
-          path: "wharf/plan.md",
-          node: { id: "n-plan", title: "Plan", lifecycle: "active", kind: "Resource" },
-        },
-        { id: "e2", name: copy.slice(6), path: copy, node: null },
+        versionThere("wharf/plan.md", {
+          node: {
+            id: "n-plan",
+            title: "Plan",
+            lifecycle: "active",
+            kind: "Resource",
+            titleGenerated: false,
+          },
+        }).entry,
+        versionThere(copy).entry,
       ],
     } as never);
     await stand(
@@ -322,13 +326,13 @@ describe("a drive on the Sync stone", () => {
         .getState()
         .places.find((place) => place.id === "sync")
         ?.face.rows.filter((row) => row.id.startsWith(id)) ?? [];
-    await waitFor(() => expect(onTheList()[0]?.target).toEqual(file));
+    await waitFor(() => expect(onTheList()[0]?.target).toMatchObject(file));
     const listed = onTheList();
     expect(listed.map(({ title }) => title)).toEqual(["Plan", "The version that was on mac2"]);
     const drive = await press("drive:makidrive/main", "Makidrive");
     onTarget.mockClear();
     fireEvent.click(within(drive).getByRole("button", { name: /^Plan/ }));
-    expect(onTarget).toHaveBeenCalledExactlyOnceWith(file);
+    expect(onTarget).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(file));
     // The map gives the focus back to the row it left through.
     expect(onRow).toHaveBeenLastCalledWith(id);
     // The copy has what its row on the list has: to open it, to compare it, and the map's question before it goes.
@@ -347,14 +351,7 @@ describe("a drive on the Sync stone", () => {
   it("says why a copy of a drive that is only read stays", async () => {
     const copy = "quay/plan.sync-conflict-20261221-101510-mac2.md";
     vi.mocked(filesReadonlyList).mockResolvedValue({
-      entries: ["quay/plan.md", copy].map((path) => ({
-        id: path,
-        name: path.slice(5),
-        path,
-        kind: "file",
-        mtimeMs: null,
-        node: null,
-      })),
+      entries: ["quay/plan.md", copy].map((path) => versionThere(path).entry),
     } as never);
     const only = "Read-only copy of its git repository.";
     await stand(
