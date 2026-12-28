@@ -15,6 +15,7 @@ import { savedIn } from "@/lib/stores/a2ui/saved-states";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { cn } from "@/lib/utils";
+import { useGate } from "./gate";
 import { NoticeLine } from "./notice-line";
 import { barOpened, barUsed, type OpenBar, rememberSaved } from "./open-bars";
 import type { SavedView, StatesProps } from "./saved-pane";
@@ -69,6 +70,7 @@ export default function PanelBar({
   const [view, setView] = useState<SavedView | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const states = usePanelStates(surfaceId, name, entry?.definitionRev ?? 0);
+  const gate = useGate();
   const width = useWidth(stage);
   const save = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLButtonElement>(null);
@@ -132,6 +134,7 @@ export default function PanelBar({
     onView: setView,
     onClose: close,
     onNotice: setNotice,
+    gate,
   };
   return (
     <>
@@ -177,6 +180,7 @@ export default function PanelBar({
       )}
       <NoticeLine
         notice={notice}
+        gate={gate}
         onUndone={() =>
           // What was pressed is gone; where nothing else took the focus, it goes to the list's button.
           requestAnimationFrame(() => {

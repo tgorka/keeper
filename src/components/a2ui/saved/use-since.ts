@@ -17,8 +17,11 @@ export function useSince(
     let wanted = true;
     void (async () => {
       const client = coreClient();
-      for (const group of groups) {
-        await findSince(
+      // The drives one after the other, and what is on this device beside them: it waits for no connection.
+      const local = groups.filter((group) => group[0]?.from === "device");
+      const remote = groups.filter((group) => !local.includes(group));
+      const find = (group: readonly Listed[]) =>
+        findSince(
           group,
           (row) => filesOf(client, row.place),
           (row, since) => {
@@ -27,7 +30,10 @@ export function useSince(
           },
           () => wanted,
         );
-      }
+      const drives = async () => {
+        for (const group of remote) await find(group);
+      };
+      await Promise.all([drives(), ...local.map(find)]);
     })();
     return () => {
       wanted = false;

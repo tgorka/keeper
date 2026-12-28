@@ -2,15 +2,18 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { type Gate, HELD, resting } from "./gate";
 import type { Notice } from "./panel-bar";
 
 export type Say = (notice: Notice | null) => void;
 
 export function NoticeLine({
   notice,
+  gate,
   onUndone,
 }: {
   notice: Notice | null;
+  gate: Gate;
   /** After the way back was gone, whatever came of it. */
   onUndone?: () => void;
 }) {
@@ -32,14 +35,18 @@ export function NoticeLine({
               type="button"
               variant="outline"
               size="sm"
-              disabled={undoing}
+              {...resting(gate.busy)}
               aria-busy={undoing}
               onClick={() => {
-                setUndoing(true);
-                void undo().finally(() => {
-                  setUndoing(false);
-                  onUndone?.();
-                });
+                // It waits its turn: a press while something else runs begins nothing and takes nothing away.
+                void gate
+                  .alone(async () => {
+                    setUndoing(true);
+                    await undo().finally(() => setUndoing(false));
+                  })
+                  .then((end) => {
+                    if (end !== HELD) onUndone?.();
+                  });
               }}
             >
               {notice.undoLabel ?? "Undo restore"}

@@ -6,7 +6,8 @@
  * - `place=slot` stands the panel in the journey's finder slot; `width` is the strip's in pixels.
  * - `drive=none|old|offline|unknown` is what no drive can be saved to for; `drive=group` holds a group's alone.
  * - `states=0` begins with nothing saved; `light` shows the day's theme.
- * - `states=20` is a long list, on the own drive and on a group's; `big=2` gives each file that many MiB, to measure with.
+ * - `states=20` is a long list, on the own drive and on a group's; `big=2` gives each file that many MiB, to measure with,
+ *   and `long` long names.
  *
  * What a panel of another keeper or a damaged one looks like is among the kept states, and in the list of every
  * panel two that could not be kept.
@@ -111,10 +112,16 @@ async function history(): Promise<void> {
   drawn(birds(7, 3, 16));
 }
 
+const LONG_NAMES = [
+  "What-the-northern-hide-counted-between-low-tide-and-breakfast",
+  "Rohrsängerbestandsaufnahmeprotokoll-vor-dem-ersten-Regen",
+  "First-sweep",
+];
 const NAMES = ["At-sunrise", "First-sweep", "After-the-mist", "Low-tide", "Rain-over-the-reeds"];
 
 /** `count` states of one morning, most on the own drive, some on a group's, three on this device. */
 async function long(count: number): Promise<void> {
+  const names = params.has("long") ? LONG_NAMES : NAMES;
   const mebibytes = Number(params.get("big")) || 0;
   const filler = Array.from({ length: mebibytes * 12_400 }, (_, n) => ({
     ring: `A${100_000 + n}`,
@@ -133,7 +140,7 @@ async function long(count: number): Promise<void> {
     const file = JSON.parse(text) as { state: Record<string, unknown> };
     if (filler.length > 0)
       file.state.rings = filler.map((one, m) => (m === n ? { ...one, wing: -1 } : one));
-    const name = `2026-06-18-${clock.replace(":", "")}-${NAMES[n % NAMES.length]}`;
+    const name = `2026-06-18-${clock.replace(":", "")}-${names[n % names.length]}`;
     drive.write(
       n % 6 === 5 ? "marshwatch" : "harbor",
       `files/panels/Dawn-bird-count/${name}.panel.json`,

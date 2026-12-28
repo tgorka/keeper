@@ -23,10 +23,18 @@ import { placeKey } from "@/lib/stores/a2ui/saved-places";
 import { letGoOfArrived, savesThatWait } from "@/lib/stores/a2ui/saves-on-their-way";
 import { newestFirst } from "@/lib/stores/a2ui/state-changes";
 import { cn } from "@/lib/utils";
+import type { Gate } from "./gate";
 import { LeftPanels } from "./left-panels";
-import { focusOn, intoSight, type Scrolled, scrolledNow, useBelowSight } from "./list-place";
+import {
+  focusOn,
+  intoSight,
+  isHere,
+  type Scrolled,
+  scrolledNow,
+  useBelowSight,
+} from "./list-place";
 import type { Say } from "./notice-line";
-import { useRowActs } from "./row-acts";
+import { rowActs } from "./row-acts";
 import { type RowPart, SavedListRow } from "./saved-row";
 import { type PanelStates, rowKey, type SavedRow } from "./use-panel-states";
 import { useSince } from "./use-since";
@@ -42,6 +50,8 @@ export interface SavedListProps {
   readonly onOpen: (row: SavedRow) => void;
   /** Says what was done, where the bar or the dialog says such things. */
   readonly say: Say;
+  /** Of the bar or the dialog: what is done here goes through it. */
+  readonly gate: Gate;
 }
 
 function Failed({ children, onRetry }: { children: ReactNode; onRetry: () => void }) {
@@ -89,7 +99,7 @@ function Group({
 
 const NO_ROWS: readonly SavedRow[] = [];
 
-export function SavedList({ states, at, shown, surfaceId, onOpen, say }: SavedListProps) {
+export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: SavedListProps) {
   const { device, drives, drivesFailed, reload } = states;
   const everyPanel = surfaceId === null;
   const [box, setBox] = useState<HTMLDivElement | null>(null);
@@ -161,12 +171,14 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say }: SavedLi
   const [goal, setGoal] = useState<{ readonly key: string | null } | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: once for each goal, over the rows as they are then
   useEffect(() => {
-    if (goal === null) return;
+    // Only where it is here still, or nowhere: the person may be typing in the panel by now.
+    if (goal === null || !isHere(box)) return;
     const row = rowOf(goal.key ?? "") ?? (stop === null ? undefined : rowOf(stop));
     if (row) focusOn(row);
     else top.current?.focus();
   }, [goal]);
-  const acts = useRowActs({
+  const acts = rowActs({
+    gate,
     reload,
     say,
     goTo: (key) => {
@@ -311,7 +323,7 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say }: SavedLi
         </p>
       )}
       {everyPanel && device !== null && device !== "failed" && device.left.length > 0 && (
-        <LeftPanels left={device.left} reload={reload} say={say} />
+        <LeftPanels left={device.left} reload={reload} say={say} gate={gate} box={box} />
       )}
       <p
         role="status"

@@ -40,6 +40,12 @@ export function focusOn(row: HTMLElement): void {
   intoSight(row);
 }
 
+/** Whether the focus is in `list`, on what holds it, or nowhere, as after the button that had it is gone. */
+export function isHere(list: HTMLElement | null): boolean {
+  const now = document.activeElement;
+  return now === null || list === null || list.contains(now) || now.contains(list);
+}
+
 /** Whether `element` is further down than what is seen of `list`. */
 export function useBelowSight(element: HTMLElement | null, list: HTMLElement | null): boolean {
   const [below, setBelow] = useState(false);

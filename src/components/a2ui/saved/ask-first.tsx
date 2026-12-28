@@ -1,6 +1,7 @@
 /** The question before something is deleted that others lose too, or that nothing brings back (D-125). */
 import { type ReactNode, useEffect, useId, useRef } from "react";
 import { Button } from "@/components/ui/button";
+import { resting } from "./gate";
 
 export function AskFirst({
   question,
@@ -44,8 +45,8 @@ export function AskFirst({
           variant="outline"
           size="sm"
           aria-describedby={`${id}-question ${id}-loss`}
-          disabled={busy}
-          onClick={onCancel}
+          {...resting(busy)}
+          onClick={() => !busy && onCancel()}
         >
           Cancel
         </Button>
@@ -53,9 +54,9 @@ export function AskFirst({
           type="button"
           variant="destructive"
           size="sm"
-          disabled={busy}
+          {...resting(busy)}
           aria-busy={busy}
-          onClick={onDelete}
+          onClick={() => !busy && onDelete()}
         >
           Delete
         </Button>

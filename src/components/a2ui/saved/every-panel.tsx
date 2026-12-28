@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { useGate } from "./gate";
 import { NoticeLine } from "./notice-line";
 import type { Notice } from "./panel-bar";
 import { SavedList } from "./saved-list";
@@ -30,6 +31,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
   const [at, setAt] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const states = usePanelStates(null, "", 0);
+  const gate = useGate();
   // Read when the key comes: the dialog's layer may hold the handler of an earlier drawing.
   const reading = useRef(false);
   reading.current = row !== null;
@@ -64,13 +66,14 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
             row !== null && "hidden",
           )}
         >
-          <NoticeLine notice={notice} />
+          <NoticeLine notice={notice} gate={gate} />
           <SavedList
             states={states}
             at={at}
             shown={row === null}
             surfaceId={null}
             say={setNotice}
+            gate={gate}
             onOpen={(next) => {
               setNotice(null);
               setAt(rowKey(next));
@@ -80,6 +83,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
         </div>
         {row !== null && (
           <SavedRead
+            gate={gate}
             key={rowKey(row)}
             row={row}
             surfaceId={null}

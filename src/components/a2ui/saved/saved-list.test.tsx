@@ -477,6 +477,221 @@ describe("removal", () => {
   });
 });
 
+/** Holds the answers of `operation` until it is let go. */
+function hold(operation: string) {
+  let letGo = () => {};
+  const until = new Promise<void>((resolve) => {
+    letGo = resolve;
+  });
+  const { call } = drive.client as {
+    call: (operation: string, input: unknown) => Promise<unknown>;
+  };
+  const spy = vi.spyOn(drive.client, "call").mockImplementation((async (
+    asked: string,
+    input: unknown,
+  ) => {
+    const answer = await call(asked, input);
+    if (asked === operation) await until;
+    return answer;
+  }) as never);
+  return async () => {
+    await act(async () => letGo());
+    spy.mockRestore();
+  };
+}
+const rests = (button: HTMLElement) => button.getAttribute("aria-disabled") === "true";
+const button = (name: string | RegExp, within_: HTMLElement = document.body) =>
+  within(within_).getByRole("button", { name });
+
+describe("two acts at once", () => {
+  it("cannot be: while Undo runs nothing is deleted, and the next deletion has its own Undo", async () => {
+    await begin();
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await listed(4);
+    const letGo = hold("files.reverse");
+    await press("Undo");
+    await more("At sunrise");
+    const remove = button("Delete", item("At sunrise"));
+    expect(rests(remove)).toBe(true);
+    await act(async () => fireEvent.click(remove));
+    await letGo();
+    expect(await said(words("“First sweep” is back on Harbor."))).toBeVisible();
+    await listed(5);
+    await waitFor(() => expect(rests(button("Delete", item("At sunrise")))).toBe(false));
+    await press("Delete", item("At sunrise"));
+    expect(await said(words("“At sunrise” is deleted from Harbor."))).toBeVisible();
+    await press("Undo");
+    expect(await said(words("“At sunrise” is back on Harbor."))).toBeVisible();
+    await listed(5);
+  });
+
+  it("cannot be: while a deletion runs the Undo before it rests, and its own can be pressed", async () => {
+    await begin();
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await listed(4);
+    const letGo = hold("files.delete");
+    await more("At sunrise");
+    await press("Delete", item("At sunrise"));
+    const undo = button("Undo");
+    expect(rests(undo)).toBe(true);
+    await act(async () => fireEvent.click(undo));
+    await letGo();
+    expect(await said(words("“At sunrise” is deleted from Harbor."))).toBeVisible();
+    expect(rests(button("Undo"))).toBe(false);
+    await press("Undo");
+    expect(await said(words("“At sunrise” is back on Harbor."))).toBeVisible();
+    // What the first press of the resting one asked for was never begun.
+    expect(rows().map((one) => one.querySelector("bdi")?.textContent)).not.toContain("First sweep");
+  });
+
+  it("leaves the focus on the pressed button meanwhile, and with the person where they went", async () => {
+    await begin();
+    await press(/^More for/, rows()[3]?.closest("li") as HTMLElement);
+    const its = rows()[3]?.closest("li") as HTMLElement;
+    await press("Delete local copy…", its);
+    const { call } = store.transport;
+    let letGo = () => {};
+    store.transport.call = (async (operation: string, input: unknown) => {
+      if (operation === "a2ui.kept_remove") await new Promise<void>((go) => (letGo = go));
+      return (call as (operation: string, input: unknown) => Promise<unknown>)(operation, input);
+    }) as never;
+    const remove = button("Delete", its);
+    remove.focus();
+    await act(async () => fireEvent.click(remove));
+    expect(rests(remove)).toBe(true);
+    expect(remove).toHaveFocus();
+    expect(rests(button("Cancel", its))).toBe(true);
+    const field = screen.getByLabelText("Field note");
+    act(() => field.focus());
+    await act(async () => letGo());
+    await listed(4);
+    expect(await said(words("“Saved by you” is deleted from this device."))).toBeVisible();
+    expect(field).toHaveFocus();
+  });
+});
+
+describe("who may delete, and what is asked before", () => {
+  it("does not say why a kept state is not for the account in use to delete, nor to try again", async () => {
+    draw(birds(2, 1, 8));
+    store.setOwner("before");
+    store.seedTyped(BIRDS_ID, { "/draft/note": NOTE }, "before");
+    await keep("0700");
+    store.setOwner("now");
+    await strip();
+    await press(/^Saved states/);
+    await listed(1);
+    const its = item("Saved by you");
+    expect(its).not.toHaveTextContent("With what you typed");
+    await press(/^More for/, its);
+    await press("Delete local copy…", its);
+    for (let twice = 0; twice < 2; twice += 1) {
+      await press("Delete", its);
+      const alert = await within(its).findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "keeper could not delete it under the present sign-in. Nothing was deleted.",
+      );
+      expect(alert).not.toHaveTextContent(/else|another|typed|try again/i);
+    }
+    expect(store.saved.kept()).toHaveLength(1);
+  });
+
+  it("asks first where the own drive has other readers since the list was read, or nobody can say", async () => {
+    await begin();
+    drive.setDomains([{ ...HARBOR, readers: ["Wren", "Teal"] }]);
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    expect(within(item("First sweep")).getByRole("group")).toHaveAccessibleName(
+      "Delete “First sweep” from Harbor?",
+    );
+    expect(Object.keys(drive.files("harbor"))).toHaveLength(3);
+    await press("Cancel", item("First sweep"));
+    drive.setDomains([HARBOR]);
+    drive.setState("reading");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    expect(within(item("First sweep")).getByRole("group")).toBeVisible();
+    await press("Delete", item("First sweep"));
+    expect(await said(words("“First sweep” is deleted from Harbor."))).toBeVisible();
+    expect(Object.keys(drive.files("harbor"))).toHaveLength(2);
+  });
+
+  it("asks nothing where the drive cannot be reached", async () => {
+    await begin();
+    drive.setState("offline");
+    drive.setOffline(true);
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    const alert = await within(item("First sweep")).findByRole("alert");
+    expect(alert).toHaveTextContent("The drive cannot be reached right now. Nothing was deleted.");
+  });
+
+  it("keeps Undo while another file has the name, and brings it back once that is gone", async () => {
+    await begin();
+    const path = `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`;
+    const text = drive.files("harbor")[path];
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await listed(4);
+    const theirs = drive.write("harbor", path, "{}");
+    await press("Undo");
+    expect(
+      await said(words("Another file has the name of “First sweep” now, so it cannot come back.")),
+    ).toBeVisible();
+    act(() => drive.change("harbor", theirs, null));
+    await press("Undo");
+    expect(await said(words("“First sweep” is back on Harbor."))).toBeVisible();
+    expect(drive.files("harbor")[path]).toBe(text);
+  });
+});
+
+describe("what is compared, and what is not fetched for it", () => {
+  it("a file larger than a saved state may be is not", async () => {
+    draw(birds(2, 1, 8));
+    await save("harbor", "0650", "At-sunrise");
+    const huge = drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0700-Huge.panel.json`,
+      `{"state":"${"x".repeat(2_097_152)}"}`,
+    );
+    await strip();
+    await press(/^Saved states/);
+    await listed(2);
+    expect(told()[0]).toBe("Huge: Comparison unavailable");
+    await act(async () => fireEvent.click(row("Huge")));
+    expect(await said(/Couldn’t open this saved state/)).toBeVisible();
+    expect(shell.read).not.toContain(huge);
+  });
+
+  it("what is on this device is, however long a drive takes", async () => {
+    draw(birds(2, 1, 8));
+    await save("harbor", "0650", "At-sunrise");
+    await save("harbor", "0700", "First-sweep");
+    await keep("0705");
+    await keep("0706");
+    await strip();
+    const read = shell.drive?.filesReadonlyText;
+    if (shell.drive === null || read === undefined) throw new Error("no drive");
+    forgetMarksForTest();
+    forgetComparedForTest();
+    let letGo = () => {};
+    const until = new Promise<void>((resolve) => (letGo = resolve));
+    shell.drive = {
+      ...shell.drive,
+      filesReadonlyText: async (...at) => {
+        await until;
+        return read(...at);
+      },
+    };
+    await press(/^Saved states/);
+    await waitFor(() => expect(told()).toContain("Saved by you: No values changed"));
+    expect(document.body).toHaveTextContent("Comparing…");
+    await act(async () => letGo());
+    await listed(4);
+  });
+});
+
 describe("where the person is in the list", () => {
   it("outlives an open state", async () => {
     await begin();
@@ -566,6 +781,7 @@ describe("every panel's list", () => {
     expect(tides).toHaveTextContent(/Tide table.*Too large to keep/);
     expect(nameless).toHaveTextContent(/A panel without a name.*Couldn’t be written/);
     await press("Delete Tide table…", group);
+    expect(group).toHaveTextContent(/Anything typed on it and not sent goes too\. A newer keeper/);
     expect(within(group).getByRole("button", { name: "Cancel" })).toHaveFocus();
     expect((await store.transport.call("a2ui.kept_list", {})).left).toHaveLength(2);
     await press("Delete", group);

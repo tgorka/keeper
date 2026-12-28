@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { isAName } from "@/lib/stores/a2ui/state-acts";
+import { resting } from "./gate";
 
 export function RenameForm({
   name,
@@ -52,10 +53,22 @@ export function RenameForm({
         </p>
       )}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onCancel}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          {...resting(busy)}
+          onClick={() => !busy && onCancel()}
+        >
           Cancel
         </Button>
-        <Button type="submit" size="sm" disabled={busy || !isAName(next)} aria-busy={busy}>
+        <Button
+          type="submit"
+          size="sm"
+          disabled={!isAName(next)}
+          {...resting(busy)}
+          aria-busy={busy}
+        >
           Rename
         </Button>
       </div>

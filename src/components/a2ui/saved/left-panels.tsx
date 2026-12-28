@@ -9,6 +9,8 @@ import { formatFileSize } from "@/lib/file-size";
 import { plainLine } from "@/lib/stores/a2ui/saved-names";
 import { removeKept } from "@/lib/stores/a2ui/state-acts";
 import { AskFirst } from "./ask-first";
+import { type Gate, resting } from "./gate";
+import { isHere } from "./list-place";
 import type { Say } from "./notice-line";
 import { keptSentence, quoted } from "./row-acts";
 
@@ -22,13 +24,18 @@ export function LeftPanels({
   left,
   reload,
   say,
+  gate,
+  box,
 }: {
   left: readonly LeftPanel[];
   reload: () => Promise<unknown>;
   say: Say;
+  gate: Gate;
+  /** The list it stands in. */
+  box: HTMLElement | null;
 }) {
+  const { busy } = gate;
   const [asked, setAsked] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const id = useId();
@@ -37,21 +44,18 @@ export function LeftPanels({
     document.getElementById(`${id}-${surfaceId}`)?.focus();
   };
   const remove = async ({ surface_id: surfaceId, title }: LeftPanel) => {
-    if (busy) return;
-    setBusy(true);
     const told = keptSentence(
       title ? quoted(title) : NAMELESS,
       await removeKept({ surface_id: surfaceId }),
     );
     await reload();
-    setBusy(false);
     if ("failed" in told) {
       setFailed(told.failed);
       return;
     }
     setAsked(null);
     say({ text: told.done });
-    heading.current?.focus();
+    if (isHere(box)) heading.current?.focus();
   };
   return (
     <section aria-labelledby={`${id}-heading`} className="flex flex-col pb-3">
@@ -93,8 +97,9 @@ export function LeftPanels({
                   size="sm"
                   aria-label={`Delete ${name}…`}
                   aria-expanded={open}
-                  disabled={busy}
+                  {...resting(busy)}
                   onClick={() => {
+                    if (busy) return;
                     setFailed(null);
                     setAsked(open ? null : surfaceId);
                   }}
@@ -113,9 +118,10 @@ export function LeftPanels({
                     busy={busy}
                     failed={failed}
                     onCancel={() => cancel(surfaceId)}
-                    onDelete={() => void remove(panel)}
+                    onDelete={() => void gate.alone(() => remove(panel))}
                   >
-                    keeper cannot bring it back on this device.
+                    Anything typed on it and not sent goes too. A newer keeper, or a start with more
+                    room, might still open it; once it is deleted, this device cannot bring it back.
                   </AskFirst>
                 </div>
               )}

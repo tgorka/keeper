@@ -10,9 +10,10 @@ import { plainLine, shownName } from "@/lib/stores/a2ui/saved-names";
 import { type Since, sinceWords } from "@/lib/stores/a2ui/state-changes";
 import { cn } from "@/lib/utils";
 import { AskFirst } from "./ask-first";
+import { HELD, resting } from "./gate";
 import { intoSight } from "./list-place";
 import { RenameForm } from "./rename-form";
-import type { RowActs } from "./row-acts";
+import type { RowActs, RowEnd } from "./row-acts";
 import { clockTime, fullTime, listTime } from "./times";
 import { rowKey, type SavedRow } from "./use-panel-states";
 
@@ -71,11 +72,14 @@ export function SavedListRow({
     setFailed(null);
     onPart(which);
   };
-  const done = (why: string | null) => {
-    setFailed(why);
-    if (why === null) onPart(null);
+  const done = (end: RowEnd) => {
+    if (end === HELD) return;
+    // Others read the drive by now, or nobody can say that they do not.
+    if (end === "ask") return show("ask");
+    setFailed(end?.why ?? null);
+    if (end === null) onPart(null);
   };
-  const remove = () => void acts.remove(row, next).then(done);
+  const remove = (asked: boolean) => void acts.remove(row, next, asked).then(done);
   const cancel = () => {
     show(null);
     // The button stands all the while.
@@ -145,8 +149,8 @@ export function SavedListRow({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={acts.busy}
-                  onClick={() => show("rename")}
+                  {...resting(acts.busy)}
+                  onClick={() => !acts.busy && show("rename")}
                 >
                   Rename…
                 </Button>
@@ -155,9 +159,9 @@ export function SavedListRow({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={acts.busy}
+                {...resting(acts.busy)}
                 aria-busy={acts.busy}
-                onClick={() => (asks ? show("ask") : remove())}
+                onClick={() => !acts.busy && (asks ? show("ask") : remove(false))}
               >
                 {row.from === "device" ? "Delete local copy…" : asks ? "Delete…" : "Delete"}
               </Button>
@@ -188,7 +192,7 @@ export function SavedListRow({
               busy={acts.busy}
               failed={failed}
               onCancel={cancel}
-              onDelete={remove}
+              onDelete={() => remove(true)}
             >
               {row.from === "device" ? (
                 <>
