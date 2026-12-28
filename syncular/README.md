@@ -440,9 +440,11 @@ widzi z domeny, do której nie należy: nic" — not its name, not that it exist
   domain replaced, told only to its members), `graph_root` (the id of the domain's root
   `Collection`, the node carrying `okf:profile_version`), `files_writes` (`shadow` | `open`, the
   domain's file-write record), `delegated_keys` (the home documents delegated to the person whose
-  device asks, never another member's; absent for none) and `program_locators` (`true` where the
-  domain takes a `$locator` of the kind `program`, *Reserved members*, else absent; a client reads
-  any other value as absent and keeps the entry). A client ignores an entry field it does not
+  device asks, never another member's; absent for none), `program_locators` (`true` where the
+  domain takes a `$locator` of the kind `program`, *Reserved members*, else absent) and
+  `saved_panels_outside` (`true` where the server answers the text of a saved panel, *Saved
+  states*, to every agent as outside content; else absent, and then no client saves a panel to that
+  domain's drive). A client reads any other value of the last two as absent and keeps the entry. It ignores an entry field it does not
   know, and skips an entry whose `kind` or `files_writes` is a value it does not know, reading the others: a kind
   added later hides that one domain from an older client, never the whole body. `kind` and
   `display_name` are required, so a body from a server older than story 114.2 does not parse; a
@@ -3074,6 +3076,13 @@ file; nothing about it is a row of these tables. It is one JSON object with thes
   text. What is no list of such tags, or too long a one, is `a2ui_saved_damaged`. Only the person gives tags (`a2ui.state_export`), they count into the digest, and neither a panel nor a
   kept state has any.
 - One byte order mark before the text is passed over. Of two members of one name the last counts.
+
+**Where they lie.** keeper saves to `files/panels/<folder>/<time>-<name>.panel.json`: a folder for each panel, `<time>` as
+`2026-12-26-0415` by the clock of the device that saves, `<name>` as the person typed it with `-` for whatever is a space,
+a slash or a bracket, 80 characters at most before the ending, and a number after a name that is taken. No file is written
+over and none is changed. A folder is a panel's when its files hold that `panel_id`, whatever the folder is called. A client
+saves only to a domain whose entry in `GET /databases` says `saved_panels_outside: true` in an answer of now (*Domains and
+the map*).
 
 **Restored here.** A saved state may take the place of its own panel. To every other device that is a newer document like
 any other: a higher `epoch`, the next `definition_rev`, a whole snapshot, written by the restoring device; no tombstone

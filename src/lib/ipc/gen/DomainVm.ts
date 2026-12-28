@@ -25,6 +25,11 @@ graphRoot?: string,
  */
 programLocators?: boolean, 
 /**
+ * Whether the domain's server knows the text of a saved panel for outside
+ * content (D-125); one that does not say so gets none.
+ */
+savedPanelsOutside?: boolean, 
+/**
  * The people in it, from its own directory; `null` until that directory
  * is on this device.
  */

@@ -364,6 +364,102 @@
       }
     },
     {
+      "name": "a domain whose server knows a saved panel for outside content",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive",
+            "saved_panels_outside": true
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "teamdrive",
+            "mount": "/teamdrive",
+            "kind": "group",
+            "display_name": "Teamdrive",
+            "saved_panels_outside": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "saved_panels_outside as anything but true says nothing, each entry kept",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "group1",
+            "mount": "/group1",
+            "kind": "group",
+            "display_name": "Group 1",
+            "saved_panels_outside": false
+          },
+          {
+            "name": "group2",
+            "mount": "/group2",
+            "kind": "group",
+            "display_name": "Group 2",
+            "saved_panels_outside": "yes"
+          },
+          {
+            "name": "group3",
+            "mount": "/group3",
+            "kind": "group",
+            "display_name": "Group 3",
+            "saved_panels_outside": null
+          },
+          {
+            "name": "group4",
+            "mount": "/group4",
+            "kind": "group",
+            "display_name": "Group 4",
+            "saved_panels_outside": 1
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "group1",
+            "mount": "/group1",
+            "kind": "group",
+            "display_name": "Group 1"
+          },
+          {
+            "name": "group2",
+            "mount": "/group2",
+            "kind": "group",
+            "display_name": "Group 2"
+          },
+          {
+            "name": "group3",
+            "mount": "/group3",
+            "kind": "group",
+            "display_name": "Group 3"
+          },
+          {
+            "name": "group4",
+            "mount": "/group4",
+            "kind": "group",
+            "display_name": "Group 4"
+          }
+        ]
+      }
+    },
+    {
       "name": "program_locators as null, a number or a list admits none, each entry kept",
       "json": {
         "actorId": "marta",
