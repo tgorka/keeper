@@ -1797,7 +1797,7 @@ async fn safe_to_close_knows_the_folders_of_a_linked_domain() {
     let (dir, headless, _) =
         crate::tests_replicas::keeperd_holding_routed(seed_a_drive, Discovers::open()).await;
     let drives = Arc::clone(headless.drives());
-    let looked = || drives.unsent("tgdrive") == Some(0);
+    let looked = || drives.unsent("tgdrive", &std::collections::BTreeSet::new()) == Some(0);
     assert!(eventually(Duration::from_secs(10), looked).await);
     let wire = Client::connect(dir.path(), "close-test").await.unwrap();
     let answer = wire

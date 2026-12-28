@@ -149,13 +149,20 @@ pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> 
 /// process' own write-back found them; `None` until it has looked through them once to the end,
 /// and after a pass that failed: the cards are as the one before it found things.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn unsent_in_folders(domain: &str) -> Option<u32> {
+/// A save that waits in the queue by a request of `queued` is counted there, and not here.
+pub(crate) fn unsent_in_folders(
+    domain: &str,
+    queued: &std::collections::BTreeSet<String>,
+) -> Option<u32> {
     if !looked().contains(domain) {
         return None;
     }
     let cards = write_back_cards().get(domain).cloned()?;
     let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
-    u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
+    let owed = cards
+        .values()
+        .map(|card| card.unsent(|request| queued.contains(request)));
+    u32::try_from(owed.sum::<usize>()).ok()
 }
 
 fn refusal(message: String) -> IpcError {
@@ -528,7 +535,7 @@ pub fn spawn_write_back_driver() -> bool {
                         .map(|entry| entry.name.clone())
                         .collect();
                     domains.retain(|name, _| names.contains(name));
-                    write_back_cards().retain(|name, _| names.contains(name));
+                    keep_cards_of(&names);
                     for domain in names {
                         write_back_domain(&signal, &domain, &mut domains, |wb| {
                             let files = crate::files_readonly_ipc::open(&hq, &domain, true)?;
@@ -538,7 +545,7 @@ pub fn spawn_write_back_driver() -> bool {
                     }
                 } else {
                     domains.clear();
-                    write_back_cards().clear();
+                    keep_cards_of(&[]);
                 }
                 let now_ms = now_epoch_ms();
                 let wait = next_write_back_wait(&domains, now_ms, WRITE_BACK_SWEEP);
@@ -584,8 +591,13 @@ fn next_write_back_wait(
     Some(wait)
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
-fn track_cards(domain: &str, wb: &WriteBack) {
+/// Take away the cards of every domain but `names`: this device holds no other.
+pub(crate) fn keep_cards_of(names: &[String]) {
+    write_back_cards().retain(|name, _| names.contains(name));
+}
+
+/// From now on what `wb` finds in `domain` is on its drives' cards.
+pub(crate) fn track_cards(domain: &str, wb: &WriteBack) {
     // Empty cards of one that came, or came back: nobody has looked yet.
     looked().remove(domain);
     write_back_cards().insert(domain.to_owned(), wb.cards());
@@ -645,7 +657,9 @@ mod write_back_signal_tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn safe_to_close_cannot_tell_while_the_first_look_goes_on() {
-        use super::{unsent_in_folders, write_back_domain};
+        use super::write_back_domain;
+        let unsent_in_folders =
+            |domain| super::unsent_in_folders(domain, &std::collections::BTreeSet::new());
         let signal = WriteBackSignal::default();
         for _ in 0..2 {
             let mut domains = std::collections::HashMap::new();

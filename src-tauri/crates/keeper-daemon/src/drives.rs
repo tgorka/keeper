@@ -17,7 +17,7 @@
 //! data directory's lock is handed back. A failed pass is one `warn` line, and
 //! the ones after it that fail for the same reason are `debug` ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -226,7 +226,8 @@ impl Drives {
     /// `None` until write-back has looked through them once to the end, which takes its time
     /// in a large folder, and after a pass that failed: the cards are as the one before it
     /// found things.
-    pub(crate) fn unsent(&self, domain: &str) -> Option<u32> {
+    /// A save that waits in the queue by a request of `queued` is counted there, and not here.
+    pub(crate) fn unsent(&self, domain: &str, queued: &BTreeSet<String>) -> Option<u32> {
         let is_known = self.looked().contains(domain);
         #[cfg(test)]
         let is_known = is_known || self.pretends.load(Ordering::SeqCst);
@@ -235,7 +236,10 @@ impl Drives {
         }
         let cards = self.cards().get(domain).cloned()?;
         let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
-        u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
+        let owed = cards
+            .values()
+            .map(|card| card.unsent(|request| queued.contains(request)));
+        u32::try_from(owed.sum::<usize>()).ok()
     }
 
     /// Whether a look at the folders of `domain` has ended by now, and failed.
@@ -508,13 +512,18 @@ fn next_write_back_wait(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::{
         next_write_back_wait, Drives, Pass, Said, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP,
     };
+
+    /// With an empty queue.
+    fn unsent(drives: &Drives, domain: &str) -> Option<u32> {
+        drives.unsent(domain, &BTreeSet::new())
+    }
 
     /// The first look into a large folder takes its time, and until its end nobody knows what
     /// is there. So it is again for a domain that went and comes back.
@@ -525,11 +534,11 @@ mod tests {
             let mut domains = HashMap::new();
             let during = std::cell::Cell::new(Some(0));
             drives.write_back_domain("alpha", &mut domains, |_| {
-                during.set(drives.unsent("alpha"));
+                during.set(unsent(&drives, "alpha"));
                 Ok(())
             });
             assert_eq!(during.get(), None);
-            assert_eq!(drives.unsent("alpha"), Some(0));
+            assert_eq!(unsent(&drives, "alpha"), Some(0));
         }
     }
 
@@ -539,12 +548,16 @@ mod tests {
     fn safe_to_close_counts_what_the_cards_of_a_domain_owe() {
         use keeper_files::writeback::{WriteBackProblem, WriteBackProblemVm, WriteBackVm};
         let drives = Drives::default();
-        assert_eq!(drives.unsent("alpha"), None, "nobody looked");
+        assert_eq!(unsent(&drives, "alpha"), None, "nobody looked");
         let cards = WriteBack::new().cards();
         drives.cards().insert("alpha".to_owned(), cards.clone());
-        assert_eq!(drives.unsent("alpha"), None, "nobody has looked to the end");
+        assert_eq!(
+            unsent(&drives, "alpha"),
+            None,
+            "nobody has looked to the end"
+        );
         drives.note(Pass::WriteBack, "alpha", Ok(()));
-        assert_eq!(drives.unsent("alpha"), Some(0));
+        assert_eq!(unsent(&drives, "alpha"), Some(0));
         let line = |problem: WriteBackProblem| WriteBackProblemVm {
             path: format!("{problem:?}.txt"),
             escaped: None,
@@ -561,6 +574,7 @@ mod tests {
             uploading: None,
             conflicts: vec!["c.txt".to_owned()],
             undeleted: 0,
+            queued: Vec::new(),
         };
         let theirs = card(
             &[WriteBackProblem::NameRefused, WriteBackProblem::HeldDeleted],
@@ -570,7 +584,7 @@ mod tests {
             cards.lock().expect("cards").insert(drive.to_owned(), card);
         };
         put("theirs", theirs);
-        assert_eq!(drives.unsent("alpha"), Some(0));
+        assert_eq!(unsent(&drives, "alpha"), Some(0));
         let own = card(
             &[
                 WriteBackProblem::WaitingForNetwork,
@@ -579,16 +593,33 @@ mod tests {
             1,
         );
         put("own", own.clone());
-        assert_eq!(drives.unsent("alpha"), Some(3));
+        assert_eq!(unsent(&drives, "alpha"), Some(3));
         // It waits behind another version of itself, which has a line of its own.
         let mut behind = card(&[WriteBackProblem::AfterASave, WriteBackProblem::Failed], 0);
         for line in &mut behind.problems {
             line.path = "plan.md".to_owned();
         }
+        // The other version waits in the queue, and is counted there for as long as it does.
+        behind.queued = vec![("plan.md".to_owned(), "r-1".to_owned())];
         put("own", behind);
-        assert_eq!(drives.unsent("alpha"), Some(1));
+        let queue = |request: &str| BTreeSet::from([request.to_owned()]);
+        assert_eq!(unsent(&drives, "alpha"), Some(1));
+        assert_eq!(
+            drives.unsent("alpha", &queue("r-1")),
+            Some(1),
+            "on the disk"
+        );
+        let mut queued = card(&[WriteBackProblem::WaitingForNetwork], 0);
+        queued.queued = vec![(queued.problems[0].path.clone(), "r-2".to_owned())];
+        put("own", queued);
+        assert_eq!(
+            drives.unsent("alpha", &queue("r-2")),
+            Some(0),
+            "in the queue"
+        );
+        assert_eq!(drives.unsent("alpha", &queue("r-3")), Some(1), "no more");
         put("own", own.clone());
-        assert_eq!(drives.unsent("beta"), None);
+        assert_eq!(unsent(&drives, "beta"), None);
         put(
             "own",
             WriteBackVm {
@@ -596,17 +627,21 @@ mod tests {
                 ..own
             },
         );
-        assert_eq!(drives.unsent("alpha"), Some(5));
+        assert_eq!(unsent(&drives, "alpha"), Some(5));
         drives.note(Pass::Round, "alpha", Err("full"));
-        assert_eq!(drives.unsent("alpha"), Some(5), "not a look at the folders");
+        assert_eq!(
+            unsent(&drives, "alpha"),
+            Some(5),
+            "not a look at the folders"
+        );
         drives.note(Pass::WriteBack, "alpha", Err("full"));
         assert_eq!(
-            drives.unsent("alpha"),
+            unsent(&drives, "alpha"),
             None,
             "the cards are of the look before"
         );
         drives.note(Pass::WriteBack, "alpha", Ok(()));
-        assert_eq!(drives.unsent("alpha"), Some(5));
+        assert_eq!(unsent(&drives, "alpha"), Some(5));
     }
 
     #[test]

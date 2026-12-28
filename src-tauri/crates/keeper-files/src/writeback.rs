@@ -115,6 +115,9 @@ pub const UNDER_ANOTHER_NAME_SENTENCE: &str =
 pub const KEPT_BESIDE_SENTENCE: &str = "This is what you saved. It could not take the place of the file, so it goes to the drive beside it, under this name.";
 /// Any other failure of one path; the rest of the folder goes on.
 pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
+/// Of a put that may not replace its file yet: nobody has said whether a node calls that the
+/// person's own writing.
+pub const AWAITS_THE_MARK_SENTENCE: &str = "This file waits until keeper knows whether the drive's version is marked as your own writing. It stays here, and keeper asks again.";
 /// A file that was sent, and of which the server has not told the end.
 pub const UNHEARD_SENTENCE: &str =
     "keeper sent this file, and the server has not said yet what became of it. keeper asks again.";
@@ -266,6 +269,11 @@ pub struct WriteBackVm {
     #[serde(skip)]
     #[ts(skip)]
     pub undeleted: usize,
+    /// The places whose save waited in the queue as the pass ended, each with the request it
+    /// waits by: whoever counts the queue has those already ([`Self::unsent`]).
+    #[serde(skip)]
+    #[ts(skip)]
+    pub queued: Vec<(String, String)>,
 }
 
 impl WriteBackVm {
@@ -280,15 +288,25 @@ impl WriteBackVm {
             uploading: None,
             conflicts: Vec::new(),
             undeleted: 0,
+            queued: Vec::new(),
         }
     }
 
-    /// How many places of the folder have a change that is not sent, as the last pass found
-    /// them. A new file is in the queue as well, and so is the version of a file that goes
-    /// before the one on the disk.
+    /// How many places of the folder have a change that is not sent and that is in no queue,
+    /// as the last pass found them. `is_queued` says of a request whether it waits there still:
+    /// a save that has gone from the queue since, however it went, is counted here until the
+    /// next pass has looked. A file on the disk that waits behind a queued version of itself is
+    /// a change of its own.
     #[must_use]
-    pub fn unsent(&self) -> usize {
-        let unsent = self.problems.iter().filter(|line| line.problem.is_unsent());
+    pub fn unsent(&self, is_queued: impl Fn(&str) -> bool) -> usize {
+        let waits = |line: &WriteBackProblemVm| {
+            let mut queued = self.queued.iter();
+            queued.any(|(path, request)| *path == line.path && is_queued(request))
+        };
+        let unsent = self.problems.iter().filter(|line| {
+            line.problem == WriteBackProblem::AfterASave
+                || (line.problem.is_unsent() && !waits(line))
+        });
         let places: BTreeSet<&String> = unsent
             .map(|line| &line.path)
             .chain(&self.settling)
@@ -319,6 +337,9 @@ pub struct DriveWriteBack {
     /// Deletions that were not sent ([`WriteBackVm::undeleted`]).
     #[serde(skip)]
     pub undeleted: usize,
+    /// [`WriteBackVm::queued`].
+    #[serde(skip)]
+    pub queued: Vec<(String, String)>,
 }
 
 /// What one pass did.
@@ -2051,13 +2072,23 @@ impl Files {
                     }
                     // Of two versions one waits because the other fails: that it waits is
                     // no news of how long, nor of what the person can do.
-                    Some(line) if line.problem == WriteBackProblem::AfterASave && !is_told => {
+                    // Nor is what the first of them waits for.
+                    Some(line)
+                        if line.problem == WriteBackProblem::AfterASave
+                            && problem != WriteBackProblem::WaitingForNetwork
+                            && !is_told =>
+                    {
                         told.sentence = format!("{sentence} {UNDER_ANOTHER_NAME_SENTENCE}");
                         lines.push(told);
                     }
                     Some(_) => {}
                     None => lines.push(told),
                 }
+            }
+        }
+        for (drive, rel, request) in self.queued_places()? {
+            if let Some(scan) = scans.iter_mut().find(|scan| scan.drive == drive) {
+                scan.report.queued.push((rel, request));
             }
         }
         // A file deleted elsewhere that stays because keeper cannot tell
@@ -2102,6 +2133,7 @@ impl Files {
             card.settling.clone_from(&scan.report.settling);
             card.conflicts.clone_from(&scan.report.conflicts);
             card.undeleted = scan.report.undeleted;
+            card.queued.clone_from(&scan.report.queued);
             cards.insert(scan.drive.clone(), card);
             report.drives.push(scan.report);
         }
@@ -4034,6 +4066,16 @@ impl Files {
             Err(FilesError::Changed { waiting: true, .. } | FilesError::Exists(_)) => {
                 return Ok(after_a_save(report));
             }
+            // It cannot take the file's place at all, and the person can do something about it.
+            Err(FilesError::Marked(why)) => {
+                let is_nobodys = why == crate::editor::NOBODY;
+                let kept = || crate::editor::NOBODY_AND_KEPT.to_owned();
+                report.problems.push(WriteBackProblemVm {
+                    sentence: if is_nobodys { kept() } else { why },
+                    ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                });
+                return Ok(Went::Not);
+            }
             Err(error) => {
                 tracing::warn!(%error, "files: a put failed");
                 report
@@ -4092,6 +4134,10 @@ impl Files {
                 &sample,
                 &generation,
             )?;
+            // What this device has there is known again.
+            if self.local.own_save(&seen_entry)?.is_some() {
+                self.local.set_own_save(&seen_entry, None)?;
+            }
         }
         Ok(went)
     }
@@ -4104,22 +4150,33 @@ impl Files {
         (drive, rel): (&str, &str),
         holds: Option<&str>,
     ) -> Result<bool, FilesError> {
-        let PendingOp::Replace { entry_id, .. } = op else {
+        let PendingOp::Replace {
+            entry_id,
+            expected_revision,
+            ..
+        } = op
+        else {
             return Ok(false);
         };
-        let (Some(seen), Some(folder), Some(holds)) = (
-            self.local.seen(entry_id)?,
+        let had = match self.local.seen(entry_id)? {
+            Some(seen) => Some(seen.content_id),
+            // A save before this one was let go of unsent, and nothing says any more that the
+            // drive has it. The editor led the file on from there, or from what the drive has.
+            None => match self.local.own_save(entry_id)? {
+                Some(content_id) => Some(content_id),
+                None => (self.entry(entry_id)?)
+                    .filter(|entry| entry.revision == *expected_revision)
+                    .and_then(|entry| entry.content_id),
+            },
+        };
+        let (Some(had), Some(folder), Some(holds)) = (
+            had,
             self.local.drive(drive)?.and_then(|row| row.folder),
             holds,
         ) else {
             return Ok(false);
         };
-        Ok(crate::editor::is_the_editors(
-            &folder,
-            rel,
-            &seen.content_id,
-            holds,
-        ))
+        Ok(crate::editor::is_the_editors(&folder, rel, &had, holds))
     }
 
     /// Whether a conflict copy of the entry `of` waits here and nobody knows yet

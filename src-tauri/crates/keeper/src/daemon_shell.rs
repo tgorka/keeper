@@ -81,8 +81,12 @@ impl keeper_daemon::Shell for ShellPorts {
             .unwrap_or_default()
     }
 
-    fn folder_changes(&self, domain: &str) -> Option<u32> {
-        crate::files_ipc::unsent_in_folders(domain)
+    fn folder_changes(
+        &self,
+        domain: &str,
+        queued: &std::collections::BTreeSet<String>,
+    ) -> Option<u32> {
+        crate::files_ipc::unsent_in_folders(domain, queued)
     }
 
     fn window(&self) -> Option<Arc<dyn keeper_daemon::Launcher>> {

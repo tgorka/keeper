@@ -1211,7 +1211,7 @@ fn an_offline_delete_of_a_pinned_file_survives_the_reconnect_round() {
     // It is in no queue and on no line of the card, and whoever asks whether keeper may be
     // closed has to hear of it.
     assert!(problems(&reports, DRIVE).is_empty());
-    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent();
+    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
     assert!(a.files.pending().expect("queue").is_empty());
     assert_eq!(owes(&wb), 1);
     a.replica.set_online(true);
@@ -1238,7 +1238,7 @@ fn an_offline_move_is_owed_until_the_server_has_it() {
     a.files.pin(&at("Docs"), &mut |_| {}).expect("pin");
     let mut wb = wb();
     let _ = settle(&a, &mut wb);
-    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent();
+    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
     assert_eq!(owes(&wb), 0);
 
     a.replica.set_online(false);
@@ -1252,6 +1252,36 @@ fn an_offline_move_is_owed_until_the_server_has_it() {
     let _ = settle(&a, &mut wb);
     assert_eq!(owes(&wb), 0);
     assert_eq!(world.server.entry(&moved).expect("moved").name, "b.txt");
+}
+
+/// A file changed while the server is away waits in the queue, and the card names it too. Whoever
+/// counts both has it once, and has it still where it went from the queue before the next pass.
+#[test]
+fn a_queued_save_is_owed_once() {
+    let world = World::new();
+    let docs = world.server.mkdir("owner", &world.root, "Docs");
+    let _ = world.file(&docs, "a.txt", b"as it was");
+    let a = device(&world);
+    a.files.pin(&at("Docs"), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    a.replica.set_online(false);
+    fs::write(a.path("Docs/a.txt"), b"changed offline").expect("changed");
+    let _ = settle(&a, &mut wb);
+    let queued = a.files.pending().expect("queue");
+    assert_eq!(queued.len(), 1);
+    let card = wb.card(DRIVE).expect("card");
+    assert_eq!(card.problems.len(), 1, "{:?}", card.problems);
+    let is_queued = |request: &str| queued.iter().any(|put| put.request_id == request);
+    assert_eq!(card.unsent(is_queued), 0);
+    assert_eq!(card.unsent(|_| false), 1);
+
+    a.replica.set_online(true);
+    let _ = a.files.on_round().expect("round");
+    let _ = settle(&a, &mut wb);
+    assert!(a.files.pending().expect("queue").is_empty());
+    assert_eq!(wb.card(DRIVE).expect("card").unsent(|_| false), 0);
 }
 
 #[test]

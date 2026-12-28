@@ -2604,6 +2604,29 @@ fn a_mismatched_or_non_ready_preview_sends_no_reversal() {
     }
     assert_eq!(world.server.commands(), before, "no files.reverse sent");
     assert_eq!(marks.0.load(Ordering::SeqCst), 0);
+
+    // 5. Not every text could be read here yet -> said as that and not as offline, nothing sent.
+    for code in [keeper_private::UNREAD, "files.busy"] {
+        let unread = move |op: &str, _: &Value| {
+            (op == "files.preview_reversal").then(|| {
+                Err(ReplicaError::Remote {
+                    code: code.to_owned(),
+                    message: "not yet".to_owned(),
+                    retryable: true,
+                })
+            })
+        };
+        let of = Arc::clone(&marks) as Arc<dyn WrittenMarks>;
+        let (files, _state) = files_with_query_override(&world, of, unread);
+        let before = world.server.commands();
+        let error = files.reverse(&event).expect_err("nobody could tell");
+        let is_said = matches!(&error, FilesError::Replica(ReplicaError::Remote { code, .. })
+            if code == keeper_private::UNREAD);
+        assert_eq!(is_said, code == keeper_private::UNREAD, "{error:?}");
+        assert_eq!(is_said, !matches!(error, FilesError::Offline(_)));
+        assert_eq!(world.server.commands(), before, "no files.reverse sent");
+    }
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0);
 }
 
 /// No mark is asked for where no bytes change, nor where the server refuses the

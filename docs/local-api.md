@@ -594,8 +594,9 @@ of the others is unknown, the answer is `3`.
   server has its bytes, also while it pauses after a refusal or nobody said what became of it. One change can be in two
   of these counts. Domains that are not in the socket's reach are in it too. A domain that should be open and is not has
   six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
-- `folders` is what the last look at the drives' folders found and could not send, a deletion and a move too. What only
-  a person can settle, as a name the drive cannot have, is not in it. It is `null` until keeper has looked through them
+- `folders` is what the last look at the drives' folders found and could not send, a deletion and a move too. A save that
+  waits in the queue is in `files` alone, though the drive's card names it. What only a person can settle, as a name the
+  drive cannot have, is not in it. It is `null` until keeper has looked through them
   once to the end, which takes its time in a large folder and cannot begin before the server has answered once since
   keeper's start, and while its last look failed.
 - Behind the window's lock page nothing can be typed. A window that stands there still cannot answer, and is not known.

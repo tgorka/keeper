@@ -85,7 +85,12 @@ pub trait Shell: Send + Sync + 'static {
     }
     /// How many places in the folders of `domain`'s drives have a change that is not sent;
     /// `None` where this process does not know.
-    fn folder_changes(&self, _domain: &str) -> Option<u32> {
+    /// Those that wait in the queue by a request of `queued` are none of them.
+    fn folder_changes(
+        &self,
+        _domain: &str,
+        _queued: &std::collections::BTreeSet<String>,
+    ) -> Option<u32> {
         None
     }
     /// This process's own window, which its socket opens at an `open_window`

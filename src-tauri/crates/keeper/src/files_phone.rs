@@ -89,49 +89,73 @@ pub(crate) fn assign_phone_folder(
 #[cfg_attr(desktop, allow(dead_code))]
 pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> Vec<String> {
     let mut sentences = Vec::new();
+    // Each once: the files it is said of are on the drive's card.
+    let mut say = |sentence: String| {
+        if !sentences.contains(&sentence) {
+            sentences.push(sentence);
+        }
+    };
     match files.on_round() {
         Ok(report) => {
             for pinned in &report.pins {
                 for refusal in &pinned.refused {
-                    sentences.push(refusal.sentence());
+                    say(refusal.sentence());
                 }
                 for (path, error) in &pinned.failed {
-                    sentences.push(format!("{path}: {error}"));
+                    say(format!("{path}: {error}"));
                 }
             }
             for release in report.edge.iter().chain(report.scheduled.iter()) {
                 if let Some(sentence) = &release.sentence {
-                    sentences.push(sentence.clone());
+                    say(sentence.clone());
                 }
                 for refusal in &release.refused {
-                    sentences.push(refusal.sentence());
+                    say(refusal.sentence());
                 }
             }
         }
-        Err(error) => sentences.push(error.to_string()),
+        Err(error) => say(error.to_string()),
     }
     match files.write_back(wb) {
         Ok(report) => {
             for drive in &report.drives {
                 for problem in &drive.problems {
-                    sentences.push(problem.sentence.clone());
+                    say(problem.sentence.clone());
                 }
             }
         }
-        Err(error) => sentences.push(error.to_string()),
+        Err(error) => say(error.to_string()),
     }
     sentences
 }
 
+/// What keeps a domain's passes on a phone, with its drives' cards where the window reads them.
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) fn phone_write_back(domain: &str) -> WriteBack {
+    let wb = WriteBack::new().without_watcher();
+    crate::files_ipc::track_cards(domain, &wb);
+    wb
+}
+
+/// What a phone keeps of a domain it holds no longer goes, its cards with it: both or neither, for
+/// a card belongs to the passes that fill it.
 #[cfg(not(desktop))]
-fn domain_write_back(domain: &str, active: &[String]) -> Arc<Mutex<WriteBack>> {
+fn forget_all_but(names: &[String]) {
     let mut map = PHONE_WRITE_BACKS
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    map.retain(|name, _| active.contains(name));
+    map.retain(|name, _| names.contains(name));
+    crate::files_ipc::keep_cards_of(names);
+}
+
+#[cfg(not(desktop))]
+fn domain_write_back(domain: &str) -> Arc<Mutex<WriteBack>> {
+    let mut map = PHONE_WRITE_BACKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     Arc::clone(
         map.entry(domain.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(WriteBack::new().without_watcher()))),
+            .or_insert_with(|| Arc::new(Mutex::new(phone_write_back(domain)))),
     )
 }
 
@@ -140,6 +164,7 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
     use tauri::Manager as _;
 
     let Some(hq) = crate::hq_ipc::service() else {
+        forget_all_but(&[]);
         return Vec::new();
     };
     let platform = Arc::clone(&app.state::<crate::ipc::AppState>().platform);
@@ -158,6 +183,7 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
         .iter()
         .map(|entry| entry.name.clone())
         .collect();
+    forget_all_but(&names);
     let mut sentences = Vec::new();
     for domain in &names {
         if let Some(link) = hq.domain_link(domain) {
@@ -186,7 +212,7 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
                 sentences.push(error);
             }
         }
-        let wb = domain_write_back(domain, &names);
+        let wb = domain_write_back(domain);
         let mut wb = wb.lock().unwrap_or_else(PoisonError::into_inner);
         let domain_sentences = phone_round(&files, &mut wb);
         for sentence in &domain_sentences {
@@ -210,6 +236,14 @@ pub(crate) fn phone_files_all(app: &tauri::AppHandle, when: &'static str) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let _ = run_phone_rounds(&app, when);
     });
+}
+
+/// One round, now and here: what was sent outside of one is off the drives' cards when this returns.
+#[cfg(not(desktop))]
+pub(crate) fn round_now(when: &'static str) {
+    if let Some(app) = APP.get() {
+        let _ = run_phone_rounds(app, when);
+    }
 }
 
 /// Arm a foreground phone round after keeper saves a note into a keeper-files

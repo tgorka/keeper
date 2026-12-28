@@ -2,6 +2,7 @@
 //! about work a quit would interrupt as close to the reply as possible.
 //! Nothing is started, written or waited for beyond a second.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use keeper_app_api::{CloseBlockers, SafeToCloseVm, WaitingChanges};
@@ -14,10 +15,10 @@ pub(crate) enum Window {
 }
 
 impl Window {
-    fn folder_changes(&self, domain: &str) -> Option<u32> {
+    fn folder_changes(&self, domain: &str, queued: &BTreeSet<String>) -> Option<u32> {
         match self {
-            Self::Attached(window) => window.drives.unsent(domain),
-            Self::Embedded(shell) => shell.folder_changes(domain),
+            Self::Attached(window) => window.drives.unsent(domain, queued),
+            Self::Embedded(shell) => shell.folder_changes(domain, queued),
         }
     }
 }
@@ -30,15 +31,7 @@ pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::C
             let folders = window.clone();
             let waits = tokio::task::spawn_blocking(move || {
                 let domains = hq?.domain_queues()?.into_iter();
-                let waiting = domains.map(|domain| {
-                    let domain = domain?;
-                    // What was written here for no server is in no drive.
-                    let folders = domain
-                        .name
-                        .as_deref()
-                        .map_or(Some(0), |name| folders.folder_changes(name));
-                    Some(counts(domain, folders))
-                });
+                let waiting = domains.map(|domain| Some(counts(domain?, &folders)));
                 Some(waiting.map(Option::unwrap_or_default).collect())
             })
             .await
@@ -68,15 +61,26 @@ pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::C
     })
 }
 
-fn counts(domain: DomainQueues, folders: Option<u32>) -> WaitingChanges {
+fn counts(domain: DomainQueues, window: &Window) -> WaitingChanges {
     let layout = keeper_files::Layout::under(&domain.files);
-    let files = keeper_files::queue::Queue::new(layout.queue_file.clone());
-    let jobs = keeper_jobs::queue::Queue::new(domain.jobs.join(keeper_jobs::QUEUE_FILE));
-    WaitingChanges {
-        files: files
+    // The saves whose bytes the server has not, by their requests. The folders are asked after
+    // the queue: a save on its way from one to the other is counted twice, and never in neither.
+    let queued: Option<BTreeSet<String>> =
+        keeper_files::queue::Queue::new(layout.queue_file.clone())
             .load()
             .ok()
-            .and_then(|puts| u32::try_from(puts.iter().filter(|put| !put.landed).count()).ok()),
+            .map(|puts| {
+                let waiting = puts.into_iter().filter(|put| !put.landed);
+                waiting.map(|put| put.request_id).collect()
+            });
+    let none = BTreeSet::new();
+    // What was written here for no server is in no drive.
+    let folders = domain.name.as_deref().map_or(Some(0), |name| {
+        window.folder_changes(name, queued.as_ref().unwrap_or(&none))
+    });
+    let jobs = keeper_jobs::queue::Queue::new(domain.jobs.join(keeper_jobs::QUEUE_FILE));
+    WaitingChanges {
+        files: queued.and_then(|queued| u32::try_from(queued.len()).ok()),
         folders,
         graph: domain.graph.map_or(Some(0), |queue| {
             databases::unresolved_graph_intents_untouched(&queue).ok()
