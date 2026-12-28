@@ -414,7 +414,9 @@ mod tests {
             ]
         );
         let unit = std::fs::read_to_string(base.join("systemd/user/keeperd.service")).unwrap();
-        let keeperd = exe.parent().unwrap().join("keeperd");
+        // The unit names the real folder, also where the temporary one lies behind a link.
+        let keeperd = exe.parent().unwrap().canonicalize().unwrap();
+        let keeperd = keeperd.join("keeperd");
         assert!(
             unit.contains(&format!("ExecStart=\"{}\" --service", keeperd.display())),
             "{unit}"

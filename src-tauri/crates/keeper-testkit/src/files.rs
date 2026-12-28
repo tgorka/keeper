@@ -864,6 +864,40 @@ impl FilesServer {
                     .clone()
                     .unwrap_or_else(|| json!({ "last_commit_time_ms": null, "last_run": null })))
             }
+            // As the server does (`files/resolve.ts`, `graph/reads.ts`), and as strictly: a
+            // question that lacks a member is refused, however often it is asked.
+            "files.resource_of" => {
+                let entry_id = params.get("entry_id").and_then(Value::as_str);
+                let entry_id = entry_id.ok_or_else(|| Refusal::new(Code::InvalidChange))?;
+                let graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+                let node = graph.file_refs.get(entry_id);
+                Ok(match node.and_then(|id| Some((id, graph.nodes.get(id)?))) {
+                    None => json!({"status": "none"}),
+                    Some((id, (kind, _, lifecycle))) => json!({
+                        "status": "found", "entry_id": entry_id, "node_id": id,
+                        "node_kind": kind, "lifecycle": lifecycle,
+                    }),
+                })
+            }
+            "graph.get_node" => {
+                let archived = params.get("include_archived").and_then(Value::as_bool);
+                let id = params.get("id").and_then(Value::as_str);
+                let (Some(Value::Null), Some(archived), Some(id)) =
+                    (params.get("context_id"), archived, id)
+                else {
+                    return Err(Refusal::new(Code::InvalidChange));
+                };
+                let graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+                let node = graph.nodes.get(id);
+                Ok(match node.filter(|node| archived || node.2 == "active") {
+                    None => Value::Null,
+                    Some((kind, title, lifecycle)) => json!({
+                        "id": id, "kind": kind, "title": title, "lifecycle": lifecycle,
+                        "properties": graph.properties.get(id).cloned().unwrap_or_else(|| json!({})),
+                        "tags": [],
+                    }),
+                })
+            }
             _ => Err(Refusal::new(Code::InvalidChange)),
         }
     }

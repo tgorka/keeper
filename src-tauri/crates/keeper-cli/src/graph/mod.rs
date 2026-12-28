@@ -214,7 +214,9 @@ fn open(
             store: Default::default(),
         }),
         units: match opening {
-            Opening::Graph => units(database, actor, client),
+            Opening::Graph => {
+                crate::shut::units_for_door(units(database, actor, client), database, actor, client)
+            }
             Opening::Unsubscribed | Opening::Context | Opening::NodeContext => Vec::new(),
         },
         watch_presence: None,
@@ -422,8 +424,29 @@ async fn run(
         .iter()
         .filter_map(|binding| binding.source.as_ref().ok().cloned())
         .collect();
+    let settle_door = !sources.is_empty()
+        && !context_read(&verb.id)
+        && !matches!(
+            verb.id.as_str(),
+            "graph.status"
+                | "graph.sync"
+                | "graph.enqueue"
+                | "graph.discard"
+                | "graph.pending"
+                | "graph.export"
+        );
+    if settle_door {
+        let settle_budget =
+            crate::shut::prep_budget(deadline, began.elapsed(), Duration::from_secs(5));
+        crate::shut::settle_for_door(&local.state, &url, &sources, settle_budget).await;
+    }
     let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
     let door = crate::shut::door_over(&local.state, &url, &sources, token.as_deref());
+    if settle_door {
+        let warm_budget =
+            crate::shut::prep_budget(deadline, began.elapsed(), Duration::from_secs(2));
+        crate::shut::warm_for_door(&door, &url, &sources, warm_budget).await;
+    }
     let dispatcher = match crate::compose::build_searching(
         config,
         local.url.as_deref(),
@@ -436,6 +459,9 @@ async fn run(
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };
+    if let Some(deadline) = deadline {
+        door.ends_at(began + deadline);
+    }
     let shut = Arc::new(Shut {
         door,
         server: url.clone(),
