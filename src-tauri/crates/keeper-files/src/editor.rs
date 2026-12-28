@@ -31,10 +31,13 @@ const NOTES_DIR: &str = "written";
 /// The most saves kept of one file between two passes; the oldest goes.
 const MOST_SAVES: usize = 256;
 
-/// Why such a file is not replaced where nobody can take the mark away, as the card says it too.
+/// Why such a file is not replaced where nobody can take the mark away.
 pub(crate) const NOBODY: &str = "This note was written in keeper, and it cannot be replaced from \
-     here. The new text is safe on this device. Copy it into a new note, or replace this one from \
-     keeper on a computer.";
+     here. Replace it from keeper on a computer.";
+/// The same on the drive's card, of new text that stays here for it.
+pub(crate) const NOBODY_AND_KEPT: &str = "This note was written in keeper, and it cannot be \
+     replaced from here. The new text is safe on this device. Copy it into a new note, or replace \
+     this one from keeper on a computer.";
 
 /// How a file stands for bytes the editor did not write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

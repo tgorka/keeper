@@ -38,7 +38,7 @@ use serde_json::json;
 use crate::command::{
     is_for_good, refusal, unreachable, word_of, Delivered, ReceiptRow, UNANSWERED,
 };
-use crate::editor::{Unmarked, NOBODY};
+use crate::editor::{Unmarked, NOBODY, NOBODY_AND_KEPT};
 use crate::queue::{Again, Pending, PendingBody, PendingOp};
 use crate::writeback::{
     in_temp, ChangeSent, WriteBackProblem, AWAITS_THE_MARK_SENTENCE, FAILED_SENTENCE,
@@ -2703,7 +2703,7 @@ impl Files {
                 ),
                 None if !refused => (WriteBackProblem::WaitingForNetwork, WAITING_SENTENCE),
                 None if pending.refused.as_deref() == Some(NOBODY) => {
-                    (WriteBackProblem::Failed, NOBODY)
+                    (WriteBackProblem::Failed, NOBODY_AND_KEPT)
                 }
                 _ => (WriteBackProblem::Failed, FAILED_SENTENCE),
             };

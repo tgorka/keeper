@@ -4000,8 +4000,10 @@ impl Files {
             }
             // It cannot take the file's place at all, and the person can do something about it.
             Err(FilesError::Marked(why)) => {
+                let is_nobodys = why == crate::editor::NOBODY;
+                let kept = || crate::editor::NOBODY_AND_KEPT.to_owned();
                 report.problems.push(WriteBackProblemVm {
-                    sentence: why,
+                    sentence: if is_nobodys { kept() } else { why },
                     ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
                 });
                 return Ok(Went::Not);

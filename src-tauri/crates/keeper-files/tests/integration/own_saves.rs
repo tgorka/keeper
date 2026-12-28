@@ -462,6 +462,7 @@ fn a_phone_hears_whether_a_file_is_marked() {
         assert!(said.len() > 1, "{said:?}");
         for (_, sentence) in said {
             assert!(sentence.contains("written in keeper"), "{sentence}");
+            assert!(sentence.contains("safe on this device"), "{sentence}");
         }
     }
 }
