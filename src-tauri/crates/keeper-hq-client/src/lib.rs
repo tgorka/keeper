@@ -21,8 +21,9 @@
 //! still reach, so the egress list never drops a host keeper is talking to.
 //! A replica links only once this run's discovery says its database is open;
 //! a refused replica is retried on a growing backoff that outlives the
-//! replica; a device the server removed stays removed across restarts until
-//! it is paired again, and stays readable until the person removes it.
+//! replica. A device the server does not know stops at once, across restarts
+//! too, and stays readable; the server is asked again, ever less often, and
+//! one good answer lets the device go on.
 //! While a replica is linked, discovery is asked again every
 //! [`REDISCOVERY`], so a domain the person joins opens without a restart, and
 //! a held domain a successful answer no longer lists was left: its replica
@@ -112,6 +113,7 @@ use crate::routes::{RouteError, Routes};
 use crate::vm::{
     database_vm, not_connected_sentence, phase_sentence, HqDeviceVm, HqHolderVm, HqPairCodeVm,
     HqPhase, HqSharing, HqSignInState, HqSignInVm, HqStatusVm, HqThisDeviceVm,
+    GOES_WITH_THE_COPIES,
 };
 use keeper_accounts::{Answer, DomainsState, DomainsVm, Fate, Unsent};
 use keeper_core::error::CoreError;
@@ -125,7 +127,8 @@ use keeper_ports::{
 /// The keychain item of a server's pairing: this prefix and the base URL.
 const KEYCHAIN_PREFIX: &str = "agents-server/";
 
-/// The longest wait before a refused database is tried again.
+/// The longest wait before a refused database is tried again, and before a
+/// server that did not know this device is asked again.
 const MAX_REFUSAL_BACKOFF: Duration = Duration::from_secs(600);
 
 /// How often a device with a linked replica asks `GET /databases` again, so
@@ -135,7 +138,9 @@ const MAX_REFUSAL_BACKOFF: Duration = Duration::from_secs(600);
 /// link and pull it. One request per interval per linked device.
 const REDISCOVERY: Duration = Duration::from_secs(30);
 
-/// The wait before a database refused `streak` times in a row is linked again.
+/// The wait before a database refused `streak` times in a row is linked again,
+/// and before a server that said as often in a row that it does not know this
+/// device is asked again.
 fn refusal_backoff(streak: u32) -> Duration {
     let exponent = streak.saturating_sub(1).min(10);
     Duration::from_secs(1u64 << exponent).min(MAX_REFUSAL_BACKOFF)
@@ -480,6 +485,11 @@ struct Inner {
     /// replace it with an earlier one.
     discovery_wait: Option<(Instant, tokio::task::AbortHandle)>,
     refusals: HashMap<String, Refusal>,
+    /// How many answers in a row opened nothing: the server did not know this
+    /// device, or refused it for another reason.
+    refused: u32,
+    /// The attestation of this configuration's credential, while it goes on.
+    attesting: Option<tokio::task::AbortHandle>,
     /// The object store origin the server last announced for each database,
     /// shared with its replica's [`Link`] and kept across re-opens (115.3).
     stores: HashMap<String, StoreSlot>,
@@ -1067,7 +1077,12 @@ impl Hq {
     /// `None` with no server paired, the domain not held, not linked, or no
     /// data directory.
     pub fn domain_link(&self, database: &str) -> Option<DomainLink> {
-        self.link_of(&lock(&self.inner), database, false)
+        let inner = lock(&self.inner);
+        // Also while its replicas are still being unlinked.
+        if inner.authorization.removed {
+            return None;
+        }
+        self.link_of(&inner, database, false)
     }
 
     /// [`Hq::domain_link`], and the same for a domain this device holds while its
@@ -1593,6 +1608,8 @@ impl Hq {
             }
             inner.answered = false;
             inner.offline = false;
+            inner.refused = 0;
+            inner.attesting = None;
             inner.sign_in = signin::SignInMemo::default();
             inner.host = host;
             (retired, inner.generation)
@@ -1675,9 +1692,10 @@ impl Hq {
                 let task = self.watch_replica(name, &replica, generation);
                 inner.tasks.push(task);
             }
-            // A removed device asks nothing until it is paired again, and
-            // with no address nothing is asked at all.
-            if server.is_some() && pairing.is_some() && !authorization.removed {
+            // With no address nothing is asked at all. A device the server did
+            // not know the last time asks as any other: what it held stays
+            // unlinked until an answer says it is known again.
+            if server.is_some() && pairing.is_some() {
                 self.schedule_discovery(&mut inner, Duration::ZERO);
             }
             // A credential that came from a sign-in stays attested.
@@ -1865,6 +1883,7 @@ impl Hq {
                         let Some(hq) = me.upgrade() else { return };
                         if let Err(error) = hq.apply_discovery(generation, other).await {
                             tracing::warn!(%error, "agents server discovery could not be applied");
+                            hq.ask_once_more(generation);
                         }
                         return;
                     }
@@ -1873,6 +1892,18 @@ impl Hq {
         });
         inner.discovery_wait = Some((Instant::now() + delay, task.abort_handle()));
         inner.tasks.push(task);
+    }
+
+    /// The last answer was not applied to its end: the disk is full, a replica
+    /// does not open, the store is locked. It is asked for once more, unless
+    /// that is on its way already.
+    fn ask_once_more(&self, generation: u64) {
+        let mut inner = lock(&self.inner);
+        if inner.generation != generation || inner.discovering {
+            return;
+        }
+        let wait = self.rediscovery();
+        self.schedule_discovery(&mut inner, wait);
     }
 
     /// A discovery attempt of configuration `generation` got no answer.
@@ -1902,6 +1933,7 @@ impl Hq {
     ) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
         let data_dir = self.data_dir()?;
+        let mut sign_in_again = false;
         let decided = {
             // Serialize the discovery departure decision with `self.publishing`
             // (preserving the existing `publishing -> inner` lock order) so an
@@ -2175,26 +2207,45 @@ impl Hq {
                     }
                     inner.answered = true;
                     inner.offline = false;
+                    inner.refused = 0;
                     Some(Authorization::listed(found.databases, &found.entries))
                 }
+                // One such answer is not the last word: a proxy, a server that is
+                // still starting or another one at this address says the same of a
+                // device it never removed. Nothing here tells them apart, so the
+                // device stops at once and is asked about again, ever less often.
+                // Only a good answer takes the mark back.
                 Err(RouteError::Unauthorized) => {
-                    tracing::warn!("the agents server no longer knows this device; every replica stops syncing");
-                    Some(Authorization {
-                        removed: true,
-                        open: inner.authorization.open.clone(),
-                        replaced: Vec::new(),
-                        delegated: BTreeMap::new(),
-                    })
+                    inner.refused = inner.refused.saturating_add(1);
+                    let wait = refusal_backoff(inner.refused);
+                    let retry_in_ms = wait.as_millis() as u64;
+                    // One still linked: the last such answer was not applied to
+                    // its end.
+                    if inner.authorization.removed && !inner.dbs.iter().any(|db| db.linked) {
+                        tracing::info!(retry_in_ms, "the agents server still does not know this device; asking again later");
+                        self.schedule_discovery(&mut inner, wait);
+                        // What answered the last sign-in may have been another
+                        // server, and this one the device's own.
+                        sign_in_again = inner.sign_in.forget_another();
+                        None
+                    } else {
+                        tracing::warn!(retry_in_ms, "the agents server does not know this device; every replica stops syncing until it does");
+                        Some(Authorization {
+                            removed: true,
+                            open: inner.authorization.open.clone(),
+                            replaced: Vec::new(),
+                            delegated: BTreeMap::new(),
+                        })
+                    }
                 }
                 Err(error) => {
                     // No answer about this device: nothing is left on it
-                    // (114.5-AC10); a linked device asks again later.
+                    // (114.5-AC10), and it asks again later.
                     tracing::warn!(%error, "agents server discovery refused");
                     inner.offline = true;
-                    if inner.dbs.iter().any(|db| db.linked) {
-                        let wait = self.rediscovery();
-                        self.schedule_discovery(&mut inner, wait);
-                    }
+                    inner.refused = inner.refused.saturating_add(1);
+                    let wait = self.rediscovery().max(refusal_backoff(inner.refused));
+                    self.schedule_discovery(&mut inner, wait);
                     None
                 }
             }
@@ -2231,6 +2282,9 @@ impl Hq {
         )) = decided
         else {
             self.publish();
+            if sign_in_again {
+                self.consider_sign_in();
+            }
             return Ok(());
         };
         #[cfg(test)]
@@ -2662,7 +2716,7 @@ impl Hq {
         // `authorization.json` when `less` cannot be written; `waiting-stale.json`
         // is independent and unaffected.
         let kept = keep(&authorization, &data_dir, &server, less).await;
-        {
+        let known_again = {
             let mut inner = lock(&self.inner);
             if inner.generation != generation {
                 return Ok(());
@@ -2699,7 +2753,12 @@ impl Hq {
                 let task = self.keep_later(generation, data_dir.clone(), server.clone(), less);
                 inner.tasks.push(task);
             }
-        }
+            let known_again = removed_changed && !authorization.removed;
+            if known_again {
+                self.known_again(&mut inner);
+            }
+            known_again
+        };
 
         let now = Instant::now();
         let answer = if authorization.removed {
@@ -2753,7 +2812,13 @@ impl Hq {
                 let link = open && ready;
                 let keep = current.is_some_and(|at| {
                     let db = &inner.dbs[at];
-                    db.linked == link && !(link && db.replica.state().link == LinkState::Refused)
+                    // One that was closed for a successor that never opened
+                    // brings nothing either.
+                    let ended = matches!(
+                        db.replica.state().link,
+                        LinkState::Refused | LinkState::Closed
+                    );
+                    db.linked == link && !(link && ended)
                 }) || current.is_some_and(|at| {
                     // A refused replica waits for its backoff rather than reopening.
                     let db = &inner.dbs[at];
@@ -3029,7 +3094,10 @@ impl Hq {
         let domains_saved = if !left.is_empty() || crashed_domains_changed || any_retained {
             match self.persist_domains(&data_dir, &server, Some(generation)) {
                 Ok(true) => true,
-                Ok(false) => return Ok(()),
+                Ok(false) => {
+                    self.ask_once_more(generation);
+                    return Ok(());
+                }
                 Err(error) => {
                     tracing::warn!(%error, "departed domains could not persist domains.json; keeping waiting-stale markers for retained replicas");
                     false
@@ -3171,7 +3239,11 @@ impl Hq {
             } else {
                 inner.linked_contact.take()
             };
-            let rediscover = (any_linked && !authorization.removed).then(|| self.rediscovery());
+            let rediscover = if authorization.removed {
+                Some(refusal_backoff(inner.refused))
+            } else {
+                any_linked.then(|| self.rediscovery())
+            };
             let wait = match (next_retry, rediscover) {
                 (Some(retry), Some(again)) => Some(retry.min(again)),
                 (retry, again) => retry.or(again),
@@ -3183,14 +3255,36 @@ impl Hq {
         };
         drop(stale_contact);
         self.publish();
-        if authorization.removed {
+        if authorization.removed || known_again {
             // A lapsed or suspended sign-in is refused like a removed device:
-            // signed in, the device signs in again, keeping its client id.
+            // signed in, the device signs in again, keeping its client id. One
+            // that is known again goes on as after a start.
             self.consider_sign_in();
-        } else {
+        }
+        if !authorization.removed {
             self.tell_push_target();
         }
         Ok(())
+    }
+
+    /// The server knows this device again: what ended while it did not begins
+    /// as at a start. The credential is attested from now on, and a sign-in
+    /// that could not keep the device then is no longer what is said of it.
+    fn known_again(&self, inner: &mut Inner) {
+        tracing::info!("the agents server knows this device again");
+        inner.sign_in.settle_anew();
+        // One that waits after a refusal would wait for hours. `lifecycle` is
+        // held here, so none is being kept while it is let go.
+        if let Some(waiting) = inner.attesting.take() {
+            waiting.abort();
+        }
+        let Some(pairing) = &inner.pairing else {
+            return;
+        };
+        if let Some(bound) = pairing.bound {
+            let unverified = pairing.subject_hash.is_none();
+            self.schedule_attest(inner, bound, unverified);
+        }
     }
 
     /// Write what the server said in configuration `generation` until it is
@@ -3664,6 +3758,27 @@ impl Hq {
         self.redeem(server, read.code).await
     }
 
+    /// The domains this device holds copies of under another client id than the
+    /// one a code was just redeemed for, as a list to show. A copy belongs to
+    /// its client id and opens for no other: paired so, none would open again,
+    /// nor what waits in them, and the credential that opens them would be gone.
+    fn held_as_another(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        redeemed: &routes::Redeemed,
+    ) -> Result<Option<String>, HqError> {
+        let Some(before) = Self::read_pairing_with(self.platform.as_ref(), server)? else {
+            return Ok(None);
+        };
+        let now = &redeemed.discovery;
+        if before.actor_id != now.actor_id || before.client_id == now.client_id {
+            return Ok(None);
+        }
+        let held = databases::held(data_dir, server, &before.actor_id);
+        Ok((!held.is_empty()).then(|| held.join(", ")))
+    }
+
     async fn redeem(&self, server: ServerUrl, code: PairingCode) -> Result<HqStatusVm, HqError> {
         let generation = lock(&self.inner).generation;
         // A new credential is created under the system's name, never the one
@@ -3684,7 +3799,7 @@ impl Hq {
                     other => HqError::Sentence(route_sentence(&server, &other)),
                 })?
         };
-        let _lifecycle = self.lifecycle.lock().await;
+        let lifecycle = self.lifecycle.lock().await;
         if lock(&self.inner).generation != generation {
             return Err(HqError::Sentence(
                 "The agents server changed while this device was pairing, so nothing was \
@@ -3693,6 +3808,28 @@ impl Hq {
             ));
         }
         let data_dir = self.data_dir()?;
+        if let Some(held) = self.held_as_another(&data_dir, &server, &redeemed)? {
+            let is_set = lock(&self.inner).server.as_ref() == Some(&server);
+            // Nothing is stored from here on, and the server may take its time.
+            drop(lifecycle);
+            let _contact = self.contacts.hold(&server);
+            let made = &redeemed.discovery.client_id;
+            if let Err(error) = self.routes.revoke(&server, &redeemed.token, made).await {
+                tracing::warn!(%error, "a device paired in vain could not be revoked");
+            }
+            let host = server.host();
+            if !is_set {
+                return Err(HqError::Sentence(format!(
+                    "Not paired: this device is already paired with {host}, and holds copies from \
+                     it ({held}). Set its address in Settings instead, and they open again."
+                )));
+            }
+            return Err(HqError::Sentence(format!(
+                "Not paired. This device holds copies from {host} ({held}), and they open only \
+                 for the device they were made for. To pair it as a new one, remove this server's \
+                 copies first. {GOES_WITH_THE_COPIES}"
+            )));
+        }
         let record = Pairing {
             token: redeemed.token,
             actor_id: redeemed.discovery.actor_id,
@@ -3960,7 +4097,11 @@ impl Hq {
                 inner.server.as_ref().map(|server| server.host().to_owned()),
                 matches!(
                     inner.sign_in.outcome,
-                    Some(signin::Outcome::NotOffered | signin::Outcome::Refused(_))
+                    Some(
+                        signin::Outcome::NotOffered
+                            | signin::Outcome::Refused(_)
+                            | signin::Outcome::Mistrusted(_)
+                    )
                 ),
             )
         };

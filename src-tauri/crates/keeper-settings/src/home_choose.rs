@@ -81,7 +81,7 @@ pub fn choose(
     };
     if target.removed {
         return Ok(refused(
-            "This device was removed from the server and no longer syncs.",
+            "The server does not recognise this device, so nothing syncs.",
         ));
     }
     if !is_here(target.source.replica.as_ref()) {

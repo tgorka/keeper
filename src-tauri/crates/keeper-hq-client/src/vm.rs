@@ -21,7 +21,8 @@ pub enum HqPhase {
     NotPaired,
     /// Paired; the databases carry their own state.
     Paired,
-    /// The server no longer knows this device: it was removed.
+    /// The server does not know this device: it was removed, or something else
+    /// answers there now. It is asked again.
     Removed,
 }
 
@@ -35,7 +36,7 @@ pub enum HqDatabaseState {
     Offline,
     /// The device's token no longer opens it; the replica stays readable.
     NotOpen,
-    /// The device was removed; the replica stays readable.
+    /// The server does not know this device; the replica stays readable.
     Removed,
     /// No server address is set: the replica stays readable and written to,
     /// and what is written waits in its outbox.
@@ -279,7 +280,9 @@ pub fn database_vm(
     let (state, line) = if removed {
         (
             HqDatabaseState::Removed,
-            "This device was removed; what it holds stays readable here.".to_owned(),
+            "The server does not recognise this device; keeper keeps asking. What it holds stays \
+             here."
+                .to_owned(),
         )
     } else if !linkable {
         (
@@ -313,6 +316,11 @@ pub fn database_vm(
     }
 }
 
+/// What removing a server's copies costs. No number: saves of files wait in a queue of their
+/// own, which the count of a replica's outbox does not know.
+pub(crate) const GOES_WITH_THE_COPIES: &str =
+    "What was not sent yet goes with them, saves of files too.";
+
 /// The server row's line for a phase. `host` is the server's host and port.
 pub fn phase_sentence(phase: HqPhase, host: Option<&str>, waiting_here: u32) -> String {
     let host = host.unwrap_or("the server");
@@ -329,8 +337,9 @@ pub fn phase_sentence(phase: HqPhase, host: Option<&str>, waiting_here: u32) -> 
         ),
         HqPhase::Paired => format!("Paired with {host}."),
         HqPhase::Removed => format!(
-            "This device was removed from {host}. It no longer syncs, and what it holds stays \
-             readable here until you remove it."
+            "{host} does not recognise this device, so nothing syncs. keeper keeps asking by \
+             itself, and what this device holds stays here. If someone removed it there, remove \
+             this server's copies and connect it again. {GOES_WITH_THE_COPIES}"
         ),
     }
 }
@@ -398,7 +407,12 @@ mod tests {
             phase_sentence(HqPhase::NoServer, None, 2).ends_with("2 changes wait on this device.")
         );
         assert!(phase_sentence(HqPhase::Removed, Some("hq.example.org"), 0)
-            .starts_with("This device was removed from hq.example.org."));
+            .starts_with("hq.example.org does not recognise this device, so nothing syncs."));
+        assert!(
+            phase_sentence(HqPhase::Removed, Some("hq.example.org"), 0)
+                .ends_with(GOES_WITH_THE_COPIES),
+            "always, and with no number: nobody has counted what waits"
+        );
         assert!(
             phase_sentence(HqPhase::Paired, Some("hq.example.org"), 0)
                 == "Paired with hq.example.org."

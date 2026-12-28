@@ -1170,7 +1170,8 @@ async fn pair_discover_replicate_go_offline_and_revoke() {
     .await;
     println!("PASS restart: the old service is gone; the new one is paired and connected with no new code");
 
-    // A removes B: B is refused, says so, stops sending, stays readable.
+    // A removes B: B is refused, says so, stops syncing, stays readable, and only asks whether
+    // it is known again, ever less often.
     a.revoke(&b_client).await.expect("revokes");
     let removed = wait_status(
         &b,
@@ -1209,17 +1210,21 @@ async fn pair_discover_replicate_go_offline_and_revoke() {
         relay_b.sent.lock().expect("sent").len(),
     );
     tokio::time::sleep(Duration::from_secs(15)).await;
-    assert_eq!(
-        relay_b.connections.load(Ordering::SeqCst),
-        connections,
-        "a removed device opened a connection"
+    let asked = relay_b.connections.load(Ordering::SeqCst) - connections;
+    assert!(
+        asked <= 5,
+        "a removed device asked {asked} times in 15 s: after 1, 2, 4 and 8 s at the most"
     );
-    assert_eq!(
-        relay_b.sent.lock().expect("sent").len(),
-        bytes,
-        "a removed device sent bytes"
+    let sent = relay_b.sent.lock().expect("sent")[bytes..].to_vec();
+    let sent = String::from_utf8_lossy(&sent);
+    let requests: Vec<&str> = sent.lines().filter(|l| l.contains(" HTTP/1.1")).collect();
+    assert!(
+        requests
+            .iter()
+            .all(|line| *line == "GET /databases HTTP/1.1"),
+        "a removed device sent more than its one question: {requests:?}"
     );
-    println!("PASS b removed: refused, readable, listed as removed on a, and silent for 15 s");
+    println!("PASS b removed: refused, readable, listed as removed on a, and only asking in 15 s");
 
     // A person in one database never asks for another.
     if let Ok(one) = std::env::var("KEEPER_HQ_LIVE_ONE_DB_ACTOR") {
