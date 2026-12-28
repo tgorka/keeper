@@ -700,6 +700,40 @@ fn a_save_that_waited_for_the_look_is_sent_at_once() {
     assert!(!here.wb.wait(Duration::ZERO), "it waits for the network");
 }
 
+/// The disk with the drive's folder is away after a stop, and a save of it waits: its look is not
+/// over, and no pass is due for it before the next round. Also where another drive waits for the
+/// server at the same time.
+#[test]
+fn a_drive_whose_folder_is_away_after_a_stop_asks_for_no_pass() {
+    for is_other_waiting in [false, true] {
+        let what = format!("another drive waits for the server: {is_other_waiting}");
+        let mut here = Here::pinned(false);
+        let id = here.opened_once();
+        let (_, second) = here.second_drive();
+        here.passes(3);
+        here.offline(true);
+        here.save_from_the_map(&id, FROM_THE_MAP);
+        let away = here.folder.path().with_extension("away");
+        fs::rename(here.folder.path(), &away).unwrap();
+        here.stop();
+        here.offline(is_other_waiting);
+        if is_other_waiting {
+            fs::write(second.path().join("b.md"), b"in the other drive").unwrap();
+        }
+        here.passes(3);
+        for _ in 0..3 {
+            here.pass();
+            assert!(!here.wb.wait(Duration::ZERO), "{what}: nothing is due");
+            assert!(here.queue_len() > 0, "{what}: it waits");
+        }
+        fs::rename(&away, here.folder.path()).unwrap();
+        here.offline(false);
+        here.passes(4);
+        let sent = here.times_sent(FROM_THE_MAP);
+        assert_eq!((here.queue_len(), sent), (0, 1), "{what}: the disk is back");
+    }
+}
+
 /// The card of a drive whose files are looked at after a stop says so itself: a save that waits
 /// for the look is not said to wait for the network.
 #[test]

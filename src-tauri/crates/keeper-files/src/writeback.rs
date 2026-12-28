@@ -2126,7 +2126,8 @@ impl Files {
         if wb.only_looks {
             return Ok(WriteBackReport::default());
         }
-        let is_over = |drive: &String| !looked_at.contains(drive);
+        // A folder that is not there was not looked at, and what waits for it goes on waiting.
+        let is_over = |drive: &String| scans.iter().any(|scan| scan.drive == *drive);
         if looked_at_first.iter().any(is_over) && !self.queue.load()?.is_empty() {
             // What the flush left for the look goes now that it is over.
             wb.stirred = true;

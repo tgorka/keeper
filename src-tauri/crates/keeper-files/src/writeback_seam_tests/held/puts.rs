@@ -136,7 +136,7 @@ impl Here {
     }
 
     /// Another drive of the domain, with a folder here.
-    fn second_drive(&self) -> (String, TempDir) {
+    pub(super) fn second_drive(&self) -> (String, TempDir) {
         let root = self.world.server.create_drive("owner", "other");
         self.dev._replica.pull();
         self.dev.files.subscribe_drives().unwrap();
