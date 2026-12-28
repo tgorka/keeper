@@ -179,7 +179,8 @@ go into the draft when you leave it. The notice of such a draft and the line in 
 **What programs want to change waits on a stone, `Changes`.** It is there while a program or an agent on this computer proposes a
 change to your drives. A row says in one sentence what would change, who proposed it and for which drive. Press one and it opens
 whole: what it does, what is there now and what would be, and `Approve` and `Reject`. A change of the rules for agents, of the
-vocabulary or of a claim you verified says that first. Where keeper has no words for a part of it, that part stands as the
+vocabulary or of a claim you verified says that first, and so does a delete or a merge, which this window cannot take back. What is
+in a file that a program would write cannot be seen here, and the card says so. Where keeper has no words for a part of it, that part stands as the
 program sent it, and `The whole record` under it has every detail. The buttons answer once the card has stood still for half a
 second, so that a press meant for something else approves nothing. After your answer the next change stands there. The notice
 leads here; the texts a model proposed are listed too and are decided on their folder. Settings › Local socket has the same list

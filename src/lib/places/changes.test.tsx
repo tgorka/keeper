@@ -167,23 +167,34 @@ describe("the list", () => {
         door: "cli",
       }),
       change("p3", { operations: [archive("Rules of Quay", "Guidance")] }),
+      change("p5", {
+        module: "files",
+        operations: [{ ...archive("Ferry.md", "file"), kind: "delete" }],
+      }),
       change("p4", { status: "approved" }),
     );
-    expect(place()?.reading).toMatchObject({ tone: "warn", text: "3 to decide" });
+    expect(place()?.reading).toMatchObject({ tone: "warn", text: "4 to decide" });
     expect(rows()).toEqual([
       "Rename the folder “Quay” to “North quay”",
       "Archive the file “Old plan”",
       "Archive the rule for agents “Rules of Quay”",
+      "Delete the file “Ferry.md”",
     ]);
     expect(place()?.face.rows.map(({ detail }) => detail)).toEqual([
       "tgdrive · From an agent on this computer",
       "And one more change · tgdrive · From a program on this computer",
       "Changes rules for agents · tgdrive · From an agent on this computer",
+      "Cannot be undone here · tgdrive · From an agent on this computer",
     ]);
     // A tick would say that it is done: it is proposed, and nothing more.
     expect(place()?.icon).toBe("pencil");
     expect(place()?.reading.icon).toBe("pencil");
-    expect(place()?.face.rows.map(({ icon }) => icon)).toEqual(["pencil", "pencil", "warning"]);
+    expect(place()?.face.rows.map(({ icon }) => icon)).toEqual([
+      "pencil",
+      "pencil",
+      "warning",
+      "warning",
+    ]);
     // Nothing is decided from a list, a flag or an edge.
     expect(place()?.face.rows.flatMap(({ acts }) => acts ?? [])).toEqual([]);
     expect(place()?.face.acts).toEqual([]);

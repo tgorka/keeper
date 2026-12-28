@@ -57,6 +57,11 @@ export const TOUCHES_VOCABULARY =
 export const ENDS_VERIFIED =
   "A person verified this claim. After this change it is no longer verified.";
 export const VERIFIES = "This marks a claim as verified, in your name.";
+/** As keeper says it before a person's own delete (`DELETE_KEPT` in `organise.rs`): what the history keeps, no setting removes. */
+export const DELETES =
+  "This deletes from the drive, on every device that holds it. The drive's history keeps the delete, so it can be reversed; this window has no undo for it.";
+export const MERGES =
+  "This window has no undo for a merge. The drive's history keeps it, so it can be reversed.";
 export const KIND_NOT_KNOWN =
   "keeper cannot tell here whether this changes rules for agents, the vocabulary or a verified claim. Read the whole record before you decide.";
 export const KIND_OF_CHANGE_NOT_KNOWN =
@@ -626,10 +631,11 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
     members: { ...PLACE, revision: "relies", content_id: "relies", provenance: "said" },
     says: (op) => {
       const path = op.text("path");
+      // A program asks for one entry, and the server refuses a folder that holds something (`not_empty`).
       const isFolder = op.name()?.kind === "dir";
       return [
         {
-          says: ["Delete ", ...thing(op.name()), ...(isFolder ? [", with everything in it"] : [])],
+          says: ["Delete ", ...thing(op.name()), ...(isFolder ? [", if it is empty"] : [])],
           ...(path === undefined ? {} : { now: side(path), next: { is: "nothing" } as const }),
         },
         ...rareLines(op, named(op.name())),
@@ -699,6 +705,13 @@ const kindMade = (op: WireOperationVm): unknown => {
   const kind = op.kind === "create_node" ? op.values.find(({ field }) => field === "kind") : null;
   return kind ? read(kind.new) : null;
 };
+
+/** What nobody can take back in this window. */
+function lasts({ operations, ...proposal }: WireProposalVm): string[] {
+  const kind = isFiles(proposal) ? "delete" : "merge_nodes";
+  if (!operations.some((op) => op.kind === kind)) return [];
+  return [isFiles(proposal) ? DELETES : MERGES];
+}
 
 /** What the operations of the graph touch that is no ordinary thing. */
 function weight(operations: readonly WireOperationVm[]): string[] {
@@ -800,6 +813,7 @@ export function changeSaid(proposal: WireProposalVm): ChangeSaid {
   return {
     first: [
       ...(isFiles(proposal) ? [] : weight(proposal.operations)),
+      ...lasts(proposal),
       ...(isUnsaid ? [KIND_OF_CHANGE_NOT_KNOWN] : []),
       ...(kept === null ? [] : [kept]),
     ],

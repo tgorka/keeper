@@ -10,7 +10,9 @@ import { useStore } from "zustand";
 import type { PlaceReturn, PlaceRow, PlaceVm } from "@/components/graph-journey/places/contract";
 import {
   changeSaid,
+  DELETES,
   ENDS_VERIFIED,
+  MERGES,
   owns,
   spoken,
   TOUCHES_RULES,
@@ -63,6 +65,8 @@ const WEIGHS: readonly (readonly [string, string])[] = [
   [TOUCHES_RULES, "Changes rules for agents"],
   [TOUCHES_VOCABULARY, "Changes the vocabulary"],
   [ENDS_VERIFIED, "Ends a verification"],
+  [DELETES, "Cannot be undone here"],
+  [MERGES, "Cannot be undone here"],
 ];
 
 /** Which way it came, as the program itself said: nobody checks that. */

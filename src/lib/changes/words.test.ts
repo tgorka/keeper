@@ -10,6 +10,7 @@ import type { WireProposalVm } from "@/lib/ipc/gen/WireProposalVm";
 import OPERATIONS from "../../../catalogue/wire-operations.json";
 import {
   changeSaid,
+  DELETES,
   ENDS_VERIFIED,
   FILE_WORDS,
   GRAPH_WORDS,
@@ -17,6 +18,7 @@ import {
   KIND_NOT_KNOWN,
   KIND_OF_CHANGE_NOT_KNOWN,
   type Line,
+  MERGES,
   operationLines,
   owns,
   spoken,
@@ -269,7 +271,7 @@ describe("the sentences", () => {
   it("says of files what is lost, with everything in a folder, and which version goes", () => {
     const files = (one: WireOperationVm) => change([one], { module: "files" });
     const gone = op("delete", [name("Trips", "dir")], { path: "home/Trips", revision: "2" });
-    expect(sentences(files(gone))).toEqual(["Delete the folder “Trips”, with everything in it"]);
+    expect(sentences(files(gone))).toEqual(["Delete the folder “Trips”, if it is empty"]);
     const at = new Date(2026, 11, 28, 14, 5).getTime();
     const replace = op(
       "replace",
@@ -410,6 +412,18 @@ describe("what weighs is said first", () => {
     expect(changeSaid(change([op("add_tag", [claim], { tag: "sea" })])).first).toEqual([
       ENDS_VERIFIED,
     ]);
+  });
+
+  it("what this window cannot take back, and nothing of what it can", () => {
+    const gone = op("delete", [name("Ferry.md", "file")]);
+    const moved = op("move", [name("Ferry.md", "file"), name("Trips", "dir")], {
+      name: "Ferry.md",
+    });
+    expect(changeSaid(change([moved, gone], { module: "files" })).first).toEqual([DELETES]);
+    expect(changeSaid(change([moved], { module: "files" })).first).toEqual([]);
+    const target = { absorbed: [{ id: "id-Tides" }], edges: [] };
+    const merge = op("merge_nodes", [folder, name("Tides", "Collection")], target);
+    expect(changeSaid(change([merge])).first).toEqual([MERGES]);
   });
 
   it("an ordinary change says nothing first, and one whose kind is not known is no ordinary one", () => {
