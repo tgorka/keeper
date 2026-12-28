@@ -60,6 +60,12 @@ fn set(built: &Arc<Hq>) -> bool {
     set
 }
 
+/// Makes `built` the service of a test's process, as [`ensure`] does the window's.
+#[cfg(test)]
+pub(crate) fn serve_for_test(built: &Arc<Hq>) {
+    assert!(set(built), "one service a process");
+}
+
 /// A command's answer, byte-for-byte as the webview reads it: what this
 /// process's own `Hq` answered (embedded), or what keeperd's answered over
 /// the pair (daemon mode, story E05 S2), as the JSON it sent. Untagged, so
@@ -257,6 +263,112 @@ pub fn init_shell() {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Story S2: generation-checked live consent policy reconciling any
+/// persisted `settings_owner` registration (explicit or window-held,
+/// completed or pending) BEFORE the replica owner thread starts or sends
+/// any pull round. The unit stays where the account's own sync works
+/// ([`crate::account_ipc::settings_sync_here`]), as it did before the preview.
+/// Elsewhere it goes whenever this device is locked, not explicitly opted in,
+/// or signed in as a different OIDC principal than the consenting one or
+/// the active agents-server pairing.
+pub(crate) struct EmbeddedConsentPolicy {
+    platform: Arc<dyn keeper_core::platform::Platform>,
+    /// The service whose replicas ask; empty until it is built.
+    hq: Arc<OnceLock<std::sync::Weak<Hq>>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    arrivals: keeper_daemon::arrivals_here::Watch,
+}
+
+impl EmbeddedConsentPolicy {
+    pub(crate) fn new(
+        platform: Arc<dyn keeper_core::platform::Platform>,
+        hq: Arc<OnceLock<std::sync::Weak<Hq>>>,
+    ) -> Self {
+        Self {
+            platform,
+            hq,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            arrivals: keeper_daemon::arrivals_here::Watch::default(),
+        }
+    }
+}
+
+impl keeper_replica::UnitExclusionPolicy for EmbeddedConsentPolicy {
+    fn generation(&self) -> u64 {
+        let hq_gen = self
+            .hq
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map_or(0, |hq| hq.pairing_generation());
+        crate::account_ipc::preview_consent_generation()
+            .wrapping_add(keeper_keyed::generation())
+            .wrapping_add(crate::account_ipc::account_generation())
+            .wrapping_add(hq_gen)
+    }
+    fn may_work_now(&self) -> bool {
+        self.platform
+            .data_dir()
+            .ok()
+            .is_some_and(|dir| crate::ipc::state::may_work_now(&dir))
+    }
+    fn excluded_scope_keys(&self) -> Vec<String> {
+        let allowed = self.platform.data_dir().ok().is_some_and(|dir| {
+            if !crate::ipc::state::may_work_now(&dir) {
+                return false;
+            }
+            let service = self.hq.get().and_then(std::sync::Weak::upgrade);
+            if service
+                .as_ref()
+                .is_some_and(|hq| crate::account_ipc::settings_sync_here(hq))
+            {
+                return true;
+            }
+            // What arrives is transcribed here by the same records, whatever the
+            // person said of the preview. Before the one look at what an older keeper
+            // did nothing is excluded, whoever is signed in: it would be gone.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let kept = self.arrivals.kept(|| crate::wire::arrivals_here(&dir));
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if kept == Some(keeper_daemon::arrivals_here::Kept::NotYet) {
+                return true;
+            }
+            // Who is signed in is asked of the secret store: not where nothing turns
+            // on it.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let listed = kept.filter(keeper_daemon::arrivals_here::Kept::needs_records);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if listed.is_none()
+                && !matches!(crate::account_move::preview_opt_in_decision(&dir), Ok(Some(said)) if said == "1")
+            {
+                return false;
+            }
+            let Some(hq) = service else {
+                return false;
+            };
+            let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(
+                self.platform.as_ref(),
+                &dir,
+            ) else {
+                return false;
+            };
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if listed.is_some_and(|kept| {
+                let subject = crate::account_ipc::arrivals_subject(&principal, Some(&hq));
+                kept.may_hold_records(subject.as_deref())
+            }) {
+                return true;
+            }
+            crate::account_ipc::embedded_effective_opt_in(&dir, &principal, Some(&hq))
+                .unwrap_or(false)
+        });
+        if allowed {
+            Vec::new()
+        } else {
+            vec!["settings_owner".to_owned()]
+        }
+    }
+}
+
 /// The service, built and started now if it is not yet: setup's, or — on
 /// the iPhone, when an action on a notification launched keeper in the
 /// background and no setup runs — the only thing that launch opens. Either
@@ -282,95 +394,12 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     let host_platform = Arc::clone(&platform);
     let models_platform = Arc::clone(&platform);
     let opt_in_platform = Arc::clone(&platform);
-    let policy_hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>> =
-        Arc::new(std::sync::OnceLock::new());
+    let policy_hq: Arc<OnceLock<std::sync::Weak<Hq>>> = Arc::new(OnceLock::new());
     let policy_hq_for_policy = Arc::clone(&policy_hq);
-    // Story S2: generation-checked live consent policy reconciling any
-    // persisted `settings_owner` registration (explicit or window-held,
-    // completed or pending) BEFORE the replica owner thread starts or sends
-    // any pull round whenever this device is locked, not explicitly opted in,
-    // or signed in as a different OIDC principal than the consenting one or
-    // the active agents-server pairing.
-    struct EmbeddedConsentPolicy {
-        platform: Arc<dyn keeper_core::platform::Platform>,
-        hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>>,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        arrivals: keeper_daemon::arrivals_here::Watch,
-    }
-    impl keeper_replica::UnitExclusionPolicy for EmbeddedConsentPolicy {
-        fn generation(&self) -> u64 {
-            let hq_gen = self
-                .hq
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .map_or(0, |hq| hq.pairing_generation());
-            crate::account_ipc::preview_consent_generation()
-                .wrapping_add(keeper_keyed::generation())
-                .wrapping_add(crate::account_ipc::account_generation())
-                .wrapping_add(hq_gen)
-        }
-        fn may_work_now(&self) -> bool {
-            self.platform
-                .data_dir()
-                .ok()
-                .is_some_and(|dir| crate::ipc::state::may_work_now(&dir))
-        }
-        fn excluded_scope_keys(&self) -> Vec<String> {
-            let allowed = self.platform.data_dir().ok().is_some_and(|dir| {
-                if !crate::ipc::state::may_work_now(&dir) {
-                    return false;
-                }
-                // What arrives is transcribed here by the same records, whatever the
-                // person said of the preview. Before the one look at what an older keeper
-                // did nothing is excluded, whoever is signed in: it would be gone.
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                let kept = self.arrivals.kept(|| crate::wire::arrivals_here(&dir));
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if kept == Some(keeper_daemon::arrivals_here::Kept::NotYet) {
-                    return true;
-                }
-                // Who is signed in is asked of the secret store: not where nothing turns
-                // on it.
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                let listed = kept.filter(keeper_daemon::arrivals_here::Kept::needs_records);
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if listed.is_none()
-                    && !matches!(crate::account_move::preview_opt_in_decision(&dir), Ok(Some(said)) if said == "1")
-                {
-                    return false;
-                }
-                let Some(hq) = self.hq.get().and_then(std::sync::Weak::upgrade) else {
-                    return false;
-                };
-                let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(
-                    self.platform.as_ref(),
-                    &dir,
-                ) else {
-                    return false;
-                };
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if listed.is_some_and(|kept| {
-                    let subject = crate::account_ipc::arrivals_subject(&principal, Some(&hq));
-                    kept.may_hold_records(subject.as_deref())
-                }) {
-                    return true;
-                }
-                crate::account_ipc::embedded_effective_opt_in(&dir, &principal, Some(&hq))
-                    .unwrap_or(false)
-            });
-            if allowed {
-                Vec::new()
-            } else {
-                vec!["settings_owner".to_owned()]
-            }
-        }
-    }
-    let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy {
-        platform: opt_in_platform,
-        hq: policy_hq_for_policy,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        arrivals: keeper_daemon::arrivals_here::Watch::default(),
-    }));
+    let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy::new(
+        opt_in_platform,
+        policy_hq_for_policy,
+    )));
     let gate_platform = Arc::clone(&platform);
     let hq = Hq::new(
         platform,
@@ -895,11 +924,11 @@ pub async fn hq_server_forget(
         return Ok(Relayed::Pair(status));
     }
     // Embedded / mobile: stop the opt-in follower under `RUNTIME.gate` +
-    // `EMBEDDED_OPT_IN_GATE`, clear authoritative preview state (`"unset"`
-    // tombstone in `wire/state.db` + delete `keeper.db` mirror keys) and
-    // release `settings_owner` BEFORE forgetting the server. Propagate any
-    // failure so `hq_server_forget` never reports success while consent or
-    // binding survives.
+    // `EMBEDDED_OPT_IN_GATE` and clear authoritative preview state (`"unset"`
+    // tombstone in `wire/state.db` + delete `keeper.db` mirror keys)
+    // BEFORE forgetting the server. Propagate any failure so
+    // `hq_server_forget` never reports success while consent or binding
+    // survives. The replicas go with the server, and what they hold.
     let data_dir = state
         .platform
         .data_dir()
@@ -932,7 +961,7 @@ async fn hq_pair_redeem_with(
     // Invalidate any prior accountless/per-account Story S2 preview consent
     // and bump `account_gen` across manual QR re-pairing so replacing the
     // server or actor never inherits prior consent (Round 9, P0 #1).
-    let paired = crate::account_ipc::with_embedded_server_forget(&data_dir, async move {
+    let paired = crate::account_ipc::with_embedded_pairing(&data_dir, async move {
         service.pair_redeem(&code).await.map_err(error)
     })
     .await;
@@ -964,7 +993,7 @@ async fn hq_pair_offer_accept_with(
     }
     let data_dir = data_dir?;
     let service = hq()?;
-    let paired = crate::account_ipc::with_embedded_server_forget(&data_dir, async move {
+    let paired = crate::account_ipc::with_embedded_pairing(&data_dir, async move {
         service.accept_offer().await.map_err(error)
     })
     .await;

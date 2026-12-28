@@ -748,8 +748,8 @@ to finish with the screen locked; the second through fourth by Story 119.5 for
 - Notes live in that drive folder too: list, search, read and edit them here, and saves sync while keeper is in front.
 - The sessions board is here too: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac, with tasks, the self-hosted bridge runner, screen recording and the global summon hotkey.
 - Updates arrive by reinstalling keeper from your Mac — Check for updates in About says when a new version is out — and its signature renews every 7 days.
-- Listening for the wake phrase starts in keeper, and then keeps working with another app in front and with the screen locked; the answer is spoken there too, and saying "stop" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.
-- Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.
+- Listening for the wake phrase starts in keeper, and then keeps working for 15 minutes with another app in front or the screen locked; the answer is spoken there too, and saying "stop" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.
+- Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked, for 15 minutes; then it stops until you open keeper again. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.
 
 > This list is mirrored from `keeper_core::disclosure::IPHONE_LINES`, which is the
 > single source of truth — Rust sends it to the in-app "On this iPhone" disclosure
@@ -759,7 +759,7 @@ to finish with the screen locked; the second through fourth by Story 119.5 for
 
 On the first item, the canonical in-app wording spells out the sync consequence and its
 two exceptions (`NO_BACKGROUND_SYNC_SENTENCE`,
-`src/components/settings/no-background-sync-disclosure.tsx`): "On iPhone, keeper syncs and notifies about messages only while open. Close it and messages wait on your homeserver until you return — nothing is lost. Two things still reach you while it is closed. With a build signed by your own paid Apple team and a push gateway you run, set in Settings › Notifications, your agents' approval requests and your own agent's answers arrive as notifications, read on this phone. Nothing else shows, and only ids pass through your gateway and Apple, never words. And a voice session you left listening keeps listening with keeper behind other apps or the screen locked, and posts what it heard and answered as a local banner from this phone." The app-icon badge
+`src/components/settings/no-background-sync-disclosure.tsx`): "On iPhone, keeper syncs and notifies about messages only while open. Close it and messages wait on your homeserver until you return — nothing is lost. Two things still reach you while it is closed. With a build signed by your own paid Apple team and a push gateway you run, set in Settings › Notifications, your agents' approval requests and your own agent's answers arrive as notifications, read on this phone. Nothing else shows, and only ids pass through your gateway and Apple, never words. And a voice session you left listening keeps listening for 15 minutes with keeper behind other apps or the screen locked, and posts what it heard and answered as a local banner from this phone." The app-icon badge
 follows the same honesty: "The app-icon badge is not a live count while keeper is closed; it
 reflects what keeper knew when it was last open."
 
@@ -778,8 +778,8 @@ Default pins (`DeviceUse::default()`) keep the notes vault and sessions board on
 phone; every other entry is fetched on open up to `keeper_files::PHONE_FETCH_BUDGET_BYTES`
 (2 GiB) of fetched, not-pinned bytes, past which keeper refuses the next download with
 `LocalRefusal::OverBudget` and deletes nothing (R1, D-42). "Only while keeper is in
-front" is `phone_files_all` on launch and `RunEvent::Resumed` plus `files_phone_round` on
-pull-to-refresh — there is no background transfer. When the phone and another device both
+front" is `phone_files_all` on launch and on the way back to the screen
+(`lifecycle::came_back`) plus `files_phone_round` on pull-to-refresh — there is no background transfer. When the phone and another device both
 change a file, 119.3's conflict copy is kept beside it instead of merging.
 
 **Picked files.** iOS hands keeper a *copy* of each file a person picks, and takes none back: a
@@ -839,8 +839,14 @@ listening is switched on while keeper is in front; what iOS supports is a sessio
 keeps running afterwards — with Maps in front, or the screen locked — under
 `UIBackgroundModes: audio`, which the generated project declares. keeper cannot arm
 itself: after a force-quit or a restart, listening is off until you open keeper and
-switch it on again. The orange microphone indicator is the system's and stays lit for
-the whole of an armed session. Recognition is on-device only — a locale whose model is
+switch it on again. An armed phrase also ends by itself 15 minutes after keeper left the
+screen, so that a locked phone does not answer for as long as its battery lasts: the
+microphone is let go, or as soon as an answer that is on its way was read to its end, and
+no question is sent any more. Opening keeper arms it again; the switch is not touched. The
+rule is `keeper_recordings::voice::away`. The system is asked every five seconds where
+keeper is (`crates/keeper/src/voice_away.rs`), the time runs from the first look that found
+it away, and of the wall clock and the one that goes on in sleep the longer counts. The orange
+microphone indicator is the system's and stays lit for the whole of an armed session. Recognition is on-device only — a locale whose model is
 not on the phone gets a sentence naming the language to download, never a server round
 trip — because `egress.md` names every destination keeper contacts and Apple's speech
 servers are not on it. The full reasoning, including why this is possible on the phone
@@ -869,7 +875,7 @@ accepted phone call suspends the app, and reactivating a *record* session from t
 background afterwards is reported to fail until the app is foregrounded (Apple Developer
 Forums thread 813278, read 2026-09-05, forum excerpt) — the same rule as "cannot start
 recording from the background" — so keeper says listening stopped and re-arms on the
-next open (D-13's re-arm on `RunEvent::Resumed`) rather than pretending. Process
+next open (D-13's re-arm on `lifecycle::came_back`) rather than pretending. Process
 suspension is silent: the session is deactivated and keeper learns of it on its next
 launch, which is why a force-quit leaves listening off until you open keeper. Whether
 the on-device recogniser — not just the microphone — keeps delivering for tens of
@@ -962,7 +968,7 @@ Apple ends every Live Activity at eight hours, so Rust ends and re-requests it a
 **7 h 45 m** (`keeper_core::voice::island::RENEW_AFTER`, `island.rs:43`) while still
 armed; a request the system refuses because keeper is in the background (start is
 foreground-only, Apple's rule) is recorded once in the phone's record as `island:refused`
-and tried again on `RunEvent::Resumed`, never looped. When listening fails the card ends
+and tried again when keeper is active again, never looped. When listening fails the card ends
 with "Stopped — <reason>" and stays 30 s (`FAILURE_LINGER`, `island.rs:38`) so the reason
 can be read from the Lock Screen. Every update is local:
 `Activity.request(…, pushType: nil)`, no APNs, no push entitlement, no token; the
@@ -1173,7 +1179,7 @@ end it), and **Listening stopped** with the reason; bodies are clipped on a word
 characters (`BODY_LIMIT`, `:31`). Armed, listening and off post nothing (`should_post`,
 `:68-70`). Three things clear it (`clear`, `:196-205`): the turn ending or moving to a
 word that posts nothing, keeper coming to front (`resumed`, `:140-142`, from
-`RunEvent::Resumed`), and nothing else — a `Listening stopped` banner is left on the lock
+`lifecycle::came_back`), and nothing else — a `Listening stopped` banner is left on the lock
 screen until keeper is opened, because a reason nobody read is unactionable. Every post
 is a ring row `notified <word>` and every clear `notified cleared` (`:207-210`). It is
 `objc2-user-notifications` directly rather than the notification plugin, because the
