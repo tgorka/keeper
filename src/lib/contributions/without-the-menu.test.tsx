@@ -307,18 +307,19 @@ describe("each act of the menu's foot, from Options", () => {
     expect(everyone()).toBeChecked();
     expect(incognitoSetGlobal).toHaveBeenLastCalledWith(true);
     const line = document.querySelector(".journey-topline > .needs-line") as HTMLElement;
-    expect(within(line).getByRole("status")).toHaveTextContent("Incognito");
+    const told = line.querySelector("[aria-live]");
+    expect(told).toHaveTextContent("Incognito");
 
     // It is off only once that was kept: until then, and where it was not, it is said.
     await settle(0);
     kept.refuses = true;
     fireEvent.click(everyone());
-    expect(within(line).getByRole("status")).toHaveTextContent("Incognito");
+    expect(told).toHaveTextContent("Incognito");
     await waitFor(() => expect(everyone()).toBeChecked());
-    expect(within(line).getByRole("status")).toHaveTextContent("Incognito");
+    expect(told).toHaveTextContent("Incognito");
     kept.refuses = false;
     fireEvent.click(everyone());
-    await waitFor(() => expect(within(line).getByRole("status")).toHaveTextContent(""));
+    await waitFor(() => expect(told).toHaveTextContent(/^$/));
     expect(kept.incognito).toBe(false);
   });
 

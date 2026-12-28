@@ -72,6 +72,8 @@ const open = async (now = quiet) => {
 };
 const line = () => document.querySelector(".journey-topline > .needs-line") as HTMLElement;
 const said = () => within(line()).getByRole("status").textContent;
+/** What tells of incognito, and of nothing else. */
+const toldOfIncognito = () => line().querySelector("[aria-live]")?.textContent;
 const stop = () => within(line()).getByRole("button", { name: "Stop the recording and save it" });
 const go = () => within(line()).queryByRole("button", { name: /^(Recording|Sync|Incognito)/ });
 
@@ -83,7 +85,8 @@ describe("the line", () => {
     const bar = [...(line().parentElement as HTMLElement).children];
 
     act(() => incognitoStore.getState().applyGlobal(true));
-    expect(said()).toBe("Incognito");
+    expect(toldOfIncognito()).toBe("Incognito");
+    expect(go()).toHaveAccessibleName("Incognito");
     publish(
       record({ tone: "live", text: "Recording, 1 minute", clock: { baseMs: 0, sinceMs: 1 } }),
     );
@@ -92,9 +95,10 @@ describe("the line", () => {
     expect(go()).toHaveAccessibleName("Recording");
     expect(line().querySelector(".needs-clock")).toHaveAttribute("aria-hidden", "true");
     publish(quiet);
-    expect(said()).toBe("Incognito");
-    act(() => incognitoStore.getState().applyGlobal(false));
     expect(said()).toBe("");
+    expect(toldOfIncognito()).toBe("Incognito");
+    act(() => incognitoStore.getState().applyGlobal(false));
+    expect(toldOfIncognito()).toBe("");
     // Nothing beside it came, went or changed its place.
     expect([...(line().parentElement as HTMLElement).children]).toEqual(bar);
   });
@@ -177,7 +181,7 @@ describe("the line", () => {
   it("knows incognito from the start, though nobody opened Settings or a chat", async () => {
     ipc.incognito = true;
     await open();
-    expect(said()).toBe("Incognito");
+    expect(toldOfIncognito()).toBe("Incognito");
   });
 
   it("has what it speaks of asked for wherever the person is, and nothing else", async () => {
@@ -295,9 +299,8 @@ describe("incognito", () => {
     await open();
     await waitFor(() => expect(said()).toBe("Sync: not checked"));
     expect(beside()).toBeNull();
-    const told = line().querySelector("[aria-live]");
     act(() => incognitoStore.getState().applyGlobal(true));
-    expect(told).toHaveTextContent("Incognito");
+    expect(toldOfIncognito()).toBe("Incognito");
     expect(said()).toBe("Sync: not checked");
     publish(runs);
     expect(beside()).toHaveTextContent("Incognito");
@@ -306,6 +309,26 @@ describe("incognito", () => {
 
     act(() => incognitoStore.getState().applyGlobal(false));
     expect(beside()).toBeNull();
+  });
+
+  it("is told once, whether it has the line or stands beside another", async () => {
+    await open();
+    const heard: string[] = [];
+    const follow = new MutationObserver((changes) => {
+      for (const { target } of changes) heard.push(target.textContent ?? "");
+    });
+    follow.observe(line(), { childList: true, characterData: true, subtree: true });
+    const regions = [...line().querySelectorAll('[role="status"], [aria-live]')];
+    act(() => incognitoStore.getState().applyGlobal(true));
+    publish(runs);
+    publish(quiet);
+    publish(runs);
+    await act(async () => {});
+    follow.disconnect();
+    expect(regions).toHaveLength(2);
+    expect(regions.map((one) => one.textContent)).toEqual(["Recording paused", "Incognito"]);
+    expect(regions.every((one) => one.isConnected)).toBe(true);
+    expect(heard.filter((words) => words === "Incognito")).toHaveLength(1);
   });
 
   it("stands in the bar of a room in full screen too", async () => {

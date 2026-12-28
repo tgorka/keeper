@@ -236,11 +236,16 @@ function Said({
   const onFocus = (event: FocusEvent<HTMLElement>) => {
     held.current = event.currentTarget;
   };
+  const incognito = [need, beside].find((one) => one?.what === "incognito");
   return (
     <>
       {/* It stood before its words came, so they are heard, once for each change. */}
       <p ref={status} role="status" className="sr-only">
-        {need?.text ?? ""}
+        {need === null || need === incognito ? "" : need.text}
+      </p>
+      {/* By itself: it is told as it comes, and not again when it has the line or gives it up. */}
+      <p className="sr-only" aria-live="polite">
+        {incognito?.text}
       </p>
       {need !== null && Icon !== null && (
         <>
@@ -263,10 +268,6 @@ function Said({
           </span>
         </>
       )}
-      {/* Told once as it comes, also where the map is too narrow to show it: the words above are another thing's meanwhile. */}
-      <span className="sr-only" aria-live="polite">
-        {beside?.text}
-      </span>
       {beside !== null && (
         <>
           <button
