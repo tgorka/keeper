@@ -1038,17 +1038,21 @@ fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
         .local_store()
         .forget_brought(&content_id)
         .map_err(|e| op_error(&e))?;
-    if let Some(kept) = files
-        .cache()
-        .valid(&content_id, size)
-        .map_err(|e| op_error(&e))?
-    {
-        return Ok(kept);
+    let kept = files.cache().valid(&content_id, size);
+    if kept.map_err(|e| op_error(&e))?.is_some() {
+        // Kept by somebody who was cut off, or not told that it is on the disk.
+        let kept = std::fs::File::options().write(true).open(&path);
+        kept.and_then(|file| file.sync_all())
+            .map_err(|e| storage(&e))?;
+    } else {
+        let staging = path.with_extension("inline");
+        let mut file = std::fs::File::create(&staging).map_err(|e| storage(&e))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| storage(&e))?;
+        drop(file);
+        std::fs::rename(&staging, &path).map_err(|e| storage(&e))?;
     }
-    let staging = path.with_extension("inline");
-    std::fs::write(&staging, bytes).map_err(|e| storage(&e))?;
-    (std::fs::File::open(&staging).and_then(|file| file.sync_all())).map_err(|e| storage(&e))?;
-    std::fs::rename(&staging, &path).map_err(|e| storage(&e))?;
     // The cache's own folder may be new as well.
     for dir in path.ancestors().skip(1).take(2) {
         crate::local::sync_dir(dir).map_err(|e| op_error(&e))?;
@@ -2444,15 +2448,12 @@ mod tests {
         let folder = kept.parent().expect("folder").to_owned();
         for dir in [folder.as_path(), folder.parent().expect("cache")] {
             let _fails = crate::local::FailDirSyncGuard::on(dir);
-            assert!(stage(&files, b"not kept").is_err(), "{}", dir.display());
-            std::fs::remove_file(files.cache().path(&content_id(b"not kept")).expect("path"))
-                .expect("the body without its flush");
+            // Also the second time, when the body lies there and nobody flushed its name.
+            for _ in 0..2 {
+                assert!(stage(&files, b"not kept").is_err(), "{}", dir.display());
+            }
         }
         assert!(stage(&files, b"not kept").is_ok());
-    }
-
-    fn content_id(bytes: &[u8]) -> String {
-        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
     }
 
     /// CR-5: `files.put`'s `to_proposal` over its committed vectors is the
