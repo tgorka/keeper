@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/app.json` these types were generated from. */
-export const MODULE_DIGEST = "f6efff76da149dc4806664728d6badb3646c87aa3698dd9107897c40e21902a9";
+export const MODULE_DIGEST = "cd73bb3ca6a7062b8a6141cc7a096cdc632a96124642f74b07df58c7024bf5c8";
 
 export type AppCapabilitiesVm = {
   operations: Array<OperationAvailabilityVm>;
@@ -69,6 +69,23 @@ export type AppHomeVm = {
  */
 export type AppNoInput = Record<string, never>;
 
+/**
+ * Work that closing keeper would cut or lose. A missing fact is unknown.
+ */
+export type CloseBlockers = {
+  device_fetch?: boolean | null;
+  recording?: boolean | null;
+  transcription?: boolean | null;
+  unsaved_drafts?: number | null;
+  unsaved_files?: number | null;
+  /**
+   * Files pane uploads under way, across all domains.
+   */
+  uploads?: number | null;
+};
+
+export type CloseStatus = "safe" | "blocked" | "unknown" | "locked" | "recovery";
+
 export type DomainVm = {
   domain: string;
   server: string;
@@ -108,6 +125,16 @@ export type OperationAvailabilityVm = {
   reason?: string | null;
 };
 
+/**
+ * A snapshot, never a reservation. A missing fact is unknown, including
+ * the entire domain list when the host cannot establish it.
+ */
+export type SafeToCloseVm = {
+  blocks: CloseBlockers;
+  status: CloseStatus;
+  waits?: Array<WaitingChanges> | null;
+};
+
 export type VersionVm = {
   build: string;
   /**
@@ -119,6 +146,18 @@ export type VersionVm = {
    */
   snapshot_digest: string;
   version: string;
+};
+
+/**
+ * What one anonymous domain has not sent yet. It is on this device's disk and is sent after
+ * the next start. One change can be in two of these counts.
+ */
+export type WaitingChanges = {
+  files?: number | null;
+  graph?: number | null;
+  jobs?: number | null;
+  live_drafts?: number | null;
+  outbox?: number | null;
 };
 
 /** Every `app.*` operation of the catalogue, by id: its kind, effect, input and output. */
@@ -152,6 +191,12 @@ export interface AppOperations {
     effect: "read";
     input: AppNoInput;
     output: ModulesVm;
+  };
+  "app.safe_to_close": {
+    kind: "query";
+    effect: "read";
+    input: AppNoInput;
+    output: SafeToCloseVm;
   };
   "app.version": {
     kind: "query";

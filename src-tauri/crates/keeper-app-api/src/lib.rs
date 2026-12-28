@@ -367,7 +367,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "whether keeper may be closed now, and what stands in the way, in counts; it reads only",
         &["app", "safe-to-close"],
         schema::<SafeToCloseVm>,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "app.capabilities",
         "the platform, and which operations are available here and why not",

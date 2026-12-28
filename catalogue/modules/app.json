@@ -451,7 +451,7 @@
         "$defs": {
           "CloseBlockers": {
             "additionalProperties": false,
-            "description": "Work in memory, or work that closing keeper interrupts.",
+            "description": "Work that closing keeper would cut or lose. A missing fact is unknown.",
             "properties": {
               "device_fetch": {
                 "type": [
@@ -486,21 +486,44 @@
                   "integer",
                   "null"
                 ]
+              },
+              "uploads": {
+                "description": "Files pane uploads under way, across all domains.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "type": "object"
           },
           "CloseStatus": {
-            "enum": [
-              "safe",
-              "blocked",
-              "unknown"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "safe",
+                  "blocked",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "locked",
+                "description": "keeper's data is locked: a locked keeper has nothing open and serves no operation, so\n`keeper-cli` says this of it.",
+                "type": "string"
+              },
+              {
+                "const": "recovery",
+                "description": "As `locked`, of data that needs recovery first.",
+                "type": "string"
+              }
+            ]
           },
           "WaitingChanges": {
             "additionalProperties": false,
-            "description": "Durable work for one anonymous domain. Counts can overlap.",
+            "description": "What one anonymous domain has not sent yet. It is on this device's disk and is sent after\nthe next start. One change can be in two of these counts.",
             "properties": {
               "files": {
                 "format": "uint32",
@@ -556,15 +579,6 @@
           "status": {
             "$ref": "#/$defs/CloseStatus"
           },
-          "waiting_uploads": {
-            "description": "Files pane uploads in progress, across all domains.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "waits": {
             "items": {
               "$ref": "#/$defs/WaitingChanges"
@@ -583,9 +597,10 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
-      "summary": "whether keeper can close now (exit 0 safe, 1 blocked, 3 unknown). Requires the local socket. Waiting changes do not block closing",
+      "summary": "whether keeper may be closed now, and what stands in the way, in counts; it reads only",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
