@@ -1214,13 +1214,19 @@ pub fn back() {
     told(Away::back);
 }
 
+/// Whether it is still to be seen that keeper is back.
+#[cfg(any(test, target_os = "ios"))]
+pub fn return_is_open() -> bool {
+    VOICE.get().is_some() && voice().away.is_open()
+}
+
 #[cfg(any(test, target_os = "ios"))]
 fn told(what: impl FnOnce(&mut Away)) {
     if VOICE.get().is_none() {
         return;
     }
     let mut voice = voice();
-    let was_away = voice.away.is_away();
+    let (was_away, was_open) = (voice.away.is_away(), voice.away.is_open());
     what(&mut voice.away);
     mind_away(&mut voice);
     if voice.away.over(now)
@@ -1232,7 +1238,8 @@ fn told(what: impl FnOnce(&mut Away)) {
         transition_locked(voice, TurnEvent::Failed(AWAY_TOO_LONG.to_owned()));
         return;
     }
-    let is_back = was_away && !voice.away.is_away();
+    // Twice for one return: the system may have refused the microphone at the page's word already.
+    let is_back = (was_away && !voice.away.is_away()) || (was_open && !voice.away.is_open());
     drop(voice);
     if is_back {
         voice_rearm();
@@ -1799,6 +1806,10 @@ mod tests {
         seen(Screen::Away);
         assert!(voice().away.over(now));
         back();
+        // Nothing is armed and no turn runs, and still it is looked for.
+        assert!(return_is_open() && watched());
+        seen(Screen::Front);
+        assert!(!return_is_open() && !watched());
         transition(TurnEvent::WakeMatched);
         transition(TurnEvent::FinalHeard("what time is it".to_owned()));
         assert!(matches!(voice().turn.state(), TurnState::Heard { .. }));

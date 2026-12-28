@@ -1699,9 +1699,11 @@ pub fn run_with(mode: Mode) {
                 .state::<std::sync::Arc<keeper_telemetry::Telemetry>>()
                 .study_stop();
         }
-        // A Live Activity can be requested only with keeper active (Story 65.5).
+        // keeper is active: that settles that it is back, and a Live Activity can be
+        // requested only now (Story 65.5).
         #[cfg(target_os = "ios")]
         if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+            voice_away::look();
             voice_island::resumed();
         }
     });

@@ -14,6 +14,10 @@ use keeper_recordings::voice::away::Screen;
 /// How long between two looks.
 const EVERY: Duration = Duration::from_secs(5);
 
+/// And while it is to be seen that keeper is back, at most [`SOON_LOOKS`] times.
+const SOON: Duration = Duration::from_millis(500);
+const SOON_LOOKS: usize = 10;
+
 /// Look from now on, for as long as keeper runs (`lib.rs` setup).
 pub fn begin() {
     tauri::async_runtime::spawn(async {
@@ -30,6 +34,27 @@ pub fn begin() {
 /// Look now: keeper may have left the screen.
 pub fn look() {
     tauri::async_runtime::spawn(once());
+}
+
+/// The page says that keeper is back. The system is asked until it says so too, as a visit of a few
+/// seconds is one: the next time away begins anew.
+pub fn back() {
+    tauri::async_runtime::spawn(async {
+        if tauri::async_runtime::spawn_blocking(crate::voice_ipc::back)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        for _ in 0..SOON_LOOKS {
+            // Not at the word itself: the system may still call keeper away then.
+            tokio::time::sleep(SOON).await;
+            if !crate::voice_ipc::return_is_open() {
+                return;
+            }
+            once().await;
+        }
+    });
 }
 
 async fn once() {

@@ -113,7 +113,7 @@ pub async fn app_lifecycle_changed(
             // At once, so that the button is not refused for what held while keeper was away; beside
             // the rest, as voice may be busy with the microphone.
             #[cfg(target_os = "ios")]
-            tauri::async_runtime::spawn_blocking(crate::voice_ipc::back);
+            crate::voice_away::back();
             // Take-not-read: the pause instant is consumed by exactly one resume.
             let paused_at = slot_take(&state.paused_at);
             #[cfg(not(desktop))]
