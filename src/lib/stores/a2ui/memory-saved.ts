@@ -16,6 +16,7 @@ import type {
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import { formatPointer } from "@/lib/stores/a2ui-pointer";
 import { A2UI_KNOWN_CATALOG_IDS, type A2uiCalls } from "@/lib/stores/a2ui-transport";
+import A2UI_LIMITS from "../../../../syncular/limits.json";
 
 /** A surface of the stand-in, as far as saving one needs it. */
 export interface SavableSurface {
@@ -43,11 +44,60 @@ export interface Origins {
 /** What the window is shown of it. */
 export const shownOrigin = ({ own, saved }: Origins) => (saved === undefined ? own : saved.word);
 
+/** An id of T3's, as `keeper-a2ui`'s `is_an_id`. */
+const idIn = (held: unknown): string | undefined =>
+  typeof held === "string" &&
+  held.length <= A2UI_LIMITS.a2uiOriginIdMaxBytes &&
+  /^[A-Za-z0-9][A-Za-z0-9._~:%-]*$/.test(held)
+    ? held
+    : undefined;
+
+/** A name as it is kept, as `plain` there: one line, and nothing hidden in it. */
+function nameIn(held: unknown): string | undefined {
+  if (typeof held !== "string") return undefined;
+  if (new TextEncoder().encode(held).length > A2UI_LIMITS.a2uiOriginNameMaxBytes) return undefined;
+  const read = held
+    .replace(/[\p{Default_Ignorable_Code_Point}\u2028-\u202e\ufff9-\ufffb]/gu, "")
+    .replace(/[\s\p{Cc}\u2800]+/gu, " ")
+    .trim();
+  return read === "" ? undefined : read;
+}
+
+/** What a file's `origin` is read for, as `of_object` there: what an agent could have said, and no more. */
+export function originIn(held: unknown): A2uiPanelOrigin | undefined {
+  if (!isBag(held) || (held.told_by !== "t3" && held.told_by !== "agent")) return undefined;
+  const [agent, t3_thread] = [nameIn(held.agent), idIn(held.t3_thread)];
+  if (agent === undefined && t3_thread === undefined) return undefined;
+  const t3_environment = t3_thread === undefined ? undefined : idIn(held.t3_environment);
+  return {
+    told_by: t3_thread === undefined ? "agent" : held.told_by,
+    ...(agent !== undefined && { agent }),
+    ...(t3_environment !== undefined && { t3_environment }),
+    ...(t3_thread !== undefined && { t3_thread }),
+  };
+}
+
+/** What a file has of it, as `in_a_file` there: the conversation's id only where the window asks for it. */
+function originInFile(told: A2uiPanelOrigin, conversation: boolean): A2uiPanelOrigin | undefined {
+  if (conversation && told.t3_thread !== undefined) {
+    const { t3_environment, ...rest } = told;
+    return told.told_by === "agent" && t3_environment !== undefined ? told : rest;
+  }
+  return told.agent === undefined ? undefined : { told_by: "agent", agent: told.agent };
+}
+
+/** What a dismissed panel's row still knows. */
+export interface DismissedRow {
+  readonly panelId: string;
+  /** What was told of it: its agent may draw it again. */
+  readonly own?: A2uiPanelOrigin;
+}
+
 /** What the stand-in lends its saved half. */
 export interface SavedHost {
   readonly surfaces: ReadonlyMap<string, SavableSurface>;
   /** Dismissed panels that still have a row: a state can take their place. */
-  readonly dismissed: ReadonlyMap<string, string>;
+  readonly dismissed: ReadonlyMap<string, DismissedRow>;
   now(): number;
   refuse(code: string, reason: string): Error;
   /** What the person at work typed on it; and what a restore brings back. */
@@ -218,7 +268,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
   const placesOf = (panelId: string): string[] =>
     [
       ...[...host.surfaces].map(([id, surface]) => [id, surface.panelId] as const),
-      ...host.dismissed,
+      ...[...host.dismissed].map(([id, row]) => [id, row.panelId] as const),
     ]
       .filter(([, of]) => of === panelId)
       .map(([id]) => id)
@@ -257,14 +307,13 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       return damaged;
     }
     if (!isBag(file) || typeof file.panel_id !== "string" || !isBag(file.state)) return damaged;
-    const { digest, ...saved } = file as SavedPanel;
-    const changed = saved.format === 1 && digest !== digestOf(saved);
-    return {
-      saved: saved as SavedPanel,
-      reason: newer(saved as SavedPanel) ? "a2ui_saved_newer" : null,
-      changed,
-      kept: null,
-    };
+    if (file.origin != null && !isBag(file.origin)) return damaged;
+    const { digest, ...written } = file as SavedPanel;
+    const changed = written.format === 1 && digest !== digestOf(written);
+    const { origin: held, ...rest } = written;
+    const origin = originIn(held);
+    const saved: SavedPanel = { ...rest, ...(origin !== undefined && { origin }) };
+    return { saved, reason: newer(saved) ? "a2ui_saved_newer" : null, changed, kept: null };
   };
   const wordOf = (saved: SavedPanel): Origins => ({
     saved: { word: (saved.origin ?? undefined) as A2uiPanelOrigin | undefined },
@@ -298,9 +347,11 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       });
 
   const handlers: Handlers = {
-    "a2ui.state_export": async ({ surface_id, include_typed, tags }) => {
+    "a2ui.state_export": async ({ surface_id, include_typed, include_conversation_id, tags }) => {
       const surface = live(surface_id);
-      const { typed, ...rest } = savedOf(surface_id, surface);
+      const { typed, origin: _, ...rest } = savedOf(surface_id, surface);
+      const told = shownOrigin(surface.origins);
+      const origin = told && originInFile(told, include_conversation_id === true);
       const { format, panel_id, title, ...more } = rest;
       const file = {
         format,
@@ -308,6 +359,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
         ...(title == null ? {} : { title }),
         ...(tags == null || tags.length === 0 ? {} : { tags }),
         ...more,
+        ...(origin === undefined ? {} : { origin }),
         ...(include_typed === true && typed != null ? { typed } : {}),
       };
       const text = `${JSON.stringify({ ...file, digest: digestOf(file) }, null, 2)}\n`;
@@ -339,7 +391,8 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       }
       const surface_id = input.here;
       const present = host.surfaces.get(surface_id);
-      const panelId = present?.panelId ?? host.dismissed.get(surface_id);
+      const gone = host.dismissed.get(surface_id);
+      const panelId = present?.panelId ?? gone?.panelId;
       if (panelId === undefined) throw host.refuse("NOT_FOUND", "a2ui_unknown_surface");
       if (panelId !== saved.panel_id) throw host.refuse("INVALID_ARGUMENT", "a2ui_other_panel");
       const before = kept;
@@ -351,7 +404,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       }
       // What keeper kept by itself is live again; what the person put there stays.
       if (from !== null && from.why !== "saved") kept = kept.filter((one) => one !== from);
-      const own = present?.origins.own;
+      const own = present === undefined ? gone?.own : present.origins.own;
       const origins =
         from === null || present?.restored === true
           ? { ...wordOf(saved), own }
@@ -378,7 +431,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       const ofSurface =
         typeof surface_id === "string"
           ? (host.surfaces.get(surface_id)?.panelId ??
-            host.dismissed.get(surface_id) ??
+            host.dismissed.get(surface_id)?.panelId ??
             kept.find((one) => one.surfaceId === surface_id)?.saved.panel_id ??
             null)
           : null;

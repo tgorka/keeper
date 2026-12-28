@@ -3054,7 +3054,7 @@ file; nothing about it is a row of these tables. It is one JSON object with thes
 | `catalog_id`, `catalog_digest` | the catalog it was drawn from. Without the digest it is the first of that catalog's history |
 | `slot` | the slot it stood in; absent when it had none |
 | `components`, `state` | its components and its whole `/state`, as `a2ui.state_snapshot` answers them |
-| `origin` | optional, an object: who drew the panel, as it was told. Absent when nobody told. `told_by` is who told the conversation, `t3` (its environment named it to the program the agent called keeper with) or `agent`; `agent` is what the agent calls itself, always its own word; `t3_environment` and `t3_thread` name the conversation by its ids in T3, never by its title |
+| `origin` | optional, an object: who drew the panel, as it was told. Absent when nobody told. `told_by` is who told the conversation, `t3` (its environment named it to the program the agent called keeper with) or `agent`; `agent` is what the agent calls itself, always its own word; `t3_thread` names the conversation by its id in T3, never by its title, and `t3_environment` the T3 that holds it |
 | `typed` | optional, an object keyed by `/draft/...` pointers (at most `a2uiTypedMaxBytes`, secret fields excluded): what the person had typed and not sent, written only when the person asks (`include_typed: true`) and restored back to the panel |
 | `digest` | the SHA-256, lowercase hex, of the canonical JSON (keys sorted, no whitespace) of all other members |
 
@@ -3069,6 +3069,9 @@ file; nothing about it is a row of these tables. It is one JSON object with thes
   within `a2uiStateMaxBytes`, for patches may have made it larger than a batch.
 - A `digest` that does not match, or none, says that somebody changed the file. That is a notice and no refusal. One that does match says nothing: it has no
   key, so it shows a mistake and not a forger, and the checks above are what keeps a file harmless.
+- keeper writes of `origin` what those who read the file may know. `t3_thread` is there only on a drive nobody but the person reads, for the id of a delegated conversation holds words of its task; anywhere
+  else `origin` is `told_by: agent` with the agent's name, or absent where there is no name. `t3_environment` is there only beside a `t3_thread` and where the agent said it, never what keeper itself knows.
+  A reader takes both from any file as below.
 - `origin` decides nothing: the panel is drawn whatever it says. It is the file's word and nobody else's, also where `told_by` is `t3`: whoever can write the file can
   write it, and the digest. So a reader shows it as what the saved state says, of a copy beside and of one put in the place of its own panel alike, never as what T3 or an
   agent says and without a conversation's title. It is read for what an

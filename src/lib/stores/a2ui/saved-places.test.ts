@@ -13,6 +13,7 @@ import { createMemoryDrive, type MemoryDomain } from "@/lib/stores/a2ui/memory-d
 import {
   askedAtTheSave,
   askedPlace,
+  originSentence,
   placeKey,
   readersSentence,
   readPlaces,
@@ -93,6 +94,21 @@ describe("the drives a panel may be saved to (D-125)", () => {
     // Kept from agents, it names none.
     expect(readersSentence(own, true)).toBe("Only you can read this file.");
     expect(readersSentence(group, true)).toMatch(/^People with access to Marsh watch can read/);
+  });
+});
+
+describe("what the file says of who drew the panel, as the question tells it", () => {
+  const ID = "The file also says who drew this panel, and names the T3 conversation by its id.";
+  const NAME = "The file also says which agent drew this panel.";
+  const conversation = { told_by: "t3", t3_thread: "thread-1" } as const;
+  it.each([
+    ["nobody told", null, null, null],
+    ["a name", { told_by: "agent", agent: "Sedge" } as const, NAME, NAME],
+    ["a conversation", conversation, ID, null],
+    ["both", { ...conversation, agent: "Sedge" }, ID, NAME],
+  ])("%s", (_, origin, alone, withOthers) => {
+    expect(originSentence(origin, { own: true })).toBe(alone);
+    expect(originSentence(origin, { own: false })).toBe(withOthers);
   });
 });
 
@@ -179,6 +195,16 @@ describe("the drive as the save is pressed", () => {
     drive.setDomains([{ ...OWN, readers: ["Wren", "Teal"] }]);
     expect(await askedAtTheSave(drive.client, own)).toMatchObject({
       question: { why: "readers_differ" },
+    });
+  });
+
+  it("is asked for anew where it became a group's, though nobody else is in it yet", async () => {
+    const drive = over(OWN);
+    const own = (await savePlaces(drive.client)).places[0];
+    if (!own) throw new Error("the own one");
+    drive.setDomains([{ ...OWN, kind: "group" }]);
+    expect(await askedAtTheSave(drive.client, own)).toMatchObject({
+      question: { why: "readers_differ", place: null },
     });
   });
 

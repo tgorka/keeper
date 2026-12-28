@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "4adf72ab8cf92d0c998c4240547ab82e3d829c3ce7493c643d30b16f047d32d6";
+export const MODULE_DIGEST = "0cca20c1bb28a94b713329965ebf35756cb71cf7d4c51bb7ac65739b41e1fac9";
 
 export type { A2uiBatchVm };
 
@@ -410,6 +410,12 @@ export type StateCheckOutput = {
  * `a2ui.state_export`'s input.
  */
 export type StateExportInput = {
+  /**
+   * Name the T3 conversation the panel was drawn in by its id, the person's
+   * alone to choose; off by default. Whoever reads the file reads the id, and
+   * one of a delegated task holds words of it.
+   */
+  include_conversation_id?: boolean | null;
   /**
    * Include what the person had typed on this panel and not sent, the
    * person's alone to choose; off by default. Secret fields are never

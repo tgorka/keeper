@@ -9,7 +9,8 @@
 //! only tells that somebody changed it. No owner token, no action and no
 //! secret field is ever written into one; unsent typed text is left out by
 //! default and included only when the person opts in via `include_typed: true`,
-//! and nothing of a file's content is logged.
+//! the id of the T3 conversation it was drawn in only where the person's window
+//! asks for it, and nothing of a file's content is logged.
 
 use std::collections::BTreeSet;
 
@@ -865,10 +866,11 @@ impl Store {
     /// `a2ui.state_export`: a live surface as the text of one `*.panel.json`
     /// file. It writes no file, and it says to an agent what
     /// `a2ui.state_snapshot` says to it, with the panel's id and slot: no
-    /// owner token, no action, who drew it as it was told of this very panel,
-    /// and no unsent typed text unless the person
-    /// explicitly opts in via `include_typed: true` (secret fields are never
-    /// written).
+    /// owner token, no action, the name its agent gave itself, and only where the
+    /// person asks for them unsent typed text (`include_typed: true`; secret fields
+    /// are never written) and the conversation's id (`include_conversation_id:
+    /// true`). Nobody here knows who reads the place the text goes to, so an agent's
+    /// has no id either, not even its own.
     ///
     /// # Errors
     /// As [`Store::state_get`]; `a2ui_tags`; `a2ui_json_depth` for a state nested deeper
@@ -890,6 +892,12 @@ impl Store {
             return Err(A2uiError::refuse(
                 reason::TYPED,
                 "only the person chooses whether a saved state includes unsent typing",
+            ));
+        }
+        if caller == Caller::Agent && input.include_conversation_id.is_some() {
+            return Err(A2uiError::refuse(
+                reason::ORIGIN,
+                "only the person chooses whether a saved state names its conversation",
             ));
         }
         let tags = match &input.tags {
@@ -935,8 +943,11 @@ impl Store {
                 state: LoroCodec::state(&live.doc),
                 origin: match caller {
                     Caller::Person => live.origin(),
-                    Caller::Agent => origin::for_its_agent(&live.row.origins),
-                },
+                    Caller::Agent => origin::of_the_panel(&live.row.origins),
+                }
+                .and_then(|told| {
+                    origin::in_a_file(told, input.include_conversation_id == Some(true))
+                }),
                 typed,
                 digest: None,
             };

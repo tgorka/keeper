@@ -5,8 +5,9 @@
 use std::path::Path;
 
 use keeper_a2ui_api::op::{
-    ActionPollInput, KeptListInput, StateCheckInput, StateGetInput, StateKeepInput, StatePatch,
-    StatePatchInput, StateWatchInput, SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput,
+    ActionPollInput, KeptListInput, StateCheckInput, StateExportInput, StateGetInput,
+    StateKeepInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
+    SurfaceRestoreInput, SurfaceUpsertInput,
 };
 use keeper_a2ui_api::origin::SurfaceOriginInput;
 use keeper_a2ui_api::saved::KeptWhy;
@@ -17,7 +18,8 @@ use serde_json::{json, Value};
 use super::{object, open, upsert, ManualClock, T0};
 use crate::{Caller, Store, Watch};
 
-const THREAD: &str = "thread:delegated%3A0b7c2f4e";
+/// As T3 names the conversation of a delegated task: with words of the task.
+const THREAD: &str = "thread:delegated-task:command%3Amcp%3A0b7c2f4e%3Aletter-about-the-marsh";
 const ENVIRONMENT: &str = "environment-1";
 
 fn surface(id: &str, token: Option<&str>) -> SurfaceInput {
@@ -87,11 +89,24 @@ fn saved_says(store: &Store, id: &str) -> Option<Value> {
     batch.origin.map(|origin| json!(origin))
 }
 
-fn export(store: &Store, id: &str) -> String {
+/// The file of `id` as the person's window asks for it: `naming` the conversation,
+/// as on a drive nobody else reads, or not.
+fn export(store: &Store, id: &str, naming: bool) -> String {
+    let input = StateExportInput {
+        include_conversation_id: naming.then_some(true),
+        ..surface(id, None).into()
+    };
     store
-        .state_export(Caller::Person, surface(id, None).into())
+        .state_export(Caller::Person, input)
         .expect("exported")
         .text
+}
+
+/// `origin` as a file has it that names the conversation: without the environment
+/// that is keeper's own to know.
+fn in_the_file(mut origin: Value) -> Value {
+    object_of(&mut origin).remove("t3_environment");
+    origin
 }
 
 /// The kept states, newest first: why, and who drew the panel.
@@ -289,7 +304,7 @@ fn a_kept_state_and_a_restore_have_it() {
     // Put into the copy, it is a copy still: that one has no agent.
     reads_its_log(&store, "orders", &token);
     draw(&store, "orders", Some(&token), None, says("Rush", None));
-    let text = export(&store, "orders");
+    let text = export(&store, "orders", true);
     restore(&store, Some(&text), None, Some("orders"));
     let own = kept(&store)[0].0.clone();
     restore(&store, None, Some(&own), Some(&beside));
@@ -311,14 +326,15 @@ fn what_the_person_kept_on_this_device_is_what_it_was() {
         surface_id: "orders".to_owned(),
     };
     let own = store.state_keep(&input).expect("kept").kept_id;
-    let text = export(&store, "orders");
+    let text = export(&store, "orders", true);
+    let written = told.clone().map(in_the_file);
     for reopened in [false, true] {
         if reopened {
             drop(store);
             store = open(dir.path(), &clock);
         }
         restore(&store, Some(&text), None, Some("orders"));
-        assert_eq!(saved_says(&store, "orders"), told, "a file's word");
+        assert_eq!(saved_says(&store, "orders"), written, "a file's word");
         restore(&store, None, Some(&own), Some("orders"));
         assert_eq!(shown(&store, "orders"), told, "its own again");
         let beside = restore(&store, None, Some(&own), None);
@@ -346,7 +362,7 @@ fn what_a_file_says_is_never_what_t3_says() {
         "t3_thread": "thread-of-another",
     });
     let write = |origin: Option<&Value>| {
-        let text = export(&store, "orders");
+        let text = export(&store, "orders", false);
         let mut file = object(serde_json::from_str(&text).expect("a file"));
         file.remove("origin");
         file.extend(origin.map(|origin| ("origin".to_owned(), origin.clone())));
@@ -546,31 +562,21 @@ fn what_is_evicted_or_refused_keeps_it() {
 fn a_file_carries_it() {
     let dir = tempfile::tempdir().expect("dir");
     let store = open(dir.path(), &ManualClock::at(T0));
-    let said = says("Sedge", None);
-    let token = draw(&store, "orders", None, by_t3(THREAD), said).expect("a token");
-    let text = export(&store, "orders");
+    draw(&store, "orders", None, by_t3(THREAD), says("Sedge", None));
+    let text = export(&store, "orders", true);
     let file: Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(file["origin"], from_t3());
-    // An agent gets what it was told of or said, and not which T3 keeper is
-    // connected to; an environment it named itself it gets back.
-    let own = |id: &str, token: &str| {
-        let own = store.state_export(Caller::Agent, surface(id, Some(token)).into());
-        let file: Value = serde_json::from_str(&own.expect("its own").text).expect("JSON");
-        file["origin"].clone()
-    };
-    let mut without = from_t3();
-    object_of(&mut without).remove("t3_environment");
-    assert_eq!(own("orders", &token), without);
-    let said = says("Rush", Some("made-up"));
-    let token = draw(&store, "said", None, None, said).expect("a token");
-    assert_eq!(own("said", &token)["t3_environment"], "made-up-environment");
+    assert_eq!(file["origin"], in_the_file(from_t3()));
     draw(&store, "silent", None, None, None);
-    assert!(!export(&store, "silent").contains("origin"));
+    assert!(!export(&store, "silent", true).contains("origin"));
 
     let elsewhere = tempfile::tempdir().expect("dir");
     let elsewhere = open(elsewhere.path(), &ManualClock::at(T0));
     let id = restore(&elsewhere, Some(&text), None, None);
-    assert_eq!(saved_says(&elsewhere, &id), Some(from_t3()));
+    assert_eq!(saved_says(&elsewhere, &id), Some(in_the_file(from_t3())));
+    let named = json!({"told_by": "agent", "agent": "Sedge"});
+    let text = export(&store, "orders", false);
+    let id = restore(&elsewhere, Some(&text), None, None);
+    assert_eq!(saved_says(&elsewhere, &id), Some(named));
 
     for (written, read) in [
         (
@@ -601,6 +607,101 @@ fn a_file_carries_it() {
         let id = restore(&elsewhere, Some(&text), None, None);
         assert_eq!(saved_says(&elsewhere, &id), read);
     }
+}
+
+/// A file cannot be taken back from those who read it. The conversation's id, which
+/// holds words of a delegated task, is in it only where the person's window asks for
+/// it, whatever the panel came from; the environment keeper added is in none. Where
+/// that leaves no name, no origin is written.
+#[test]
+fn a_file_names_no_conversation_by_itself() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let file = |caller: Caller, id: &str, token: Option<&str>, naming: Option<bool>| {
+        let input = StateExportInput {
+            include_conversation_id: naming,
+            ..surface(id, token).into()
+        };
+        store.state_export(caller, input).map(|file| file.text)
+    };
+    let origin = |text: &str| -> Option<Value> {
+        let file: Value = serde_json::from_str(text).expect("JSON");
+        file.get("origin").cloned()
+    };
+    let drawn = |id: &str, by_t3, said| draw(&store, id, None, by_t3, said).expect("a token");
+    let named = json!({"told_by": "agent", "agent": "Sedge"});
+    // The panel, what its file says without a conversation, and what with one.
+    let cases = [
+        (
+            "by_both",
+            drawn("by_both", by_t3(THREAD), says("Sedge", None)),
+            Some(named.clone()),
+            in_the_file(from_t3()),
+        ),
+        (
+            "by_t3",
+            drawn("by_t3", by_t3(THREAD), None),
+            None,
+            json!({"told_by": "t3", "t3_thread": THREAD}),
+        ),
+        (
+            "by_agent",
+            drawn("by_agent", None, says("Sedge", Some(THREAD))),
+            Some(named),
+            // What an agent said of its environment is no word of keeper's.
+            json!({
+                "told_by": "agent",
+                "agent": "Sedge",
+                "t3_environment": "made-up-environment",
+                "t3_thread": THREAD,
+            }),
+        ),
+    ];
+    let none = |text: &str| {
+        for word in ["letter-about", "t3_", "\"t3\"", "environment"] {
+            assert!(!text.contains(word), "{word} in {text}");
+        }
+    };
+    for (id, token, without, with) in cases {
+        for naming in [None, Some(false)] {
+            let text = file(Caller::Person, id, None, naming).expect("exported");
+            none(&text);
+            assert_eq!(origin(&text), without, "{id}");
+        }
+        let text = file(Caller::Person, id, None, Some(true)).expect("exported");
+        assert_eq!(origin(&text), Some(with.clone()), "{id}");
+        assert!(!text.contains(ENVIRONMENT), "{text}");
+
+        // An agent may put its text on any drive, so it has no id either, not its
+        // own; and it has no word in that.
+        let text = file(Caller::Agent, id, Some(&token), None).expect("its own");
+        none(&text);
+        assert_eq!(origin(&text), without, "{id}");
+        for naming in [true, false] {
+            let refused = file(Caller::Agent, id, Some(&token), Some(naming));
+            let refused = refused.expect_err("the person's alone");
+            assert_eq!(refused.reason(), Some(reason::ORIGIN));
+        }
+
+        // Restored from the person's own drive, it goes to another drive without.
+        let own = export(&store, id, true);
+        let copy = restore(&store, Some(&own), None, None);
+        none(&export(&store, &copy, false));
+        assert_eq!(origin(&export(&store, &copy, true)), Some(with), "{id}");
+    }
+
+    // An environment beside T3's word in a file is passed on by no other file.
+    let mut foreign = object(serde_json::from_str(&export(&store, "by_t3", true)).expect("JSON"));
+    foreign.insert("origin".to_owned(), from_t3());
+    let foreign = restore(
+        &store,
+        Some(&Value::Object(foreign).to_string()),
+        None,
+        None,
+    );
+    assert_eq!(saved_says(&store, &foreign), Some(from_t3()));
+    let again = origin(&export(&store, &foreign, true));
+    assert_eq!(again, Some(in_the_file(from_t3())));
 }
 
 /// An agent is told of none, not of its own panel's in a batch and of no

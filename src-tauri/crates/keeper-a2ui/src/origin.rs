@@ -150,17 +150,33 @@ pub(crate) fn together(
     })
 }
 
-/// `origins` as the panel's own agent reads them: what it said or was told of,
-/// without the environment where keeper itself put it there, for no door is told
-/// which T3 keeper is connected to. What a saved state says is another's word, and
-/// for the person alone.
-pub(crate) fn for_its_agent(origins: &PanelOrigins) -> Option<A2uiPanelOrigin> {
-    let origin = origins.own.clone().filter(|_| origins.saved.is_none())?;
-    Some(A2uiPanelOrigin {
-        t3_environment: origin
-            .t3_environment
-            .filter(|_| origin.told_by == A2uiToldBy::Agent),
-        ..origin
+/// What was told of this very panel, as its own agent may read it. What a saved
+/// state says is another's word, and for the person alone.
+pub(crate) fn of_the_panel(origins: &PanelOrigins) -> Option<A2uiPanelOrigin> {
+    origins.own.clone().filter(|_| origins.saved.is_none())
+}
+
+/// `told` as the text of a file has it, which nobody can take back from those who
+/// read it. The name an agent gave itself stays. The `conversation`'s id stays
+/// only where the person's window asked for it, for an id may hold words of the
+/// conversation's task; without one nobody told of a conversation, so what is left
+/// is the agent's own word. The environment that keeper itself added is in no file,
+/// as no door is told which T3 keeper is connected to; one the agent named stays
+/// beside its conversation.
+pub(crate) fn in_a_file(told: A2uiPanelOrigin, conversation: bool) -> Option<A2uiPanelOrigin> {
+    if conversation && told.t3_thread.is_some() {
+        return Some(A2uiPanelOrigin {
+            t3_environment: told
+                .t3_environment
+                .filter(|_| told.told_by == A2uiToldBy::Agent),
+            ..told
+        });
+    }
+    told.agent.map(|agent| A2uiPanelOrigin {
+        told_by: A2uiToldBy::Agent,
+        agent: Some(agent),
+        t3_environment: None,
+        t3_thread: None,
     })
 }
 

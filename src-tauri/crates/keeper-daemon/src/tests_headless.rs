@@ -1840,7 +1840,7 @@ fn companion_server() -> FakeCompanionServer {
 /// A2UI/AD-19 in keeperd's own composition: the conversation a connection says
 /// comes through its listener to the panel, keeper adds the environment of the
 /// T3 it is connected to, and only the person reads that: the agent's own export
-/// of the panel names no environment, as no door does.
+/// of the panel names neither, for nobody knows where the agent puts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panel_drawn_in_t3_names_keepers_own_environment() {
     let dir = private_dir();
@@ -1874,8 +1874,9 @@ async fn a_panel_drawn_in_t3_names_keepers_own_environment() {
         .await
         .expect("its own");
     let file = file["text"].as_str().expect("a text");
-    assert!(file.contains("\"t3_thread\": \"t1\""), "{file}");
-    assert!(!file.contains("env-fake"), "{file}");
+    for word in ["t3_thread", "\"t1\"", "env-fake"] {
+        assert!(!file.contains(word), "{word} in {file}");
+    }
     assert!(!file.contains(TITLE), "{file}");
     wire.close().await;
 }

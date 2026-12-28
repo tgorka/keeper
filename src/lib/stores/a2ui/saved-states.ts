@@ -16,6 +16,7 @@ import type {
 import { reportFrontendError } from "@/lib/crash-report";
 import { isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import { keptName, plainLine } from "@/lib/stores/a2ui/saved-names";
+import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
 import { a2uiApp, a2uiCall } from "@/lib/stores/a2ui-app";
 import { draftToTyped, secretDraftPathsOf } from "@/lib/stores/a2ui-mirror";
 
@@ -89,15 +90,20 @@ async function typedIsKept(surfaceId: string): Promise<boolean> {
   return !app.hasPendingTyped(surfaceId) || (await app.flushTyped(surfaceId));
 }
 
-/** The present state as a file's text. Typed text goes in by the person's choice alone. */
+/**
+ * The present state as the text of a file for `place`. Typed text goes in by the person's choice alone, and the
+ * id of the T3 conversation it was drawn in only where nobody but the person reads the drive: an id may hold
+ * words of the conversation's task, and a file cannot be taken back.
+ */
 export async function exported(
   surfaceId: string,
-  { typed, secluded }: { typed: boolean; secluded: boolean },
+  { place, typed, secluded }: { place: Pick<DrivePlace, "own">; typed: boolean; secluded: boolean },
 ): Promise<StateExportOutput> {
   if (typed && !(await typedIsKept(surfaceId))) throw new NotSaved("typed_unread");
   return a2uiCall("a2ui.state_export", {
     surface_id: surfaceId,
     ...(typed && { include_typed: true }),
+    ...(place.own && { include_conversation_id: true }),
     ...(secluded && { tags: ["private"] }),
   });
 }
@@ -144,6 +150,20 @@ export async function undoDismissal(state: DeviceState): Promise<string> {
   const here = state.here.includes(state.surfaceId) ? { here: state.surfaceId } : {};
   const answer = await a2uiCall("a2ui.surface_restore", { kept_id: state.id, ...here });
   return answer.surface_id;
+}
+
+/**
+ * Why {@link undoDismissal} could not draw `state`; `null` where it can, or nobody could say: then the attempt
+ * tells.
+ */
+export async function whyNoUndo(state: DeviceState): Promise<string | null> {
+  if (state.here.includes(state.surfaceId)) return null;
+  try {
+    return whyNotDrawn(await checked({ kept_id: state.id }));
+  } catch (error: unknown) {
+    logSaved("a2ui.state_check", error);
+    return null;
+  }
 }
 
 /** The words of a state whose panel went with it. */

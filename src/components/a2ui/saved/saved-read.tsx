@@ -19,6 +19,7 @@ import {
   useState,
 } from "react";
 import { useStore } from "zustand";
+import { SavedOrigin } from "@/components/a2ui/panel-origin";
 import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import type { SavedPart, StateCheckOutput } from "@/lib/core/gen/modules/a2ui";
@@ -374,6 +375,7 @@ export function SavedRead({
           </Button>
         </div>
       )}
+      {answer?.saved && <SavedOrigin saved={answer.saved} />}
       {read.kind === "read" && answer !== null && (
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto @min-[640px]:flex-row @min-[640px]:overflow-hidden">
           <section

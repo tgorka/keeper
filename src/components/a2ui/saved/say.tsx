@@ -11,6 +11,7 @@ import {
   savedIn,
   undoDismissal,
   whyNot,
+  whyNoUndo,
 } from "@/lib/stores/a2ui/saved-states";
 import { holdBeside } from "@/lib/stores/a2ui-app";
 import { A2UI_PANEL_KIND } from "@/lib/stores/a2ui-transport";
@@ -98,6 +99,14 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
     toast(`The panel is gone, and ${none}`, { duration: UNDO_MS });
     return;
   }
+  const room = noLongerKept(before.filter((one) => !savedIn(kept).includes(one)).length);
+  const lasting = await whyNoUndo(state);
+  if (lasting !== null) {
+    // It is there to be read, and no press would bring the panel back.
+    const description = [lasting, room].filter((part) => part !== null).join(" ");
+    toast(KEPT_SENTENCE, { duration: UNDO_MS, description });
+    return;
+  }
   const id = `a2ui-dismissed-${surfaceId}`;
   // Once it goes, the focus that leaves its button would say it anew.
   let over = false;
@@ -123,7 +132,7 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
       onDismiss: () => {
         over = true;
       },
-      description: noLongerKept(before.filter((one) => !savedIn(kept).includes(one)).length),
+      description: room,
       action: (
         <button
           type="button"
