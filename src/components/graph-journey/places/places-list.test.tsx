@@ -3,6 +3,7 @@ import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { showingStore } from "@/lib/places/published";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { itsTurn } from "@/test/letter-turn";
 import {
   button,
   enterRow,
@@ -118,6 +119,7 @@ describe("Places beside the path", () => {
     expect(row(/^Archive/)).toHaveFocus();
     act(() => void vi.spyOn(performance, "now").mockReturnValue(performance.now() + 5_000));
     press("l");
+    await itsTurn();
     expect(document.querySelector<HTMLElement>(".journey-view")?.dataset.light).toBe(light);
     vi.mocked(performance.now).mockRestore();
     row("Agents").focus();

@@ -208,12 +208,14 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   failed map have keeper's own. The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
 - **A letter is for what was pressed before it (2026-12-28).** A webview hands keys and presses on in two lines, and a press waits in its own
   until the page has answered the last move of the pointer: on a busy page the first letter after a press on the search came before it, and `p`
-  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): one that comes late by
-  the page's clock (50 ms) waits for the press it may have overtaken, any other key gives it its turn first, and then it does what it means,
-  with nothing pressed again. It waits until the page was free for a quarter of a second, and not by the clock (2026-12-28): a page that has
-  just started is busy for whole seconds, and the press came up to five of them after the letter. More than eight in all it never waits, for
-  the press and for what that opens, and one whose time is long over is forgotten: the machine slept, or nobody looks at the page. So is one
-  whose map is gone. Left open: a letter that comes sooner than 50 ms and overtook its press all the same is the map's.
+  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): each waits for the
+  press it may have overtaken, any other key gives it its turn first, and then it does what it means, with nothing pressed again. It waits
+  until the page was free for a quarter of a second, and not by the clock (2026-12-28): a page that has just started is busy for whole
+  seconds, and the press came up to five of them after the letter. A letter that came in time, less than 50 ms old, waits 50 ms of free
+  time: of 22 fresh starts two lost their word by one, and nobody feels a shortcut that comes so much later. More than eight
+  seconds in all none waits, for the press and for what that opens, and one whose time is long over is forgotten: the machine slept, or
+  nobody looks at the page. So is one whose map is gone. An arrow, Enter, Escape, a chord and a key that is held act at once. Left open: a
+  press that comes later than that free time finds its letter gone to the map; and what is no letter, as Enter, may overtake a press too.
   From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
   field gets the letters once the press has set its cursor. Refused: a listener for the whole window that stands before all others. It was
   built and took keys from a rendered HTML file, from dialogs and from Keeperbook. Refused too: giving the focus in the press's own event,

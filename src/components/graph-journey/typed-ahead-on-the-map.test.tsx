@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { type ComponentType, useLayoutEffect } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { chooseRoomSize } from "@/lib/room/rooms";
-import { awaitField, BUSY_MS, OPENS_MS, OVERTAKEN_MS, STEP_MS } from "@/lib/typed-ahead";
+import { awaitField, OPENS_MS, OVERTAKEN_MS } from "@/lib/typed-ahead";
+import { freeFor } from "@/test/letter-turn";
 import { button, list, onAWideMap, press, standsOn } from "@/test/places-list-rig";
 import { goToView, inTheShell, leaveRoom, roomBox } from "@/test/river-in-the-shell-rig";
 import { crumbs, gate, river, settle } from "@/test/river-map-rig";
@@ -30,14 +31,8 @@ const late = (event: Event, ago: number, on: Element = document.activeElement ??
 const key = (which: string) =>
   new KeyboardEvent("keydown", { key: which, bubbles: true, cancelable: true });
 
-/** Longer than a late letter waits, by the page's free time as it counts that itself: a machine under load is not free. */
-const itsTime = async () => {
-  for (let left = OVERTAKEN_MS + OPENS_MS; left > 0; ) {
-    const asked = performance.now();
-    await settle(STEP_MS);
-    if (performance.now() - asked <= BUSY_MS) left -= STEP_MS;
-  }
-};
+/** Longer than a late letter waits, for its press and for what that opens. */
+const itsTime = () => freeFor(OVERTAKEN_MS + OPENS_MS);
 
 const nowhere = () => act(() => (document.activeElement as HTMLElement | null)?.blur());
 
@@ -233,7 +228,7 @@ describe("what is typed right after a press", () => {
     act(() => (document.activeElement as HTMLElement | null)?.blur());
     river().querySelector<HTMLElement>("[data-stone-button]")?.focus();
     press("l");
-    expect(light()).not.toBe(before);
+    await waitFor(() => expect(light()).not.toBe(before));
   });
 
   it("chooses a row of the list of places, and pins nothing", async () => {

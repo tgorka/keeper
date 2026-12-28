@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   awaitField,
   BUSY_MS,
+  IN_TIME_MS,
   LATE_MS,
   LONGEST_MS,
   OPENS_MS,
@@ -95,14 +96,20 @@ const written = () => vi.advanceTimersByTime(0);
 describe("nobody else's key", () => {
   it("is listened for while nothing waits", () => {
     const added = vi.spyOn(window, "addEventListener");
-    type("p");
+    type("Escape");
     type("x", 900);
     expect(added).not.toHaveBeenCalled();
-    type("p", 900);
-    expect(added.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
-    const gone = vi.spyOn(window, "removeEventListener");
-    vi.advanceTimersByTime(OVERTAKEN_MS);
-    expect(gone.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
+    for (const [ago, free] of [
+      [900, OVERTAKEN_MS],
+      [0, IN_TIME_MS],
+    ]) {
+      added.mockClear();
+      type("p", ago);
+      expect(added.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
+      const gone = vi.spyOn(window, "removeEventListener").mockClear();
+      vi.advanceTimersByTime(free);
+      expect(gone.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
+    }
     vi.restoreAllMocks();
   });
 
@@ -418,6 +425,7 @@ describe("a letter of the map's that comes late", () => {
       vi.restoreAllMocks();
       // The next one is the map's again.
       type("i");
+      vi.advanceTimersByTime(IN_TIME_MS);
       expect(did).toEqual(["i"]);
     });
   });
@@ -456,10 +464,84 @@ describe("a letter of the map's that comes late", () => {
     expect(field.value).toBe("p");
   });
 
-  it("does not wait in time, nor by another clock", () => {
-    type("p", LATE_MS - 1);
-    type("p", 1_000_000);
-    expect(did).toEqual(["p", "p"]);
+  it.each([
+    ["in time", LATE_MS - 1],
+    ["by another clock", 1_000_000],
+  ])("is none that comes %s, and waits so much less", (_, ago) => {
+    type("p", ago);
+    vi.advanceTimersByTime(IN_TIME_MS - 1);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(did).toEqual(["p"]);
+  });
+});
+
+describe("a letter of the map's that comes in time", () => {
+  it("has done its work within a tenth of a second on a page at rest, also where another is struck with it", () => {
+    type("p");
+    // Its press may be on its way in the first free step.
+    vi.advanceTimersByTime(STEP_MS);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(99 - STEP_MS);
+    expect(did).toEqual(["p"]);
+    type("p");
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type("i");
+    vi.advanceTimersByTime(99);
+    expect(did).toEqual(["p", "p", "i"]);
+  });
+
+  it.each([
+    2, 15, 38,
+  ])("is the field's where it overtook its press and is %i ms old", async (ago) => {
+    type("p", ago);
+    // What stood before the press in the webview's line keeps the page busy once more.
+    busy(300);
+    busy(900);
+    expect(did).toEqual([]);
+    await pressInto(field, 0, 1_400);
+    written();
+    expect(field.value).toBe("p");
+    expect(did).toEqual([]);
+  });
+
+  it.each([
+    ["after", 0, 900],
+    ["before", 900, 0],
+  ])("waits with a late one that came %s it as long as that", (_, first, second) => {
+    type("p", first);
+    type("i", second);
+    vi.advanceTimersByTime(OVERTAKEN_MS - 1);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(did).toEqual(["p", "i"]);
+  });
+
+  const asked = (key: string, how: KeyboardEventInit) =>
+    onceSure(made(new KeyboardEvent("keydown", { key, ...how }), 0), () => did.push(key));
+
+  it.each<[string, string, KeyboardEventInit]>([
+    ["an arrow", "ArrowDown", {}],
+    ["Enter", "Enter", {}],
+    ["Escape", "Escape", {}],
+    ["Home", "Home", {}],
+    ["a flag's chord", "1", { altKey: true }],
+    ["another chord", "p", { ctrlKey: true }],
+    ["one that is held down", "p", { repeat: true }],
+  ])("is not %s, which acts at once", (_, key, how) => {
+    asked(key, how);
+    expect(did).toEqual([key]);
+  });
+
+  it.each<[string, string, KeyboardEventInit]>([
+    ["with Caps Lock", "P", {}],
+    ["for a step back", "[", {}],
+    ["with a Mac's Option, for a flag", "¡", { altKey: true, code: "Digit1" }],
+  ])("may be one that is written %s", (_, key, how) => {
+    asked(key, how);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(IN_TIME_MS);
+    expect(did).toEqual([key]);
   });
 });
 
@@ -532,6 +614,7 @@ describe("a field that is on its way", () => {
     stop(over);
     did.length = 0;
     type("p");
+    vi.advanceTimersByTime(IN_TIME_MS);
     expect(did).toEqual(["p"]);
     field.focus();
     written();
@@ -614,6 +697,7 @@ describe("a field that is on its way", () => {
     expect(typedAhead()).toEqual(["f", "i", "Enter"]);
     expect(typedAhead()).toEqual([]);
     type("p");
+    vi.advanceTimersByTime(IN_TIME_MS);
     expect(did).toEqual(["p"]);
   });
 });

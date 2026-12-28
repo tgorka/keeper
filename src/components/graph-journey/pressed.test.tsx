@@ -6,6 +6,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
+import { itsTurn } from "@/test/letter-turn";
 import {
   answer,
   crumbs,
@@ -169,6 +170,7 @@ describe("the inspector that comes late", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close inspector" }));
     expect(panel()).toBeNull();
     fireEvent.keyDown(document.activeElement as Element, { key: "i" });
+    await itsTurn();
     expect(panel()).toBeInTheDocument();
     expect(late.loads).toHaveBeenCalledOnce();
   });
@@ -181,6 +183,7 @@ describe("the inspector that comes late", () => {
     stone.focus();
     fireEvent.keyDown(stone, { key: "i" });
     fireEvent.keyDown(stone, { key: "i" });
+    await itsTurn();
     option("Inspector");
     expect(document.body).toHaveFocus();
     pressEscape();
@@ -291,7 +294,7 @@ describe("the filter whose chips come late", () => {
     expect(field()).toHaveFocus();
     fireEvent.keyDown(field() as HTMLElement, { key: "l" });
     fireEvent.change(field() as HTMLElement, { target: { value: "l" } });
-    await settle();
+    await itsTurn();
     expect(light()).toBe(was);
     expect(chips() === null).toBe(late !== null);
     await late?.come();
