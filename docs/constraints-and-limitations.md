@@ -94,7 +94,7 @@ risk sections.
 Reviewed **2026-10-25**. The ends were set **2026-12-23**: 2027-01-31 for the updater's
 `zip`, the sign-in's `rsa`, `crypto-bigint` and `curve25519-dalek`, so that somebody looks at them
 again soon, and 2027-03-31 for what is only unmaintained; confirmed by the coordinating agent of the
-companion initiative, the owner told. `src-tauri/deny.toml` lists individual, dated waivers;
+companion initiative, the owner told. `zbus` was added on **2026-12-27**, also until 2027-03-31. `src-tauri/deny.toml` lists individual, dated waivers;
 these are accepted limitations, not patched vulnerabilities. Run `bun run check:advisories`
 after changing the dependency graph. New advisory IDs still fail.
 
@@ -164,6 +164,11 @@ after changing the dependency graph. New advisory IDs still fail.
   `openidconnect -> ed25519-dalek 2`. The fault is in the AVX-512 backend, which 4.x builds on nightly Rust alone.
   Matrix's own is on the mended 5.1. Follow-up: an openidconnect on 5.1.
 
+- **zbus / RUSTSEC-2026-0724** (waived 2026-12-27): zbus 5 on Linux alone, in keeper's own crates and under
+  `tauri-plugin-opener`, `tauri-plugin-single-instance` and `notify-rust`. A local program can cut keeper off
+  from D-Bus until it connects again or is restarted; nothing leaks. Mended in 6.9, while both Tauri plugins
+  require zbus 5. Follow-up: zbus 6.9 throughout, once both are on zbus 6.
+
 `bun run check:advisories` holds the lock file against the advisories of the day
 (`.github/workflows/advisories.yml`: every day, and when `src-tauri/Cargo.lock` or the
 waivers change). It needs the network, so it is no part of a commit's or a push's hooks.
@@ -180,7 +185,6 @@ the dependency that owns it, rather than substituting an incompatible transitive
 | RUSTSEC-2026-0371 | `zbus_names` | `zbus` / `zbus_macros`, through `notify-rust` and `tauri-plugin-opener` | Upgrade those parents to their zbus 6 integration (names moved into zbus). |
 | RUSTSEC-2026-0370 | `zvariant` | `zbus` / `zbus_macros` / `zbus_names`, through `notify-rust` and `tauri-plugin-opener` | Upgrade those parents to their zbus 6 integration (wire format moved into zbus). |
 | RUSTSEC-2026-0372 | `zvariant_derive` | `zvariant`, through the same zbus 5 parents | Upgrade those parents to their zbus 6 integration (derives moved into zbus). |
-| RUSTSEC-2026-0724 | `zbus` | Linux only: keeper's own crates, `tauri-plugin-opener`, `tauri-plugin-single-instance`, `notify-rust` | Move all of them to zbus 6.9 once both Tauri plugins are on zbus 6. |
 
 ## Linux desktop (verified 2026-08-02 on Ubuntu 26.04 + XFCE/ayatana; Lane L, 2026-12-14)
 

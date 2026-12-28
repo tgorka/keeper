@@ -1024,7 +1024,7 @@ struct Raw(std::os::unix::net::UnixStream);
 
 impl Raw {
     fn on(bus: &Bus) -> Self {
-        use std::io::Write as _;
+        use std::io::{Read as _, Write as _};
         use std::os::linux::net::SocketAddrExt as _;
         use std::os::unix::net::{SocketAddr, UnixStream};
         let part = |name: &str| {
@@ -1054,6 +1054,14 @@ impl Raw {
             .and_then(|hello| hello.interface("org.freedesktop.DBus"))
             .and_then(|hello| hello.build(&()));
         raw.send(&hello.unwrap(), 0);
+        // Its name is on the bus once the answer says it.
+        let mut said = Vec::new();
+        while !said.windows(3).any(|part| part == b":1.") {
+            let mut part = [0; 512];
+            let read = raw.0.read(&mut part).unwrap();
+            assert!(read > 0, "the bus hung up");
+            said.extend_from_slice(&part[..read]);
+        }
         raw
     }
 
@@ -1075,13 +1083,20 @@ async fn on_it(asks: &fdo::DBusProxy<'_>) -> Vec<String> {
 }
 
 /// RUSTSEC-2026-0724: zbus 5 reads no further on a connection once a message with a flag it does not
-/// know came on it, and any program of the person's may send one. The holder connects again: nobody is
-/// locked out by it, and a logout after it is heard, not waited out.
+/// know came on it, and a local program may send one. The holder connects again by itself: the key stays
+/// where it is, a keeperd still gets its line, and logind's word of a logout is heard on the new
+/// connection, with the next poll 60 seconds away.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_that_silences_a_connection_hides_no_logout() {
-    let mut machine = Machine::new().await;
+    let slow_poll = Pace {
+        look: Duration::from_secs(60),
+        ..Machine::default_pace()
+    };
+    let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
     machine.unlock().await.unwrap();
     let open = machine.becomes(is_open).await;
+    // Let session_ends install its AddMatch rules.
+    sleep(Duration::from_millis(200)).await;
     let mut raw = Raw::on(&machine.bus);
     let own = zbus::connection::Builder::address(machine.bus.1.as_str())
         .unwrap()
@@ -1107,11 +1122,24 @@ async fn a_message_that_silences_a_connection_hides_no_logout() {
         .await
         .expect("a cut connection is made again; or zbus reads on now, and the waiver can go");
     assert_eq!(*machine.reported.borrow(), open);
+    // The other bus was cut as well.
+    let line = machine.line().await.unwrap();
+    database(&line).await.unwrap();
+    drop(line);
 
-    let since = Instant::now();
+    sleep(Duration::from_millis(500)).await;
     machine.said.lock().unwrap().sessions.clear();
+    let services = machine.services.as_ref().unwrap();
+    let logind = services
+        .object_server()
+        .interface::<_, Logind>("/org/freedesktop/login1")
+        .await
+        .unwrap();
+    let session = ObjectPath::try_from("/session/1").unwrap();
+    Logind::session_removed(logind.signal_emitter(), "1", session)
+        .await
+        .unwrap();
     assert_eq!(machine.ended().await, Ended::Renew);
-    assert!(since.elapsed() < machine.system().pace.silence);
 }
 
 /// Where nobody sits, no key is taken: there would be no logout to end it.
