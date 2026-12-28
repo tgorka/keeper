@@ -31,6 +31,8 @@ struct Server {
     not_pulled: Mutex<Option<&'static str>>,
     /// A domain whose `Opener::open` fails (for simultaneous-departure error tests).
     fail_open: Mutex<Option<&'static str>>,
+    /// It was asked for: the protected store is locked from then on.
+    locked: Arc<AtomicBool>,
     /// The replicas opened last, by domain.
     open: Mutex<BTreeMap<String, Arc<HubReplica>>>,
 }
@@ -42,6 +44,7 @@ impl Server {
             online: AtomicBool::new(true),
             not_pulled: Mutex::default(),
             fail_open: Mutex::default(),
+            locked: Arc::default(),
             open: Mutex::default(),
         })
     }
@@ -80,6 +83,7 @@ impl Opener for Server {
     /// server is online and the replica was opened with one.
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, keeper_ports::ReplicaError> {
         if *lock(&self.fail_open) == Some(spec.database.as_str()) {
+            self.locked.store(true, Ordering::SeqCst);
             return Err(keeper_ports::ReplicaError::Client(
                 "simulated open failure".to_owned(),
             ));
@@ -662,6 +666,28 @@ async fn a_default_that_is_not_here_is_not_taken_for_none() {
     let own = hq.old_versions_setting(Some("own")).remove(0);
     assert_eq!((own.layer, own.known), (Some(Layer::Drive), true));
     assert_eq!(own.fixed, None);
+
+    // So with what the search leaves out: a line written now would begin a list
+    // of the drive's own from nothing, and end the organisation's for it.
+    assert_eq!(hq.search_rules("own"), None);
+    let scans = Change::Line {
+        line: "files/scans".to_owned(),
+        leaves: Leaves::Name,
+    };
+    let vm = hq.search_leave_out("own", &scans, None).expect("a drive");
+    let why = vm.fixed.expect("a reason");
+    assert!(why.contains("not on this device now"), "{why}");
+    let documents = server.documents();
+    assert_eq!(
+        documents[2],
+        ("own", 1),
+        "how long versions are kept, alone"
+    );
+    server.publish("own", SEARCH_KEY, "version = 1\n");
+    lock(&server.open)["own"].sync_now();
+    assert!(hq.search_rules("own").is_some(), "its own list says it all");
+    let vm = hq.search_leave_out("own", &scans, None).expect("a drive");
+    assert_eq!((vm.from, vm.fixed, vm.said), (From::Drive, None, None));
     hq.shutdown().await;
 }
 
@@ -752,9 +778,9 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         restarted.shutdown().await;
     }
 
-    // 4. Simultaneous departure + `open_all` failure on another domain must
-    //    STILL persist the departed domain's `kept = true` state so an offline
-    //    restart does not reopen it.
+    // 4. A departure in an answer that is not applied to its end, as the store
+    //    locks while another domain opens, must STILL persist the departed
+    //    domain's `kept = true` state so an offline restart does not reopen it.
     let world = World::new();
     let server = Server::of(&["own", "crew", "makidrive", "extra"]);
     world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
@@ -770,6 +796,8 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
     std::fs::write(&sealed, b"sealed-waiting").expect("seed sealed");
 
     *lock(&server.fail_open) = Some("extra");
+    let locked = Arc::clone(&server.locked);
+    hq.set_may_work_now(Arc::new(move || !locked.load(Ordering::SeqCst)));
     let mut next_entries: Vec<DomainEntry> = hers()
         .into_iter()
         .filter(|entry| entry.name != "crew")
@@ -779,11 +807,16 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         hq.apply_discovery(generation(&hq), Ok(described(&next_entries)))
             .await
             .is_err(),
-        "open_all failure for extra should propagate"
+        "a store that locks meanwhile ends the answer early"
     );
     assert!(
-        hq.domains().borrow().is_kept("crew"),
-        "departed crew must be recorded as kept even when open_all fails for extra"
+        hq.unopened("extra").is_none(),
+        "it says nothing of the copy"
+    );
+    let kept = databases::load_domains(&world.data_dir(), &address);
+    assert!(
+        kept.is_kept("crew"),
+        "departed crew must be recorded as kept even when extra does not open"
     );
     hq.shutdown().await;
     *lock(&server.fail_open) = None;
@@ -796,7 +829,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             .databases
             .iter()
             .any(|db| db.name == "crew"),
-        "offline restart must not reopen crew after simultaneous open_all failure"
+        "offline restart must not reopen crew after such an answer"
     );
     assert_eq!(
         std::fs::read(&sealed).expect("sealed file untouched"),

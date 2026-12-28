@@ -349,6 +349,12 @@ impl Hq {
                 "Your drive's settings are not on this device yet. They come with its next sync.",
             );
         };
+        if self.organisation_beside(&personal_domain).is_err() {
+            return refused(
+                "The organisation's settings are not on this device now, so this cannot be \
+                 changed here yet.",
+            );
+        }
         let general = self.general_replica();
         let device = self.device_facts(class);
         let domain_refs: Vec<&str> = domains.iter().map(String::as_str).collect();
