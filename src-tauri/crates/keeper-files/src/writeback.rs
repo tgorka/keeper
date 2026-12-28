@@ -186,6 +186,15 @@ impl WriteBackProblem {
             Self::AfterASave => AFTER_A_SAVE_SENTENCE,
         }
     }
+
+    /// Whether it is a save that goes by itself later, and nothing is wrong with it.
+    #[must_use]
+    pub fn waits(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForNetwork | Self::ChangedWhileUploading | Self::AfterASave
+        )
+    }
 }
 
 /// One line of the folder card.

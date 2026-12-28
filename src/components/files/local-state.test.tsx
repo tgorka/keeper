@@ -432,6 +432,39 @@ describe("the drive card on a phone", () => {
     expect(screen.getByText("2 need attention")).toBeVisible();
   });
 
+  it("says folded how many saves wait, beside what needs the person", () => {
+    const line = (path: string, problem: WriteBackProblem) => ({
+      path,
+      escaped: null,
+      problem,
+      sentence: `Sentence of ${problem}.`,
+    });
+    const { unmount } = show({
+      writeBack: { ...writeBack, problems: [line("a.md", "waitingForNetwork")] },
+    });
+    expect(screen.getByText("1 waiting")).toBeVisible();
+    expect(screen.queryByText(/attention/)).toBeNull();
+    unmount();
+    const second = show({
+      writeBack: {
+        ...writeBack,
+        problems: [
+          line("a.md", "waitingForNetwork"),
+          line("a.md", "afterASave"),
+          line("b.md", "afterASave"),
+          line("c.md", "failed"),
+          line("d", "movedAsNew"),
+        ],
+      },
+    });
+    expect(screen.getByText("2 waiting")).toBeVisible();
+    expect(screen.getByText("1 needs attention")).toBeVisible();
+    second.unmount();
+    // What is still being written is no save that waits: it goes by itself in some seconds.
+    show({ writeBack });
+    expect(screen.queryByText(/waiting/)).toBeNull();
+  });
+
   it("never folds away what is wrong with the drive or its folder as a whole", () => {
     show({
       error: "The drive cannot be read.",

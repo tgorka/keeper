@@ -92,6 +92,8 @@ export function FilesPhonePane() {
   const [readOnly, setReadOnly] = useState<ReadOnlyRootVm | null>(null);
   /** Rust's sentence for the last thing that went wrong: one sink, one line. */
   const [notice, setNotice] = useState<string | null>(null);
+  /** What the last refresh said of what goes on by itself, as a save that waits for the network. */
+  const [word, setWord] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   // "Open in Files" from another view: open the drive the waiting target names; its browser takes
@@ -112,6 +114,7 @@ export function FilesPhonePane() {
 
   const back = () => {
     setNotice(null);
+    setWord(null);
     if (readOnly !== null) {
       setReadOnly(null);
     }
@@ -123,13 +126,15 @@ export function FilesPhonePane() {
     }
     setRefreshing(true);
     setNotice(null);
+    setWord(null);
     let failure: string | null = null;
     try {
       try {
-        const sentences = await filesPhoneRound();
-        if (sentences.length > 0) {
-          failure = sentences.join(" ");
+        const { failed, goesOn } = await filesPhoneRound();
+        if (failed.length > 0) {
+          failure = failed.join(" ");
         }
+        setWord(goesOn.length > 0 ? goesOn.join(" ") : null);
       } catch (raw: unknown) {
         logFailure("phoneFiles.phoneRound")(raw);
         failure = syncErrorMessage(raw);
@@ -293,6 +298,14 @@ export function FilesPhonePane() {
           className="shrink-0 border-border border-b bg-destructive/10 px-4 py-2 text-destructive text-sm"
         >
           {notice}
+        </p>
+      )}
+      {word !== null && (
+        <p
+          role="status"
+          className="shrink-0 border-border border-b px-4 py-2 text-muted-foreground text-sm"
+        >
+          {word}
         </p>
       )}
       {body}

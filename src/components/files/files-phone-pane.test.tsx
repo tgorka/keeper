@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
+import type { PhoneRoundVm } from "@/lib/ipc/gen/PhoneRoundVm";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { filesTargetStore, showEntryInFiles } from "@/lib/stores/files-target";
 
@@ -11,7 +12,7 @@ const filesReadonlyList = vi.fn(
   },
 );
 const filesReadonlyGet = vi.fn(async (_domain: string, _entryId: string): Promise<void> => {});
-const filesPhoneRound = vi.fn(async (): Promise<string[]> => []);
+const filesPhoneRound = vi.fn(async (): Promise<PhoneRoundVm> => ({ failed: [], goesOn: [] }));
 const filesRoles = vi.fn(
   async (_domain: string, _drive: string): Promise<Record<string, string>> => ({}),
 );
@@ -57,7 +58,7 @@ beforeEach(() => {
   filesReadonlyGet.mockReset();
   filesReadonlyGet.mockResolvedValue(undefined);
   filesPhoneRound.mockReset();
-  filesPhoneRound.mockResolvedValue([]);
+  filesPhoneRound.mockResolvedValue({ failed: [], goesOn: [] });
   filesRoles.mockReset();
   filesRoles.mockResolvedValue({});
 });
@@ -357,7 +358,7 @@ describe("Files on the phone — keeper-files drive and foreground round (119.5)
     capabilitiesStore.getState().applySnapshot(PHONE);
     seedWritableDrive();
     const sentence = "tgdrive is over its 2 GiB phone budget.";
-    filesPhoneRound.mockResolvedValue([sentence]);
+    filesPhoneRound.mockResolvedValue({ failed: [sentence], goesOn: [] });
 
     render(<FilesPhonePane />);
     fireEvent.click(
@@ -370,5 +371,31 @@ describe("Files on the phone — keeper-files drive and foreground round (119.5)
     await waitFor(() => expect(filesPhoneRound).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole("alert")).toHaveTextContent(sentence);
     await waitFor(() => expect(filesReadonlyRoots.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("says in the ordinary tone what waits, and only a refusal as a failure", async () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    seedWritableDrive();
+    const waits = "Waiting for the network. It stays here and goes up when keeper is back online.";
+    const refused = "The drive refuses this name.";
+    filesPhoneRound.mockResolvedValue({ failed: [], goesOn: [waits] });
+
+    render(<FilesPhonePane />);
+    fireEvent.click(
+      await screen.findByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-tgdrive`),
+    );
+    await screen.findByTestId("files-read-only-row-e-notes");
+    fireEvent.click(screen.getByRole("button", { name: FILES_REFRESH_LABEL }));
+    expect(await screen.findByText(waits)).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    filesPhoneRound.mockResolvedValue({ failed: [refused], goesOn: [waits] });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: FILES_REFRESH_LABEL })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: FILES_REFRESH_LABEL }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(refused);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(waits);
+    expect(screen.getByText(waits)).toHaveAttribute("role", "status");
   });
 });

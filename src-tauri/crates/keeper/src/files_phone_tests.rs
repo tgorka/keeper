@@ -255,10 +255,7 @@ fn s1195_ac1_the_phones_folder_is_assigned_with_no_url_or_credential() {
     // unpinned file virtual.
     let mut wb = WriteBack::new().without_watcher();
     let sentences = phone_round(&files, &mut wb);
-    assert!(
-        sentences.is_empty(),
-        "unexpected round sentences: {sentences:?}"
-    );
+    assert_eq!(sentences, PhoneRoundVm::default());
     assert!(assigned.join("10-notes/welcome.md").is_file());
     assert!(!assigned.join("docs/archive.bin").exists());
 }
@@ -325,7 +322,7 @@ fn s1195_m1_a_moved_container_keeps_the_drives_binding() {
     let folder = assign_phone_folder(&platform, &before, &files, DRIVE, &drive_id)
         .expect("assign in container A");
     let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
-    assert!(phone_round(&files, &mut wb).is_empty());
+    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
     let note = folder.join("10-notes/welcome.md");
     assert!(note.is_file());
     let generation = files.local_store().folder_generation(DRIVE).expect("gen");
@@ -404,7 +401,7 @@ fn what_waits_on_a_phone_is_on_the_drives_card() {
     let folder = assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id)
         .expect("assign phone folder");
     let mut wb = phone_write_back(DOMAIN).with_settle_ms(0);
-    assert!(phone_round(&files, &mut wb).is_empty());
+    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
 
     world.store.set_reachable(false);
     replica.set_online(false);
@@ -413,9 +410,10 @@ fn what_waits_on_a_phone_is_on_the_drives_card() {
     }
     let _ = phone_round(&files, &mut wb);
     for round in 0..3 {
-        let sentences = phone_round(&files, &mut wb);
-        assert_eq!(sentences.len(), 1, "round {round}: {sentences:?}");
-        assert!(sentences[0].contains("Waiting for the network"));
+        let said = phone_round(&files, &mut wb);
+        assert_eq!(said.failed, Vec::<String>::new(), "round {round}");
+        assert_eq!(said.goes_on.len(), 1, "round {round}: {said:?}");
+        assert!(said.goes_on[0].contains("Waiting for the network"));
         let card = crate::files_ipc::write_back_card(DOMAIN, DRIVE).expect("the drive's card");
         let mut named: Vec<_> = card.problems.iter().map(|line| &*line.path).collect();
         named.sort_unstable();
@@ -429,7 +427,7 @@ fn what_waits_on_a_phone_is_on_the_drives_card() {
     world.store.set_reachable(true);
     replica.set_online(true);
     replica.pull();
-    assert!(phone_round(&files, &mut wb).is_empty());
+    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
     let card = crate::files_ipc::write_back_card(DOMAIN, DRIVE).expect("the drive's card");
     assert!(card.problems.is_empty(), "{:?}", card.problems);
 }
@@ -471,7 +469,7 @@ async fn a_start_without_the_server_finds_the_notes_vault() {
             .filter_map(crate::notes_files::register_drive)
             .collect();
     });
-    assert_eq!(sentences, Vec::<String>::new());
+    assert_eq!(sentences, PhoneRoundVm::default());
     assert_eq!(
         vaults.len(),
         1,
@@ -636,7 +634,7 @@ fn an_empty_folder_is_a_vault_once_the_drive_has_its_folder_here() {
         let found = vaults();
         assert_eq!(found.len(), 1);
         assert!(folder.join("round six").is_dir());
-        assert!(phone_round(&files, &mut wb).is_empty());
+        assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
     }
 }
 
@@ -847,5 +845,78 @@ mod on_its_own {
         .expect("files");
         let keeper = Running::over(Phone::of(&replica, files, 1)).await;
         keeper.sends_by_itself(&world, "line A\n").await;
+    }
+}
+
+/// A phone with the drive's one note on it, `text` saved over it here and another version of it in
+/// the drive: what keeper fetches is not written over the person's own.
+fn saved_over(
+    settle_ms: u64,
+    path: &str,
+    text: &str,
+) -> (World, Arc<FilesReplica>, Files, WriteBack, [TempDir; 2]) {
+    let world = World::new();
+    let id = world.file(path, b"# Before\n");
+    let (replica, files, state) = fresh_files(&world, "phone.1");
+    files.set_roles(DRIVE, &phone_roles()).expect("roles");
+    let data_dir = TempDir::new().expect("data_dir");
+    let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
+    let drive_id = files.reference(DRIVE).drive_id();
+    let folder =
+        assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id).expect("folder");
+    let mut rules = files.local_store().pin_rules(DRIVE).expect("rules");
+    rules.push(path.to_owned());
+    files.set_pin_rules(DRIVE, &rules).expect("pinned");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(settle_ms);
+    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
+    let here = folder.join(path);
+    assert_eq!(std::fs::read(&here).expect("it is here"), b"# Before\n");
+
+    std::fs::write(&here, text).expect("saved");
+    let theirs = b"# Theirs, and longer\n";
+    let cid = world.store.seed(theirs);
+    world
+        .server
+        .replace_file("ana", &id, &cid, theirs.len() as u64);
+    replica.pull();
+    (world, replica, files, wb, [state, data_dir])
+}
+
+/// Seen on the emulator (2026-12-28): "… is not the file keeper put there" in red of a person's own
+/// note, while it settled and while it waited for the network.
+#[test]
+fn a_save_that_settles_or_waits_is_not_told_as_a_strangers() {
+    let note = "10-notes/welcome.md";
+    let (_world, _replica, files, mut wb, _dirs) = saved_over(60_000, note, "# Mine\n");
+    assert_eq!(
+        phone_round(&files, &mut wb),
+        PhoneRoundVm::default(),
+        "it settles"
+    );
+
+    let (world, replica, files, mut wb, _dirs) = saved_over(0, note, "# Mine\n");
+    world.store.set_reachable(false);
+    replica.set_online(false);
+    for round in 0..4 {
+        let said = phone_round(&files, &mut wb);
+        assert_eq!(said.failed, Vec::<String>::new(), "round {round}");
+        if round == 3 {
+            assert_eq!(said.goes_on.len(), 1, "it waits: {said:?}");
+        }
+    }
+}
+
+/// What keeper does not send is no save that waits: that its place is taken is told, each time.
+#[test]
+fn a_file_that_keeper_cannot_send_is_still_told() {
+    let path = "temp/list.md";
+    let (_world, _replica, files, mut wb, _dirs) = saved_over(0, path, "# Mine\n");
+    let told = LocalRefusal::Modified {
+        path: path.to_owned(),
+    };
+    for _ in 0..3 {
+        let said = phone_round(&files, &mut wb);
+        assert_eq!(said.failed, [told.sentence()]);
+        assert_eq!(said.goes_on, Vec::<String>::new());
     }
 }

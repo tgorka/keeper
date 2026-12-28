@@ -251,12 +251,21 @@ function releaseModeLine(mode: ReleaseMode | null): string {
   }
 }
 
-/** What keeper goes on with by itself: it is listed, and asks nothing of the person. */
-const GOES_ON: ReadonlySet<WriteBackProblem> = new Set([
+/** The saves that wait to be sent, and go by themselves (`WriteBackProblem::waits`). */
+const WAITS: ReadonlySet<WriteBackProblem> = new Set([
   "waitingForNetwork",
   "changedWhileUploading",
-  "movedAsNew",
+  "afterASave",
 ]);
+
+/** What keeper goes on with by itself: it is listed, and asks nothing of the person. */
+const GOES_ON: ReadonlySet<WriteBackProblem> = new Set([...WAITS, "movedAsNew"]);
+
+/** How many files of the drive's folder wait to be sent. */
+export function waitsToGo(writeBack: WriteBackVm | null): number {
+  const waiting = (writeBack?.problems ?? []).filter(({ problem }) => WAITS.has(problem));
+  return new Set(waiting.map(({ escaped, path }) => escaped ?? path)).size;
+}
 
 /** How many files of the drive's folder wait for the person: what the folded card says of them. */
 export function needsAttention(writeBack: WriteBackVm | null): number {
@@ -267,7 +276,7 @@ export function needsAttention(writeBack: WriteBackVm | null): number {
 
 /**
  * The drive on this device. `folded` (a phone) keeps it to one line above the files, which counts what
- * needs the person; what is wrong with the drive or its folder as a whole is said in full above it.
+ * waits to be sent and what needs the person; what is wrong with the drive or its folder as a whole is said in full above it.
  */
 export function DriveCard({
   card,
@@ -307,7 +316,8 @@ export function DriveCard({
     ) : null;
 
   if (folded) {
-    const waiting = needsAttention(card.writeBack);
+    const wrong = needsAttention(card.writeBack);
+    const waiting = waitsToGo(card.writeBack);
     return (
       <section aria-label={label} className="flex flex-col gap-1 px-3 text-sm">
         {faults}
@@ -320,9 +330,10 @@ export function DriveCard({
               className="size-4 shrink-0 transition-transform group-open:rotate-90 motion-reduce:transition-none"
             />
             <span className="min-w-0 flex-1">{count}</span>
-            {waiting > 0 ? (
+            {waiting > 0 ? <span className="shrink-0">{waiting} waiting</span> : null}
+            {wrong > 0 ? (
               <span className="shrink-0 font-medium text-destructive">
-                {waiting} {waiting === 1 ? "needs" : "need"} attention
+                {wrong} {wrong === 1 ? "needs" : "need"} attention
               </span>
             ) : null}
           </summary>

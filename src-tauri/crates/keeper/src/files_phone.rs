@@ -10,7 +10,7 @@
 //! and `&mut WriteBack` so macOS tests exercise them directly; the Tauri
 //! lifecycle entry points are gated `#[cfg(not(desktop))]`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(desktop))]
@@ -21,11 +21,14 @@ use keeper_core::platform::Platform;
 use keeper_core::vm::IpcError;
 #[cfg(not(desktop))]
 use keeper_core::vm::IpcErrorCode;
-use keeper_files::writeback::WriteBack;
+use keeper_files::writeback::{WriteBack, WriteBackProblem};
 use keeper_files::Files;
+use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::roles::DeviceUse;
 use keeper_hq_client::vm::HqHolderVm;
 use keeper_hq_client::Hq;
+use serde::Serialize;
+use ts_rs::TS;
 
 /// Subfolder of the app data directory where a phone's keeper-files drive
 /// folders live (distinct from `sync` and `hq`).
@@ -121,50 +124,100 @@ pub(crate) fn assign_phone_folder(
     Ok(folder)
 }
 
-/// One phone round on an opened domain: run [`Files::on_round`] (pins and
-/// release sweeps) followed by [`Files::write_back`], returning every refusal
-/// or failure as a human-readable sentence.
-#[cfg_attr(desktop, allow(dead_code))]
-pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> Vec<String> {
-    let mut sentences = Vec::new();
-    // Each once: the files it is said of are on the drive's card.
-    let mut say = |sentence: String| {
-        if !sentences.contains(&sentence) {
-            sentences.push(sentence);
+/// What a round has to say to the person, each sentence once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PhoneRoundVm {
+    /// What keeper could not do, or will not.
+    pub failed: Vec<String>,
+    /// What waits, or was done another way: keeper goes on with it by itself.
+    pub goes_on: Vec<String>,
+}
+
+impl PhoneRoundVm {
+    fn fail(&mut self, sentence: String) {
+        if !self.failed.contains(&sentence) {
+            self.failed.push(sentence);
         }
-    };
+    }
+
+    fn go_on(&mut self, sentence: String) {
+        if !self.goes_on.contains(&sentence) {
+            self.goes_on.push(sentence);
+        }
+    }
+
+    fn add(&mut self, more: Self) {
+        more.failed.into_iter().for_each(|said| self.fail(said));
+        more.goes_on.into_iter().for_each(|said| self.go_on(said));
+    }
+}
+
+/// One phone round on an opened domain: run [`Files::on_round`] (pins and
+/// release sweeps) followed by [`Files::write_back`], and say what there is to say of it.
+///
+/// A pinned file with other bytes than keeper put there is not written over. Where these are the
+/// person's own save that settles, waits or went in this very round, nothing is wrong and nothing
+/// is said of it; of any other the person hears.
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> PhoneRoundVm {
+    let mut said = PhoneRoundVm::default();
+    let mut modified: Vec<((String, String), String)> = Vec::new();
     match files.on_round() {
         Ok(report) => {
             for pinned in &report.pins {
                 for refusal in &pinned.refused {
-                    say(refusal.sentence());
+                    match refusal {
+                        LocalRefusal::Modified { path } => {
+                            let at = (pinned.entry.entry.drive.clone(), path.clone());
+                            modified.push((at, refusal.sentence()));
+                        }
+                        _ => said.fail(refusal.sentence()),
+                    }
                 }
                 for (path, error) in &pinned.failed {
-                    say(format!("{path}: {error}"));
+                    said.fail(format!("{path}: {error}"));
                 }
             }
             for release in report.edge.iter().chain(report.scheduled.iter()) {
                 if let Some(sentence) = &release.sentence {
-                    say(sentence.clone());
+                    said.fail(sentence.clone());
                 }
                 for refusal in &release.refused {
-                    say(refusal.sentence());
+                    said.fail(refusal.sentence());
                 }
             }
         }
-        Err(error) => say(error.to_string()),
+        Err(error) => said.fail(error.to_string()),
     }
+    let mut own: HashSet<(String, String)> = HashSet::new();
     match files.write_back(wb) {
         Ok(report) => {
-            for drive in &report.drives {
-                for problem in &drive.problems {
-                    say(problem.sentence.clone());
+            for drive in report.drives {
+                let waiting = drive.problems.iter().filter(|line| line.problem.waits());
+                let saves = waiting
+                    .map(|line| &line.path)
+                    .chain(&drive.settling)
+                    .chain(&drive.uploaded);
+                own.extend(saves.map(|path| (drive.drive.clone(), path.clone())));
+                for line in drive.problems {
+                    if line.problem.waits() || line.problem == WriteBackProblem::MovedAsNew {
+                        said.go_on(line.sentence);
+                    } else {
+                        said.fail(line.sentence);
+                    }
                 }
             }
         }
-        Err(error) => say(error.to_string()),
+        Err(error) => said.fail(error.to_string()),
     }
-    sentences
+    for (at, sentence) in modified {
+        if !own.contains(&at) {
+            said.fail(sentence);
+        }
+    }
+    said
 }
 
 /// What keeps a domain's passes on a phone, with its drives' cards where the window reads them.
@@ -221,7 +274,7 @@ fn rounds(
     hq: &Hq,
     when: &'static str,
     placed: impl FnOnce(),
-) -> Vec<String> {
+) -> PhoneRoundVm {
     let names: Vec<String> = hq
         .domains()
         .borrow()
@@ -230,7 +283,7 @@ fn rounds(
         .map(|entry| entry.name.clone())
         .collect();
     forget_all_but(&names);
-    let mut sentences = Vec::new();
+    let mut said = PhoneRoundVm::default();
     let mut linked = Vec::new();
     for domain in &names {
         if let Some(link) = hq.domain_link(domain) {
@@ -259,7 +312,7 @@ fn rounds(
                 assign_phone_folder(platform, data_dir, &files, &drive.name, &drive_id)
             {
                 tracing::warn!(%domain, drive = %drive.name, %error, when, "files: phone folder assign failed");
-                sentences.push(error);
+                said.fail(error);
             }
         }
         if is_linked {
@@ -270,33 +323,35 @@ fn rounds(
     for (domain, files) in linked {
         let wb = domain_write_back(domain);
         let mut wb = wb.lock().unwrap_or_else(PoisonError::into_inner);
-        let domain_sentences = phone_round(&files, &mut wb);
-        for sentence in &domain_sentences {
+        let of_domain = phone_round(&files, &mut wb);
+        for sentence in of_domain.failed.iter().chain(&of_domain.goes_on) {
             tracing::info!(%domain, when, %sentence, "files: phone round");
         }
-        sentences.extend(domain_sentences);
+        said.add(of_domain);
     }
-    sentences
+    said
 }
 
 #[cfg(not(desktop))]
-fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
+fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> PhoneRoundVm {
     use tauri::Manager as _;
 
     let Some(hq) = crate::hq_ipc::service() else {
         forget_all_but(&[]);
-        return Vec::new();
+        return PhoneRoundVm::default();
     };
     let platform = Arc::clone(&app.state::<crate::ipc::AppState>().platform);
     let data_dir = match platform.data_dir() {
         Ok(dir) => dir,
         Err(error) => {
-            let sentence = format!("no data directory: {error}");
             tracing::warn!(%error, when, "files: phone round skipped");
-            return vec![sentence];
+            return PhoneRoundVm {
+                failed: vec![format!("no data directory: {error}")],
+                ..PhoneRoundVm::default()
+            };
         }
     };
-    let sentences = rounds(platform.as_ref(), &data_dir, &hq, when, || {
+    let said = rounds(platform.as_ref(), &data_dir, &hq, when, || {
         crate::notes_vault::register(app);
     });
     // A role may have followed its folder in the round, and the vaults' own files have come.
@@ -304,7 +359,7 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
     crate::sessions_root::refresh(app);
     // What an earlier run waited to send may have gone now.
     crate::picked_ipc::settle();
-    sentences
+    said
 }
 
 /// What `phone_wakes` asks of this shell.
@@ -382,12 +437,12 @@ pub(crate) fn arm_after_save() {
 /// Pull-to-refresh / manual keeper-files round on a phone (119.5).
 ///
 /// On phones runs the same foreground round on a blocking thread and returns
-/// any refusal or problem sentences; on desktop returns an empty list because
+/// what there is to say of it; on desktop nothing, because
 /// desktop runs its own background drivers.
 #[tauri::command]
 pub async fn files_phone_round(
     #[allow(unused_variables)] app: tauri::AppHandle,
-) -> Result<Vec<String>, IpcError> {
+) -> Result<PhoneRoundVm, IpcError> {
     #[cfg(not(desktop))]
     {
         let _ = APP.set(app.clone());
@@ -404,7 +459,7 @@ pub async fn files_phone_round(
     }
     #[cfg(desktop)]
     {
-        Ok(Vec::new())
+        Ok(PhoneRoundVm::default())
     }
 }
 
