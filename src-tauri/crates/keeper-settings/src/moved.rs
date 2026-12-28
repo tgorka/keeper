@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use keeper_ports::{Source, Unit};
 use keeper_settings_api::record::{parse_key, Device, RecordKey};
 
-use crate::device::{bind, BoundDevice, ThisDevice};
+use crate::device::{bind, bind_preserving_machine, BoundDevice, ThisDevice};
 use crate::records::{Applied, Written, VALUES};
 use crate::{Settings, SettingsError, Table, Translate};
 
@@ -138,6 +138,30 @@ pub fn link(
     this: &ThisDevice,
     now_ms: i64,
 ) -> Result<Option<(Settings, BoundDevice)>, SettingsError> {
+    link_with_policy(source, this, now_ms, false)
+}
+
+/// Like [`link`], preserving any existing non-`None` `machine` fingerprint on
+/// this client's bound `settings_devices` row from the same snapshot used for
+/// the bind write ([`bind_preserving_machine`]).
+///
+/// # Errors
+///
+/// As [`link`].
+pub fn link_preserving_machine(
+    source: Source,
+    this: &ThisDevice,
+    now_ms: i64,
+) -> Result<Option<(Settings, BoundDevice)>, SettingsError> {
+    link_with_policy(source, this, now_ms, true)
+}
+
+fn link_with_policy(
+    source: Source,
+    this: &ThisDevice,
+    now_ms: i64,
+    preserve_existing_machine: bool,
+) -> Result<Option<(Settings, BoundDevice)>, SettingsError> {
     source
         .replica
         .subscribe(Unit::of(OWNER_VARIABLE, &source.actor))?;
@@ -145,7 +169,11 @@ pub fn link(
     if !granted.contains(&source.actor) {
         return Ok(None);
     }
-    let bound = bind(&source, this, now_ms)?;
+    let bound = if preserve_existing_machine {
+        bind_preserving_machine(&source, this, now_ms)?
+    } else {
+        bind(&source, this, now_ms)?
+    };
     Ok(Some((
         Settings::linked(source, bound.device_id.clone()),
         bound,

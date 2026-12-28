@@ -200,6 +200,32 @@ fn adoptable(row: &DeviceRow, actor: &str, this: &ThisDevice, now_ms: i64) -> Re
 /// `SettingsError::Refused` when this installation's id is held by a record it may not
 /// adopt ([`find`]).
 pub fn bind(source: &Source, this: &ThisDevice, now_ms: i64) -> Result<BoundDevice, SettingsError> {
+    bind_with_policy(source, this, now_ms, false)
+}
+
+/// Like [`bind`], except when this client is already bound to a
+/// `settings_devices` row that carries a non-`None` `machine` fingerprint,
+/// that row's fingerprint is preserved from the **same** `devices()` snapshot
+/// used for the write (so a differing cached fingerprint or a concurrent
+/// replica update between two reads can never overwrite it).
+///
+/// # Errors
+///
+/// As [`bind`].
+pub fn bind_preserving_machine(
+    source: &Source,
+    this: &ThisDevice,
+    now_ms: i64,
+) -> Result<BoundDevice, SettingsError> {
+    bind_with_policy(source, this, now_ms, true)
+}
+
+fn bind_with_policy(
+    source: &Source,
+    this: &ThisDevice,
+    now_ms: i64,
+    preserve_existing_machine: bool,
+) -> Result<BoundDevice, SettingsError> {
     let rows = devices(source.replica.as_ref(), &source.actor)?;
     match find(&rows, &source.client, &source.actor, this, now_ms)? {
         Found::Bound(id) => {
@@ -207,12 +233,21 @@ pub fn bind(source: &Source, this: &ThisDevice, now_ms: i64) -> Result<BoundDevi
                 .iter()
                 .find(|r| r.client_id == source.client && r.device_id == id)
             {
+                let effective_machine = if preserve_existing_machine {
+                    row.machine.clone().or_else(|| this.machine.clone())
+                } else {
+                    this.machine.clone()
+                };
                 let changed = row.name != this.name
                     || row.version != this.version
-                    || row.machine != this.machine;
+                    || row.machine != effective_machine;
                 if changed {
                     let base_version = row.version_seq.filter(|&v| v > 0);
-                    upsert(source, &id, this, now_ms, base_version)?;
+                    let effective = ThisDevice {
+                        machine: effective_machine,
+                        ..this.clone()
+                    };
+                    upsert(source, &id, &effective, now_ms, base_version)?;
                 }
             }
             Ok(BoundDevice {
@@ -465,6 +500,58 @@ mod tests {
         assert_eq!(
             find(&[row], "client-me", "actor-1", &this, 2_000_000).expect("find"),
             Found::Create
+        );
+    }
+
+    #[test]
+    fn bind_preserving_machine_keeps_existing_row_fingerprint_even_on_metadata_update() {
+        use keeper_ports::{Replica as _, Unit};
+        use keeper_testkit::hub::Hub;
+
+        let hub = Hub::checking_settings();
+        let (source, replica) = hub.source("alpha", "ana", "desk.1");
+        replica
+            .subscribe(Unit::of("settings_owner", "ana"))
+            .expect("sub");
+        replica.sync_now();
+
+        let original_fp = "a".repeat(64);
+        let initial = ThisDevice {
+            device_id: "01JDEV00000000000000000001".into(),
+            name: "Desk".into(),
+            class: "desktop".into(),
+            platform: "linux".into(),
+            version: "0.14.3".into(),
+            machine: Some(original_fp.clone()),
+        };
+        let bound = bind_preserving_machine(&source, &initial, 100).expect("initial bind");
+        assert!(bound.created);
+        replica.sync_now();
+
+        // Update version AND pass a differing cached fingerprint: the upsert
+        // updates `version` while preserving `original_fp` from the same row
+        // snapshot used for the write.
+        let different_fp = "b".repeat(64);
+        let updated = ThisDevice {
+            version: "0.14.4".into(),
+            machine: Some(different_fp),
+            ..initial.clone()
+        };
+        let bound2 = bind_preserving_machine(&source, &updated, 200).expect("update bind");
+        assert!(!bound2.created);
+        assert_eq!(bound2.device_id, initial.device_id);
+        replica.sync_now();
+
+        let rows = devices(source.replica.as_ref(), "ana").expect("devices");
+        let row = rows
+            .iter()
+            .find(|r| r.client_id == "desk.1")
+            .expect("bound row");
+        assert_eq!(row.version, "0.14.4");
+        assert_eq!(
+            row.machine.as_deref(),
+            Some(original_fp.as_str()),
+            "existing row's fingerprint must be preserved from the same bind snapshot"
         );
     }
 }

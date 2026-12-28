@@ -17,7 +17,7 @@ use keeper_testkit::companion::{
 
 use super::state::{shelf_of, state};
 use super::{More, Slot};
-use crate::bench::{settle, soon, Bench, Marking};
+use crate::bench::{at_rest, settle, soon, Bench, Marking};
 use crate::{index, organize, Companion, Connection, Fault, Lent, Listing, Notice, Running};
 
 mod linked;
@@ -1202,7 +1202,8 @@ async fn a_status_that_finds_it_well_lists_at_once() {
         bench.fake.fail_next(method, error.clone());
         let running = bench.companion.start();
         soon(bench.fake.called(method, 1)).await;
-        settle().await;
+        // It waits now, or what is found next falls before that wait.
+        at_rest().await;
         bench.fake.fail_next("probe", CompanionError::NotYours);
         let calls = called(&bench).len();
         let read = || crate::status::status(&bench.companion);
@@ -1606,6 +1607,8 @@ async fn the_switch_off_ends_a_waiting_next() {
         soon(waiting).await.expect("joined"),
         Err(Fault::Unavailable(CompanionReason::Off))
     );
+    // The run reads the switch by itself before it lets go.
+    until(&bench.companion, |_| bench.fake.watching() == 0).await;
     settle().await;
     assert_eq!(called(&bench), calls);
     assert_eq!(bench.fake.watching(), 0, "the watch was dropped");

@@ -357,6 +357,13 @@ pub enum Role {
 /// (Story 3.4).
 pub const ABOUT_SUBJECT_MAX_BYTES: usize = 1_024;
 
+/// Most subjects kept of one conversation (Story 3.4).
+pub const ABOUT_SUBJECTS_KEPT: usize = 64;
+
+/// Most distinct subjects read of one conversation, before it is known which
+/// of them are there: one that is gone takes no place among those kept.
+pub const ABOUT_SUBJECTS_READ: usize = 128;
+
 /// Maximum Unicode scalar characters allowed in a quoted subject title
 /// (matches TypeScript `TITLE_MAX`, Story 3.4).
 pub const ABOUT_SUBJECT_TITLE_MAX_CHARS: usize = 120;
@@ -390,6 +397,8 @@ impl std::fmt::Debug for AboutSubjectLink {
 pub struct ParsedSubjectLine<'a> {
     pub title: &'a str,
     pub raw_uri: &'a str,
+    /// All that follows the subject's colon.
+    pub rest: &'a str,
 }
 
 impl std::fmt::Debug for ParsedSubjectLine<'_> {
@@ -732,28 +741,18 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
 ///   control/bidi/invisible chars, no embedded `keeper://` or
 ///   `dev.tgorka.keeper:` URI
 /// - Followed by `" (` + non-empty URI token with no whitespace/`(`/`)`/`"` + `):`
-/// - Followed ONLY by exact `\n\n` (LF blank separator), exact `\r\n\r\n`
-///   (CRLF blank separator), or immediate EOF (`rest.is_empty()`). Lone `\r`,
-///   single trailing `\n` or `\r\n`, and mixed line endings are rejected.
+///
+/// The title holds no `"` and the URI no `)`, so the first `):` after it ends
+/// the subject, and whatever follows is the person's text: the blank line that
+/// keeper leaves below its own line is cut off on some ways to the server, and
+/// what is typed then stands right behind the colon or one line break below.
 ///
 /// Callers MUST additionally validate `raw_uri` with `keeper_link_api::parse`,
 /// `Resource::Node`, exact `keeper_link_api::node_link` re-encoding equality,
 /// [`is_forbidden_subject_escape`], [`is_valid_subject_node_id`], and redaction.
 #[must_use]
 pub fn parse_about_subject_line(text: &str) -> Option<ParsedSubjectLine<'_>> {
-    let rest = text.strip_prefix("About \"")?;
-    let eol = rest.find(['\r', '\n']);
-    let (line_rest, tail) = match eol {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    let valid_tail = tail.is_empty() || tail.starts_with("\n\n") || tail.starts_with("\r\n\r\n");
-    if !valid_tail {
-        return None;
-    }
-
-    let before_close = line_rest.strip_suffix("):")?;
-    let (title, after_quote) = before_close.split_once('"')?;
+    let (title, after_quote) = text.strip_prefix("About \"")?.split_once('"')?;
     if title.trim().is_empty()
         || title.len() > ABOUT_SUBJECT_TITLE_MAX_BYTES
         || title.chars().count() > ABOUT_SUBJECT_TITLE_MAX_CHARS
@@ -764,7 +763,8 @@ pub fn parse_about_subject_line(text: &str) -> Option<ParsedSubjectLine<'_>> {
         return None;
     }
 
-    let raw_uri = after_quote.strip_prefix(" (")?;
+    let (raw_uri, after_link) = after_quote.strip_prefix(" (")?.split_once(')')?;
+    let rest = after_link.strip_prefix(':')?;
     if raw_uri.is_empty()
         || raw_uri.len() > ABOUT_SUBJECT_MAX_BYTES
         || raw_uri.contains(|c: char| {
@@ -777,7 +777,11 @@ pub fn parse_about_subject_line(text: &str) -> Option<ParsedSubjectLine<'_>> {
         return None;
     }
 
-    Some(ParsedSubjectLine { title, raw_uri })
+    Some(ParsedSubjectLine {
+        title,
+        raw_uri,
+        rest,
+    })
 }
 
 /// Whether `raw_uri` contains a forbidden percent escape: encoded `/`, `\`,
@@ -1356,8 +1360,16 @@ pub struct NeighbourFacts {
     pub note_tokens: Vec<NeighbourNoteToken>,
     /// Validated canonical explicit node subjects parsed from line 1 of
     /// completed local direct-user messages, newest first and deduplicated by
-    /// canonical URI (Story 3.4); omitted from [`std::fmt::Debug`].
+    /// canonical URI (Story 3.4); omitted from [`std::fmt::Debug`]. Read of
+    /// every such message, wherever it stands and however long it is, up to
+    /// [`ABOUT_SUBJECTS_READ`]. Where they are more than [`ABOUT_SUBJECTS_KEPT`],
+    /// what the first message names stands last, and is kept.
     pub explicit_subjects: Vec<AboutSubjectLink>,
+    /// Whether a subject may be missing from them: a message was not there or
+    /// came without its text, or more were named than are read. One that still
+    /// waits to be taken up is no such message. What limits the rest makes that
+    /// `partial`, not this.
+    pub subjects_partial: bool,
     /// `true` when any snapshot bound cut entries or the server reported omitted text/files.
     pub partial: bool,
 }
@@ -1369,6 +1381,7 @@ impl std::fmt::Debug for NeighbourFacts {
             .field("checkpoint_files", &self.checkpoint_files.len())
             .field("pulls", &self.pulls.len())
             .field("note_tokens", &self.note_tokens.len())
+            .field("subjects_partial", &self.subjects_partial)
             .field("partial", &self.partial)
             .finish()
     }
@@ -1728,6 +1741,7 @@ mod tests {
                 node_id: "SENTINEL-NODE".to_owned(),
                 uri: "keeper://d/SENTINEL-DOMAIN/node/SENTINEL-NODE".to_owned(),
             }],
+            subjects_partial: false,
             partial: true,
         };
         let printed = format!("{facts:?}");
@@ -1812,8 +1826,7 @@ mod tests {
     /// Story 3.4: `parse_about_subject_line` enforces byte-0 grammar,
     /// non-empty/non-blank title (`1..=120` scalars, `<= 480` UTF-8 bytes),
     /// exact Unicode joiner and variation-selector predecessor rules shared
-    /// with TypeScript `subject.ts`, and ONLY exact `\n\n`, exact `\r\n\r\n`,
-    /// or immediate EOF after `:`.
+    /// with TypeScript `subject.ts`, and leaves what follows `):` to the text.
     #[test]
     fn parse_about_subject_line_enforces_strict_grammar_parity() {
         let max_ascii_title = "a".repeat(ABOUT_SUBJECT_TITLE_MAX_CHARS);
@@ -1825,6 +1838,15 @@ mod tests {
             max_ascii.as_str(),
             max_utf8.as_str(),
             "About \"Title\" (keeper://d/work/node/n1):",
+            "About \"Title\" (keeper://d/work/node/n1):\n",
+            "About \"Title\" (keeper://d/work/node/n1):\r",
+            "About \"Title\" (keeper://d/work/node/n1):\r\n",
+            "About \"Title\" (keeper://d/work/node/n1):\r\n\nHi",
+            "About \"Title\" (keeper://d/work/node/n1):\n\r\nHi",
+            "About \"Title\" (keeper://d/work/node/n1):\r\rHi",
+            "About \"Title\" (keeper://d/work/node/n1):\nHi",
+            "About \"Title\" (keeper://d/work/node/n1):Hi",
+            "About \"Title\" (keeper://d/work/node/n1): Hi (keeper://d/work/node/n2):",
             "About \"\u{0628}\u{200c}\u{0647}\" (keeper://d/work/node/n1):\n\nHi",
             "About \"👩\u{200d}🔬\" (keeper://d/work/node/n1):\n\nHi",
             "About \"☀\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
@@ -1849,12 +1871,12 @@ mod tests {
         for bad in [
             "About \"\" (keeper://d/work/node/n1):\n\nHi",
             "About \"   \" (keeper://d/work/node/n1):\n\nHi",
-            "About \"Title\" (keeper://d/work/node/n1):\n",
-            "About \"Title\" (keeper://d/work/node/n1):\r",
-            "About \"Title\" (keeper://d/work/node/n1):\r\n",
-            "About \"Title\" (keeper://d/work/node/n1):\r\n\nHi",
-            "About \"Title\" (keeper://d/work/node/n1):\n\r\nHi",
-            "About \"Title\" (keeper://d/work/node/n1):\r\rHi",
+            "About \"Title\" (keeper://d/work/node/n1)",
+            "About \"Title\" (keeper://d/work/node/n1) Hi",
+            "About \"Title\" (keeper://d/work/node/n1)\n\nHi",
+            "About \"Title\" (keeper://d/work/node/n1)\n:Hi",
+            "About \"Ti\ntle\" (keeper://d/work/node/n1):Hi",
+            "About \"Title\" (keeper://d/work/node/n1\n):Hi",
             // Conditional joiners / variation selectors after disallowed predecessors:
             "About \"é\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
             "About \"é\u{200c}\" (keeper://d/work/node/n1):\n\nHi",
@@ -1999,6 +2021,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("shared valid vector {name:?} failed: {text:?}"));
             assert_eq!(parsed.title, want_title, "title mismatch on {name:?}");
             assert_eq!(parsed.raw_uri, want_uri, "uri mismatch on {name:?}");
+            let subject = format!("About \"{want_title}\" ({want_uri}):");
+            assert_eq!(
+                text.strip_prefix(subject.as_str()),
+                Some(parsed.rest),
+                "rest mismatch on {name:?}"
+            );
+            let body = entry["body"].as_str().expect("body");
+            assert!(parsed.rest.ends_with(body), "body mismatch on {name:?}");
         }
 
         for entry in invalid {

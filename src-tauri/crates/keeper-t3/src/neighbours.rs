@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_ports::companion::{
-    AboutSubjectLink, CompanionError, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken,
-    NeighbourPull, WorktreeBase,
+    parse_about_subject_line, AboutSubjectLink, CompanionError, NeighbourCheckpointFile,
+    NeighbourFacts, NeighbourNoteToken, NeighbourPull, WorktreeBase, ABOUT_SUBJECTS_KEPT,
+    ABOUT_SUBJECTS_READ,
 };
 use serde_json::Value;
 
@@ -143,7 +144,13 @@ pub(crate) fn decode_snapshot(
         .get("projection")
         .filter(|value| value.is_object())
         .ok_or(CompanionError::Protocol)?;
-    decode_projection(expected_thread_id, expected_project_id, projection)
+    let mut facts = decode_projection(expected_thread_id, expected_project_id, projection)?;
+    // A server that sends only the latest part counts its positions from there.
+    if flag_indicates_partial(frame) {
+        facts.partial = true;
+        facts.subjects_partial = true;
+    }
+    Ok(facts)
 }
 
 /// Decode one thread `projection` object into [`NeighbourFacts`], strictly
@@ -184,12 +191,14 @@ pub(crate) fn decode_projection(
             &mut partial,
         )
     };
-    let (note_tokens, explicit_subjects) = extract_note_tokens_and_subjects(
+    let note_tokens = extract_note_tokens(
         expected_thread_id,
         actual_thread_id,
         &recent_visible,
         &mut partial,
     );
+    let (explicit_subjects, subjects_partial) =
+        extract_subjects(expected_thread_id, actual_thread_id, projection);
 
     Ok(NeighbourFacts {
         worktree,
@@ -197,6 +206,7 @@ pub(crate) fn decode_projection(
         pulls,
         note_tokens,
         explicit_subjects,
+        subjects_partial,
         partial,
     })
 }
@@ -726,6 +736,10 @@ pub(crate) enum DirectUserMessage<'a> {
     /// Proven direct user provenance, but text was omitted or missing (caller
     /// fails closed and marks snapshot partial).
     OmittedOrMissingText,
+    /// Proven direct user provenance, of a message the server has not completed
+    /// yet, as one that waits for the run before it, with its text where that is
+    /// there already.
+    NotYetCompleted { text: Option<&'a str> },
     /// Not a proven direct user message on this thread (missing proof fails closed).
     NotDirectUser,
 }
@@ -777,35 +791,115 @@ pub(crate) fn direct_user_message<'a>(
     };
     if decode::text(item, "threadId") != Some(expected_thread_id)
         || decode::text(item, "type") != Some("user_message")
-        || decode::text(item, "status") != Some("completed")
         || decode::text(item, "createdBy") != Some("user")
         || !matches!(decode::text(item, "creationSource"), Some("web" | "mobile"))
         || has_disallowed_provenance(entry, item)
     {
         return DirectUserMessage::NotDirectUser;
     }
-    match item.get("textOmitted") {
-        None | Some(Value::Null | Value::Bool(false)) => {}
-        Some(_) => return DirectUserMessage::OmittedOrMissingText,
-    }
-    match decode::text(item, "text") {
-        Some(msg_text) => DirectUserMessage::Text {
-            item,
-            text: msg_text,
-        },
-        None => DirectUserMessage::OmittedOrMissingText,
+    let text = match item.get("textOmitted") {
+        None | Some(Value::Null | Value::Bool(false)) => decode::text(item, "text"),
+        Some(_) => None,
+    };
+    match (decode::text(item, "status"), text) {
+        (Some("completed"), Some(text)) => DirectUserMessage::Text { item, text },
+        (Some("completed"), None) => DirectUserMessage::OmittedOrMissingText,
+        // Called off or taken back; or nothing says how it stands.
+        (Some("interrupted" | "failed" | "cancelled" | "rolled_back") | None, _) => {
+            DirectUserMessage::NotDirectUser
+        }
+        // Whatever else the server calls it, it goes on to one of these.
+        (Some(_), text) => DirectUserMessage::NotYetCompleted { text },
     }
 }
 
-fn extract_note_tokens_and_subjects(
+/// What the person's messages say the conversation is about, as
+/// [`NeighbourFacts::explicit_subjects`] orders it, and whether one of them may
+/// be missing.
+///
+/// keeper puts what the person has before them ahead of each message, so any may
+/// name another node. The snapshot holds the whole conversation, and of a
+/// message only [`line_one`] is looked at: unlike its links
+/// ([`extract_note_tokens`]), no subject is out of reach for being far back or
+/// having a long text under it.
+fn extract_subjects(
+    expected_thread_id: &str,
+    envelope_thread_id: &str,
+    projection: &Value,
+) -> (Vec<AboutSubjectLink>, bool) {
+    let mut partial = has_projection_truncation_flag(projection);
+    let items = match projection.get("visibleTurnItems") {
+        Some(Value::Array(items)) => items.as_slice(),
+        None | Some(Value::Null)
+            if projection
+                .get("turnItems")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty) =>
+        {
+            &[]
+        }
+        _ => return (Vec::new(), true),
+    };
+    let mut positioned: Vec<(u64, &Value)> = items
+        .iter()
+        .filter_map(|entry| Some((entry.get("position")?.as_u64()?, entry)))
+        .collect();
+    positioned.sort_by_key(|(position, _)| *position);
+    // Each stands at its own index, or one of them did not come.
+    partial |= positioned.len() != items.len()
+        || (0..)
+            .zip(&positioned)
+            .any(|(at, (position, _))| at != *position);
+
+    let mut subjects: Vec<AboutSubjectLink> = Vec::new();
+    let mut seen = HashSet::new();
+    // Of the message looked at last, which is the first one in the end.
+    let mut opening = None;
+    for (_, entry) in positioned.into_iter().rev() {
+        let text = match direct_user_message(expected_thread_id, envelope_thread_id, entry) {
+            DirectUserMessage::Text { text, .. }
+            | DirectUserMessage::NotYetCompleted { text: Some(text) } => text,
+            DirectUserMessage::OmittedOrMissingText => {
+                partial = true;
+                continue;
+            }
+            // What waits without its text says nothing yet, as if it were not sent.
+            DirectUserMessage::NotYetCompleted { text: None }
+            | DirectUserMessage::NotDirectUser => continue,
+        };
+        opening = crate::subject::parse_about_subject(line_one(text));
+        let Some(subject) = &opening else { continue };
+        if !seen.insert(subject.uri.clone()) {
+            continue;
+        }
+        if subjects.len() < ABOUT_SUBJECTS_READ {
+            subjects.push(subject.clone());
+        } else {
+            partial = true;
+        }
+    }
+    if let Some(opening) = opening.filter(|_| subjects.len() > ABOUT_SUBJECTS_KEPT) {
+        subjects.retain(|subject| subject.uri != opening.uri);
+        subjects.truncate(ABOUT_SUBJECTS_READ - 1);
+        subjects.push(opening);
+    }
+    (subjects, partial)
+}
+
+/// Line 1 of `text`, no further than a subject on it can reach.
+fn line_one(text: &str) -> &str {
+    let reach = text.floor_char_boundary(limits::NEIGHBOUR_SUBJECT_LINE_BYTES);
+    let line = &text[..reach];
+    line.split_once('\n').map_or(line, |(line, _)| line)
+}
+
+fn extract_note_tokens(
     expected_thread_id: &str,
     envelope_thread_id: &str,
     recent_visible: &[&Value],
     partial: &mut bool,
-) -> (Vec<NeighbourNoteToken>, Vec<AboutSubjectLink>) {
+) -> Vec<NeighbourNoteToken> {
     let mut note_tokens = Vec::new();
-    let mut explicit_subjects = Vec::new();
-    let mut seen_subjects = HashSet::new();
     let mut examined_candidates: usize = 0;
     let mut inspected_bytes: usize = 0;
 
@@ -820,7 +914,9 @@ fn extract_note_tokens_and_subjects(
                     *partial = true;
                     continue;
                 }
-                DirectUserMessage::NotDirectUser => continue,
+                DirectUserMessage::NotYetCompleted { .. } | DirectUserMessage::NotDirectUser => {
+                    continue
+                }
             };
         if msg_text.len() > limits::NEIGHBOUR_USER_MESSAGE_BYTES {
             *partial = true;
@@ -834,9 +930,13 @@ fn extract_note_tokens_and_subjects(
         inspected_bytes = next_bytes;
 
         let at_ms = decode::item_time(item);
-        let mut subject_for_message = crate::subject::parse_about_subject(msg_text);
-        let mut subject_recorded = false;
-        for word in msg_text.split_whitespace() {
+        // What a person types right behind the subject's colon is no part of
+        // its link: words are looked for on either side of that place.
+        let behind = crate::subject::parse_about_subject(msg_text)
+            .and_then(|_| parse_about_subject_line(msg_text))
+            .map_or(0, |line| line.rest.len());
+        let (line, rest) = msg_text.split_at(msg_text.len() - behind);
+        for word in line.split_whitespace().chain(rest.split_whitespace()) {
             if !is_keeper_candidate(word) {
                 continue;
             }
@@ -852,16 +952,6 @@ fn extract_note_tokens_and_subjects(
                 *partial = true;
                 continue;
             }
-            if !subject_recorded {
-                if let Some(subject) = subject_for_message.take() {
-                    if subject.uri == token {
-                        if seen_subjects.insert(subject.uri.clone()) {
-                            explicit_subjects.push(subject);
-                        }
-                        subject_recorded = true;
-                    }
-                }
-            }
             note_tokens.push(NeighbourNoteToken {
                 token: token.to_owned(),
                 at_ms,
@@ -869,5 +959,5 @@ fn extract_note_tokens_and_subjects(
         }
     }
 
-    (note_tokens, explicit_subjects)
+    note_tokens
 }

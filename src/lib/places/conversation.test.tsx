@@ -1170,6 +1170,7 @@ describe("the feed", () => {
         partial: false,
       });
 
+    const observed = getLocalObservationRevision();
     render(<ConversationPlace />);
     act(() => {
       showPlaces(["conversation"]);
@@ -1186,6 +1187,9 @@ describe("the feed", () => {
       await vi.advanceTimersByTimeAsync(NEIGHBOURS_BUSY_RETRY_MS - 100);
     });
     expect(neighboursCall).toHaveBeenCalledTimes(1);
+
+    // Busy, but what the message names may be known by now: who lists that asks again.
+    expect(getLocalObservationRevision()).toBe(observed + 1);
 
     // At 5 s: first retry runs and also gets busy (30 s per-identity cooldown still active).
     await act(async () => {

@@ -548,6 +548,11 @@ mod os_secrets {
         get(key)
     }
 
+    /// Non-mutating read for read-only previews.
+    pub fn get_quiet(key: &str) -> Result<Option<String>, String> {
+        get_in_place(key)
+    }
+
     pub fn set(key: &str, value: &str) -> Result<(), String> {
         entry(key)?
             .set_password(value)
@@ -602,6 +607,16 @@ mod os_secrets {
         match test_store() {
             Some(store) => store.get(key).map_err(|error| error.to_string()),
             None => linux_secrets::get_in_place(key),
+        }
+    }
+
+    /// Strictly non-mutating, non-prompting read for read-only previews
+    /// (Story S2): never moves a legacy keyutils copy into Secret Service and
+    /// never deletes anything.
+    pub fn get_quiet(key: &str) -> Result<Option<String>, String> {
+        match test_store() {
+            Some(store) => store.get(key).map_err(|error| error.to_string()),
+            None => linux_secrets::get_quiet(key),
         }
     }
 
@@ -822,6 +837,17 @@ impl Platform for DesktopPlatform {
         } else {
             os_secrets::get_in_place(key).map_err(worded)
         }
+    }
+
+    /// Non-mutating keychain read for Story S2 live preview: returns any
+    /// already-cached value, otherwise calls `os_secrets::get_quiet` (which on
+    /// Linux reads Secret Service / keyutils in-place with ZERO migration,
+    /// ZERO deletion, and ZERO unlock prompt).
+    fn keychain_get_readonly(&self, key: &str) -> Result<Option<String>, CoreError> {
+        if let Some(cached) = KEYCHAIN_CACHE.peek(key) {
+            return Ok(cached);
+        }
+        os_secrets::get_quiet(key).map_err(|error| PlatformError::Keychain(error).into())
     }
 
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
@@ -1750,6 +1776,24 @@ pub(crate) fn decode_header(headers: &tauri::http::HeaderMap, name: &str) -> Opt
         .filter(|s| !s.is_empty())
 }
 
+/// Whether `data_dir` is currently open for account settings preview and sync
+/// work (Story S2 single lock seam). Plain unprotected devices always return
+/// `true`; locked protected devices fail closed (`false`).
+#[must_use]
+pub(crate) fn may_work_now(data_dir: &Path) -> bool {
+    #[cfg(test)]
+    if test_shut::is_shut(data_dir) {
+        return false;
+    }
+    !keeper_keyed::is_dir_shut(data_dir)
+}
+
+/// Plain refusal sentence when [`may_work_now`] is `false`.
+#[must_use]
+pub(crate) fn locked_sentence() -> &'static str {
+    keeper_keyed::Why::Locked.sentence()
+}
+
 /// Current wall-clock time in milliseconds since the Unix epoch (UTC).
 ///
 /// A skewed clock is clamped (never panics), but the anomaly is surfaced via
@@ -1765,5 +1809,46 @@ pub(crate) fn now_ms() -> i64 {
             tracing::warn!("system clock is before the Unix epoch; clamping timestamp to 0");
             0
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_shut {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static SHUT_DIRS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(crate) struct Guard(PathBuf);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = map.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shut(dir: &Path) -> Guard {
+        let k = key(dir);
+        let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        *map.entry(k.clone()).or_insert(0) += 1;
+        Guard(k)
+    }
+
+    pub(crate) fn is_shut(dir: &Path) -> bool {
+        let k = key(dir);
+        let map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        map.keys().any(|root| k.starts_with(root))
     }
 }
