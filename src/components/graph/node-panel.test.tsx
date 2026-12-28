@@ -7,7 +7,7 @@ import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphSuggestionsVm } from "@/lib/ipc/gen/GraphSuggestionsVm";
 import { leaveKeepingDrafts, purgeDrafts, rescueAllKeptDrafts } from "@/lib/kept-drafts";
-import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
+import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import { SUGGEST_DELAY_MS } from "./graph-combobox";
 import { NodePanel, WAITING_POLL_MS } from "./node-panel";
 
@@ -648,8 +648,14 @@ describe("the node panel", () => {
         .fn<() => Promise<GraphNodeAnswerVm>>()
         .mockResolvedValue(answer(withValue(editedB)));
       render(<NodePanel load={loadB} loadKey="N1" />);
-      expect(await screen.findByRole("textbox", { name: label })).toHaveValue("Ordinary draft X");
+      // The newer text stands, and what was typed over the older one waits with the unsaved texts.
+      expect(await screen.findByText(editedB)).toBeVisible();
+      expect(screen.queryByRole("textbox", { name: label })).toBeNull();
+      const { offers } = keptTextsStore.getState();
+      expect(offers.map(({ text }) => text)).toEqual(["Ordinary draft X"]);
 
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(editedB);
       fireEvent.change(screen.getByRole("textbox", { name: label }), {
         target: { value: initialA },
       });

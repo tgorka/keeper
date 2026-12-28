@@ -17,6 +17,7 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
 import { deleteAccountArchive, signOut } from "@/lib/ipc/client";
+import { endsAccount } from "@/lib/kept-accounts";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
 import { draftsStore } from "@/lib/stores/drafts";
@@ -32,13 +33,24 @@ export interface SignOutOptions {
    * runs *after* the account has been removed (so a purge failure never rolls
    * back the completed sign-out); a purge rejection is surfaced via a toast that
    * outlives the unmounting shell/dialog (the last-account case unmounts both).
+   * What was typed for the account and never sent goes with it (`kept-accounts.ts`);
+   * without this it stays, and is offered to that account alone.
    */
   deleteArchive?: boolean;
 }
 
 export function useSignOut(): (accountId: string, options?: SignOutOptions) => Promise<void> {
   return useCallback(async (accountId: string, options?: SignOutOptions) => {
-    await signOut(accountId);
+    // Said before anything goes, so that a crash in between does not leave them here.
+    const ends = options?.deleteArchive ? endsAccount(accountId) : undefined;
+    try {
+      await signOut(accountId);
+    } catch (raw) {
+      ends?.(false);
+      throw raw;
+    }
+    // First of all: what is cleared below hands over what its editors held.
+    ends?.(true);
 
     // If the open conversation belonged to this account, close it and drop its
     // mirrored timeline so a signed-out account's messages never linger.

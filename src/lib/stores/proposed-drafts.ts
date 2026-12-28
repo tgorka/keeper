@@ -27,6 +27,7 @@ import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { nextDrafts, settleDraft, waitingDrafts } from "@/lib/ipc/messenger/drafts";
+import { isOffered, ofAccounts } from "@/lib/kept-accounts";
 import { HeldWords, keptTextsStore, letGo } from "@/lib/kept-texts";
 import { followPresses, meantForAnother } from "@/lib/presses";
 import { accountsStore } from "@/lib/stores/accounts";
@@ -346,13 +347,16 @@ export function editDrafted(id: string, text: string | null): void {
     settleEdit(id);
     return;
   }
-  const name = rooms[draft.room]?.[0]?.name;
+  const found = rooms[draft.room] ?? [];
+  const name = found[0]?.name;
   const edit = heldEdits.get(id) ?? {
     words: new HeldWords(EDITS, id, () => `Message for ${name ?? "a room"}, from a program`),
     version: 0,
   };
   edit.version += 1;
   heldEdits.set(id, edit);
+  // They are the words of whoever is in that room, and go with those accounts.
+  if (found.length > 0) edit.words.nodeId = ofAccounts(found.map(({ accountId }) => accountId));
   edit.words.rescue(text, edit.version, true, draft.text);
 }
 
@@ -362,7 +366,14 @@ export function editDrafted(id: string, text: string | null): void {
  */
 export function useKeptEdit(draft: MessagesDraftVm): void {
   const kept = useStore(keptTextsStore, ({ offers, ofNobody }) =>
-    ofNobody ? undefined : offers.find((one) => one.domain === EDITS && one.entryId === draft.id),
+    ofNobody
+      ? undefined
+      : offers.find(
+          (one) =>
+            one.domain === EDITS &&
+            one.entryId === draft.id &&
+            isOffered(one.nodeId, accountsStore.getState().accounts),
+        ),
   );
   const { id, text } = draft;
   useEffect(() => {
@@ -380,6 +391,23 @@ keptTextsStore.subscribe((now, before) => {
   if (now.editors === before.editors) return;
   heldEdits.clear();
   proposedDraftsStore.setState({ edits: {} });
+});
+
+// An account signed out: what was written for it stands before nobody else. It waits until the account is
+// here again, or went with its archive.
+accountsStore.subscribe(({ accounts }, before) => {
+  if (accounts === before.accounts) return;
+  const { edits } = proposedDraftsStore.getState();
+  const left = [...heldEdits].filter(([, { words }]) => !isOffered(words.nodeId, accounts));
+  if (left.length === 0) return;
+  for (const [id, { words }] of left) {
+    heldEdits.delete(id);
+    words.loosen();
+  }
+  const ids = new Set(left.map(([id]) => id));
+  proposedDraftsStore.setState({
+    edits: Object.fromEntries(Object.entries(edits).filter(([id]) => !ids.has(id))),
+  });
 });
 
 /** `id` left the list, by the answer whose list is `revision`. */

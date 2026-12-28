@@ -131,11 +131,13 @@ const THIS = "This device";
 function thisRow(mine: MyDevices | null): PlaceRow {
   const own = mine?.devices.find(({ thisDevice }) => thisDevice);
   const name = own?.name ?? mine?.here ?? null;
-  const removed = mine?.phase === "removed" || own?.revoked === true;
+  const removed = own?.revoked === true;
+  const unknown = !removed && mine?.phase === "removed";
   const said = [
     name === null ? null : THIS,
     removed ? "Removed" : null,
-    !removed && own?.sharing === "shares" ? "shares its figures" : null,
+    unknown ? "Not recognised by your agents server" : null,
+    !removed && !unknown && own?.sharing === "shares" ? "shares its figures" : null,
   ].filter(Boolean);
   return {
     id: "device:this",
@@ -169,7 +171,7 @@ const others = (mine: MyDevices | null): HqDeviceVm[] =>
 export function missingWords({ value: mine, failed }: Heard<MyDevices>): string | null {
   if (failed !== null) return failed;
   if (mine === null) return "Your other devices are not known yet.";
-  const removed = "this device was removed from your agents server";
+  const removed = "your agents server does not recognise this device";
   if (others(mine).length > 0) {
     return mine.phase === "removed" ? `The others as last known: ${removed}.` : null;
   }

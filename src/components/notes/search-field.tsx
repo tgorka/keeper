@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverAnchor } from "@/components/ui/popover";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { tagsVocabulary } from "@/lib/ipc/client";
 import { type PromptToken, replaceSpan, tokenAtCaret } from "@/lib/notes/prompt-tokens";
 import { notesFiltersStore, type TagChip, useNotesFiltersStore } from "@/lib/stores/notes-filters";
@@ -239,6 +240,7 @@ export function SearchField({
               {children}
             </div>
             <textarea
+              {...NOTHING_TO_KEEP}
               {...NO_TEXT_SUBSTITUTION}
               ref={attach}
               rows={1}

@@ -21,6 +21,7 @@ import type {
   CalendarTiedVm,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { onTied, tieTo, untie, type What } from "@/lib/meetings";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -155,6 +156,7 @@ export function eventFace(state: EventState, go: EventGo): PlaceFace {
           value: asking.text,
           placeholder: `Its title, in ${of.at.domain}`,
           change: go.change,
+          typed: NOTHING_TO_KEEP,
         },
       ],
       acts: [],

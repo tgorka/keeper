@@ -349,6 +349,9 @@ pub(crate) enum Outcome {
     SignedOut,
     /// A refusal that trying again would not change; the sentence.
     Refused(String),
+    /// The server trusts another sign-in than the account's; the sentence. It
+    /// says nothing of this device, and may be another server's than its own.
+    Mistrusted(String),
     /// The server answered no, for now; tried again at the next reconcile,
     /// and by itself after a growing wait ([`SIGN_IN_RETRY`]).
     Failed(String),
@@ -390,7 +393,7 @@ fn say_ended(outcome: &Outcome) {
         Outcome::Unsure(why) => {
             tracing::info!(%why, "this device asked its agents server to sign it in and does not know the answer; asking again when the account or a setting changes");
         }
-        Outcome::Refused(_) => {}
+        Outcome::Refused(_) | Outcome::Mistrusted(_) => {}
     }
 }
 
@@ -681,6 +684,26 @@ impl SignInMemo {
                 running.handle.abort();
             }
         }
+    }
+
+    /// Forget an answer that another server at this address may have given, so
+    /// that the next attempt is made; whether there was one.
+    pub(crate) fn forget_another(&mut self) -> bool {
+        let another = matches!(
+            self.outcome,
+            Some(Outcome::NotOffered | Outcome::Mistrusted(_))
+        );
+        if another {
+            self.settle_anew();
+        }
+        another
+    }
+
+    /// Say no more how the last attempt ended, and let the next be made. The
+    /// one that runs goes on.
+    pub(crate) fn settle_anew(&mut self) {
+        self.outcome = None;
+        self.tried = None;
     }
 }
 
@@ -1094,7 +1117,7 @@ impl Hq {
                     HqSignInState::Enrolling,
                     format!("Updating the name on {host}…"),
                 ),
-                (None, Some(Outcome::Refused(_))) => vm(
+                (None, Some(Outcome::Refused(_) | Outcome::Mistrusted(_))) => vm(
                     HqSignInState::Refused,
                     format!(
                         "{host} would not move this device to its new name, so it still knows \
@@ -1159,9 +1182,11 @@ impl Hq {
                      {host}. There is no code to type."
                 ),
             ),
-            Some(Outcome::Refused(sentence)) | Some(Outcome::Failed(sentence)) => {
-                vm(HqSignInState::Refused, sentence.clone())
-            }
+            Some(
+                Outcome::Refused(sentence)
+                | Outcome::Mistrusted(sentence)
+                | Outcome::Failed(sentence),
+            ) => vm(HqSignInState::Refused, sentence.clone()),
             Some(Outcome::Unanswered(sentence) | Outcome::Unsure(sentence)) => {
                 vm(HqSignInState::Enrolling, sentence.clone())
             }
@@ -1196,6 +1221,7 @@ impl Hq {
                         Outcome::NotOffered
                             | Outcome::SignedOut
                             | Outcome::Refused(_)
+                            | Outcome::Mistrusted(_)
                             | Outcome::Unsure(_)
                     )
                 );
@@ -1289,7 +1315,11 @@ impl Hq {
         let settled = matches!(
             inner.sign_in.outcome,
             Some(
-                Outcome::NotOffered | Outcome::SignedOut | Outcome::Refused(_) | Outcome::Unsure(_)
+                Outcome::NotOffered
+                    | Outcome::SignedOut
+                    | Outcome::Refused(_)
+                    | Outcome::Mistrusted(_)
+                    | Outcome::Unsure(_)
             )
         );
         if settled && inner.sign_in.tried.as_ref() == Some(&account) {
@@ -1839,7 +1869,7 @@ impl Hq {
                     ?mistrust,
                     "the agents server trusts another sign-in; nothing was sent to it"
                 );
-                return Attempted::Done(Outcome::Refused(mistrust_sentence(&host, &mistrust)));
+                return Attempted::Done(Outcome::Mistrusted(mistrust_sentence(&host, &mistrust)));
             }
             if matches!(state, AccountState::SignedOut(_)) {
                 return Attempted::Done(Outcome::SignedOut);
@@ -1911,8 +1941,9 @@ impl Hq {
                 return Attempted::Done(match code.as_str() {
                     "hq.signin_disabled" => Outcome::NotOffered,
                     "hq.device_unknown" => Outcome::Refused(format!(
-                        "{host} no longer knows this device, so signing in cannot keep it. \
-                         Remove this server's copies, and keeper signs it in as a new device."
+                        "{host} does not know this device, so signing in cannot keep it. Remove \
+                         this server's copies, and keeper signs it in as a new device. {}",
+                        crate::vm::GOES_WITH_THE_COPIES
                     )),
                     "hq.adopt.other_person" => Outcome::Refused(format!(
                         "This device was paired for someone other than the account signed in \
@@ -2306,7 +2337,7 @@ impl Hq {
     pub(super) fn schedule_attest(&self, inner: &mut Inner, bound: Bound, unverified: bool) {
         let generation = inner.generation;
         let me = self.me.clone();
-        inner.tasks.push(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut bound = bound;
             let mut unverified = unverified;
             let mut retry = ATTEST_RETRY;
@@ -2385,7 +2416,9 @@ impl Hq {
                     Attest::Stop => return,
                 }
             }
-        }));
+        });
+        inner.attesting = Some(task.abort_handle());
+        inner.tasks.push(task);
     }
 
     /// Say in Settings why this configuration's attestation is refused, or
@@ -2420,6 +2453,11 @@ impl Hq {
             let inner = lock(&self.inner);
             if inner.generation != generation {
                 return Attest::Stop;
+            }
+            // Asked nothing while the server does not know this device: once it
+            // does, attesting begins anew.
+            if inner.authorization.removed {
+                return Attest::Later;
             }
             match (&inner.server, &inner.pairing) {
                 (Some(server), Some(pairing)) => (server.clone(), pairing.clone()),
@@ -2520,16 +2558,18 @@ impl Hq {
                     ForgetBound::DeferredLocked => Attest::Later,
                 }
             }
-            // The device token itself is unknown: revoked, or rotated by
-            // another adoption. Discovery marks it removed, and a sign-in
-            // adopts it back where the server still can (R1096-04).
+            // The device token itself is unknown: revoked, rotated by another
+            // adoption, or asked of another server at this address. Discovery
+            // stops the device where it hears the same, and a sign-in adopts it
+            // back where the server still can (R1096-04). Where discovery is
+            // answered well, this was no word of the device's own server.
             Err(RouteError::Refused { status: 401, code }) if code == "hq.device_unknown" => {
-                tracing::warn!(%code, "the agents server no longer knows this device's credential; attesting stops");
+                tracing::warn!(%code, "the agents server does not know this device's credential; attesting later");
                 let mut inner = lock(&self.inner);
                 if inner.generation == generation {
                     self.schedule_discovery(&mut inner, Duration::ZERO);
                 }
-                Attest::Stop
+                Attest::Later
             }
             // The credential is another person's sign-in: the one refusal
             // that names this device, so asking again cannot change it. The

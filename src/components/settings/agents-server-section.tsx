@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { SECRET, savedWhen } from "@/lib/field-marks";
 import {
   type HqEnrolmentVm,
   type HqPairCodeVm,
@@ -183,6 +184,7 @@ export function AgentsServerSection({ open }: { open: boolean }) {
           }}
         >
           <Input
+            {...savedWhen(draft.trim() === (status.server ?? ""))}
             id={`${id}-server`}
             inputMode="url"
             value={draft}
@@ -277,6 +279,7 @@ export function AgentsServerSection({ open }: { open: boolean }) {
           <Label htmlFor={`${id}-code`}>{PAIR_CODE_LABEL}</Label>
           <div className="flex min-w-0 items-center gap-2">
             <Input
+              {...SECRET}
               id={`${id}-code`}
               value={code}
               autoComplete="off"

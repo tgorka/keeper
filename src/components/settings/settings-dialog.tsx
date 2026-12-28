@@ -40,6 +40,7 @@ import { useTelemetryOpening } from "@/hooks/use-telemetry";
 import { useVoiceFacts } from "@/hooks/use-voice-facts";
 import { type SettingsScope, settingsSectionSlot } from "@/lib/contributions/settings";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { acceleratorFromEvent, DEFAULT_GLOBAL_HOTKEY, formatAccelerator } from "@/lib/hotkey";
 import {
   type DockBadgeMode,
@@ -932,6 +933,7 @@ export function PrivacySection({ open }: { open: boolean }) {
         <div className="flex shrink-0 items-center gap-2">
           <FileControlled settingKey="undo_send.window" />
           <Input
+            {...savedWhen(chatWindow.failure === null)}
             id="undo-send-window"
             type="number"
             min={0}
@@ -954,6 +956,7 @@ export function PrivacySection({ open }: { open: boolean }) {
         <div className="flex shrink-0 items-center gap-2">
           <FileControlled settingKey="undo_send.agent_window" />
           <Input
+            {...savedWhen(agentWindow.failure === null)}
             id="undo-send-agent-window"
             type="number"
             min={0}

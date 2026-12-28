@@ -27,6 +27,7 @@ import { toast } from "sonner";
 import { underDialog } from "@/lib/chord";
 import type { DomainVm, GraphRiverEdgeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import {
   DRAWN_FACE,
   MULTI_STONE_FACE,
@@ -196,6 +197,7 @@ function Field({ field }: { field: PlaceField }) {
         {field.label}
       </label>
       <input
+        {...field.typed}
         id={id}
         type="text"
         autoComplete="off"
@@ -250,6 +252,7 @@ function NumberControl({ control, off, busy, label, of, change }: ControlProps<"
   return (
     <span className="place-setting-number">
       <input
+        {...savedWhen(typed === null)}
         type="text"
         inputMode="numeric"
         autoComplete="off"

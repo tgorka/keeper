@@ -38,6 +38,7 @@ import {
 } from "@/components/approval/own-drafts";
 import { Avatar, AvatarBadge, AvatarFallback } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSwipeActions } from "@/hooks/use-swipe-actions";
@@ -238,6 +239,15 @@ function ApprovalRow({
 }: ApprovalRowProps) {
   const [editValue, setEditValue] = useState(draft.body);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /** The body the editor was opened on. */
+  const [seed, setSeed] = useState(draft.body);
+  const kept = useKeptField({
+    of: JSON.stringify(["approval", draft.accountId, draft.roomId]),
+    name: `Draft for ${draft.displayName} (${draft.accountUserId})`,
+    account: draft.accountId,
+    text: editing ? editValue : null,
+    base: seed,
+  });
   // ---- Phone touch idioms (Story 13.6) ------------------------------------
   // Row-tap opens the inline editor, an explicit ≥44pt Approve button approves
   // through the same single gate the desktop ⌘Enter uses, and a trailing swipe
@@ -247,7 +257,12 @@ function ApprovalRow({
   const reducedMotion = useReducedMotion();
   const swipe = useSwipeActions({
     enabled: phone,
-    trailing: { onCommit: onDiscard },
+    trailing: {
+      onCommit: () => {
+        kept.settle();
+        onDiscard();
+      },
+    },
   });
   const onRowTap = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (!phone || editing) {
@@ -281,6 +296,7 @@ function ApprovalRow({
     if (editing && !wasEditingRef.current) {
       committedRef.current = false;
       setEditValue(bodyRef.current);
+      setSeed(bodyRef.current);
       textareaRef.current?.focus();
     }
     wasEditingRef.current = editing;
@@ -315,6 +331,13 @@ function ApprovalRow({
     [onApprove, onDiscard, onEnterEdit],
   );
 
+  // Said here and not by the row that is drawn without its editor: an emptied draft takes its row along.
+  const { settle } = kept;
+  const saveEdit = useCallback(() => {
+    settle();
+    onSaveEdit(editValue);
+  }, [settle, editValue, onSaveEdit]);
+
   const onEditorKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (event.key === "Escape") {
@@ -329,10 +352,10 @@ function ApprovalRow({
         event.preventDefault();
         // Mark committed before saving so the unmount blur doesn't save again.
         committedRef.current = true;
-        onSaveEdit(editValue);
+        saveEdit();
       }
     },
-    [editValue, onCancelEdit, onSaveEdit],
+    [onCancelEdit, saveEdit],
   );
 
   // Blur commits the edit — unless an explicit Enter/Escape already committed it,
@@ -342,8 +365,8 @@ function ApprovalRow({
       committedRef.current = false;
       return;
     }
-    onSaveEdit(editValue);
-  }, [editValue, onSaveEdit]);
+    saveEdit();
+  }, [saveEdit]);
 
   return (
     <li
@@ -424,6 +447,7 @@ function ApprovalRow({
           {editing ? (
             <textarea
               {...NO_TEXT_SUBSTITUTION}
+              {...kept.field}
               ref={textareaRef}
               data-slot="approval-editor"
               value={editValue}

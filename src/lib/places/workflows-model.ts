@@ -28,6 +28,7 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { countLabel } from "@/lib/count-label";
+import { KEPT } from "@/lib/field-marks";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { DomainJobsVm } from "@/lib/ipc/gen/DomainJobsVm";
@@ -758,6 +759,7 @@ function answerFace(
       value: mode.reason,
       placeholder: needsReason ? "Explain why..." : "Optional note...",
       change: state.go.editAnswerReason,
+      typed: KEPT,
     },
   ];
 
@@ -920,6 +922,7 @@ function startFace(
         value: mode.draft.jsonInput,
         placeholder: '{"key": "value"}',
         change: (jsonInput) => state.go.editStartDraft({ jsonInput }),
+        typed: KEPT,
       });
       const checked = validateWorkflowJsonInput(mode.draft.jsonInput);
       if (!checked.ok) submitOff = checked.error;
@@ -933,6 +936,7 @@ function startFace(
         value: mode.draft.workflow,
         placeholder: "inbox-triage",
         change: (workflow) => state.go.editStartDraft({ workflow }),
+        typed: KEPT,
       },
       {
         id: "workflow-domain-version",
@@ -940,6 +944,7 @@ function startFace(
         value: mode.draft.version,
         placeholder: "1",
         change: (version) => state.go.editStartDraft({ version }),
+        typed: KEPT,
       },
     );
 
@@ -973,6 +978,7 @@ function startFace(
         value: mode.draft.jsonInput,
         placeholder: '{"drive": "alpha"}',
         change: (jsonInput) => state.go.editStartDraft({ jsonInput }),
+        typed: KEPT,
       });
       const checked = validateWorkflowJsonInput(mode.draft.jsonInput);
       if (nameErr) submitOff = nameErr;

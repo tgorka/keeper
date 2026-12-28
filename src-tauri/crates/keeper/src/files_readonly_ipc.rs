@@ -270,6 +270,8 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         });
         return Err(if left {
             keeper_files_api::local::LEFT_SENTENCE.to_owned()
+        } else if hq.removed() {
+            keeper_files_api::local::UNKNOWN_DEVICE_SENTENCE.to_owned()
         } else {
             format!("This device holds no copy of {domain}.")
         });

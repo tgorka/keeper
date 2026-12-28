@@ -4805,7 +4805,8 @@ const hqDb = (
     connected: "Connected.",
     offline: "Can't reach the server; keeper keeps trying.",
     notOpen: "Not open to this device any more; what it holds stays readable here.",
-    removed: "This device was removed; what it holds stays readable here.",
+    removed:
+      "The server does not recognise this device; keeper keeps asking. What it holds stays here.",
     noServer: "No server is set; what you write here waits on this device.",
   }[state],
 });
@@ -4916,7 +4917,7 @@ function hqFixture(): HqStatusVm {
       return {
         server: HQ_SERVER,
         phase: "removed",
-        sentence: `This device was removed from ${HQ_HOST}. It no longer syncs, and what it holds stays readable here until you remove it.`,
+        sentence: `${HQ_HOST} does not recognise this device, so nothing syncs. keeper keeps asking by itself, and what this device holds stays here. If someone removed it there, remove this server's copies and connect it again. What was not sent yet goes with them, saves of files too.`,
         device: HQ_DEVICE,
         holder: {
           kind: "person",
@@ -8926,6 +8927,32 @@ const TROUBLE = {
 };
 
 function mockDrivesSync(): DrivesSyncVm {
+  // ?drivesSync=unknown — the server does not know this device: no drive opens.
+  if (drivesSyncParam === "unknown") {
+    const unknown = (domain: string, displayName: string, outbox: number) => {
+      const waiting = outbox === 0 ? "" : ` ${outbox} changes wait on this device.`;
+      const said = `The server does not recognise this device; keeper keeps asking. What it holds stays here.${waiting}`;
+      return {
+        domain,
+        displayName,
+        writable: true,
+        writesSentence: "Writable: what you change here goes to the server.",
+        link: "stopped" as const,
+        linkSentence: said,
+        outbox,
+        queue: { count: 0, bytes: 0, sentence: null, items: [] },
+        drives: [],
+        noDrive: null,
+        error: said,
+      };
+    };
+    return {
+      server: HQ_SERVER,
+      serverSentence: `${HQ_HOST} does not recognise this device, so nothing syncs. keeper keeps asking by itself, and what this device holds stays here. If someone removed it there, remove this server's copies and connect it again. What was not sent yet goes with them, saves of files too.`,
+      domains: [unknown("tgdrive", "Tgdrive", 2), unknown("makidrive", "Makidrive", 0)],
+      empty: null,
+    };
+  }
   if (drivesSyncParam === "empty") {
     return {
       server: "https://hq.example.org",

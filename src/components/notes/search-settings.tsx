@@ -10,6 +10,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { logFailure } from "@/lib/failure";
+import { SAVED_ON_LEAVING } from "@/lib/field-marks";
 import { notesServiceFileNamesGet, notesServiceFileNamesSet } from "@/lib/ipc/client";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
@@ -90,6 +91,7 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
         <Label htmlFor="notes-service-files">Service files</Label>
         <FileControlled settingKey="notes.service_file_names" />
         <Input
+          {...SAVED_ON_LEAVING}
           id="notes-service-files"
           value={names}
           disabled={!loaded || saving || serviceFilesLocked}
