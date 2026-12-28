@@ -558,6 +558,49 @@ fn what_is_written_over_another_programs_text_is_not_the_persons_own() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The person's save was refused and waits; a program's text over it waits too, and is let go of as
+/// the person writes over that. keeper is killed in the middle: the program's save is out of the
+/// queue, and the device still says that it has it. Nothing in the queue tells any more whose text
+/// it was, and it does not pass for the person's own.
+#[test]
+fn a_programs_text_that_left_the_queue_unnoticed_is_not_taken_for_the_persons_own() {
+    let (foreign, more): (&[u8], &[u8]) = (b"by a program\n", b"by a program\nand mine\n");
+    let world = world(true);
+    let mut dev = device(&world, Who::Computer);
+    let refused = cid(A);
+    let breaks = move |params: &serde_json::Value| params.to_string().contains(&refused);
+    world.server.break_validator(breaks);
+    dev.save(FIRST, A);
+    dev.go("P");
+    dev.cut_off();
+    fs::write(dev.folder.path().join(NOTE), foreign).expect("a program");
+    dev.go("P");
+    let contents = |dev: &Device<'_>| {
+        let waits = dev.files.pending().expect("queue");
+        waits
+            .into_iter()
+            .map(|put| put.content_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(contents(&dev), [cid(A), cid(foreign)], "both wait");
+
+    let file = Layout::under(dev.state.path()).queue_file;
+    let mut queue: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(&file).expect("the queue")).expect("a list");
+    queue.retain(|put| put["content_id"] != cid(foreign));
+    fs::write(&file, serde_json::to_vec(&queue).expect("a list")).expect("written");
+    dev.go("r");
+    assert_eq!(contents(&dev), [cid(A)]);
+
+    dev.save(foreign, more);
+    dev.go("P");
+    let waits = dev.files.pending().expect("queue");
+    let put = waits.iter().find(|put| put.content_id == cid(more));
+    let put = put.unwrap_or_else(|| panic!("{waits:?}"));
+    assert!(matches!(put.op, PendingOp::Replace { .. }), "{put:?}");
+    assert!(!put.written, "{put:?}");
+}
+
 /// A phone replaces a file that has a node and no mark with bytes from elsewhere: it asks, hears
 /// that there is none, and they go. Where there is one they stay, and the card says why.
 #[test]
