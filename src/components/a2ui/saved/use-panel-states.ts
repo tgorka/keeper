@@ -205,9 +205,7 @@ export function usePanelStates(
       if (mounted.current && mine === asked.current.drives) {
         tell(there);
         void followUp(coreClient(), there.drives ?? [])
-          .then((done) =>
-            done && mounted.current && mine === asked.current.drives ? reload() : undefined,
-          )
+          .then((done) => (done ? reload() : undefined))
           .catch((error: unknown) => logSaved("a2ui.nodes", error));
       }
       const read = { ...here, ...there };

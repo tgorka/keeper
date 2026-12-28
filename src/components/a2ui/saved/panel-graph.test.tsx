@@ -190,16 +190,32 @@ describe("a saved panel in the graph, through the window", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(Object.keys(drive.states("harbor"))).toHaveLength(1);
     expect(nodeOf("Dawn")).toBeUndefined();
-    // As after a restart: only the cookie is left of this window.
+    // As after a restart: only the cookie is left of this window. Gate graph.edit so the list is ALREADY open
+    // showing FOLLOWS when follow-up finishes, proving the open list refreshes itself.
     view.unmount();
     forgetSaidForTest();
     forgetFollowUpsForTest();
     forgetSavesForTest();
     graph.setMood("well");
+    let releaseEdit!: () => void;
+    const editGate = new Promise<void>((resolve) => {
+      releaseEdit = resolve;
+    });
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.edit") await editGate;
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
     await strip();
+    await press(/^Saved states/);
+    expect(await row("Dawn")).toHaveTextContent(FOLLOWS);
+    releaseEdit();
     await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
     await waitFor(() => expect(graph.links).toHaveLength(2));
-    await press(/^Saved states/);
+    // Already-open list clears FOLLOWS by itself after follow-up without re-clicking Saved states.
     await waitFor(async () => expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS));
   });
 
@@ -258,9 +274,19 @@ describe("a saved panel in the graph, through the window", () => {
     forgetSavesForTest();
     setPrincipalForTest(null);
     graph.setMood("well");
+    let domainReads = 0;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "accounts.domains") domainReads += 1;
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
     await strip();
-    // Nothing ran while nobody was known: no node yet, and Ann's owed cookie is intact.
+    // Nothing ran while nobody was known: only the initial reload (no follow-up reload), no node, cookie intact.
     await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(domainReads).toBe(1);
     expect(nodeOf("Dawn")).toBeUndefined();
     expect(document.cookie).toContain(REEDS);
     // Mirrors settle to Ann: follow-up runs once and creates the node with Ann's owed edges.
@@ -369,18 +395,24 @@ describe("a saved panel in the graph, through the window", () => {
     const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
     oweNode(entry, [REEDS]);
     const calls: string[] = [];
+    let domainReads = 0;
     const orig = graph.client.call.bind(graph.client);
     resetCoreClientForTest({
       ...graph.client,
       call: async (op: string, input: unknown) => {
+        if (op === "accounts.domains") domainReads += 1;
         if (op === "files.put" || op === "graph.edit") calls.push(op);
         return orig(op as never, input as never);
       },
     } as typeof graph.client);
     await strip();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // foldersToFollow skips read-only drives, so only the initial reload runs (no follow-up reload or writes).
+    expect(domainReads).toBe(1);
     await press(/^Saved states/);
     expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS);
     await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(domainReads).toBe(2);
     expect(calls).toEqual([]);
     expect(
       graph.nodeAt("files/panels/Dawn-bird-count/2026-06-18-0712-Dawn.panel.json"),
@@ -393,7 +425,7 @@ describe("a saved panel in the graph, through the window", () => {
     await waitFor(() => expect(graph.links).toHaveLength(2));
     const node = nodeOf("Dawn");
     if (!node) throw new Error("missing node");
-    // Person already renamed the node on the map to "Dusk" before renaming the file (both before and after list refresh).
+    // 1) Before files.ls settles (row.node is null): applyNodeChange checks graph.told(id).
     node.title = "Dusk";
     await more("Dawn");
     await press("Rename…");
@@ -401,6 +433,29 @@ describe("a saved panel in the graph, through the window", () => {
     await press("Rename");
     const notice = await screen.findByText(/“Dawn” is now called “Dusk”\./);
     expect(notice).not.toHaveTextContent("The graph still has its old name.");
+
+    // 2) After files.ls settles (row.node already carries the target title): row-acts skips graph.edit altogether.
+    node.title = "Night";
+    graph.settle();
+    await press(/^Saved states/);
+    await press(/^Saved states/);
+    await row("Dusk");
+    let editCalls = 0;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.edit") editCalls += 1;
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await more("Dusk");
+    await press("Rename…");
+    fireEvent.change(screen.getByLabelText(/new name/i), { target: { value: "Night" } });
+    await press("Rename");
+    const second = await screen.findByText(/“Dusk” is now called “Night”\./);
+    expect(second).not.toHaveTextContent("The graph still has its old name.");
+    expect(editCalls).toBe(0);
   });
 
   it("omits graph promises, owed entries and row note on a drive without a graph while still writing the page", async () => {
@@ -430,6 +485,19 @@ describe("a saved panel in the graph, through the window", () => {
         true,
       ),
     );
+    // Rename, Delete, and Undo on a graphless drive print no graph warnings, owe nothing, and make no graph calls.
+    await more("Dawn");
+    await press("Rename…");
+    fireEvent.change(screen.getByLabelText(/new name/i), { target: { value: "Dusk" } });
+    await press("Rename");
+    const renamedNotice = await screen.findByText(/“Dawn” is now called “Dusk”\./);
+    expect(renamedNotice).not.toHaveTextContent("The graph still has its old name.");
+    await more("Dusk");
+    await press("Delete");
+    const deletedNotice = await screen.findByText(/“Dusk” is deleted from Harbor\./);
+    expect(deletedNotice).not.toHaveTextContent("The graph still shows it.");
+    await press("Undo");
+    expect(await row("Dusk")).not.toHaveTextContent(FOLLOWS);
     expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
     expect(graphCalls).toEqual([]);
   });
@@ -451,6 +519,8 @@ describe("a saved panel in the graph, through the window", () => {
     const view = await strip();
     graph.setMood("refuse");
     await save("Dawn");
+    // Wait for the refused save's panelFollows to settle before unmounting and switching graph mood.
+    await new Promise((resolve) => setTimeout(resolve, 40));
     view.unmount();
     forgetSaidForTest();
     forgetFollowUpsForTest();
@@ -460,26 +530,30 @@ describe("a saved panel in the graph, through the window", () => {
     const gate = new Promise<void>((resolve) => {
       releaseEdit = resolve;
     });
-    let lsAfterUnmount = 0;
+    let readsAfterUnmount = 0;
     let unmounted = false;
+    let enteredEdit = false;
     const orig = graph.client.call.bind(graph.client);
     resetCoreClientForTest({
       ...graph.client,
       call: async (op: string, input: unknown) => {
-        if (op === "files.ls" && unmounted) lsAfterUnmount += 1;
-        if (op === "graph.edit") await gate;
+        if ((op === "files.ls" || op === "accounts.domains") && unmounted) readsAfterUnmount += 1;
+        if (op === "graph.edit") {
+          enteredEdit = true;
+          await gate;
+        }
         return orig(op as never, input as never);
       },
     } as typeof graph.client);
     const second = await strip();
-    // Let followUp enter graph.edit, then unmount before it finishes.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await waitFor(() => expect(enteredEdit).toBe(true));
     unmounted = true;
     second.unmount();
-    lsAfterUnmount = 0;
+    readsAfterUnmount = 0;
     releaseEdit();
+    await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(lsAfterUnmount).toBe(0);
+    expect(readsAfterUnmount).toBe(0);
   });
 
   it("writes the owed-node cookie before rememberPlace runs", async () => {
