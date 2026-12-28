@@ -153,6 +153,8 @@ export interface PageChange {
   readonly origin: "local" | "remote" | "undo" | "load";
   /** Letters that lay loose in the text and stand in a box now ({@link PageModel.takeIn}). */
   readonly moved?: readonly string[];
+  /** Boxes that went while this window typed in them, mapped to the box holding their letters. */
+  readonly taken?: ReadonlyMap<string, string>;
 }
 
 /**

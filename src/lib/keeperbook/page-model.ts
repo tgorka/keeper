@@ -432,6 +432,7 @@ class Model implements PageModel {
     if (left.length === 0) return [];
     const cuts = left.flatMap((one) => one.cuts).sort((a, b) => a[0] - b[0]);
     const elements = left.map((one) => below(one, this.context.newId()));
+    const taken = new Map(left.map((one, i) => [one.box.id, elements[i].id]));
     return this.run(
       [
         () => cuts.map(([from, to]) => ({ from, to, insert: "" })),
@@ -439,7 +440,7 @@ class Model implements PageModel {
       ],
       "local",
       (act) => this.remember(act),
-      cuts.map(([from, to]) => text.slice(from, to)),
+      { moved: cuts.map(([from, to]) => text.slice(from, to)), taken },
     );
   }
 
@@ -548,7 +549,7 @@ class Model implements PageModel {
     steps: readonly ((state: PageState) => TextSplice[])[],
     origin: PageChange["origin"],
     record: (act: Act) => void,
-    moved?: readonly string[],
+    extra?: Pick<PageChange, "moved" | "taken">,
   ): readonly TextSplice[] {
     const log = new SpliceLog(this.state.text.length);
     let { state } = this;
@@ -578,7 +579,7 @@ class Model implements PageModel {
     step(sweepSplices(state, bands));
     const splices = log.result();
     this.moveLeft(splices);
-    this.commit(state, origin, touched, record, moved);
+    this.commit(state, origin, touched, record, extra);
     return splices;
   }
 
@@ -762,7 +763,7 @@ class Model implements PageModel {
     origin: PageChange["origin"],
     touched: Touched,
     record: ((act: Act) => void) | null,
-    moved?: readonly string[],
+    extra?: Pick<PageChange, "moved" | "taken">,
   ): void {
     const { doc } = this.state;
     const bandsChanged = doc.bands !== next.doc.bands;
@@ -788,7 +789,7 @@ class Model implements PageModel {
       record(actBetween(doc, next.doc, changed, this.clock));
     }
     if (this.listeners.size === 0) return;
-    const change = { doc: next.doc, touched: changed, bandsChanged, origin, moved };
+    const change = { doc: next.doc, touched: changed, bandsChanged, origin, ...extra };
     this.untold.push({ change, to: [...this.listeners] });
     this.tell();
   }

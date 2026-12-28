@@ -1,0 +1,409 @@
+/**
+ * Composing words (as Android keyboards do on every word) while another person removes the text box
+ * on a live page: the real session, live merge, and TextEditor together.
+ */
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { ThemeProvider } from "next-themes";
+import { StrictMode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { plainWords } from "@/lib/keeperbook/sanitize";
+import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import { MemoryDisk, MemoryLocks } from "@/lib/keeperbook/session/memory-store";
+import { LINGER_MS, openPageSession } from "@/lib/keeperbook/session/open-page";
+import { band, page, pid, stroke, words } from "@/lib/keeperbook/session/page-fixture";
+import type { OpenedPage } from "@/lib/keeperbook/session/page-session";
+import type { TextElement } from "@/lib/keeperbook/types";
+import { KeeperbookPage } from "./index";
+import { topOf } from "./page-geometry";
+import { UNREAD_NOTICE } from "./save-state";
+import { surface } from "./test/fake-surface";
+import { freshDevice, key, type } from "./test/open-page";
+
+vi.mock("../canvas/page-surface", async () => await import("./test/fake-surface"));
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+
+const FOLDER = "wiki/notebooks/Work";
+const PATH = `${FOLDER}/One.page.html`;
+const BOX_ID = pid("t");
+
+interface Pair {
+  readonly tabletDrive: FakeDrive;
+  readonly peerDrive: FakeDrive;
+  readonly tablet: OpenedPage;
+  readonly peer: OpenedPage;
+}
+
+const opened: OpenedPage[] = [];
+
+const pass = async (ms: number) => {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+};
+
+const openPair = async (initial = "Buy milk"): Promise<Pair> => {
+  const tabletDrive = new FakeDrive();
+  for (const at of ["wiki", "wiki/notebooks", FOLDER]) tabletDrive.folders.add(at);
+  tabletDrive.file(
+    "p1",
+    PATH,
+    page([band("b1", words("t", initial), stroke("s1")), band("b2"), band("b3")]),
+  );
+  const peerDrive = tabletDrive.twin();
+
+  const openOn = async (drive: FakeDrive, principal: string) => {
+    const session = await openPageSession({
+      client: drive.client,
+      target: TARGET,
+      entryId: "p1",
+      principal,
+      store: new MemoryDisk(),
+      locks: new MemoryLocks(),
+      reads: drive.reads,
+      follow: () => () => {},
+    });
+    opened.push(session);
+    return session;
+  };
+
+  const tablet = await openOn(tabletDrive, "tablet");
+  const peer = await openOn(peerDrive, "peer");
+  await pass(1_000);
+  expect(tablet.state.live).toBe(true);
+  expect(peer.state.live).toBe(true);
+
+  render(
+    <StrictMode>
+      <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false}>
+        <KeeperbookPage session={tablet} notebookName="Work" />
+      </ThemeProvider>
+    </StrictMode>,
+  );
+  act(() => surface.props?.onView?.({ scale: 1, x: 0, y: 0, fit: 1 }));
+  return { tabletDrive, peerDrive, tablet, peer };
+};
+
+const textBoxes = (session: OpenedPage): TextElement[] =>
+  [...session.model.doc.elements.values()].filter(
+    (element): element is TextElement => element.type === "text",
+  );
+
+const boxWords = (session: OpenedPage): string[] =>
+  textBoxes(session).map((box) => plainWords(box.html));
+
+const editBox = (text: string): HTMLElement => {
+  key("t");
+  fireEvent.click(screen.getByText(text));
+  return screen.getByRole("textbox", { name: "Text box" });
+};
+
+beforeEach(async () => {
+  freshDevice();
+  vi.useFakeTimers();
+  await import("@/components/viewers/live/live-file");
+});
+
+afterEach(async () => {
+  await act(async () => {
+    for (const one of opened.splice(0)) void one.close();
+    await vi.advanceTimersByTimeAsync(LINGER_MS + 5_000);
+  });
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("composing while another person removes the text box", () => {
+  it("shows only the typed letters in one box when the composed word is accepted as it stands", async () => {
+    const { peerDrive, tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fre"]);
+    expect(boxWords(peer)).toEqual(["fre"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+    expect(peer.model.doc.unread.size).toBe(0);
+    expect(screen.queryByText(UNREAD_NOTICE.words)).toBeNull();
+  });
+
+  it("finishes the composed word and the next word in that one box without breaking the keyboard", async () => {
+    const { peerDrive, tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    const composingNode = box.firstChild;
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    // The editable DOM stays untouched while the keyboard composes.
+    expect(box.firstChild).toBe(composingNode);
+    for (const ch of "sh") type(box, ch);
+    expect(box.firstChild).toBe(composingNode);
+    fireEvent.compositionEnd(box);
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+    expect(box).toHaveFocus();
+
+    // Typing another word right after goes into the same single box.
+    type(box, " ");
+    fireEvent.compositionStart(box);
+    for (const ch of "bread") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh bread"]);
+    expect(boxWords(peer)).toEqual(["fresh bread"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+    expect(screen.queryByText(UNREAD_NOTICE.words)).toBeNull();
+  });
+
+  it("keeps the word in one box even when the removal arrives before the first letters were sent", async () => {
+    const { tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    // Still inside TIMES.together (100 ms), so not sent to the server yet.
+    for (const ch of " fre") type(box, ch);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+
+    for (const ch of "sh") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+    expect(boxWords(peer)).toEqual(["fresh"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+    expect(screen.queryByText(UNREAD_NOTICE.words)).toBeNull();
+  });
+
+  it("replaces the composed letters cleanly when the keyboard converts them after the removal", async () => {
+    const { peerDrive, tablet, peer } = await openPair("Buy milk ");
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of "kanji") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    // IME converts "kanji" to "漢字" in place.
+    const node = box.firstChild as Text;
+    node.nodeValue = "Buy milk 漢字";
+    document.getSelection()?.collapse(node, node.nodeValue.length);
+    fireEvent.input(box);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["漢字"]);
+    expect(boxWords(peer)).toEqual(["漢字"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("leaves no box behind when the composed word is cancelled after the removal", async () => {
+    const { peerDrive, tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    box.textContent = "Buy milk";
+    fireEvent.input(box);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual([]);
+    expect(boxWords(peer)).toEqual([]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("keeps the old box whole and the composed words below it when the removal is undone", async () => {
+    const { peerDrive, tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    for (const ch of "sh") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    peer.model.undo();
+    await pass(200);
+
+    const boxes = textBoxes(tablet);
+    expect(boxes).toHaveLength(2);
+    const oldBox = boxes.find((one) => one.id === BOX_ID);
+    const newBox = boxes.find((one) => one.id !== BOX_ID);
+    expect(oldBox).toBeDefined();
+    expect(newBox).toBeDefined();
+    expect(plainWords(oldBox?.html ?? "")).toBe("Buy milk");
+    expect(plainWords(newBox?.html ?? "")).toBe("fresh");
+    expect(oldBox && newBox && topOf(tablet.model.doc, newBox)).toBeGreaterThan(
+      oldBox ? topOf(tablet.model.doc, oldBox) : 0,
+    );
+    expect(tablet.model.doc.unread.size).toBe(0);
+    expect(peer.model.doc.unread.size).toBe(0);
+  });
+
+  it("keeps composed words in one box when the user taps Done while still composing", async () => {
+    const { peerDrive, tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    for (const ch of "sh") type(box, ch);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+    expect(boxWords(peer)).toEqual(["fresh"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("keeps composed words in one box when typed into a bold box that is removed", async () => {
+    const { peerDrive, tablet, peer } = await openPair("<b>Buy milk</b>");
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    for (const ch of "sh") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+    expect(boxWords(peer)).toEqual(["fresh"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("keeps composed words inserted in the middle of a removed box without resurrecting the rest", async () => {
+    const { peerDrive, tablet, peer } = await openPair("Buy milk");
+    const box = editBox("Buy milk");
+    // Place caret between "Buy " and "milk".
+    document.getSelection()?.collapse(box.firstChild, 4);
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of "fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    for (const ch of "sh ") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+    expect(boxWords(peer)).toEqual(["fresh"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("keeps an earlier word and a newly started word in one box when the removal arrives between them", async () => {
+    const { peerDrive, tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    peerDrive.offline = true;
+    fireEvent.compositionStart(box);
+    for (const ch of " fresh") type(box, ch);
+    fireEvent.compositionEnd(box);
+    await pass(200);
+
+    // Next word composition begins before the removal arrives.
+    fireEvent.compositionStart(box);
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    for (const ch of " bread") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh bread"]);
+    expect(boxWords(peer)).toEqual(["fresh bread"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+});

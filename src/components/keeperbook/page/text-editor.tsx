@@ -244,7 +244,19 @@ export function TextEditor(props: TextEditorProps) {
       model.subscribe((change) => {
         setDoc(change.doc);
         const state = live.current;
-        if (state.ended || change.origin === "local" || !state.onPage) return;
+        if (state.ended || !state.onPage) return;
+        if (change.origin === "local") {
+          // Sent letters of this box went into a box of their own while a word was being composed: follow into it.
+          const movedTo = state.composing ? change.taken?.get(state.element.id) : undefined;
+          const next = movedTo === undefined ? undefined : change.doc.elements.get(movedTo);
+          if (next?.type !== "text") return;
+          state.element = next;
+          state.gone = false;
+          state.before = state.shown;
+          setElement(next);
+          state.props.onId(next.id);
+          return;
+        }
         const now = change.doc.elements.get(state.element.id);
         // Taken back, or taken away by somebody. A word that is being composed is still written, in a new box.
         if (now === undefined && state.composing) state.gone = true;
