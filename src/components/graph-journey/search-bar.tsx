@@ -34,7 +34,7 @@ import { CLAUSE, isCommandInput } from "./commands/detect";
 import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
-import { KINDS } from "./find-rules";
+import { KINDS } from "./find-words";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import { FACE_FILTER, SEARCH_ANSWER, usePressed } from "./pressed";
 import type { SearchQuestion } from "./search-question";
