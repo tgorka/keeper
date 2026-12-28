@@ -28,6 +28,14 @@ const GATE = readdirSync(GATE_DIR)
   .join("\n");
 const CLIENT = readFileSync(resolve(ROOT, "src/lib/ipc/client.ts"), "utf8");
 
+/** What a window's page can invoke. Each is walked once: that takes seconds, and several tests ask. */
+const walked = new Map<string, ReturnType<typeof windowCommands>>();
+function pageOf(entry: string): ReturnType<typeof windowCommands> {
+  const found = walked.get(entry) ?? windowCommands(entry);
+  walked.set(entry, found);
+  return found;
+}
+
 /** The names in `pub(crate) const NAME: &[&str] = &[ … ];` across `window_gate/`. */
 function list(name: string): string[] {
   const body = new RegExp(`pub\\(crate\\) const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\];`).exec(
@@ -100,14 +108,14 @@ describe("the walk", () => {
     "src/journey-main.tsx",
     "src/messages-main.tsx",
   ])("resolves every dispatcher call the page of %s makes", (entry) => {
-    expect(windowCommands(entry).unresolved).toEqual([]);
+    expect(pageOf(entry).unresolved).toEqual([]);
   });
 
   it("reaches through a subscription and a function passed as a value", () => {
     // `notes_open` is dispatched by `subscribeWithStringId` (use-notes-body.ts);
     // `journey_open_window` is handed to the river as `shell.openWindow`.
-    expect(windowCommands("src/capture-main.tsx").commands.has("notes_open")).toBe(true);
-    expect(windowCommands("src/journey-main.tsx").commands.has("journey_open_window")).toBe(true);
+    expect(pageOf("src/capture-main.tsx").commands.has("notes_open")).toBe(true);
+    expect(pageOf("src/journey-main.tsx").commands.has("journey_open_window")).toBe(true);
   });
 });
 
@@ -116,14 +124,14 @@ describe("each window's allowlist", () => {
     ["the print window", "PRINT_COMMANDS", "src/print-main.tsx"],
     ["the voice pill", "VOICE_COMMANDS", "src/voice-main.tsx"],
   ])("%s: exactly its page's commands", (_name, constant, entry) => {
-    expect(list(constant)).toEqual([...windowCommands(entry).commands].sort());
+    expect(list(constant)).toEqual([...pageOf(entry).commands].sort());
   });
 
   it.each([
     ["a quick-capture window", "CAPTURE_COMMANDS", "src/capture-main.tsx"],
     ["a journey window", "JOURNEY_COMMANDS", "src/journey-main.tsx"],
   ])("%s: an explicit subset of its page's commands, none main-only", (_name, constant, entry) => {
-    const page = windowCommands(entry).commands;
+    const page = pageOf(entry).commands;
     const granted = list(constant);
     expect(granted.length).toBeGreaterThan(0);
     for (const command of granted) {
@@ -140,7 +148,7 @@ describe("each window's allowlist", () => {
   );
 
   it("the messages window: every command is one its code invokes, or a part not built yet will", () => {
-    const code = windowCommands("src/messages-main.tsx");
+    const code = pageOf("src/messages-main.tsx");
     expect(code.unresolved).toEqual([]);
     const granted = list("MESSAGES_COMMANDS");
     expect(granted).toEqual([...new Set(granted)].sort());
