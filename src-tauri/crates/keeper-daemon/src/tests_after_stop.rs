@@ -99,11 +99,14 @@ async fn after_an_update_nothing_beside_a_copy_that_does_not_open_is_touched_unt
     until_it_opens(Ended::Older, &[(half, false), (gone, true)]).await;
 }
 
+/// One way a copy fails to open, paired with whether a `-wal` stays beside it.
+type Damage = (fn(&Path), bool);
+
 /// The system `ended`, and but for an orderly end that took one file's text and another file with
 /// it; the copy has one of the `damages`, with its `-wal` still there or not. While it does not
 /// open, the save that waits, its bytes and every file in the folder stay as they are, nothing is
 /// to check, and nobody can choose anything. Once it is whole again the look goes over them.
-async fn until_it_opens(ended: Ended, damages: &[(fn(&Path), bool)]) {
+async fn until_it_opens(ended: Ended, damages: &[Damage]) {
     let wal = |copy: &Path| format!("{}-wal", copy.display());
     for &(damage, leaves_a_wal) in damages {
         let what = format!("{ended:?}, a -wal: {leaves_a_wal}");
