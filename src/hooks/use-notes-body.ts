@@ -64,6 +64,7 @@ import {
   notesOpen,
   notesSave,
 } from "@/lib/ipc/client";
+import { tellNoteGone } from "@/lib/notes/gone";
 import type { NoteDocument, NotePending } from "@/lib/stores/notes-editor";
 import {
   adoptBodySubscription,
@@ -140,6 +141,7 @@ function release(
         // Nobody wrote in a new note, so Rust removed it. Back onto it
         // would open nothing, and words typed there would go nowhere.
         panelsStore.getState().closeTarget({ kind: "note", vaultId, noteId });
+        tellNoteGone(vaultId, noteId);
       }
     })
     // The surface that would have shown it is going away, so a failed close
@@ -368,6 +370,7 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
             // A panel onto a note that is not there has nothing to offer:
             // typing into it would write nowhere.
             panelsStore.getState().closeTarget({ kind: "note", vaultId, noteId });
+            tellNoteGone(vaultId, noteId);
           }
         });
     }

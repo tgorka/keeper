@@ -24,6 +24,12 @@ export interface EntryRef {
   entryId?: string;
 }
 
+/** A note of a vault, by its ids. */
+export interface NoteRef {
+  vaultId: string;
+  noteId: string;
+}
+
 /** Why a view is left. For `lock` nobody may be there: keep what can be kept and ask nothing. */
 export type LeaveWhy = "leave" | "lock";
 
@@ -71,7 +77,7 @@ export interface Room {
   /** Where the view stands inside, as ids alone: kept in memory for Back and for the lock (`place-of-window.ts`). */
   place(ids: unknown): void;
   /** `true`: the file is open under the room, and the room leads there. It is not to be opened a second time. */
-  leadToOpen(entry: EntryRef): boolean;
+  leadToOpen(file: EntryRef | NoteRef): boolean;
 }
 
 /** `null` where no room is around. */

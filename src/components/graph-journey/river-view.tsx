@@ -68,7 +68,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
-import { type BareEntry, isSameLeaf, keptLeaf, knownLeaf, leafKey } from "@/lib/leaf-key";
+import { isSameLeaf, keptLeaf, knownLeaf, leafKey } from "@/lib/leaf-key";
 import {
   agentShown,
   registerRiverShowHost,
@@ -2837,7 +2837,7 @@ export default function RiverView({
     link: string,
     onMissing?: () => void,
     open?: RequestRiverNodeOptions["open"],
-    bare?: BareEntry,
+    bare?: RequestRiverNodeOptions["bare"],
   ) => {
     const asked = walk.press();
     const located =

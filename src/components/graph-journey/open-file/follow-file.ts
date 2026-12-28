@@ -1,17 +1,18 @@
 /**
  * Opens a file the map has no node for, which was named elsewhere: over the stone of its folder, or where the
- * map has not that one either over the stone they stand on (all-in-river Epic 3, Story 3.1 step 2). What names
- * it, a link, a conflict or an agent, comes through `src/lib/open-entry.ts`. It is loaded by the first that does.
+ * map has not that one either over the stone they stand on (all-in-river Epic 3, Stories 3.1 step 2 and 3.4). What
+ * names it, a link, a conflict or an agent, comes through `src/lib/open-entry.ts`, and a note through
+ * `open-note.ts`, which may only make it here. It is loaded by the first that does.
  */
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
-import { type BareEntry, bareLeaf, isSameLeaf } from "@/lib/leaf-key";
+import { type BareFile, bareLeaf, isSameLeaf, type NamedFile } from "@/lib/leaf-key";
 import type { LocatedRiverNode, RequestRiverNodeOptions } from "@/lib/places/requested-place";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { Opened } from "../places/contract";
 import type { Walk } from "../places/use-walk";
 import type { SearchQuestion } from "../search-question";
-import type { OpenLeaf } from "./use-open-file";
+import type { FileDoor, OpenLeaf } from "./use-open-file";
 
 /** What the map lends it: what is so now, and its ways to go somewhere. */
 export interface FollowOnMap {
@@ -25,6 +26,8 @@ export interface FollowOnMap {
     answering: SearchQuestion | null;
     /** An answer stands or is on its way. */
     searching: boolean;
+    /** The way out of the open file. */
+    door: { readonly current: FileDoor | null };
     endSearch(): void;
     foldSearch(): void;
   }>;
@@ -45,7 +48,8 @@ export interface FollowOnMap {
 }
 
 export interface FileToFollow {
-  file: BareEntry;
+  /** As a function it makes the file first. */
+  file: NonNullable<RequestRiverNodeOptions["bare"]>;
   /** The link of its folder; `""` where that has no node. */
   folder: string;
   /** Runs where its drive is not on the map. */
@@ -53,21 +57,71 @@ export interface FileToFollow {
   open?: RequestRiverNodeOptions["open"];
 }
 
-export async function followFile(
+type Followed = Promise<LocatedRiverNode | null>;
+
+export async function followFile(on: FollowOnMap, asked: FileToFollow): Followed {
+  const { file } = asked;
+  return typeof file === "function" ? followMade(on, file, asked) : follow(on, { ...asked, file });
+}
+
+/** Nobody who stays with the open file has one made. It is there still while the new one is made, and goes for it. */
+function followMade(
   on: FollowOnMap,
-  { file, folder, onMissing, open }: FileToFollow,
-): Promise<LocatedRiverNode | null> {
+  make: () => Promise<NamedFile | null>,
+  asked: FileToFollow,
+): Followed {
+  const { walk } = on;
+  const { door } = on.now.current;
+  const turn = walk.press();
+  return new Promise((done) => {
+    const goOn = async (close: FileDoor["closeApproved"]) => {
+      const made = await make();
+      if (made === null) return done(null);
+      const { file, folder, link } = made;
+      const itself = () => follow(on, { ...asked, file, folder });
+      const go = () => {
+        let missing = false;
+        const astray = () => {
+          missing = true;
+        };
+        const gone = () => (missing ? itself() : null);
+        done(link ? on.followNodeLink(link, astray, true).then((at) => at ?? gone()) : itself());
+      };
+      // The very one that is open already stays as it is.
+      if (isOpenNow(file)) go();
+      else close(go);
+    };
+    const stays = () => done(null);
+    if (door.current === null) void goOn((go) => go());
+    else
+      door.current.ask(() => {
+        const { current } = door;
+        if (turn !== walk.ticket() || current === null) stays();
+        else void goOn(current.closeApproved);
+      }, stays);
+  });
+}
+
+const isOpenNow = (file: BareFile): boolean => {
+  const { openLeaf } = leafDraftsStore.getState();
+  return openLeaf !== null && isSameLeaf(openLeaf, bareLeaf(file));
+};
+
+async function follow(
+  on: FollowOnMap,
+  { file, folder, onMissing, open }: FileToFollow & { file: BareFile },
+): Followed {
   const { now, map, walk } = on;
   const drive = now.current.atlas?.drives.find(({ domain }) => domain === file.domain);
-  if (drive === undefined) {
+  // A note has an editor of its own, which needs no drive.
+  if (drive === undefined && !("vaultId" in file)) {
     onMissing();
     return null;
   }
   const may = () => typeof open !== "function" || open();
   const bare = bareLeaf(file, drive);
-  const held = leafDraftsStore.getState().openLeaf;
   // Open already, also under an answer: it is brought before them as it is, and is not asked to go.
-  const isOpen = held !== null && isSameLeaf(held, bare);
+  const isOpen = isOpenNow(file);
   let here = isOpen || folder === "";
   if (!here) {
     const astray = () => {
@@ -90,14 +144,15 @@ export async function followFile(
     if (step) walk.leave();
     // It has no row that could be picked.
     if (answering === null && !on.holds(bare.node.id)) on.setSelection(null);
-    const its = isOpen && openLeaf !== null ? openLeaf : { ...bare, row: null, returnTo: null };
-    on.putFile({ ...its, over: answering, step });
+    const notices = "vaultId" in file ? file.notices : undefined;
+    const opened = { ...bare, notices, row: null, returnTo: null };
+    on.putFile({ ...(isOpen && openLeaf !== null ? openLeaf : opened), over: answering, step });
   };
   return new Promise((done) => {
     const go = () => {
       if (asked !== walk.ticket() || !may()) return done(null);
       put();
-      done({ ...drive, node: bare.place.id, title: bare.node.title });
+      done({ ...bare.place.drive, node: bare.place.id, title: bare.node.title });
     };
     if (isOpen) go();
     else on.leaveFor(asked, may, go, () => done(null));

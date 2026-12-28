@@ -12,6 +12,7 @@
  */
 import { createStore } from "zustand/vanilla";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import type { NoteId } from "@/lib/notes/gone";
 import type { PassageComment } from "@/lib/viewers/comment-types";
 
 /** Unsaved text of one drive file in this run. */
@@ -50,6 +51,8 @@ export interface KeptOpenLeaf {
    * node's id (`src/lib/leaf-key.ts`), and no act on a node may use them.
    */
   bare?: true;
+  /** The note it is, which the note editor holds and keeps by itself. */
+  note?: NoteId;
   /** What the map has got for a `bare` one since. */
   found?: Pick<KeptOpenLeaf, "node" | "place" | "path">;
 }

@@ -26,9 +26,10 @@
  * list's are, so they can never fire while another surface has focus.
  */
 import { useEffect } from "react";
-import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
+import { showCapture } from "@/hooks/use-notes-actions";
 import { readChord } from "@/lib/chord";
 import { goToView } from "@/lib/go-to-view";
+import { newNote, todaysJournal } from "@/lib/open-note";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 
@@ -75,11 +76,7 @@ export function useNotesShortcut(): void {
       switch (event.code) {
         case "KeyN": {
           event.preventDefault();
-          // New Note lands you in the editor, so the view has to come first —
-          // otherwise the note is created behind whatever is on screen.
-          if (goToView("notes")) {
-            void createNote();
-          }
+          void newNote();
           break;
         }
         case "KeyK": {
@@ -92,9 +89,7 @@ export function useNotesShortcut(): void {
         }
         case "KeyJ": {
           event.preventDefault();
-          if (goToView("notes")) {
-            void openJournalToday();
-          }
+          void todaysJournal();
           break;
         }
         case "KeyV": {

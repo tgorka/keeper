@@ -11,8 +11,8 @@ import type { LinkState } from "../places/links";
 
 export interface FollowEntry {
   readonly drive: DomainVm;
-  /** The entry it is now; `null` while that is not known. */
-  entryId(): string | null;
+  /** The entry it is now; `null` while the drive has none for it. */
+  entryId(): Promise<string | null>;
   nodeOfEntry(domain: string, entryId: string): Promise<string | null>;
   onLink(link: string): Promise<LinkState>;
   /** The map has it, as the node `id` of its drive. It is told once. */
@@ -35,7 +35,7 @@ export function followEntry(of: FollowEntry): () => void {
     try {
       do {
         again = false;
-        const entry = of.entryId();
+        const entry = await of.entryId();
         const node = entry === null ? null : await of.nodeOfEntry(drive.domain, entry);
         const found = node === null ? "gone" : await of.onLink(nodeLink(drive.domain, node));
         if (over) return;

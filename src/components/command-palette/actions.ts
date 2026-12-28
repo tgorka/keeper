@@ -29,7 +29,7 @@
  */
 
 import { toggleVoiceListening } from "@/components/voice/listening-toggle";
-import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
+import { showCapture } from "@/hooks/use-notes-actions";
 import { isPhoneTier } from "@/hooks/use-shell-layout";
 import { ACTION_VIEW } from "@/lib/action-views";
 import { contributedActionHandlers } from "@/lib/contributions/actions";
@@ -52,6 +52,7 @@ import {
   unfavoriteRoom,
   unpinRoom,
 } from "@/lib/ipc/client";
+import { newNote, todaysJournal } from "@/lib/open-note";
 import { openRecording } from "@/lib/open-recording";
 import { stopRecording } from "@/lib/recording-control";
 import { addAccountStore } from "@/lib/stores/add-account";
@@ -138,20 +139,12 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // can exist. Each routes through the SAME module the ⌘⌥ cluster and the row
   // controls use, so the palette, the cheat sheet, the native menu and the keys
   // provably do one thing.
-  "notes-new": async () => {
-    // The view first: a note created behind whatever is on screen is a note the
-    // user has to go looking for.
-    primaryViewStore.getState().setView("notes");
-    await createNote();
-  },
+  "notes-new": () => newNote(),
   // The in-app twin of the global capture hotkey, and the reason that hotkey is
   // never a single point of failure on a compositor that hands out no global
   // shortcuts.
   "notes-capture": () => showCapture(),
-  "notes-journal-today": async () => {
-    primaryViewStore.getState().setView("notes");
-    await openJournalToday();
-  },
+  "notes-journal-today": () => todaysJournal(),
   "notes-back": () => panelsStore.getState().back(),
   "notes-forward": () => panelsStore.getState().forward(),
   // Open Note… and Search Notes both land on the vault's one find surface. There

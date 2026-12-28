@@ -19,6 +19,7 @@ import { ExportFileButton } from "@/components/export/export-file-button";
 import type { SlotFills } from "@/components/layout/slot";
 import { NOTE_PANEL } from "@/components/notes/note-panel";
 import type { PanelKindBinding } from "@/lib/panel-kinds";
+import { oneNote } from "./one-note-panel";
 
 /** The kind the strip draws itself, through the viewer registry. */
 export const HOST_PANEL_KIND = "file";
@@ -29,7 +30,7 @@ export const HOST_PANEL_KIND = "file";
  * retarget across kinds keeps the rules of hooks.
  */
 export const PANEL_KINDS: Readonly<Record<string, PanelKindBinding<unknown>>> = Object.freeze({
-  note: NOTE_PANEL,
+  note: oneNote(NOTE_PANEL),
   // The a2ui module's kind (A2UI/AD-13): keeper's frame around the lazy renderer.
   a2ui: A2UI_PANEL,
 });

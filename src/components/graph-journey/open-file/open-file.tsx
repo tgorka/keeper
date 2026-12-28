@@ -11,6 +11,7 @@ import { MessageCirclePlus } from "lucide-react";
 import {
   type ComponentProps,
   lazy,
+  type ReactNode,
   type RefObject,
   Suspense,
   useCallback,
@@ -366,12 +367,21 @@ function Frame(props: OpenFileProps) {
 
   const isBare = knownLeaf(leaf) === null;
   useEffect(() => {
-    if (!isBare) return;
-    const { drive } = latest.current.leaf.place;
+    const { place, note } = latest.current.leaf;
+    const { drive } = place;
+    // A note whose vault is no folder of a drive here comes to no map.
+    if (!isBare || drive.domain === "") return;
     return followEntry({
       drive,
-      // A save may have made it again as another entry.
-      entryId: () => leafDraftsStore.getState().openLeaf?.entryId ?? null,
+      entryId: async () => {
+        // A save may have made it again as another entry.
+        const known = leafDraftsStore.getState().openLeaf?.entryId;
+        if (known !== undefined || note === undefined) return known ?? null;
+        const entry = (await latest.current.shell.notes?.entryOf(note)) ?? null;
+        if (entry !== null && mounted.current)
+          leafDraftsStore.getState().setOpenLeafEntryId(drive.domain, place.id, entry);
+        return entry;
+      },
       nodeOfEntry: async (domain, entry) =>
         (await latest.current.shell.nodeOfEntry?.(domain, entry)) ?? null,
       onLink: (link) => latest.current.onLink(link),
@@ -525,6 +535,13 @@ function Frame(props: OpenFileProps) {
   const known = knownLeaf(leaf);
   /** Deleted: its step goes from the walk once the file is closed. */
   const gone = useRef<JourneyActionOutcome | null>(null);
+  const onGone = useCallback(() => pass(closed), [pass, closed]);
+  const Note = shell.notes?.Editor;
+  const theNote = leaf.note !== undefined && Note !== undefined && (
+    <NoteSheet label={leaf.node.title}>
+      <Note {...leaf.note} notices={leaf.notices} frame={store.host.viewer} onGone={onGone} />
+    </NoteSheet>
+  );
   const viewer = (hooks: WorkspaceHooks) => (
     <MayChange value={shell.changes !== false}>
       <Suspense fallback={null}>
@@ -694,8 +711,9 @@ function Frame(props: OpenFileProps) {
       )}
       <div className={cn("journey-file-sheet", onStone && !speaks && RIVER)}>
         <Suspense fallback={null}>
-          {Host === undefined ? (
-            <LazyFileWorkspace label={leaf.node.title}>{viewer({})}</LazyFileWorkspace>
+          {/* A note whose vault is in no drive here has no address that a conversation could be about. */}
+          {Host === undefined || leaf.node.link === "" ? (
+            <LazyFileWorkspace label={leaf.node.title}>{theNote || viewer({})}</LazyFileWorkspace>
           ) : (
             <Host
               label={leaf.node.title}
@@ -706,11 +724,27 @@ function Frame(props: OpenFileProps) {
               readPinnedCompanion={shell.commands?.pinnedCompanion}
               onCloseFile={() => leave(closed)}
             >
-              {viewer}
+              {theNote ? () => theNote : viewer}
             </Host>
           )}
         </Suspense>
       </div>
+    </section>
+  );
+}
+
+/** It has the focus and the keys from the start: what is typed before the editor has come is not the map's. */
+function NoteSheet({ label, children }: { label: string; children: ReactNode }) {
+  const box = useRef<HTMLElement>(null);
+  useEffect(() => box.current?.focus({ preventScroll: true }), []);
+  return (
+    <section
+      ref={box}
+      tabIndex={-1}
+      aria-label={label}
+      className="journey-viewer journey-viewer-embedded"
+    >
+      <Suspense fallback={null}>{children}</Suspense>
     </section>
   );
 }

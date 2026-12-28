@@ -3,7 +3,7 @@
  * knows no more of it. What draws it, and the door it is left by, come with the press that opens one
  * (`open-file.tsx`).
  */
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isSameLeaf, keptLeaf } from "@/lib/leaf-key";
 import { type KeptOpenLeaf, leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { FileRoom } from "@/lib/viewers/file-frame";
@@ -20,6 +20,8 @@ export interface OpenLeaf extends KeptOpenLeaf {
   over: SearchQuestion | null;
   /** It was opened on the stone, and Back leads from it to the list. */
   step: boolean;
+  /** What keeper has to tell whoever had it made, once. */
+  notices?: readonly string[];
 }
 
 /** Where the stone's face is on the map, and the rock around it. */
@@ -99,6 +101,12 @@ export function useOpenFile(detached: boolean): OpenFileState {
   const [modal, setModal] = useState(false);
   const [hidden, setHidden] = useState(false);
   const door = useRef<FileDoor | null>(null);
+  // What was open when the map was taken off the screen, and is not here again, is open nowhere: a room that asks
+  // would lead to it.
+  const isHere = useRef(leaf !== null);
+  useEffect(() => {
+    if (!detached && !isHere.current) leafDraftsStore.getState().setOpenLeaf(null);
+  }, [detached]);
   const learn = useCallback(
     (next: OpenLeaf | null) => {
       if (!detached) leafDraftsStore.getState().setOpenLeaf(next && keptLeaf(next));

@@ -20,7 +20,13 @@ const moment = () => new Promise((done) => setTimeout(done, 10));
 function follow(node: () => Promise<string | null>, link = async () => located) {
   const nodeOfEntry = vi.fn(node);
   const onNode = vi.fn();
-  const stop = followEntry({ drive, entryId: () => "e-1", nodeOfEntry, onLink: link, onNode });
+  const stop = followEntry({
+    drive,
+    entryId: async () => "e-1",
+    nodeOfEntry,
+    onLink: link,
+    onNode,
+  });
   return { nodeOfEntry, onNode, stop };
 }
 

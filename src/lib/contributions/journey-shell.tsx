@@ -56,6 +56,7 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { entryOfOpenNote } from "@/lib/open-note";
 import { openSetting } from "@/lib/open-setting";
 import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
@@ -82,6 +83,7 @@ provideDictationCapture(async (options) =>
   (await import("@/components/voice/dictation-capture")).startDictationCapture(options),
 );
 
+const NoteInFrame = lazy(() => import("./note-in-frame"));
 const MapCorner = lazy(() => import("./map-corner"));
 const OpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));
 
@@ -256,6 +258,7 @@ export const desktopJourneyShell: JourneyShell = {
   },
   keeperbook: riverParts,
   playsMedia: true,
+  notes: { Editor: NoteInFrame, entryOf: entryOfOpenNote },
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
@@ -311,6 +314,7 @@ export const phoneJourneyShell: JourneyShell = {
   leftOut: undefined,
   pickFolder: undefined,
   sources: undefined,
+  notes: undefined,
   commands: undefined,
   talk: undefined,
   promote: undefined,
@@ -345,6 +349,7 @@ export const detachedJourneyShell: JourneyShell = {
   nodeOfEntry: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
+  notes: undefined,
   playsMedia: undefined,
   closeWindow: closeThisWindow,
   pictures: { read: readFile },

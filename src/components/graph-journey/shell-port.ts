@@ -16,9 +16,11 @@ import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import type { NoteId } from "@/lib/notes/gone";
 import type { AboutSectionProps, AskAttemptOptions } from "@/lib/places/about-section";
 import type { SourcesPort } from "@/lib/sources/port";
 import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
+import type { FileFrame } from "@/lib/viewers/file-frame";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 
 export type {
@@ -83,6 +85,22 @@ export interface JourneyConnectionsShell {
   unsubscribe(subscriptionId: string): Promise<void>;
   change(domain: string, change: ConnectionChange): Promise<ConnectionRefusedVm | null>;
   leadToNewGoogleConnection(draft: PendingConnectionDraft): boolean;
+}
+
+/** A note in the file frame, which the note editor keeps by itself. */
+export interface NoteInFrameProps extends NoteId {
+  /** What keeper has to tell whoever had it made. */
+  notices?: readonly string[];
+  frame: FileFrame;
+  /** The note is there no more: nobody wrote in it, or it was deleted. */
+  onGone(): void;
+}
+
+/** Bridge to keeper's notes (all-in-river E03-REQ-08): only the app window has them. */
+export interface JourneyNotesShell {
+  Editor: ComponentType<NoteInFrameProps>;
+  /** The id of a note's entry in its drive, once that has it. */
+  entryOf(note: NoteId): Promise<string | null>;
 }
 
 /** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */
@@ -286,6 +304,8 @@ export interface JourneyShell {
    * keeps what the player asks for from a node's own window. Absent on the web.
    */
   playsMedia?: boolean;
+  /** The note editor in the file frame; absent on the web, a phone, a tablet and in a node's own window. */
+  notes?: JourneyNotesShell;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
   /**

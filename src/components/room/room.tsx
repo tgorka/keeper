@@ -23,11 +23,13 @@ import {
   useState,
 } from "react";
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
+import { isNote } from "@/lib/notes/gone";
 import { keepQuiet } from "@/lib/quiet";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
 import {
   type EntryRef,
   type LeaveWhy,
+  type NoteRef,
   type Rect,
   type Room,
   RoomContext,
@@ -377,8 +379,14 @@ export default function RoomOverRiver(props: RoomProps) {
       },
       bar: () => {},
       place: (ids: unknown) => latest.current.onPlace?.(latest.current.view, ids),
-      leadToOpen: ({ domain, node, entryId }: EntryRef) => {
+      leadToOpen: (file: EntryRef | NoteRef) => {
         const open = leafDraftsStore.getState().openLeaf;
+        if ("vaultId" in file) {
+          if (!isNote(open?.note, file)) return false;
+          latest.current.onLeave("elsewhere");
+          return true;
+        }
+        const { domain, node, entryId } = file;
         if (open?.place.drive.domain !== domain) return false;
         const its = [open.place.id, open.node.id, open.found?.place.id];
         const matchesNode = node !== undefined && its.includes(node);

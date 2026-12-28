@@ -105,6 +105,16 @@ export function showNoteInFiles(vault: VaultLocation, notePath: string): boolean
 }
 
 /**
+ * Leads to the note where the map's file frame has it open, and says whether it does. keeper's own window gives it
+ * (`src/lib/open-note.ts`): another, as quick capture's, has no map, and may not load what asks for it (A-15).
+ */
+type NoteLead = (note: { vaultId: string; noteId: string; path: string }) => Promise<boolean>;
+let leadToNote: NoteLead = async () => false;
+export function provideNoteLead(lead: NoteLead): void {
+  leadToNote = lead;
+}
+
+/**
  * Open the note behind this file, in the Notes tab.
  *
  * Resolves to nothing on success and to a finished sentence on failure, in the
@@ -124,6 +134,8 @@ export function showNoteInFiles(vault: VaultLocation, notePath: string): boolean
  * agrees; a case-insensitive fallback would be a guess dressed as robustness,
  * and on a case-sensitive volume it would open a different note that happens to
  * differ in case.
+ *
+ * One that is open over the map already is led to instead: a note has one editor.
  *
  * The vault is made active before the panel target is set, because the notes
  * pane only shows the open note while its vault is the active one — setting the
@@ -171,6 +183,10 @@ export async function openNoteForFile(
     return noteNotIndexedSentence(resolved.vaultPath);
   }
   if (stillWanted !== undefined && !stillWanted()) {
+    return null;
+  }
+  const note = { vaultId: resolved.vaultId, noteId: row.id, path: row.path };
+  if (await leadToNote(note)) {
     return null;
   }
   if (notesVaultsStore.getState().activeVaultId !== resolved.vaultId) {
