@@ -356,6 +356,7 @@ fn twenty_saved_panels_leave_room_for_a_restore_here_and_a_dismissal() {
                 owner_token: None,
                 tags: None,
                 include_typed: None,
+                include_conversation_id: None,
             },
         )
         .expect("exported")
@@ -860,6 +861,7 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
                     owner_token: None,
                     tags: None,
                     include_typed,
+                    include_conversation_id: None,
                 },
             )
             .expect("export default");
@@ -887,6 +889,7 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
                     owner_token: Some(token.clone()),
                     tags: None,
                     include_typed,
+                    include_conversation_id: None,
                 },
             )
             .expect_err("agent refused on include_typed");
@@ -903,6 +906,7 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect("export with typed");
@@ -1064,6 +1068,7 @@ fn secret_fields_never_reach_disk_kept_or_export() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect("export");
@@ -2059,6 +2064,7 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect_err("corrupt live typed must fail include_typed export");
@@ -2071,6 +2077,7 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(false),
+                include_conversation_id: None,
             },
         )
         .is_ok());
@@ -2700,6 +2707,7 @@ fn h8_secret_filtering_covers_arrays_root_draft_and_definition_reclassification(
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect("export");
@@ -4737,6 +4745,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("state_export include_typed");
@@ -5538,6 +5547,7 @@ fn round8_dense_reclassification_and_physical_stored_limits() {
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("export")
@@ -5816,6 +5826,7 @@ fn round9_saved_file_physical_typed_span_and_compact_export_fallback() {
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("export")
@@ -5922,6 +5933,7 @@ fn round9_saved_file_physical_typed_span_and_compact_export_fallback() {
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("small export")
@@ -6100,6 +6112,7 @@ fn typed_text_waits_until_it_is_known_whose_it_is() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
     };

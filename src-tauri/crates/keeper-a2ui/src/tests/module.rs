@@ -295,6 +295,26 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
             assert_eq!(refused.reason, "/include_typed");
         }
     }
+    // Nor does it choose that its file names its conversation (Story 2.2).
+    for (call, named) in [
+        ("ic1", json!(true)),
+        ("ic2", json!(false)),
+        ("ic3", json!(null)),
+    ] {
+        let naming = json!({
+            "surface_id": "orders",
+            "owner_token": token,
+            "include_conversation_id": named,
+        });
+        for door in [Door::Mcp, Door::Cli] {
+            let refused = wire
+                .call(door, call, "a2ui.state_export", naming.clone())
+                .await
+                .expect_err("a conversation's id is not an agent's to put into a file");
+            assert_eq!(refused.code, ErrorCode::InvalidArgument);
+            assert_eq!(refused.reason, "/include_conversation_id");
+        }
+    }
     let tagged = json!({"surface_id": "orders", "tags": ["private"]});
     let tagged = local.call("a2ui.state_export", tagged).await;
     let tagged = tagged.expect("the person says it")["text"].clone();

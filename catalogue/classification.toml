@@ -41,8 +41,8 @@ sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
 id = "a2ui.state_export"
 change = "added"
 reviewer = "a2ui-saved-states S1 & S4 (D-125), implementer; the review lane's check against the built code is owed"
-reason = "read: one live surface as the text of a *.panel.json file: what a2ui.state_snapshot says, with the panel's own id, slot, time and a digest; never an owner token or an action, and it writes no file; the file's tags and optional unsent typed text (include_typed) are the person's alone to give, so a door refuses /tags and /include_typed (and the store refuses Caller::Agent on both); owner token as action_poll, so an unknown, a dismissed and another's surface answer the same NOT_FOUND; device-scoped; proposal \"none\", wire_forbid ['/tags', '/include_typed']"
-sha256 = "714d61acc52200fa4f06bf47ae95686985a563bf1898b4a213ffed772ac59214"
+reason = "read: one live surface as the text of a *.panel.json file: what a2ui.state_snapshot says, with the panel's own id, slot, time and a digest; never an owner token or an action, and it writes no file; the file's tags, optional unsent typed text (include_typed) and the id of its T3 conversation (include_conversation_id, off by default for every caller: the store does not know who reads the file) are the person's alone to give, so a door refuses all three (and the store refuses Caller::Agent on them); owner token as action_poll, so an unknown, a dismissed and another's surface answer the same NOT_FOUND; device-scoped; proposal \"none\", wire_forbid ['/tags', '/include_typed', '/include_conversation_id']"
+sha256 = "2a76f15b145d6fccd6ade4a19cc453c938228d486bd7f5b2a29b07542b6cd19e"
 
 [[classified]]
 id = "a2ui.state_get"

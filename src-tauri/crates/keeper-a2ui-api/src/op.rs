@@ -265,6 +265,11 @@ pub struct StateExportInput {
     /// written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_typed: Option<bool>,
+    /// Name the T3 conversation the panel was drawn in by its id, the person's
+    /// alone to choose; off by default. Whoever reads the file reads the id, and
+    /// one of a delegated task holds words of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_conversation_id: Option<bool>,
 }
 
 impl From<SurfaceInput> for StateExportInput {
@@ -274,6 +279,7 @@ impl From<SurfaceInput> for StateExportInput {
             owner_token: input.owner_token,
             tags: None,
             include_typed: None,
+            include_conversation_id: None,
         }
     }
 }

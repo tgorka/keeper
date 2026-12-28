@@ -1007,6 +1007,13 @@
         "additionalProperties": false,
         "description": "`a2ui.state_export`'s input.",
         "properties": {
+          "include_conversation_id": {
+            "description": "Name the T3 conversation the panel was drawn in by its id, the person's\nalone to choose; off by default. Whoever reads the file reads the id, and\none of a delegated task holds words of it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "include_typed": {
             "description": "Include what the person had typed on this panel and not sent, the\nperson's alone to choose; off by default. Secret fields are never\nwritten.",
             "type": [
@@ -1072,13 +1079,14 @@
       "private": "carries_none",
       "proposal": "none",
       "scope": "app",
-      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing unless the person asks to include it",
+      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing and its T3 conversation's id unless the person asks to include them",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
       "wire_forbid": [
         "/tags",
-        "/include_typed"
+        "/include_typed",
+        "/include_conversation_id"
       ],
       "wire_gate": false,
       "wire_refuse": false

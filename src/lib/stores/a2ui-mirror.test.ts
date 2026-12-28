@@ -16,7 +16,7 @@ import GRAPH_CATALOG from "../../../syncular/a2ui-catalog-graph-v1.json";
 import CATALOG from "../../../syncular/a2ui-catalog-v1.json";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 import { createCoreA2uiTransport } from "./a2ui-core-transport";
-import { createMemoryA2uiTransport } from "./a2ui-memory-transport";
+import { createMemoryA2uiTransport, type MemoryA2uiTransport } from "./a2ui-memory-transport";
 import {
   A2UI_TYPED_DEBOUNCE_MS,
   type A2uiListener,
@@ -5242,5 +5242,50 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       expect(fake.peekTyped(ID)).toBeNull();
       mirror.dispose();
     }
+  });
+
+  it.each<[string, (fake: MemoryA2uiTransport, first: boolean) => void, object]>([
+    [
+      "who drew it",
+      (fake, first) => {
+        const origin = { told_by: "agent", agent: first ? "Sedge" : "Rush" } as const;
+        fake.agent.upsert(ID, { components: COMPONENTS, origin });
+      },
+      { origin: { told_by: "agent", agent: "Rush" } },
+    ],
+    [
+      "that a saved state says so",
+      (fake, first) => {
+        const origin = { told_by: "agent", agent: "Sedge" } as const;
+        fake.agent.upsert(ID, { components: COMPONENTS, origin, fromSaved: !first });
+      },
+      { fromSaved: true },
+    ],
+    [
+      "that nobody hears of it",
+      (fake, first) => {
+        fake.agent.upsert(ID, { components: COMPONENTS });
+        if (first) fake.agent.upsert(ID, { components: COMPONENTS });
+        else fake.agent.adopt(ID);
+      },
+      { unheard: true },
+    ],
+  ])("takes a panel drawn anew meanwhile for another where only this differs: %s", async (_, draw, says) => {
+    const fake = createMemoryA2uiTransport();
+    draw(fake, true);
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    const stop = mirror.start();
+    await flush();
+    const before = mirror.store.getState().surfaces[ID];
+    stop();
+    fake.agent.remove(ID);
+    draw(fake, false);
+    mirror.start();
+    await flush();
+    const after = mirror.store.getState().surfaces[ID];
+    expect(after?.revision).toBe(before?.revision);
+    expect(before).not.toMatchObject(says);
+    expect(after).toMatchObject(says);
+    mirror.dispose();
   });
 });

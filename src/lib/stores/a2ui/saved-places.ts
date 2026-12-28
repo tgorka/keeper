@@ -10,6 +10,7 @@ import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import type { CoreClient } from "@/lib/core";
 import type { DomainAnswer } from "@/lib/core/gen/modules/accounts";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import { apart } from "@/lib/stores/a2ui/saved-names";
 
 /** The drive that holds keeper's own logs: nobody writes there. */
@@ -164,6 +165,20 @@ export function readersSentence({ label, own, readers }: DrivePlace, secluded = 
   return `People${secluded ? "" : " and agents"} with access to ${label} can read this file.${who}`;
 }
 
+/**
+ * What the file on `place` says of who drew the panel, as a sentence; `null` where it says nothing. The
+ * conversation's id goes into a file nobody else reads alone (`exported` in `saved-states.ts`).
+ */
+export function originSentence(
+  origin: A2uiPanelOrigin | null,
+  { own }: Pick<DrivePlace, "own">,
+): string | null {
+  if (own && origin?.t3_thread !== undefined) {
+    return "The file also says who drew this panel, and names the T3 conversation by its id.";
+  }
+  return origin?.agent === undefined ? null : "The file also says which agent drew this panel.";
+}
+
 // ── The choice of this device ───────────────────────────────────────────────────────────────────
 
 const COOKIE = "keeper_a2ui_save_place";
@@ -247,7 +262,8 @@ export async function askedAtTheSave(
     return { places, question: { why: "gone", place: null, ...(why && { none: why }) } };
   }
   const [before, after] = await Promise.all([readersMark(shown.readers), readersMark(now.readers)]);
-  if (before === after) return { same: now };
+  // What the file says of its panel goes by whose the drive is, so that has to be as it was too.
+  if (before === after && shown.own === now.own) return { same: now };
   return { places, question: { why: "readers_differ", place: null } };
 }
 

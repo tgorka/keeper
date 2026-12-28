@@ -10,6 +10,7 @@
  * (`save-open.tsx`). It is sent again by a press alone.
  */
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { useStore } from "zustand";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -34,6 +35,7 @@ import {
   askedAtTheSave,
   askedPlace,
   type DrivePlace,
+  originSentence,
   type PlaceQuestion,
   placeKey,
   readersSentence,
@@ -57,6 +59,7 @@ import {
   letSaveBe,
   saveOnItsWay,
 } from "@/lib/stores/a2ui/saves-on-their-way";
+import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { cn } from "@/lib/utils";
 import { mayArrive, notKnown, onItsWay, SaveOpen } from "./save-open";
 import { sayLate } from "./say";
@@ -147,6 +150,7 @@ export function SaveForm({
   /** Counts the questions, so that each new one gets the focus. */
   const [turn, setTurn] = useState(0);
   const typed = hasTyped(surfaceId);
+  const origin = useStore(a2uiApp().store, ({ surfaces }) => surfaces[surfaceId]?.origin ?? null);
   const first = useRef<HTMLSelectElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const id = useId();
@@ -332,7 +336,11 @@ export function SaveForm({
     { places: shown, earlier }: Extract<Asked, { kind: "ask" }>,
   ): Promise<SaveEnd | null> => {
     const at = new Date();
-    const { text } = await exported(surfaceId, { typed: typed && withTyped, secluded });
+    const { text } = await exported(surfaceId, {
+      place: to,
+      typed: typed && withTyped,
+      secluded,
+    });
     const now = await askedAtTheSave(coreClient(), to);
     if (!("same" in now)) {
       const { places, question } = now;
@@ -443,6 +451,7 @@ export function SaveForm({
   }
   const { places, question: asks, before, earlier } = asked;
   const anew = asks.why === "gone" || asks.why === "readers_differ";
+  const drawnBy = place === null ? null : originSentence(origin, place);
   return (
     <form
       className="flex min-h-0 flex-1 flex-col"
@@ -475,7 +484,7 @@ export function SaveForm({
             id={`${id}-place`}
             className={SELECT_CLASS}
             value={chosen}
-            aria-describedby={`${id}-question ${id}-earlier ${id}-readers`}
+            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin`}
             onChange={(event) => changed(setChosen)(event.target.value)}
           >
             {chosen === "" && (
@@ -490,13 +499,16 @@ export function SaveForm({
             ))}
             <option value={DEVICE}>This device only</option>
           </select>
-          <p id={`${id}-readers`} aria-live="polite" className="text-sm text-muted-foreground">
-            {place !== null
-              ? readersSentence(place, secluded)
-              : chosen === DEVICE
-                ? `It stays on this device alone, for up to 30 days${typed ? ", with what you typed" : ""}.`
-                : "keeper chooses no drive for you here."}
-          </p>
+          <div aria-live="polite" className="flex flex-col gap-1 text-sm text-muted-foreground">
+            <p id={`${id}-readers`}>
+              {place !== null
+                ? readersSentence(place, secluded)
+                : chosen === DEVICE
+                  ? `It stays on this device alone, for up to 30 days${typed ? ", with what you typed" : ""}.`
+                  : "keeper chooses no drive for you here."}
+            </p>
+            {drawnBy !== null && <p id={`${id}-origin`}>{drawnBy}</p>}
+          </div>
         </div>
         {place !== null && (
           <>

@@ -1066,7 +1066,7 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   device share one rate: one looping agent can hold the others back for a minute.
   An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
   `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
-  person typed and has not sent (the door refuses `/tags` and `/include_typed`). It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
+  person typed and has not sent (the door refuses `/tags`, `/include_typed` and `/include_conversation_id`). It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
   again (`a2ui.surface_restore`), keeping its present state on this device (`a2ui.state_keep`), the states kept there, by the
   person or by keeper itself before a panel goes (`a2ui.kept_list`, which names one panel's by the surface that shows it,
   `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
@@ -1077,9 +1077,9 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   You may say who you are with `origin` of `a2ui.surface_upsert`: `agent`, the name you go by (at most `a2uiOriginNameMaxBytes`), and the T3 conversation
   you draw in, `t3_thread` with its `t3_environment`, by their ids. The person reads it at the panel as what you say, never as confirmed. Where your connection
   was started by T3 its conversation counts and yours does not. What was told first stays, and a later upsert fills only what nobody said. It gives no right and
-  no answer of keeper's depends on it; one that names nothing is refused with `INVALID_ARGUMENT` (`a2ui_origin`). It stays on that computer, but for the
-  text of a saved state. No batch you follow carries it, and of another panel you never read it. In the text of your own panel stands what you said or were
-  told of, without the environment keeper added itself, and nothing where the person put a saved state in its place, until you draw it anew with a `state` of your own: what that says is not yours.
+  no answer of keeper's depends on it; one that names nothing is refused with `INVALID_ARGUMENT` (`a2ui_origin`). It stays on that computer, but for
+  a file the person saves: that has your name, and on a drive nobody else reads the conversation's id. No batch you follow carries it, and of another panel you never read it. In the text of your own panel stands the name you
+  gave, and no conversation: a file is read by whoever reads its drive, and an id may hold words of a task. Where the person put a saved state in its place it has none of it until you draw it anew with a `state` of your own: what that says is not yours.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
   (`a2uiKeptTtlMs`), for the person alone.
   A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused

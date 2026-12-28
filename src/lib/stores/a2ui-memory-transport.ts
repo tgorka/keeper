@@ -16,6 +16,7 @@ import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import {
   createMemorySaved,
+  type DismissedRow,
   type MemorySaved,
   type Origins,
   shownOrigin,
@@ -239,8 +240,8 @@ export function createMemoryA2uiTransport(
   const surfaces = new Map<string, MemorySurface>();
   const subscribers = new Set<(batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => void>();
   const calls: MemoryA2uiCall[] = [];
-  /** Dismissed panels whose agent holds a token: their row stays, with the panel's id. */
-  const dismissed = new Map<string, string>();
+  /** Dismissed panels whose agent holds a token: their row stays, with what was told of them. */
+  const dismissed = new Map<string, DismissedRow>();
   let nextPanel = 1;
   let clock: number | null = null;
   const now = () => clock ?? Date.now();
@@ -332,7 +333,9 @@ export function createMemoryA2uiTransport(
     upsert(surfaceId, definition) {
       const existing = surfaces.get(surfaceId);
       // An agent draws over its own dismissed panel, or a new one.
-      const panelId = existing?.panelId ?? dismissed.get(surfaceId) ?? `panel-${nextPanel++}`;
+      const gone = dismissed.get(surfaceId);
+      const panelId = existing?.panelId ?? gone?.panelId ?? `panel-${nextPanel++}`;
+      const own = existing?.origins.own ?? gone?.own;
       dismissed.delete(surfaceId);
       const surface: MemorySurface = {
         panelId,
@@ -346,9 +349,9 @@ export function createMemoryA2uiTransport(
         // What was told first stays, and an agent that draws anew with a state ends what a saved one said.
         origins:
           definition.fromSaved === true
-            ? { own: existing?.origins.own, saved: { word: definition.origin } }
+            ? { own, saved: { word: definition.origin } }
             : {
-                own: existing?.origins.own ?? definition.origin,
+                own: own ?? definition.origin,
                 saved: definition.state === undefined ? existing?.origins.saved : undefined,
               },
         components: definition.components,
@@ -424,7 +427,9 @@ export function createMemoryA2uiTransport(
       return;
     }
     saved.keep(surfaceId, surface, why);
-    if (why === "dismissed" && !surface.unheard) dismissed.set(surfaceId, surface.panelId);
+    if (why === "dismissed" && !surface.unheard) {
+      dismissed.set(surfaceId, { panelId: surface.panelId, own: surface.origins.own });
+    }
     surfaces.delete(surfaceId);
     // As the store does it, what was typed goes into the kept state of the panel that goes.
     for (const [owner, map] of typedByOwner) {
@@ -465,8 +470,13 @@ export function createMemoryA2uiTransport(
         epoch: nextEpoch++,
         catalogId: panel.catalog_id,
         title: panel.title ?? undefined,
-        // Beside stands in no slot; in its own place it keeps the one it has.
-        slot: beside ? undefined : (existing?.slot ?? panel.slot ?? undefined),
+        // Beside stands in no slot; in its own place it keeps the one it has, or none, and one that was
+        // dismissed gets the saved state's.
+        slot: beside
+          ? undefined
+          : existing === undefined
+            ? (panel.slot ?? undefined)
+            : existing.slot,
         origins,
         components: JSON.parse(JSON.stringify(panel.components)) as Record<string, unknown>[],
         state: JSON.parse(JSON.stringify(panel.state)) as unknown,

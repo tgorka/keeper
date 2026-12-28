@@ -613,6 +613,9 @@ export function createA2uiMirror(
       catalogId,
       catalogKnown,
       slot,
+      unheard,
+      origin,
+      fromSaved,
       components,
       state,
     }: A2uiSurfaceEntry) => [
@@ -620,6 +623,9 @@ export function createA2uiMirror(
       catalogId,
       catalogKnown,
       slot,
+      unheard,
+      origin,
+      fromSaved,
       components,
       state,
     ];

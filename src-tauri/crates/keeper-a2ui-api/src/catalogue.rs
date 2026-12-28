@@ -170,14 +170,15 @@ pub static OPERATIONS: &[OperationSpec] = &[
         SURFACE,
     ),
     OperationSpec {
-        // Tags say who may read the file, and unsent typing is the person's
-        // alone: no agent says either.
-        wire_forbid: &["/tags", "/include_typed"],
+        // Tags say who may read the file, unsent typing is the person's alone, and
+        // their window knows who reads the drive: no agent says any of the three.
+        wire_forbid: &["/tags", "/include_typed", "/include_conversation_id"],
         ..op(
             "a2ui.state_export",
             (Kind::Query, Effect::Read),
             "a panel as the text of one *.panel.json file, with the tags the person gives it; \
-             writes none, leaves out unsent typing unless the person asks to include it",
+             writes none, leaves out unsent typing and its T3 conversation's id unless the \
+             person asks to include them",
             (schema::<StateExportInput>, schema::<StateExportOutput>),
             None,
             &["a2ui", "export"],
@@ -300,7 +301,7 @@ mod tests {
         );
         for spec in OPERATIONS {
             let forbidden: &[&str] = match spec.id {
-                "a2ui.state_export" => &["/tags", "/include_typed"],
+                "a2ui.state_export" => &["/tags", "/include_typed", "/include_conversation_id"],
                 _ => &[],
             };
             assert_eq!(spec.wire_forbid, forbidden, "{}", spec.id);
@@ -406,7 +407,8 @@ mod tests {
                 .map(|spec| spec.summary)
                 .expect("an operation")
         };
-        assert!(summary("a2ui.state_export").contains("leaves out unsent typing"));
+        assert!(summary("a2ui.state_export")
+            .contains("leaves out unsent typing and its T3 conversation's id"));
         assert!(summary("a2ui.surface_restore").contains("unsent typed text"));
         assert!(summary("a2ui.surface_restore").contains("then leaves the list"));
     }

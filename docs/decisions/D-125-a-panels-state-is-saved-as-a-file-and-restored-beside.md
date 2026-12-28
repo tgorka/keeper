@@ -97,8 +97,7 @@ says of such a text whether it may be drawn, and draws it again.
 - **The person may keep a state on this device alone.** `a2ui.state_keep` puts the present state among the kept ones, by the word `saved`. Another save of theirs takes one
   of eleven and says so (`gave_way`). Whatever has to find room in the 32 MB may take one as well: the person's own dismissal or restore says that, an agent's delete or its new panel tells nobody. `saved` has no weight of its own, for an older keeper reads none above 3. It is
   what `Save state` does where no drive takes the panel, and a choice where one does. The panel, its revision and its agent know nothing of it. Unlike what
-  keeper kept by itself it stays in the list when it is drawn `here`, for the person put it there. A state that would not stay is refused and not said to be kept. An older keeper does not list
-  it and keeps the rest.
+  keeper kept by itself it stays in the list when it is drawn `here`, for the person put it there. A state that would not stay is refused and not said to be kept.
 - **The list is asked for by the surface.** `a2ui.kept_list {surface_id}` answers the states of the panel that surface shows or showed, and its `panel_id`: a window knows
   surfaces, and the files of a panel are told by its id.
 - **A drive only where its server said so, now.** `saved_panels_outside: true` of `GET /databases` reaches the window as `savedPanelsOutside` of `accounts.domains`; it counts only while that
@@ -124,12 +123,14 @@ says of such a text whether it may be drawn, and draws it again.
   wherever it is shown. A title, a value, a file's name, a drive's and a reader's are shown on one line, shortened, without a character that hides or turns text, and set apart from keeper's words.
 - **A state is opened to read before it is restored.** The renderer of a live panel draws it with every field as its value and every button as its label, on a processor of
   its own with no way out. What differs from now is Rust's word; the two values are shown beside each other. What is newer or damaged is a list of values under the reason, and offers no restore.
+  Who drew it stands above, in the line a panel has, as the saved state's word, whether it is a file or kept on this device.
   A panel that changes all the time is compared all the same, some 400 ms after a change and never twice at once; its redraws read the kept states again, twice a second at most, and no drive.
 - **A click nobody hears is refused.** That holds for a panel from another device as it does for a restored one: no agent here holds a token of it, its agent polls the store of
   its own device, and no click arrives there, `a2ui.sync_actions` or not. `a2ui.action_emit` answers `a2ui_unheard`, the batch with the definition says `unheard`, and the panel says
   `No agent is listening to this panel.` over resting buttons; its fields can be used. A copy restored beside a slot's panel is shown in that slot, for the river has no panel strip, and comes back into it by
   the Undo of its dismissal. Restored from the list of every panel over a view without a strip, the notice has `Show`.
 - **Undo is reached by the keyboard.** A `Dismiss` by the keyboard takes its button away, so the focus goes to the notice's `Undo`, which stays while it has it, and from there to the bar of the panel that is back. The pointer moves no focus.
+  Where the last state cannot be drawn the notice offers no `Undo` and says why; the state is in the list, to be read.
 - **Who drew it is told, not known (schema v9, Story 2.2, A2UI/AD-19).** Any agent may say any name and start a program with any environment, so an origin says who told
   it: `t3`, whose environment named the conversation (`T3CODE_THREAD_ID`) to `keeper-cli mcp`; `agent`, by `origin` of `a2ui.surface_upsert`; or there is none, and it is not known.
   The panel shows it in those words, "T3 says it is …", "The agent says it is …", "Not known who drew it", and never as confirmed. What the agent calls itself is its own word under either.
@@ -142,15 +143,21 @@ says of such a text whether it may be drawn, and draws it again.
 - **What was told first stays.** A panel has one name and one conversation. A later upsert fills what nobody said; T3's word on the conversation takes the place of an agent's, once. So an agent
   that is given another's token does not rename the panel, and a conversation goes with its environment or not at all.
 - **It goes with the panel on this device.** Kept states and a dismissed panel drawn again have it. It is in no `a2ui_*` row; a panel from another device is of nobody known, and so is
-  one here whose document another device put in the place of ours, for that is not what was drawn here. The window's batches carry it and an agent's do not. An agent
-  that asks for its own panel's text finds what it said or was told of, and not the environment keeper added: no door is told which T3 keeper is connected to.
+  one here whose document another device put in the place of ours, for that is not what was drawn here. The window's batches carry it and an agent's do not. No door is
+  told which T3 keeper is connected to, and neither is a file.
+- **A file says as little of it as it can,** for nobody can take it back from those who read it, and the id of a delegated conversation holds words of its task. The name the agent gave itself
+  goes in. The conversation's id goes in only where the window asks for it (`include_conversation_id` of `a2ui.state_export`, off by default), and the window asks on the person's own drive alone, so that a later
+  story can find the conversation there. Without it a file says no more than `told_by: agent` and the name, and where there is no name it has no `origin`. The environment that keeper added is in no file; one the agent named stays
+  beside its conversation. An agent's own export has no id either, not even the one it said, for the store does not know which drive the agent writes to; a door and the store refuse it the choice. `Save state` says what of
+  this goes into the file, under who reads it: "The file also says who drew this panel, and names the T3 conversation by its id." or "The file also says which agent drew this panel."; nothing where nothing does.
+  As the save is pressed the drive has to be the person's own still, or the question stands anew: the text was made for the drive that was shown.
 - **A saved state speaks for itself alone.** `origin` in a `*.panel.json` is the file's word, whatever `told_by` stands in it: whoever can write a file on a drive writes the ids of another's
   conversation into it and computes the digest anew. So a panel restored from one, beside or here, shows "The saved state says it is …", without a title, also after a restart; the batch says so with
   `fromSaved`, for a panel restored here keeps its agent and is not marked `restored`. What was told of a panel stands behind that and comes back when its agent draws it anew with
   a state of its own. A patch does not do it, nor a drawing that brings no `state`: the saved one's values stand there still.
 - **What keeper kept by itself is no file:** nobody else writes there. Put back in its own place, as the undo does, the panel is told of as it was then, T3's word with it, whatever was told since. Where
   nobody had told of it, it is not known, though the panel has a word by now: that was told of another content. So is every state a keeper of v8 kept. A copy beside is a copy, from whichever source.
-- **What a file may say.** It is read for what an agent could have said; what is not that is not known, and is no damage. The ids stand in the file, so whoever reads that drive can read them; the
+- **What a file may say.** It is read for what an agent could have said; what is not that is not known, and is no damage. The
   title of a conversation is in no file, no log and no database. The window shows it beside T3's word where it has read that conversation's row already, never beside the claim of an agent or
   a file, where it would look as if keeper had looked it up.
 - **Others' words stay inside their quotation.** A name and a title stand in quotes, and slanted and lighter than keeper's words around them, which no character can put on or take off. What shows

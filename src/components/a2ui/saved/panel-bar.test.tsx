@@ -28,6 +28,7 @@ import { PanelStrip } from "@/components/layout/panel-strip";
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { Toaster } from "@/components/ui/sonner";
 import { resetCoreClientForTest } from "@/lib/core";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import {
   createMemoryDrive,
   type MemoryDomain,
@@ -355,6 +356,100 @@ describe("what the drive is at the press", () => {
     expect(place).toHaveAccessibleDescription(/People: you, Bittern\./);
     await press("Save state", asked);
     expect(await screen.findByText(/is saved on Marsh watch\./)).toBeInTheDocument();
+  });
+});
+
+describe("what the file says of who drew the panel", () => {
+  /** As T3 names the conversation of a delegated task: with words of the task. */
+  const DELEGATED = "thread:delegated-task:command%3Amcp%3A0b7c2f4e%3Aletter-about-the-marsh";
+  const T3 = { told_by: "t3", t3_environment: "environment-1", t3_thread: DELEGATED } as const;
+  const BY_ID = /names the T3 conversation by its id\./;
+  const BY_NAME = /The file also says which agent drew this panel\./;
+  const drawnBy = async (origin?: A2uiPanelOrigin) => {
+    store.agent.upsert(BIRDS_ID, { components: BIRDS_COMPONENTS, state: birds(2, 1, 8), origin });
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    return { asked, place: within(asked).getByLabelText<HTMLSelectElement>("Place") };
+  };
+  const choose = async (asked: HTMLElement, name: string) => {
+    const option = within(asked).getByRole<HTMLOptionElement>("option", { name });
+    const place = within(asked).getByLabelText<HTMLSelectElement>("Place");
+    await act(async () => fireEvent.change(place, { target: { value: option.value } }));
+  };
+  const written = async (domain: MemoryDomain) => {
+    await screen.findByText(new RegExp(`is saved on ${domain.displayName}\\.`));
+    const [text = ""] = Object.values(drive.files(domain.name));
+    return { text, origin: (JSON.parse(text) as { origin?: unknown }).origin };
+  };
+  const NO_ID = /letter-about|t3_|"t3"|environment/;
+
+  it("names the conversation by its id on the person's own drive, and the form says so", async () => {
+    const { asked, place } = await drawnBy({ ...T3, agent: "Sedge" });
+    expect(place).toHaveAccessibleDescription(BY_ID);
+    await press("Save state", asked);
+    const { text, origin } = await written(HARBOR);
+    // Which T3 keeper is connected to is in no file.
+    expect(origin).toEqual({ told_by: "t3", agent: "Sedge", t3_thread: DELEGATED });
+    expect(text).not.toContain("environment");
+  });
+
+  it("names the agent alone on a drive others read, and a copy of it says the same", async () => {
+    const { asked, place } = await drawnBy({ ...T3, agent: "Sedge" });
+    await choose(asked, "Marsh watch");
+    expect(place).toHaveAccessibleDescription(BY_NAME);
+    expect(place).not.toHaveAccessibleDescription(BY_ID);
+    await press("Save state", asked);
+    const { text, origin } = await written(MARSH);
+    expect(text).not.toMatch(NO_ID);
+    expect(origin).toEqual({ told_by: "agent", agent: "Sedge" });
+
+    await openRow("Saved at");
+    // It says so before anything is restored: on the state that is read, not at the panel.
+    const read = await waitFor(() => {
+      const found = document.querySelector("[data-saved-state] [data-panel-origin]");
+      if (found === null) throw new Error("not open");
+      return found;
+    });
+    expect(read).toHaveTextContent("The saved state says it is by “Sedge”");
+    await press("Restore here");
+    const line = () => document.querySelector("[data-panel-origin]")?.textContent;
+    await waitFor(() => expect(line()).toBe("The saved state says it is by “Sedge”"));
+  });
+
+  it("says nothing where the file has nothing of it", async () => {
+    const { asked, place } = await drawnBy(T3);
+    expect(place).toHaveAccessibleDescription(BY_ID);
+    await choose(asked, "This device only");
+    expect(place).not.toHaveAccessibleDescription(/The file also says/);
+    await choose(asked, "Marsh watch");
+    expect(place).not.toHaveAccessibleDescription(/The file also says/);
+    await press("Save state", asked);
+    const { text, origin } = await written(MARSH);
+    expect(text).not.toMatch(NO_ID);
+    expect(origin).toBeUndefined();
+  });
+
+  it("says nothing of a panel nobody told of", async () => {
+    const { place } = await drawnBy();
+    expect(place).toHaveAccessibleDescription(/Only you, and agents with access to Harbor/);
+    expect(place).not.toHaveAccessibleDescription(/The file also says/);
+  });
+
+  it("writes no id where somebody else reads the drive by the time of the press", async () => {
+    const { asked, place } = await drawnBy({ ...T3, agent: "Sedge" });
+    expect(place).toHaveAccessibleDescription(BY_ID);
+    drive.setDomains([{ ...HARBOR, readers: ["Wren", "Teal"] }, MARSH]);
+    await press("Save state", asked);
+    expect(await within(asked).findByRole("alert")).toHaveTextContent(
+      /^Who reads Harbor has changed meanwhile\. This state was not saved\./,
+    );
+    expect(drive.files(HARBOR.name)).toEqual({});
+    await choose(asked, "Harbor");
+    expect(place).toHaveAccessibleDescription(BY_NAME);
+    expect(place).not.toHaveAccessibleDescription(BY_ID);
+    await press("Save state", asked);
+    expect((await written(HARBOR)).text).not.toMatch(NO_ID);
   });
 });
 
@@ -1007,6 +1102,23 @@ describe("after a dismissal", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Undo" })).toBeNull(), {
       timeout: 4000,
     });
+  });
+
+  it("offers no Undo where its last state cannot be drawn, and says why", async () => {
+    await strip();
+    const { call } = store.transport;
+    store.transport.call = async (operation, input) => {
+      const answer = await call(operation, input);
+      const [last] = store.saved.kept();
+      if (operation === "a2ui.surface_delete" && last) store.saved.damage(last.id);
+      return answer;
+    };
+    await press("Dismiss surface");
+    expect(await screen.findByText("Kept on this device for up to 30 days")).toBeInTheDocument();
+    expect(
+      screen.getByText("This saved state is damaged, so it cannot be restored."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
 
   it("by the pointer leaves the focus where it was", async () => {

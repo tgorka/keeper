@@ -21,6 +21,7 @@
 import { useMemo } from "react";
 import { useStore } from "zustand";
 import { isNamed } from "@/lib/conversation-key";
+import type { SavedPanel } from "@/lib/core/gen/modules/a2ui";
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { useCompanion } from "@/lib/stores/companion";
@@ -89,17 +90,34 @@ function Theirs({ children }: { children: string }) {
   );
 }
 
+/** The line at a panel. */
 export default function PanelOrigin({ surfaceId }: { surfaceId: string }) {
   const { store } = a2uiApp();
   // `undefined`: there is no such panel. The rest of the panel changes without this line.
   const origin = useStore(store, (state) => state.surfaces[surfaceId]?.origin);
   const fromSaved = useStore(store, (state) => state.surfaces[surfaceId]?.fromSaved === true);
   const title = useTitle(origin ?? null, fromSaved);
-  if (origin === undefined) {
-    return null;
-  }
+  return origin === undefined ? null : (
+    <OriginLine origin={origin} fromSaved={fromSaved} title={title} />
+  );
+}
+
+/** The line at a saved state that is open to be read: whoever told it, it is that state's word now. */
+export function SavedOrigin({ saved }: { saved: SavedPanel }) {
+  return <OriginLine origin={saved.origin ?? null} fromSaved title={null} />;
+}
+
+function OriginLine({
+  origin,
+  fromSaved,
+  title,
+}: {
+  origin: A2uiPanelOrigin | NonNullable<SavedPanel["origin"]> | null;
+  fromSaved: boolean;
+  title: string | null;
+}) {
   const name = inside(origin?.agent ?? "");
-  const placed = origin?.t3_thread !== undefined;
+  const placed = origin?.t3_thread != null;
   const who =
     origin === null || (name === null && !placed)
       ? "unknown"
