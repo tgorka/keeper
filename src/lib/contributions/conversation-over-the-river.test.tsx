@@ -537,6 +537,32 @@ describe("the keys of the conversation without the rail", () => {
     await waitFor(() => expect(view()).toBe(RIVER_VIEW));
   });
 
+  it.each([
+    ["the conversation", async () => void (await converse())],
+    [
+      "Files in full screen",
+      async () => {
+        drawConversing({ view: "files" });
+        await waitFor(() => expect(roomBox()?.dataset.room).toBe("files"));
+        fireEvent.click(await screen.findByRole("button", { name: /^Full screen/ }));
+        await waitFor(() => expect(document.querySelector("[data-covered]")).not.toBeNull());
+      },
+    ],
+  ])("gives the keyboard back to the side menu beside %s, where the search was unfolded from there", async (_, stand) => {
+    sideMenuKept(true);
+    await stand();
+    const row = within(sideMenu() as HTMLElement).getByRole("button", { name: "Settings" });
+    row.focus();
+    press("k", { altKey: true });
+    const field = () => document.querySelector(".journey-search input");
+    await waitFor(() => expect(field()).toHaveFocus());
+    press("Escape");
+    await waitFor(() => expect(row).toHaveFocus());
+    // Nor does the view take it once it is in reach again.
+    await settle(200);
+    expect(row).toHaveFocus();
+  });
+
   it("takes the focus back when the list goes by a second press on the map's own Places, which lies covered then", async () => {
     await converse();
     fireEvent.click(await places());

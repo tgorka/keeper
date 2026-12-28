@@ -2177,15 +2177,18 @@ export default function RiverView({
     if (to === "answer" && found === null) return;
     // The stones are out of reach under a view, and what was asked leads off it by itself, once the bar is folded.
     if (room !== null) {
-      search.fold();
       if (to === "answer") {
+        search.fold();
         toFound.current = anew;
         if (!anew) room.door.leave(() => void focusFound());
         return;
       }
-      // Back to the view: what they asked over it was a look.
+      // Back to what had the keyboard as the bar was unfolded, which may stand beside the view, as the side menu does. What is in the
+      // view is not in reach yet, and the view gives it back itself.
+      const there = searchRef.current?.back() ?? search.fold();
+      // What they asked over it was a look.
       if (anew) search.end();
-      room.door.focus();
+      if (there !== true) room.door.focus();
       return;
     }
     if (to === "answer") {
