@@ -186,8 +186,8 @@ const CypherPanel = lazy(() =>
   }),
 );
 
-/** Tells once that what it stands beside is mounted, through a `Suspense`. */
-function Mounted({ then }: { then(): void }) {
+/** Tells once that what it stands beside is mounted, through a `Suspense`. Exported for its test. */
+export function Mounted({ then }: { then(): void }) {
   const told = useRef(then);
   // In the same drawing: a letter between that and the focus would be the map's.
   useLayoutEffect(() => told.current(), []);

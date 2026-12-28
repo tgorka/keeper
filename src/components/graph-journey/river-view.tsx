@@ -101,7 +101,7 @@ import {
 } from "@/lib/stores/proposed-texts";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
-import { awaitField } from "@/lib/typed-ahead";
+import { awaitField, onceSure } from "@/lib/typed-ahead";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
 import { Lanterns, LightOverlay } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
@@ -1681,6 +1681,10 @@ const MENU = '[role="menu"]';
 const QUESTION = '[role="alertdialog"]';
 /** What keeper calls the module of a node that stands for something outside it (`source.open`, D-83). */
 const SOURCE = "source";
+/** A letter of the map's that is no key of the places'. */
+type MapLetter = { type: "inspector" | "light" | "motion" };
+const LETTERS: readonly string[] = ["inspector", "light", "motion"];
+const isLetter = (action: { type: string }): action is MapLetter => LETTERS.includes(action.type);
 type AddedOutcome = Extract<JourneyActionOutcome, { kind: "added" }>;
 /** The inspector, as focus moves in and out of it. */
 const INSPECTOR = ".journey-water-inspector";
@@ -3385,8 +3389,17 @@ export default function RiverView({
   }, [focusedId, onPlace, standing, keptId]);
 
   /** A key or a mouse button of the places; whether it was one. */
-  const onPlacesKey = (key: PlaceKey) => {
+  const onPlacesKey = (key: PlaceKey | MapLetter) => {
     switch (key.type) {
+      case "inspector":
+        setInspector(!inspectorOpen);
+        return;
+      case "light":
+        ambience.cycleLight();
+        return;
+      case "motion":
+        ambience.toggleMotion();
+        return;
       case "back":
         walk.goBack();
         return;
@@ -3413,6 +3426,12 @@ export default function RiverView({
     }
   };
 
+  const doesNow = useRef(onPlacesKey);
+  doesNow.current = onPlacesKey;
+  /** The map takes `event`. A letter may wait a moment first (`lib/typed-ahead.ts`), and then does what it means there and then. */
+  const takeKey = (event: globalThis.KeyboardEvent, key: PlaceKey | MapLetter) =>
+    onceSure(event, () => doesNow.current(key));
+
   /**
    * From the answer to the stone it stands over. When a feature stood between them that is somewhere
    * new, for the feature is what they were on; else they never left.
@@ -3425,7 +3444,8 @@ export default function RiverView({
     search.end();
   };
 
-  const activate = file.first((id: string, place: StonePlace) => {
+  /** `filter`: to its filter, which is waited for from here on, once the open file has let them go. */
+  const activate = file.first((id: string, place: StonePlace, filter?: boolean) => {
     if (frame === null) return;
     if (standing && id === frame.focus) {
       offAnswer();
@@ -3450,7 +3470,9 @@ export default function RiverView({
       leaveFilter();
       uncover(found.hits.flatMap((hit) => (hit.placed?.collection?.id === id ? [hit.drive] : [])));
     }
-    travelFocus.current = mapRef.current?.contains(document.activeElement) ? id : null;
+    travelFocus.current = filter || mapRef.current?.contains(document.activeElement) ? id : null;
+    if (filter) setMapFilterOpen(true);
+    filterThere.current = filter ? awaitField() : null;
     river.travel(id, stoneDepth(frame, id, place === "source"));
   }, endsAnswer);
 
@@ -4139,12 +4161,13 @@ export default function RiverView({
     // On the breadcrumb or Options, only the keys that mean one thing anywhere are the map's.
     if (
       target?.closest(".journey-topline") != null &&
-      !["inspector", "light", "motion", "deselect"].includes(action.type)
+      !isLetter(action) &&
+      action.type !== "deselect"
     ) {
       return;
     }
     // What a view stands on is not walked unseen.
-    if (room !== null && !["inspector", "light", "motion"].includes(action.type)) {
+    if (room !== null && !isLetter(action)) {
       if (action.type !== "deselect") return;
       event.preventDefault();
       if (inspectorOpen) setInspector(false);
@@ -4233,6 +4256,10 @@ export default function RiverView({
       return;
     }
     event.preventDefault();
+    if (isLetter(action)) {
+      takeKey(event.nativeEvent, action);
+      return;
+    }
     switch (action.type) {
       case "parent":
         if (frame.parent != null) activate(frame.parent, "parent");
@@ -4288,15 +4315,6 @@ export default function RiverView({
         river.showIncoming(null);
         focusStone(frame.focus);
         return;
-      case "inspector":
-        setInspector(!inspectorOpen);
-        return;
-      case "light":
-        ambience.cycleLight();
-        return;
-      case "motion":
-        ambience.toggleMotion();
-        return;
     }
   };
 
@@ -4327,25 +4345,20 @@ export default function RiverView({
       // A browser goes back on some of these by itself, and keeper's own views are on others.
       event.preventDefault();
       event.stopPropagation();
-      onPlacesKey(placesKey);
+      takeKey(event.nativeEvent, placesKey);
       return;
     }
     if (event.isDefaultPrevented() || isTyping(event.target)) return;
     if (event.target instanceof Node && mapRef.current?.contains(event.target)) return;
     if (frame === null || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key === "Escape" && inspectorOpen) {
+    const action = keyAction(event.key, { ctrl: false, meta: false, alt: false });
+    if (action?.type === "deselect" && inspectorOpen) {
       event.preventDefault();
       setInspector(false);
       focusStone(frame.focus);
-    } else if (event.key === "i" || event.key === "I") {
+    } else if (action !== null && isLetter(action)) {
       event.preventDefault();
-      setInspector(!inspectorOpen);
-    } else if (event.key === "l" || event.key === "L") {
-      event.preventDefault();
-      ambience.cycleLight();
-    } else if (event.key === "m" || event.key === "M") {
-      event.preventDefault();
-      ambience.toggleMotion();
+      takeKey(event.nativeEvent, action);
     }
   };
 
@@ -4640,7 +4653,7 @@ export default function RiverView({
     }
     event.preventDefault();
     event.stopPropagation();
-    onPlacesKey(key);
+    takeKey(event, key);
   };
   useEffect(() => {
     const hear = (event: globalThis.KeyboardEvent) => fromNowhere.current(event);
@@ -4806,10 +4819,7 @@ export default function RiverView({
     filterStone: (id: string, place: StonePlace, here: boolean) => {
       finder.setScope("collection");
       if (here) return startFilter();
-      activate(id, place);
-      setMapFilterOpen(true);
-      travelFocus.current = id;
-      filterThere.current = awaitField();
+      activate(id, place, true);
     },
   });
   const openStoneContextMenu = (

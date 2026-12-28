@@ -51,7 +51,7 @@ it("keeps what is typed after a press for the list, until it takes them", async 
   const coming = desktopJourneyShell.placesList?.();
   expect(key()).toBe(true);
   await coming;
-  expect(typedAhead()).toBe("p");
+  expect(typedAhead()).toEqual(["p"]);
   expect(key()).toBe(false);
 
   // Nobody draws it, for the person has gone on: the keys are not kept from the map for long.

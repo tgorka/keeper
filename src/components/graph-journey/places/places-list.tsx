@@ -135,8 +135,14 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   const revealed = useRef(() => {});
   revealed.current = () => {
     want(undefined);
-    for (const key of typedAhead())
-      now.current.onKey(new globalThis.KeyboardEvent("keydown", { key }));
+    const typed = typedAhead();
+    if (typed.length === 0) return;
+    let at = rows.findIndex(({ key }) => key === wanted);
+    for (const key of typed) {
+      if (key === "Enter" && at >= 0) return go(rows[at], false);
+      at = rowFrom(key, at) ?? at;
+    }
+    if (at >= 0) stand(at);
   };
   const List = map?.List;
   useEffect(() => {
@@ -218,22 +224,8 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   };
 
   const typed = useRef({ word: "", atMs: 0 });
-  /** What a key means from in the list, or with the focus nowhere. Tab goes on, and so do the chords and keys of the whole window. */
-  const isMine = ({ key, ctrlKey, metaKey, altKey, isComposing }: globalThis.KeyboardEvent) =>
-    !ctrlKey && !metaKey && !altKey && !isComposing && key !== "Tab" && !/^F\d/.test(key);
-  const onKey = (event: globalThis.KeyboardEvent) => {
-    if (!isMine(event)) return;
-    const { key, target } = event;
-    event.stopPropagation();
-    const on = target instanceof HTMLElement ? target.dataset.listed : undefined;
-    const here = rows.findIndex((row) => row.key === on);
-    // Held down it is the press that opened the list, and no choice.
-    if (event.repeat && (key === "Enter" || key === " ")) return event.preventDefault();
-    if (key === "Enter" && event.shiftKey && on !== undefined) {
-      event.preventDefault();
-      go(rows[here], true);
-      return;
-    }
+  /** The row that `key` leads to from the one at `here`; `undefined`: it leads nowhere. */
+  const rowFrom = (key: string, here: number): number | undefined => {
     let to: number | undefined;
     if (key === "Home") to = 0;
     else if (key === "End") to = rows.length - 1;
@@ -252,12 +244,33 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
       const ahead = [...rows.slice(from), ...rows.slice(0, from)].find(begins);
       to = ahead === undefined ? undefined : rows.indexOf(ahead);
     }
+    return to === undefined ? undefined : Math.min(Math.max(to, 0), rows.length - 1);
+  };
+  /** One in view has the focus where it is; any other is brought into view first. */
+  const stand = (at: number) => {
+    if (inView().includes(at)) rowOf(rows[at].key)?.focus({ preventScroll: true });
+    else want(rows[at].key);
+  };
+  /** What a key means from in the list, or with the focus nowhere. Tab goes on, and so do the chords and keys of the whole window. */
+  const isMine = ({ key, ctrlKey, metaKey, altKey, isComposing }: globalThis.KeyboardEvent) =>
+    !ctrlKey && !metaKey && !altKey && !isComposing && key !== "Tab" && !/^F\d/.test(key);
+  const onKey = (event: globalThis.KeyboardEvent) => {
+    if (!isMine(event)) return;
+    const { key, target } = event;
+    event.stopPropagation();
+    const on = target instanceof HTMLElement ? target.dataset.listed : undefined;
+    const here = rows.findIndex((row) => row.key === on);
+    // Held down it is the press that opened the list, and no choice.
+    if (event.repeat && (key === "Enter" || key === " ")) return event.preventDefault();
+    if (key === "Enter" && event.shiftKey && on !== undefined) {
+      event.preventDefault();
+      go(rows[here], true);
+      return;
+    }
+    const to = rowFrom(key, here);
     if (to === undefined) return;
     event.preventDefault();
-    const next = Math.min(Math.max(to, 0), rows.length - 1);
-    // One in view has the focus where it is; any other is brought into view first.
-    if (inView().includes(next)) rowOf(rows[next].key)?.focus({ preventScroll: true });
-    else want(rows[next].key);
+    stand(to);
   };
 
   // First on the window, before all that hears a key or the mouse's own buttons on the map and in what is under the list.

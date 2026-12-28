@@ -1,13 +1,14 @@
 /** What is typed before the search, a filter or the list of places is there is no key of the map's (`lib/typed-ahead.ts`). */
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import type { ComponentType } from "react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { type ComponentType, useLayoutEffect } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { awaitField } from "@/lib/typed-ahead";
-import { button, list, onAWideMap, press } from "@/test/places-list-rig";
+import { button, list, onAWideMap, press, standsOn } from "@/test/places-list-rig";
 import { inTheShell } from "@/test/river-in-the-shell-rig";
 import { crumbs, gate, river, settle } from "@/test/river-map-rig";
 import { RIVER_IDS } from "../../../dev/river-fixture";
 import { PlacesList, type PlacesListProps } from "./places/places-list";
+import { Mounted } from "./search-bar";
 
 vi.mock("@/lib/contributions/journey-shell", async () => ({
   DesktopJourneyView: (await import("@/test/map-in-shell")).MapInShell,
@@ -30,7 +31,12 @@ const key = (which: string) =>
 
 describe("a letter that overtook the press on the search", () => {
   it("is the first in the field, and pins nothing", async () => {
-    const { port } = await inTheShell();
+    const asked: unknown[] = [];
+    const answer = (operation: string, input: unknown) => {
+      if (operation === "graph.search") asked.push(input);
+      return undefined;
+    };
+    const { port } = await inTheShell({ drives: { answer } });
     await inNotes();
     act(() => (document.activeElement as HTMLElement | null)?.blur());
     late(key("p"), 900);
@@ -43,8 +49,7 @@ describe("a letter that overtook the press on the search", () => {
     expect(bar()).toHaveValue("proba");
     expect(port.changes).toEqual([]);
     // It is asked for whole.
-    await screen.findByText(/proba/, { selector: "[data-search-answer] *" }).catch(() => null);
-    expect(document.querySelector(".journey-search")?.getAttribute("data-state")).toBe("open");
+    await waitFor(() => expect(JSON.stringify(asked[asked.length - 1])).toContain('"proba"'));
   });
 
   it("pins as ever where no press was before it", async () => {
@@ -55,6 +60,73 @@ describe("a letter that overtook the press on the search", () => {
     expect(port.changes).toEqual([]);
     await waitFor(() => expect(port.changes).toHaveLength(1));
   });
+
+  const nowhere = () => act(() => (document.activeElement as HTMLElement | null)?.blur());
+  const light = () => document.querySelector<HTMLElement>(".journey-view")?.dataset.light;
+
+  it.each([
+    ["on a stone of the map", () => river().querySelector<HTMLElement>("[data-stone-button]")],
+    ["on the bar beside it", () => document.getElementById("journey-places")],
+  ])("changes the light a moment later, with the focus %s, and once for each", async (_, on) => {
+    await inTheShell();
+    const before = light();
+    const lights = new Set([before]);
+    act(() => on()?.focus());
+    late(key("l"), 900);
+    expect(light()).toBe(before);
+    // The second sees what the first did.
+    late(key("l"), 900);
+    lights.add(light());
+    await settle(200);
+    lights.add(light());
+    expect(lights.size).toBe(3);
+  });
+
+  it("has its turn before Escape, which drops it as little as any other key", async () => {
+    await inTheShell();
+    await inNotes();
+    act(() => river().querySelector<HTMLElement>("[data-stone-button]")?.focus());
+    const before = light();
+    late(key("l"), 900);
+    expect(light()).toBe(before);
+    late(key("Escape"), 0);
+    expect(light()).not.toBe(before);
+  });
+
+  it("does nothing in a dialog's place, and touches none of a dialog's keys", async () => {
+    const { port } = await inTheShell();
+    await inNotes();
+    nowhere();
+    late(key("p"), 900);
+    late(new MouseEvent("pointerdown", { bubbles: true }), 1_900, document.body);
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    const yes = document.createElement("button");
+    dialog.append(yes);
+    document.body.append(dialog);
+    yes.focus();
+    for (const which of ["Enter", " "]) {
+      const event = key(which);
+      late(event, 900, yes);
+      expect(event.defaultPrevented).toBe(false);
+    }
+    await settle(500);
+    dialog.remove();
+    expect(port.changes).toEqual([]);
+  });
+});
+
+it("tells of a part that came late in the drawing it comes with, and not after it", () => {
+  const order: string[] = [];
+  const say = (what: string) => {
+    order.push(what);
+  };
+  function Around() {
+    useLayoutEffect(() => say("drawn"), []);
+    return <Mounted then={() => say("told")} />;
+  }
+  render(<Around />);
+  expect(order).toEqual(["told", "drawn"]);
 });
 
 describe("what is typed right after a press", () => {
@@ -136,5 +208,20 @@ describe("what is typed right after a press", () => {
     await waitFor(() =>
       expect((document.activeElement as HTMLElement).dataset.listed).toBe("view:home"),
     );
+  });
+
+  it("opens the row of that list which it marked, where Enter came after it", async () => {
+    let come = (_: ComponentType<PlacesListProps>) => {};
+    const placesList = () => {
+      awaitField();
+      return new Promise<ComponentType<PlacesListProps>>((done) => (come = done));
+    };
+    await inTheShell({ more: { placesList } });
+    await inNotes();
+    fireEvent.click(button());
+    for (const one of ["r", "e", "c", "Enter"]) press(one);
+    await act(async () => come(PlacesList));
+    await waitFor(() => expect(standsOn()).toBe("recordings"));
+    expect(list()).toBeNull();
   });
 });
