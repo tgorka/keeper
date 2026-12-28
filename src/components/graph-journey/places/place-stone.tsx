@@ -1839,10 +1839,8 @@ export function onPlaceStoneKey(
       host.map?.querySelector<HTMLElement>("[data-place-row]")?.focus();
       return true;
     case "inspector":
-      if (!host.hasSaved) return true;
-      event.preventDefault();
-      host.setInspector(!host.inspectorOpen);
-      return true;
+      // A saved feature stone uses the map's own I (through `onceSure`); an unsaved one swallows it.
+      return !host.hasSaved;
     case "new-window":
       return true;
     default:

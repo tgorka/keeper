@@ -214,7 +214,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   seconds, and the press came up to five of them after the letter. A letter that came in time, less than 50 ms old, waits 50 ms of free
   time: of 22 fresh starts two lost their word by one, and nobody feels a shortcut that comes so much later. More than eight
   seconds in all none waits, for the press and for what that opens, and one whose time is long over is forgotten: the machine slept, or
-  nobody looks at the page. So is one whose map is gone. An arrow, Enter, Escape, a chord and a key that is held act at once. Left open: a
+  nobody looks at the page. So is one whose map is gone. An arrow, Enter, Escape, a key that is held and any chord that writes no character
+  act at once; one that writes a character (such as Option with a digit on a Mac for a flag) waits as a letter. Left open: a
   press that comes later than that free time finds its letter gone to the map; and what is no letter, as Enter, may overtake a press too.
   From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
   field gets the letters once the press has set its cursor. Refused: a listener for the whole window that stands before all others. It was

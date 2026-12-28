@@ -212,8 +212,13 @@ function onKey(event: KeyboardEvent): void {
   if (!waiting.promised) {
     // The map took it first ({@link onceSure}), or it is kept here, and goes on to whoever wants it; any other comes after what waits.
     if (waiting.keys.some((one) => one.event === event)) return;
-    if (isHalf(event)) return;
     const on = event.composedPath()[0] as EventTarget | undefined;
+    if (event.isComposing || event.key === "Process" || isHalf(event)) {
+      if (!event.repeat && !waiting.pressed && !isField(on) && !underDialog()) {
+        giveBackAfter(waiting.late ? OVERTAKEN_MS : IN_TIME_MS);
+      }
+      return;
+    }
     // Space on a button presses that.
     const own = isField(on) || (event.key === " " && isButton(on)) || underDialog();
     if (!own && joins(event)) keep(event, null);

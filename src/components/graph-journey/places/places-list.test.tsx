@@ -119,9 +119,9 @@ describe("Places beside the path", () => {
     expect(row(/^Archive/)).toHaveFocus();
     act(() => void vi.spyOn(performance, "now").mockReturnValue(performance.now() + 5_000));
     press("l");
+    vi.mocked(performance.now).mockRestore();
     await itsTurn();
     expect(document.querySelector<HTMLElement>(".journey-view")?.dataset.light).toBe(light);
-    vi.mocked(performance.now).mockRestore();
     row("Agents").focus();
     enterRow();
     await waitFor(() => expect(primaryViewStore.getState().view).toBe("agents"));

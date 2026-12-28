@@ -1100,6 +1100,7 @@ export function onFoundKey(
     case "inspector":
       if (hit === undefined || (host.inspectorOpen && hit.id === host.picked?.id)) return false;
       event.preventDefault();
+      // Routed through `onceSure` by the map so a letter that overtook a press waits its turn.
       host.inspectFound(hit);
       return true;
     case "parent":

@@ -304,24 +304,24 @@ describe("light (E02-REQ-36)", () => {
 
   it("dissolves each light into the next, Original too: the old one sinks while the new one rises", async () => {
     await opened();
-    await letter(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ soft: "sinking" });
-    await letter(view(), "l");
+    fireEvent.click(lightButton());
     // Pressed again before the first was gone: all of them are on their way.
     expect(tints()).toEqual({ soft: "sinking", dusk: "lit" });
-    await letter(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ soft: "lit", dusk: "sinking" });
     await waitFor(() => expect(tints()).toEqual({ soft: "lit" }));
   });
 
   it("changes the light at once while Motion is off", async () => {
     await opened();
-    await letter(view(), "m");
-    await letter(view(), "l");
+    fireEvent.click(motionButton());
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({});
-    await letter(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ dusk: "lit" });
-    await letter(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ soft: "lit" });
   });
 

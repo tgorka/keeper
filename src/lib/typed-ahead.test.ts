@@ -487,8 +487,38 @@ describe("a letter of the map's that comes in time", () => {
     type("p");
     vi.advanceTimersByTime(IN_TIME_MS - 10);
     type("i");
-    vi.advanceTimersByTime(99);
+    vi.advanceTimersByTime(IN_TIME_MS - 1);
+    expect(did).toEqual(["p"]);
+    vi.advanceTimersByTime(1);
     expect(did).toEqual(["p", "p", "i"]);
+  });
+
+  it.each<[string, string, KeyboardEventInit]>([
+    ["a dead key", "Dead", {}],
+    ["AltGraph", "AltGraph", { modifierAltGraph: true, ctrlKey: true, altKey: true }],
+    ["Process", "Process", {}],
+    ["a composing key", "a", { isComposing: true }],
+  ])("waits again when %s comes after it, so it does not fire mid-diacritic", async (_, key, how) => {
+    type("p");
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type(key, 0, how);
+    vi.advanceTimersByTime(IN_TIME_MS - 1);
+    expect(did).toEqual([]);
+    // Holding a modifier down does not keep pushing the wait out.
+    type(key, 0, { ...how, repeat: true });
+    vi.advanceTimersByTime(1);
+    expect(did).toEqual(["p"]);
+    did.length = 0;
+
+    type("p");
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type(key, 0, how);
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type("ó", 0, { modifierAltGraph: true });
+    await pressInto(field, 0, 200);
+    written();
+    expect(field.value).toBe("pó");
+    expect(did).toEqual([]);
   });
 
   it.each([
