@@ -255,10 +255,11 @@ describe("today's journal and a recent note", () => {
     expect(ipc.journal).toHaveBeenCalledExactlyOnceWith("v1");
     expect(ipc.list).toHaveBeenCalledExactlyOnceWith("alpha", "main", "notes/journal");
 
-    goNode.mockClear();
+    // On its way still when the map finds that it does not know the node.
+    goNode.mockReset().mockReturnValue(new Promise(() => {}));
     await act(() => openNote(REF));
     expect(goNode).toHaveBeenCalledExactlyOnceWith(named.link, expect.any(Function), true);
-    // The map does not know the node yet: it is the note itself then.
+    // It is the note itself then.
     const missing = goNode.mock.lastCall?.[1] as () => void;
     act(() => missing());
     expect(goNode).toHaveBeenLastCalledWith(named.folder, undefined, true, FILE);

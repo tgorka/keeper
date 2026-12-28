@@ -1,0 +1,434 @@
+/**
+ * A note in the map's file frame (all-in-river Epic 3, Story 3.4: E03-REQ-08), on the real map with the real note
+ * editor in it: made once, written in at once, kept as Notes keeps it, and one editor whatever the map learns of it.
+ */
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { NoteBodyBatch, NoteRefVm } from "@/lib/ipc/client";
+
+const ipc = vi.hoisted(() => ({
+  create: vi.fn(),
+  open: vi.fn(),
+  close: vi.fn(),
+  save: vi.fn(),
+  list: vi.fn(),
+}));
+const tray = vi.hoisted(() => ({ tell: (_: unknown) => {} }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_event: string, hear: (event: { payload: unknown }) => void) => {
+    tray.tell = (payload) => hear({ payload });
+    return () => {};
+  }),
+}));
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  connectionOrigin: vi.fn(async () => null),
+  settingsPublication: vi.fn(async () => null),
+  filesDriveOf: vi.fn(async () => ({ domain: "tgdrive", drive: "main" })),
+  filesReadonlyGet: vi.fn(async () => undefined),
+  filesReadonlyList: ipc.list,
+  filesReadonlyText: vi.fn(async (_: string, id: string) => ({ text: `Text of ${id}.\n` })),
+  graphNodeOfNote: vi.fn(async () => null),
+  notesBufferReport: vi.fn(async () => {}),
+  notesClose: ipc.close,
+  notesCreate: ipc.create,
+  notesDiff: vi.fn(async () => null),
+  notesOpen: ipc.open,
+  notesSave: ipc.save,
+  notesTagTree: vi.fn(async () => ({ nodes: [] })),
+}));
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+
+import { dispatchPaletteAction } from "@/components/command-palette/actions";
+import { LeafViewer } from "@/components/graph-journey/leaf-viewer";
+import { FEATURE_STONE, FOLLOW_FILE, OPEN_FILE } from "@/components/graph-journey/pressed";
+import RiverView from "@/components/graph-journey/river-view";
+import { useNotesOpenNote } from "@/hooks/use-notes-open-note";
+import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
+import { resetCoreClientForTest } from "@/lib/core";
+import { nodeLink } from "@/lib/links/keeper-link";
+import { tellNoteGone } from "@/lib/notes/gone";
+import { entryOfOpenNote, openNote } from "@/lib/open-note";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { homeStore } from "@/lib/stores/home";
+import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { resetNotesEditorStoreForTest } from "@/lib/stores/notes-editor";
+import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
+import { activePanel, panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
+import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { homeVm } from "@/test/home-vm";
+import { withRangeRects } from "@/test/layout";
+import { settleNoteEditorBoot } from "@/test/note-editor-boot";
+import { back, forward, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
+import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
+import type { RiverTransport } from "../../../dev/river-transport";
+import NoteInFrame from "./note-in-frame";
+
+const VAULT = { id: "v1", profileId: "p1", name: "Garden", subfolder: "notes" };
+const NODE = "f-notes-0";
+let transport: RiverTransport;
+let made = 0;
+/** The bodies on the disk, and what the drive and the map have of them. */
+let bodies: Map<string, string>;
+let hasNode = false;
+let restoreRects: (() => void) | null = null;
+
+beforeAll(async () => {
+  restoreRects = withRangeRects();
+  await Promise.all([FEATURE_STONE, FOLLOW_FILE, OPEN_FILE].map((part) => part.load()));
+});
+afterAll(() => restoreRects?.());
+beforeEach(() => {
+  made = 0;
+  hasNode = false;
+  bodies = new Map();
+  resetRequestedPlaceForTest();
+  resetPanelsStoreForTest();
+  resetNotesVaultsStoreForTest();
+  notesVaultsStore.getState().setVaults([VAULT as never]);
+  notesVaultsStore.getState().setActiveVaultId("v1");
+  capabilitiesStore
+    .getState()
+    .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true });
+  homeStore.getState().applyHome(homeVm());
+  primaryViewStore.setState({ view: RIVER_VIEW });
+  for (const [side, size] of [
+    ["clientWidth", 1260],
+    ["clientHeight", 910],
+  ] as const) {
+    vi.spyOn(Element.prototype, side, "get").mockImplementation(function (this: Element) {
+      return this.classList.contains("journey-plane") ? size : 0;
+    });
+  }
+  ipc.create.mockReset().mockImplementation(async (vaultId: string) => {
+    made += 1;
+    const id = `new-${made}`;
+    bodies.set(id, "");
+    return { note: { vaultId, id, path: `${id}.md`, title: "Untitled" }, notices: [] };
+  });
+  ipc.open
+    .mockReset()
+    .mockImplementation(
+      async (_vault: string, id: string, tell: (batch: NoteBodyBatch) => void) => {
+        const text = bodies.get(id);
+        if (text === undefined) throw { code: "internal", message: `no such note: ${id}` };
+        const body = { kind: "reset", text, frontmatter: "", rev: "r1", path: `${id}.md` } as const;
+        tell({ ...body, cursor: null } as NoteBodyBatch);
+        return `sub-${id}`;
+      },
+    );
+  // An empty new note goes as its editor closes, unless somebody still has it.
+  ipc.close
+    .mockReset()
+    .mockImplementation(async (sub: string, release: { text: string | null; discard: boolean }) => {
+      const id = sub.slice("sub-".length);
+      if (release?.text != null) bodies.set(id, release.text);
+      return release?.discard === true && bodies.get(id) === "" && bodies.delete(id);
+    });
+  ipc.save.mockReset().mockImplementation(async (sub: string, text: string) => {
+    bodies.set(sub.slice("sub-".length), text);
+    return {
+      rev: "r2",
+      frontmatter: "",
+      path: `${sub.slice("sub-".length)}.md`,
+      conflictCopy: null,
+    };
+  });
+  ipc.list.mockReset().mockImplementation(async () => ({
+    path: "notes",
+    collection: null,
+    entries: hasNode
+      ? [
+          {
+            id: "e-1",
+            path: "notes/new-1.md",
+            kind: "file",
+            node: { id: NODE, lifecycle: "active" },
+          },
+        ]
+      : [],
+  }));
+});
+afterEach(async () => {
+  await settleNoteEditorBoot();
+  resetRequestedPlaceForTest();
+  resetLeafDraftsForTest();
+  resetNotesEditorStoreForTest();
+  resetCoreClientForTest();
+  vi.restoreAllMocks();
+});
+
+const box = () => document.querySelector<HTMLElement>(".journey-file-box");
+const inBar = (name: string | RegExp) => within(box() as HTMLElement).getByRole("button", { name });
+const question = () => screen.queryByRole("alertdialog", { name: "Unsaved changes" });
+const editor = () =>
+  EditorView.findFromDOM(box()?.querySelector(".cm-editor") as HTMLElement) as EditorView;
+const write = (text: string) =>
+  act(() => editor().dispatch({ changes: { from: editor().state.doc.length, insert: text } }));
+const holds = () => editor().state.doc.toString();
+
+function Keeper() {
+  useNotesShortcut();
+  useNotesOpenNote();
+  const shell = {
+    ...shellWith(placesPort(placesFixture(0), docFixture(0))),
+    LeafViewer,
+    nodeOfEntry: async () => (hasNode ? NODE : null),
+    notes: { Editor: NoteInFrame, entryOf: entryOfOpenNote },
+  };
+  return <RiverView shell={shell} />;
+}
+async function onTheMap() {
+  transport = rig({
+    answer: (operation) => (operation === "files.put" ? { outcome: "accepted" } : undefined),
+  });
+  render(<Keeper />);
+  await screen.findByRole("list", { name: "All drives entries" });
+}
+/** The note stands in the frame with the cursor in it. */
+async function noteIsThere(text = "") {
+  await waitFor(() => expect(box()?.querySelector(".cm-content")).not.toBeNull());
+  await waitFor(() => expect(editor().hasFocus).toBe(true));
+  expect(holds()).toBe(text);
+  await settle();
+}
+const recent: NoteRefVm = { vaultId: "v1", id: "old-1", path: "old-1.md", title: "Old" };
+
+const WAYS: [string, () => unknown][] = [
+  ["the palette", () => dispatchPaletteAction("notes-new", null)],
+  [
+    "the shortcut",
+    () =>
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { metaKey: true, altKey: true, code: "KeyN", key: "n" }),
+      ),
+  ],
+  [
+    "the tray",
+    async () => {
+      // Made in Rust before the window hears of it.
+      const { note } = await ipc.create("v1");
+      tray.tell(note);
+    },
+  ],
+];
+
+describe.each(WAYS)("a new note from %s", (way, ask) => {
+  const press = () => act(async () => void (await ask()));
+
+  it("opens on the map with the cursor in it, once", async () => {
+    await onTheMap();
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    await press();
+    await noteIsThere();
+    expect(box()?.dataset.room).toBe("stone");
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(ipc.create).toHaveBeenCalledOnce();
+    expect(bodies.size).toBe(1);
+    // It leads back to where they stood.
+    fireEvent.click(inBar("Back to list"));
+    await waitFor(() => expect(box()).toBeNull());
+    expect(await screen.findByRole("heading", { name: "Messages" })).toBeInTheDocument();
+  });
+
+  it("opens over the map from a room, through its door", async () => {
+    await onTheMap();
+    primaryViewStore.setState({ view: "sync" });
+    const release = holdViewDoor((go) => go());
+    await press();
+    release();
+    await noteIsThere();
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(ipc.create).toHaveBeenCalledOnce();
+  });
+
+  it("moves nobody who stays in a room, and opens nothing", async () => {
+    await onTheMap();
+    primaryViewStore.setState({ view: "sync" });
+    const release = holdViewDoor(() => {});
+    await press();
+    await settle(100);
+    release();
+    expect(primaryViewStore.getState().view).toBe("sync");
+    expect(box()).toBeNull();
+    expect(ipc.open).not.toHaveBeenCalled();
+    if (way !== "the tray") expect(ipc.create).not.toHaveBeenCalled();
+  });
+
+  it("asks an open file with unsaved text first, and Back leads to that file", async () => {
+    await onTheMap();
+    act(() => {
+      landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-1"), { open: true });
+    });
+    await waitFor(() => expect(box()?.querySelector(".cm-content")).toHaveTextContent("Text of"));
+    await settle();
+    write("Mine.");
+    await press();
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    await settle();
+    expect(holds()).toContain("Mine.");
+    expect(ipc.open).not.toHaveBeenCalled();
+    if (way !== "the tray") expect(ipc.create).not.toHaveBeenCalled();
+
+    await press();
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await noteIsThere();
+    if (way !== "the tray") expect(ipc.create).toHaveBeenCalledOnce();
+    fireEvent.click(back());
+    await waitFor(() => expect(box()?.querySelector(".cm-content")).toHaveTextContent("Text of"));
+  });
+});
+
+const newNote = () => act(async () => dispatchPaletteAction("notes-new", null));
+
+describe("a note in the frame", () => {
+  it("needs no entry and no node: neither ever comes, and it is written in and kept", async () => {
+    ipc.list.mockImplementation(() => new Promise(() => {}));
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    write("# Harbor\n");
+    expect(box()?.querySelector(".journey-file-bar")).toHaveTextContent("Harbor");
+    fireEvent.click(inBar("Back to list"));
+    await waitFor(() => expect(box()).toBeNull());
+    expect(question()).toBeNull();
+    await waitFor(() => expect(bodies.get("new-1")).toBe("# Harbor\n"));
+    // The words ride the close, as from a closed panel of Notes.
+    expect(ipc.close).toHaveBeenCalledExactlyOnceWith("sub-new-1", {
+      text: "# Harbor\n",
+      baseRev: "r1",
+      discard: true,
+    });
+  });
+
+  it("is gone once it is closed empty, and nothing leads to it any more", async () => {
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    expect(activePanel(panelsStore.getState()).target).toBeNull();
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull());
+    expect(ipc.close).toHaveBeenCalledExactlyOnceWith("sub-new-1", {
+      text: null,
+      baseRev: "r1",
+      discard: true,
+    });
+    expect(bodies.size).toBe(0);
+    await waitFor(() => expect(forward()).toBeDisabled());
+  });
+
+  it("is a step of Back and Forward, with its text, in both rooms of the frame", async () => {
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    write("Mine.");
+    const was = editor();
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(box()?.dataset.room).toBe("full"));
+    expect(editor()).toBe(was);
+    fireEvent.keyDown(box()?.querySelector(".cm-content") as Element, { key: "Escape" });
+    await waitFor(() => expect(box()?.dataset.room).toBe("stone"));
+    expect(editor()).toBe(was);
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull());
+    await waitFor(() => expect(bodies.get("new-1")).toBe("Mine."));
+    fireEvent.click(forward());
+    await noteIsThere("Mine.");
+    expect(ipc.create).toHaveBeenCalledOnce();
+  });
+
+  it("keeps its editor, its words and its cursor as the drive and the map get its file", async () => {
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    write("Mine.");
+    act(() => editor().dispatch({ selection: { anchor: 2 } }));
+    const was = editor();
+    hasNode = true;
+    act(() => transport.emit());
+    await waitFor(() => expect(leafDraftsStore.getState().openLeaf?.found).toBeDefined());
+    await settle();
+    expect(leafDraftsStore.getState().openLeaf).toMatchObject({
+      entryId: "e-1",
+      note: { vaultId: "v1", noteId: "new-1" },
+      found: { place: { id: NODE } },
+    });
+    expect(editor()).toBe(was);
+    expect(holds()).toBe("Mine.");
+    expect(editor().state.selection.main.anchor).toBe(2);
+    expect(ipc.open).toHaveBeenCalledOnce();
+    // Whoever goes to the file by its node, or asks for the note again, is led to this one editor.
+    const arrived = vi.fn();
+    act(() => {
+      landOnRiverNodeNow(nodeLink("tgdrive", NODE), { open: true, onArrive: arrived });
+    });
+    await waitFor(() => expect(arrived).toHaveBeenCalledOnce());
+    await act(() => openNote({ vaultId: "v1", id: "new-1", path: "new-1.md", title: "" }));
+    await settle();
+    expect(editor()).toBe(was);
+    expect(ipc.open).toHaveBeenCalledOnce();
+  });
+
+  it("opens the notes that keeper is told of one after the other, each once", async () => {
+    bodies.set("old-1", "Old words.");
+    await onTheMap();
+    await act(async () => tray.tell(recent));
+    await noteIsThere("Old words.");
+    await newNote();
+    await noteIsThere();
+    fireEvent.click(back());
+    await waitFor(() => expect(holds()).toBe("Old words."));
+    expect(bodies.has("new-1")).toBe(false);
+  });
+
+  it("says what keeper had to say of its making, and once", async () => {
+    ipc.create.mockImplementation(async () => {
+      bodies.set("new-1", "");
+      const note = { vaultId: "v1", id: "new-1", path: "new-1.md", title: "Untitled" };
+      return { note, notices: ["It is not in that space."] };
+    });
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    expect(screen.getByText("It is not in that space.")).toHaveAttribute("role", "status");
+    write("Mine.");
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull());
+    fireEvent.click(forward());
+    await noteIsThere("Mine.");
+    expect(screen.queryByText("It is not in that space.")).toBeNull();
+  });
+
+  it("closes when it is deleted, and when it is not there any more", async () => {
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    write("Mine.");
+    act(() => tellNoteGone("v1", "new-1"));
+    await waitFor(() => expect(box()).toBeNull());
+
+    await act(async () => tray.tell(recent));
+    await waitFor(() => expect(ipc.open).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(box()).toBeNull());
+  });
+
+  it("leaves the open file where it is when the note could not be made", async () => {
+    ipc.create.mockRejectedValue({ code: "io", message: "The disk is full." });
+    await onTheMap();
+    act(() => {
+      landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-1"), { open: true });
+    });
+    await waitFor(() => expect(box()?.querySelector(".cm-content")).toHaveTextContent("Text of"));
+    await settle();
+    const was = editor();
+    await newNote();
+    await settle(100);
+    expect(ipc.create).toHaveBeenCalledOnce();
+    expect(editor()).toBe(was);
+  });
+});
