@@ -1,0 +1,786 @@
+{
+  "files": [
+    {
+      "changedSinceProposed": false,
+      "creates": "01JF0000000000000000000060",
+      "kind": "create",
+      "names": [
+        {
+          "id": "01JF0000000000000000000060",
+          "kind": "file",
+          "title": "Tides.md"
+        },
+        {
+          "id": "01JF0000000000000000000051",
+          "kind": "dir",
+          "title": "Trips"
+        }
+      ],
+      "values": [
+        {
+          "field": "name",
+          "generated": false,
+          "new": "\"Tides.md\"",
+          "old": null
+        },
+        {
+          "field": "content_id",
+          "generated": false,
+          "new": "\"sha256:new\"",
+          "old": null
+        },
+        {
+          "field": "size",
+          "generated": false,
+          "new": "9",
+          "old": null
+        },
+        {
+          "field": "git_mode",
+          "generated": false,
+          "new": "\"100755\"",
+          "old": null
+        },
+        {
+          "field": "kind",
+          "generated": false,
+          "new": "\"file\"",
+          "old": null
+        },
+        {
+          "field": "mode",
+          "generated": false,
+          "new": "\"executable\"",
+          "old": null
+        },
+        {
+          "field": "mtime_ms",
+          "generated": false,
+          "new": "2000",
+          "old": null
+        },
+        {
+          "field": "provenance",
+          "generated": false,
+          "new": "{\"commit\":\"c\",\"drive\":\"notes\",\"path\":\"p\"}",
+          "old": null
+        },
+        {
+          "field": "path",
+          "generated": false,
+          "new": "\"notes/Trips/Tides.md\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "replace",
+      "names": [
+        {
+          "id": "01JF0000000000000000000052",
+          "kind": "file",
+          "title": "Ferry.md"
+        }
+      ],
+      "values": [
+        {
+          "field": "content_id",
+          "generated": false,
+          "new": "\"sha256:new\"",
+          "old": "\"sha256:old\""
+        },
+        {
+          "field": "size",
+          "generated": false,
+          "new": "9",
+          "old": "7"
+        },
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"3\"",
+          "old": null
+        },
+        {
+          "field": "git_mode",
+          "generated": false,
+          "new": "\"100755\"",
+          "old": null
+        },
+        {
+          "field": "mode",
+          "generated": false,
+          "new": "\"executable\"",
+          "old": "\"normal\""
+        },
+        {
+          "field": "mtime_ms",
+          "generated": false,
+          "new": "2000",
+          "old": "1000"
+        },
+        {
+          "field": "provenance",
+          "generated": false,
+          "new": "{\"commit\":\"c\",\"drive\":\"notes\",\"path\":\"p\"}",
+          "old": null
+        },
+        {
+          "field": "path",
+          "generated": false,
+          "new": "\"notes/Ferry.md\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "move",
+      "names": [
+        {
+          "id": "01JF0000000000000000000052",
+          "kind": "file",
+          "title": "Ferry.md"
+        },
+        {
+          "id": "01JF0000000000000000000051",
+          "kind": "dir",
+          "title": "Trips"
+        }
+      ],
+      "values": [
+        {
+          "field": "name",
+          "generated": false,
+          "new": "\"Ferries.md\"",
+          "old": null
+        },
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"3\"",
+          "old": null
+        },
+        {
+          "field": "provenance",
+          "generated": false,
+          "new": "{\"commit\":\"c\",\"drive\":\"notes\",\"path\":\"p\"}",
+          "old": null
+        },
+        {
+          "field": "path",
+          "generated": false,
+          "new": "\"notes/Trips/Ferries.md\"",
+          "old": "\"notes/Ferry.md\""
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "delete",
+      "names": [
+        {
+          "id": "01JF0000000000000000000052",
+          "kind": "file",
+          "title": "Ferry.md"
+        }
+      ],
+      "values": [
+        {
+          "field": "provenance",
+          "generated": false,
+          "new": "{\"commit\":\"c\",\"drive\":\"notes\",\"path\":\"p\"}",
+          "old": null
+        },
+        {
+          "field": "path",
+          "generated": false,
+          "new": "\"notes/Ferry.md\"",
+          "old": null
+        },
+        {
+          "field": "revision",
+          "generated": false,
+          "new": "\"3\"",
+          "old": null
+        },
+        {
+          "field": "content_id",
+          "generated": false,
+          "new": "\"sha256:old\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "restore",
+      "names": [
+        {
+          "id": "01JF0000000000000000000052",
+          "kind": "file",
+          "title": "Ferry.md"
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"3\"",
+          "old": null
+        },
+        {
+          "field": "provenance",
+          "generated": false,
+          "new": "{\"commit\":\"c\",\"drive\":\"notes\",\"path\":\"p\"}",
+          "old": null
+        },
+        {
+          "field": "path",
+          "generated": false,
+          "new": "\"notes/Ferry.md\"",
+          "old": null
+        }
+      ]
+    }
+  ],
+  "graph": [
+    {
+      "changedSinceProposed": false,
+      "creates": "01JF0000000000000000000001",
+      "kind": "create_node",
+      "names": [],
+      "values": [
+        {
+          "field": "description",
+          "generated": false,
+          "new": "\"High and low water\"",
+          "old": null
+        },
+        {
+          "field": "kind",
+          "generated": false,
+          "new": "\"Collection\"",
+          "old": null
+        },
+        {
+          "field": "properties",
+          "generated": false,
+          "new": "{\"keeper:priority\":20,\"okf:extra\":{\"a\":1}}",
+          "old": null
+        },
+        {
+          "field": "title",
+          "generated": false,
+          "new": "\"Tides\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "update_node",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        },
+        {
+          "field": "remove_properties",
+          "generated": false,
+          "new": "[\"keeper:status\"]",
+          "old": "{\"keeper:status\":\"open\"}"
+        },
+        {
+          "field": "description",
+          "generated": false,
+          "new": "\"Where the ferry lands\"",
+          "old": "\"As it was\""
+        },
+        {
+          "field": "description_source",
+          "generated": false,
+          "new": "\"01JF0000000000000000000030\"",
+          "old": "null"
+        },
+        {
+          "field": "title",
+          "generated": false,
+          "new": "\"North quay\"",
+          "old": "\"Quay\""
+        },
+        {
+          "field": "set_properties",
+          "generated": false,
+          "new": "{\"keeper:priority\":20,\"okf:extra\":{\"a\":1}}",
+          "old": "{\"okf:extra\":{\"a\":0,\"b\":2}}"
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "archive_node",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "unarchive_node",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "creates": "01JF0000000000000000000020",
+      "edges": [
+        {
+          "from": {
+            "id": "01JF0000000000000000000002",
+            "kind": "Collection",
+            "title": "Quay",
+            "verified": false
+          },
+          "id": "01JF0000000000000000000020",
+          "to": {
+            "id": "01JF0000000000000000000003",
+            "kind": "Resource",
+            "title": "Old plan",
+            "verified": false
+          },
+          "type": "contains"
+        }
+      ],
+      "kind": "create_edge",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        },
+        {
+          "id": "01JF0000000000000000000003",
+          "kind": "Resource",
+          "title": "Old plan",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "from_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        },
+        {
+          "field": "properties",
+          "generated": false,
+          "new": "{\"order_key\":\"a1\"}",
+          "old": null
+        },
+        {
+          "field": "to_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        },
+        {
+          "field": "type",
+          "generated": false,
+          "new": "\"contains\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "edges": [
+        {
+          "from": {
+            "id": "01JF0000000000000000000002",
+            "kind": "Collection",
+            "title": "Quay",
+            "verified": false
+          },
+          "id": "01JF0000000000000000000021",
+          "to": {
+            "id": "01JF0000000000000000000003",
+            "kind": "Resource",
+            "title": "Old plan",
+            "verified": false
+          },
+          "type": "contains"
+        }
+      ],
+      "kind": "update_edge",
+      "names": [
+        {
+          "id": "01JF0000000000000000000021",
+          "title": "contains edge"
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        },
+        {
+          "field": "from_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        },
+        {
+          "field": "remove_properties",
+          "generated": false,
+          "new": "[\"okf:predicate\"]",
+          "old": "{\"okf:predicate\":\"holds\"}"
+        },
+        {
+          "field": "set_properties",
+          "generated": false,
+          "new": "{\"order_key\":\"b1\"}",
+          "old": "{}"
+        },
+        {
+          "field": "to_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "edges": [
+        {
+          "from": {
+            "id": "01JF0000000000000000000002",
+            "kind": "Collection",
+            "title": "Quay",
+            "verified": false
+          },
+          "id": "01JF0000000000000000000021",
+          "to": {
+            "id": "01JF0000000000000000000003",
+            "kind": "Resource",
+            "title": "Old plan",
+            "verified": false
+          },
+          "type": "contains"
+        }
+      ],
+      "kind": "archive_edge",
+      "names": [
+        {
+          "id": "01JF0000000000000000000021",
+          "title": "contains edge"
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        },
+        {
+          "field": "from_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        },
+        {
+          "field": "to_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "edges": [
+        {
+          "from": {
+            "id": "01JF0000000000000000000002",
+            "kind": "Collection",
+            "title": "Quay",
+            "verified": false
+          },
+          "id": "01JF0000000000000000000021",
+          "to": {
+            "id": "01JF0000000000000000000003",
+            "kind": "Resource",
+            "title": "Old plan",
+            "verified": false
+          },
+          "type": "contains"
+        }
+      ],
+      "kind": "unarchive_edge",
+      "names": [
+        {
+          "id": "01JF0000000000000000000021",
+          "title": "contains edge"
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        },
+        {
+          "field": "from_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        },
+        {
+          "field": "to_lifecycle_revision",
+          "generated": false,
+          "new": "\"2\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "add_tag",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        },
+        {
+          "field": "tag",
+          "generated": false,
+          "new": "\"harbour\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "remove_tag",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        },
+        {
+          "field": "tag",
+          "generated": false,
+          "new": "\"harbour\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "edges": [
+        {
+          "from": {
+            "id": "01JF0000000000000000000002",
+            "kind": "Collection",
+            "title": "Quay",
+            "verified": false
+          },
+          "id": "01JF0000000000000000000021",
+          "to": {
+            "id": "01JF0000000000000000000003",
+            "kind": "Resource",
+            "title": "Old plan",
+            "verified": false
+          },
+          "type": "contains"
+        }
+      ],
+      "kind": "merge_nodes",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        },
+        {
+          "id": "01JF0000000000000000000003",
+          "kind": "Resource",
+          "title": "Old plan",
+          "verified": false
+        },
+        {
+          "id": "01JF0000000000000000000021",
+          "title": "contains edge"
+        }
+      ],
+      "values": [
+        {
+          "field": "absorbed",
+          "generated": false,
+          "new": "[{\"expected_revision\":\"4\",\"id\":\"01JF0000000000000000000003\"}]",
+          "old": null
+        },
+        {
+          "field": "edges",
+          "generated": false,
+          "new": "[{\"expected_revision\":\"4\",\"from_lifecycle_revision\":\"2\",\"id\":\"01JF0000000000000000000021\",\"to_lifecycle_revision\":\"2\"}]",
+          "old": null
+        },
+        {
+          "field": "target_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "creates": "01JF0000000000000000000031",
+      "kind": "create_content",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "body",
+          "generated": false,
+          "new": "{\"inline_text\":\"Slack water at noon\"}",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "update_content",
+      "names": [
+        {
+          "id": "01JF0000000000000000000030",
+          "title": "content of Quay"
+        },
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "body",
+          "generated": false,
+          "new": "{\"reference\":{\"observed_revision\":\"4\",\"resource_node_id\":\"01JF0000000000000000000003\"}}",
+          "old": "{\"inline_text\":\"Slack water at ten\"}"
+        },
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        }
+      ]
+    },
+    {
+      "changedSinceProposed": false,
+      "kind": "verify_assertion",
+      "names": [
+        {
+          "id": "01JF0000000000000000000002",
+          "kind": "Collection",
+          "title": "Quay",
+          "verified": false
+        }
+      ],
+      "values": [
+        {
+          "field": "contents",
+          "generated": false,
+          "new": "[{\"id\":\"01JF0000000000000000000030\",\"revision\":\"4\"}]",
+          "old": null
+        },
+        {
+          "field": "expected_revision",
+          "generated": false,
+          "new": "\"4\"",
+          "old": null
+        },
+        {
+          "field": "sources",
+          "generated": false,
+          "new": "[{\"edge_id\":\"01JF0000000000000000000021\",\"edge_revision\":\"4\",\"ref_id\":\"01JF0000000000000000000003\",\"ref_revision\":\"4\"}]",
+          "old": null
+        }
+      ]
+    }
+  ]
+}
