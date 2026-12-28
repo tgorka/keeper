@@ -1623,7 +1623,11 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 let (fetched, version) = files
                     .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
                     .map_err(|error| retry(error.to_string()))?;
-                let size = version.map_or(fetched.entry.entry.size, |version| version.size);
+                let size = match (version, &fetched.unsent) {
+                    (Some(version), _) => version.size,
+                    (None, Some(unsent)) => Some(unsent.size),
+                    (None, None) => fetched.entry.entry.size,
+                };
                 let drive_id = files
                     .folder_id(&fetched.entry.entry.drive)
                     .map_err(|error| retry(error.to_string()))?;
@@ -1633,6 +1637,7 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     "size_bytes": size,
                     "fetched": fetched.fetched,
                     "drive_id": drive_id,
+                    "unsent": fetched.unsent.map(|unsent| unsent.content_id),
                 }))
             })
             .await
@@ -1930,6 +1935,8 @@ async fn drive_reads(
                     .map(|cached| keeper_daemon_api::window::VouchedFileVm {
                         file: cached.file,
                         media_type: cached.media_type,
+                        unsent: cached.unsent,
+                        not_shown: cached.not_shown,
                     })
                     .map_err(|error| {
                         refusal(
@@ -1956,6 +1963,8 @@ async fn drive_reads(
                 Ok(keeper_daemon_api::window::VouchedFileVm {
                     file: PathBuf::from(name),
                     media_type: Some(opened.mime.to_owned()),
+                    unsent: None,
+                    not_shown: None,
                 })
             })
             .await
@@ -1974,6 +1983,8 @@ async fn drive_reads(
                 Ok(keeper_daemon_api::window::VouchedFileVm {
                     file: PathBuf::from(name),
                     media_type: Some("image/png".to_owned()),
+                    unsent: None,
+                    not_shown: None,
                 })
             })
             .await
