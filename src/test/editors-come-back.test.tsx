@@ -180,11 +180,8 @@ describe("in the place it was typed for", () => {
       return <PromotePanel key={sessionId} rootId={ROOT} sessionId={sessionId} />;
     };
     const name = async () => {
-      fireEvent.click(
-        (await screen.findAllByRole("button", { name: "Promote artifact to notes…" })).at(
-          -1,
-        ) as HTMLElement,
-      );
+      const [first] = await screen.findAllByRole("button", { name: "Promote artifact to notes…" });
+      fireEvent.click(first);
       return await screen.findByLabelText("Note filename");
     };
     const then = await comesBack(panel("s1"), name);
