@@ -332,4 +332,55 @@ describe("what follows a saved panel (D-125)", () => {
     ]);
     expect(cookie()).toBe("");
   });
+
+  it("keeps a state owed with no named nodes when the page write or the page node fails", async () => {
+    // Case 1: page write fails (dropped) while state node succeeds and about = [].
+    const a = begin();
+    const stateA = a.drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0601-First-sweep.panel.json`,
+      text(),
+    );
+    oweNode(stateA, []);
+    a.drive.nextPut("dropped");
+    const first = await a.follow([stateA]);
+    expect(first).toEqual({ page: false, nodes: false });
+    expect(owedOf(stateA)).toBeDefined();
+    expect(a.graph.nodeAt(`${FOLDER}/2026-06-18-0601-First-sweep.panel.json`)).toBeDefined();
+    // Next try writes the page and its node, then clears owed.
+    a.graph.settle();
+    expect(await a.follow()).toEqual({ page: true, nodes: true });
+    expect(owedOf(stateA)).toBeUndefined();
+
+    // Case 2: person-edited page exists, folder and state nodes succeed, only page node fails and about = [].
+    const b = begin();
+    const stateB = b.drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0602-Second-sweep.panel.json`,
+      text({}, 2),
+    );
+    const pageEntry = b.drive.write("harbor", PAGE, "Person's own page\n");
+    const origCall = b.graph.client.call.bind(b.graph.client);
+    const selective = {
+      ...b.graph.client,
+      call: async (op: string, input: unknown) => {
+        if (
+          op === "graph.edit" &&
+          (input as { edit?: { kind?: string; entry_id?: string } }).edit?.kind === "add_entry" &&
+          (input as { edit?: { entry_id?: string } }).edit?.entry_id === pageEntry
+        ) {
+          return { ok: false, kept: false, sentence: "Refused." };
+        }
+        return origCall(op as never, input as never);
+      },
+    } as typeof b.graph.client;
+    oweNode(stateB, []);
+    const second = await panelFollows(selective, b.place, FOLDER, [stateB], b.files);
+    expect(second).toEqual({ page: true, nodes: false });
+    expect(owedOf(stateB)).toBeDefined();
+    // Once the page node succeeds on the person-edited page, owed clears.
+    b.graph.settle();
+    expect(await b.follow()).toEqual({ page: true, nodes: true });
+    expect(owedOf(stateB)).toBeUndefined();
+  });
 });

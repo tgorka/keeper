@@ -288,8 +288,8 @@ async function followOnce(
       const { about } = owedOf(entry.id) ?? { about: [] };
       await tie(graph, node, about);
       if (pageNode !== null) await tie(graph, pageNode, about);
-      // Without the page's node its edges are owed still.
-      if (owner.still() && (pageNode !== null || about.length === 0)) paid(entry.id);
+      // Owed until both the page (including one left alone as the person's own) and its node stand whole.
+      if (owner.still() && page && pageNode !== null) paid(entry.id);
     }
     return { page, nodes };
   } catch (error: unknown) {
