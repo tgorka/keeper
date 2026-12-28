@@ -118,6 +118,15 @@ export function requestRiverNode(link: string, options?: RequestRiverNodeOptions
   });
 }
 
+/** What was asked of the river last, while the map has neither gone there nor said no: one name from first to last. */
+export function askedOfRiver(): string | null {
+  const place = requestedPlaceStore.getState();
+  if (place.placeId !== null || inFlightPlaceSeq === place.seq) return `place ${place.seq}`;
+  const node = requestedNodeStore.getState();
+  if (node.link !== null || inFlightNodeSeq === node.seq) return `node ${node.seq}`;
+  return null;
+}
+
 /** Nobody answers it any more: `seq` rises, so whoever asked can tell that from an answer. */
 function forgetRequest(): void {
   pendingPlaceMeta = null;

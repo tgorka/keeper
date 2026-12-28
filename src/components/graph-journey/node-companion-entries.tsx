@@ -12,6 +12,7 @@
  *   folder: offers "Promote…" to open `PromotePanel` lazily for that session.
  */
 import { ArrowUpRight, ExternalLink, MessageSquare } from "lucide-react";
+import { askGraph } from "@/lib/ask-graph";
 import { type CoreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -96,7 +97,7 @@ export async function driveFolderPathOf(
     return entry === null ? null : folderLocationOf(client, drive, entry);
   }
   try {
-    const { rows } = await client.call("graph.cypher", {
+    const { rows } = await askGraph(client, {
       target: { server: drive.server, domain: drive.domain },
       query:
         "MATCH (folder:Folder)-[:contains]->(file:File) WHERE file.id = $id RETURN folder.`okf:directory`",
