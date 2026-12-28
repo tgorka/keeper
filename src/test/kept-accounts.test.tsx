@@ -12,11 +12,13 @@ import { NewGroup } from "@/components/chat/room-people/new-group";
 import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useSignOut } from "@/hooks/use-sign-out";
 import * as ipc from "@/lib/ipc/client";
-import { accountsRestored, isEnded, readEndsAgain } from "@/lib/kept-accounts";
+import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
+import { conversationRoom } from "@/lib/ipc/messenger/window";
+import { accountsRestored, isEnded, ofAccounts, readEndsAgain } from "@/lib/kept-accounts";
 import { resetKeptBetweenForTest } from "@/lib/kept-between";
 import { resetKeptTextsForTest, untold } from "@/lib/kept-texts";
 import { accountsStore } from "@/lib/stores/accounts";
-import { accountEnded } from "@/lib/stores/one-room";
+import { accountEnded, followRoom } from "@/lib/stores/one-room";
 import { account, asked, begins, ends, keeper, kept, Page, settled, type } from "./answer-rig";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
@@ -30,6 +32,10 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   sessionRestore: vi.fn(async () => []),
   signOut: vi.fn(async () => {}),
   deleteAccountArchive: vi.fn(async () => {}),
+}));
+vi.mock("@/lib/ipc/messenger/window", async (original) => ({
+  ...(await original<object>()),
+  conversationRoom: vi.fn(async () => null),
 }));
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { error: vi.fn(), info: vi.fn(), dismiss: vi.fn() }),
@@ -232,6 +238,18 @@ it("ends what the messages window itself holds, as it hears that the account is 
   expect(kept()).toEqual([]);
   expect(await asked("locking")).toBe(true);
   expect(kept()).toEqual([]);
+});
+
+it("says whose a text is in the messages window too, which has no list of accounts", async () => {
+  accountsStore.getState().clear();
+  vi.mocked(conversationRoom).mockResolvedValue({
+    accountUserId: "@cy:h",
+    room: {} as ConversationRoomVm["room"],
+  });
+  const followed = followRoom({ accountId: "01CY", roomId: "!r" });
+  await settled();
+  expect(ofAccounts(["01CY"])).toBe("matrix:@cy:h");
+  followed.stop();
 });
 
 it("keeps what the account types once it is signed in again", async () => {

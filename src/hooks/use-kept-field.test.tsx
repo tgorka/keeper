@@ -10,7 +10,7 @@ import {
   useKeptField,
 } from "@/hooks/use-kept-field";
 import { resetDraftWritesForTest, writeAllNow } from "@/lib/draft-writes";
-import { accountLeft, wasSent } from "@/lib/kept-between";
+import { accountLeft, resetKeptBetweenForTest, wasSent } from "@/lib/kept-between";
 import { leaveKeepingDrafts, rescueAllKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
 import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 
@@ -29,6 +29,7 @@ const offers = () => keptTextsStore.getState().offers.map(({ text }) => text);
 beforeEach(() => {
   resetDraftWritesForTest();
   resetKeptTextsForTest();
+  resetKeptBetweenForTest();
   putBack.mockClear();
   setOffers({ turn: ANA, texts: [] });
 });
@@ -166,6 +167,18 @@ describe("an editor that comes back", () => {
     act(() => accountLeft("01A"));
     rerender(elsewhere);
     expect(offers()).toEqual(["Bo's"]);
+  });
+
+  it("begins anew for the next person where it is open as they come", () => {
+    const { rerender } = render(<div key={ANA}>{drawn("Ana's")}</div>);
+    act(() => setOffers({ turn: BO, texts: [], resetEditors: true }));
+    rerender(<div key={BO}>{drawn("")}</div>);
+    rerender(<div key={BO}>{drawn("Bo's")}</div>);
+    rescueAllKeptDrafts();
+    expect(told()).toEqual([
+      [ANA, ["Ana's"], 0],
+      [BO, ["Bo's"], 0],
+    ]);
   });
 });
 
