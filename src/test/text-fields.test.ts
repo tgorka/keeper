@@ -125,7 +125,7 @@ const NAME = "one name or address in a form that goes as it is saved";
 const SETTING = "one value of a setting, in a form that goes or is emptied as it is saved";
 /** Without a mark: what is typed there and not saved is not kept, and the page says so when it is asked. */
 const SAID_NOT_TO_BE_KEPT: Record<string, [number, string]> = {
-  "components/a2ui/catalog.tsx": [1, "an agent's panel, until its action took what is typed"],
+  "components/a2ui/catalog.tsx": [1, "what is typed into an agent's panel, for its action"],
   "components/account/account-setup-sheet.tsx": [1, SETTING],
   "components/agents/session-row-menu.tsx": [1, NAME],
   "components/chat/room-people/room-people.tsx": [1, NAME],

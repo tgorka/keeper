@@ -4,7 +4,7 @@
  */
 import { A2uiSurface } from "@a2ui/react";
 import { useLayoutEffect } from "react";
-import { A2uiActionPendingContext, A2uiActionTakenContext } from "@/components/a2ui/catalog";
+import { A2uiActionPendingContext } from "@/components/a2ui/catalog";
 import { A2UI_CATALOG_UNKNOWN_SENTENCE } from "@/components/a2ui/lazy-surface";
 import { SurfaceErrorBoundary } from "@/components/a2ui/surface-error-boundary";
 import { useSurfaceSession } from "@/components/a2ui/surface-session";
@@ -68,18 +68,16 @@ export default function A2uiSurfaceView({
   }
   return (
     <A2uiActionPendingContext.Provider value={entry.pendingActionId !== null}>
-      <A2uiActionTakenContext.Provider value={entry.takenActionId ?? null}>
-        <SurfaceErrorBoundary
-          key={surfaceId}
-          surfaceId={surfaceId}
-          revision={entry.revision}
-          onRenderError={(error) => {
-            mirror.recordError(surfaceId, "RENDER_FAILED", error.message);
-          }}
-        >
-          <A2uiSurface surface={surface} />
-        </SurfaceErrorBoundary>
-      </A2uiActionTakenContext.Provider>
+      <SurfaceErrorBoundary
+        key={surfaceId}
+        surfaceId={surfaceId}
+        revision={entry.revision}
+        onRenderError={(error) => {
+          mirror.recordError(surfaceId, "RENDER_FAILED", error.message);
+        }}
+      >
+        <A2uiSurface surface={surface} />
+      </SurfaceErrorBoundary>
     </A2uiActionPendingContext.Provider>
   );
 }

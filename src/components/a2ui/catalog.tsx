@@ -15,16 +15,7 @@
  */
 import { createComponentImplementation, type ReactCatalogComponent } from "@a2ui/react";
 import { Catalog, type ResolvedChildRef } from "@a2ui/web_core";
-import {
-  createContext,
-  Fragment,
-  type ReactNode,
-  useContext,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { createContext, Fragment, type ReactNode, useContext, useId } from "react";
 import {
   AlertApi,
   BadgeApi,
@@ -53,14 +44,11 @@ import { Label } from "@/components/ui/label";
 import { Lamp, type LampState } from "@/components/ui/lamp";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Separator } from "@/components/ui/separator";
-import { type FieldMark, savedWhen } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 
 /** Whether the enclosing surface has an action awaiting its answer: buttons stay disabled (I5). */
 export const A2uiActionPendingContext = createContext<boolean>(false);
-/** The id of the last action of the enclosing surface that was taken, or `null`. */
-export const A2uiActionTakenContext = createContext<string | null>(null);
 
 /**
  * The children a container draws: at most `a2uiTemplateMaxItems` (`syncular/limits.json`), the
@@ -269,44 +257,20 @@ const KeeperAlert = createComponentImplementation(AlertApi, ({ props }) => {
 // Input and action
 // ---------------------------------------------------------------------------
 
-/**
- * Whether what stands in a field went to the agent with the last action: it is no unsaved text then, though it stays there. Before one
- * was taken the field says nothing, and what a person typed counts as not kept.
- */
-function useSentMark(value: string): FieldMark | null {
-  const isPending = useContext(A2uiActionPendingContext);
-  const taken = useContext(A2uiActionTakenContext);
-  const latest = useRef(value);
-  latest.current = value;
-  /** What stood here as the action went. */
-  const given = useRef<string | null>(null);
-  const [sent, setSent] = useState<string | null>(null);
-  useLayoutEffect(() => {
-    if (isPending) given.current = latest.current;
-  }, [isPending]);
-  useLayoutEffect(() => {
-    if (taken !== null && given.current !== null) setSent(given.current);
-  }, [taken]);
-  return sent === null ? null : savedWhen(value === sent);
-}
-
 const KeeperTextField = createComponentImplementation(
   TextFieldApi,
   ({ props, accessibilityRef, validationErrorsRef }) => {
     const inputId = useId();
     const errors = errorsOf(props.validationErrors);
     const helperText = asText(props.helperText);
-    const value = asText(props.value);
-    const sentMark = useSentMark(value);
     return (
       <div className="flex flex-col gap-1.5">
         <Label htmlFor={inputId}>{asText(props.label)}</Label>
         <Input
-          {...sentMark}
           ref={accessibilityRef}
           id={inputId}
           type="text"
-          value={value}
+          value={asText(props.value)}
           placeholder={asText(props.placeholder)}
           aria-invalid={errors.length > 0 || undefined}
           onChange={(event) => {

@@ -86,8 +86,6 @@ export interface A2uiSurfaceEntry {
   state: unknown;
   /** The action awaiting its answer; buttons stay disabled while it is set (I5). */
   pendingActionId: string | null;
-  /** The last action the agent's side took: what the fields said then is with it. */
-  takenActionId?: string;
   /** A revision went missing and `a2ui.state_get` has not answered yet. */
   resyncing: boolean;
 }
@@ -902,10 +900,10 @@ export function createA2uiMirror(
       }
       const actionId = newActionId();
       setEntry(surfaceId, { ...entry, pendingActionId: actionId });
-      const release = (more: Partial<A2uiSurfaceEntry> = {}) => {
+      const release = () => {
         const latest = store.getState().surfaces[surfaceId];
         if (!disposed && latest !== undefined && latest.pendingActionId === actionId) {
-          setEntry(surfaceId, { ...latest, ...more, pendingActionId: null });
+          setEntry(surfaceId, { ...latest, pendingActionId: null });
         }
       };
       const failed = (error: unknown) => {
@@ -928,7 +926,7 @@ export function createA2uiMirror(
         failed(error);
         return false;
       }
-      call.then(() => release({ takenActionId: actionId }), failed);
+      call.then(release, failed);
       return true;
     },
     rememberDraft(surfaceId, value) {
