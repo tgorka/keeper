@@ -281,6 +281,12 @@
     {
       "changedSinceProposed": false,
       "kind": "update_node",
+      "mentions": [
+        {
+          "id": "01JF0000000000000000000030",
+          "title": "content of Quay"
+        }
+      ],
       "names": [
         {
           "id": "01JF0000000000000000000002",
@@ -723,6 +729,14 @@
     {
       "changedSinceProposed": false,
       "kind": "update_content",
+      "mentions": [
+        {
+          "id": "01JF0000000000000000000003",
+          "kind": "Resource",
+          "title": "Old plan",
+          "verified": false
+        }
+      ],
       "names": [
         {
           "id": "01JF0000000000000000000030",

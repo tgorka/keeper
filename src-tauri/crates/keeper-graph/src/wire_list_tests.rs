@@ -994,6 +994,40 @@ fn a_list_at_the_edge_of_its_room_can_still_be_read_and_rejected() {
     assert!(kept[0].approvable);
 }
 
+/// The want of room takes a yes away and never gives one: what cannot be approved without it cannot be approved with it either.
+#[test]
+fn want_of_room_only_ever_takes_an_approval_away() {
+    let entries = |approvable: bool| -> Vec<WireProposalVm> {
+        [
+            "open",
+            "approved",
+            "rejected",
+            "expired",
+            "superseded",
+            "unknown",
+        ]
+        .into_iter()
+        .map(|status| {
+            let mut entry = heavy(status, 200, 1_000);
+            entry.approvable = approvable;
+            entry
+        })
+        .collect()
+    };
+    let most = weighs(&entries(true));
+    for list in (0..=most).step_by(97).chain([most]) {
+        for now in [0, 500, 9_000] {
+            let kept = within_budget(entries(false), now, list);
+            assert!(!kept.iter().any(|entry| entry.approvable), "{now}/{list}");
+        }
+        // One whose operations went with it has lost its own.
+        let kept = within_budget(entries(true), 9_000, list);
+        assert!(kept
+            .iter()
+            .all(|entry| entry.approvable != (entry.left_out == Some(true))));
+    }
+}
+
 /// Thirteen small proposals over the same ten long texts (the review's own case) stay far below the
 /// one line of 4 MiB that the whole list travels in.
 #[test]

@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
     wire_gate, WireDecisionVm, WireEdgeVm, WireGatedBy, WireHandInVm, WireKindCountVm, WireNameVm,
-    WireOperationVm, WireProposalStatus, WireProposalVm, WireProposalsVm, WireValueVm,
+    WireOperationVm, WireProposalStatus, WireProposalVm, WireProposalsVm, WireRulesHere,
+    WireValueVm,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::{DomainRef, ErrorCode, FileAt, Gate, Reply, WireHost as _};
@@ -1215,6 +1216,7 @@ fn render_operation(
             creates: id_of(obj)
                 .filter(|_| kind.starts_with("create_"))
                 .map(str::to_owned),
+            ..WireOperationVm::default()
         },
         all_resolved,
     )
