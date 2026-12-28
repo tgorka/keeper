@@ -23,8 +23,9 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
     reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Catalog, Change, Floor, Floors,
-    PeerId, PortError, Receipt, Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow,
-    CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
+    OwnerProvider, OwnerSnapshot, PeerId, PortError, Receipt, Remote, SnapshotRow, StateBackend,
+    StateCodec, SurfaceRow, TypedOwner, CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS,
+    RESTORED_EVENT,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -43,10 +44,13 @@ use crate::validate::{self, Validators};
 
 mod kept;
 mod saved;
+mod typed;
 
 use kept::{last_state, noted};
 use saved::new_panel_id;
-pub(crate) use saved::{parse_kept_definition, parse_kept_json_state};
+pub(crate) use saved::{
+    keys_in_order, parse_kept_definition, parse_kept_json_state, parse_kept_typed,
+};
 
 /// Who calls: the person, through keeper's shell, or an agent, through
 /// keeper's socket (`Caller::Local` and `Caller::Wire` of the runtime).
@@ -436,6 +440,180 @@ pub(crate) struct StateExport {
     pub(crate) version: Vec<u8>,
 }
 
+/// How far a turn is that was given out before anybody was known. Keeping replaces
+/// the whole of what its owner had typed on the panel, and that turn came with an
+/// empty form, whatever they had there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Early {
+    /// They have not read since they are known: nothing is kept.
+    Unread,
+    /// They have. Whether what is kept next holds what they had is not to be
+    /// known, so that goes to the panel's kept states first.
+    Read,
+}
+
+/// Tracks the daemon's authoritative [`OwnerSnapshot`] and mints random 53-bit
+/// non-zero turn tokens scoped to `(owner_snapshot, surface_id, surface_epoch)`.
+///
+/// Clearing `surface_turns` on every `(owner, epoch)` change ensures that even
+/// an unobserved `A -> B -> A` cycle invalidates earlier tokens; minting via
+/// `getrandom` inside `1..=MAX_SAFE` ensures a reopened store never accepts a
+/// token from an earlier store lifetime; keying by `(surface_id, surface_epoch)`
+/// ensures a delayed write from before a restore, dismissal, or replacement
+/// cannot overwrite the newer document's typed text (C2, H1, H6).
+struct OwnerTracker {
+    provider: OwnerProvider,
+    last: Option<OwnerSnapshot>,
+    last_issued: u64,
+    surface_turns: BTreeMap<(String, u64), u64>,
+    /// Those of them that were given out before anybody was known, with an empty
+    /// form, until something is kept with them.
+    early: BTreeMap<(String, u64), Early>,
+    /// Whether it was ever said whose this device is, since the store opened.
+    ever_known: bool,
+}
+
+impl OwnerTracker {
+    fn new(provider: OwnerProvider) -> Self {
+        Self {
+            provider,
+            last: None,
+            last_issued: 0,
+            surface_turns: BTreeMap::new(),
+            early: BTreeMap::new(),
+            ever_known: false,
+        }
+    }
+
+    fn set_provider(&mut self, provider: OwnerProvider) {
+        self.provider = provider;
+    }
+
+    fn snapshot(&mut self) -> OwnerSnapshot {
+        let now = (self.provider)();
+        if self.last.as_ref() != Some(&now) {
+            // Nothing was given out or kept while nobody had been known yet, and whoever
+            // is known first is who typed meanwhile: those turns stay good.
+            if self.ever_known {
+                self.surface_turns.clear();
+                self.early.clear();
+            }
+            self.ever_known |= now.owner.is_known();
+            self.last = Some(now.clone());
+        }
+        now
+    }
+
+    /// Whose a turn is now. Before anybody was known it may be
+    /// [`TypedOwner::unknown`]: panels are read and clicked then, and only what is
+    /// kept needs an owner. Once somebody was known, not knowing any more refuses,
+    /// for it may be another person by now.
+    fn turns_owner(&mut self) -> Result<TypedOwner, A2uiError> {
+        let owner = self.snapshot().owner;
+        if self.ever_known {
+            known(owner)
+        } else {
+            Ok(owner)
+        }
+    }
+
+    fn mint_turn(&self) -> Result<u64, A2uiError> {
+        loop {
+            let mut bytes = [0_u8; 8];
+            random(&mut bytes)?;
+            let candidate = u64::from_le_bytes(bytes) & MAX_SAFE;
+            if candidate != 0
+                && candidate != self.last_issued
+                && !self.surface_turns.values().any(|&v| v == candidate)
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    fn issue_turn(
+        &mut self,
+        surface_id: &str,
+        surface_epoch: u64,
+    ) -> Result<(TypedOwner, u64), A2uiError> {
+        let owner = self.turns_owner()?;
+        let key = (surface_id.to_owned(), surface_epoch);
+        let turn = if let Some(&existing) = self.surface_turns.get(&key) {
+            existing
+        } else {
+            let fresh = self.mint_turn()?;
+            self.last_issued = fresh;
+            if !owner.is_known() {
+                self.early.insert(key.clone(), Early::Unread);
+            }
+            self.surface_turns.insert(key, fresh);
+            fresh
+        };
+        Ok((owner, turn))
+    }
+
+    fn verify_turn(
+        &mut self,
+        surface_id: &str,
+        surface_epoch: u64,
+        presented: u64,
+    ) -> Result<TypedOwner, A2uiError> {
+        let owner = self.turns_owner()?;
+        let key = (surface_id.to_owned(), surface_epoch);
+        if self.surface_turns.get(&key) == Some(&presented) {
+            Ok(owner)
+        } else {
+            Err(A2uiError::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "the signed-in account or panel changed; read typed text again before writing",
+            ))
+        }
+    }
+
+    fn early(&self, surface_id: &str, surface_epoch: u64) -> Option<Early> {
+        self.early
+            .get(&(surface_id.to_owned(), surface_epoch))
+            .copied()
+    }
+
+    /// The known owner has been told what is kept of the surface.
+    fn read(&mut self, surface_id: &str, surface_epoch: u64) {
+        if let Some(early) = self.early.get_mut(&(surface_id.to_owned(), surface_epoch)) {
+            *early = Early::Read;
+        }
+    }
+
+    /// Something was kept with the surface's turn: it is as any other from now on.
+    fn kept(&mut self, surface_id: &str, surface_epoch: u64) {
+        self.early.remove(&(surface_id.to_owned(), surface_epoch));
+    }
+
+    fn prune_surface(&mut self, surface_id: &str, keep_epoch: Option<u64>) {
+        self.early
+            .retain(|(id, epoch), _| id != surface_id || keep_epoch == Some(*epoch));
+        self.surface_turns
+            .retain(|(id, epoch), _| id != surface_id || keep_epoch == Some(*epoch));
+    }
+}
+
+/// `owner`, or a refusal while nobody can say whose this device is.
+pub(crate) fn known(owner: TypedOwner) -> Result<TypedOwner, A2uiError> {
+    if owner.is_known() {
+        Ok(owner)
+    } else {
+        Err(A2uiError::refuse(
+            reason::TYPED_OWNER_UNKNOWN,
+            "keeper does not know yet who is signed in on this device",
+        ))
+    }
+}
+
+/// Default owner provider used when no account provider is injected: always the
+/// distinct local-unpaired identity at epoch 0.
+pub(crate) fn default_owner_provider() -> OwnerProvider {
+    Arc::new(|| OwnerSnapshot::local_unpaired(0))
+}
+
 /// A device's A2UI surfaces.
 pub struct Store {
     backend: Box<dyn StateBackend>,
@@ -444,6 +622,9 @@ pub struct Store {
     catalogs: &'static Validators,
     clock: Arc<dyn Clock>,
     peer: PeerId,
+    /// Authoritative current owner `(server, person)` and monotonic turn token
+    /// for unsent typed text isolation.
+    owner: Mutex<OwnerTracker>,
     /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
     keeps_at_most: AtomicU64,
     /// Packed `(generation << 1) | pending_bit`: bit 0 is set while a prior
@@ -692,7 +873,12 @@ fn components_of(live: &Live) -> &[Map<String, Value>] {
 /// A surface drawn from a catalog this keeper does not know gets
 /// `createSurface` and its `/state` but no `updateComponents`, and the batch
 /// carries `newerCatalog` (E03-REQ-34).
-fn full_batch(live: &Live, state: Map<String, Value>, catalogs: &Validators) -> A2uiBatchVm {
+fn full_batch(
+    live: &Live,
+    state: Map<String, Value>,
+    catalogs: &Validators,
+    turn: Option<u64>,
+) -> A2uiBatchVm {
     let id = live.row.surface_id.as_str();
     let mut messages = Vec::with_capacity(3);
     let newer = live.is_live() && !live.drawn(catalogs);
@@ -718,6 +904,7 @@ fn full_batch(live: &Live, state: Map<String, Value>, catalogs: &Validators) -> 
         newer_catalog: newer.then_some(true),
         slot: live.slot(),
         restored: live.restored(),
+        turn,
     }
 }
 
@@ -730,6 +917,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         newer_catalog: None,
         slot: None,
         restored: None,
+        turn: None,
     }
 }
 
@@ -818,11 +1006,25 @@ fn traced<T>(
 
 impl Store {
     /// The store over `backend`: every surface it holds, loaded with the
-    /// database's one peer id (A2UI/AD-4).
+    /// database's one peer id (A2UI/AD-4), using the local-unpaired owner
+    /// identity for unsent typed text.
     ///
     /// # Errors
     /// `INTERNAL`: the backend or the codec failed.
     pub fn open(backend: Box<dyn StateBackend>, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
+        Self::open_with_owner(backend, clock, default_owner_provider())
+    }
+
+    /// The store over `backend` with an authoritative [`OwnerProvider`] for
+    /// per-account isolation of unsent typed text.
+    ///
+    /// # Errors
+    /// `INTERNAL`: the backend or the codec failed.
+    pub fn open_with_owner(
+        backend: Box<dyn StateBackend>,
+        clock: Arc<dyn Clock>,
+        owner: OwnerProvider,
+    ) -> Result<Self, A2uiError> {
         let codec = LoroCodec;
         let catalogs = validate::validators()?;
         let peer = backend.peer_id()?;
@@ -897,6 +1099,7 @@ impl Store {
             catalogs,
             clock,
             peer,
+            owner: Mutex::new(OwnerTracker::new(owner)),
             keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
             erasure_pending: AtomicU64::new(if erasure_pending { (1 << 1) | 1 } else { 0 }),
             inner: RwLock::new(inner),
@@ -909,7 +1112,167 @@ impl Store {
     /// # Errors
     /// `INTERNAL`: the database cannot be opened or read.
     pub fn open_local(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
-        Self::open(Box::new(LocalSqliteBackend::open(data_dir)?), clock)
+        Self::open_local_with_owner(data_dir, clock, default_owner_provider())
+    }
+
+    /// The store over `<data_dir>/a2ui/a2ui.db` with an authoritative
+    /// [`OwnerProvider`] for unsent typed text isolation.
+    ///
+    /// # Errors
+    /// `INTERNAL`: the database cannot be opened or read.
+    pub fn open_local_with_owner(
+        data_dir: &Path,
+        clock: Arc<dyn Clock>,
+        owner: OwnerProvider,
+    ) -> Result<Self, A2uiError> {
+        Self::open_with_owner(Box::new(LocalSqliteBackend::open(data_dir)?), clock, owner)
+    }
+
+    /// Replace the authoritative [`OwnerProvider`]; previously issued turns
+    /// are invalidated automatically whenever the provider's [`OwnerSnapshot`]
+    /// differs from the last observed snapshot.
+    pub fn set_owner_provider(&self, provider: OwnerProvider) {
+        if let Ok(mut tracker) = self.owner.lock() {
+            tracker.set_provider(provider);
+        }
+    }
+
+    /// The current authoritative [`OwnerSnapshot`] (owner + monotonic epoch).
+    pub(super) fn owner_snapshot(&self) -> Result<OwnerSnapshot, A2uiError> {
+        let mut tracker = self.owner.lock().map_err(|_| poisoned())?;
+        Ok(tracker.snapshot())
+    }
+
+    /// Issue (or reuse for the unchanged snapshot and document epoch) the
+    /// active turn token for `(surface_id, surface_epoch)`. One issued before
+    /// anybody was known stays good for whoever is known first.
+    pub(super) fn issue_typed_turn(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+    ) -> Result<(TypedOwner, u64), A2uiError> {
+        let mut tracker = self.owner.lock().map_err(|_| poisoned())?;
+        tracker.issue_turn(surface_id, surface_epoch)
+    }
+
+    /// Best-effort current account and panel document turn token for stamping
+    /// onto local watch batches (`Caller::Person` only).
+    pub(super) fn batch_turn(&self, surface_id: &str, surface_epoch: u64) -> Option<u64> {
+        self.issue_typed_turn(surface_id, surface_epoch)
+            .ok()
+            .map(|(_, turn)| turn)
+    }
+
+    /// `typed_get` has given the known owner what is kept of the surface.
+    pub(super) fn typed_was_read(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+    ) -> Result<(), A2uiError> {
+        let mut tracker = self.owner.lock().map_err(|_| poisoned())?;
+        tracker.read(surface_id, surface_epoch);
+        Ok(())
+    }
+
+    /// `owner`, where they may keep typed text on the surface now: they are known,
+    /// and have read since they are. With it, whether they keep with a turn from
+    /// before for the first time ([`Early::Read`]).
+    pub(super) fn may_keep_typed(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+        owner: TypedOwner,
+    ) -> Result<(TypedOwner, bool), A2uiError> {
+        let owner = known(owner)?;
+        let tracker = self.owner.lock().map_err(|_| poisoned())?;
+        match tracker.early(surface_id, surface_epoch) {
+            None => Ok((owner, false)),
+            Some(Early::Read) => Ok((owner, true)),
+            Some(Early::Unread) => Err(A2uiError::refuse(
+                reason::TYPED_OWNER_UNKNOWN,
+                "it is known since a moment ago who is signed in; read typed text again before writing",
+            )),
+        }
+    }
+
+    /// `typed_keep` has kept something with the surface's turn.
+    pub(super) fn typed_was_kept(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+    ) -> Result<(), A2uiError> {
+        let mut tracker = self.owner.lock().map_err(|_| poisoned())?;
+        tracker.kept(surface_id, surface_epoch);
+        Ok(())
+    }
+
+    /// Verify that `presented` is the active Rust-issued turn token for the
+    /// current owner snapshot and `(surface_id, surface_epoch)`.
+    pub(super) fn verify_typed_turn(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+        presented: u64,
+    ) -> Result<TypedOwner, A2uiError> {
+        let mut tracker = self.owner.lock().map_err(|_| poisoned())?;
+        tracker.verify_turn(surface_id, surface_epoch, presented)
+    }
+
+    /// Commit-time guard verifying `presented` is still the active turn token
+    /// for the current owner snapshot and `(surface_id, surface_epoch)`.
+    pub(super) fn guard_typed_turn(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+        presented: u64,
+    ) -> Result<(), PortError> {
+        match self.verify_typed_turn(surface_id, surface_epoch, presented) {
+            Ok(_) => Ok(()),
+            Err(error) if error.reason() == Some(reason::TYPED_OWNER_CHANGED) => {
+                Err(PortError::OwnerChanged)
+            }
+            Err(error) => Err(PortError::Storage(error.to_string())),
+        }
+    }
+
+    /// Commit-time guard verifying the authoritative owner snapshot still
+    /// matches `expected`.
+    pub(super) fn guard_owner_snapshot(&self, expected: &OwnerSnapshot) -> Result<(), PortError> {
+        let current = self
+            .owner_snapshot()
+            .map_err(|error| PortError::Storage(error.to_string()))?;
+        if current == *expected {
+            Ok(())
+        } else {
+            Err(PortError::OwnerChanged)
+        }
+    }
+
+    /// Drop issued turns for older document generations of `surface_id`.
+    pub(super) fn prune_typed_turns(&self, surface_id: &str, keep_epoch: Option<u64>) {
+        if let Ok(mut tracker) = self.owner.lock() {
+            tracker.prune_surface(surface_id, keep_epoch);
+        }
+    }
+
+    /// Physically rewrite freed pages off disk after clearing or stripping
+    /// typed text, recording ABA-free `erasure_pending` if a reader delays it.
+    pub(super) fn wipe_after_erasure(&self, now: u64) -> bool {
+        let seen = self.erasure_pending.load(Ordering::Acquire);
+        match self.backend.wipe(now) {
+            Ok(()) => {
+                self.clear_erasure_pending(seen);
+                false
+            }
+            Err(error) => {
+                self.mark_erasure_pending();
+                tracing::warn!(
+                    %error,
+                    "a2ui: the file is rewritten later, typed text was cleared"
+                );
+                true
+            }
+        }
     }
 
     /// Whether a previously deferred physical disk rewrite is still pending.
@@ -1025,7 +1388,15 @@ impl Store {
             {
                 return true;
             }
-            let sent = match subscriber.tx.try_send(batch.clone()) {
+            let outgoing = if subscriber.caller == Caller::Agent && batch.turn.is_some() {
+                A2uiBatchVm {
+                    turn: None,
+                    ..batch.clone()
+                }
+            } else {
+                batch.clone()
+            };
+            let sent = match subscriber.tx.try_send(outgoing) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     subscriber.lagged.store(true, Ordering::SeqCst);
@@ -1131,6 +1502,7 @@ impl Store {
     fn evicted(&self, inner: &mut Inner, victim: &str) {
         if let Some(gone) = inner.surfaces.remove(victim) {
             inner.removed(&gone.row, false);
+            self.prune_typed_turns(victim, None);
             self.emit(&delete_batch(victim, gone.row.revision + 1), true);
         }
     }
@@ -1300,6 +1672,22 @@ impl Store {
                 surface_id: victim.clone(),
             });
         }
+        // Re-filter live `typed` and historical `kept_typed` rows BEFORE
+        // snapshotting `replaced` into `kept` whenever a definition update
+        // marks fields as secret, so reclassified secrets leave both live
+        // `typed` and every kept snapshot for this panel at once (H7, H8).
+        let mut strip_secrets_on_disk = false;
+        if previous.is_some() {
+            let new_secrets = validate::secret_draft_paths(&definition.components);
+            if !new_secrets.is_empty() {
+                changes.push(Change::StripTypedSecrets {
+                    surface_id: id.to_owned(),
+                    secret_paths: new_secrets.into_iter().collect(),
+                });
+                strip_secrets_on_disk = true;
+            }
+        }
+
         // Another definition, or another `/state` in place of the whole one:
         // what it was is kept too.
         let replaced = previous.filter(|live| {
@@ -1365,6 +1753,11 @@ impl Store {
                 }),
                 covered: held,
             });
+            if previous.is_some() {
+                changes.push(Change::ClearSurfaceTyped {
+                    surface_id: id.to_owned(),
+                });
+            }
             deltas_held = 0;
         } else if input.state.is_some() {
             let (state_changes, now_held) = self.state_changes(id, &doc, &since, held, None)?;
@@ -1391,6 +1784,9 @@ impl Store {
 
         self.backend.commit(&changes)?;
 
+        if redraw {
+            self.prune_typed_turns(id, Some(epoch));
+        }
         inner.note_changed(kept, now);
         for victim in evicted {
             self.evicted(&mut inner, &victim);
@@ -1403,8 +1799,9 @@ impl Store {
             actions,
             told: AtomicU64::new(told),
         };
+        let batch_turn = self.batch_turn(id, live.row.epoch);
         let batch = if redraw || was_undrawn {
-            full_batch(&live, state, self.catalogs)
+            full_batch(&live, state, self.catalogs, batch_turn)
         } else {
             let mut messages = vec![A2uiMessage::update_components(id, input.components.clone())];
             if input.state.is_some() {
@@ -1422,6 +1819,7 @@ impl Store {
                 newer_catalog: None,
                 slot: live.slot(),
                 restored: live.restored(),
+                turn: batch_turn,
             }
         };
         let output = SurfaceUpsertOutput {
@@ -1433,6 +1831,10 @@ impl Store {
         };
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);
+        drop(inner);
+        if strip_secrets_on_disk {
+            let _ = self.wipe_after_erasure(now);
+        }
         Ok(output)
     }
 
@@ -1546,6 +1948,7 @@ impl Store {
                 })
                 .collect()
         };
+        let batch_turn = self.batch_turn(id, row.epoch);
         let batch = A2uiBatchVm {
             surface_id: id.to_owned(),
             revision: row.revision,
@@ -1554,6 +1957,7 @@ impl Store {
             newer_catalog: None,
             slot: None,
             restored: None,
+            turn: batch_turn,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -1641,6 +2045,9 @@ impl Store {
                         snapshot: None,
                         covered: live.deltas_held,
                     },
+                    Change::ClearSurfaceTyped {
+                        surface_id: id.to_owned(),
+                    },
                     Change::AppendAction {
                         surface_id: id.to_owned(),
                         action: action.clone(),
@@ -1653,6 +2060,7 @@ impl Store {
 
                 self.backend.commit(&changes)?;
 
+                self.prune_typed_turns(id, None);
                 let revision = row.revision;
                 if let Some(live) = inner.surfaces.get_mut(id) {
                     live.row = row;
@@ -1696,6 +2104,7 @@ impl Store {
             surface_id: id.to_owned(),
         });
         self.backend.commit(&changes)?;
+        self.prune_typed_turns(id, None);
         inner.surfaces.remove(id);
         inner.removed(&tombstone, true);
         if was_live {
@@ -1771,6 +2180,9 @@ impl Store {
             ));
         }
         validate::action_id(&input.action_id)?;
+        if let Some(expected_turn) = input.turn {
+            self.verify_typed_turn(id, live.row.epoch, expected_turn)?;
+        }
         if let Some(seen) = live
             .actions
             .iter()
@@ -1792,19 +2204,26 @@ impl Store {
                 "a surface of a newer catalog is not drawn and takes no action",
             ));
         }
-        let known_source = components_of(live).iter().any(|component| {
+        let Some(source_component) = components_of(live).iter().find(|component| {
             component.get("id").and_then(Value::as_str) == Some(input.source_component_id.as_str())
-        });
-        if !known_source {
+        }) else {
             return Err(A2uiError::refuse(
                 reason::ACTION,
                 "an action's source is a component of the surface",
             ));
-        }
+        };
         if input.event.is_empty() {
             return Err(A2uiError::refuse(
                 reason::ACTION,
                 "an action names an event",
+            ));
+        }
+        if input.turn.is_none()
+            && validate::component_action_references_draft(source_component, &input.event)
+        {
+            return Err(A2uiError::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "a draft-bearing action requires the active account turn token",
             ));
         }
         validate::scan(&Value::String(input.event.clone()), false)?;
@@ -1834,7 +2253,14 @@ impl Store {
         actions.push(action);
         changes.extend(Self::trim_actions(id, &mut actions));
 
-        self.backend.commit(&changes)?;
+        if let Some(expected_turn) = input.turn {
+            let live_epoch = live.row.epoch;
+            self.backend.commit_guarded(&changes, &|| {
+                self.guard_typed_turn(id, live_epoch, expected_turn)
+            })?;
+        } else {
+            self.backend.commit(&changes)?;
+        }
 
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -2023,8 +2449,16 @@ impl Store {
         for live in visible {
             // The queue holds at least `a2uiMaxSurfaces` batches and the
             // receiver is held here: the opening always fits.
-            tx.try_send(full_batch(live, LoroCodec::state(&live.doc), self.catalogs))
-                .map_err(|_| A2uiError::internal("a state_watch opening did not fit its queue"))?;
+            let turn = (caller == Caller::Person)
+                .then(|| self.batch_turn(&live.row.surface_id, live.row.epoch))
+                .flatten();
+            tx.try_send(full_batch(
+                live,
+                LoroCodec::state(&live.doc),
+                self.catalogs,
+                turn,
+            ))
+            .map_err(|_| A2uiError::internal("a state_watch opening did not fit its queue"))?;
         }
         let lagged = Arc::new(AtomicBool::new(false));
         let mut subscribers = self.subscribers.lock().map_err(|_| poisoned())?;
@@ -2161,6 +2595,7 @@ impl Store {
         inner.note_changed(kept, now);
 
         let revision = row.revision;
+        let batch_turn = self.batch_turn(surface_id, row.epoch);
         if let Some(live) = inner.surfaces.get_mut(surface_id) {
             live.row = row;
             live.doc = doc;
@@ -2179,6 +2614,7 @@ impl Store {
                 newer_catalog: None,
                 slot: None,
                 restored: None,
+                turn: batch_turn,
             },
             false,
         );
@@ -2365,6 +2801,20 @@ impl Store {
                 surface_id: victim.clone(),
             })
             .collect();
+        // Re-filter live `typed` and historical `kept_typed` rows BEFORE
+        // snapshotting `local` into `kept` when an arrival reclassifies fields
+        // as secret (H7, H8).
+        let mut strip_secrets_on_disk = false;
+        if local.is_some() {
+            let new_secrets = validate::secret_draft_paths(&parsed.components);
+            if !new_secrets.is_empty() {
+                changes.push(Change::StripTypedSecrets {
+                    surface_id: id.to_owned(),
+                    secret_paths: new_secrets.into_iter().collect(),
+                });
+                strip_secrets_on_disk = true;
+            }
+        }
         // The document that goes is kept always, one that stays and is drawn
         // otherwise at most once an hour. The dismissed panel that gives way
         // has nothing to keep.
@@ -2386,9 +2836,15 @@ impl Store {
                 snapshot: None,
                 covered: live.deltas_held,
             });
+            changes.push(Change::ClearSurfaceTyped {
+                surface_id: id.to_owned(),
+            });
         }
         changes.extend(told);
         self.backend.commit_arrival(&changes)?;
+        if !same_doc {
+            self.prune_typed_turns(id, Some(epoch));
+        }
 
         inner.note_changed(kept, now);
         if let Some(victim) = evict {
@@ -2417,6 +2873,7 @@ impl Store {
                 told: AtomicU64::new(0),
             },
         };
+        let batch_turn = self.batch_turn(id, live.row.epoch);
         let batch = if was_live && same_doc && drawn_both {
             A2uiBatchVm {
                 surface_id: id.to_owned(),
@@ -2429,12 +2886,17 @@ impl Store {
                 newer_catalog: None,
                 slot: live.slot(),
                 restored: live.restored(),
+                turn: batch_turn,
             }
         } else {
-            full_batch(&live, state, self.catalogs)
+            full_batch(&live, state, self.catalogs, batch_turn)
         };
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);
+        drop(inner);
+        if strip_secrets_on_disk {
+            let _ = self.wipe_after_erasure(now);
+        }
         Ok(Receipt::Applied)
     }
 
@@ -2480,6 +2942,7 @@ impl Store {
                 surface_id: id.to_owned(),
             });
             self.backend.commit_arrival(&changes)?;
+            self.prune_typed_turns(id, None);
             inner.surfaces.remove(id);
             inner.removed(&tombstone, true);
             if was_live {
@@ -2493,8 +2956,12 @@ impl Store {
             snapshot: None,
             covered: live.deltas_held,
         });
+        changes.push(Change::ClearSurfaceTyped {
+            surface_id: id.to_owned(),
+        });
         let doc = self.codec.empty(self.peer)?;
         self.backend.commit_arrival(&changes)?;
+        self.prune_typed_turns(id, None);
         if let Some(live) = inner.surfaces.get_mut(id) {
             live.row = row;
             live.definition = None;
