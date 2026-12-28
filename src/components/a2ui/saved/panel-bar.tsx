@@ -72,6 +72,7 @@ export default function PanelBar({
   const states = usePanelStates(surfaceId, name, entry?.definitionRev ?? 0);
   const gate = useGate();
   const width = useWidth(stage);
+  const bar = useRef<HTMLFieldSetElement>(null);
   const save = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLButtonElement>(null);
 
@@ -104,6 +105,7 @@ export default function PanelBar({
       surfaceId,
       save: () => open({ kind: "save" }),
       focus: () => list.current?.focus(),
+      stand: () => bar.current?.focus({ preventScroll: true }),
     }),
     [surfaceId, open],
   );
@@ -139,7 +141,12 @@ export default function PanelBar({
   return (
     <>
       <fieldset
-        className={cn(BAR_CLASS, "min-w-0")}
+        ref={bar}
+        tabIndex={-1}
+        className={cn(
+          BAR_CLASS,
+          "min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+        )}
         aria-label="This panel’s state"
         onFocus={used}
         onPointerDown={used}
