@@ -346,12 +346,27 @@ fn collect_content_ids(params: &Value) -> Vec<String> {
     ids
 }
 
+/// Which commands' parameters a validator of the server throws on.
+type Breaks = Box<dyn Fn(&Value) -> bool + Send + Sync>;
+
+/// The requests a throwing validator refused, and which it refuses.
+#[derive(Default)]
+struct Broken {
+    breaks: Option<Breaks>,
+    /// By client and request: the code the request is bound to for good.
+    bound: BTreeMap<(String, String), String>,
+}
+
+/// The code of a validator that threw instead of judging.
+const VALIDATOR_ERROR: &str = "sync.validator_error";
+
 /// The files half of a keeper-hq: one domain's manifest judged by the
 /// contract's reference rules.
 pub struct FilesServer {
     state: Mutex<ServerState>,
     graph: Mutex<GraphRows>,
     facts: Mutex<FactsHalf>,
+    broken: Mutex<Broken>,
     next_id: AtomicU64,
 }
 
@@ -375,7 +390,57 @@ impl FilesServer {
             }),
             graph: Mutex::new(GraphRows::default()),
             facts: Mutex::new(FactsHalf::default()),
+            broken: Mutex::default(),
             next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// From now on a validator of the server throws on each command whose
+    /// parameters `breaks` names, as a fault of the server's own does: no
+    /// change, no decision and no receipt, and the request is bound to that
+    /// answer for good, also once [`FilesServer::mend_validator`] was called.
+    pub fn break_validator(&self, breaks: impl Fn(&Value) -> bool + Send + Sync + 'static) {
+        self.broken().breaks = Some(Box::new(breaks));
+    }
+
+    /// The validator throws no more. What it threw on keeps its answer.
+    pub fn mend_validator(&self) {
+        self.broken().breaks = None;
+    }
+
+    fn broken(&self) -> MutexGuard<'_, Broken> {
+        self.broken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The answer of a validator that throws on `request` of `client`: the
+    /// first time the command's own rejected result, and ever after that the
+    /// refusal of a request that is bound to it.
+    fn undecided(&self, client: &str, request: &str, params: &Value) -> Option<ReplicaError> {
+        let key = (client.to_owned(), request.to_owned());
+        let mut broken = self.broken();
+        if let Some(code) = broken.bound.get(&key) {
+            return Some(ReplicaError::Remote {
+                code: "operation.forbidden".to_owned(),
+                message: code.clone(),
+                retryable: false,
+            });
+        }
+        if !broken.breaks.as_ref().is_some_and(|breaks| breaks(params)) {
+            return None;
+        }
+        // A request that was decided before keeps its receipt.
+        if self
+            .lock()
+            .receipts
+            .values()
+            .any(|receipt| receipt.request_id == request && receipt.author_client == client)
+        {
+            return None;
+        }
+        broken.bound.insert(key, VALIDATOR_ERROR.to_owned());
+        Some(ReplicaError::Rejected {
+            code: VALIDATOR_ERROR.to_owned(),
+            message: "a validator failed".to_owned(),
         })
     }
 
@@ -1365,9 +1430,15 @@ fn replicate_graph(
 /// What hears each query before it is answered, and may fail it.
 type Listener = Box<dyn Fn(&str, &[Value]) -> Result<(), ReplicaError> + Send + Sync>;
 
+/// What answers a command in the server's stead, before it gets there.
+type Doorkeeper = Box<dyn Fn(&str, &Value) -> Option<ReplicaError> + Send + Sync>;
+
 /// A device's local replica of a [`FilesServer`]'s files tables.
 pub struct FilesReplica {
     listener: Mutex<Option<Listener>>,
+    door: Mutex<Option<Doorkeeper>>,
+    /// The entries' rows stay as they are while everything else is pulled.
+    entries_late: AtomicBool,
     server: Arc<FilesServer>,
     caller: Caller,
     client: String,
@@ -1431,6 +1502,8 @@ impl FilesReplica {
         });
         Arc::new(Self {
             listener: Mutex::new(None),
+            door: Mutex::new(None),
+            entries_late: AtomicBool::new(false),
             server,
             caller,
             client: client.to_owned(),
@@ -1465,6 +1538,31 @@ impl FilesReplica {
     /// meanwhile the server answers that its outcome is not resolved.
     pub fn slow_next(&self, work: Duration) {
         *self.slow.lock().unwrap_or_else(PoisonError::into_inner) = Some(work);
+    }
+
+    /// Whether the server is still at work on a request it has not answered
+    /// ([`FilesReplica::slow_next`]).
+    #[must_use]
+    pub fn is_at_work(&self) -> bool {
+        let at_work = self.at_work.lock().unwrap_or_else(PoisonError::into_inner);
+        !at_work.is_empty()
+    }
+
+    /// While `late`, a round brings everything but the drives' entries, as
+    /// one does whose drive follows in the next: a receipt may be here before
+    /// the row it speaks of.
+    pub fn entries_come_late(&self, late: bool) {
+        self.entries_late.store(late, Ordering::SeqCst);
+    }
+
+    /// From now on `door` hears each command with its parameters before the
+    /// server does; an answer of its is the command's, and the server never
+    /// hears of it.
+    pub fn at_the_door(
+        &self,
+        door: impl Fn(&str, &Value) -> Option<ReplicaError> + Send + Sync + 'static,
+    ) {
+        *self.door.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(door));
     }
 
     /// From now on `listener` hears each query with its parameters before it
@@ -1716,9 +1814,14 @@ impl FilesReplica {
             .snapshot(&drives, &domains, &clients, &proposers, &reviewers);
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         db.execute_batch(
-            "DELETE FROM files_entries; DELETE FROM files_head; DELETE FROM files_receipts; DELETE FROM files_proposals; DELETE FROM files_proposal_reviewers;",
+            "DELETE FROM files_head; DELETE FROM files_receipts; DELETE FROM files_proposals; DELETE FROM files_proposal_reviewers;",
         )
         .expect("clear files tables");
+        let entries_late = self.entries_late.load(Ordering::SeqCst);
+        if !entries_late {
+            db.execute_batch("DELETE FROM files_entries;")
+                .expect("clear files_entries");
+        }
         replicate_graph(
             &db,
             &self.server.lock().manifest.domain,
@@ -1739,7 +1842,12 @@ impl FilesReplica {
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 )
                 .expect("prepare insert files_entries");
-            for (entry, author_actor, author_client) in &snapshot.entries {
+            let entries = if entries_late {
+                &[][..]
+            } else {
+                &snapshot.entries[..]
+            };
+            for (entry, author_actor, author_client) in entries {
                 let kind =
                     value_to_text(serde_json::to_value(entry.kind).expect("serialize entry kind"));
                 let mode =
@@ -2161,6 +2269,11 @@ impl Replica for FilesReplica {
         if !self.online.load(Ordering::SeqCst) {
             return Err(offline_error());
         }
+        let door = self.door.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(answer) = door.as_ref().and_then(|door| door(operation_id, &params)) {
+            return Err(answer);
+        }
+        drop(door);
         let mut at_work = self.at_work.lock().unwrap_or_else(PoisonError::into_inner);
         if at_work.contains(request_id) {
             return Err(ReplicaError::Remote {
@@ -2181,13 +2294,18 @@ impl Replica for FilesReplica {
             let (operation, request) = (operation_id.to_owned(), request_id.to_owned());
             std::thread::spawn(move || {
                 std::thread::sleep(work);
-                let _ = server.command(&caller, &client, &operation, params);
+                if server.undecided(&client, &request, &params).is_none() {
+                    let _ = server.command(&caller, &client, &operation, params);
+                }
                 let mut at_work = ended.lock().unwrap_or_else(PoisonError::into_inner);
                 at_work.remove(&request);
             });
             return Err(offline_error());
         }
         drop(at_work);
+        if let Some(answer) = self.server.undecided(&self.client, request_id, &params) {
+            return Err(answer);
+        }
         match self
             .server
             .command(&self.caller, &self.client, operation_id, params)
