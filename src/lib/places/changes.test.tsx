@@ -1024,9 +1024,7 @@ describe("second review mends on the stone", () => {
             {
               field: "body",
               old: JSON.stringify([{ inline_text: "Existing rule." }]),
-              new: JSON.stringify({
-                external_ref: { kind: "internal", resource_node_id: "f1" },
-              }),
+              new: JSON.stringify({ reference: { resource_node_id: "f1" } }),
               generated: false,
             },
           ],
@@ -1063,11 +1061,8 @@ describe("second review mends on the stone", () => {
     expect(
       document.querySelector("[data-changes-stone-body] [role=status]")?.textContent,
     ).toContain(NOT_CONFIRMED);
-    // Once Rust pushes p1 as rejected, the expired-rejection pending banner clears immediately.
-    say(
-      change("p1", { status: "rejected", approvable: false }),
-      change("p2", { operations: [archive("Tides")] }),
-    );
+    // Once Rust drops p1 (or pushes it as rejected), the expired-rejection pending banner clears immediately.
+    say(change("p2", { operations: [archive("Tides")] }));
     await waitFor(() =>
       expect(document.querySelector("[data-changes-stone-body] [role=status]")?.textContent).toBe(
         "",

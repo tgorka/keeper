@@ -508,15 +508,16 @@ describe("a card longer than what shows of it", () => {
   });
 
   it("resets whole when content above buttons expands (same width, after resize, or with a scrollbar)", async () => {
-    place = { ...place, height: 240 };
+    place = { ...place, width: 600, height: 280 };
     render(<Card says="a" />);
     await pass(1_000);
     expect(still.whole).toBe(true);
-    // 1) Pure resize / side-menu toggle keeps whole true, then expanding at the new width resets whole.
-    place = { ...place, width: 600, height: 220 };
+    // 1) Pure narrowing reflow keeps whole true and tracks the new width/end, so a moderate expansion there resets whole
+    //    even though its area stays below 1.5x of the original wide card.
+    place = { ...place, width: 300, height: 340 };
     await pass(LOOK_AGAIN);
     expect(still.whole).toBe(true);
-    place = { ...place, width: 600, height: 900 };
+    place = { ...place, width: 300, height: 500 };
     await pass(LOOK_AGAIN);
     expect(still.whole).toBe(false);
     // 2) Expanding at the same tick as a vertical scrollbar narrows width by 15px also resets whole.
