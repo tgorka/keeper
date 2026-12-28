@@ -605,6 +605,100 @@ describe("a press that failed", () => {
   });
 });
 
+describe("a press that fails once the person is elsewhere", () => {
+  const SAID = `${UNSENT_SENTENCE} You can press it again.`;
+  /** `Send it` is pressed, and Rust does not answer yet. */
+  async function pressed(typed = "") {
+    startA2uiSurfaces();
+    store.setHoldActions(true);
+    await draws("birds");
+    await draws("tides");
+    const map = onTheMap();
+    await map.stand({ environmentId: null, threadId: "birds" });
+    const note = await noteField();
+    if (typed !== "") fireEvent.change(note, { target: { value: typed } });
+    await act(async () => fireEvent.click(row(/^Send it/)));
+    return map;
+  }
+  const fails = async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await act(async () => store.failActions("offline"));
+    vi.mocked(console.error).mockRestore();
+  };
+  type Map = Awaited<ReturnType<typeof pressed>>;
+  const birds = { environmentId: null, threadId: "birds" };
+
+  it.each<[string, (map: Map) => Promise<unknown>, (map: Map) => Promise<unknown>]>([
+    ["after Back", (map) => map.leave(), (map) => map.stand(birds)],
+    ["from the list", () => press(/All surfaces/), () => press(/^birds/)],
+    ["in another view", () => view("chats"), () => view(RIVER_VIEW)],
+  ])("is said when they come back %s, until the next press", async (_, goes, returns) => {
+    const map = await pressed();
+    await goes(map);
+    await fails();
+    expect(screen.queryByText(SAID)).toBeNull();
+    await returns(map);
+    expect(await screen.findByRole("alert")).toHaveTextContent(SAID);
+    // Seen once and left, it is still so.
+    await goes(map);
+    await returns(map);
+    expect(await screen.findByRole("alert")).toHaveTextContent(SAID);
+    store.setHoldActions(false);
+    await act(async () => fireEvent.click(row(/^Send it/)));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await goes(map);
+    await returns(map);
+    await noteField();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("is said of typed text that Rust did not take in ten seconds", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { call } = store.transport;
+      vi.spyOn(store.transport, "call").mockImplementation(((operation: never, input: never) =>
+        operation === "a2ui.typed_get" && store.actions.length === 0 && asksAgain
+          ? new Promise(() => {})
+          : call(operation, input)) as never);
+      let asksAgain = false;
+      startA2uiSurfaces();
+      await draws("birds");
+      const map = onTheMap();
+      await map.stand();
+      fireEvent.change(await noteField(), { target: { value: "a private word" } });
+      asksAgain = true;
+      await act(async () => fireEvent.click(row(/^Send it/)));
+      await map.leave();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      await act(async () => void (await vi.advanceTimersByTimeAsync(9_000)));
+      await map.stand();
+      await noteField();
+      expect(screen.queryByRole("alert")).toBeNull();
+      await map.leave();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(1_500)));
+      await map.stand();
+      expect(await screen.findByRole("alert")).toHaveTextContent(SAID);
+      expect((await noteField()).value).toBe("a private word");
+      expect(store.actions).toEqual([]);
+      vi.mocked(console.error).mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says nothing at a new panel under the same id", async () => {
+    const map = await pressed();
+    await map.leave();
+    await takes("birds");
+    await draws("birds");
+    await fails();
+    await map.stand(birds);
+    await noteField();
+    await screen.findByRole("button", { name: "Save state" });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
 describe("a press that was not sent", () => {
   it("is said as well while keeper does not know whose the typed text is", async () => {
     startA2uiSurfaces();

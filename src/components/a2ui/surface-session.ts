@@ -31,6 +31,7 @@ import { keeperA2uiCatalog } from "@/components/a2ui/catalog";
 import { heldFocus, watchComposing } from "@/components/a2ui/field-focus";
 import { keeperGraphCatalog } from "@/components/a2ui/graph-catalog";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import { pressRefused, unsentOf } from "@/lib/stores/a2ui/unsent";
 import {
   type A2uiListenMeta,
   type A2uiMirror,
@@ -92,6 +93,8 @@ export function useSurfaceSession(
   const [held, setHeld] = useState<HeldSession>(() => ({ mirror, surfaceId, session: EMPTY }));
 
   useEffect(() => {
+    // From before the first press on: it may fail once nothing of this panel is on the screen.
+    unsentOf(mirror);
     let disposed = false;
     let collecting: string[] | null = null;
     let refused: SurfaceRefusal | null = null;
@@ -115,23 +118,15 @@ export function useSurfaceSession(
         typeof action.name === "string" &&
         typeof action.sourceComponentId === "string"
       ) {
-        const { errors, surfaces } = mirror.store.getState();
         const sent = mirror.emitAction(surfaceId, {
           event: action.name,
           sourceComponentId: action.sourceComponentId,
           context: action.context,
         });
-        const { pendingActionId = "", unheard = true } = surfaces[surfaceId] ?? {};
-        const could = pendingActionId === null && !unheard;
-        if (!sent && could && mirror.store.getState().errors === errors) {
-          // The mirror lets it go without a word while it is not known whose the typed text in it is. The
-          // person pressed all the same, and the bar says that it may not have arrived.
-          mirror.recordError(
-            surfaceId,
-            "ACTION_FAILED",
-            "a2ui.action_emit was not sent: whose the typed text is was not known",
-          );
-        }
+        // Another press is on its way, or nobody hears one: then no button could be pressed. Else the mirror let it
+        // go, as while it is not known whose the typed text in it is, and the person hears of it.
+        const { pendingActionId, unheard } = mirror.store.getState().surfaces[surfaceId] ?? {};
+        if (!sent && pendingActionId === null && unheard === false) pressRefused(mirror, surfaceId);
         return;
       }
       const error = message.error;

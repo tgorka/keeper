@@ -14,8 +14,9 @@ import { BAR_CLASS, type PanelBarProps } from "@/components/a2ui/surface-host";
 import { Button } from "@/components/ui/button";
 import { shownName } from "@/lib/stores/a2ui/saved-names";
 import { savedIn } from "@/lib/stores/a2ui/saved-states";
+import { unsentOf } from "@/lib/stores/a2ui/unsent";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
-import { type A2uiMirrorError, useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { type PanelSubject, tellSubject } from "@/lib/stores/a2ui-stone";
 import { cn } from "@/lib/utils";
 import { useGate } from "./gate";
@@ -65,25 +66,6 @@ function useWidth(element: HTMLElement | null): number {
     return () => observer.disconnect();
   }, [element]);
   return width;
-}
-
-/**
- * Whether the last press on the panel failed, until the next one is on its way. keeper sends nothing again by
- * itself, and what failed before this bar stood here was said there.
- */
-function useUnsent(surfaceId: string, pending: boolean): boolean {
-  const last = useStore(a2uiApp().store, ({ errors }) => {
-    let found: A2uiMirrorError | null = null;
-    for (const error of errors) {
-      if (error.surfaceId === surfaceId && error.code === "ACTION_FAILED") found = error;
-    }
-    return found;
-  });
-  const [over, setOver] = useState(last);
-  useEffect(() => {
-    if (pending) setOver(last);
-  }, [pending, last]);
-  return last !== null && last !== over;
 }
 
 /** What a conversation can be asked about the panel: its folder, on the person's own drive before any other. */
@@ -154,7 +136,7 @@ export default function PanelBar({
   useEffect(() => {
     if (drives !== null) tellSubject(surfaceId, subjectOf(drives));
   }, [surfaceId, drives]);
-  const unsent = useUnsent(surfaceId, entry?.pendingActionId != null);
+  const unsent = useStore(unsentOf(a2uiApp()), (all) => all[surfaceId] === true);
   const used = () => barUsed(me);
 
   /** Closes the pane and gives the focus back to what opened it. */
