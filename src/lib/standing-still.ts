@@ -85,6 +85,8 @@ export function useStandsStill(
   const seen = useRef(NOWHERE);
   const read = useRef(UNREAD);
   const cuts = useRef<readonly Element[]>([]);
+  // Until then what `bringIntoSight` has just jumped to does not count as read, so the person sees it and "Read the rest first."
+  const holdReadUntil = useRef(0);
 
   const look = useCallback((): Seen => {
     const now = Date.now();
@@ -105,7 +107,7 @@ export function useStandsStill(
       // Drawn anew at another width the same words stand elsewhere. What was all read stays read.
       const size = `${Math.round(width)} ${Math.round(end)}`;
       const span = spanInSight(card.current, cuts.current);
-      if (read.current.unseen !== null && span !== null) {
+      if (read.current.unseen !== null && span !== null && now >= holdReadUntil.current) {
         const spans = joined(read.current.size === size ? read.current.spans : [], span);
         read.current = { size, spans, unseen: firstUnseen(spans, end) };
       }
@@ -122,6 +124,7 @@ export function useStandsStill(
   useLayoutEffect(() => {
     seen.current = NOWHERE;
     read.current = UNREAD;
+    holdReadUntil.current = 0;
     setReady(false);
     setWhole(false);
   }, [says]);
@@ -136,7 +139,9 @@ export function useStandsStill(
       cancelAnimationFrame(frame);
       clearTimeout(timer);
       const { readyMs } = look();
-      if (readyMs !== null && Date.now() - readyMs < RIPE_MS) frame = requestAnimationFrame(watch);
+      const now = Date.now();
+      if ((readyMs !== null && now - readyMs < RIPE_MS) || now < holdReadUntil.current)
+        frame = requestAnimationFrame(watch);
       else timer = setTimeout(watch, LOOK_MS);
     };
     const resize = () => {
@@ -178,6 +183,7 @@ export function useStandsStill(
       const { unseen } = read.current;
       if (all && unseen !== null) {
         bringIntoSight(card.current, unseen, cuts.current);
+        holdReadUntil.current = Date.now() + RIPE_MS;
         return "rest";
       }
       if (isAfter(readyMs)) return "counts";

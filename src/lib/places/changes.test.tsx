@@ -756,7 +756,9 @@ describe("a card longer than what shows of it", () => {
     expect(button("Approve")).toHaveAttribute("aria-disabled", "true");
     expect(card.queryByText(READ_FIRST)).toBeNull();
     fireEvent.click(button("Approve"));
-    expect(card.getByRole("alert")).toHaveTextContent(READ_FIRST);
+    const alert = card.getByRole("alert");
+    expect(alert).toHaveTextContent(READ_FIRST);
+    expect(alert).toHaveClass("bg-popover");
     expect(sent()).toEqual([]);
     // It is read from its top, and then it can be approved and nothing is said any more.
     rects.mockRestore();

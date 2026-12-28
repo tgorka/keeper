@@ -99,7 +99,7 @@ export function DecideChange({ proposal, card, onAnswer }: DecideChangeProps) {
           key={early}
           role="alert"
           data-over-card=""
-          className="sticky bottom-0 rounded-md border border-border bg-card px-3 py-1.5 text-foreground text-sm"
+          className="sticky bottom-0 rounded-md border border-border bg-popover px-3 py-1.5 text-popover-foreground text-sm"
         >
           {READ_FIRST}
         </p>

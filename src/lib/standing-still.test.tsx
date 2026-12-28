@@ -328,6 +328,23 @@ describe("a card longer than what shows of it", () => {
     expect(scroller().scrollTop).toBe(300 - 32);
   });
 
+  it("keeps what Approve jumped to unread for its moment, so the person sees it and the alert", async () => {
+    // Only a narrow middle strip (300..360) is skipped by a jump to the end.
+    place = { ...place, height: 660 };
+    render(<Card says="a" />);
+    await pass(1_000);
+    await scroll(360);
+    await pass(1_000);
+    expect([still.ready, still.whole]).toEqual([true, false]);
+    expect(approves()).toBe("rest");
+    // The browser fires scroll right away on the jump; the middle must not count as read in 0 ms.
+    act(() => void window.dispatchEvent(new Event("scroll")));
+    await pass(RIPE_MS - 50);
+    expect(still.whole).toBe(false);
+    await pass(100);
+    expect(still.whole).toBe(true);
+  });
+
   it("is read and approved by a key alone, part by part", async () => {
     render(<Card says="a" />);
     const tops: number[] = [];
