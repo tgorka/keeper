@@ -35,9 +35,15 @@ const isField = (target: EventTarget | null | undefined): target is HTMLElement 
 interface Kept {
   key: string;
   code: string;
-  /** What the letter does on the map; `null` for one that was typed for a field. */
+  /** What the letter does on the map; `null` for one that was typed for a field, or that is no letter of the map's. */
   does: (() => void) | null;
+  /** Its own event, where that was let go on to the page: whoever took it there has it. */
+  event?: KeyboardEvent;
 }
+
+/** Somebody else on the page did something with it. */
+const isTaken = ({ does, event }: Kept): boolean =>
+  does === null && event?.defaultPrevented === true;
 
 interface Waiting {
   keys: Kept[];
@@ -45,9 +51,6 @@ interface Waiting {
   promised: boolean;
   /** The press that the first letter overtook has come. */
   pressed: boolean;
-  /** When the hand made the first letter, and the last event that was kept. */
-  madeAt: number;
-  last: Event | null;
   /** It has the focus: it is written in as soon as the press has set its cursor. */
   field: HTMLElement | null;
   timer: ReturnType<typeof setTimeout> | undefined;
@@ -67,8 +70,6 @@ function begin(): Waiting {
       keys: [],
       promised: false,
       pressed: false,
-      madeAt: 0,
-      last: null,
       field: null,
       timer: undefined,
     };
@@ -92,8 +93,7 @@ function until(ms: number, then: () => void): void {
 }
 
 /** Each letter does what it does on the map, and sees what the one before it did. */
-function giveBack(): void {
-  const keys = end();
+function giveBack(keys: readonly Kept[] = end()): void {
   // What came meanwhile and asks something has the keys now.
   if (underDialog()) return;
   for (const { does } of keys) if (does !== null) flushSync(does);
@@ -127,7 +127,7 @@ function fill(): void {
     if (text !== "") write(field, text);
     text = "";
   };
-  for (const { key, code } of end()) {
+  for (const { key, code } of end().filter((one) => !isTaken(one))) {
     if (key === "Backspace") text = [...text].slice(0, -1).join("");
     else if (isCharacter(key)) text += key;
     else {
@@ -149,6 +149,21 @@ const writes = (event: KeyboardEvent): boolean =>
   !event.metaKey &&
   (!event.altKey || event.getModifierState("AltGraph") || event.key > "\x7f");
 
+/** One more letter that may have overtaken the press, or was made after it for what that opens. */
+const joins = (event: KeyboardEvent): boolean =>
+  waiting !== null &&
+  !waiting.promised &&
+  !event.repeat &&
+  writes(event) &&
+  (waiting.pressed || isLate(event));
+
+function keep(event: KeyboardEvent, does: Kept["does"]): void {
+  const { key, code } = event;
+  const { keys, pressed } = begin();
+  keys.push({ key, code, does, event });
+  if (!pressed) until(OVERTAKEN_MS, giveBack);
+}
+
 /** Heard only while something waits. */
 function onKey(event: KeyboardEvent): void {
   if (waiting === null) return;
@@ -158,9 +173,11 @@ function onKey(event: KeyboardEvent): void {
     return;
   }
   if (!waiting.promised) {
-    // One that was made after a press is for what that opens; any other key comes after the letter that waits.
-    const joins = waiting.pressed && !event.repeat && writes(event);
-    if (!joins && event !== waiting.last) giveBack();
+    // The map took it first ({@link onceSure}), or it is kept here, and goes on to whoever wants it; any other comes after what waits.
+    if (waiting.keys.some((one) => one.event === event)) return;
+    const own = isField(event.composedPath()[0] as EventTarget | undefined) || underDialog();
+    if (!own && joins(event)) keep(event, null);
+    else giveBack();
     return;
   }
   if (event.defaultPrevented || underDialog()) return;
@@ -196,11 +213,17 @@ function onPress(event: Event): void {
   if (waiting.field !== null) fill();
   // Somebody went on to something else.
   else if (waiting.promised) end();
-  // Made before the letter that waits, it is what the letter was for; made after it, the letter comes first.
-  else if (event.timeStamp > waiting.madeAt) giveBack();
   else {
-    waiting.pressed = true;
-    until(OPENS_MS, giveBack);
+    // A letter that was made before it comes first; one that was made after it, and overtook it, is for what it opens.
+    const { keys } = waiting;
+    const behind = keys.findIndex((one) => (one.event?.timeStamp ?? 0) > event.timeStamp);
+    const before = keys.splice(0, behind < 0 ? keys.length : behind);
+    if (behind < 0) end();
+    else {
+      waiting.pressed = true;
+      until(OPENS_MS, giveBack);
+    }
+    giveBack(before);
   }
 }
 
@@ -218,21 +241,23 @@ function onFocus({ target }: Event): void {
  * field's if one opens by it. What waits already comes first. `does` reads the map as it is when it runs, for that may be later.
  */
 export function onceSure(event: KeyboardEvent, does: () => void): void {
-  const { key, code, timeStamp } = event;
-  // One that repeats is no word.
-  const letter = writes(event) && !event.repeat;
-  if (waiting !== null && !waiting.promised && !(waiting.pressed && letter)) giveBack();
-  if (waiting?.promised || (waiting === null && !(letter && isLate(event)))) {
-    does();
+  const kept = waiting?.keys.find((one) => one.event === event);
+  if (kept !== undefined) {
+    kept.does = does;
     return;
   }
-  const first = waiting === null;
-  const mine = begin();
-  mine.keys.push({ key, code, does });
-  mine.last = event;
-  if (!first) return;
-  mine.madeAt = timeStamp;
-  until(OVERTAKEN_MS, giveBack);
+  // One that repeats is no word.
+  const letter = writes(event) && !event.repeat;
+  if (letter && (waiting === null ? isLate(event) : joins(event))) {
+    keep(event, does);
+    return;
+  }
+  if (waiting?.promised && letter) {
+    waiting.keys.push({ key: event.key, code: event.code, does: null });
+    return;
+  }
+  if (waiting !== null && !waiting.promised) giveBack();
+  does();
 }
 
 /**
@@ -243,7 +268,9 @@ export function onceSure(event: KeyboardEvent, does: () => void): void {
 export function awaitField(): () => void {
   const mine = begin();
   mine.promised = true;
-  for (const one of mine.keys) one.does = null;
+  mine.keys = mine.keys
+    .filter((one) => !isTaken(one))
+    .map(({ key, code }) => ({ key, code, does: null }));
   until(FIELD_MS, end);
   return () => {
     if (waiting === mine) end();

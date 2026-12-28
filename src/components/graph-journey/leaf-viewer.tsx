@@ -80,7 +80,7 @@ import {
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
-import { followPresses, heldSince } from "@/lib/presses";
+import { followPresses, heldSince, meantForAnother } from "@/lib/presses";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -1586,9 +1586,14 @@ export function LeafViewer({
         return;
       }
     } else {
-      // A pointer that went down elsewhere presses no button here, and a click without any press is a screen reader's.
+      // The second click of two was for what led here, and may fall on `Discard`. A click without any press is a screen reader's.
       const byPointer = (made as globalThis.MouseEvent).detail > 0;
-      if (byPointer || answered.current || !heldSince(askedAtMs.current)) return;
+      if (
+        byPointer
+          ? !meantForAnother(askedAtMs.current)
+          : answered.current || !heldSince(askedAtMs.current)
+      )
+        return;
     }
     event.preventDefault();
     event.stopPropagation();

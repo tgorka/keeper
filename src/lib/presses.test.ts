@@ -29,6 +29,15 @@ it("knows a key that is held on while the focus goes from one thing to another",
   expect(heldSince(before)).toBe(false);
 });
 
+it("knows that Space was let go also where a Mac's Option made another space of it", () => {
+  fireEvent.keyDown(document.body, { key: " ", code: "Space" });
+  expect(heldSince(Date.now())).toBe(true);
+  fireEvent.keyDown(document.body, { key: "Alt", code: "AltLeft", altKey: true });
+  fireEvent.keyUp(document.body, { key: "\u00a0", code: "Space", altKey: true });
+  vi.advanceTimersByTime(5_000);
+  expect(heldSince(Date.now())).toBe(false);
+});
+
 it("forgets what was held once the window itself is left", () => {
   fireEvent.keyDown(document.body, { key: "Enter" });
   expect(heldSince(Date.now())).toBe(true);

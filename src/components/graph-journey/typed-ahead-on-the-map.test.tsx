@@ -29,6 +29,8 @@ const late = (event: Event, ago: number, on: Element = document.activeElement ??
 const key = (which: string) =>
   new KeyboardEvent("keydown", { key: which, bubbles: true, cancelable: true });
 
+const nowhere = () => act(() => (document.activeElement as HTMLElement | null)?.blur());
+
 describe("a letter that overtook the press on the search", () => {
   it("is the first in the field, and pins nothing", async () => {
     const asked: unknown[] = [];
@@ -61,7 +63,6 @@ describe("a letter that overtook the press on the search", () => {
     await waitFor(() => expect(port.changes).toHaveLength(1));
   });
 
-  const nowhere = () => act(() => (document.activeElement as HTMLElement | null)?.blur());
   const light = () => document.querySelector<HTMLElement>(".journey-view")?.dataset.light;
 
   it.each([
@@ -74,12 +75,18 @@ describe("a letter that overtook the press on the search", () => {
     act(() => on()?.focus());
     late(key("l"), 900);
     expect(light()).toBe(before);
-    // The second sees what the first did.
-    late(key("l"), 900);
-    lights.add(light());
+    // The second waits with it, and then sees what the first did.
+    late(key("l"), 850);
+    expect(light()).toBe(before);
+    const seen = new MutationObserver(() => lights.add(light()));
+    seen.observe(document.querySelector(".journey-view") as Element, {
+      attributeFilter: ["data-light"],
+      attributeOldValue: true,
+    });
     await settle(200);
-    lights.add(light());
-    expect(lights.size).toBe(3);
+    seen.disconnect();
+    expect(light()).not.toBe(before);
+    expect([...lights]).toHaveLength(2);
   });
 
   it("has its turn before Escape, which drops it as little as any other key", async () => {
@@ -130,7 +137,10 @@ it("tells of a part that came late in the drawing it comes with, and not after i
 });
 
 describe("what is typed right after a press", () => {
-  it("is in the filter of a stone that is read first", async () => {
+  it.each([
+    ["on the stone", () => {}],
+    ["nowhere", () => nowhere()],
+  ])("is in the filter of a stone that is read first, with the focus %s", async (_, put) => {
     const drives = gate(() => true);
     const { port } = await inTheShell({ gate: drives });
     const stone = await waitFor(() => {
@@ -142,6 +152,7 @@ describe("what is typed right after a press", () => {
     const menu = await screen.findByRole("menu");
     drives.shut();
     fireEvent.click(within(menu).getByText(/^Filter inside /));
+    put();
     const at = crumbs();
     for (const one of ["p", "l", "a"]) press(one);
     await settle();
@@ -220,8 +231,12 @@ describe("what is typed right after a press", () => {
     await inNotes();
     fireEvent.click(button());
     for (const one of ["r", "e", "c", "Enter"]) press(one);
+    const said = vi.spyOn(console, "error");
     await act(async () => come(PlacesList));
     await waitFor(() => expect(standsOn()).toBe("recordings"));
     expect(list()).toBeNull();
+    // Closed first and whole, and not from within its own drawing.
+    expect(said).not.toHaveBeenCalled();
+    said.mockRestore();
   });
 });

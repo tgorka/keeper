@@ -36,8 +36,10 @@ function follow(): () => void {
   const forgetAll = () => presses.clear();
   const pointerOf = (event: Event) => `pointer ${(event as PointerEvent).pointerId}`;
   const keyOf = (event: Event): string | null => {
-    const { key } = event as KeyboardEvent;
-    return key === "Enter" || key === " " ? `key ${key}` : null;
+    const { key, code } = event as KeyboardEvent;
+    // Let go while Option is down on a Mac it writes another space than the one it was pressed with.
+    if (code === "Space" || key === " ") return "key Space";
+    return key === "Enter" ? "key Enter" : null;
   };
   const heard: [EventTarget, string, (event: Event) => void][] = [
     [document, "pointerdown", (event) => down(pointerOf(event))],

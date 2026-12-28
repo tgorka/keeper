@@ -177,13 +177,57 @@ describe("a letter of the map's that comes late", () => {
     expect(did).toEqual(key === "x" ? ["p"] : ["p", key]);
   });
 
-  it("is seen by the next one, which has a wait of its own", () => {
+  it("waits together with the next late one, as long again, and each then sees what the one before it did", () => {
     type("p", 900);
     vi.advanceTimersByTime(OVERTAKEN_MS - 10);
-    type("i", 900);
-    expect(did).toEqual(["p"]);
-    vi.advanceTimersByTime(OVERTAKEN_MS);
+    type("i", 800);
+    vi.advanceTimersByTime(OVERTAKEN_MS - 10);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(10);
     expect(did).toEqual(["p", "i"]);
+  });
+
+  it("may be one of several that overtook the press, some of which are no letters of the map's", async () => {
+    type("p", 900);
+    type("r", 800);
+    type("i", 700);
+    await pressInto(field, 0, 1_000);
+    expect(type("x").defaultPrevented).toBe(false);
+    expect(field.value).toBe("pri");
+    expect(did).toEqual([]);
+    // Whoever wanted them heard them all.
+    expect(heard).toEqual(["p", "r", "i", "x"]);
+  });
+
+  it("does what it does where the press was made after it, and the next one is for what that opens", async () => {
+    type("p", 900);
+    type("i", 700);
+    await pressInto(field, 0, 800);
+    written();
+    expect(did).toEqual(["p"]);
+    expect(field.value).toBe("i");
+  });
+
+  it("leaves another's key to whoever took it, and one in a field to that field", async () => {
+    const takes = (event: KeyboardEvent) => event.key === "w" && event.preventDefault();
+    document.body.addEventListener("keydown", takes);
+    type("p", 900);
+    type("w", 800);
+    type("r", 700);
+    await pressInto(field, 0, 1_000);
+    written();
+    document.body.removeEventListener("keydown", takes);
+    expect(field.value).toBe("pr");
+
+    const other = document.createElement("input");
+    document.body.append(other);
+    elsewhere.focus();
+    type("p", 900);
+    type("r", 800, {}, other);
+    expect(did).toEqual(["p"]);
+    await pressInto(field, 2, 1_000);
+    written();
+    expect(field.value).toBe("pr");
   });
 
   it("is joined by those behind the press, which make the wait no shorter", async () => {
@@ -331,11 +375,29 @@ describe("a field that is on its way", () => {
     expect(type("a").defaultPrevented).toBe(true);
   });
 
-  it("takes in the letter that had overtaken the press which asks for it", () => {
+  it("takes in the letters that had overtaken the press which asks for it", () => {
     type("p", 900);
+    type("a", 850);
     press(elsewhere, 1_800);
     awaitField();
     vi.advanceTimersByTime(1_000);
+    type("l");
+    field.focus();
+    written();
+    expect(field.value).toBe("pal");
+    expect(did).toEqual([]);
+  });
+
+  it("gets a letter that the map heard first, once", () => {
+    const first = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onceSure(event, () => did.push(event.key));
+    };
+    window.addEventListener("keydown", first, true);
+    awaitField();
+    type("p");
+    window.removeEventListener("keydown", first, true);
     type("l");
     field.focus();
     written();

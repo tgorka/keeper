@@ -157,6 +157,17 @@ describe("the question about unsaved words hears only what was meant for it", ()
     await waitFor(() => expect(question()).toBeNull());
   });
 
+  it("not the second click of two on what led to it, though it falls on Discard", async () => {
+    await inTheFile();
+    fireEvent.click(flag("Recordings"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(discard(), { detail: 2 });
+    await settle(600);
+    expect(question()).not.toBeNull();
+    fireEvent.click(discard(), { detail: 1 });
+    await waitFor(() => expect(question()).toBeNull());
+  });
+
   it("but Enter at once after the press that led to it is one", async () => {
     await inTheFile();
     fireEvent.pointerDown(flag("Recordings"), { pointerId: 1 });
