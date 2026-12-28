@@ -3,6 +3,8 @@
 //! pull-to-refresh, and after keeper's own note save). The launch round waits
 //! until the agents server has opened what this device holds; without its
 //! server a round sends nothing, and gives the drives that are here their folders.
+//! While keeper is in front a round follows each link that comes or comes back
+//! (`phone_wakes`). There is one at a time ([`Turns`]).
 //!
 //! Decisions live in ungated functions taking `&dyn Platform`, paths, `&Files`,
 //! and `&mut WriteBack` so macOS tests exercise them directly; the Tauri
@@ -10,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(desktop))]
 use std::sync::OnceLock;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -34,6 +37,37 @@ pub(crate) const FILES_PHONE_DIR: &str = "files";
 /// `notes_vault::mark_dirty`.
 #[cfg(not(desktop))]
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// One round at a time, whoever asks. One that is asked for while another waits for its turn is
+/// that one, which begins after both were asked for and finds what either would.
+#[cfg_attr(desktop, allow(dead_code))]
+#[derive(Default)]
+struct Turns {
+    waits: AtomicBool,
+    runs: Mutex<()>,
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+impl Turns {
+    /// `round` in its turn; `None` when one that waits does its work.
+    fn take<T>(&self, round: impl FnOnce() -> T) -> Option<T> {
+        if self.waits.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let _runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waits.store(false, Ordering::SeqCst);
+        Some(round())
+    }
+
+    /// `round` in its turn, for a person who waits for what it says.
+    fn own<T>(&self, round: impl FnOnce() -> T) -> T {
+        let _runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        round()
+    }
+}
+
+#[cfg(not(desktop))]
+static TURNS: LazyLock<Turns> = LazyLock::new(Turns::default);
 
 /// One watcher-less [`WriteBack`] per held domain, kept across phone rounds
 /// so settling paths carry from one pass to the next.
@@ -273,7 +307,29 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
     sentences
 }
 
-/// From the start on: the launch round, as soon as there are domains to run it over.
+/// What `phone_wakes` asks of this shell.
+#[cfg(not(desktop))]
+struct AppRounds(tauri::AppHandle);
+
+#[cfg(not(desktop))]
+impl crate::phone_wakes::Rounds for AppRounds {
+    fn in_front(&self) -> bool {
+        use tauri::Manager as _;
+        crate::ipc::slot_lock(&self.0.state::<crate::ipc::AppState>().paused_at).is_none()
+    }
+
+    fn arrived(&self, hq: &Hq, domain: &str) -> Result<(usize, bool), String> {
+        let files = crate::files_readonly_ipc::open(hq, domain, false)?;
+        files.drives_arrived().map_err(|error| error.to_string())
+    }
+
+    fn run(&self, when: &'static str) {
+        TURNS.take(|| run_phone_rounds(&self.0, when));
+    }
+}
+
+/// From the start on: the launch round, as soon as there are domains to run it over, and then one
+/// for each link that comes or comes back.
 #[cfg(not(desktop))]
 pub(crate) fn begin(app: &tauri::AppHandle) {
     let _ = APP.set(app.clone());
@@ -284,6 +340,8 @@ pub(crate) fn begin(app: &tauri::AppHandle) {
         };
         opened(&hq).await;
         phone_files_all(&app, "launch");
+        let rounds = Arc::new(AppRounds(app));
+        crate::phone_wakes::follow(hq, rounds, crate::phone_wakes::PACE).await;
     });
 }
 
@@ -294,7 +352,7 @@ pub(crate) fn phone_files_all(app: &tauri::AppHandle, when: &'static str) {
     let _ = APP.set(app.clone());
     let app = app.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        let _ = run_phone_rounds(&app, when);
+        TURNS.take(|| run_phone_rounds(&app, when));
     });
 }
 
@@ -302,7 +360,7 @@ pub(crate) fn phone_files_all(app: &tauri::AppHandle, when: &'static str) {
 #[cfg(not(desktop))]
 pub(crate) fn round_now(when: &'static str) {
     if let Some(app) = APP.get() {
-        let _ = run_phone_rounds(app, when);
+        TURNS.own(|| run_phone_rounds(app, when));
     }
 }
 
@@ -316,10 +374,7 @@ pub(crate) fn arm_after_save() {
     };
     phone_files_all(&app, "note_save");
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(
-            keeper_files::writeback::SETTLE_MS + 250,
-        ))
-        .await;
+        tokio::time::sleep(crate::phone_wakes::PACE.second).await;
         phone_files_all(&app, "note_save_settled");
     });
 }
@@ -336,14 +391,16 @@ pub async fn files_phone_round(
     #[cfg(not(desktop))]
     {
         let _ = APP.set(app.clone());
-        tauri::async_runtime::spawn_blocking(move || run_phone_rounds(&app, "command"))
-            .await
-            .map_err(|error| IpcError {
-                code: IpcErrorCode::Internal,
-                message: error.to_string(),
-                account_id: None,
-                retriable: true,
-            })
+        tauri::async_runtime::spawn_blocking(move || {
+            TURNS.own(|| run_phone_rounds(&app, "command"))
+        })
+        .await
+        .map_err(|error| IpcError {
+            code: IpcErrorCode::Internal,
+            message: error.to_string(),
+            account_id: None,
+            retriable: true,
+        })
     }
     #[cfg(desktop)]
     {

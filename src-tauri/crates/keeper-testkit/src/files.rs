@@ -2242,6 +2242,15 @@ impl Replica for FilesReplica {
             .collect())
     }
 
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        let has = |scopes: &Mutex<BTreeSet<BTreeMap<String, String>>>| {
+            let scopes = scopes.lock().unwrap_or_else(PoisonError::into_inner);
+            scopes.contains(&unit.scopes)
+        };
+        let units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(units.contains(unit) && !has(&self.pulled) && !has(&self.revoked))
+    }
+
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         let revoked = self.revoked.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(self
