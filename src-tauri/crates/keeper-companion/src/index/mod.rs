@@ -155,17 +155,37 @@ impl Slot {
     /// never returned.
     ///
     /// Lock order: caller holds `listing` first; this locks `self.cached`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn lookup_local(
         &self,
         listing: &crate::Listing,
         thread_id: &str,
     ) -> Option<(ThreadRecord, Option<ProjectRecord>)> {
+        self.lookup_local_state(listing, thread_id)
+            .map(|(row, project, _)| (row, project))
+    }
+
+    /// [`Slot::lookup_local`], also returning whether the row was read from
+    /// the current archive (`true`) rather than the active listing or older
+    /// settled pages (`false`). Strictly read-only: never calls `listed()`.
+    ///
+    /// Lock order: caller holds `listing` first; this locks `self.cached`.
+    #[must_use]
+    pub(crate) fn lookup_local_state(
+        &self,
+        listing: &crate::Listing,
+        thread_id: &str,
+    ) -> Option<(ThreadRecord, Option<ProjectRecord>, bool)> {
         if let Some(row) = listing.thread(thread_id) {
             if row.subagent_of.is_some() {
                 return None;
             }
-            return Some((row.clone(), listing.project(&row.project_id).cloned()));
+            return Some((
+                row.clone(),
+                listing.project(&row.project_id).cloned(),
+                false,
+            ));
         }
         let cached = self.cached();
         if !cached.gone.contains(thread_id) {
@@ -173,7 +193,11 @@ impl Slot {
                 if row.subagent_of.is_some() {
                     return None;
                 }
-                return Some((row.clone(), listing.project(&row.project_id).cloned()));
+                return Some((
+                    row.clone(),
+                    listing.project(&row.project_id).cloned(),
+                    false,
+                ));
             }
         }
         if !cached.archive_fenced.contains_key(thread_id) {
@@ -186,7 +210,7 @@ impl Slot {
                 if row.subagent_of.is_some() {
                     return None;
                 }
-                return Some((row.clone(), listing.project(&row.project_id).cloned()));
+                return Some((row.clone(), listing.project(&row.project_id).cloned(), true));
             }
         }
         None

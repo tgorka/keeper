@@ -142,6 +142,12 @@ impl Notices {
         *self.drives_revision.borrow()
     }
 
+    /// Subscribe to changes of [`Notices::drives_revision`].
+    #[must_use]
+    pub(crate) fn subscribe_drives_revision(&self) -> watch::Receiver<u64> {
+        self.drives_revision.subscribe()
+    }
+
     /// Drive bindings, held domains, or file visibility changed: raise the
     /// distinct drives revision FIRST, then raise the page revision so every
     /// long-polling `companion.next` waiter wakes with the new drives revision.

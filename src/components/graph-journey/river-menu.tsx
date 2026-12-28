@@ -33,6 +33,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const heldKeyRef = useRef<string | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const [came, setCame] = useState(NONE);
   /** What an entry is called by now, by its id. */
@@ -83,6 +84,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
 
   useEffect(() => {
     if (menu === null) return;
+    heldKeyRef.current = null;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const first = ref.current?.querySelector<HTMLButtonElement>(
       'button[role^="menuitem"]:not(:disabled)',
@@ -101,6 +103,14 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        !event.repeat &&
+        (event.key === "Enter" || event.key === " ") &&
+        (ref.current?.contains(event.target as Node) ||
+          ref.current?.contains(document.activeElement))
+      ) {
+        heldKeyRef.current = event.key;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -124,14 +134,31 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
       const next = idx < 0 ? 0 : (idx + delta + items.length) % items.length;
       items[next]?.focus();
     };
-    const onBlur = () => onCloseRef.current();
+    const onKeyUp = (event: KeyboardEvent) => {
+      const held = heldKeyRef.current;
+      if (
+        held !== null &&
+        (event.key === held ||
+          (held === " " && event.code === "Space") ||
+          (held === "Enter" && (event.code === "Enter" || event.code === "NumpadEnter")))
+      ) {
+        heldKeyRef.current = null;
+      }
+    };
+    const onBlur = () => {
+      heldKeyRef.current = null;
+      onCloseRef.current();
+    };
 
     window.addEventListener("mousedown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
     return () => {
+      heldKeyRef.current = null;
       window.removeEventListener("mousedown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
     };
   }, [menu]);
@@ -180,15 +207,21 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
               {...(entry.hint === undefined
                 ? {}
                 : { "aria-label": entry.label, "aria-describedby": `${id}-${entry.id}-hint` })}
+              aria-keyshortcuts={entry.keyShortcuts}
+              title={entry.title}
               className="journey-context-item"
               onClick={(event) => {
                 event.stopPropagation();
                 if (entry.why !== undefined) return;
+                const activationKey = event.detail === 0 ? heldKeyRef.current : null;
                 if (entry.stays) {
                   const on = turned[entry.id] ?? entry.checked === true;
                   setTurned((before) => ({ ...before, [entry.id]: !on }));
                 } else onClose();
-                entry.onSelect();
+                entry.onSelect({
+                  keyboard: event.detail === 0,
+                  ...(activationKey !== null ? { activationKey } : {}),
+                });
               }}
             >
               {entry.icon !== undefined && (
@@ -211,7 +244,12 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
               </span>
               {entry.end !== undefined && <span className="journey-context-end">{entry.end}</span>}
               {entry.shortcut !== undefined && (
-                <span className="journey-context-shortcut">{entry.shortcut}</span>
+                <span
+                  className="journey-context-shortcut"
+                  aria-hidden={entry.keyShortcuts !== undefined ? true : undefined}
+                >
+                  {entry.shortcut}
+                </span>
               )}
               {(turned[entry.id] ?? entry.checked) === true && (
                 <Check className="journey-context-check size-3.5" aria-hidden />

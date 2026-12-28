@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_companion_api::{
-    CompanionReason, HistoryState, KeepInput, KeepScope, NeighboursInput, NextInput,
-    OrganizeChange, OrganizeInput, SaveInput, SendInput, Shelf, StopInput, ThreadsInput,
+    AboutNodeInput, CompanionReason, HistoryState, KeepInput, KeepScope, NeighboursInput,
+    NextInput, OrganizeChange, OrganizeInput, SaveInput, SendInput, Shelf, StopInput, ThreadsInput,
     TranscriptInput, WindowInput, WindowSignInInput,
 };
 use keeper_ports::companion::{
@@ -21,8 +21,8 @@ use keeper_testkit::companion::{
 use crate::bench::{settle, soon, Bench, Planted};
 use crate::health::Stopped;
 use crate::{
-    connect, history, index, neighbours, organize, send, settings, status, transcript, window,
-    workflows, Companion, Connection, Fault, Listing, Notice, Notices,
+    about_node, connect, history, index, neighbours, organize, send, settings, status, transcript,
+    window, workflows, Companion, Connection, Fault, Listing, Notice, Notices,
 };
 
 /// Every operation other than `status` and `settings`, each answered. A yes
@@ -79,6 +79,11 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
         environment_id: ENVIRONMENT.to_owned(),
         thread_id: "t1".to_owned(),
     };
+    let about = AboutNodeInput {
+        server: "https://hq.example".to_owned(),
+        domain: "work".to_owned(),
+        node_id: "01JN0000000000000000000001".to_owned(),
+    };
     vec![
         (
             "threads",
@@ -109,6 +114,10 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
         (
             "neighbours",
             neighbours::neighbours(companion, linked).await.map(drop),
+        ),
+        (
+            "about_node",
+            about_node::about_node(companion, about).await.map(drop),
         ),
     ]
 }
@@ -2324,4 +2333,33 @@ async fn companion_window_uses_single_window_open_call() {
         Err(Fault::Unavailable(CompanionReason::Off))
     );
     drop(hold);
+}
+
+/// Whoever comes as one read of the switch ends begins the next one or joins
+/// it: with no read to join, the place for one is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_the_switch_ends_with_its_place_free() {
+    let bench = Bench::new(Script::connected());
+    let companion = Arc::clone(&bench.companion);
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = std::thread::spawn({
+        let (companion, over) = (Arc::clone(&companion), Arc::clone(&over));
+        move || {
+            let mut taken = 0_u32;
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                let slot = &companion.switch_probe;
+                let reading = crate::lock(&slot.state);
+                if reading.is_none() && slot.permit.available_permits() == 0 {
+                    taken += 1;
+                }
+            }
+            taken
+        }
+    });
+    for _ in 0..2_000 {
+        let read = companion.probe_switch_once(None, crate::Fault::Busy).await;
+        assert!(matches!(read, Ok((true, _, _))));
+    }
+    over.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(watching.join().expect("joined"), 0);
 }

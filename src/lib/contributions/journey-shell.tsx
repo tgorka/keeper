@@ -15,15 +15,17 @@ import {
   useEffect,
 } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
-import type {
-  JourneyConversationShell,
-  JourneyShell,
-  WindowFileDropEvent,
-} from "@/components/graph-journey/shell-port";
+import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { closeThisWindow } from "@/lib/close-report";
+import {
+  companionShell,
+  desktopConversation,
+  detachedConversation,
+  setSubjectLoaderForTest,
+} from "@/lib/contributions/journey-companion-desktop";
 import {
   type JourneyRecovery,
   JourneyView,
@@ -54,11 +56,10 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
-import { companionElsewhere } from "@/lib/places/companion-elsewhere";
+import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
-import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
@@ -67,6 +68,8 @@ import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+
+export { companionShell, setSubjectLoaderForTest };
 
 const LeafViewer = lazy(() =>
   import("@/components/graph-journey/leaf-viewer").then((module) => ({
@@ -172,10 +175,7 @@ async function pickFolder(): Promise<string | null> {
 /** The system's own chooser, for files or folders to upload by path; `null` when none chosen. */
 async function pickSources(folders: boolean): Promise<string[] | null> {
   const { open } = await import("@tauri-apps/plugin-dialog");
-  const picked = await open({ multiple: true, directory: folders });
-  if (picked === null) return null;
-  const list = Array.isArray(picked) ? picked : [picked];
-  return list.length === 0 ? null : list;
+  return await pickedFiles(await open({ multiple: true, directory: folders }));
 }
 
 /** Subscribe to OS file/folder drag-and-drop events on the current desktop webview. */
@@ -220,27 +220,6 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
     return [];
   });
 }
-
-/**
- * What a row and the main act of the Conversations place do (CO/AD-10, D-120): the companion here, in
- * keeper's own window, or in its separate one, as the person chose last. A detached window has only the
- * separate one (`window_gate.rs`). The place's feed takes it from here, so no feed holds a shell command
- * of its own.
- */
-export const companionShell = { open: openCompanion };
-
-/** A node and the conversations: those saved in it, and a new one about it. */
-const desktopConversation: JourneyConversationShell = {
-  localEnvironment: companionLocalEnvironment,
-  canChat: () => companionStore.getState().status?.connected === true,
-  ask: async (subject) => {
-    const { aboutSubject } = await import("@/components/companion-chat/subject");
-    return await openCompanion({ prompt: aboutSubject(subject) });
-  },
-  openInT3: ({ threadId, environmentId }) => openCompanion({ threadId, environmentId }),
-  elsewhere: companionElsewhere,
-  chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
-};
 
 /** keeper's shell, as the River view asks for it. */
 export const desktopJourneyShell: JourneyShell = {
@@ -352,7 +331,7 @@ const onPhone = () => platformStore.getState().disclosure !== null;
  * the export and the replica's listing to the app window, which alone has a Files view to show a file in. No
  * feature stands in a detached one, so nothing of a module's is opened there either (D-77).
  */
-const detachedJourneyShell: JourneyShell = {
+export const detachedJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
   files: undefined,
   connections: undefined,
@@ -369,7 +348,7 @@ const detachedJourneyShell: JourneyShell = {
   promote: undefined,
   talk: undefined,
   // A conversation is begun beside the map it is about: in the app window.
-  conversation: { ...desktopConversation, ask: undefined },
+  conversation: detachedConversation,
   commands: {
     openCompanion: (target) => openCompanion(target),
     pinnedCompanion: ensurePinnedCompanion,

@@ -139,6 +139,38 @@ pub fn files_state(data_dir: &Path, server: &ServerUrl, database: &str, actor: &
     replica(data_dir, server, database, actor).with_extension("files")
 }
 
+/// Every [`files_state`] on this device, whichever server, database and actor it is of, also of those
+/// it is not signed in to now. Links are not followed.
+///
+/// # Errors
+/// A folder that is there cannot be read: then not all of them are known.
+pub fn files_states(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let folders = |at: &Path| -> std::io::Result<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(at) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                found.push(entry.path());
+            }
+        }
+        Ok(found)
+    };
+    reject_linked_servers_root(data_dir)?;
+    let mut states = Vec::new();
+    for server in folders(&root(data_dir).join("servers"))? {
+        for database in folders(&server)? {
+            states.extend(folders(&database)?);
+        }
+    }
+    states.retain(|path| path.extension().is_some_and(|kind| kind == "files"));
+    states.sort();
+    Ok(states)
+}
+
 /// The graph query projection of one database's replica of `actor`: beside
 /// the replica, under the same trusted server/database/actor identity, never
 /// a caller-chosen path and never inside Syncular's own file. Forgetting the
@@ -1118,6 +1150,34 @@ mod tests {
         );
         // A server named `local` is not the local store.
         assert!(!server_dir(data, &server("http://local")).starts_with(root(data).join("local")));
+    }
+
+    #[test]
+    fn every_files_state_is_listed_whoever_it_is_of() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path();
+        assert!(files_states(data).expect("nothing yet").is_empty());
+        let (a, b) = (
+            server("http://100.64.0.7:8790"),
+            server("https://b.example.org"),
+        );
+        let mut made = vec![
+            files_state(data, &a, "alpha", "ana"),
+            files_state(data, &a, "alpha", "bob"),
+            files_state(data, &a, "beta", "ana"),
+            files_state(data, &b, "alpha", "ana"),
+        ];
+        for state in &made {
+            std::fs::create_dir_all(state).expect("state");
+        }
+        std::fs::create_dir_all(jobs_state(data, &a, "alpha", "ana")).expect("jobs");
+        std::fs::write(replica(data, &a, "alpha", "ana"), b"").expect("replica");
+        made.sort();
+        assert_eq!(files_states(data).expect("states"), made);
+        // Where the tree is not what it should be, nobody says these are all.
+        std::fs::remove_dir_all(root(data)).expect("remove");
+        std::fs::write(root(data), b"").expect("write");
+        assert!(files_states(data).is_err());
     }
 
     /// The graph client's queue rule (`keeper_graph::queue::beside`) puts a
