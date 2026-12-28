@@ -15,6 +15,8 @@ export interface BareAt {
   onRevealed(): void;
   /** Whether somebody's pointer or focus is on the rows: then nothing takes their place. */
   onThem(on: boolean): void;
+  /** Whether the folder spans more than one drive on the map. */
+  several?: boolean;
 }
 
 /** The rows that are no lines of the strip above already. */
@@ -38,6 +40,7 @@ export function FolderRows({
   reveal,
   onRevealed,
   onThem,
+  several = false,
 }: BareAt &
   Pick<PlaceRowsProps, "driveOf"> & {
     /** What it says of the drives of this folder, and what it says of all. */
@@ -53,19 +56,9 @@ export function FolderRows({
   const rows = own(place);
   const here = new Set(rows.map(({ id }) => id));
   const shown = new Set(place.face.rows.map(({ id }) => id));
-  const more = whole?.face.rows.some(({ id }) => !shown.has(id)) ?? false;
+  const more = place.more ?? whole?.face.rows.some(({ id }) => !shown.has(id)) ?? false;
 
-  const list = useRef<HTMLDivElement>(null);
   const sought = reveal !== null && here.has(reveal) ? reveal : null;
-  useEffect(() => {
-    if (sought === null) return;
-    const row = list.current?.querySelector<HTMLElement>(
-      `[data-place-row="${CSS.escape(sought)}"]`,
-    );
-    if (row == null) return;
-    row.focus({ preventScroll: true });
-    onRevealed();
-  }, [sought, onRevealed]);
 
   const on = useRef({ pointer: false, focus: false });
   // On words alone nobody is about to press anything.
@@ -84,12 +77,11 @@ export function FolderRows({
   const onBlur = ({ currentTarget, relatedTarget }: FocusEvent<HTMLElement>) =>
     say({ focus: currentTarget.contains(relatedTarget) });
 
-  // Its lines above are what there is.
-  const empty = place.face.rows.length > 0 ? "" : place.face.empty || "Nothing here yet.";
+  // Its lines above are what there is; an empty string means inline controls stand in the strip.
+  const empty = place.face.rows.length > 0 ? "" : place.face.empty;
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: it only hears whether somebody is on the rows, which are controls.
     <div
-      ref={list}
       className="place-bare"
       onPointerEnter={() => say({ pointer: true })}
       onPointerLeave={() => say({ pointer: false })}
@@ -111,6 +103,8 @@ export function FolderRows({
           touch={touch}
           returnedTo={picked === null ? returnedTo : null}
           selected={picked}
+          reveal={sought}
+          onRevealed={onRevealed}
           openAt={0}
           onTop={() => {}}
           acts={acts}
@@ -130,7 +124,8 @@ export function FolderRows({
       )}
       {more && (
         <p className="place-bare-more">
-          There is more that is not about this folder’s drive. It is under All of {place.title}.
+          There is more that is not about {several ? "these drives" : "this folder’s drive"}. It is
+          under All of {place.title}.
         </p>
       )}
     </div>

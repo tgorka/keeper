@@ -410,6 +410,9 @@ export interface PlaceRowsProps {
   /** The row the person came back to, until something else is chosen. */
   returnedTo: string | null;
   selected: string | null;
+  /** Row id to bring into view and focus, even past the first virtualized window. */
+  reveal?: string | null;
+  onRevealed?: () => void;
   /** Where the list opens, in pixels: read as it comes to stand. */
   openAt: number;
   /** Where it is scrolled to now, each time that changes. */
@@ -428,6 +431,8 @@ export function PlaceRows({
   touch = false,
   returnedTo,
   selected,
+  reveal = null,
+  onRevealed,
   openAt,
   onTop,
   ...row
@@ -479,6 +484,7 @@ export function PlaceRows({
   }, [view, rows, returnedTo, usable, pitch, onTop]);
 
   const icons = rows.some((r) => r.icon !== undefined);
+  const revealIndex = reveal === null ? -1 : rows.findIndex((r) => r.id === reveal);
   return (
     <div
       className={cn("journey-face-list place-rows", fades(view))}
@@ -496,6 +502,9 @@ export function PlaceRows({
         label={label}
         keyOf={(r) => r.id}
         face={{ scroller, initialScrollTop: startAt.current, onPosition: read }}
+        reveal={revealIndex}
+        restore={returnedTo != null && returnedTo === reveal}
+        onRevealed={onRevealed}
         renderRow={(r) => (
           <Row
             {...row}

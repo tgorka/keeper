@@ -532,10 +532,12 @@ function ActsOf({
   place,
   acts,
   onCancel,
+  onTarget,
 }: {
   place: PlaceVm;
   acts: Acts;
   onCancel: (() => void) | null;
+  onTarget?: (target: PlaceTarget) => void;
 }) {
   const all = place.face.acts;
   if (all.length === 0 && onCancel === null) return null;
@@ -555,7 +557,7 @@ function ActsOf({
         </button>
       )}
       {[...all.filter((act) => !act.main), ...main].map((act) => (
-        <ActButton key={act.id} act={act} id={act.id} acts={acts} />
+        <ActButton key={act.id} act={act} id={act.id} acts={acts} onTarget={onTarget} />
       ))}
     </div>
   );
@@ -1400,7 +1402,12 @@ function Stone({
                   }}
                 />
               )}
-              <ActsOf place={place} acts={acts} onCancel={drilled ? null : takeBack} />
+              <ActsOf
+                place={place}
+                acts={acts}
+                onCancel={drilled ? null : takeBack}
+                onTarget={onTarget}
+              />
             </div>
           )}
           <Refusal acts={acts} />
@@ -1584,7 +1591,7 @@ export function PlaceStrip({
       )}
       {(face.acts.length > 0 || takeBack !== null || onAll !== undefined) && (
         <div className="place-strip-line place-strip-does">
-          <ActsOf place={place} acts={acts} onCancel={takeBack} />
+          <ActsOf place={place} acts={acts} onCancel={takeBack} onTarget={onTarget} />
           {onAll !== undefined && (
             <button
               type="button"

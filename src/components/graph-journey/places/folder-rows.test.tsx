@@ -387,3 +387,163 @@ it("yields to a loading topic or an open notebook shelf on an empty folder", asy
   await screen.findByTestId("book-shelf");
   expect(screen.queryByTestId("bare-rows")).toBeNull();
 });
+
+it("stays silent on empty string when inline forms or settings occupy the strip", async () => {
+  rig();
+  const base = placesFixture(0).find(({ id }) => id === "notifications") as PlaceVm;
+  const asking: PlaceVm = {
+    ...base,
+    folders: [BARE],
+    face: {
+      ...base.face,
+      acts: [],
+      rows: [],
+      empty: "",
+      cancel: () => {},
+      settings: [
+        {
+          id: "quiet",
+          label: "Quiet hours",
+          value: "Off",
+          control: null,
+          layer: "this device",
+        },
+      ],
+    },
+  };
+  await opened({
+    places: placesFixture(0).map((place) => (place.id === "notifications" ? asking : place)),
+  });
+  await settle(100);
+  goTo("Notifications");
+  await there();
+  expect(river()).toHaveTextContent("Quiet hours");
+  expect(river()).not.toHaveTextContent(NOTHING);
+});
+
+it("routes drilled drive/category/Find actions from an empty folder to the feature's own stone and returns cleanly", async () => {
+  rig();
+  let drilled = false;
+  const leave = vi.fn(() => {
+    drilled = false;
+  });
+  const Body = () => <div data-testid="drilled-body">Drive account</div>;
+  const makeSync = (): PlaceVm => {
+    const base = placesFixture(0).find(({ id }) => id === "sync") as PlaceVm;
+    const undrilledRows = [
+      {
+        id: "drive:tgdrive",
+        title: "tgdrive",
+        opens: true,
+        target: {
+          to: "place" as const,
+          id: "sync",
+          own: true,
+          first: () => {
+            drilled = true;
+            port.publish(buildPlaces());
+          },
+        },
+      },
+    ];
+    return {
+      ...base,
+      folders: [BARE],
+      face: drilled
+        ? {
+            crumb: "tgdrive",
+            acts: [],
+            cancel: leave,
+            cancelLabel: "All drives",
+            body: async () => Body,
+            bodyKey: "tgdrive",
+            rows: [],
+            empty: "",
+            links: [],
+            onLeave: leave,
+          }
+        : {
+            ...base.face,
+            rows: [
+              ...undrilledRows,
+              { id: "drive:other", title: "other", target: { to: "place", id: "sync", own: true } },
+            ],
+            onLeave: leave,
+          },
+      within: () => ({
+        reading: base.reading,
+        face: { ...base.face, rows: undrilledRows },
+        more: true,
+      }),
+    };
+  };
+  const buildPlaces = () =>
+    placesFixture(0).map((place) => (place.id === "sync" ? makeSync() : place));
+  const { port } = await opened({ places: buildPlaces() });
+  await settle(100);
+  await enter("Inbox").catch(() => {});
+  await there();
+  expect(river()).toHaveTextContent("There is more that is not about this folder’s drive.");
+  const drive = river().querySelector<HTMLElement>('[data-place-row="drive:tgdrive"]');
+  expect(drive).not.toBeNull();
+  fireEvent.click(drive as HTMLElement);
+  expect(await screen.findByTestId("drilled-body")).toBeInTheDocument();
+  expect(within(river()).getByRole("button", { name: "All drives" })).toBeInTheDocument();
+  fireEvent.click(back());
+  await there();
+  await waitFor(() => expect(leave).toHaveBeenCalled());
+  await waitFor(() =>
+    expect(river().querySelector('[data-place-row="drive:tgdrive"]')).toHaveFocus(),
+  );
+});
+
+it("restores focus via VirtualList reveal past row 30 on an empty feature folder", async () => {
+  rig();
+  const many = Array.from({ length: 45 }, (_, i) => ({
+    id: `item-${i}`,
+    title: `Item ${i}`,
+    target: { to: "place" as const, id: "recordings" },
+  }));
+  await opened({ places: inBare("notifications", { rows: many }) });
+  await settle(100);
+  goTo("Notifications");
+  await there();
+  // Jump to the last row (item-44, past MAX_MOUNTED = 30) via End key, open it, then return via Back.
+  const first = river().querySelector<HTMLElement>('[data-place-row="item-0"]');
+  expect(first).not.toBeNull();
+  (first as HTMLElement).focus();
+  fireEvent.keyDown(first as HTMLElement, { key: "End" });
+  const row44 = await waitFor(() => {
+    const el = river().querySelector<HTMLElement>('[data-place-row="item-44"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  expect(row44).toHaveFocus();
+  fireEvent.keyDown(row44, { key: "Enter" });
+  await screen.findByRole("heading", { name: "Recordings" });
+  fireEvent.click(back());
+  await there();
+  await waitFor(() => expect(river().querySelector('[data-place-row="item-44"]')).toHaveFocus());
+});
+
+it("says these drives when an empty multi-drive folder has more under All of", async () => {
+  rig();
+  growRiver.folder("t-inbox", "Inbox", "t-root");
+  const base = placesFixture(0).find(({ id }) => id === "notifications") as PlaceVm;
+  const both = [BARE, nodeLink("neuradrive", "t-inbox")];
+  const one = base.face.rows.slice(0, 1);
+  const sharedPlace: PlaceVm = {
+    ...base,
+    folders: both,
+    within: () => ({ reading: base.reading, face: { ...base.face, rows: one }, more: true }),
+  };
+  await opened({
+    places: placesFixture(0).map((place) => (place.id === "notifications" ? sharedPlace : place)),
+  });
+  await settle(100);
+  goTo("Notifications");
+  await there();
+  expect(river()).toHaveTextContent(
+    "There is more that is not about these drives. It is under All of Notifications.",
+  );
+});

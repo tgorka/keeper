@@ -368,7 +368,8 @@ export function withSource(face: PlaceFace, source: SourceRead | null): PlaceFac
         ? face.acts
         : [syncAct(device, `Sync ${device.name}`, `Look at ${device.name}`), ...face.acts],
     rows: [
-      ...face.rows,
+      // Strip the full `source*` rows already summarized as `part` lines below so FolderRows never duplicates them.
+      ...face.rows.filter(({ id }) => id !== ID && !id.startsWith(`${ID}:`)),
       { ...row, detail: shortly(row.title, words ?? row.detail ?? ""), part: ID, target },
       ...facts.map(
         ({ id, title, name = title, icon, short, tone }): PlaceRow => ({

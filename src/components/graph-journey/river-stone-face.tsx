@@ -658,6 +658,7 @@ export function RiverStoneFace({
                 reveal,
                 onRevealed,
                 onThem: setOnRows,
+                several: shared,
               })
             ) : coming || (results.hits.length === 0 && results.next === null && Shelf === null) ? (
               <p className="journey-face-empty" role="status">

@@ -128,19 +128,22 @@ const opensDrive = (
   id: string,
   { domain, drive }: ListedDrive,
   file: SyncShown["file"] = null,
-): Pick<PlaceRow, "id" | "opens" | "target"> => ({
-  id,
-  opens: true,
-  target: {
-    to: "elsewhere",
-    run: () => go.open({ domain: domain.domain, drive: drive?.drive ?? null, file }, id),
-  },
-});
+  onFolder = false,
+): Pick<PlaceRow, "id" | "opens" | "target"> => {
+  const open = () => go.open({ domain: domain.domain, drive: drive?.drive ?? null, file }, id);
+  return {
+    id,
+    opens: true,
+    target: onFolder
+      ? { to: "place", id: SYNC_SIGN.id, own: true, first: open }
+      : { to: "elsewhere", run: open },
+  };
+};
 
-function driveRow(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow {
+function driveRow(read: SyncRead, one: ListedDrive, go: Opens, onFolder = false): PlaceRow {
   const { domain, drive, name, state } = one;
   return {
-    ...opensDrive(go, `drive:${domain.domain}/${drive?.drive ?? ""}`, one),
+    ...opensDrive(go, `drive:${domain.domain}/${drive?.drive ?? ""}`, one, null, onFolder),
     title: name,
     detail: stateWords(state),
     ...STATE_LOOK[state.kind],
@@ -149,7 +152,7 @@ function driveRow(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow {
 }
 
 /** What stands under a drive's row: its files in two versions, then the ones that were not sent. */
-function filesUnder(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow[] {
+function filesUnder(read: SyncRead, one: ListedDrive, go: Opens, onFolder = false): PlaceRow[] {
   const { domain, drive } = one;
   if (drive === null) return [];
   const mark = { domain: domain.domain, server: read.vm?.server ?? null };
@@ -160,7 +163,7 @@ function filesUnder(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow[] {
       ? []
       : [
           {
-            ...opensDrive(go, `${id}:${domain.domain}/${drive.drive}`, one),
+            ...opensDrive(go, `${id}:${domain.domain}/${drive.drive}`, one, null, onFolder),
             title: `${countLabel(left, { one: "more file", many: "more files" })} ${words}`,
             tone: "warn",
             icon: "warning",
@@ -187,7 +190,7 @@ function filesUnder(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow[] {
     ...more("conflicts", conflicts.length - CONFLICTS_LISTED, "in two versions"),
     ...refused.slice(0, CONFLICTS_LISTED).map(
       ({ id, name, sentence, at }): PlaceRow => ({
-        ...opensDrive(go, id, one, at),
+        ...opensDrive(go, id, one, at, onFolder),
         title: name,
         detail: sentence,
         icon: "warning",
@@ -297,7 +300,10 @@ export function syncVm(
       ...(settings === null ? [] : [settings.act]),
     ],
     rows: [
-      ...drives.flatMap((one) => [driveRow(read, one, go), ...filesUnder(read, one, go)]),
+      ...drives.flatMap((one) => [
+        driveRow(read, one, go, of !== null),
+        ...filesUnder(read, one, go, of !== null),
+      ]),
       ...(follows?.rows ?? []),
     ],
     empty: failed === null ? "No drive is on this device." : "What was not read is not listed.",
@@ -328,14 +334,22 @@ export function syncVm(
     face,
     ties: conflicts.map(({ link }): PlaceTie => ({ link, verb: "Two versions" })),
     within(domains): PlaceSaid | null {
-      const vm = syncVm(syncIn(read, domains), runs, run, {
+      const sub = syncIn(read, domains);
+      const vm = syncVm(sub, runs, run, {
         at,
         settings,
         of: domains,
         followed,
         go,
       });
-      return vm && { reading: vm.reading, face: settingsIn(vm.face, domains) };
+      if (vm === null) return null;
+      const subDrives = listedDrives(sub);
+      const subFollows = followed?.(domains)?.rows.length ?? 0;
+      return {
+        reading: vm.reading,
+        face: settingsIn(vm.face, domains),
+        more: drives.length > subDrives.length || (follows?.rows.length ?? 0) > subFollows,
+      };
     },
   };
 }

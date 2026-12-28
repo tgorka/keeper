@@ -2566,7 +2566,16 @@ export default function RiverView({
       // A window of one node has no feature's flag (JP/AD-3): the light and Motion are in Options.
       const feed = feeds.find(({ id }) => id === "settings");
       const map = { light, lights: LIGHTS, setLight, motion, toggleMotion, pins };
-      const settings = feed && withMapSettings(feed, map, stone?.settingsFace(feed, map) ?? null);
+      const settings =
+        feed &&
+        withMapSettings(
+          feed,
+          map,
+          stone?.settingsFace(feed, map) ?? null,
+          stone === null
+            ? undefined
+            : (folderFace) => stone.settingsFace({ ...feed, face: folderFace }, map),
+        );
       return [
         ...feeds.filter(({ id }) => id !== "settings"),
         ...(settings === undefined ? [] : [settings]),
