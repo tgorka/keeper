@@ -35,7 +35,9 @@ import { type ListedPlace, nameOf } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
 import { goThere } from "@/lib/places/go-there";
 import { showAlso } from "@/lib/places/published";
+import { askedFrom } from "@/lib/places/under-list";
 import type { RoomOnRiver } from "@/lib/room/ground";
+import { typedAhead } from "@/lib/typed-ahead";
 import type { FaceList } from "../stone-face";
 import type { PlaceIcon, PlaceVm } from "./contract";
 
@@ -101,41 +103,52 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   const [wanted, want] = useState<string | undefined>(
     () => (rows.find(({ key }) => key === lastUsed) ?? rows[0])?.key,
   );
-  // What had the focus when it was asked for, before it goes from under the list.
-  const [opener] = useState(() => {
+  // Where the map failed nothing was covered, and what had the focus has it still.
+  const [before] = useState(() => {
     const { activeElement, body } = document;
     return activeElement instanceof HTMLElement && activeElement !== body ? activeElement : null;
   });
 
-  // What stands in the river stays as it was, mounted and out of reach, also a stone that comes only now.
-  useLayoutEffect(() => {
-    const plane = root.current?.closest(".journey-plane");
-    if (plane == null) return;
-    const under = new Set<Element>();
-    const cover = () => {
-      for (const stone of plane.querySelectorAll('[data-place="river"]:not([inert])')) {
-        stone.setAttribute("inert", "");
-        under.add(stone);
-      }
-    };
-    cover();
-    const drawn = new MutationObserver(cover);
-    drawn.observe(plane, { childList: true, subtree: true });
-    return () => {
-      drawn.disconnect();
-      for (const stone of under) stone.removeAttribute("inert");
-    };
-  }, []);
-
-  // Each row says how its feature is: what the map shows of it now is this list.
+  // Each row says how its feature is: what the map shows of it now is this list. That wakes every feed there is, which is work: the list
+  // is on the screen first.
   const ids = all.map(({ id }) => id).join("\n");
-  useEffect(() => showAlso(ids === "" ? [] : ids.split("\n")), [ids]);
+  const shows = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const show = () => {
+      const before = shows.current;
+      shows.current = showAlso(ids === "" ? [] : ids.split("\n"));
+      before?.();
+    };
+    if (shows.current !== null) return show();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const frame = requestAnimationFrame(() => {
+      timer = setTimeout(show);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [ids]);
+  useEffect(() => () => shows.current?.(), []);
 
+  /** The row has the focus: now is the turn of what was typed right after the press, before there was a list to hear it. */
+  const revealed = useRef(() => {});
+  revealed.current = () => {
+    want(undefined);
+    const typed = typedAhead();
+    if (typed.length === 0) return;
+    let at = rows.findIndex(({ key }) => key === wanted);
+    for (const key of typed) {
+      if (key === "Enter" && at >= 0) return queueMicrotask(() => go(rows[at], false));
+      at = rowFrom(key, at) ?? at;
+    }
+    if (at >= 0) stand(at);
+  };
   const List = map?.List;
   useEffect(() => {
     if (List !== undefined || wanted === undefined) return;
     list.current?.querySelector<HTMLElement>(`[data-listed="${CSS.escape(wanted)}"]`)?.focus();
-    want(undefined);
+    revealed.current();
   }, [List, wanted]);
 
   // Any other way on the map leads off it too: it is no step, and nothing is left of it.
@@ -192,6 +205,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   /** Closes it, and the focus is where it was: what is asked next, asks before the person's own eyes. */
   const leave = () => {
     const at = document.activeElement;
+    const opener = map === undefined ? before : askedFrom();
     flushSync(onClose);
     // Somebody who went on to write beside it stays there.
     if (isField(at) && at.isConnected) return;
@@ -210,22 +224,8 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   };
 
   const typed = useRef({ word: "", atMs: 0 });
-  /** What a key means from in the list, or with the focus nowhere. Tab goes on, and so do the chords and keys of the whole window. */
-  const isMine = ({ key, ctrlKey, metaKey, altKey, isComposing }: globalThis.KeyboardEvent) =>
-    !ctrlKey && !metaKey && !altKey && !isComposing && key !== "Tab" && !/^F\d/.test(key);
-  const onKey = (event: globalThis.KeyboardEvent) => {
-    if (!isMine(event)) return;
-    const { key, target } = event;
-    event.stopPropagation();
-    const on = target instanceof HTMLElement ? target.dataset.listed : undefined;
-    const here = rows.findIndex((row) => row.key === on);
-    // Held down it is the press that opened the list, and no choice.
-    if (event.repeat && (key === "Enter" || key === " ")) return event.preventDefault();
-    if (key === "Enter" && event.shiftKey && on !== undefined) {
-      event.preventDefault();
-      go(rows[here], true);
-      return;
-    }
+  /** The row that `key` leads to from the one at `here`; `undefined`: it leads nowhere. */
+  const rowFrom = (key: string, here: number): number | undefined => {
     let to: number | undefined;
     if (key === "Home") to = 0;
     else if (key === "End") to = rows.length - 1;
@@ -244,12 +244,33 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
       const ahead = [...rows.slice(from), ...rows.slice(0, from)].find(begins);
       to = ahead === undefined ? undefined : rows.indexOf(ahead);
     }
+    return to === undefined ? undefined : Math.min(Math.max(to, 0), rows.length - 1);
+  };
+  /** One in view has the focus where it is; any other is brought into view first. */
+  const stand = (at: number) => {
+    if (inView().includes(at)) rowOf(rows[at].key)?.focus({ preventScroll: true });
+    else want(rows[at].key);
+  };
+  /** What a key means from in the list, or with the focus nowhere. Tab goes on, and so do the chords and keys of the whole window. */
+  const isMine = ({ key, ctrlKey, metaKey, altKey, isComposing }: globalThis.KeyboardEvent) =>
+    !ctrlKey && !metaKey && !altKey && !isComposing && key !== "Tab" && !/^F\d/.test(key);
+  const onKey = (event: globalThis.KeyboardEvent) => {
+    if (!isMine(event)) return;
+    const { key, target } = event;
+    event.stopPropagation();
+    const on = target instanceof HTMLElement ? target.dataset.listed : undefined;
+    const here = rows.findIndex((row) => row.key === on);
+    // Held down it is the press that opened the list, and no choice.
+    if (event.repeat && (key === "Enter" || key === " ")) return event.preventDefault();
+    if (key === "Enter" && event.shiftKey && on !== undefined) {
+      event.preventDefault();
+      go(rows[here], true);
+      return;
+    }
+    const to = rowFrom(key, here);
     if (to === undefined) return;
     event.preventDefault();
-    const next = Math.min(Math.max(to, 0), rows.length - 1);
-    // One in view has the focus where it is; any other is brought into view first.
-    if (inView().includes(next)) rowOf(rows[next].key)?.focus({ preventScroll: true });
-    else want(rows[next].key);
+    stand(to);
   };
 
   // First on the window, before all that hears a key or the mouse's own buttons on the map and in what is under the list.
@@ -387,7 +408,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
           pager={PAGER}
           reveal={wanted ?? null}
           restore
-          onRevealed={() => want(undefined)}
+          onRevealed={() => revealed.current()}
           measure={onScrolled}
           renderRow={renderRow}
         />
