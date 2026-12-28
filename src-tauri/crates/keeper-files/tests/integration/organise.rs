@@ -505,8 +505,21 @@ fn a_picked_copy_waiting_for_a_left_drive_stays_until_it_is_back() {
     let left = picked.settle(picked.left(), std::slice::from_ref(&other.files), &states);
     assert_eq!(left.len(), 1);
     assert!(
-        left[0].needed && !left[0].waits,
-        "laid-by put keeps the picked copy needed even while the drive is not open"
+        !left[0].waits,
+        "left drive is not open, so copy is not waiting on an open domain"
+    );
+    let copy_id = left[0].id();
+    let (still_kept, notice) = picked.delete_asked(
+        left,
+        std::slice::from_ref(&copy_id),
+        true,
+        std::slice::from_ref(&other.files),
+        &states,
+    );
+    assert_eq!(
+        still_kept.len(),
+        1,
+        "laid-by put keeps the picked copy even against delete_asked: {notice:?}"
     );
     assert_eq!(fs::read(&copy).expect("copy still on disk"), b"same");
     let _ = fs::remove_file(dev.state.path().join("laid-by").join(".DS_Store"));

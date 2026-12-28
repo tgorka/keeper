@@ -1306,7 +1306,8 @@ impl LiveDrafts {
         let words = self.with_ending(WORDS);
         if !words.is_empty() {
             let state = self.dir.parent().unwrap_or(Path::new(""));
-            let laid_by = LaidBy::of_store(&Layout::under(state), &self.store);
+            let layout = Layout::under(state);
+            let laid_by = LaidBy::of_store(&layout, &self.store);
             match queue.load_raw() {
                 Ok(entries) => {
                     let queued_paths: std::collections::HashSet<PathBuf> = entries
