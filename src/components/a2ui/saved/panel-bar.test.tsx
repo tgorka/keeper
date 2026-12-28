@@ -1097,6 +1097,18 @@ describe("after a dismissal", () => {
     expect(screen.queryByText(UNHEARD_SENTENCE)).toBeNull();
   });
 
+  it("brings it back once, however often Undo is pressed while the notice fades", async () => {
+    await strip();
+    await press("Dismiss surface");
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    await act(async () => {
+      fireEvent.click(undo);
+      fireEvent.click(undo);
+    });
+    await screen.findByText("North hide");
+    expect(called("a2ui.surface_restore")).toHaveLength(1);
+  });
+
   it("says it in a slot as well", async () => {
     await slotted();
     await press(`Dismiss ${BIRDS_TITLE}`);

@@ -363,6 +363,26 @@ describe("another name", () => {
     expect(drive.files("harbor")).toEqual(before);
   });
 
+  it("rests its row until the list has it, and is no change by somebody else", async () => {
+    await begin();
+    const letGo = hold("accounts.domains");
+    await rename("First sweep", "Second sweep");
+    await said(words("“First sweep” is now called “Second sweep”."));
+    await more("First sweep");
+    const remove = button("Delete", item("First sweep"));
+    expect(rests(remove)).toBe(true);
+    await act(async () => fireEvent.click(remove));
+    // The other rows do not wait for it.
+    await more("At sunrise");
+    expect(rests(button("Delete", item("At sunrise")))).toBe(false);
+    await letGo();
+    await waitFor(() => expect(row("Second sweep")).toBeVisible());
+    await more("Second sweep");
+    await press("Delete", item("Second sweep"));
+    expect(await said(words("“Second sweep” is deleted from Harbor."))).toBeVisible();
+    expect(document.body).not.toHaveTextContent("Somebody changed");
+  });
+
   it("whose answer nobody can look up is never told as not done", async () => {
     await begin();
     drive.loseNextChange("cut");
@@ -563,6 +583,75 @@ describe("an act that ends after what it was done in is gone", () => {
     await undoOver();
   });
 
+  it("is undone once, however often Undo is pressed while its notice fades", async () => {
+    const { leave } = await begin();
+    const letGo = hold("files.delete");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    act(leave);
+    await letGo();
+    const undo = button("Undo", await over(DELETED));
+    await act(async () => {
+      fireEvent.click(undo);
+      fireEvent.click(undo);
+    });
+    await over("“First sweep” is back on Harbor.");
+    const sent = drive.calls.filter(({ operation }) => operation === "files.reverse");
+    expect(sent).toHaveLength(1);
+    expect(document.body).not.toHaveTextContent("Another file has the name");
+  });
+
+  it.each([
+    "Close",
+    "Restore beside",
+  ])("is said above a state of every panel's list that was opened meanwhile, before %s", async (leave) => {
+    draw(birds(2, 1, 8));
+    await save("harbor", "0650", "At-sunrise");
+    await save("harbor", "0712", "First-sweep");
+    render(<Toaster />);
+    resetA2uiAppForTest(store.transport);
+    startA2uiSurfaces();
+    const dialog = await everyPanel();
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    const letGo = hold("files.delete");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await act(async () => fireEvent.click(row("At sunrise")));
+    const beside = await within(dialog).findByRole("button", { name: "Restore beside" });
+    await letGo();
+    const line = await within(dialog).findByText(words(DELETED));
+    // No style is loaded here: what is hidden is so by its class.
+    expect(line.closest(".hidden")).toBeNull();
+    expect(document.querySelector("[data-saved-list]")?.closest(".hidden")).not.toBeNull();
+    await press("Undo", dialog);
+    await within(dialog).findByText(words("“First sweep” is back on Harbor."));
+    expect(drive.files("harbor")).toHaveProperty(PATH);
+    // It is read on meanwhile.
+    expect(beside).toBeInTheDocument();
+    await press(leave, dialog);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    if (leave !== "Close") await over("“At sunrise” is restored beside.");
+  });
+
+  it("is said over the window where every panel's list was closed with another state open", async () => {
+    draw(birds(2, 1, 8));
+    await save("harbor", "0650", "At-sunrise");
+    await save("harbor", "0712", "First-sweep");
+    render(<Toaster />);
+    resetA2uiAppForTest(store.transport);
+    startA2uiSurfaces();
+    const dialog = await everyPanel();
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    const letGo = hold("files.delete");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await act(async () => fireEvent.click(row("At sunrise")));
+    await within(dialog).findByRole("button", { name: "Restore beside" });
+    await closeDialog();
+    await letGo();
+    await undoOver();
+  });
+
   it("is said over the window and named, where the panel was dismissed", async () => {
     await begin();
     const letGo = hold("files.delete");
@@ -683,6 +772,54 @@ describe("a list that is slow to be read again", () => {
     await letGo();
     expect(await within(item("First sweep")).findByRole("group")).toBeVisible();
     expect(field).toHaveFocus();
+  });
+});
+
+describe("a deleted state that is there again", () => {
+  const id = () => row("First sweep").dataset.savedRow?.split(":").pop() ?? "";
+  /** The person, or another device, brings it back; nobody here hears of it. */
+  const reverse = async (entry: string) => {
+    const { client } = drive;
+    const target = { server: MEMORY_SERVER, domain: "harbor" };
+    const { events } = await client.call("files.history", {
+      target,
+      entity: entry,
+      after: "0",
+      limit: 100,
+    });
+    const last = events.at(-1) as { event: { id: string } };
+    await client.call("files.reverse", { target, event_id: last.event.id });
+  };
+
+  it("is shown by the next reading, once one was without it", async () => {
+    await begin();
+    const entry = id();
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await listed(4);
+    await reverse(entry);
+    await press(/^More for/, item("After the mist"));
+    await press("Delete", item("After the mist"));
+    await said(words("“After the mist” is deleted from Harbor."));
+    await waitFor(() => expect(row("First sweep")).toBeVisible());
+    expect(count()).toBe("Saved states 4");
+    await listed(4);
+  });
+
+  it("is shown where nobody can say whether Undo brought it back, and it did", async () => {
+    await begin();
+    const letGo = hold("files.ls");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await said(words("“First sweep” is deleted from Harbor."));
+    expect(rows()).toHaveLength(4);
+    drive.loseNextChange("cut");
+    await press("Undo");
+    // It waits for the listing too, to look whether it is there.
+    drive.setOffline(false);
+    await letGo();
+    await listed(5);
+    expect(row("First sweep")).toBeVisible();
   });
 });
 

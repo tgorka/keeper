@@ -80,6 +80,7 @@ export function rowActs({
   say,
   goTo,
   hide,
+  renamed,
 }: {
   gate: Gate;
   reload: () => Promise<unknown>;
@@ -88,6 +89,8 @@ export function rowActs({
   goTo: (key: string | null, lost?: "lost") => void;
   /** Takes a row out of the list before that is read again; `false`: it may be seen. */
   hide: (key: string, gone: boolean) => void;
+  /** `row` has another name by now, which the list does not know until it is read again. */
+  renamed: (row: SavedRow) => void;
 }): RowActs {
   /** Reads the list again, after the sentence and out of the gate: neither waits for an answer that may not come. */
   const follow = (key?: string) =>
@@ -114,9 +117,10 @@ export function rowActs({
   /** What `Undo` does; the notice runs it, in the gate as everything else. */
   const back = async (row: FileState, event: string): Promise<void> => {
     const outcome = await bringBack(driveOf(row), row, event);
+    // Where nobody can say whether it is back, the list shows what is read.
+    if (outcome.kind !== "not") hide(rowKey(row), false);
     follow(rowKey(row));
     if (outcome.kind === "done") {
-      hide(rowKey(row), false);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });
       return;
     }
@@ -159,6 +163,7 @@ export function rowActs({
         const file = renamedFile(row.path.slice(row.path.lastIndexOf("/") + 1), name);
         const { name: next } = readFileName(file);
         say({ text: `${quoted(row.name)} is now called ${quoted(next)}.` });
+        renamed(row);
         goTo(rowKey(row));
         follow(rowKey(row));
         return null;

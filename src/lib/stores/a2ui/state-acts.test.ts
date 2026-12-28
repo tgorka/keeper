@@ -334,6 +334,25 @@ describe("a removal", () => {
     expect(back).toHaveLength(1);
   });
 
+  it("brought back by two at once is back for both, and never in its own way", async () => {
+    const event = await removed();
+    const both = [bringBack(drive, sweep, event), bringBack(drive, sweep, event)];
+    expect((await Promise.all(both)).map(({ kind }) => kind)).toEqual(["done", "done"]);
+    const sent = memory.calls.filter(({ operation }) => operation === "files.reverse");
+    expect(sent).toHaveLength(2);
+    // Where nobody says by then what became of it, the list has it: it is no other file with its name.
+    memory.change("harbor", sweep.id, null);
+    let asked = 0;
+    const last: typeof drive.last = async (entry) => {
+      asked += 1;
+      if (asked > 1) throw new Error("no answer");
+      const was = await drive.last(entry);
+      await drive.reverse(event);
+      return was;
+    };
+    expect((await bringBack({ ...drive, last }, sweep, event)).kind).toBe("done");
+  });
+
   it("does not come back over a file that has its name now", async () => {
     const event = await removed();
     memory.write("harbor", at("0712-first-sweep"), "theirs");

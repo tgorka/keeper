@@ -26,6 +26,16 @@ import type { Notice } from "./panel-bar";
 /** Long enough to be read, reached and pressed; it waits while the pointer or the focus is on it. */
 const UNDO_MS = 12_000;
 
+/** Runs it at the first press alone: a notice can be pressed still while it fades. */
+function once<Args extends unknown[]>(run: (...args: Args) => Promise<void>) {
+  let pressed = false;
+  return (...args: Args): void => {
+    if (pressed) return;
+    pressed = true;
+    void run(...args);
+  };
+}
+
 /** What is said of a save whose form was closed meanwhile, or whose panel is gone. */
 export function sayLate(text: string): void {
   toast(text, { duration: UNDO_MS });
@@ -74,7 +84,7 @@ export async function wayTo(surfaceId: string): Promise<ShowAction | null> {
  */
 export async function sayOver({ text, undo, surfaceId }: Notice): Promise<void> {
   if (undo) {
-    toast(text, { duration: UNDO_MS, action: { label: "Undo", onClick: () => void undo() } });
+    toast(text, { duration: UNDO_MS, action: { label: "Undo", onClick: once(undo) } });
     return;
   }
   const show = surfaceId === undefined ? null : await wayTo(surfaceId);
@@ -124,7 +134,7 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
   const id = `a2ui-dismissed-${surfaceId}`;
   // Once it goes, the focus that leaves its button would say it anew.
   let over = false;
-  const undo = async (withKey: boolean) => {
+  const undo = once(async (withKey: boolean) => {
     over = true;
     toast.dismiss(id);
     try {
@@ -136,7 +146,7 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
       logSaved("a2ui.dismissed", error);
       toast.error(whyNot(error, "keeper could not bring the panel back."));
     }
-  };
+  });
   let given = !byKey;
   const say = (duration: number) => {
     if (over) return;
@@ -160,7 +170,7 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
           // sonner waits for the pointer alone.
           onFocus={() => say(Number.POSITIVE_INFINITY)}
           onBlur={() => say(UNDO_MS)}
-          onClick={(event) => void undo(event.detail === 0)}
+          onClick={(event) => undo(event.detail === 0)}
         >
           Undo
         </button>

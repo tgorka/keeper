@@ -330,13 +330,16 @@ export async function bringBack(
       logSaved("a2ui.saved_back", error);
       const why = refused(error);
       if (why !== null && why !== "behind") return not(why);
-      if (why === "behind") {
+      // Another press, or another device, may have brought it back meanwhile.
+      const now = await lookedUp(drive, state.id);
+      const done = now !== null && now.operation !== "delete";
+      if (why === "behind" && !done) {
         const named = (there: readonly FileEntry[]) =>
-          there.some((one) => fold(one.name) === fold(file));
+          there.some((one) => !back(one) && fold(one.name) === fold(file));
         await follows(drive, folder, named);
-        return not(named(await here(drive, folder)) ? "taken" : "refused");
+        if (named(await here(drive, folder))) return not("taken");
+        if (now !== null) return not("refused");
       }
-      const done = (await lookedUp(drive, state.id))?.operation === "restore";
       if (!done && !(await here(drive, folder)).some(back)) return { kind: "unknown" };
     }
   }

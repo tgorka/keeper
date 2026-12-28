@@ -107,6 +107,17 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
   const top = useRef<HTMLHeadingElement>(null);
   /** What was deleted and is in the last reading still. */
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
+  // Once it is in none any more: a state that comes back after that is seen.
+  useEffect(() => {
+    const local = device === null || device === "failed" ? NO_ROWS : device.states;
+    const read = [...local, ...(drives ?? []).flatMap((group) => group.states)].map(rowKey);
+    setHidden((was) => {
+      const still = [...was].filter((key) => read.includes(key));
+      return still.length === was.size ? was : new Set(still);
+    });
+  }, [device, drives]);
+  /** What got another name, as it was read before: a new reading has a new row for it. */
+  const [renamed, setRenamed] = useState<ReadonlySet<SavedRow>>(new Set());
   const kept = useMemo(
     () =>
       device === null || device === "failed"
@@ -204,6 +215,7 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
       setHidden(
         (was) => new Set([...[...was].filter((one) => one !== key), ...(gone ? [key] : [])]),
       ),
+    renamed: (row) => setRenamed((was) => new Set([...was, row])),
   });
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -256,6 +268,7 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
             tabbable={key === stop}
             part={open?.key === key ? open.part : null}
             acts={acts}
+            rests={acts.busy || renamed.has(row)}
             say={say}
             next={keys[place + 1] ?? keys[place - 1] ?? null}
             onPart={(part) => setOpen(part === null ? null : { key, part })}

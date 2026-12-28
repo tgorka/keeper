@@ -50,39 +50,39 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
           </DialogDescription>
         </div>
         <div
-          className={cn(
-            "flex min-h-0 flex-1 flex-col border-t border-border",
-            row !== null && "hidden",
-          )}
+          className={cn("flex min-h-0 flex-1 flex-col", row === null && "border-t border-border")}
         >
+          {/* Over both: what was begun in the list may end while a state is read. */}
           <NoticeLine notice={notice} gate={gate} />
-          <SavedList
-            states={states}
-            at={at}
-            shown={row === null}
-            surfaceId={null}
-            say={say}
-            gate={gate}
-            onOpen={(next) => {
-              say(null);
-              setAt(rowKey(next));
-              setRow(next);
-            }}
-          />
+          <div className={cn("flex min-h-0 flex-1 flex-col", row !== null && "hidden")}>
+            <SavedList
+              states={states}
+              at={at}
+              shown={row === null}
+              surfaceId={null}
+              say={say}
+              gate={gate}
+              onOpen={(next) => {
+                say(null);
+                setAt(rowKey(next));
+                setRow(next);
+              }}
+            />
+          </div>
+          {row !== null && (
+            <SavedRead
+              gate={gate}
+              key={rowKey(row)}
+              row={row}
+              surfaceId={null}
+              onBack={() => setRow(null)}
+              onDone={(notice) => {
+                setOpen(false);
+                if (notice !== null) void sayOver(notice);
+              }}
+            />
+          )}
         </div>
-        {row !== null && (
-          <SavedRead
-            gate={gate}
-            key={rowKey(row)}
-            row={row}
-            surfaceId={null}
-            onBack={() => setRow(null)}
-            onDone={(notice) => {
-              setOpen(false);
-              if (notice !== null) void sayOver(notice);
-            }}
-          />
-        )}
       </DialogContent>
     </Dialog>
   );

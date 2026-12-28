@@ -37,6 +37,7 @@ export function SavedListRow({
   tabbable,
   part,
   acts,
+  rests,
   say,
   next,
   onPart,
@@ -51,6 +52,8 @@ export function SavedListRow({
   tabbable: boolean;
   part: RowPart | null;
   acts: RowActs;
+  /** Nothing can be done with it now: an act runs, or it is not read again yet under its new name. */
+  rests: boolean;
   say: Say;
   /** The row that has the focus once this one is gone. */
   next: string | null;
@@ -167,8 +170,8 @@ export function SavedListRow({
                   type="button"
                   variant="outline"
                   size="sm"
-                  {...resting(acts.busy)}
-                  onClick={() => !acts.busy && show("rename")}
+                  {...resting(rests)}
+                  onClick={() => !rests && show("rename")}
                 >
                   Rename…
                 </Button>
@@ -177,9 +180,9 @@ export function SavedListRow({
                 type="button"
                 variant="outline"
                 size="sm"
-                {...resting(acts.busy)}
-                aria-busy={acts.busy}
-                onClick={() => !acts.busy && (asks ? show("ask") : remove(false))}
+                {...resting(rests)}
+                aria-busy={rests}
+                onClick={() => !rests && (asks ? show("ask") : remove(false))}
               >
                 {row.from === "device" ? "Delete local copy…" : asks ? "Delete…" : "Delete"}
               </Button>
