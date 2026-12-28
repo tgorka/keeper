@@ -25,3 +25,10 @@ export function talkBounds(
     height: ask.top + ask.height - top,
   };
 }
+
+/** Whether two boxes share any of the map. */
+export const meet = (a: Rect, b: Rect): boolean =>
+  a.left < b.left + b.width &&
+  b.left < a.left + a.width &&
+  a.top < b.top + b.height &&
+  b.top < a.top + a.height;
