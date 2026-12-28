@@ -107,7 +107,10 @@ export function editCounts() {
     else files.add(key);
   };
   for (const { key, kind } of held.values()) add(key, kind);
-  for (const draft of kept) add(draft.key, draft.kind ?? "session");
+  for (const draft of kept) {
+    if (draft.kind === undefined) unsent.add(draft.key);
+    else add(draft.key, draft.kind);
+  }
   if (newSession || sessions.size) kinds.add("session");
   if (threads) kinds.add("thread");
   return {

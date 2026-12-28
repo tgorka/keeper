@@ -24,6 +24,7 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import { companionShell } from "@/lib/contributions/journey-shell";
 import { type CoreWatch, coreClient } from "@/lib/core";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { HandleKindVm } from "@/lib/ipc/gen/HandleKindVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openKeeperLink } from "@/lib/links/open-link";
@@ -494,7 +495,14 @@ export function peopleVm(state: PeoplePlaceState): PlaceVm | null {
               },
             ],
       fields: [
-        { id: "name", label: "Name", value: name, placeholder: "Find by name", change: go.narrow },
+        {
+          id: "name",
+          label: "Name",
+          value: name,
+          placeholder: "Find by name",
+          change: go.narrow,
+          typed: NOTHING_TO_KEEP,
+        },
       ],
       acts: unread.length > 0 ? [tryAgain] : [],
       rows,

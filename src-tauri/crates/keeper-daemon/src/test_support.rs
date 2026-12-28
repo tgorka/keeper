@@ -633,6 +633,12 @@ impl Discovers {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// From the next discovery on, the server knows this device again.
+    pub fn know_again(&self) {
+        self.removed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// From the next discovery on, the person is in the domain no more.
     pub fn leave(&self) {
         self.left.store(true, std::sync::atomic::Ordering::SeqCst);

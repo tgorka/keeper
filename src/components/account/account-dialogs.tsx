@@ -33,6 +33,7 @@ import { useReturnFocus } from "@/hooks/use-return-focus";
 import { useSignOut } from "@/hooks/use-sign-out";
 import { isBeeperAccount } from "@/lib/beeper";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { AccountVm } from "@/lib/ipc/client";
 import { followPresses, meantForAnother } from "@/lib/presses";
 import {
@@ -181,14 +182,18 @@ function SignOutDialog({
             {armed ? (
               <>
                 This permanently deletes {userId}'s entire local archive from this Mac — its
-                messages and search history cannot be recovered. Your other accounts are unaffected.
-                Type <span className="font-medium text-foreground">{userId}</span> to confirm.
+                messages and search history cannot be recovered. What you typed and have not sent
+                goes with it. Your other accounts are unaffected. Type{" "}
+                <span className="font-medium text-foreground">{userId}</span> to confirm.
               </>
             ) : (
               <>
                 You'll be signed out of {userId} on this device. Your local archive stays on this
-                Mac and your other accounts keep syncing. Content that was never synced and
-                decrypted before you sign out is not recoverable.
+                Mac and your other accounts keep syncing. Drafts in its chats and messages that have
+                not gone out yet are deleted from this device. Other text you typed and have not
+                sent, such as an answer in a thread or an edited message, stays on it, and only this
+                account sees it when you sign in again. Content that was never synced and decrypted
+                before you sign out is not recoverable.
               </>
             )}
           </AlertDialogDescription>
@@ -197,6 +202,7 @@ function SignOutDialog({
         {armed && (
           <div className="flex flex-col gap-2">
             <Input
+              {...NOTHING_TO_KEEP}
               aria-label={`Type ${userId} to confirm deletion`}
               autoComplete="off"
               value={typedIdentity}

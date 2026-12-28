@@ -44,6 +44,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import {
   type NoteAttachTargetVm,
   notesAttachSources,
@@ -230,6 +231,7 @@ export function AttachToNoteDialog({ vaultId, sources, onClose }: AttachToNoteDi
         </DialogHeader>
 
         <Input
+          {...NOTHING_TO_KEEP}
           aria-label={ATTACH_SEARCH_LABEL}
           placeholder={ATTACH_SEARCH_LABEL}
           value={query}

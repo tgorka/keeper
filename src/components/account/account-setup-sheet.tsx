@@ -45,6 +45,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { reportFrontendError } from "@/lib/crash-report";
+import { SECRET } from "@/lib/field-marks";
 import {
   type AccountSetupVm,
   accountCancelSignIn,
@@ -251,6 +252,7 @@ export function SetupLinkField({ id }: { id: string }) {
       <Label htmlFor={id}>{SETUP_LINK_LABEL}</Label>
       <div className="flex flex-wrap gap-2">
         <Input
+          {...SECRET}
           id={id}
           className="min-w-48 flex-1 font-mono"
           autoComplete="off"

@@ -10,6 +10,7 @@ import {
   agentsSessionsSubscribe,
   agentsSessionsUnsubscribe,
 } from "@/lib/ipc/client";
+import { keepsTextsOf } from "@/lib/kept-store-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** What the person had written in New session, kept while another screen is shown. */
@@ -189,6 +190,16 @@ export const agentSessionsStore = createStore<AgentSessionsState>()((set) => ({
   startNew: () => set({ selected: null, gone: null, newSession: null, creating: true }),
   keepNewDraft: (newDraft) => set({ newDraft }),
 }));
+
+const keepNew = keepsTextsOf(() => agentSessionsStore.setState({ newDraft: null }));
+agentSessionsStore.subscribe(({ newDraft }, before) => {
+  if (newDraft === before.newDraft) return;
+  keepNew.now(
+    newDraft === null
+      ? []
+      : [{ of: "new session", name: "New agent session", text: newDraft.body }],
+  );
+});
 
 export function useAgentSessionsStore<T>(selector: (state: AgentSessionsState) => T): T {
   return useStore(agentSessionsStore, selector);

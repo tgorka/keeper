@@ -532,12 +532,12 @@ export function AppShell() {
       )}
       {newChatMounted && (
         <Suspense fallback={null}>
-          <LazyNewChatDialog />
+          <LazyNewChatDialog key={editors} />
         </Suspense>
       )}
       {transcriptMounted && (
         <Suspense fallback={null}>
-          <LazyTranscribeAFileHost />
+          <LazyTranscribeAFileHost key={editors} />
         </Suspense>
       )}
       {commandPaletteMounted && (

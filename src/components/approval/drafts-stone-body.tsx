@@ -14,6 +14,7 @@ import {
   keepBeside,
   keepWords,
   listedOf,
+  ownWords,
   requery,
   roomNameOf,
   rowKey,
@@ -28,11 +29,12 @@ import { FOCUS_RING } from "@/components/ui/focus-ring";
 import { Textarea } from "@/components/ui/textarea";
 import { useUnkeptFile } from "@/lib/close-edits";
 import { forgetReplaced, writesWhenAsked } from "@/lib/draft-writes";
+import { KEPT } from "@/lib/field-marks";
 import { formatDraftAge } from "@/lib/format-time";
 import { goToView } from "@/lib/go-to-view";
 import type { ApprovalDraftVm } from "@/lib/ipc/client";
 import { settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
-import { HeldWords } from "@/lib/kept-texts";
+import type { HeldWords } from "@/lib/kept-texts";
 import { openRoom } from "@/lib/open-room";
 import { accountsStore, useAccountsStore } from "@/lib/stores/accounts";
 import {
@@ -228,7 +230,7 @@ function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps)
 
   /** Whose words these are is decided with the first of them. */
   const holdWords = (): HeldWords => {
-    held.current ??= new HeldWords("message", wordsKey(draft), () => wordsName(draft));
+    held.current ??= ownWords(draft);
     void held.current.turn;
     return held.current;
   };
@@ -262,6 +264,15 @@ function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps)
     write(null);
     setField(null);
   };
+
+  // Typed back to what the draft says, or emptied: what was written of it meanwhile is over, for nobody would miss it.
+  const hadWords = useRef(false);
+  useLayoutEffect(() => {
+    if (hadWords.current && !hasWords && held.current !== null) {
+      settleDraft(held.current, version.current);
+    }
+    hadWords.current = hasWords;
+  }, [hasWords]);
 
   // Text that is not in the draft outlives a quit and a lock like any other.
   useUnkeptFile(hasWords, wordsKey(draft), "message");
@@ -418,6 +429,7 @@ function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps)
         {field !== null ? (
           <Textarea
             {...NO_TEXT_SUBSTITUTION}
+            {...KEPT}
             autoFocus={field === "asked"}
             aria-label={`Edit draft for ${name ?? "this room"}`}
             // What is on its way is what stands here.

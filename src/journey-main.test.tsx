@@ -9,6 +9,8 @@ import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverInput } from "@/lib/core/gen/operations";
+import { hasWords } from "@/lib/hand-over";
+import { journeyClose, journeyHoldClose } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../dev/river-fixture";
 import {
@@ -18,6 +20,13 @@ import {
   NOT_A_NODE_SENTENCE,
   RESOLVING_CRUMB,
 } from "./journey-main";
+
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<object>()),
+  journeyHoldClose: vi.fn(async () => {}),
+  journeyClose: vi.fn(async () => {}),
+  windowEditsOpen: vi.fn(() => new Promise(() => {})),
+}));
 
 const JOURNAL_LINK = `keeper://d/tgdrive/node/${RIVER_IDS.journal}`;
 const VIEW_LINK = `keeper://view/journey?focus=${encodeURIComponent(JOURNAL_LINK)}`;
@@ -66,6 +75,20 @@ describe("the journey window's entry", () => {
     render(<JourneyWindow search="" />);
     act(() => void toast.error("The disk is full. Save the file."));
     expect(await screen.findByText("The disk is full. Save the file.")).toBeVisible();
+  });
+
+  it("finishes its own close while something typed in it is nowhere else", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const { unmount } = render(<JourneyWindow search="" />);
+    expect(journeyHoldClose).not.toHaveBeenCalled();
+    const over = hasWords();
+    const closes = vi.mocked(journeyHoldClose).mock.lastCall?.[0];
+    closes?.();
+    await waitFor(() => expect(journeyClose).toHaveBeenCalledOnce());
+    over();
+    expect(vi.mocked(journeyHoldClose).mock.lastCall).toEqual([null]);
+    unmount();
+    vi.unstubAllGlobals();
   });
 
   it("reads its link from the URL and titles a focus", () => {

@@ -129,6 +129,13 @@ pub enum LocalRefusal {
     Left { domain: String },
 }
 
+/// Why no drive of a domain opens while the server does not know this device. It may have been
+/// removed there, or something else answers at the address for a while.
+pub const UNKNOWN_DEVICE_SENTENCE: &str = "The server does not recognise this device, so its \
+     drives are closed here, and nothing is sent or fetched. keeper keeps asking by itself, and \
+     what waits to be sent stays here. If someone removed this device there, Settings says how to \
+     connect it again.";
+
 /// The sentence a person reads after leaving a domain (AC9, UX-DR-E119-6).
 pub const LEFT_SENTENCE: &str = "You are no longer a member of this domain. Its cached files \
      were deleted from this device, and none of its files can be opened or fetched here. Files \
