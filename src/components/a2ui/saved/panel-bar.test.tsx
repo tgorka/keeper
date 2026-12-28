@@ -210,7 +210,10 @@ describe("the question before a save to a drive", () => {
     expect(path).toMatch(/^files\/panels\/Dawn-bird-count\/\d{4}-.*-At-sunrise\.panel\.json$/);
     expect(JSON.parse(text)).toMatchObject({ state: birds(2, 1, 8), title: BIRDS_TITLE });
     expect(text).not.toContain(NOTE);
-    expect(called("a2ui.state_export")).toEqual([{ surface_id: BIRDS_ID }]);
+    // Nothing typed is asked for; the conversation's id is, for nobody else reads this drive.
+    expect(called("a2ui.state_export")).toEqual([
+      { surface_id: BIRDS_ID, include_conversation_id: true },
+    ]);
     expect(JSON.parse(text)).not.toHaveProperty("tags");
     expect(screen.getByRole("button", { name: /^Saved states 1/ })).toBeInTheDocument();
   });
