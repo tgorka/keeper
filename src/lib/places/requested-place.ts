@@ -43,6 +43,11 @@ export interface LocatedRiverNode {
 }
 
 export interface RequestRiverNodeOptions {
+  /**
+   * A file is opened over the stone it lies on, and not only picked there. As a function it is asked
+   * before the map moves and again before the file opens: `false`, and neither happens any more.
+   */
+  open?: boolean | (() => boolean);
   /** Runs instead of the map's own refusal where it does not know the node, or not on this device. */
   onMissing?: () => void;
   /** Runs once the River actually arrives on the target node (`located !== null` and matching `seq`). */
@@ -75,6 +80,15 @@ export const requestedNodeStore = createStore<RequestedNodeState>()(() => ({
 
 let pendingPlaceMeta: { seq: number; own: boolean; onArrive?: () => void } | null = null;
 let pendingNodeMeta: (RequestRiverNodeOptions & { seq: number }) | null = null;
+/** What the walk of the map in this window tells: the ticket every step takes anew. */
+export interface MapTurns {
+  ticket(): number;
+}
+let turns: { readonly current: MapTurns } | null = null;
+
+/** How often the person moved on the map in this window, while there is one. */
+export const mapTurn = (): number => turns?.current.ticket() ?? 0;
+
 let inFlightPlaceSeq: number | null = null;
 let inFlightNodeSeq: number | null = null;
 
@@ -114,6 +128,11 @@ function forgetRequest(): void {
       placeId === null && !activeInFlight ? { placeId, seq } : { placeId: null, seq: seq + 1 },
     true,
   );
+}
+
+/** The request made with this `open` is not wanted any more. One the map has taken asks `open` itself. */
+export function forgetNodeRequestOf(open: () => boolean): void {
+  if (pendingNodeMeta?.open === open) forgetNodeRequest();
 }
 
 function forgetNodeRequest(): void {
@@ -358,12 +377,25 @@ export function useRequestedPlace(
  * on a restored visit. Fires `onArrive` only when `goNodeLink` commits arrival on the node.
  */
 export function useRequestedNode(
-  goNodeLink: (link: string, onMissing?: () => void) => Promise<LocatedRiverNode | null>,
+  goNodeLink: (
+    link: string,
+    onMissing?: () => void,
+    open?: RequestRiverNodeOptions["open"],
+  ) => Promise<LocatedRiverNode | null>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
+  walk: { readonly current: MapTurns } | null = null,
 ): void {
   const goNodeRef = useRef(goNodeLink);
   goNodeRef.current = goNodeLink;
+
+  useEffect(() => {
+    if (detached || walk === null) return;
+    turns = walk;
+    return () => {
+      if (turns === walk) turns = null;
+    };
+  }, [detached, walk]);
 
   useEffect(() => {
     if (detached || landing === null) return;
@@ -377,12 +409,16 @@ export function useRequestedNode(
       requestedNodeStore.setState({ link: null, seq });
       const missing = meta?.onMissing;
       // Whoever asked for something else meanwhile is not sent to where this one would have led.
-      const going =
-        missing === undefined
+      const onMissing =
+        missing &&
+        (() => {
+          if (requestedNodeStore.getState().seq === seq) missing();
+        });
+      const going = meta?.open
+        ? goNodeRef.current(link, onMissing, meta.open)
+        : onMissing === undefined
           ? goNodeRef.current(link)
-          : goNodeRef.current(link, () => {
-              if (requestedNodeStore.getState().seq === seq) missing();
-            });
+          : goNodeRef.current(link, onMissing);
       void going.then(
         (located) => {
           if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
@@ -427,4 +463,5 @@ export function resetRequestedPlaceForTest(): void {
   inFlightNodeSeq = null;
   requestedPlaceStore.setState({ placeId: null, seq: 0 }, true);
   requestedNodeStore.setState({ link: null, seq: 0 });
+  turns = null;
 }

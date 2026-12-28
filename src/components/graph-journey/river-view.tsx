@@ -80,6 +80,7 @@ import { openSetting } from "@/lib/open-setting";
 import { giveFocusBack } from "@/lib/places/question-focus";
 import {
   type LocatedRiverNode,
+  type RequestRiverNodeOptions,
   useRequestedNode,
   useRequestedPlace,
 } from "@/lib/places/requested-place";
@@ -2254,6 +2255,8 @@ export default function RiverView({
   /** The question of the answer that stands, and whether the open file stands before it. */
   const answering = found === null ? null : askedFor(found);
   const filed = file.shown(answering);
+  const openShown = useRef(openLeaf);
+  openShown.current = filed ? openLeaf : null;
   /** From an answer to the stone under it nothing is left, not even a file that is open there. */
   const endsAnswer = (to: string | GraphRiverNodeVm) =>
     standing && (typeof to === "string" ? to : to.id) === frame?.focus;
@@ -2645,6 +2648,11 @@ export default function RiverView({
   onPlaceRef.current = onPlace;
   const shownHiddenRef = useRef(shown.hidden);
   shownHiddenRef.current = shown.hidden;
+  /** They stay where they are: what is on its way does not come, nor what a step back would put back with it. */
+  const stayHere = () => {
+    walk.landing.current = null;
+    river.stay();
+  };
 
   /**
    * Navigate to a node of the map once any open file has approved leaving. A drive that is hidden comes
@@ -2656,12 +2664,14 @@ export default function RiverView({
   ) => {
     const liveFrame = frameRef.current;
     if (liveFrame === null) return;
-    if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
-      river.toggleDrive(drive);
-    }
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
     const there = isStone(atlasRef.current, liveFrame.focus, to);
+    // A travel still on its way would take them from here as it lands.
+    if (there && river.asked.focus !== shown.focus) stayHere();
+    if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
+      river.toggleDrive(drive);
+    }
     // The stone's own name, where `to` is folded into it: the walk and the selection know it by that.
     const at = there ? liveFrame.focus : to;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
@@ -2738,6 +2748,7 @@ export default function RiverView({
   const followNodeLink = async (
     link: string,
     onMissing?: () => void,
+    open?: RequestRiverNodeOptions["open"],
   ): Promise<LocatedRiverNode | null> => {
     const previous = awaitingNodeArrival.current;
     if (previous !== null) {
@@ -2746,54 +2757,87 @@ export default function RiverView({
     }
     const asked = walk.press();
     const state = await places.links.read(link);
-    if (asked !== walk.ticket()) return null;
+    const may = () => typeof open !== "function" || open();
+    // Asked before anything of theirs is left, and again wherever time has passed.
+    if (asked !== walk.ticket() || !may()) return null;
     if (typeof state === "string") {
       if (onMissing === undefined) setRefusal(ASTRAY[state]);
       else onMissing();
       return null;
     }
-    return new Promise<LocatedRiverNode | null>((resolve) => {
-      file.leave(
-        () => {
-          const liveFrame = frameRef.current;
-          if (liveFrame === null || asked !== walk.ticket()) {
-            resolve(null);
-            return;
-          }
-          const { hit, drive } = state;
-          const targetDriveKey = driveKey(drive);
-          const hiddenBefore = shownHiddenRef.current.includes(targetDriveKey);
-          const folder = hit.node.kind === "Collection";
-          const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-          const there = isStone(atlasRef.current, liveFrame.focus, to);
-          const rawPlace = atlasRef.current
-            ?.placesOf(hit.node.id)
-            .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
-          const located: LocatedRiverNode = {
-            server: drive.server,
-            domain: drive.domain,
-            node: rawPlace?.id ?? hit.node.id,
-            title: hit.node.title,
+    const { node, path } = state.hit;
+    // An address outside keeper is opened by a press alone, and here nobody pressed it.
+    const opens = Boolean(open) && node.kind !== "Collection" && node.source === undefined;
+    // Open before them already: there is nothing to leave for it.
+    const leaf = openShown.current;
+    if (
+      opens &&
+      leaf !== null &&
+      atlasRef.current?.idOf(leaf.place.drive, leaf.place.id) === node.id
+    ) {
+      setOpened(null);
+      return { ...state.drive, node: leaf.place.id, title: node.title };
+    }
+    return new Promise<LocatedRiverNode | null>((done) => {
+      const resolve = (located: LocatedRiverNode | null) => {
+        if (located !== null && opens && !may()) return done(null);
+        if (located !== null && opens) {
+          // What stands over the map, as a room's chat, would lie over the file.
+          setOpened(null);
+          openedNow.current(node, path, "inside");
+        }
+        done(located);
+      };
+      const stays = () => resolve(null);
+      const go = () => {
+        const liveFrame = frameRef.current;
+        if (liveFrame === null || asked !== walk.ticket()) return stays();
+        const { hit, drive } = state;
+        const targetDriveKey = driveKey(drive);
+        const hiddenBefore = shownHiddenRef.current.includes(targetDriveKey);
+        const folder = hit.node.kind === "Collection";
+        const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
+        const there = isStone(atlasRef.current, liveFrame.focus, to);
+        const rawPlace = atlasRef.current
+          ?.placesOf(hit.node.id)
+          .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
+        const located: LocatedRiverNode = {
+          server: drive.server,
+          domain: drive.domain,
+          node: rawPlace?.id ?? hit.node.id,
+          title: hit.node.title,
+        };
+        navigateToNode(state);
+        // A file is opened once the map has drawn that the one before it is gone: Back leads by both.
+        const at = there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current;
+        if (at && !opens) {
+          resolve(located);
+        } else {
+          awaitingNodeArrival.current = {
+            targetId: to,
+            driveKey: targetDriveKey,
+            ticket: walk.ticket(),
+            located,
+            resolve,
           };
-          navigateToNode(state);
-          if (there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current) {
-            resolve(located);
-          } else {
-            awaitingNodeArrival.current = {
-              targetId: to,
-              driveKey: targetDriveKey,
-              ticket: walk.ticket(),
-              located,
-              resolve,
-            };
-          }
-        },
-        () => resolve(null),
-      );
+        }
+      };
+      const door = file.door.current;
+      if (door === null) go();
+      // It may think long, and they may write in it by then: it is closed only once it is sure they go.
+      else
+        door.ask(
+          () => (asked === walk.ticket() && may() ? door.closeApproved(go) : stays()),
+          stays,
+        );
     });
   };
-  const goNodeLink = async (link: string, onMissing?: () => void) => {
-    const located = await followNodeLink(link, onMissing);
+  const goNodeLink = async (
+    link: string,
+    onMissing?: () => void,
+    open?: RequestRiverNodeOptions["open"],
+  ) => {
+    const located = await followNodeLink(link, onMissing, open);
     // A room that was left for it gave the focus to nobody, for where it led would have it.
     if (located === null && document.activeElement === document.body) {
       viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
@@ -2807,6 +2851,11 @@ export default function RiverView({
     if (asked !== walk.ticket()) return;
     if (typeof state === "string") {
       setRefusal(ASTRAY[state]);
+      return;
+    }
+    // Named as a file, and a folder now: that is gone to.
+    if (state.hit.node.kind === "Collection") {
+      goNode(state, through);
       return;
     }
     setRefusal(null);
@@ -2861,7 +2910,7 @@ export default function RiverView({
     });
   };
   useRequestedPlace(places.byId, goPlace, detached, frame && room === null ? walk.landing : null);
-  useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null);
+  useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null, walkedRef);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -3366,6 +3415,8 @@ export default function RiverView({
   // that domain. A detached window never does.
   const { goTo: goToNode, failures } = river;
   const { leave: leaveFile, open: putFile } = file;
+  const { leave: leaveRawFile } = rawFile;
+  const { press, ticket } = walk;
   const { leave: leaveHere } = walk;
   const goTo = useCallback(
     (to: RiverFocus) => {
@@ -3412,6 +3463,8 @@ export default function RiverView({
     openLeaf,
     atlas,
     revisit: river.revisit,
+    stay: stayHere,
+    door: file.door,
     ask: search.ask,
     endSearch: search.end,
     room,
@@ -3420,13 +3473,26 @@ export default function RiverView({
   agentShowRef.current = agentShow;
   useEffect(() => {
     if (detached) return;
+    /** The very file they had open before stays as it is, with what they wrote in it. */
+    const stays = (snap: AgentRiverSnap): boolean => {
+      const { openLeaf: open } = agentShowRef.current;
+      return open !== null && snap.openLeaf !== null && samePlace(open.place, snap.openLeaf.place);
+    };
+    const leave = (raw: unknown, go: () => void) => {
+      if (stays(raw as AgentRiverSnap)) return go();
+      const asked = press();
+      leaveRawFile(() => {
+        // Asked for something else while the file thought: that stands now.
+        if (asked === ticket()) go();
+      });
+    };
     const restore = (raw: unknown) => {
       const snap = raw as AgentRiverSnap | null;
       if (snap === null) return;
       const cur = agentShowRef.current;
       if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
       else cur.endSearch();
-      putFile(snap.openLeaf);
+      if (!stays(snap)) putFile(snap.openLeaf);
       setSelection(snap.selection);
       void cur.revisit(snap.request, snap.bankOffset);
     };
@@ -3441,6 +3507,8 @@ export default function RiverView({
           openLeaf: cur.openLeaf,
         };
       },
+      penDown: () => agentShowRef.current.door.current?.penDown() === true,
+      leave,
       restore,
     });
     const pending = takePendingRiverRestore();
@@ -3473,6 +3541,8 @@ export default function RiverView({
         (d) => d.domain === active.domain && (active.server === "" || d.server === active.server),
       );
       const drives = [matched ? driveKey(matched) : `${active.server} ${active.domain}`];
+      // A travel still on its way would end the search as it lands.
+      cur.stay();
       if (active.kind === "search") {
         cur.ask({ ...NO_QUESTION, how: "best", text: active.query, drives, literal: true });
       } else {
@@ -3485,7 +3555,7 @@ export default function RiverView({
       unregister();
       unsub();
     };
-  }, [detached, failures, goTo, putFile]);
+  }, [detached, failures, goTo, putFile, leaveRawFile, press, ticket]);
 
   // A row picked, a filter or a search begun after a link was opened is the later choice: the map may
   // still arrive, but the link's note is not selected over it. What stood there before is not one.

@@ -204,7 +204,7 @@ describe("what each cause says, and where it leads", () => {
     expect(of({ sync: { ...conflicted(COPY), originals } })[0]).toMatchObject({
       title: "Two versions of Harbor project brief",
       covers: [`sync:conflict:neuradrive:${COPY}`],
-      lead: { to: "node", link },
+      lead: { to: "file", link },
       atMs: Date.UTC(2026, 11, 22, 8),
     });
   });
