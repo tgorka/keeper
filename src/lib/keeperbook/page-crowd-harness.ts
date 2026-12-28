@@ -849,9 +849,8 @@ export function play(
     for (const line of husksOf(after).keys()) {
       if (!emptySince.has(line)) emptySince.set(line, clock);
     }
-    for (const [line, id] of husksOf(before)) {
+    for (const id of husksOf(before).values()) {
       if (after.includes(`id="${id}"`)) continue;
-      const _age = clock - (emptySince.get(line) ?? clock);
       // What was heard in the middle of an act is not told from what the act did.
       ledger.swept.add(id.split(".")[0]);
       acts["husk swept"] = (acts["husk swept"] ?? 0) + 1;

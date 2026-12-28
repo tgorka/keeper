@@ -75,7 +75,11 @@ export function actBetween(
   const [stoodBefore, standsAfter] = [standing(before), standing(after)];
   for (const id of new Set(touched ?? [...before.elements.keys(), ...after.elements.keys()])) {
     const [was, is] = [before.elements.get(id), after.elements.get(id)];
-    if (was !== is) elements.push({ id, before: stoodBefore(id), after: standsAfter(id) });
+    if (was === is) continue;
+    const [old, now] = [stoodBefore(id), standsAfter(id)];
+    if (old === null || now === null || old.band !== now.band || old.line !== now.line) {
+      elements.push({ id, before: old, after: now });
+    }
   }
   const act: { -readonly [K in keyof PageAct]: PageAct[K] } = { elements };
   if (before.bands !== after.bands) {
@@ -528,9 +532,10 @@ function ofOneWriter(acts: readonly PageAct[], how: Replay): (id: string) => boo
 /** The page without the loose letters that the acts to be done again put into a box. */
 function withoutMoved(text: string, acts: readonly PageAct[], how: Replay): string {
   return acts.reduce((now, { moved, elements }, index) => {
-    if (moved === undefined || elements.length === 0 || how.isThere?.(index) === true) return now;
+    if (moved === undefined || how.isThere?.(index) === true) return now;
+    const added = elements.filter(({ before, after }) => before === null && after !== null);
     // The box is there: its letters went from where they lay in the same change.
-    if (elements.some(({ id }) => now.includes(`id="${id}`))) return now;
+    if (added.length === 0 || added.some(({ id }) => now.includes(`id="${id}`))) return now;
     return moved.reduce(withoutLoose, now);
   }, text);
 }

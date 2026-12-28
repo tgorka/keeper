@@ -1,7 +1,8 @@
 /** A text box somebody else removed, on a page that is open live here (docs/keeperbook.md, "Changing a page"). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hasTraces, parsePage } from "../format";
-import type { PageModel, TextElement } from "../types";
+import { plainWords } from "../sanitize";
+import { BAND_HEIGHT, type PageModel, type TextElement } from "../types";
 import type { FakeDrive } from "./fake-drive";
 import { band, page, pid, stroke, words } from "./page-fixture";
 import { TIMES } from "./page-session";
@@ -201,5 +202,238 @@ describe("a box this person has just written in", () => {
       expect(parsePage(text).elements.has(mine.id)).toBe(false);
       expect(hasTraces(text, mine.id)).toBe(false);
     }
+  });
+});
+
+describe("words typed into a box that somebody else removes", () => {
+  const boxesOf = (text: string): TextElement[] =>
+    [...parsePage(text).elements.values()].filter((one): one is TextElement => one.type === "text");
+  const wordsOf = (text: string): string[] => boxesOf(text).map((one) => plainWords(one.html));
+  const topOf = (text: string, box: TextElement): number => {
+    const doc = parsePage(text);
+    return doc.bands.findIndex((one) => one.id === box.band) * BAND_HEIGHT + box.y;
+  };
+  const openTwin = async (source: Device = device) => {
+    const twin = source.twin();
+    const session = await (await twin.window()).open();
+    return { twin, session };
+  };
+
+  it("moves the loose letters into a new box in one change, and survives a kill at any point", async () => {
+    const typist = await window.open();
+    const { twin: removerDevice, session: remover } = await openTwin();
+    await pass(1_000);
+
+    removerDevice.drive.offline = true;
+    typist.model.apply({ kind: "text", id, html: "Buy milk fresh" });
+    await pass(300);
+
+    const callsBefore = drive.calls.length;
+    remover.model.apply({ kind: "remove", ids: [id] });
+    await pass(300);
+    removerDevice.drive.back();
+    await pass(500);
+
+    // One live_edit both cuts the loose letters and inserts the new box line.
+    const takeInEdit = drive.calls
+      .slice(callsBefore)
+      .find(
+        (call) =>
+          call.operation === "files.live_edit" &&
+          Array.isArray(call.input.splices) &&
+          call.input.splices.some(
+            (s: { insert?: string }) => typeof s.insert === "string" && s.insert.includes("left-"),
+          ),
+      );
+    expect(takeInEdit).toBeDefined();
+    const splices = takeInEdit?.input.splices as { from: number; to: number; insert: string }[];
+    expect(splices.some((s) => s.to > s.from && s.insert === "")).toBe(true);
+    expect(splices.some((s) => s.insert.includes("left-") && s.insert.includes("fresh"))).toBe(
+      true,
+    );
+
+    expect(wordsOf(typist.model.text)).toEqual(["fresh"]);
+    expect(wordsOf(remover.model.text)).toEqual(["fresh"]);
+    expect(parsePage(liveText()).unread.size).toBe(0);
+    removerDevice.kill();
+  });
+
+  it("leaves either the loose letters or the new box, never neither, if killed mid-write", async () => {
+    const typist = await window.open();
+    const { twin: removerDevice, session: remover } = await openTwin();
+    await pass(1_000);
+
+    removerDevice.drive.offline = true;
+    typist.model.apply({ kind: "text", id, html: "Buy milk fresh" });
+    await pass(300);
+
+    // Slow the disk so the kill lands while takeIn's journal write is in flight.
+    device.disk.slowMs = 30;
+    remover.model.apply({ kind: "remove", ids: [id] });
+    await pass(300);
+    removerDevice.drive.back();
+    await pass(10);
+    device.kill();
+    device.disk.slowMs = 0;
+    await pass(50);
+
+    const again = await (await device.window()).open();
+    await pass(1_000);
+    expect(again.model.text).toContain("fresh");
+    expect(liveText()).toContain("fresh");
+    removerDevice.kill();
+  });
+
+  it("replays a killed window's move into one box without bringing the removed box back", async () => {
+    const typist = await window.open();
+    const { twin: removerDevice, session: remover } = await openTwin();
+    await pass(1_000);
+
+    removerDevice.drive.offline = true;
+    typist.model.apply({ kind: "text", id, html: "Buy milk fresh" });
+    await pass(300);
+
+    remover.model.apply({ kind: "remove", ids: [id] });
+    await pass(300);
+    // Hold the typist's live_edit so takeIn writes its journal entry but dies before sending it.
+    // Hold the typist's live_edit so takeIn writes its journal entry but dies before sending it.
+    const release = drive.hold("files.live_edit");
+    removerDevice.drive.back();
+    await pass(50);
+    device.kill();
+    release();
+
+    const again = await (await device.window()).open();
+    await pass(1_000);
+
+    expect(wordsOf(again.model.text)).toEqual(["fresh"]);
+    expect(wordsOf(liveText())).toEqual(["fresh"]);
+    expect(parsePage(liveText()).elements.has(id)).toBe(false);
+    expect(parsePage(liveText()).unread.size).toBe(0);
+    removerDevice.kill();
+  });
+
+  it("moves only each window's own words when two people type into one removed box", async () => {
+    const alice = await window.open();
+    const { twin: bobDevice, session: bob } = await openTwin();
+    const { twin: carolDevice, session: carol } = await openTwin();
+    await pass(1_000);
+
+    carolDevice.drive.offline = true;
+    alice.model.apply({ kind: "text", id, html: "Buy milk apples" });
+    await pass(300);
+    bob.model.apply({ kind: "text", id, html: "Buy milk apples bread" });
+    await pass(300);
+
+    // Carol still sees "Buy milk" and removes it; both " apples" and " bread" land loose together.
+    carol.model.apply({ kind: "remove", ids: [id] });
+    await pass(300);
+    carolDevice.drive.back();
+    await pass(1_000);
+
+    expect(wordsOf(alice.model.text).sort()).toEqual(["apples", "bread"]);
+    expect(wordsOf(bob.model.text).sort()).toEqual(["apples", "bread"]);
+    expect(wordsOf(carol.model.text).sort()).toEqual(["apples", "bread"]);
+    expect(parsePage(liveText()).unread.size).toBe(0);
+    bobDevice.kill();
+    carolDevice.kill();
+  });
+
+  it("shows the old box whole and the moved words below it when the removal is undone", async () => {
+    const typist = await window.open();
+    const { twin: removerDevice, session: remover } = await openTwin();
+    await pass(1_000);
+
+    removerDevice.drive.offline = true;
+    typist.model.apply({ kind: "text", id, html: "Buy milk fresh" });
+    await pass(300);
+
+    remover.model.apply({ kind: "remove", ids: [id] });
+    await pass(300);
+    removerDevice.drive.back();
+    await pass(500);
+
+    remover.model.undo();
+    await pass(500);
+
+    for (const text of [typist.model.text, remover.model.text, liveText()]) {
+      const boxes = boxesOf(text);
+      expect(boxes).toHaveLength(2);
+      const oldBox = boxes.find((one) => one.id === id);
+      const movedBox = boxes.find((one) => one.id !== id);
+      expect(oldBox).toBeDefined();
+      expect(movedBox).toBeDefined();
+      expect(plainWords(oldBox?.html ?? "")).toBe("Buy milk");
+      expect(plainWords(movedBox?.html ?? "")).toBe("fresh");
+      expect(oldBox && movedBox && topOf(text, movedBox)).toBeGreaterThan(
+        oldBox ? topOf(text, oldBox) : 0,
+      );
+      expect(parsePage(text).unread.size).toBe(0);
+    }
+    removerDevice.kill();
+  });
+
+  it("moves offline-typed words into a box when the open window comes back online", async () => {
+    const typist = await window.open();
+    const { twin: removerDevice, session: remover } = await openTwin();
+    await pass(1_000);
+
+    drive.offline = true;
+    typist.model.apply({ kind: "text", id, html: "Buy milk fresh" });
+    await pass(500);
+
+    remover.model.apply({ kind: "remove", ids: [id] });
+    await pass(500);
+
+    drive.back();
+    await pass(1_000);
+
+    expect(wordsOf(typist.model.text)).toEqual(["fresh"]);
+    expect(wordsOf(remover.model.text)).toEqual(["fresh"]);
+    expect(parsePage(liveText()).unread.size).toBe(0);
+    removerDevice.kill();
+  });
+
+  it("keeps offline-typed words when the window closes before reconnecting", async () => {
+    const typist = await window.open();
+    const { twin: removerDevice, session: remover } = await openTwin();
+    await pass(1_000);
+
+    drive.offline = true;
+    typist.model.apply({ kind: "text", id, html: "Buy milk fresh" });
+    await pass(500);
+    device.kill();
+
+    remover.model.apply({ kind: "remove", ids: [id] });
+    await pass(500);
+
+    drive.back();
+    const again = await (await device.window()).open();
+    await pass(1_000);
+
+    expect(again.model.text).toContain("fresh");
+    expect(liveText()).toContain("fresh");
+    expect(boxesOf(liveText()).some((one) => plainWords(one.html).includes("fresh"))).toBe(true);
+    removerDevice.kill();
+  });
+
+  it("leaves words loose without losing them when the typist's window closed before the removal arrived", async () => {
+    const typist = await window.open();
+    const { twin: removerDevice, session: remover } = await openTwin();
+    await pass(1_000);
+
+    removerDevice.drive.offline = true;
+    typist.model.apply({ kind: "text", id, html: "Buy milk fresh" });
+    await pass(300);
+    device.kill();
+
+    remover.model.apply({ kind: "remove", ids: [id] });
+    await pass(300);
+    removerDevice.drive.back();
+    await pass(500);
+
+    expect(liveText()).toContain("fresh");
+    expect(parsePage(liveText()).unread.size).toBeGreaterThan(0);
+    removerDevice.kill();
   });
 });

@@ -406,4 +406,25 @@ describe("composing while another person removes the text box", () => {
     expect(boxWords(peer)).toEqual(["fresh bread"]);
     expect(tablet.model.doc.unread.size).toBe(0);
   });
+
+  it("clears the unread notice once plain-typed words move into their own box", async () => {
+    const { peerDrive, tablet, peer } = await openPair();
+    const box = editBox("Buy milk");
+
+    peerDrive.offline = true;
+    for (const ch of " fresh") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+    expect(boxWords(peer)).toEqual(["fresh"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+    expect(screen.queryByText(UNREAD_NOTICE.words)).toBeNull();
+  });
 });
