@@ -163,9 +163,11 @@ fn left_out(op: &Value, vm: &WireOperationVm) -> Vec<String> {
         vm.creates.as_deref() == Some(text) || vm.names.iter().any(|name| name.id == text)
     };
     let has = |field: &str, new: &Value| {
+        // As the text it is written in, and not as the value it reads as.
+        let written = new.to_string();
         vm.values
             .iter()
-            .any(|value| value.field == field && value.new == new.to_string())
+            .any(|value| value.field == field && value.new == written)
     };
     let mut out = Vec::new();
     for (key, member) in op.as_object().unwrap() {
