@@ -5498,13 +5498,13 @@ fn open_live_session_closing_mid_leave_never_deletes_unsent_draft() {
     // Flush the unsent draft onto disk while still a member (holding `self.draft_place`).
     page.lock().expect("session").suspend();
     assert!(tablet.keeps_a_draft(), "unsent draft written before leave");
-    // Simulate `leave()` having committed `mark_left_and_purge()` in SQLite BEFORE
-    // `purge_domain_drafts()` has moved the draft into `laid-by/`.
+    // Simulate `leave()` having committed `mark_left()` in SQLite BEFORE `purge_domain_drafts()`
+    // has moved the draft into `laid-by/`.
     let layout = tablet.layout();
     keeper_files::local::LocalStore::open(&layout.local_db, SERVER, "alpha")
         .expect("store")
-        .mark_left_and_purge()
-        .expect("mark_left_and_purge");
+        .mark_left()
+        .expect("mark_left");
     // Active session observes departure during `suspend()` and `end()`: MUST NOT delete draft!
     page.lock().expect("session").suspend();
     assert!(

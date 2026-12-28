@@ -508,7 +508,13 @@ fn a_picked_copy_waiting_for_a_left_drive_stays_until_it_is_back() {
         !left[0].waits,
         "left drive is not open, so copy is not waiting on an open domain"
     );
-    let copy_id = left[0].id();
+    let vm = left_vm(&left, None, false);
+    assert_eq!(vm.files.len(), 1);
+    assert!(
+        vm.files[0].ask.is_none(),
+        "laid-by put withholds the delete offer on the picked copy"
+    );
+    let copy_id = vm.files[0].id.clone();
     let (still_kept, notice) = picked.delete_asked(
         left,
         std::slice::from_ref(&copy_id),
