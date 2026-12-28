@@ -3162,6 +3162,16 @@ pub struct RecordingDeviceVm {
     pub id: String,
     /// The human-readable device name.
     pub name: String,
+    /// Whether it is the one the system takes where none is picked. A microphone's alone,
+    /// and absent where the recorder does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_default: Option<bool>,
+    /// Whether it hears nothing now: a laptop's own microphone while the lid is closed. The
+    /// system offers it all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_off: Option<bool>,
 }
 
 /// The `listSources` result (Story 16.4, AD-34): everything the sidecar can
@@ -3409,6 +3419,33 @@ impl RecordingDurabilityVm {
     }
 }
 
+/// What a running recording loses, bad enough to interrupt the person for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum RecordingAlarmKind {
+    /// The microphone sends nothing but digital zeros: the person's voice is not in it.
+    MicSilent,
+    /// Nor does the computer play anything: there is no sound in it at all.
+    NothingHeard,
+}
+
+/// A loss that is going on, as long as it goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAlarmVm {
+    pub kind: RecordingAlarmKind,
+    /// The recorder's sentence: what is lost, and what helps. Its own, so that no other
+    /// warning of the session takes its place, and gone with it.
+    pub message: String,
+    /// When it was said first (Unix epoch ms).
+    #[ts(type = "number")]
+    pub since_epoch_ms: u64,
+    /// The person knows and goes on without the microphone: nothing is said again.
+    pub quiet: bool,
+}
+
 /// The recording-session status snapshot the Recording view polls (Story 16.6,
 /// FR-68/FR-69/FR-71, UX-DR30).
 ///
@@ -3453,6 +3490,12 @@ pub struct RecordingStatusVm {
     /// is paused, once it goes on. Drives the tray's
     /// warning-marked status line and the banner's amber variant.
     pub warning: Option<String>,
+    /// What this recording is losing right now, while it lasts: said again and again,
+    /// by a sound and in red, until the sound is back or the person says that it may be
+    /// so. `None` while nothing is lost. [`Self::warning`] stands beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub alarm: Option<RecordingAlarmVm>,
     /// Total on-disk bytes of this session's `screen-####.mp4` segments (Story
     /// 18.3) — the banner's and tray's `size` line. **Read-time**, not
     /// driver-maintained: `recording_snapshot` fills it best-effort from disk
@@ -3519,6 +3562,10 @@ pub struct RecordingAudioSourceVm {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    /// Whether it hears nothing now, as [`RecordingDeviceVm::is_off`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_off: Option<bool>,
 }
 
 /// A drive that can keep recordings: `folder` is its recordings folder, drive-relative.
@@ -3584,6 +3631,8 @@ pub struct RecordingSummaryVm {
     /// The user session title when one was set (Story 21.5) — rendered above
     /// the folder path on the completion card and the recovery notice.
     pub title: Option<String>,
+    /// For how many seconds the microphone sent nothing but zeros, where it did.
+    pub microphone_silent_seconds: Option<u64>,
 }
 
 /// A finished session's `meta` block, shaped for the "Next session" form
@@ -3691,6 +3740,7 @@ impl RecordingStatusVm {
             output_path: None,
             error: None,
             warning: None,
+            alarm: None,
             on_disk_bytes: 0,
             current_segment_bytes: 0,
             segment_cap_mb: 0,

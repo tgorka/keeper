@@ -3,4 +3,8 @@
 /**
  * A microphone this device can record.
  */
-export type RecordingAudioSourceVm = { id: string, name: string, isDefault: boolean, };
+export type RecordingAudioSourceVm = { id: string, name: string, isDefault: boolean, 
+/**
+ * Whether it hears nothing now, as [`RecordingDeviceVm::is_off`].
+ */
+isOff?: boolean, };

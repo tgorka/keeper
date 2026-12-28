@@ -6,6 +6,7 @@
 //! - the Linux GStreamer audio capture port ([`recorder_linux`]),
 //! - the microphone of a dictation on Linux ([`dictation_linux`]),
 //! - the pause/loudness control channel ([`pause`]),
+//! - when a silent microphone is said out loud ([`silence`]),
 //! - the Tauri-free recording session engine: destination resolution, folder
 //!   scaffolding and retitling, recovered-session scanning, durability and
 //!   archive seams, status/disk-guard folding, and recordings-root planning.
@@ -24,6 +25,7 @@ pub mod recorder_linux;
 pub mod roots;
 pub mod session;
 pub mod sidecar;
+pub mod silence;
 pub mod status;
 pub mod writers;
 
@@ -32,3 +34,4 @@ pub use pause::{Loudness, PauseCommand, PauseControl, PauseRequests};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use sidecar::DesktopRecorder;
 pub use sidecar::MobileRecorder;
+pub use silence::QuietAlarm;

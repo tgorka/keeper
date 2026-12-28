@@ -46,8 +46,8 @@ use keeper_core::palette::{
     RECORDING_OPEN_FOLDER_ID, RECORDING_START_ID, RECORDING_STOP_ID,
 };
 use keeper_core::vm::{
-    RecordingDurabilityState, RecordingDurabilityVm, RecordingStatusVm, RecordingUiState,
-    VoiceStateVm,
+    RecordingAlarmKind, RecordingDurabilityState, RecordingDurabilityVm, RecordingStatusVm,
+    RecordingUiState, VoiceStateVm,
 };
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder};
@@ -87,6 +87,10 @@ const SHOW_RECORDING_ID: &str = "tray-show-recording";
 /// The menu item id for "Dismiss Error" in the error-hold menu (Story 18.4):
 /// acknowledges the terminal failed session back to idle, releasing the hold.
 const DISMISS_ERROR_ID: &str = "tray-dismiss-error";
+/// The person knows that the microphone is silent and goes on without it. There only while
+/// the alarm is; the banner's button is the same step.
+const QUIET_ALARM_ID: &str = "tray-quiet-alarm";
+const QUIET_ALARM_LABEL: &str = "Record Without Microphone";
 
 /// The menu item ids for the notes section (Story 36.7, FR-102, AD-61).
 ///
@@ -377,6 +381,9 @@ struct TrayState {
     /// error line is static (the terminal `error` never changes), so the tick
     /// only needs this flag to avoid rebuilding the menu every second.
     error_rendered: bool,
+    /// The alarm whose recording menu is installed, by its words ([`alarm_title`]): its glyph,
+    /// those beside it, and the item that quiets it. Another alarm has other words.
+    alarm_rendered: Option<&'static str>,
     /// The notes items of whichever menu is currently installed (Story 36.7).
     ///
     /// `None` means the installed menu has none — either the notes capability is
@@ -448,6 +455,13 @@ pub fn show_main_window(app: &AppHandle) {
 fn stop_recording(app: &AppHandle) {
     let state = app.state::<crate::ipc::AppState>();
     crate::ipc::stop_active_recording(&state);
+}
+
+/// Quiet the alarm of a silent microphone from the tray: the identical step the banner's
+/// button takes.
+fn quiet_alarm(app: &AppHandle) {
+    let state = app.state::<crate::ipc::AppState>();
+    crate::ipc::quiet_alarm(&state.recording_run);
 }
 
 /// Dismiss the held recording error from the tray (Story 18.4): the identical
@@ -753,13 +767,22 @@ fn build_error_menu(app: &AppHandle, line: &str) -> Option<Menu<Wry>> {
 ///
 /// No start verb: there is one session, and a start item that lingered into the
 /// live menu is the bug Story 46.16 tested for in `keeper_core::palette`.
-fn build_recording_menu(app: &AppHandle, line: &str) -> Option<(Menu<Wry>, MenuItem<Wry>)> {
+///
+/// During an alarm the item that quiets it comes first: it is what the person came for.
+fn build_recording_menu(
+    app: &AppHandle,
+    line: &str,
+    is_alarm: bool,
+) -> Option<(Menu<Wry>, MenuItem<Wry>)> {
     let status = menu_item(app, STATUS_ID, line, false)?;
     let verbs = build_recording_verbs(app, TrayMenu::Recording)?;
     let show = menu_item(app, SHOW_ID, "Show keeper", true)?;
     let quit = menu_item(app, QUIT_ID, "Quit", true)?;
-    let builder = MenuBuilder::new(app).item(&status).separator();
-    let menu = add_recording_verbs(builder, &verbs)
+    let mut builder = MenuBuilder::new(app).item(&status);
+    if is_alarm {
+        builder = builder.item(&menu_item(app, QUIET_ALARM_ID, QUIET_ALARM_LABEL, true)?);
+    }
+    let menu = add_recording_verbs(builder.separator(), &verbs)
         .items(&[&show, &quit])
         .build();
     match menu {
@@ -796,6 +819,7 @@ fn build_tray(app: &AppHandle) -> Option<(TrayIcon, Sections)> {
                 STOP_ID => stop_recording(app),
                 OPEN_FOLDER_ID => open_recordings_folder(app),
                 DISMISS_ERROR_ID => dismiss_recording_error(app),
+                QUIET_ALARM_ID => quiet_alarm(app),
                 // Story 46.16: the one tray item whose id is a REGISTRY id, because
                 // its click is forwarded verbatim into the registry's own dispatch.
                 RECORDING_START_ID => start_recording(app),
@@ -875,6 +899,7 @@ pub fn set_tray_presence(app: &AppHandle, enabled: bool) {
             icon,
             status_item: None,
             error_rendered: false,
+            alarm_rendered: None,
             notes: sections.notes,
             voice: sections.voice,
         });
@@ -963,15 +988,16 @@ fn decide_presence(
 /// status item is stored back under a fresh lock, checked against the tray id
 /// in case the slot was rebuilt meanwhile.
 pub fn apply_recording_state(app: &AppHandle, snapshot: &RecordingStatusVm) {
-    let (tray, status_item, error_rendered) = {
+    let (tray, status_item, error_rendered, alarm_rendered) = {
         let guard = tray_guard();
         match guard.as_ref() {
             Some(state) => (
                 Some(state.icon.clone()),
                 state.status_item.clone(),
                 state.error_rendered,
+                state.alarm_rendered,
             ),
-            None => (None, None, false),
+            None => (None, None, false, None),
         }
     };
     let forced = FORCED_PRESENCE.load(Ordering::Relaxed);
@@ -985,7 +1011,9 @@ pub fn apply_recording_state(app: &AppHandle, snapshot: &RecordingStatusVm) {
         PresenceAction::ForcePresent => force_present(app, snapshot),
         PresenceAction::RenderRecording => {
             if let Some(tray) = tray {
-                render_recording(app, &tray, status_item, snapshot);
+                // A menu of the other kind is replaced like one of no recording.
+                let stands = alarm_rendered == alarm_title(snapshot);
+                render_recording(app, &tray, status_item.filter(|_| stands), snapshot);
             }
         }
         PresenceAction::RenderError => {
@@ -1047,6 +1075,7 @@ fn force_present(app: &AppHandle, snapshot: &RecordingStatusVm) {
                 icon: icon.clone(),
                 status_item: None,
                 error_rendered: false,
+                alarm_rendered: None,
                 notes: sections.notes,
                 voice: sections.voice,
             });
@@ -1075,7 +1104,8 @@ fn force_present(app: &AppHandle, snapshot: &RecordingStatusVm) {
 /// Render the recording state onto a present tray (Story 18.1): on the
 /// idle→recording transition swap in the `live` glyph + recording menu; on
 /// every later tick refresh only the disabled status line via `set_text` — no
-/// menu rebuild, no flicker, an open menu stays open.
+/// menu rebuild, no flicker, an open menu stays open. An alarm that begins or ends is such a
+/// transition too: the glyph of a fault, words beside it on a Mac, and one item more.
 fn render_recording(
     app: &AppHandle,
     tray: &TrayIcon,
@@ -1091,19 +1121,56 @@ fn render_recording(
         return;
     }
     // idle → recording transition: the live glyph + recording menu.
-    if !set_tray_glyph(tray, RECORDING_ICON_PNG) {
+    let title = alarm_title(snapshot);
+    let glyph = match title {
+        Some(_) => ERROR_ICON_PNG,
+        None => RECORDING_ICON_PNG,
+    };
+    if !set_tray_glyph(tray, glyph) {
         tracing::warn!("tray: could not install the live glyph");
     }
+    set_tray_words(tray, title);
     // A menu build/install failure leaves `status_item` unset, so the next
     // tick simply retries the transition.
-    let Some((menu, status)) = build_recording_menu(app, &line) else {
+    let Some((menu, status)) = build_recording_menu(app, &line, title.is_some()) else {
         return;
     };
     if let Err(error) = tray.set_menu(Some(menu)) {
         tracing::warn!(%error, "tray: could not install the recording menu");
         return;
     }
-    store_rendered_mode(tray.id(), Some(status), false);
+    store_rendered_mode(tray.id(), Some(status), false, title);
+}
+
+/// The words beside the glyph while a recording loses its sound and the person has not said
+/// that they know; `None` for one that is well. Pure.
+///
+/// macOS may keep every notification back while the screen is recorded. The menu bar stays,
+/// and a template glyph has no colour to warn with, so it is words that say it.
+fn alarm_title(snapshot: &RecordingStatusVm) -> Option<&'static str> {
+    let alarm = snapshot.alarm.as_ref().filter(|alarm| !alarm.quiet)?;
+    Some(match alarm.kind {
+        RecordingAlarmKind::MicSilent => "Microphone silent",
+        RecordingAlarmKind::NothingHeard => "No sound recorded",
+    })
+}
+
+/// The title that puts `words` beside the glyph, or takes them away. Never `None`:
+/// tray-icon 0.24 takes that for "leave them", and they would stand there for good.
+#[cfg(any(target_os = "macos", test))]
+fn title_of(words: Option<&'static str>) -> Option<&'static str> {
+    Some(words.unwrap_or_default())
+}
+
+/// Put `words` beside the glyph, or take them away. A Mac's alone: a Linux panel shows
+/// none, or shows them for good.
+fn set_tray_words(tray: &TrayIcon, words: Option<&'static str>) {
+    #[cfg(target_os = "macos")]
+    if let Err(error) = tray.set_title(title_of(words)) {
+        tracing::warn!(%error, "tray: could not set the words beside the glyph");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (tray, words);
 }
 
 /// Hold a present tray in the Story 18.4 error rendering: on the transition
@@ -1128,6 +1195,7 @@ fn render_error(
     if !set_tray_glyph(tray, ERROR_ICON_PNG) {
         tracing::warn!("tray: could not install the error badge glyph");
     }
+    set_tray_words(tray, None);
     let Some(menu) = build_error_menu(app, &format_error_line(reason)) else {
         return;
     };
@@ -1135,7 +1203,7 @@ fn render_error(
         tracing::warn!(%error, "tray: could not install the error tray menu");
         return;
     }
-    store_rendered_mode(tray.id(), None, true);
+    store_rendered_mode(tray.id(), None, true, None);
 }
 
 /// Restore a user-owned tray to the idle rendering after a recording ended
@@ -1157,15 +1225,16 @@ fn restore_idle(app: &AppHandle, tray: &TrayIcon) {
     if !set_tray_glyph(tray, IDLE_ICON_PNG) {
         tracing::warn!("tray: could not restore the idle glyph");
     }
-    store_rendered_mode(tray.id(), None, false);
+    set_tray_words(tray, None);
+    store_rendered_mode(tray.id(), None, false, None);
     // The fresh menu carries fresh notes and voice handles; the labels the
     // last tick computed are re-applied to them so a restore does not blank a
     // section until something changes.
     adopt_sections(tray.id(), sections);
 }
 
-/// Store the rendered-mode flags — the recording status-line item and the
-/// error-hold flag (mutually exclusive; both cleared on an idle restore) —
+/// Store the rendered-mode flags — the recording status-line item with whether it is an
+/// alarm's, and the error-hold flag (mutually exclusive; all cleared on an idle restore) —
 /// back into the tray slot, unless the slot was rebuilt (toggle off→on) while
 /// the menu was installed lock-free, in which case the fresh tray's own state
 /// wins.
@@ -1175,12 +1244,18 @@ fn restore_idle(app: &AppHandle, tray: &TrayIcon) {
 /// no longer in any installed menu would have the next sync tick `set_text`
 /// into nothing, and a surviving memo would have it believe its glyph is still
 /// on screen.
-fn store_rendered_mode(tray_id: &TrayIconId, item: Option<MenuItem<Wry>>, error_rendered: bool) {
+fn store_rendered_mode(
+    tray_id: &TrayIconId,
+    item: Option<MenuItem<Wry>>,
+    error_rendered: bool,
+    alarm_rendered: Option<&'static str>,
+) {
     let mut guard = tray_guard();
     if let Some(state) = guard.as_mut() {
         if state.icon.id() == tray_id {
             state.status_item = item;
             state.error_rendered = error_rendered;
+            state.alarm_rendered = alarm_rendered;
             // The recording and error menus carry no notes or voice section,
             // so the held handles are no longer in any installed menu. The
             // idle restore re-adopts fresh ones.
@@ -1269,8 +1344,19 @@ fn status_line(snapshot: &RecordingStatusVm) -> String {
     // about a recording that is already safely on this disk. Two markers on one
     // line would read as one louder problem rather than two, so the more urgent
     // one takes the line.
+    //
+    // Among those, what is being lost right now comes first until the person knows of it,
+    // and what they know of comes last.
+    let alarm = snapshot.alarm.as_ref();
+    let lost = |quiet| {
+        alarm
+            .filter(|one| one.quiet == quiet)
+            .map(|one| one.message.as_str())
+    };
     match (
-        snapshot.warning.as_deref(),
+        lost(false)
+            .or(snapshot.warning.as_deref())
+            .or_else(|| lost(true)),
         durability_warning(&snapshot.durability),
     ) {
         (Some(message), _) => format_warning_line(&base, message),
@@ -1576,6 +1662,8 @@ fn truncate_title(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use keeper_core::vm::RecordingAlarmVm;
+
     use super::*;
 
     /// Story 18.2: the `decide_presence` I/O matrix over every state × slot ×
@@ -1846,6 +1934,33 @@ mod tests {
     }
 
     #[test]
+    fn an_alarm_speaks_from_the_menu_bar_until_the_person_knows() {
+        let mut snapshot = RecordingStatusVm::idle();
+        snapshot.state = RecordingUiState::Recording;
+        assert_eq!(alarm_title(&snapshot), None);
+        for (kind, words) in [
+            (RecordingAlarmKind::MicSilent, "Microphone silent"),
+            (RecordingAlarmKind::NothingHeard, "No sound recorded"),
+        ] {
+            let alarm = |quiet| RecordingAlarmVm {
+                kind,
+                message: "“Mic” sends no sound".to_owned(),
+                since_epoch_ms: 1,
+                quiet,
+            };
+            snapshot.alarm = Some(alarm(false));
+            assert_eq!(alarm_title(&snapshot), Some(words));
+            snapshot.alarm = Some(alarm(true));
+            assert_eq!(alarm_title(&snapshot), None);
+        }
+        assert_eq!(
+            title_of(None),
+            Some(""),
+            "taken away, and not left as they are"
+        );
+    }
+
+    #[test]
     fn status_line_marks_the_sticky_warning() {
         // Story 19.4: a warned snapshot renders the warning-marked line while
         // the presence/`is_live` semantics stay untouched (the state is still
@@ -1858,6 +1973,22 @@ mod tests {
             "⚠ Starting… — microphone disconnected — no microphone input"
         );
         assert!(snapshot.state.is_live(), "mic loss is still live/present");
+
+        // What is being lost now comes before it, until the person knows of that.
+        for (quiet, said) in [
+            (false, "“Mic” sends no sound"),
+            (true, "no microphone input"),
+        ] {
+            snapshot.alarm = Some(RecordingAlarmVm {
+                kind: RecordingAlarmKind::MicSilent,
+                message: "“Mic” sends no sound".to_owned(),
+                since_epoch_ms: 1,
+                quiet,
+            });
+            assert!(status_line(&snapshot).ends_with(said));
+        }
+        snapshot.warning = None;
+        assert!(status_line(&snapshot).ends_with("“Mic” sends no sound"));
     }
 
     /// A paused session is live and its line stands still: what is recorded, not how

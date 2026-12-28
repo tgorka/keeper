@@ -108,6 +108,7 @@ fn session(recording: OutsideRecording, folder: &Path) -> SessionManifest {
         }),
         started_at: Some(recording.recorded_at.clone()),
         ended_at: Some(recording.ended_at.clone()),
+        microphone_silent_seconds: None,
         outside: Some(Box::new(Outside {
             recording,
             audio_here: audio.is_some(),
