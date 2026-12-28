@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "a472fa7a04bb07b8373c7bb0c401b242a0bf9bbcf8a9868cb35b8f0ff4f087c2";
+export const MODULE_DIGEST = "1ac88f5cb7bd14833ac3fc2fc8bb60ad5a0dfb49f9025d876e61119c98caefae";
 
 export type { A2uiBatchVm };
 
@@ -446,7 +446,7 @@ export type StateKeepInput = {
 export type StateKeepOutput = {
   /**
    * How many states the person had saved before gave way to it under a bound
-   * (`a2uiKept*`), the oldest first. Omitted for none.
+   * (`a2uiKept*`). Omitted for none, and where it cannot be told.
    */
   gave_way?: number;
   /**
