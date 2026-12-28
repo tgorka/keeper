@@ -17,7 +17,7 @@ import type { CoreClient } from "@/lib/core";
 import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
-import { parsePage, withRev, writeElement } from "../format";
+import { hasTraces, parsePage, withRev, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
 import { isConflictCopy, pageTitle } from "../page-name";
 import { foldName, safeName } from "../page-naming";
@@ -405,7 +405,7 @@ export class Page {
       {
         rows: this.inner.doc.bands.map(({ id }) => id),
         isThere: (index) => known[index] === "there",
-        isErased: (_, id) => !text.includes(id),
+        isErased: (_, id) => !hasTraces(text, id),
         mayBeThere: (index) => known[index] !== "not" && this.journal.mayBeThere(unsent[index].g),
         isSure: (index) => unsent[index].g <= (this.journal.head.sure ?? 0),
         writer: (index) => unsent[index].by,
@@ -1053,7 +1053,7 @@ export class Page {
     const put = this.journal.unsent.flatMap((one) =>
       one.g > g ? [] : one.act.elements.filter(({ after }) => after !== null).map(({ id }) => id),
     );
-    return put.some((id) => !elements.has(id) && text.includes(id));
+    return put.some((id) => !elements.has(id) && hasTraces(text, id));
   }
 
   /**
@@ -1792,7 +1792,7 @@ export class Page {
 
 /** Whether `text` has letters left of an element that it has no more: of its id, or of a stretch of its line. */
 function hasPieces(text: string, element: PageElement): boolean {
-  if (text.includes(element.id)) return true;
+  if (hasTraces(text, element.id)) return true;
   const path = /\bd="([^"]*)"/.exec(writeElement(element))?.[1] ?? "";
   for (let at = 0; at + PIECE <= path.length; at += PIECE) {
     if (text.includes(path.slice(at, at + PIECE))) return true;

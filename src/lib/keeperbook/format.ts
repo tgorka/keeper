@@ -938,15 +938,19 @@ interface Fallen {
   readonly home: string;
 }
 
-/** Husks whose box is gone: each is one now, the first of several lines of one id, and holds the letters of all of them. */
+/**
+ * Husks whose box is gone: each is one now, the first of several lines of one id, and holds the letters of all of them. Blanks and
+ * tags without a word are nothing to see.
+ */
 function loneHusks(
   husks: ReadonlyMap<string, readonly Fallen[]>,
   boxes: ReadonlyMap<string, unknown>,
   top: string,
   width: number,
 ): PageElement[] {
-  return [...husks].flatMap(([id, [first, ...others]]) => {
-    if (boxes.has(id)) return [];
+  return [...husks].flatMap(([id, all]) => {
+    if (boxes.has(id) || !all.some(({ token }) => plainWords(token.html) !== "")) return [];
+    const [first, ...others] = all;
     // What stands above the first band is counted there, as elements are.
     const home = first.home === NO_BAND ? top : first.home;
     const typed = others.map(({ token }) => token.html);
@@ -1158,6 +1162,33 @@ export function readLines(text: string): Line[] {
 /** Reads a page, whatever a merge did to it. Never fails; what it cannot read is not shown. */
 export function parsePage(text: string): PageDoc {
   return assemble(readLines(text), null);
+}
+
+/**
+ * Whether a husk with these attributes is left of a removal: that raises the revision and keeps the look. A box that moves
+ * leaves `class="u"` alone, and stands on another line. Where both came together it has moved: a change beats a removal.
+ */
+function isRemoval(attributes: string): boolean {
+  const sets = attributes.split(/\s(?=class\s*=)/).filter((it) => /^class\s*=/.test(it));
+  const husks = sets.length > 1 ? sets.filter((it) => /^class="u[" ]/.test(it)) : [attributes];
+  return husks.every((it) => /\bdata-r\s*=/.test(it));
+}
+
+/**
+ * Whether `text` has anything of the element `id` but what a removed box leaves behind. Such a husk is no piece of a box
+ * that a merge tore: somebody took that box away. A husk that a move left says nothing of where the box went since.
+ */
+export function hasTraces(text: string, id: string): boolean {
+  for (let at = text.indexOf(id); at !== -1; at = text.indexOf(id, at + 1)) {
+    const from = text.lastIndexOf("\n", at) + 1;
+    const end = text.indexOf("\n", at);
+    const line = readLine(text.slice(from, end === -1 ? text.length : end));
+    const husk = line.tokens.find((token) => token.from <= at - from && at - from < token.to);
+    if (husk?.t !== "husk" || husk.id !== id || plainWords(husk.html) !== "") return true;
+    if (!isRemoval(line.text.slice(...husk.attributes))) return true;
+    at = from + husk.to - 1;
+  }
+  return false;
 }
 
 /** Lines of the page's body that hold something keeper cannot show ("Some parts of this page can't be shown"). */
