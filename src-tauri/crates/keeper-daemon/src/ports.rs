@@ -115,9 +115,7 @@ impl Shell for DaemonPorts {
 }
 
 /// `domain` opened as `keeper-files` reads it, with its transfer, its head
-/// and drives subscribed: the window's `files_readonly_ipc::open`, repeated
-/// with no macOS open-file probe (the window's own code; `keeperd` shows no
-/// file's open state).
+/// and drives subscribed: the window's `files_readonly_ipc::open`, repeated.
 pub fn open_files(hq: &Hq, domain: &str) -> Result<Files, String> {
     open_files_with(hq, domain, true, true)
 }

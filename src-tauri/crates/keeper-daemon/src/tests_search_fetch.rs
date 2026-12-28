@@ -1060,7 +1060,8 @@ async fn a_file_deleted_elsewhere_leaves_the_folder_once_nobody_has_it_open() {
         .expect("a program");
     let mut said = String::new();
     let mut heard = std::io::BufReader::new(reader.stdout.take().expect("its words"));
-    std::io::BufRead::read_line(&mut heard, &mut said).expect("it has the file open");
+    std::io::BufRead::read_line(&mut heard, &mut said).expect("its words");
+    assert_eq!(said, "open\n", "it has the file open");
     // On Linux a process that hides what it has open leaves the answer unknown,
     // and the files where they are: `docs/linux.md`.
     let probe = crate::ports::probes();
