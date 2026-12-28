@@ -444,6 +444,21 @@ describe("a field that is on its way", () => {
     expect(did).toEqual([]);
   });
 
+  it("is the next one to have the focus, also where another had it a moment before", () => {
+    const before = document.createElement("input");
+    document.body.append(before);
+    type("p", 900);
+    press(elsewhere, 1_800);
+    before.focus();
+    awaitField();
+    written();
+    type("l", 0, {}, document.body);
+    field.focus();
+    written();
+    expect(before.value).toBe("");
+    expect(field.value).toBe("pl");
+  });
+
   it("gets a letter that the map heard first, once", () => {
     const first = (event: KeyboardEvent) => {
       event.preventDefault();
