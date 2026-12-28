@@ -182,5 +182,15 @@ says of such a text whether it may be drawn, and draws it again.
 - **An answer that was lost is looked up, and what nobody knows is not told as "not done".** Before a change the server is asked what last became of the file (`files.history`): without
   a connection nothing is sent, so it is certain that nothing was done. After a lost answer it is asked again; where that fails too, keeper says that it does not know. A refusal is told by its own reason, and the connection is blamed only where it failed. The removal names
   the version the person saw, and a file somebody renamed, moved or removed meanwhile is left alone.
+- **A copy stands beside the store before its schema is stepped.** An older keeper refuses a store of a newer schema, so a step without a copy is an installation without a way back. Before it steps,
+  keeper leaves `a2ui/a2ui.db.v7`, the number saying which schema is in it: made by `VACUUM INTO` through the open store, so what lies in its log yet is there, checked (its soundness, its version, the rows of every table)
+  under another name, and named last. Where that cannot be done nothing is stepped, and the panels stay closed. **The way back** is to put that file in the place of `a2ui.db`, without `-wal` and `-shm`, while no keeper runs. No
+  older keeper does it by itself: what was drawn since would be gone once the newer one comes back. A copy is a second place for what a person may want gone, so it holds no typed text that was not sent, and no kept state that would
+  pass its thirty days there; the log says how many of each were left out; it goes fourteen days after the stepped store first opened whole, each copy by its own days, and at once where the person removes a kept state. While that store does not open, the copy stays. Whoever sets the
+  newer store aside on the way back gives it a name of another kind, such as `a2ui.db.set-aside`: this keeper lets one be that is named by its own schema or a later one, but a later keeper takes such a name for its own copy. **Known:** a store whose pages are damaged where SQLite needs them cannot be copied, so it stays closed where an older keeper still opened it. After the
+  way back a store that syncs writes again from an earlier count under the same peer id; what Loro makes of that is not tried, so `a2ui.sync_target` is to be off before the copy is put back.
+- **A store that does not open stops nothing else.** One of a newer keeper, a damaged one, one of which no copy could be left: `keeperd` runs on without panels, as the app does, `a2ui.*` answers `a2ui_store_failed`, and the window says in
+  one sentence that agents' panels could not be opened and that everything else works. The file is left as it is. **Known:** a store whose very first bytes are not SQLite's is taken for an encrypted one
+  (D-118), and keeper starts closed as on a protected device whose key is not there.
 - **Not here yet.** The panel's page and nodes (2.3) and its place on the river's stone (2.4).
 - **Status / owner:** the owner asked for it on 2026-12-26, and decided on the same day that a dismissed or deleted panel leaves its last state.
