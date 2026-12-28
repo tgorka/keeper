@@ -49,7 +49,9 @@ fn human(view: &DomainsVm) -> String {
         DomainsState::Reading => "being read",
         DomainsState::Current => "current",
         DomainsState::Offline => "offline, last known",
-        DomainsState::Removed => "this device was removed; copies kept",
+        DomainsState::Removed => {
+            "the server does not recognise this device; copies kept, asking again"
+        }
     };
     let mut lines = vec![format!(
         "{} domain(s), {state}{}",

@@ -232,6 +232,18 @@ describe("DrivesSyncSection", () => {
     expect(screen.getByRole("heading", { name: "Sync" })).toBeInTheDocument();
   });
 
+  it("says once that the server does not know this device, and no more that it takes changes", async () => {
+    const said = "The server does not recognise this device; keeper keeps asking.";
+    const unknown: DomainSyncVm = { ...UNREADABLE, linkSentence: said, error: said };
+    overview.mockResolvedValue(view([unknown]));
+    render(<DrivesSyncSection />);
+    const archive = await screen.findByRole("article", { name: "Archive" });
+    expect(within(archive).getAllByText(said)).toHaveLength(1);
+    expect(within(archive).queryByRole("alert")).toBeNull();
+    expect(within(archive).queryByText(UNREADABLE.writesSentence)).toBeNull();
+    expect(within(archive).queryByRole("button")).toBeNull();
+  });
+
   it("says each domain's graph edits waiting to sync and a locked graph queue, in Rust's words", async () => {
     overview.mockResolvedValue(view([CONNECTED, OFFLINE, UNREADABLE]));
     syncLine.mockImplementation(async (domain: string) => {

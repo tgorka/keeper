@@ -18,6 +18,8 @@ struct FakeRoutes {
     redeemed: Mutex<Vec<String>>,
     /// Custom discovery returned by `redeem` (defaults to `found(&["alpha", "beta"])`).
     redeem_discovery: Mutex<Option<Discovery>>,
+    /// The devices a revocation was asked for.
+    revoked: Mutex<Vec<String>>,
     /// The next redeem waits until this is notified.
     redeem_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Every push target request: the server, the token and the body (`None`
@@ -73,7 +75,8 @@ impl Routes for FakeRoutes {
     fn start<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Issued> {
         Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
     }
-    fn revoke<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, ()> {
+    fn revoke<'a>(&'a self, _: &'a ServerUrl, _: &'a str, client: &'a str) -> Answer<'a, ()> {
+        lock(&self.revoked).push(client.to_owned());
         Box::pin(async { Ok(()) })
     }
     fn set_push_target<'a>(
@@ -414,8 +417,20 @@ async fn held_replicas_open_local_and_link_only_what_discovery_opens() {
         .contains("01234567"));
 }
 
+/// [`until`] for what waits on the growing pauses between two questions: they double, so a busy
+/// machine may still be in a long one.
+async fn until_asked_again(what: &str, mut ok: impl FnMut() -> bool) {
+    let begun = Instant::now();
+    while !ok() {
+        assert!(begun.elapsed() < Duration::from_secs(60), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A server that does not know this device is asked again after a restart too, and until it
+/// knows the device nothing links; what is held stays readable.
 #[tokio::test]
-async fn a_removed_device_stays_removed_across_a_restart_and_asks_nothing() {
+async fn a_device_the_server_does_not_know_stays_stopped_across_a_restart_and_asks_again() {
     let world = World::new();
     world.paired("https://hq.example.org", &["alpha", "beta"]);
     *lock(&world.routes.discovery) = Some(Err(RouteError::Unauthorized));
@@ -433,20 +448,240 @@ async fn a_removed_device_stays_removed_across_a_restart_and_asks_nothing() {
     assert_eq!(
         status.databases.len(),
         2,
-        "114.5-AC4: a removed device keeps its held replicas readable across restart"
+        "114.5-AC4: a device the server does not know keeps its replicas across a restart"
     );
     assert!(status
         .databases
         .iter()
         .all(|d| d.state == HqDatabaseState::Removed));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        world.routes.discovered.load(Ordering::SeqCst),
-        asked,
-        "a removed device asked"
-    );
+    until_asked_again("it asks again by itself", || {
+        world.routes.discovered.load(Ordering::SeqCst) > asked
+    })
+    .await;
+    assert!(again.removed(), "the same answer changes nothing");
     assert!(world.opener.live().iter().all(|r| r.spec.link.is_none()));
-    assert!(again.contacting().is_empty());
+
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+    until_asked_again("known again", || {
+        linked(&again, "alpha") && linked(&again, "beta")
+    })
+    .await;
+    assert_eq!(again.status().borrow().phase, HqPhase::Paired);
+    again.shutdown().await;
+}
+
+/// A keeper before this one wrote the mark and never asked again. This one asks, and one good
+/// answer takes the mark off the disk as well.
+#[tokio::test]
+async fn a_mark_an_older_keeper_left_goes_with_the_first_good_answer() {
+    for mark in [
+        r#"{"removed":true,"open":["alpha"],"replaced":[],"delegated":{}}"#,
+        r#"{"removed":true,"open":["alpha"]}"#,
+    ] {
+        let world = World::new();
+        let server = world.paired("https://hq.example.org", &["alpha"]);
+        let kept = databases::server_dir(&world.data_dir(), &server).join("authorization.json");
+        std::fs::write(&kept, mark).expect("an old mark");
+        let hq = world.hq();
+        hq.start().await.expect("starts");
+        assert!(hq.removed(), "nobody has answered yet");
+        assert!(!linked(&hq, "alpha"));
+
+        *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+        until_asked_again("linked", || linked(&hq, "alpha")).await;
+        assert!(!hq.removed());
+        let now = std::fs::read_to_string(&kept).expect("kept");
+        assert!(now.contains(r#""removed":false"#), "{now}");
+        hq.shutdown().await;
+    }
+}
+
+/// One answer of another server at this address, or several in a row, between good ones: the
+/// device stops at the first, asks ever less often, and goes on with the first good one.
+/// Nothing it holds is deleted meanwhile.
+#[tokio::test]
+async fn a_server_that_does_not_know_the_device_for_a_while_is_asked_until_it_does() {
+    for unknown in [1, 3] {
+        let world = World::new();
+        let (hq, _) = told(&world, Err(RouteError::Unauthorized)).await;
+        status_until(&hq, "stopped", |s| s.phase == HqPhase::Removed).await;
+        assert!(!linked(&hq, "alpha") && !linked(&hq, "beta"));
+        let first = world.routes.discovered.load(Ordering::SeqCst);
+        let begun = Instant::now();
+        until_asked_again("asked in a row", || {
+            world.routes.discovered.load(Ordering::SeqCst) >= first + unknown - 1
+        })
+        .await;
+        if unknown == 3 {
+            assert!(begun.elapsed() >= Duration::from_secs(2), "1 s, then 2 s");
+        }
+        *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+        until_asked_again("it goes on", || linked(&hq, "alpha") && linked(&hq, "beta")).await;
+        assert_eq!(hq.status().borrow().phase, HqPhase::Paired);
+        assert!(world.opener.removed().is_empty(), "nothing was deleted");
+        hq.shutdown().await;
+    }
+}
+
+/// What waits to be sent waits on, in the copy that is closed for the server's no and in the
+/// one that opens when it knows this device again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_waits_to_be_sent_outlasts_a_server_that_does_not_know_the_device() {
+    let world = World::new();
+    paired_holding_alpha(&world);
+    let waiting = |hq: &Hq| -> Vec<usize> {
+        let sources = hq.sources().into_iter();
+        sources.map(|one| one.replica.state().outbox).collect()
+    };
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    let opener = Arc::new(Unlinked(Mutex::default()));
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.start().await.expect("starts");
+    until("linked", || linked(&hq, "alpha")).await;
+    let before = waiting(&hq);
+    assert!(before.len() == 1 && before[0] > 0, "{before:?}");
+
+    hq.apply_discovery(generation(&hq), Err(RouteError::Unauthorized))
+        .await
+        .expect("applies");
+    assert!(hq.removed() && hq.domain_link("alpha").is_none());
+    assert_eq!(waiting(&hq), before, "while the server does not know it");
+
+    hq.apply_discovery(generation(&hq), Ok(found(&["alpha"])))
+        .await
+        .expect("applies");
+    assert!(!hq.removed() && linked(&hq, "alpha"));
+    assert_eq!(waiting(&hq), before, "and once it does");
+    assert!(lock(&opener.0).is_empty(), "no copy was deleted");
+    hq.shutdown().await;
+}
+
+/// A code makes this another device for the server, and the copies held here open for the one
+/// they were made for alone. So it is not taken: the credential that opens them stays, and what
+/// waits in them, and the device made in vain is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_that_would_lock_up_what_is_held_is_not_taken() {
+    let world = World::new();
+    paired_holding_alpha(&world);
+    *lock(&world.routes.discovery) = Some(Err(RouteError::Unauthorized));
+    let hq = real_hq(&world, Arc::new(Unlinked(Mutex::default())));
+    hq.start().await.expect("starts");
+    until("stopped", || hq.removed()).await;
+    *lock(&world.routes.redeem_discovery) = Some(Discovery {
+        client_id: "ana.2".to_owned(),
+        ..found(&["alpha"])
+    });
+    let refused = hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await;
+    let why = refused.expect_err("not taken").to_string();
+    assert!(
+        why.contains("(alpha)") && why.contains("copies first"),
+        "{why}"
+    );
+    assert!(
+        why.ends_with("goes with them, saves of files too."),
+        "{why}"
+    );
+    assert_eq!(*lock(&world.routes.revoked), ["ana.2"]);
+
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    until_asked_again("the old one goes on", || linked(&hq, "alpha")).await;
+    let sources = hq.sources();
+    assert!(sources.len() == 1 && sources[0].replica.state().outbox > 0);
+    assert_eq!(
+        lock(&hq.inner).pairing.as_ref().expect("kept").client_id,
+        "ana.1"
+    );
+    hq.shutdown().await;
+}
+
+/// The next so many replicas do not open: the disk is full.
+struct FullDisk {
+    opener: Arc<FakeOpener>,
+    fails: Arc<AtomicUsize>,
+}
+
+impl Opener for FullDisk {
+    fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, keeper_ports::ReplicaError> {
+        let one_less = |left: usize| left.checked_sub(1);
+        let fails = self
+            .fails
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        match fails {
+            Ok(_) => Err(keeper_ports::ReplicaError::Client("disk full".to_owned())),
+            Err(_) => self.opener.open(spec),
+        }
+    }
+    fn remove(&self, replica: &std::path::Path) -> std::io::Result<()> {
+        self.opener.remove(replica)
+    }
+}
+
+/// An answer that could not be acted upon is asked for once more: a good one, so that the
+/// device goes on, and a no, so that it ends as stopped as any other and goes on after it.
+#[tokio::test]
+async fn an_answer_that_failed_on_the_way_is_asked_for_again() {
+    let world = World::new();
+    world.paired("https://hq.example.org", &["alpha"]);
+    let fails = Arc::new(AtomicUsize::new(0));
+    let opener = Arc::new(FullDisk {
+        opener: Arc::clone(&world.opener),
+        fails: Arc::clone(&fails),
+    });
+    let hq = real_hq(&world, opener);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    fails.store(1, Ordering::SeqCst);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    until_asked_again("linked", || linked(&hq, "alpha")).await;
+
+    fails.store(1, Ordering::SeqCst);
+    *lock(&world.routes.discovery) = Some(Err(RouteError::Unauthorized));
+    until_asked_again("stopped to the end", || {
+        hq.removed() && !linked(&hq, "alpha") && !world.live("alpha").is_empty()
+    })
+    .await;
+    assert!(world
+        .live("alpha")
+        .iter()
+        .all(|one| one.spec.link.is_none()));
+
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    until_asked_again("it goes on", || {
+        world
+            .live("alpha")
+            .iter()
+            .any(|one| one.spec.link.is_some())
+    })
+    .await;
+    assert!(linked(&hq, "alpha"));
+    hq.shutdown().await;
+}
+
+/// Never answered well, the device never asks more often than every ten minutes, and it never
+/// stops asking.
+#[test]
+fn the_waits_grow_to_ten_minutes_and_stay_there() {
+    let waits = [1, 2, 3, 4, 10, 11, 1_000, u32::MAX].map(|n| refusal_backoff(n).as_secs());
+    assert_eq!(waits, [1, 2, 4, 8, 512, 600, 600, 600]);
+}
+
+/// A refusal that says nothing of the device is asked again as well, also where nothing was
+/// linked yet.
+#[tokio::test]
+async fn a_forbidden_answer_at_the_start_is_not_the_last_one() {
+    let world = World::new();
+    world.paired("https://hq.example.org", &["alpha"]);
+    *lock(&world.routes.discovery) = Some(Err(RouteError::Forbidden("a proxy".to_owned())));
+    let hq = world.hq();
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until_asked_again("asked twice", || {
+        world.routes.discovered.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    until_asked_again("linked", || linked(&hq, "alpha")).await;
+    hq.shutdown().await;
 }
 
 /// The server's word before `hq` acts on it: `alpha` and `beta` are open, and
@@ -1699,13 +1934,13 @@ async fn a_session_not_held_yet_is_arriving_until_nothing_can_bring_it() {
         hq.open_session(&key("gamma")),
         Err(HqError::Sentence(s)) if s.contains("gamma is not open to this device")
     ));
-    // Removed: nothing syncs any more.
+    // The server does not know this device: nothing syncs until it does.
     hq.apply_discovery(generation(&hq), Err(RouteError::Unauthorized))
         .await
         .expect("applies");
     assert!(matches!(
         hq.open_session(&key("alpha")),
-        Err(HqError::Sentence(s)) if s.starts_with("This device was removed")
+        Err(HqError::Sentence(s)) if s.starts_with("hq.example.org does not recognise this device")
     ));
     // No address: nothing syncs.
     hq.set_server("").await.expect("clears");
