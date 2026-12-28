@@ -39,6 +39,7 @@ import {
   connectionsUnsubscribe,
   filesDelete,
   filesDeletePlan,
+  filesNodeOfEntry,
   filesReadonlyGet,
   filesReadonlyRoots,
   filesReadonlyText,
@@ -46,7 +47,6 @@ import {
   filesUploadCancel,
   filesUploadPlan,
   filesUploadRun,
-  graphNodeOfEntry,
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
@@ -56,6 +56,7 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { openSetting } from "@/lib/open-setting";
 import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
@@ -67,7 +68,6 @@ import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 export { companionShell, setSubjectLoaderForTest };
 
@@ -127,12 +127,10 @@ const baseJourneyRecovery: JourneyRecovery = {
     primaryViewStore.getState().setView("settings");
   },
   onLogs: () => {
-    settingsUiStore.getState().revealSection("about", "debug-mode");
-    primaryViewStore.getState().setView("settings");
+    openSetting("about", "debug-mode");
   },
   onUpdate: () => {
-    settingsUiStore.getState().revealSection("about");
-    primaryViewStore.getState().setView("settings");
+    openSetting("about");
   },
 };
 
@@ -251,8 +249,11 @@ export const desktopJourneyShell: JourneyShell = {
   openAddress: openUrl,
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
-  nodeOfEntry: async (domain, entryId) =>
-    (await graphNodeOfEntry(domain, entryId)).node?.id ?? null,
+  nodeOfEntry: async (domain, entryId) => {
+    const node = await filesNodeOfEntry(domain, entryId);
+    // An archived node is not on the map.
+    return node?.lifecycle === "active" ? node.id : null;
+  },
   keeperbook: riverParts,
   playsMedia: true,
   LeafViewer,
@@ -284,6 +285,8 @@ export const desktopJourneyShell: JourneyShell = {
     panel: async () => (await import("@/components/sessions/promote-panel")).PromotePanel,
   },
   conversation: desktopConversation,
+  folderTexts: async () =>
+    (await import("@/components/settings/folder-texts-stone")).FolderTextsStone,
 };
 
 /**
@@ -312,6 +315,7 @@ export const phoneJourneyShell: JourneyShell = {
   talk: undefined,
   promote: undefined,
   conversation: undefined,
+  folderTexts: undefined,
 };
 
 const TabletLeafViewer = lazy(() => import("./tablet-leaf-viewer"));
@@ -349,6 +353,7 @@ export const detachedJourneyShell: JourneyShell = {
   talk: undefined,
   // A conversation is begun beside the map it is about: in the app window.
   conversation: detachedConversation,
+  folderTexts: undefined,
   commands: {
     openCompanion: (target) => openCompanion(target),
     pinnedCompanion: ensurePinnedCompanion,

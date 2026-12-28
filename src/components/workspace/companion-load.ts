@@ -9,8 +9,7 @@ import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
-import { primaryViewStore } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { openSetting } from "@/lib/open-setting";
 import {
   resolveInitialConversation,
   type WithOptionalEnvironmentId,
@@ -105,6 +104,5 @@ export function quietNoCompanionMessage(
 }
 
 export function openCompanionSettings(): void {
-  settingsUiStore.getState().revealSection("companion");
-  primaryViewStore.getState().setView("settings");
+  openSetting("companion");
 }

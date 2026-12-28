@@ -26,6 +26,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { HoverHint, IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
 import { notesCreate, tagsVocabulary } from "@/lib/ipc/client";
+import { openSetting } from "@/lib/open-setting";
 import {
   ALL_NOTES_SCOPE,
   type NoteScope,
@@ -43,7 +44,6 @@ import { useNotesListStore } from "@/lib/stores/notes-list";
 import { useNotesSearchState } from "@/lib/stores/notes-search-state";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
@@ -260,8 +260,7 @@ export function NoteFilterBar({
   function openSearchSettings() {
     // Land on the Notes search section without targeting the disabled
     // embedding-model selector.
-    settingsUiStore.getState().revealSection("notes-search");
-    settingsUiStore.getState().setSettingsOpen(true);
+    openSetting("notes-search");
   }
   async function createFromSearch(choice: CreateChoice) {
     if (creating) return;

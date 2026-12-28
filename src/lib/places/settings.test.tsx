@@ -75,7 +75,6 @@ const go = () => ({
   category: vi.fn(),
   back: vi.fn(),
   leave: vi.fn(),
-  home: vi.fn(),
 });
 
 const allCategories = () =>
@@ -90,7 +89,6 @@ const here = (parts: Partial<SettingsState>): PlaceVm =>
     categories: allCategories(),
     home: homeVm({ drives: DRIVES }),
     folders: [],
-    homeView: true,
     go: go(),
     ...parts,
   });
@@ -113,6 +111,7 @@ describe("what Settings says", () => {
       "Privacy & diagnostics",
       "Updates & about",
       "Advanced",
+      "Channel & features",
     ]);
 
     // Multi-section room-only category (Sync & drives) drills in on the Settings stone.
@@ -245,9 +244,10 @@ describe("what Settings says", () => {
       ["neuradrive", FAULT.sentence, "warn"],
     ]);
     expect(place.face.lead).toBe("From makidrive and neuradrive. Settings lists each of them.");
+    // With no settings folder on the map, to the choices, which name each; and back to this row.
     const [first] = place.face.rows;
     if (first.target?.to === "elsewhere") first.target.run();
-    expect(does.home).toHaveBeenCalled();
+    expect(does.category).toHaveBeenCalledWith("home", first.id);
 
     const onMap = here({
       home: homeVm({ drives: DRIVES, faults: [FAULT] }),
@@ -261,12 +261,35 @@ describe("what Settings says", () => {
     expect(onMap.folders).toEqual([LINK]);
     expect(onMap.face.rows[0].target).toEqual({ to: "node", link: LINK });
     expect(
-      here({ home: homeVm({ faults: [FAULT] }), homeView: false }).face.rows[0].target,
+      here({ home: homeVm({ organisation: null, faults: [FAULT] }) }).face.rows[0].target,
     ).toBeUndefined();
     // Fault lead stays populated while drilled in so PlaceStrip on the org settings folder never loses it.
     expect(
       here({ home: homeVm({ drives: DRIVES, faults: [FAULT] }), category: "account" }).face.lead,
     ).toBe(`makidrive: ${FAULT.sentence}`);
+  });
+
+  it("has the choices of Home for a device in an organisation, and for no other (E02-REQ-08, INV-3)", () => {
+    const does = go();
+    const row = here({ go: does }).face.rows.find(({ id }) => id === "category:home");
+    expect(row).toMatchObject({ title: "Channel & features", opens: true });
+    if (row?.target?.to === "elsewhere") row.target.run();
+    expect(does.category).toHaveBeenCalledWith("home");
+
+    const drilled = here({ category: "home" });
+    expect(drilled.face).toMatchObject({
+      crumb: "Channel & features",
+      bodyKey: "home",
+      rows: [],
+      cancelLabel: "All settings",
+    });
+    expect(drilled.face.body).toBe(loadSettingsStoneBody);
+
+    for (const home of [null, homeVm({ organisation: null })]) {
+      expect(here({ home }).face.rows.map(({ id }) => id)).not.toContain("category:home");
+      // Asked for all the same, it is the list of categories, not an empty stone.
+      expect(here({ home, category: "home" }).face.crumb).toBeUndefined();
+    }
   });
 
   it("names each section as its own heading does", () => {
@@ -364,12 +387,50 @@ describe("the Settings feed", () => {
     expect(place()?.face.returnTo?.row).toBe("category:sync");
   });
 
+  it("opens the choices of Home from an unapplied setting, and comes back to it (E02-REQ-08)", () => {
+    files.filesReadonlyList.mockResolvedValue({ editId: null, entries: [] });
+    homeStore.getState().applyHome(homeVm({ drives: DRIVES, faults: [FAULT] }));
+    render(<SettingsPlace />);
+    const row = place()?.face.rows[0];
+    act(() => row?.target?.to === "elsewhere" && row.target.run());
+    expect(place()?.face).toMatchObject({ crumb: "Channel & features", bodyKey: "home" });
+    expect(primaryViewStore.getState().view).toBe("inbox");
+
+    act(() => place()?.face.cancel?.());
+    expect(place()?.face.returnTo?.row).toBe(row?.id);
+
+    // The device left its organisation while they stood open: the categories are there again.
+    act(() => settingsStoneStore.getState().openCategory("home", "category:home", 0));
+    act(() => homeStore.getState().applyHome(homeVm({ organisation: null })));
+    expect(place()?.face.crumb).toBeUndefined();
+    expect(settingsStoneStore.getState().category).toBeNull();
+  });
+
   it("opens single-section Shortcuts directly in the Settings room", () => {
     render(<SettingsPlace />);
     const shortcutsRow = place()?.face.rows.find(({ title }) => title === "Shortcuts");
     act(() => shortcutsRow?.target?.to === "elsewhere" && shortcutsRow.target.run());
     expect(primaryViewStore.getState().view).toBe("settings");
     expect(settingsUiStore.getState().reveal).toEqual({ section: "shortcuts", focusId: null });
+    expect(place()?.face.crumb).toBeUndefined();
+  });
+
+  it("resets stale category and focus when an active category disappears from capabilities", async () => {
+    render(<SettingsPlace />);
+    act(() => {
+      settingsStoneStore.getState().openSection("recording", "recording");
+    });
+    expect(place()?.face.crumb).toBe("Recording & transcription");
+
+    // Without either capability the category has no section left, and goes.
+    act(() => {
+      capabilitiesStore.setState({
+        capabilities: { ...ALL, recording: false, transcription: false },
+        hydrated: true,
+      });
+    });
+    await waitFor(() => expect(settingsStoneStore.getState().category).toBeNull());
+    expect(settingsStoneStore.getState().focusSection).toBeNull();
     expect(place()?.face.crumb).toBeUndefined();
   });
 
@@ -391,7 +452,6 @@ describe("the Settings feed", () => {
         categories: allCategories(),
         home: homeVm({ drives: DRIVES }),
         folders: [],
-        homeView: true,
         category,
         returnTo:
           returnRow !== null && returnSeq > 0
@@ -412,7 +472,6 @@ describe("the Settings feed", () => {
           },
           back: () => settingsStoneStore.getState().backToCategories(),
           leave: () => settingsStoneStore.getState().reset(),
-          home: () => {},
         },
       });
       const shown: PlaceVm =

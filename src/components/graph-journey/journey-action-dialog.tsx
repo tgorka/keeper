@@ -26,6 +26,7 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import { splitEnding } from "@/lib/keeperbook/page-naming";
 import { keptAddress, programScheme } from "@/lib/sources/program";
 import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
@@ -170,6 +171,10 @@ export function JourneyActionDialog({
   const cancelRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const busyRef = useRef(false);
+  /** The files under way can be stopped: `null` while there are none, `true` once it was asked. */
+  const [stopping, setStopping] = useState<boolean | null>(null);
+  const stopRef = useRef(false);
+  const runIdRef = useRef<string | null>(null);
   const [name, setName] = useState("");
   /** The title of what is added by its address, which is the name. */
   const [pageTitle, setPageTitle] = useState("");
@@ -378,6 +383,7 @@ export function JourneyActionDialog({
     }
     busyRef.current = true;
     setBusy(true);
+    setStopping(null);
     setError(null);
     // Done on the drive; a notice stays until it is read.
     const finish = (said: string | undefined) => {
@@ -392,6 +398,9 @@ export function JourneyActionDialog({
     };
     try {
       if (request.kind === "add-files") {
+        stopRef.current = false;
+        runIdRef.current = null;
+        setStopping(false);
         if (
           sourcePaths.length > 0 &&
           filesShell?.uploadPlan !== undefined &&
@@ -410,9 +419,15 @@ export function JourneyActionDialog({
           if (plan.refusal !== null) {
             throw new Error(plan.refusal);
           }
+          // Stopped before a file of it went: as a Cancel.
+          if (stopRef.current) {
+            restoreFocusAndClose();
+            return;
+          }
           const runId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
             b.toString(16).padStart(2, "0"),
           ).join("");
+          runIdRef.current = runId;
           const run = await filesShell.uploadRun(
             domain.domain,
             dest.folder.drive,
@@ -430,10 +445,18 @@ export function JourneyActionDialog({
               itemNotice === undefined ? [] : [`${itemName}: ${itemNotice}`],
             ),
           ];
+          if (stopRef.current) said.unshift(run.summary);
           finish(said.length === 0 ? undefined : said.join(" "));
           return;
         }
-        const { items, refused } = await addDriveFiles(client, domain, target, files, { now });
+        const { items, refused } = await addDriveFiles(
+          client,
+          domain,
+          target,
+          files,
+          { now },
+          () => stopRef.current,
+        );
         for (const item of items) onComplete({ kind: "created", item });
         const said = [
           ...refused.map(({ name, why }) => `${name}: ${why}`),
@@ -441,6 +464,9 @@ export function JourneyActionDialog({
             notice === undefined ? [] : [`${name}: ${notice}`],
           ),
         ];
+        if (stopRef.current) {
+          said.unshift(`${items.length} of ${files.length} went before it was stopped.`);
+        }
         finish(said.length === 0 ? undefined : said.join(" "));
         return;
       }
@@ -810,15 +836,40 @@ export function JourneyActionDialog({
           )}
 
           <footer className="journey-action-foot">
-            <button
-              ref={cancelRef}
-              type="button"
-              className="journey-action-btn"
-              disabled={busy}
-              onClick={restoreFocusAndClose}
-            >
-              {notice === null ? "Cancel" : "Close"}
-            </button>
+            {busy && stopping !== null ? (
+              <button
+                type="button"
+                className="journey-action-btn"
+                disabled={stopping}
+                onClick={() => {
+                  stopRef.current = true;
+                  setStopping(true);
+                  setError(null);
+                  if (runIdRef.current !== null) {
+                    filesShell?.uploadCancel?.(runIdRef.current).catch((raw: unknown) => {
+                      logFailure("river.uploadCancel")(raw);
+                      // It goes on: it can be asked again.
+                      if (!busyRef.current) return;
+                      stopRef.current = false;
+                      setStopping((was) => (was === null ? null : false));
+                      setError("The stop did not arrive, so it goes on. Press it again.");
+                    });
+                  }
+                }}
+              >
+                Stop after this file
+              </button>
+            ) : (
+              <button
+                ref={cancelRef}
+                type="button"
+                className="journey-action-btn"
+                disabled={busy}
+                onClick={restoreFocusAndClose}
+              >
+                {notice === null ? "Cancel" : "Close"}
+              </button>
+            )}
             {adds && waits?.meant === true && notice === null && (
               <button
                 type="button"

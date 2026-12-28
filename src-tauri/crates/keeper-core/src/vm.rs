@@ -3971,6 +3971,21 @@ pub struct RecordingPathPreviewVm {
     pub problem: Option<String>,
 }
 
+/// Recordings as the drives name them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingFoldersVm {
+    /// Whether these are all that may be listed, or all that may not.
+    pub stay: bool,
+    /// By where they lie, each `<profile id>/<path below that profile's recordings folder>`, in whatever
+    /// capitals and Unicode form.
+    pub of: Vec<String>,
+    /// And by their ids, where their documents say one, each `<profile id>/<id>`.
+    #[serde(default)]
+    pub sessions: Vec<String>,
+}
+
 /// What the Recordings browser is looking for, crossing IPC into the
 /// `search_recordings` command (Story 42.3, FR-141, UX-DR50).
 ///
@@ -4021,6 +4036,10 @@ pub struct RecordingFilterVm {
     /// for any (including sessions recorded to a plain folder).
     #[serde(default)]
     pub profile_id: Option<String>,
+    /// Restrict by what the drives say of each recording, by its folder; absent for every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub folders: Option<RecordingFoldersVm>,
     /// Cap on the number of hits, or `null` for the engine's default. The
     /// engine clamps this to `[1, 200]`, so a caller can never ask for an
     /// unbounded scan.

@@ -138,6 +138,7 @@ const deeds = () => ({
   ask: vi.fn(() => null),
   change: vi.fn(),
   cancel: vi.fn(),
+  close: vi.fn(),
   start: vi.fn(async () => null),
   pause: vi.fn(async () => null),
   resume: vi.fn(async () => null),
@@ -145,6 +146,7 @@ const deeds = () => ({
   dismiss: vi.fn(async () => null),
   reveal: vi.fn(async () => null),
   openAll: vi.fn(() => null),
+  only: vi.fn(),
 });
 
 /** A state of the stone: `ask` is the other fill's, which says `create` from the same device. */
@@ -719,6 +721,69 @@ describe("what Recordings says", () => {
     expect(none.reading.text).toBe("Not read yet");
   });
 
+  it("offers the kinds only where something is sorted, and says of all how many are saved", () => {
+    const one = { rows: [hit("a", { domain: "alpha" })], total: 1 };
+    expect(here({ saved: one }).face.choices).toBeUndefined();
+    const all = here({ saved: { ...one, total: 60, sorted: true } });
+    const [choice] = all.face.choices ?? [];
+    expect(choice).toMatchObject({ label: "Show", value: "all" });
+    expect(choice?.options.map(({ label }) => label)).toEqual([
+      "All",
+      "Conversations",
+      "Monologues",
+      "Self",
+      "Hide silence",
+    ]);
+
+    const talks = here({
+      only: "conversation",
+      saved: { ...one, total: 3, only: "conversation", all: 60, sorted: true },
+    });
+    expect(talks.face.choices?.[0]?.value).toBe("conversation");
+    expect(talks.reading.text).toBe("60 saved");
+    expect([talks.face.rows.length, talks.face.total]).toEqual([1, 3]);
+    expect(talks.face.note).toBe("The 1 newest of 3.");
+
+    // Asked for and not read yet: what is there is of another kind, so none of it stands under this one.
+    const turning = here({ only: "self", saved: { ...one, total: 60, sorted: true } });
+    expect([turning.face.rows, turning.face.empty]).toEqual([[], "Reading what was recorded."]);
+    expect(turning.reading.text).toBe("60 saved");
+    // None of that kind: the place stays, with the way back.
+    const none = here({
+      only: "monologue",
+      setup: NOTHING,
+      saved: { rows: [], total: 0, only: "monologue", all: 60, sorted: true },
+    });
+    expect(none.face.empty).toBe("No recording here is of this kind.");
+    // While one runs the list says of what it is as well, with the way back.
+    const live = here({
+      status: LIVE,
+      only: "conversation",
+      saved: { ...one, total: 3, only: "conversation", all: 60, sorted: true },
+    });
+    expect(live.face.choices?.[0]?.value).toBe("conversation");
+    expect(live.face.rows).toHaveLength(1);
+    // What was just saved is of no kind yet: it stands where only silence is hidden.
+    const ended = status({ ...LIVE, state: "finalized" });
+    const spoken = { ...one, total: 1, only: "spoken" as const, all: 2, sorted: true };
+    const just = here({ status: ended, only: "spoken", saved: spoken });
+    expect(just.face.rows[0]?.detail).toBe("Just saved");
+    expect(just.reading.text).toBe("3 saved");
+    // Said to be silent since: it is left out like any other, however long ago nothing new was recorded.
+    const folder = `40-Media/recordings/${FOLDER.slice(ROOT.length + 1)}`;
+    const silent = { ...spoken, leftOut: [{ domain: "tgdrive", folder }] };
+    const hidden = here({ status: ended, only: "spoken", saved: silent });
+    expect(hidden.face.rows).toHaveLength(1);
+    expect(hidden.reading.text).toBe("2 saved");
+    // Another drive's folder of the same name is another recording.
+    const elsewhere = { ...spoken, leftOut: [{ domain: "neuradrive", folder }] };
+    const beside = here({ status: ended, only: "spoken", saved: elsewhere });
+    expect(beside.face.rows[0]?.detail).toBe("Just saved");
+    const talk = { ...spoken, only: "conversation" as const };
+    expect(here({ status: ended, only: "conversation", saved: talk }).face.rows).toHaveLength(1);
+    expect(none.face.choices?.[0]?.options[0]?.id).toBe("all");
+  });
+
   it.each([
     [0, "0 seconds"],
     [1_000, "1 second"],
@@ -753,6 +818,7 @@ const device = vi.hoisted(() => ({
   recordingDestinationProfiles: vi.fn(),
   searchRecordings: vi.fn(),
   recordingsInDrives: vi.fn(),
+  recordingsSorted: vi.fn(),
   recordingsReconcileNow: vi.fn(),
   listenRecordingsReconciled: vi.fn(),
   listenRecordingRemoved: vi.fn(),
@@ -963,6 +1029,53 @@ describe("the Recordings feed", () => {
     expect(place()?.face.choices).toHaveLength(3);
     await act(async () => place()?.face.cancel?.());
     expect(place()?.face.choices).toBeUndefined();
+  });
+
+  it("says nothing of a Cancel when the running recording closed the question itself", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    let go: (started: unknown) => void = () => {};
+    device.recordingAudioStart.mockImplementation(
+      () =>
+        new Promise((done) => {
+          go = done;
+        }),
+    );
+    const start = place()?.face.acts.find(({ id }) => id === "start");
+    const said = vi.fn();
+    await act(async () => void Promise.resolve(start?.run()).then(said));
+    // Seen running by the status before the start itself is answered.
+    session = status({ ...LIVE, startedAtEpochMs: NOW });
+    await pass(6_000);
+    expect(place()?.reading.tone).toBe("live");
+    expect(place()?.face.choices).toBeUndefined();
+    await act(async () => go(session));
+    expect(said).toHaveBeenCalledWith(null);
+  });
+
+  it("says that a recording runs which had started when it was cancelled", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    let go: (started: unknown) => void = () => {};
+    device.recordingAudioStart.mockImplementation(
+      () =>
+        new Promise((done) => {
+          go = done;
+        }),
+    );
+    const start = place()?.face.acts.find(({ id }) => id === "start");
+    let said: unknown;
+    await act(async () => {
+      const starting = Promise.resolve(start?.run());
+      place()?.face.cancel?.();
+      session = status({ ...LIVE, startedAtEpochMs: NOW });
+      go(session);
+      said = await starting;
+    });
+    expect(said).toMatch(/had already started when you cancelled/);
+    expect(place()?.reading.tone).toBe("live");
   });
 
   it("asks only while a person can see it: once for whether it is there, at once when they look", async () => {

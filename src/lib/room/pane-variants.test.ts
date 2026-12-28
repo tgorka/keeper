@@ -50,7 +50,8 @@ const PANES: Record<string, { kept: number; on?: string }> = {
   "components/agents/agent-answer.tsx": { kept: 2, on: "min-h-11" },
   "components/agents/session-drives.tsx": { kept: 1, on: "min-h-11" },
   "components/agents/session-mention.tsx": { kept: 1, on: "min-h-11" },
-  "components/home/home-pane.tsx": { kept: 1, on: "phone ?" },
+  "components/home/home-choices.tsx": { kept: 1, on: "phone ?" },
+  "components/home/home-pane.tsx": { kept: 0 },
 };
 
 it.each(Object.entries(PANES))("%s asks its box", (path, { kept, on }) => {

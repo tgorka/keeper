@@ -119,7 +119,8 @@ export function NoteDeleteDialog({
     <AlertDialog
       open
       onOpenChange={(open) => {
-        if (!open) {
+        // Under way it cannot be taken back, so nothing here says that it can.
+        if (!open && !deleting) {
           onClose();
         }
       }}
@@ -151,7 +152,7 @@ export function NoteDeleteDialog({
           </p>
         )}
         <AlertDialogFooter>
-          <AlertDialogCancel>{NOTE_DELETE_CANCEL}</AlertDialogCancel>
+          <AlertDialogCancel disabled={deleting}>{NOTE_DELETE_CANCEL}</AlertDialogCancel>
           {/* Absent, not disabled, until there is a plan: a Delete button
               beside "keeper couldn't work out what this would remove" invites
               a press at the one thing keeper has just said it cannot describe. */}

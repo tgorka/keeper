@@ -3,7 +3,8 @@
  *
  * Renders a category's `"stone"` sections through the exact same `SETTINGS_SECTIONS` bindings as
  * `SettingsBody` (same live controls, IPC, file-controlled badges, confirmations, and this-device
- * notes), plus a read-only version and update status summary for `Updates & about`. Hydrates and
+ * notes), plus a read-only version and update status summary for `Updates & about`, and Home's own
+ * choices (`HomeChoices`, all-in-river E02-REQ-08) as a category of their own. Hydrates and
  * subscribes `configLayersStore` on mount so `<FileControlled>` badges and `useSettingLocked` are
  * live even before the Settings room has ever opened.
  *
@@ -14,6 +15,7 @@ import "./settings-stone-body.css";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
+import { HomeChoices } from "@/components/home/home-choices";
 import { selfRestartNote, updateStatusSentence } from "@/components/settings/about-section";
 import { type SettingsScope, settingsSectionSlot } from "@/lib/contributions/settings";
 import { logFailure } from "@/lib/failure";
@@ -26,12 +28,15 @@ import {
   type DeviceNoteKind,
   kindOf,
 } from "@/lib/settings-device-notes";
-import { categoryHasStoneSummary, stoneSectionsOf } from "@/lib/settings-surface";
+import { categoryHasStoneSummary, HOME_CHOICES, stoneSectionsOf } from "@/lib/settings-surface";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { refreshConfigLayers } from "@/lib/stores/config-layers";
+import { useHomeStore } from "@/lib/stores/home";
 import { usePlatformStore } from "@/lib/stores/platform";
+import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
 import { useUpdateStore } from "@/lib/stores/update";
+import { typesElsewhere } from "@/lib/typing";
 import { cn } from "@/lib/utils";
 
 const NOTE_KINDS: readonly { kind: DeviceNoteKind; title: string }[] = [
@@ -132,7 +137,26 @@ function UpdateStatusSummary() {
   );
 }
 
-export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
+/** What a category's body stands in: keeper's dark tokens, whatever the theme (D-123). */
+const BODY_CLASS =
+  "dark room-river settings-stone-body flex min-w-0 flex-col gap-4 text-foreground text-sm";
+
+/** Home's choices as Home draws them; nothing on a device in no organisation (INV-3). */
+function HomeChoicesBody() {
+  const home = useHomeStore((s) => s.home);
+  if (home === null || home.organisation === null) return null;
+  return (
+    <div data-settings-stone-category={HOME_CHOICES} className={BODY_CLASS}>
+      <HomeChoices home={home} onMap />
+    </div>
+  );
+}
+
+export function SettingsStoneBody(props: PlaceBodyProps) {
+  return props.bodyKey === HOME_CHOICES ? <HomeChoicesBody /> : <CategoryBody {...props} />;
+}
+
+function CategoryBody({ bodyKey }: PlaceBodyProps) {
   const capabilityState = useCapabilitiesStore((s) => s);
   const registry = useShellRegistry((s) => s.registry);
   const [deviceRevision, setDeviceRevision] = useState(0);
@@ -205,6 +229,9 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [rendered, setRendered] = useState<ReadonlySet<string> | null>(null);
+  const focusSection = useSettingsStone((s) => s.focusSection);
+  const focusId = useSettingsStone((s) => s.focusId);
+  const focusSeq = useSettingsStone((s) => s.focusSeq);
 
   useLayoutEffect(() => {
     const root = containerRef.current;
@@ -225,6 +252,132 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
     observer.observe(root, { childList: true, subtree: true });
     return () => observer.disconnect();
   }, [stoneIds]);
+
+  // Scroll a targeted stone section into view and focus its named control (or section heading /
+  // first focusable control) once mounted and enabled. Deferred to `requestAnimationFrame` so
+  // `view.focusRiver("place")` in `use-walk.ts` and `PlaceStone`'s subhead focus cannot steal
+  // focus back; clears only matching `focusSeq` once landed so StrictMode double-effects and
+  // delayed `LateSettingsPlace` / async section hydration survive intact (all-in-river E02-REQ-05).
+  // Bounded by a 3 s timeout and given up at the person's first press or key, wherever that is, so an
+  // empty section or a disabled target never keeps the observer, and nobody who has begun to write in
+  // the search bar meanwhile is taken out of it.
+  useEffect(() => {
+    const root = containerRef.current;
+    if (focusSection === null || root === null || !stoneIds.includes(focusSection)) {
+      return;
+    }
+    let cancelled = false;
+    let scrolledSection = false;
+    let raf: number | null = null;
+    const seq = focusSeq;
+
+    const resolveTarget = (sectionEl: HTMLElement): HTMLElement | null => {
+      if (focusId !== null) {
+        const named = sectionEl.querySelector<HTMLElement>(`#${CSS.escape(focusId)}`);
+        if (named === null) return null;
+        if (/^H[1-6]$/.test(named.tagName) && !named.hasAttribute("tabindex")) {
+          named.tabIndex = -1;
+        }
+        return named;
+      }
+      const heading = sectionEl.querySelector<HTMLElement>("h1, h2, h3, h4, h5, h6");
+      if (heading !== null) {
+        if (!heading.hasAttribute("tabindex")) {
+          heading.tabIndex = -1;
+        }
+        return heading;
+      }
+      const control = sectionEl.querySelector<HTMLElement>(
+        'button:not([disabled]):not([aria-disabled="true"]), input:not([disabled]):not([aria-disabled="true"]):not([type="hidden"]), select:not([disabled]):not([aria-disabled="true"]), textarea:not([disabled]):not([aria-disabled="true"]), a[href], [tabindex]:not([tabindex="-1"]):not([aria-disabled="true"])',
+      );
+      if (control !== null) {
+        return control;
+      }
+      if (!sectionEl.hasAttribute("tabindex")) {
+        sectionEl.tabIndex = -1;
+      }
+      return sectionEl;
+    };
+
+    const detach = () => {
+      cancelled = true;
+      if (raf !== null) {
+        cancelAnimationFrame(raf);
+        raf = null;
+      }
+      clearTimeout(timer);
+      observer.disconnect();
+      window.removeEventListener("pointerdown", abort, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+
+    const abort = () => {
+      if (cancelled) return;
+      detach();
+      settingsStoneStore.getState().clearFocus(seq);
+    };
+
+    /** A key held down since before the landing is the press that led here. */
+    const onKey = (event: KeyboardEvent) => {
+      if (!event.repeat) abort();
+    };
+
+    const tryLand = (): boolean => {
+      if (cancelled) return false;
+      if (typesElsewhere(root)) {
+        abort();
+        return false;
+      }
+      const sectionEl = root.querySelector<HTMLElement>(
+        `[data-settings-section="${CSS.escape(focusSection)}"]`,
+      );
+      if (sectionEl === null || sectionEl.childElementCount === 0) {
+        return false;
+      }
+      const target = resolveTarget(sectionEl);
+      if (target === null) {
+        return false;
+      }
+      if (!scrolledSection) {
+        scrolledSection = true;
+        sectionEl.scrollIntoView?.({ block: "nearest" });
+      }
+      target.focus();
+      if (target.ownerDocument.activeElement !== target) {
+        return false;
+      }
+      target.scrollIntoView?.({ block: "nearest" });
+      detach();
+      settingsStoneStore.getState().clearFocus(seq);
+      return true;
+    };
+
+    const schedule = () => {
+      if (cancelled || raf !== null) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        tryLand();
+      });
+    };
+
+    const observer = new MutationObserver(() => {
+      schedule();
+    });
+    const timer = setTimeout(abort, 3_000);
+    window.addEventListener("pointerdown", abort, true);
+    window.addEventListener("keydown", onKey, true);
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["disabled", "hidden", "inert", "tabindex"],
+    });
+    schedule();
+
+    return () => {
+      detach();
+    };
+  }, [focusSection, focusId, focusSeq, stoneIds]);
 
   const notes = slots.flatMap(({ id, slot }) =>
     rendered === null || rendered.has(id) ? (slot.staysHere ?? []) : [],
@@ -247,10 +400,7 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       ref={containerRef}
       hidden={empty}
       data-settings-stone-category={bodyKey}
-      className={cn(
-        "dark room-river settings-stone-body flex min-w-0 flex-col gap-4 text-foreground text-sm",
-        empty && "hidden",
-      )}
+      className={cn(BODY_CLASS, empty && "hidden")}
     >
       {showAboutSummary && <UpdateStatusSummary />}
       {slots.length > 0 && (
