@@ -4895,6 +4895,70 @@ async fn claims_only_heartbeats_skip_changes_and_wake_live_only_when_session_ope
     hq.shutdown().await;
 }
 
+/// H1: `Hq::paired_owner_snapshot` bumps its monotonic `owner_epoch` across
+/// every sign-out (`forget`), re-pair, and server/account change so even an
+/// unobserved `A -> unpaired -> A` transition produces a strictly higher epoch.
+#[tokio::test]
+async fn paired_owner_snapshot_advances_epoch_across_unobserved_re_pair() {
+    let world = World::new();
+    let server = world.paired("https://hq.example.test", &["alpha"]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+
+    let hq = world.hq();
+    assert_eq!(
+        hq.paired_owner_snapshot().0,
+        PairedOwner::Unknown,
+        "before the start has read it"
+    );
+    hq.mark_holder_failed();
+    assert_eq!(
+        hq.paired_owner_snapshot().0,
+        PairedOwner::Unknown,
+        "the secret store does not answer"
+    );
+    hq.start().await.expect("starts");
+
+    let (owner_1, epoch_1) = hq.paired_owner_snapshot();
+    assert_eq!(
+        owner_1,
+        PairedOwner::Person {
+            server: server.as_str().to_owned(),
+            actor_id: "ana".to_owned(),
+        }
+    );
+
+    // Sign out / unpair advances epoch and clears paired owner.
+    hq.forget().await.expect("forget");
+    let (owner_2, epoch_2) = hq.paired_owner_snapshot();
+    assert_eq!(owner_2, PairedOwner::Nobody);
+    assert!(epoch_2 > epoch_1, "forget must advance owner_epoch");
+
+    // Re-pairing the exact same account on the exact same server advances epoch again,
+    // so an observer that only saw snapshot 1 and snapshot 3 still sees a transition.
+    let _ = world.paired("https://hq.example.test", &["alpha"]);
+    hq.restart().await.expect("restarts");
+    let (owner_3, epoch_3) = hq.paired_owner_snapshot();
+    assert_eq!(
+        owner_3,
+        PairedOwner::Person {
+            server: server.as_str().to_owned(),
+            actor_id: "ana".to_owned(),
+        }
+    );
+    assert!(epoch_3 > epoch_2, "re-pairing must advance owner_epoch");
+    assert_ne!(epoch_3, epoch_1);
+
+    // Server-side revocation (`Unauthorized`) also clears owner and advances epoch.
+    *lock(&world.routes.discovery) = Some(Err(RouteError::Unauthorized));
+    hq.restart().await.expect("restarts for revocation");
+    status_until(&hq, "removed", |s| s.phase == HqPhase::Removed).await;
+    let (owner_4, epoch_4) = hq.paired_owner_snapshot();
+    assert_eq!(owner_4, PairedOwner::Nobody);
+    assert!(epoch_4 > epoch_3, "revocation must advance owner_epoch");
+
+    hq.shutdown().await;
+}
+
 #[tokio::test]
 async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() {
     use std::sync::atomic::AtomicBool;

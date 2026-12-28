@@ -63,7 +63,9 @@ pub struct SavedPanel {
     /// Who drew the panel, as it was told. keeper writes none yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Map<String, Value>>,
-    /// What the person had typed and not sent. keeper writes none yet.
+    /// What the person had typed and not sent, keyed by `/draft/...` pointers;
+    /// written only when the person chooses to include it, never including
+    /// secret fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<Map<String, Value>>,
     /// The SHA-256, lowercase hex, of the canonical JSON (keys sorted, no

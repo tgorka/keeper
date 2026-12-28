@@ -257,13 +257,19 @@ fn open_in(
         return None;
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let owner = keeper_daemon::typed_owner_provider(crate::hq_ipc::service, crate::hq_ipc::started);
     let linked = link.is_some();
-    let composed = match keeper_a2ui::compose(data_dir, Arc::clone(&clock), link) {
+    let composed = match keeper_a2ui::compose_with_owner(
+        data_dir,
+        Arc::clone(&clock),
+        link,
+        Arc::clone(&owner),
+    ) {
         // The target's replica did not take the store (its subscription
         // failed): the store still opens, on this device alone.
         Err(error) if linked => {
             tracing::warn!(%error, "a2ui: the sync target's replica did not take the store; surfaces stay on this device until the next start");
-            keeper_a2ui::compose(data_dir, clock, None)
+            keeper_a2ui::compose_with_owner(data_dir, clock, None, owner)
         }
         composed => composed,
     };

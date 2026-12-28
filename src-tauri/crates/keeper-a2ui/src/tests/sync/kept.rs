@@ -306,6 +306,7 @@ fn an_unreadable_row_stops_no_replication() {
                     source_component_id: "send".to_owned(),
                     event: "send".to_owned(),
                     context: Map::new(),
+                    turn: None,
                 })
                 .expect("clicked");
         }
