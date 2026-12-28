@@ -97,6 +97,7 @@ export async function refreshIncognito(
   roomId: string,
   isCancelled?: () => boolean,
 ): Promise<void> {
+  const asked = turn;
   try {
     const vm = await incognitoGet(accountId, roomId);
     // Drop a read that resolved after its caller moved on (e.g. a fast room switch),
@@ -104,13 +105,17 @@ export async function refreshIncognito(
     if (isCancelled?.()) {
       return;
     }
-    incognitoStore.getState().applyVm(accountId, roomId, vm);
+    const { global, applyVm } = incognitoStore.getState();
+    // The default was turned meanwhile: this answer may be of before.
+    applyVm(accountId, roomId, asked === turn ? vm : { ...vm, global });
   } catch (error) {
     // Best-effort mirror refresh — never surface a UI error for a receipt-policy read.
     logFailure("incognito.read")(error);
   }
 }
 
+/** It goes on as the default begins to be turned and as that ends: what was asked before says nothing of it any more. */
+let turn = 0;
 /** What was kept last from here, for as long as Rust has not said it itself. */
 let kept: boolean | null = null;
 /**
@@ -137,9 +142,11 @@ const byDefault = keeping<boolean>({
 export const readIncognitoDefault = byDefault.read;
 /** Rejects where it was not kept. Whatever shows it, and the open chat, follow what is kept then. */
 export async function turnIncognitoDefault(on: boolean): Promise<void> {
+  turn += 1;
   try {
     await byDefault.write(on);
   } finally {
+    turn += 1;
     incognitoStore.getState().bumpPolicyVersion();
   }
 }

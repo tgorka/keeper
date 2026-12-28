@@ -7,15 +7,22 @@ const rust = vi.hoisted(() => ({
   file: null as boolean | null,
   read: async (): Promise<boolean> => false,
   write: async (_on: boolean): Promise<void> => {},
+  chat: async (): Promise<unknown> => null,
 }));
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<object>()),
   incognitoGetGlobal: () => rust.read(),
   incognitoSetGlobal: (on: boolean) => rust.write(on),
+  incognitoGet: () => rust.chat(),
 }));
 
 import { dispatchPaletteAction } from "@/components/command-palette/actions";
-import { incognitoStore, readIncognitoDefault, turnIncognitoDefault } from "@/lib/stores/incognito";
+import {
+  incognitoStore,
+  readIncognitoDefault,
+  refreshIncognito,
+  turnIncognitoDefault,
+} from "@/lib/stores/incognito";
 
 const said = () => incognitoStore.getState().global;
 const refuse = async () => {
@@ -115,6 +122,34 @@ describe("incognito by default", () => {
     for (const answer of answered) answer(false);
     await Promise.all([before, meanwhile]);
     expect(said()).toBe(true);
+  });
+
+  it("does not go back by what an open chat had asked before the press", async () => {
+    rust.kept = true;
+    await readIncognitoDefault();
+    const chat = (global: boolean) => ({
+      effective: global,
+      source: "global",
+      global,
+      account: null,
+      chat: null,
+    });
+    let answer = (_vm: unknown) => {};
+    rust.chat = () =>
+      new Promise((done) => {
+        answer = done;
+      });
+    const asking = refreshIncognito("a", "!r");
+    const { words, stop } = listen();
+    await turnIncognitoDefault(false);
+    answer(chat(true));
+    await asking;
+    expect(words).toEqual([false]);
+    // Asked after it, it is the chat's to say again: another device may have turned it.
+    rust.chat = async () => chat(true);
+    await refreshIncognito("a", "!r");
+    expect(said()).toBe(true);
+    stop();
   });
 
   it("says what a settings file decides, whatever is written, also from the palette", async () => {
