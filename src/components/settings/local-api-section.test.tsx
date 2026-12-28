@@ -1217,10 +1217,23 @@ describe("a person who was led to what waits (all-in-river, Story 4.5)", () => {
     fireEvent.click(document.activeElement as Element);
     expect(mockWireProposalDecide).not.toHaveBeenCalled();
     // Decided by themselves, nothing says that it was somebody else, and nobody is moved on.
-    fireEvent.click(within(card("p1")).getByRole("button", { name: "Reject" }));
+    await act(async () => {
+      fireEvent.click(within(card("p1")).getByRole("button", { name: "Reject" }));
+      await Promise.resolve();
+    });
+    expect(mockWireProposalDecide).toHaveBeenCalledOnce();
     emit({ entries: [three[0], { ...three[1], status: "rejected" }, three[2]] });
     expect(screen.queryByText(/decided meanwhile/)).toBeNull();
     expect(focused()).toBe(card("p1"));
+  });
+
+  it("ignores double-click detail > 1 on Approve and Reject", async () => {
+    await led(["p1"]);
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+    fireEvent.click(within(card("p1")).getByRole("button", { name: "Approve" }), { detail: 2 });
+    fireEvent.click(within(card("p1")).getByRole("button", { name: "Reject" }), { detail: 2 });
+    expect(mockWireProposalDecide).not.toHaveBeenCalled();
   });
 
   it("stands on what the notice spoke of, though another that came since stands before it", async () => {
@@ -1258,6 +1271,40 @@ describe("a person who was led to what waits (all-in-river, Story 4.5)", () => {
     askForChanges(["p1"]);
     render(<Settings />);
     await waitFor(() => expect(document.activeElement).toHaveTextContent(WIRE_NOT_SHOWN));
+  });
+
+  it("shows the lock sentence instead of WIRE_NOT_SHOWN when enabled but locked", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true, lockHolder: "pid 42" }));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("pid 42"));
+    expect(screen.queryByText(WIRE_NOT_SHOWN)).toBeNull();
+  });
+
+  it("offers Try again when wireProposalsSubscribe fails separately from settings", async () => {
+    mockWireProposalsSubscribe.mockRejectedValueOnce(new Error("socket busy"));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    expect(await screen.findByText("Proposals could not be read.")).toBeInTheDocument();
+    expect(screen.queryByText(WIRE_PROPOSALS_READING)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalledTimes(2));
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+  });
+
+  it("clears decided meanwhile when switching Settings categories", async () => {
+    await led(["p1"]);
+    emit({ entries: [] });
+    await waitFor(() =>
+      expect(screen.getByText("This change was decided meanwhile.")).toBeInTheDocument(),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Account & device" }));
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Agents & voice" }));
+    expect(screen.queryByText("This change was decided meanwhile.")).toBeNull();
   });
 
   it("is led anew while Settings stands open, and is not without a lead", async () => {

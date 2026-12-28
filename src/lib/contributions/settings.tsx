@@ -18,9 +18,9 @@
  * names that this table does not bind, and on a binding no section names.
  */
 
-import { lazy, type ReactNode, Suspense, useEffect } from "react";
+import { Component, lazy, type ReactNode, Suspense, useEffect, useState } from "react";
 import { AlwaysAllowedSection } from "@/components/agents/always-allowed-section";
-import { Coming } from "@/components/coming";
+import { Coming, NotRead } from "@/components/coming";
 import { CompanionSection } from "@/components/companion/companion-section";
 import { CaptureSettingsSection } from "@/components/notes/capture-settings";
 import { SearchSettingsSection } from "@/components/notes/search-settings";
@@ -69,16 +69,56 @@ import {
 } from "@/lib/settings-device-notes";
 import { usePlatformStore } from "@/lib/stores/platform";
 
-/** Code of its own: the form is long, and few open it. */
-const ConnectionsSection = lazy(() =>
-  import("@/components/settings/connections-section").then(
-    (module) => ({ default: module.ConnectionsSection }),
-    (raw: unknown) => {
-      logFailure("settings.connections.load")(raw);
-      return { default: () => <p className="text-sm">The connections could not be loaded.</p> };
-    },
-  ),
-);
+/** Code of its own: the form is long, and few open it. A failure starts a fresh lazy generation on Try again. */
+function nextConnections() {
+  const loaded = lazy(() =>
+    import("@/components/settings/connections-section")
+      .then((module) => ({ default: module.ConnectionsSection }))
+      .catch((raw: unknown) => {
+        logFailure("settings.connections.load")(raw);
+        if (loaded === connectionsLoader) connectionsLoader = nextConnections();
+        throw raw;
+      }),
+  );
+  return loaded;
+}
+
+let connectionsLoader = nextConnections();
+
+class ConnectionsBoundary extends Component<
+  { onAgain(): void; children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  override render() {
+    return this.state.failed ? (
+      <NotRead
+        what="Connections"
+        onAgain={() => {
+          this.setState({ failed: false });
+          this.props.onAgain();
+        }}
+      />
+    ) : (
+      this.props.children
+    );
+  }
+}
+
+function ConnectionsSlot({ open }: { open: boolean }) {
+  const [turn, setTurn] = useState(0);
+  const Loaded = connectionsLoader;
+  return (
+    <ConnectionsBoundary key={turn} onAgain={() => setTurn((n) => n + 1)}>
+      <Suspense fallback={<Coming what="Connections" />}>
+        <Loaded open={open} />
+      </Suspense>
+    </ConnectionsBoundary>
+  );
+}
 
 /** What every section of one Settings body shares. */
 export interface SettingsScope {
@@ -174,11 +214,7 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
   sync: { render: ({ open }) => <SyncSection open={open} /> },
   // What a drive follows outside keeper (D-88).
   connections: {
-    render: ({ open }) => (
-      <Suspense fallback={<Coming what="Connections" />}>
-        <ConnectionsSection open={open} />
-      </Suspense>
-    ),
+    render: ({ open }) => <ConnectionsSlot open={open} />,
   },
   jobs: { render: ({ open }) => <JobsSection open={open} /> },
   recording: {

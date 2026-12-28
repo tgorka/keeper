@@ -23,7 +23,7 @@
  * ring Rust keeps in memory (Story 65.3, AD-192) — because the phone has no
  * pill or tray to say what its ear is doing.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Coming, NotRead } from "@/components/coming";
 import { VoiceMic, VoiceStatus } from "@/components/voice/voice-mic";
 import { VoiceWake } from "@/components/voice/voice-wake";
@@ -168,9 +168,20 @@ export function VoiceSection({ open }: { open: boolean }) {
   const unavailable = useVoiceStore((s) => s.unavailable);
   const unread = useVoiceStore((s) => s.unread);
   const reducedPlatform = useIsReducedCapabilityPlatform();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
-  if (unavailable === undefined && unread)
-    return <NotRead what={VOICE_SECTION_TITLE} onAgain={() => readVoiceFacts(() => false)} />;
+  if (!open) return null;
+  if (unavailable === undefined && unread) {
+    return (
+      <NotRead what={VOICE_SECTION_TITLE} onAgain={() => readVoiceFacts(() => !mounted.current)} />
+    );
+  }
   if (unavailable === undefined) return <Coming what={VOICE_SECTION_TITLE} />;
   if (unavailable?.kind === "unsupported") return null;
 

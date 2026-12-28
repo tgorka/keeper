@@ -5,9 +5,9 @@
  * approved or rejected. Absent on the reduced-capability (phone/tablet) tier
  * and on builds where the wire IPC commands answer `unsupported` (AD-179).
  */
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useStore } from "zustand";
-import { Coming } from "@/components/coming";
+import { Coming, NotRead } from "@/components/coming";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import type {
@@ -379,7 +379,8 @@ function ProposalCard({ proposal, ledTo }: { proposal: WireProposalVm; ledTo: bo
         <Button
           type="button"
           disabled={!canApprove || deciding !== null}
-          onClick={() => {
+          onClick={(event) => {
+            if (event.detail > 1) return;
             void decide("approve");
           }}
         >
@@ -388,7 +389,8 @@ function ProposalCard({ proposal, ledTo }: { proposal: WireProposalVm; ledTo: bo
         <Button
           type="button"
           disabled={!canReject || deciding !== null}
-          onClick={() => {
+          onClick={(event) => {
+            if (event.detail > 1) return;
             void decide("reject");
           }}
         >
@@ -450,6 +452,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
   const writesHeadingId = useId();
   const surfacesSentenceId = useId();
   const webSentenceId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
   const [settings, setSettings] = useState<WireSettingsVm | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -458,6 +461,8 @@ export function LocalApiSection({ open }: { open: boolean }) {
   const [saving, setSaving] = useState(false);
   /** `null` until they were read: that is no "none waits". */
   const [proposals, setProposals] = useState<Array<WireProposalVm> | null>(null);
+  const [proposalsError, setProposalsError] = useState<string | null>(null);
+  const [proposalsTurn, setProposalsTurn] = useState(0);
   const asked = useStore(askedChangesStore, (state) => state.ids);
   /** The changes somebody was led to, and where the focus goes for them once the list is here. */
   const [led, setLed] = useState<readonly string[] | null>(null);
@@ -470,6 +475,26 @@ export function LocalApiSection({ open }: { open: boolean }) {
   useEffect(() => {
     if (asked !== null) askedChangesStore.setState({ ids: null });
   }, [asked]);
+  const ready = settings !== null;
+  // Switching to another Settings category or closing Settings clears stale "decided meanwhile" state.
+  useEffect(() => {
+    if (!open) {
+      setLed(null);
+      setLedTo(null);
+      return;
+    }
+    if (led === null || !ready) return;
+    const category = sectionRef.current?.closest<HTMLElement>("[data-settings-category]");
+    if (category == null || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => {
+      if (category.hidden) {
+        setLed(null);
+        setLedTo(null);
+      }
+    });
+    observer.observe(category, { attributes: true, attributeFilter: ["hidden"] });
+    return () => observer.disconnect();
+  }, [open, led, ready]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `turn` asks again.
   useEffect(() => {
@@ -504,15 +529,19 @@ export function LocalApiSection({ open }: { open: boolean }) {
   // Not this keeper's lock: its proposals and switches are the holder's.
   const locked = (settings?.lockHolder ?? null) !== null;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `proposalsTurn` asks again.
   useEffect(() => {
     if (isReduced || !open || !enabled || locked) {
       setProposals(null);
+      setProposalsError(null);
       return;
     }
     let active = true;
     let subscriptionId: string | null = null;
+    setProposalsError(null);
     wireProposalsSubscribe((list) => {
       if (active) {
+        setProposalsError(null);
         setProposals(list.entries);
       }
     })
@@ -530,7 +559,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
         if (errorCode(err) === "unsupported") {
           setUnsupported(true);
         } else {
-          setError(errorMessage(err));
+          setProposalsError(errorMessage(err));
         }
       });
     return () => {
@@ -541,7 +570,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
         );
       }
     };
-  }, [isReduced, open, enabled, locked]);
+  }, [isReduced, open, enabled, locked, proposalsTurn]);
 
   // Once: whoever decides the first is not moved on by the next.
   useEffect(() => {
@@ -550,6 +579,13 @@ export function LocalApiSection({ open }: { open: boolean }) {
     const first = open.find(({ proposalId }) => led.includes(proposalId)) ?? open[0];
     setLedTo(first?.proposalId ?? "");
   }, [led, ledTo, proposals]);
+
+  // After a Try again recovery on proposals, move focus onto the newly rendered target heading.
+  useEffect(() => {
+    if (proposalsTurn === 0 || ledTo === null) return;
+    const target = sectionRef.current?.querySelector<HTMLElement>(`#${CHANGE_LED_TO}`);
+    target?.focus();
+  }, [proposalsTurn, ledTo]);
 
   if (isReduced || !open || unsupported) return null;
   if (settings === null && error === null) return <Coming what={WIRE_TITLE} />;
@@ -620,7 +656,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
   const groupDomains = settings?.domains.filter((entry) => entry.group) ?? [];
 
   return (
-    <section aria-labelledby={headingId} className="space-y-4">
+    <section ref={sectionRef} aria-labelledby={headingId} className="space-y-4">
       <h3 id={headingId} className="text-sm font-semibold">
         {WIRE_TITLE}
       </h3>
@@ -809,7 +845,11 @@ export function LocalApiSection({ open }: { open: boolean }) {
                   {wireDecidedMeanwhile(led.length)}
                 </p>
               ) : null}
-              {proposals === null || proposals.length === 0 ? (
+              {proposalsError !== null && proposals === null ? (
+                <div {...(led !== null ? LED_TO : {})} className={cn(led !== null && LED_RING)}>
+                  <NotRead what="Proposals" onAgain={() => setProposalsTurn((n) => n + 1)} />
+                </div>
+              ) : proposals === null || proposals.length === 0 ? (
                 <p className="text-sm text-muted-foreground">
                   {proposals === null ? WIRE_PROPOSALS_READING : WIRE_PROPOSALS_EMPTY}
                 </p>
@@ -827,7 +867,9 @@ export function LocalApiSection({ open }: { open: boolean }) {
             </div>
           ) : led !== null ? (
             <p role="status" {...LED_TO} className={cn("text-sm", LED_RING)}>
-              {WIRE_NOT_SHOWN}
+              {settings.lockHolder !== null
+                ? wireLockSentence(settings.lockHolder)
+                : WIRE_NOT_SHOWN}
             </p>
           ) : null}
         </>

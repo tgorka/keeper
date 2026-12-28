@@ -404,4 +404,18 @@ describe("what stands open is forgotten", () => {
     await act(async () => {});
     expect(syncDrill.store.getState()).toEqual({ at: null, returnTo: null });
   });
+
+  it("shows NotRead with Try again when domain is missing and overview failed", async () => {
+    const { SyncStoneBody } = await import("./sync-stone-body");
+    const { syncSignal } = await import("@/lib/places/signals");
+    overview.mockRejectedValueOnce(new Error("offline"));
+    const stop = syncSignal.subscribe(() => {});
+    await waitFor(() => expect(syncSignal.get().failed).not.toBeNull());
+    render(<SyncStoneBody bodyKey="tgdrive" onTarget={() => {}} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("This drive could not be read.");
+    overview.mockResolvedValueOnce(overviewFixture(domainFixture("tgdrive")));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(2));
+    stop();
+  });
 });

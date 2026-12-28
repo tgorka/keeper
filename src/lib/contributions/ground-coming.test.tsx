@@ -32,16 +32,23 @@ afterEach(() => {
   act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
 });
 
-it("says that it opens the view within a third of a second, and no more once the room is there", async () => {
+it("keeps a persistent live region, styles the visual pill dark/river/z-21, and clears once the room draws", async () => {
   const view = { id: "settings", title: "Settings" } as Parameters<typeof Ground>[0]["view"];
-  render(<Ground view={view} pane={<p>The settings</p>} />);
-  expect(screen.queryByRole("status")).toBeNull();
+  const { container } = render(<Ground view={view} pane={<p>The settings</p>} />);
+  // Persistent empty live region is mounted before 300 ms so screen readers announce the later text change.
+  const live = screen.getByRole("status");
+  expect(live).toBeEmptyDOMElement();
+  expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
   await act(() => new Promise((done) => setTimeout(done, 310)));
-  expect(screen.getByRole("status")).toHaveTextContent("Opening Settings…");
+  expect(live).toHaveTextContent("Opening Settings…");
+  const pill = container.querySelector('p[aria-hidden="true"]');
+  expect(pill).toHaveTextContent("Opening Settings…");
+  expect(pill).toHaveClass("dark", "room-river", "z-[21]");
   await act(async () => {
     slow.come();
     await new Promise((done) => setTimeout(done, 50));
   });
   expect(await screen.findByRole("heading", { name: "Settings" })).toBeInTheDocument();
-  expect(screen.queryByText("Opening Settings…")).toBeNull();
+  expect(live).toBeEmptyDOMElement();
+  expect(container.querySelector('p[aria-hidden="true"]')).toBeNull();
 });
