@@ -7,10 +7,11 @@
  * account and hue, so selecting one records `{ accountId, roomId }`. A stream-start
  * failure surfaces an honest inline error rather than a silent spinner (AD-21).
  */
-import { FilterX, MessagesSquare, X } from "lucide-react";
+import { FilterX, ListFilter, MessagesSquare, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AgentsWindow } from "@/components/agents/agents-window";
 import { ChatRow } from "@/components/chat/chat-row";
+import { ChatFilter, useCanFilterChats } from "@/components/layout/chat-filter";
 import { FavoritesSection, hydrateFavoritesCollapsed } from "@/components/layout/favorites-section";
 import { PinsStrip } from "@/components/layout/pins-strip";
 import { type SurfaceRail, useSurfaceColumn } from "@/components/layout/surface-column";
@@ -40,7 +41,7 @@ import {
   unpinRoom,
   unsubscribeDraftMirror,
 } from "@/lib/ipc/client";
-import { useAccountsStore } from "@/lib/stores/accounts";
+import { accountsStore, useAccountsStore } from "@/lib/stores/accounts";
 import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useArchiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { chatListFocusStore, useChatListFocusNonce } from "@/lib/stores/chat-list-focus";
@@ -109,6 +110,9 @@ function MatrixChatListPane() {
   // merged, Rust-ordered rooms — it hides non-matching rows without touching the
   // merged subscription or the sort. `null` shows every account.
   const filterAccountId = useAccountsStore((s) => s.filterAccountId);
+  const filterAccount = useAccountsStore((s) =>
+    s.accounts.find(({ accountId }) => accountId === s.filterAccountId),
+  );
   // The active Space filter (Story 4.5): a Rust-side inbox filter (unlike the
   // account switcher, which is a pure TS display filter). The selection is mirrored
   // here only to render the dismissible chip + empty state and to re-apply the
@@ -284,11 +288,15 @@ function MatrixChatListPane() {
       sayFailure("inbox.clearNetworkFilter", "keeper couldn't clear the Network filter."),
     );
   };
-  // Clear ALL active filters (Esc / empty-state "Clear filter" button): drop both the
-  // Space and Network selections and clear both Rust filters so the full inbox is
-  // restored (Story 4.5 + 4.6). Each chip's ✕ clears only its own dimension
-  // (`clearSpaceFilter`/`clearNetworkFilter`); Esc and the empty-state button clear all.
+  const clearAccountFilter = () => accountsStore.setState({ filterAccountId: null });
+  // Clear ALL active filters (Esc / empty-state "Clear filter" button): drop the account,
+  // the Space and the Network selections and clear both Rust filters so the full inbox is
+  // restored (Story 4.5 + 4.6). Each chip's ✕ clears only its own dimension;
+  // Esc and the empty-state button clear all.
   const clearFilters = () => {
+    if (accountFilterActive) {
+      clearAccountFilter();
+    }
     clearSpaceFilter();
     clearNetworkFilter();
   };
@@ -496,8 +504,13 @@ function MatrixChatListPane() {
   // Story 4.5 + 4.6).
   const spaceFilterActive = activeSpace !== null;
   const networkFilterActive = activeNetwork !== null;
-  const anyFilterActive = spaceFilterActive || networkFilterActive;
+  // On the phone its drawer says it, as ever: the stack has no head and no filter of its own.
+  const accountFilterActive = filterAccount !== undefined && !phone;
+  const anyFilterActive = accountFilterActive || spaceFilterActive || networkFilterActive;
   const activeFilterLabels: string[] = [];
+  if (accountFilterActive) {
+    activeFilterLabels.push(filterAccount.userId);
+  }
   if (spaceFilterActive) {
     activeFilterLabels.push(activeSpaceName ?? "Space");
   }
@@ -543,6 +556,8 @@ function MatrixChatListPane() {
    * looks exactly like a folded inbox that is not, and until this there was no
    * way to undo it without unfolding first.
    */
+  const [filtering, setFiltering] = useState(false);
+  const canFilter = useCanFilterChats();
   const unread = visibleRooms.filter((room) => effectiveIsUnread(room, optimisticUnread)).length;
   const rail: SurfaceRail = [
     {
@@ -559,6 +574,19 @@ function MatrixChatListPane() {
         chatListFocusStore.getState().requestFocus();
       },
     },
+    ...(canFilter
+      ? [
+          {
+            id: "filter",
+            icon: ListFilter,
+            label: "Filter",
+            onSelect: () => {
+              columnFoldStore.getState().toggleColumn("chat-list");
+              setFiltering(true);
+            },
+          },
+        ]
+      : []),
     ...(anyFilterActive
       ? [
           {
@@ -571,7 +599,11 @@ function MatrixChatListPane() {
         ]
       : []),
   ];
-  const column = useSurfaceColumn("chat-list", { enabled: !phone, rail });
+  const column = useSurfaceColumn("chat-list", {
+    enabled: !phone,
+    rail,
+    head: <ChatFilter open={filtering} onOpenChange={setFiltering} />,
+  });
 
   // Folded, the inbox is its strip and the control that brings it back
   // (Story 48.1). Early-returned rather than gated inside, so a folded list
@@ -603,12 +635,27 @@ function MatrixChatListPane() {
         onKeyDown={onListKeyDown}
       >
         {column.chrome}
-        {/* Dismissible filter chips (Story 4.5 + 4.6): shown above the list when a
-          Space and/or Network filter is active (AND composition — both chips
-          render). Each chip's ✕ clears ONLY its own dimension (the other filter
+        {/* Dismissible filter chips (Story 4.5 + 4.6): shown above the list when an
+          account, Space and/or Network filter is active (AND composition — each has
+          its chip). Each chip's ✕ clears ONLY its own dimension (the other filter
           stays active); Esc clears ALL active filters and restores the inbox. */}
         {anyFilterActive && (
           <div className="flex shrink-0 flex-wrap gap-1 border-border border-b px-3 py-2">
+            {accountFilterActive && (
+              <span className="inline-flex min-w-0 items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-accent-foreground text-xs">
+                <span className="truncate">{filterAccount.userId}</span>
+                <IconHint label={`Clear ${filterAccount.userId} filter`}>
+                  <button
+                    type="button"
+                    onClick={clearAccountFilter}
+                    aria-label={`Clear ${filterAccount.userId} filter`}
+                    className="rounded-full outline-none hover:bg-background/40 focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <X aria-hidden="true" className="size-3" />
+                  </button>
+                </IconHint>
+              </span>
+            )}
             {spaceFilterActive && (
               <span className="inline-flex items-center gap-1 rounded-full bg-accent px-2 py-0.5 text-accent-foreground text-xs">
                 {activeSpaceName ?? "Space"}

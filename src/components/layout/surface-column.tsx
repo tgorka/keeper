@@ -253,7 +253,13 @@ export interface SurfaceColumnFrame {
  */
 export function useSurfaceColumn(
   id: SurfaceColumnId,
-  options: { rail: SurfaceRail; enabled?: boolean; edge?: "trailing" | "leading" },
+  options: {
+    rail: SurfaceRail;
+    enabled?: boolean;
+    edge?: "trailing" | "leading";
+    /** What the surface has in its own head while it is open, between its name and the fold control. */
+    head?: ReactNode;
+  },
 ): SurfaceColumnFrame {
   const enabled = options.enabled ?? true;
   const spec = SURFACE_COLUMNS[id];
@@ -365,6 +371,7 @@ export function useSurfaceColumn(
       <h2 id={titleId} data-slot={FOLD_STRIP_TITLE_SLOT} className={FOLD_STRIP.titleClass}>
         {spec.title}
       </h2>
+      {options.head}
       {foldControl}
     </FoldStripHead>
   );

@@ -17,7 +17,7 @@
  * Renders only the Add account menu when there are no accounts.
  */
 import { CloudOff, Loader2, MoreVertical, Plus } from "lucide-react";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { AccountAvatar } from "@/components/layout/account-avatar";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -50,7 +50,6 @@ import {
   VERIFY_NEEDED_WORD,
 } from "@/lib/account-acts";
 import { accountHueVar } from "@/lib/account-hue";
-import { initials } from "@/lib/account-initials";
 import type { AccountVm, ConnectionStatus } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountStatus } from "@/lib/stores/account-status";
@@ -97,20 +96,6 @@ function SyncGlyph({ status }: { status: ConnectionStatus | undefined }) {
     return <CloudOff aria-label="Offline" className="size-3.5 shrink-0 text-muted-foreground" />;
   }
   return null;
-}
-
-/** The hue-tinted initials avatar for an account. */
-function AccountAvatar({ account }: { account: AccountVm }) {
-  return (
-    <Avatar size="sm">
-      <AvatarFallback
-        style={{ backgroundColor: accountHueVar(account.hueIndex) }}
-        className="font-medium text-white"
-      >
-        {initials(account.userId)}
-      </AvatarFallback>
-    </Avatar>
-  );
 }
 
 /** One of several for one account, as a submenu of radio items. */

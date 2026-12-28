@@ -36,7 +36,7 @@
 import { BellOff, Radio } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
-import { FoldableGroup } from "@/components/layout/sidebar-group";
+import { FoldableGroup, type GroupPlace } from "@/components/layout/sidebar-group";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import {
   ContextMenu,
@@ -185,7 +185,13 @@ function NetworkRow({
   );
 }
 
-export function NetworksGroup({ collapsed = false }: { collapsed?: boolean }) {
+export function NetworksGroup({
+  collapsed = false,
+  place,
+}: {
+  collapsed?: boolean;
+  place?: GroupPlace;
+}) {
   const networks = useNetworksStore((s) => s.networks);
   const activeNetwork = useNetworksStore((s) => s.activeNetwork);
 
@@ -195,7 +201,13 @@ export function NetworksGroup({ collapsed = false }: { collapsed?: boolean }) {
   }
 
   return (
-    <FoldableGroup label="Networks" icon={Radio} group="networks" collapsed={collapsed}>
+    <FoldableGroup
+      label="Networks"
+      icon={Radio}
+      group="networks"
+      collapsed={collapsed}
+      place={place}
+    >
       {networks.map((network) => (
         <li key={network.name}>
           <NetworkRow
