@@ -109,7 +109,7 @@ const words = () =>
     .getAllByRole("status")
     .map((one) => one.textContent)
     .filter((text) => text?.startsWith("The side menu"));
-const entry = () => screen.getByRole("menuitemcheckbox", { name: "Side menu" });
+const entry = () => screen.getByRole("menuitemcheckbox", { name: /^Side menu/ });
 const setting = () => screen.getByRole("switch", { name: "Show side menu" });
 
 describe("a start", () => {
@@ -481,9 +481,10 @@ describe("without the menu, by the keyboard alone", () => {
       "Add account",
       "Incognito for everyone",
       "Do not disturb",
-      "Side menu",
     ])
       expect([...met]).toContain(act);
+    // With its chord beside it, as the map's own have theirs.
+    expect([...met].some((one) => one.startsWith("Side menu"))).toBe(true);
     // Of one account, which says which of its three kinds it is once that was read.
     expect([...met].some((one) => /^Incognito(,|$)/.test(one))).toBe(true);
   });
