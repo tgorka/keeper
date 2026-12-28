@@ -651,8 +651,9 @@ pub trait Replica: Send + Sync {
     /// here reference, each resolved ([`UploadRefusal`]). Answers from what
     /// the replica kept beside its file, never the network.
     fn upload_refusals(&self) -> Vec<UploadRefusal>;
-    /// Whether the last round ended, answered, before this replica had all the server has:
-    /// it has more to pull than one round takes.
+    /// Whether this replica is known not to have all the server has: its last round ended,
+    /// answered, with more to pull than one round takes, or something has come since that only
+    /// the next round brings.
     fn is_behind(&self) -> bool {
         false
     }

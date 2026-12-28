@@ -1278,7 +1278,8 @@ struct Owner {
     /// The server's standing refusals of uploads, as kept beside the
     /// replica, shared with the replica's readers.
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
-    /// Whether the last round left something to pull, shared with the replica's readers.
+    /// Whether the last round left something to pull, or one is due for what came since; shared
+    /// with the replica's readers.
     behind: Arc<AtomicBool>,
     /// Waiting commits set aside in advance, by their replacements, as kept
     /// beside the replica, shared with the replica's readers: a refusal of
@@ -1994,6 +1995,12 @@ impl Owner {
             return;
         }
         self.take_frames();
+        // A live change that was not taken in, or the server's word that there is more: until the
+        // round that brings it has ended, this replica lacks something. That one says anew whether
+        // it still does, and it ends whole only where nothing needs another.
+        if self.client.sync_needed() {
+            self.behind.store(true, Ordering::SeqCst);
+        }
         let asked = self
             .client
             .drain_sync_intents()
@@ -5069,6 +5076,46 @@ pub(crate) mod tests {
         ] {
             assert!(!is_whole(&outcome, true, false), "{outcome:?}");
         }
+    }
+
+    /// A live change that was not taken in, or the server's word that there is more, is brought by the
+    /// next round. Until that one has ended the replica says that it lacks something, also where the
+    /// round has to wait, and no longer once it has ended.
+    #[test]
+    fn a_replica_is_behind_from_what_it_missed_until_a_round_has_brought_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, begun) = rounds_server(false, Duration::ZERO);
+        let (wake, _woken) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut owner = Owner::open(&linked(dir.path(), port), gate, wake).expect("opens");
+        let there_is_more = r#"{"event":"sync","data":{"cursor":2,"requiresPull":true,"reason":"catchup-required","timestamp":1}}"#;
+        let is_behind = |owner: &Owner| owner.behind.load(Ordering::SeqCst);
+        assert!(is_behind(&owner), "no round yet");
+        owner.round();
+        assert!(!is_behind(&owner));
+        for (what, frame) in [
+            ("a change nobody can read", Inbound::Binary(b"cut".to_vec())),
+            ("the server's word", Inbound::Text(there_is_more.to_owned())),
+        ] {
+            // The server was not reached just now: the next round waits a little.
+            owner.schedule.http.fail(Instant::now());
+            assert!(owner.handle_inbound_frame(frame), "{what}");
+            let rounds = begun.load(Ordering::SeqCst);
+            for _ in 0..2 {
+                owner.drive();
+                assert!(is_behind(&owner), "{what}: it is still to come");
+            }
+            assert_eq!(begun.load(Ordering::SeqCst), rounds, "{what}: no round");
+            owner.schedule.http.reset();
+            owner.drive();
+            assert!(begun.load(Ordering::SeqCst) > rounds, "{what}: a round");
+            for _ in 0..2 {
+                assert!(!is_behind(&owner), "{what}: the round has brought it");
+                assert!(!owner.client.sync_needed(), "{what}: and needs no other");
+                owner.drive();
+            }
+        }
+        owner.stop();
     }
 
     /// A round that began before the question may have missed what came since: the answer waits for

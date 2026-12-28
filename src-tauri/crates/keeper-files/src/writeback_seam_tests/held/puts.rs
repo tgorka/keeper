@@ -449,6 +449,38 @@ fn a_look_waits_for_an_up_to_date_list() {
     }
 }
 
+/// The server is there, and this device has missed something that the next round brings: the look
+/// waits for that round and no longer, and the next pass is due as soon as it has ended. So it
+/// comes to an end also while rounds come and go, as where somebody writes all the time.
+#[test]
+fn a_look_waits_for_the_round_that_brings_what_was_missed() {
+    let mut here = Here::pinned(false);
+    here.file("a.md", WHOLE);
+    here.passes(2);
+    here.stop();
+    here.dev._replica.pull();
+    here.dev._replica.set_behind(true);
+    for _ in 0..3 {
+        here.dev.files.write_back(&mut here.wb).unwrap();
+        assert!(here.wb.is_looking() && here.wb.awaits_the_server());
+        assert!(!is_due(&mut here), "the round is still to come");
+    }
+    here.dev._replica.set_behind(false);
+    assert!(is_due(&mut here) && !is_due(&mut here), "once");
+    // Another change is missed before that pass has run: it is due again after the next round.
+    here.dev._replica.set_behind(true);
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(here.wb.is_looking() && !is_due(&mut here));
+    here.dev._replica.set_behind(false);
+    assert!(is_due(&mut here));
+    here.passes(2);
+    assert!(!here.wb.is_looking());
+    here.dev._replica.set_behind(true);
+    here.passes(1);
+    assert!(!here.wb.is_looking(), "what was looked at stays so");
+    assert_eq!((here.sent(), here.lines()), (Vec::new(), Vec::new()));
+}
+
 /// A round is at the look, and a pass leaves it to it: the next one is due once the round is
 /// done, and not before.
 #[test]
