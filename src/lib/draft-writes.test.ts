@@ -6,9 +6,12 @@ import {
   draftsWritten,
   failedChatDrafts,
   failedDraftNames,
+  followDraftWrites,
   followFailedChatDrafts,
+  hasActiveChatWrites,
   keepDraft,
   loadDraft,
+  replaceDraft,
   resetDraftWritesForTest,
   saveDraft,
   writeAllNow,
@@ -18,9 +21,9 @@ import {
 const core = vi.hoisted(() => {
   const asked: { said: string; ends: (fails?: Error) => void }[] = [];
   const ask = (name: string) => (_account: string, room: string, body?: string | string[]) =>
-    new Promise<void>((ok, no) => {
+    new Promise<null>((ok, no) => {
       const said = [name, room, body].filter((part) => part !== undefined).join(" ");
-      asked.push({ said, ends: (fails) => (fails === undefined ? ok() : no(fails)) });
+      asked.push({ said, ends: (fails) => (fails === undefined ? ok(null) : no(fails)) });
     });
   return { asked, ask };
 });
@@ -105,6 +108,23 @@ it("reads a chat after what waits to be written there, and says when all is", as
   await ends(1);
   expect(said().slice(-1)[0]).toBe("load r");
   expect(all).toHaveBeenCalled();
+});
+
+it("reads a chat after a write of several steps, though it began, and says as each begins", async () => {
+  const begins = vi.fn(() => expect(hasActiveChatWrites()).toBe(true));
+  const stop = followDraftWrites(begins);
+  const written = replaceDraft("a", "r", "mine", "theirs", { orNone: true });
+  expect(begins).toHaveBeenCalledTimes(1);
+  void loadDraft("a", "r");
+  expect(said()).toEqual(["load r"]);
+  // Nothing stands there any more.
+  await ends(0);
+  expect(said()).toEqual(["load r", "save r mine"]);
+  await ends(1);
+  // Only now does whoever opened the chat read it.
+  expect(said()).toEqual(["load r", "save r mine", "load r"]);
+  stop();
+  void written;
 });
 
 it("has every composer write what it waits with, until that one goes", () => {
