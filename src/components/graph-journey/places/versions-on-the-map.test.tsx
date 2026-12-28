@@ -13,12 +13,14 @@ vi.mock("@/lib/contributions/journey-shell", async () => ({
   DesktopJourneyView: (await import("@/test/map-in-shell")).MapInShell,
 }));
 
+import { NO_ANSWER_YET } from "@/lib/files-refusal";
 import { filesReadonlyList, filesSyncOverview } from "@/lib/ipc/client";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { owedStore } from "@/lib/places/owed-deletes";
 import { requestRiverPlace } from "@/lib/places/requested-place";
 import { syncVm } from "@/lib/places/sync";
 import { NOT_READ } from "@/lib/places/sync-state";
-import { LAST_LEFT, versionsWith } from "@/lib/places/two-versions";
+import { LAST_LEFT, NOT_ANSWERED, versionsWith } from "@/lib/places/two-versions";
 import { RIPE_MS } from "@/lib/presses";
 import {
   domainFixture,
@@ -99,7 +101,11 @@ async function asked(more: string[] = []) {
   return { asks, yes, clock, atMs };
 }
 
-beforeEach(() => void vi.clearAllMocks());
+beforeEach(() => {
+  vi.clearAllMocks();
+  // What was deleted in one test would be owed in the next.
+  owedStore.setState({}, true);
+});
 afterEach(() => void vi.restoreAllMocks());
 
 describe("a copy on the stone of Sync", () => {
@@ -179,6 +185,22 @@ describe("a copy on the stone of Sync", () => {
     clock.mockReturnValue(atMs + 2 * RIPE_MS);
     fireEvent.click(yes());
     await waitFor(() => expect(deleted).toHaveBeenCalledOnce());
+  });
+
+  it("whose delete nobody answered is not said to be there still, and is not asked for again", async () => {
+    lies(PLAN, COPY);
+    const { asks, yes, clock, atMs } = await asked();
+    clock.mockReturnValue(atMs + RIPE_MS);
+    deleted.mockImplementationOnce(() => {
+      const message = "sent; no receipt yet: 01J0";
+      throw { code: "UNAVAILABLE", reason: "unanswered", message, retryable: true };
+    });
+    fireEvent.click(yes());
+    expect(await within(asks).findByRole("alert")).toHaveTextContent(NO_ANSWER_YET);
+    await waitFor(() => expect(yes()).toBeEnabled());
+    fireEvent.click(yes());
+    await waitFor(() => expect(within(asks).getByRole("alert")).toHaveTextContent(NOT_ANSWERED));
+    expect(deleted).toHaveBeenCalledOnce();
   });
 
   it("stays while it is the last version, and is told so", async () => {
