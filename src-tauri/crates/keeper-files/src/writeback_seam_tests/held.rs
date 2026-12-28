@@ -11,6 +11,7 @@ use crate::after_stop::{HeldChoice, HeldLineVm, HeldWhy};
 use crate::local::boot::seam::next_run;
 use crate::writeback::WriteBackReport;
 
+mod gone;
 mod puts;
 mod trials;
 mod waits;
