@@ -8,7 +8,7 @@
  * Loaded ONLY by the press, through `import()` from `src/lib/places/changes.tsx`.
  */
 import { TriangleAlert } from "lucide-react";
-import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef } from "react";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
 import {
   HandIn,
@@ -43,8 +43,11 @@ import {
 } from "@/lib/stores/changes-stone";
 import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import {
+  type Came,
   type Decision,
+  isAnswered,
   keyOf,
+  NOT_CONFIRMED,
   notNamed,
   proposedChangesStore,
   useProposedChanges,
@@ -89,18 +92,28 @@ export function ChangesStoneBody({ bodyKey }: PlaceBodyProps) {
   );
 }
 
-/** After an answer: the change that takes its place in the list, or the list where none waits. */
-function goOn(from: WireProposalVm, decision: Decision): void {
-  const says = `${SAID[decision]}: ${spoken(changeSaid(from).head)}`;
-  lastDecidedStore.setState({ says });
-  const { decided } = proposedChangesStore.getState();
+/**
+ * After an answer: the change that takes its place in the list, or the list where none waits. One that came to nothing stays, and
+ * its card says why. Whoever went on to another change meanwhile hears of it there by its name, and is not brought back; whoever
+ * left the stone finds it in the list.
+ */
+function goOn(from: WireProposalVm, decision: Decision, came: NonNullable<Came>): void {
+  const isHere = changesDrill.store.getState().at === from.proposalId;
+  if (!isHere && document.querySelector(`[data-place-stone="${CHANGES_PLACE_ID}"]`) === null)
+    return;
+  const name = spoken(changeSaid(from).head);
+  const state = proposedChangesStore.getState();
+  if (came === "decided") lastDecidedStore.setState({ says: `${SAID[decision]}: ${name}` });
+  else if (!isHere) {
+    const why = came === "refused" ? state.refused[keyOf(from)] : NOT_CONFIRMED;
+    lastDecidedStore.setState({ says: `${name}: ${why}` });
+  }
+  if (!isHere || came !== "decided") return;
   const entries = proposalsSignal.get().value?.entries ?? [];
   const at = entries.findIndex(({ proposalId }) => proposalId === from.proposalId);
-  const isNext = (one: WireProposalVm) => waits(one, decided);
+  const isNext = (one: WireProposalVm) => waits(one, state) && !isAnswered(one, state);
   const before = entries.slice(0, Math.max(0, at)).reverse();
   const next = entries.slice(at + 1).find(isNext) ?? before.find(isNext);
-  // Somebody who went elsewhere while it was on its way is not brought back.
-  if (changesDrill.store.getState().at !== from.proposalId) return;
   if (next === undefined) changesDrill.back();
   else changesDrill.open(next.proposalId, next.proposalId);
 }
@@ -112,14 +125,16 @@ function ChangeCard({ proposal }: { proposal: WireProposalVm }) {
   const { status } = proposal;
   const isOpen = status === "open";
   // It came by a press or by an answer: a screen reader begins with it, and Escape leads from here. Whoever writes somewhere else
-  // by now keeps the cursor.
-  useLayoutEffect(() => {
+  // by now keeps the cursor. After the layout, for the stone itself puts the focus on its way back then (`place-stone.tsx`).
+  useEffect(() => {
     const { activeElement } = document;
     const isFree = activeElement === null || activeElement === document.body;
     const isHere = activeElement?.closest(`[data-place-stone="${CHANGES_PLACE_ID}"]`) != null;
     if (isFree || isHere) card.current?.focus({ preventScroll: true });
   }, []);
-  const isDecided = useProposedChanges((state) => state.decided[keyOf(proposal)] !== undefined);
+  const isDecided = useProposedChanges(
+    (state) => state.decided[keyOf(proposal)]?.confirmed === "yes",
+  );
   // Decided somewhere else while it stood here: what was said of the one before is over.
   useEffect(() => {
     if (!isOpen && !isDecided) lastDecidedStore.setState({ says: null });
@@ -194,7 +209,7 @@ function ChangeCard({ proposal }: { proposal: WireProposalVm }) {
         <DecideChange
           proposal={proposal}
           card={card}
-          onDecided={(decision) => goOn(proposal, decision)}
+          onAnswer={(decision, came) => goOn(proposal, decision, came)}
         />
       )}
 

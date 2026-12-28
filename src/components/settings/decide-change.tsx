@@ -1,55 +1,76 @@
 /**
  * `Approve` and `Reject` of one proposed change, on the Changes stone and in Settings alike (all-in-river story 4.5). They hear a
- * press only on the whole card, once that has stood still for its moment (`standing-still.ts`), and send what stood on it.
+ * press only on a card that has stood still in sight for its moment, `Approve` only once all of it was (`standing-still.ts`), and
+ * send what stood on it. What came of an answer is said here, in keeper's plain words.
  */
-import { type MouseEvent, type RefObject, useState } from "react";
+import { type MouseEvent, type RefObject, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { WireProposalVm } from "@/lib/ipc/client";
 import { useStandsStill } from "@/lib/standing-still";
 import {
+  ANOTHER_SENDING,
+  type Came,
   canApprove,
   canReject,
   type Decision,
   decideChange,
+  isAnswered,
   keyOf,
+  NO_NEWS,
+  NOT_CONFIRMED,
+  SENDING,
   useProposedChanges,
 } from "@/lib/stores/proposed-changes";
 import { cn } from "@/lib/utils";
 
+/** To whoever presses `Approve` on a card longer than what shows of it: the next part to read has just come into sight. */
+export const READ_FIRST = "Read the rest first.";
+export const DECIDED: Readonly<Record<Decision, string>> = {
+  approve: "You approved this change.",
+  reject: "You rejected this change.",
+};
+
 interface DecideChangeProps {
   proposal: WireProposalVm;
-  /** The whole card: what the person reads. */
+  /** The whole card: what the person reads. This stands in it directly, under all that is to be read. */
   card: RefObject<HTMLElement | null>;
-  /** It is decided. Not called while the answer may still land. */
-  onDecided?(decision: Decision): void;
+  /** What came of the answer, also when the person went elsewhere meanwhile. */
+  onAnswer?(decision: Decision, came: NonNullable<Came>): void;
 }
 
-export function DecideChange({ proposal, card, onDecided }: DecideChangeProps) {
+export function DecideChange({ proposal, card, onAnswer }: DecideChangeProps) {
   const key = keyOf(proposal);
   const sending = useProposedChanges((state) => state.sending);
   const decided = useProposedChanges((state) => state.decided[key]);
-  const [refused, setRefused] = useState<string | null>(null);
-  // Everything the person reads there: another text, another revision, wants another look.
-  const still = useStandsStill(card, JSON.stringify([key, proposal.status, proposal.operations]));
+  const refused = useProposedChanges((state) => state.refused[key]);
+  const isTold = useProposedChanges((state) => isAnswered(proposal, state));
+  const buttons = useRef<HTMLDivElement>(null);
+  // How often somebody pressed before they had read it all: each time it is said anew.
+  const [early, setEarly] = useState(0);
+  // Whatever of it changes, the person wants another look: each member of it is somewhere on the card.
+  const says = useMemo(() => JSON.stringify(proposal), [proposal]);
+  const still = useStandsStill(card, buttons, says);
 
   const decide = async (decision: Decision, event: MouseEvent) => {
-    if (!still.counts(event.nativeEvent)) return;
-    setRefused(null);
-    const sentence = await decideChange(proposal, decision);
-    if (sentence === null) onDecided?.(decision);
-    else setRefused(sentence);
+    if (sending !== null || isTold) return;
+    const heard = still.hears(event.nativeEvent, decision === "approve");
+    if (heard === "rest") setEarly((times) => times + 1);
+    if (heard !== "counts") return;
+    const came = await decideChange(proposal, decision);
+    if (came !== null) onAnswer?.(decision, came);
   };
 
   const button = (decision: Decision, label: string, can: boolean) => {
-    const isOff = !can || sending !== null || decided !== undefined;
+    // Not now: it says so by its look and keeps its place and the focus, which a button that is off loses.
+    const isIdle =
+      sending !== null || isTold || !still.ready || (decision === "approve" && !still.whole);
     return (
       <Button
         type="button"
         variant={decision === "approve" ? "default" : "outline"}
-        disabled={isOff}
-        // Not ready yet: it says so by its look and keeps its place and the focus.
-        aria-disabled={!isOff && !still.ready ? true : undefined}
-        className={cn(!isOff && !still.ready && "cursor-default opacity-50")}
+        disabled={!can}
+        aria-disabled={can && isIdle ? true : undefined}
+        className={cn(can && isIdle && "cursor-default opacity-50")}
         onClick={(event) => void decide(decision, event)}
       >
         {label}
@@ -57,22 +78,41 @@ export function DecideChange({ proposal, card, onDecided }: DecideChangeProps) {
     );
   };
 
-  const pending = decided?.pending ?? null;
+  const told =
+    sending !== null
+      ? sending.key === key
+        ? SENDING
+        : ANOTHER_SENDING
+      : decided === undefined
+        ? null
+        : { yes: DECIDED[decided.decision], coming: NOT_CONFIRMED, silent: NO_NEWS }[
+            decided.confirmed
+          ];
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2 pt-1">
+    <>
+      <div ref={buttons} className="flex items-center gap-2 pt-1">
         {button("approve", "Approve", canApprove(proposal))}
         {button("reject", "Reject", canReject(proposal))}
       </div>
-      {pending !== null ? (
-        <p role="status" className="text-muted-foreground text-sm">
-          {pending}
+      {early > 0 && !still.whole && (
+        <p
+          key={early}
+          role="alert"
+          data-over-card=""
+          className="sticky bottom-0 rounded-md border border-border bg-card px-3 py-1.5 text-foreground text-sm"
+        >
+          {READ_FIRST}
         </p>
-      ) : refused !== null ? (
+      )}
+      {/* Always there: a region is heard only when it stood before its words came. */}
+      <p role="status" className="text-muted-foreground text-sm empty:hidden">
+        {told}
+      </p>
+      {refused !== undefined && (
         <p role="alert" className="text-destructive text-sm">
           {refused}
         </p>
-      ) : null}
-    </div>
+      )}
+    </>
   );
 }

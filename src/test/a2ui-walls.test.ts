@@ -42,7 +42,7 @@ const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
  * And the call that says yes to the account's settings preview.
  */
 const APPROVAL =
-  /approv|propos(al|ed-)|changes-stone|open-change|decide-change|change-record|local-api-section|places\/changes|own-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
+  /approv|propos(al|ed-)|changes-stone|open-change|decide-change|change-record|local-api-section|places\/(changes|leads)|own-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
 /** What no function of `client.ts` calls; the others are read from it ({@link commandsOf}). */
 const APPROVAL_COMMANDS = ["messages.settle", "wire.proposal_decide"];
 
@@ -469,6 +469,8 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       'import { ChangesPlace } from "@/lib/places/changes";',
       "imports @/lib/places/changes",
     ],
+    // It opens a change, a draft and a session, by a name that says nothing of it.
+    [MIRROR, 'import { leadTo } from "@/lib/places/leads";', "imports @/lib/places/leads"],
     [MIRROR, 'void call("wire.proposal_decide", {});', "names wire.proposal_decide"],
     // The person's accounts (all-in-river E04-REQ-03).
     [CATALOG, 'import { signOutAct } from "@/lib/account-acts";', "imports @/lib/account-acts"],

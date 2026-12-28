@@ -8,6 +8,7 @@ import {
   WIRE_NO_PROPOSED_REVISION,
   WIRE_UNRESOLVED,
 } from "@/components/settings/change-record";
+import { DECIDED } from "@/components/settings/decide-change";
 import {
   LocalApiSection,
   WIRE_DAEMON_ANSWERS,
@@ -53,7 +54,12 @@ import {
 } from "@/lib/ipc/client";
 import { openChange } from "@/lib/open-change";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
-import { resetChangesForTest } from "@/lib/stores/proposed-changes";
+import {
+  ANOTHER_SENDING,
+  NOT_CONFIRMED,
+  resetChangesForTest,
+  SENDING,
+} from "@/lib/stores/proposed-changes";
 
 vi.mock("@/lib/ipc/client", () => ({
   wireSettingsGet: vi.fn(),
@@ -67,6 +73,9 @@ vi.mock("@/lib/stores/capabilities", () => ({
   useIsReducedCapabilityPlatform: vi.fn(() => false),
 }));
 vi.mock("@/lib/open-change", () => ({ openChange: vi.fn() }));
+const river = vi.hoisted(() => ({ state: "there", canLand: true }));
+vi.mock("@/lib/room/river-state", () => ({ useRiverState: () => river.state }));
+vi.mock("@/lib/places/requested-place", () => ({ canLandOnRiverNow: () => river.canLand }));
 
 const mockWireSettingsGet = vi.mocked(wireSettingsGet);
 const mockWireSettingsSet = vi.mocked(wireSettingsSet);
@@ -184,6 +193,7 @@ async function decide(card: HTMLElement, name: "Approve" | "Reject"): Promise<vo
 beforeEach(() => {
   vi.clearAllMocks();
   resetChangesForTest();
+  Object.assign(river, { state: "there", canLand: true });
   proposalListener = null;
   mockUseIsReducedCapabilityPlatform.mockReturnValue(false);
   mockWireSettingsGet.mockResolvedValue(makeSettings());
@@ -634,9 +644,12 @@ describe("LocalApiSection", () => {
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "approve");
     });
-    // The list does not say it yet, and it is decided all the same.
+    // The list does not say it yet, and it is decided all the same. A button that is off would give the focus away.
+    expect(within(card("p1")).getByText(DECIDED.approve)).toBeTruthy();
     for (const name of ["Approve", "Reject"]) {
-      expect(isDisabled(within(card("p1")).getByRole("button", { name }))).toBe(true);
+      const button = within(card("p1")).getByRole("button", { name });
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(button);
     }
     await decide(card("p2"), "Reject");
     await waitFor(() => {
@@ -679,8 +692,20 @@ describe("LocalApiSection", () => {
     await decide(article, "Approve");
 
     const note = await within(article).findByRole("status");
-    expect(note.textContent).toBe(pending);
+    expect(note.textContent).toBe(NOT_CONFIRMED);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says in the other cards too that an answer is on its way, and sends none from them", async () => {
+    mockWireProposalDecide.mockReturnValue(new Promise(() => {}));
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal({ proposalId: "p1" }), makeProposal({ proposalId: "p2" })] });
+    const card = (id: string) => within(screen.getByRole("article", { name: `Proposal ${id}` }));
+    await decide(screen.getByRole("article", { name: "Proposal p1" }), "Approve");
+    expect(card("p1").getByText(SENDING)).toBeTruthy();
+    expect(card("p2").getByText(ANOTHER_SENDING)).toBeTruthy();
+    fireEvent.click(card("p2").getByRole("button", { name: "Approve" }));
+    expect(mockWireProposalDecide).toHaveBeenCalledTimes(1);
   });
 
   it("lists a file put through the socket beside a graph proposal and approves it there (123.7)", async () => {
@@ -1028,6 +1053,16 @@ describe("LocalApiSection", () => {
     emit({ entries: [makeProposal()] });
     fireEvent.click(screen.getByRole("button", { name: WIRE_ON_THE_MAP }));
     expect(openChange).toHaveBeenCalledWith(null);
+  });
+
+  it.each([
+    ["there is no map", { state: "not-here", canLand: false }],
+    ["nobody can be led to it", { state: "there", canLand: false }],
+  ])("offers no way that leads back here, where %s", async (_what, now) => {
+    Object.assign(river, now);
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal()] });
+    expect(screen.queryByRole("button", { name: WIRE_ON_THE_MAP })).toBeNull();
   });
 
   it("disables Approve and keeps Reject enabled for an expired proposal", async () => {

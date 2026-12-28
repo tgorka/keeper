@@ -1,29 +1,63 @@
-/** What decides hears a press only on a card that has stood still in sight for its moment (all-in-river story 4.5). */
+/** What decides hears a press only on a card that has stood still in sight for its moment, and was read whole (all-in-river story 4.5). */
 import { act, cleanup, render } from "@testing-library/react";
 import { type RefObject, useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RIPE_MS } from "@/lib/presses";
 import { type Still, useStandsStill } from "@/lib/standing-still";
 
+/** The card, as it lies in a scroller that begins at the top of the window and shows `view` pixels of it. */
 let place = { left: 0, top: 0, width: 400, height: 200 };
+let view = 700;
+/** The buttons stand at the end of what is to be read. */
+const BUTTONS = 36;
 let still: Still;
 let visibility: DocumentVisibilityState = "visible";
 
 function Card({ says, clock }: { says: string; clock?: number }) {
   const card = useRef<HTMLElement>(null);
-  still = useStandsStill(card, says);
+  const buttons = useRef<HTMLDivElement>(null);
+  still = useStandsStill(card, buttons, says);
   return (
-    <article ref={card}>
-      {says} {clock}
-    </article>
+    <div ref={scrolls} data-view="" style={{ overflowY: "auto" }}>
+      <article ref={card}>
+        {says} {clock}
+        <div ref={buttons} data-buttons="">
+          <button type="button">Approve</button>
+        </div>
+      </article>
+    </div>
   );
 }
+/** As a browser has it: no further than to the end. */
+function scrolls(box: HTMLElement | null) {
+  let top = 0;
+  if (box === null) return;
+  Object.defineProperty(box, "scrollTop", {
+    configurable: true,
+    get: () => top,
+    set: (to: number) => {
+      top = Math.max(0, Math.min(to, place.height - view));
+    },
+  });
+}
+const scroller = () => document.querySelector("[data-view]") as HTMLElement;
+const rectOf = (element: Element) => {
+  if (element.matches("[data-view]")) return { left: 0, top: 0, width: 420, height: view };
+  const card = { ...place, top: place.top - (scroller()?.scrollTop ?? 0) };
+  if (element.closest("[data-buttons]") === null) return card;
+  return { ...card, top: card.top + card.height - BUTTONS, height: BUTTONS };
+};
 
+/** Longer than between two looks at a card at rest. */
+const LOOK_AGAIN = 300;
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 /** A click of a pointer, made so long ago. */
-const click = (agoMs = 0) => still.counts({ detail: 1, timeStamp: performance.now() - agoMs });
+const made = (detail: number, agoMs = 0) => ({ detail, timeStamp: performance.now() - agoMs });
+const click = (agoMs = 0) => still.hears(made(1, agoMs), false) === "counts";
 /** A click no pointer made: a key's, or a screen reader's. */
-const pressed = () => still.counts({ detail: 0, timeStamp: performance.now() });
+const pressed = (agoMs = 0) => still.hears(made(0, agoMs), false) === "counts";
+/** A click on what asks for a person who has read it all. */
+const approves = (detail = 1) => still.hears(made(detail), true);
 const key = (type: "keydown" | "keyup", over: KeyboardEventInit = {}) =>
   document.dispatchEvent(new KeyboardEvent(type, { key: "Enter", ...over }));
 
@@ -44,9 +78,12 @@ beforeEach(() => {
   place = { left: 0, top: 0, width: 400, height: 200 };
   visibility = "visible";
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
-  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
-    () => ({ ...place, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => null }) as DOMRect,
-  );
+  view = 700;
+  vi.mocked(Element.prototype.scrollIntoView).mockReset();
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const { left, top, width, height } = rectOf(this);
+    return new DOMRect(left, top, width, height);
+  });
 });
 afterEach(() => {
   cleanup();
@@ -143,7 +180,7 @@ describe("a card nobody sees", () => {
   it("does not hear the second click of two, however long it has stood", async () => {
     render(<Card says="a" />);
     await pass(5_000);
-    expect(still.counts({ detail: 2, timeStamp: performance.now() })).toBe(false);
+    expect(still.hears(made(2), false)).toBeNull();
     expect(click()).toBe(true);
   });
 
@@ -193,14 +230,152 @@ describe("a card nobody sees", () => {
   });
 });
 
+it("does not hear a key's click that a busy page hears late, by when the hand made it", async () => {
+  render(<Card says="a" />);
+  await pass(3_000);
+  expect(pressed(2_900)).toBe(false);
+  expect(pressed(100)).toBe(true);
+});
+
+describe("buttons that nobody sees", () => {
+  it("do not count the moment, and a key or a voice brings them into sight first", async () => {
+    place = { ...place, height: 1_000 };
+    const show = vi.mocked(Element.prototype.scrollIntoView);
+    show.mockImplementation(() => {
+      scroller().scrollTop = 300;
+    });
+    render(<Card says="a" />);
+    await pass(5_000);
+    expect(still.ready).toBe(false);
+    // `Reject` asks for no reading, and nothing is rejected that nobody sees.
+    expect(pressed()).toBe(false);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(pressed()).toBe(false);
+    await pass(RIPE_MS - 50);
+    expect([still.ready, pressed()]).toEqual([false, false]);
+    await pass(350);
+    expect([still.ready, pressed()]).toEqual([true, true]);
+    expect(show).toHaveBeenCalledTimes(1);
+  });
+
+  it("do not count where one is cut", async () => {
+    place = { ...place, height: 1_000 };
+    render(<Card says="a" />);
+    scroller().scrollTop = 290;
+    await pass(5_000);
+    expect(still.ready).toBe(false);
+    scroller().scrollTop = 300;
+    await pass(5_000);
+    expect(still.ready).toBe(true);
+  });
+
+  it("do not count where something lies over one", async () => {
+    const over = document.createElement("div");
+    let hit: Element = over;
+    Object.defineProperty(document, "elementFromPoint", { value: () => hit, configurable: true });
+    try {
+      render(<Card says="a" />);
+      await pass(5_000);
+      expect([still.ready, click()]).toEqual([false, false]);
+      hit = document.querySelector("button") as Element;
+      await pass(LOOK_AGAIN);
+      expect(click()).toBe(false);
+      await pass(RIPE_MS + 50);
+      expect([still.ready, click()]).toEqual([true, true]);
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
+});
+
+describe("a card longer than what shows of it", () => {
+  beforeEach(() => {
+    view = 300;
+    place = { ...place, height: 1_000 };
+  });
+  const scroll = async (to: number) => {
+    scroller().scrollTop = to;
+    act(() => void window.dispatchEvent(new Event("scroll")));
+    await pass(20);
+  };
+
+  it("is approved once all of it was in sight, from its top to the buttons", async () => {
+    render(<Card says="a" />);
+    await pass(1_000);
+    expect([still.ready, still.whole]).toEqual([false, false]);
+    for (const at of [200, 450]) await scroll(at);
+    expect(still.whole).toBe(false);
+    await scroll(700);
+    expect([still.whole, approves()]).toEqual([true, null]);
+    await pass(RIPE_MS + 50);
+    expect([still.ready, approves()]).toEqual([true, "counts"]);
+    // What was read stays read, wherever it is scrolled to and however wide it is by now.
+    await scroll(0);
+    place = { ...place, width: 300, height: 1_200 };
+    await pass(1_000);
+    expect(still.whole).toBe(true);
+  });
+
+  it("is not approved after a jump to its end, where the middle was never in sight; it can be rejected", async () => {
+    render(<Card says="a" />);
+    await pass(1_000);
+    await scroll(700);
+    await pass(1_000);
+    expect([still.ready, still.whole]).toEqual([true, false]);
+    expect(click()).toBe(true);
+    // The first part nobody has seen comes into sight, with a little of what was read above it.
+    expect(approves()).toBe("rest");
+    expect(scroller().scrollTop).toBe(300 - 32);
+  });
+
+  it("is read and approved by a key alone, part by part", async () => {
+    render(<Card says="a" />);
+    const tops: number[] = [];
+    let presses = 0;
+    for (let heard: string | null = null; heard !== "counts" && presses < 20; presses += 1) {
+      await pass(1_000);
+      heard = approves(0);
+      tops.push(scroller().scrollTop);
+    }
+    // Two parts more and the end, with the buttons in sight: then it counts.
+    expect(tops).toEqual([268, 536, 700, 700]);
+  });
+
+  it("begins anew with another text, and at another width while it is not read through", async () => {
+    const { rerender } = render(<Card says="a" />);
+    for (const at of [200, 450]) await scroll(at);
+    place = { ...place, width: 300 };
+    await pass(1_000);
+    await scroll(700);
+    expect(still.whole).toBe(false);
+    for (const at of [450, 200, 0]) await scroll(at);
+    expect(still.whole).toBe(true);
+    await scroll(700);
+    rerender(<Card says="b" />);
+    await pass(1_000);
+    expect([still.ready, still.whole]).toEqual([true, false]);
+  });
+
+  it("does not count what stood under a list or behind a line over its end", async () => {
+    const { container } = render(<Card says="a" />);
+    await pass(1_000);
+    act(() => container.setAttribute("inert", ""));
+    for (const at of [200, 450, 700]) await scroll(at);
+    act(() => container.removeAttribute("inert"));
+    await pass(1_000);
+    expect(still.whole).toBe(false);
+  });
+});
+
 it("watches the size of a card that is drawn around whoever asks", async () => {
   const observed: Element[] = [];
   vi.spyOn(ResizeObserver.prototype, "observe").mockImplementation((one) => {
     observed.push(one);
   });
   function Inside({ card }: { card: RefObject<HTMLElement | null> }) {
-    useStandsStill(card, "a");
-    return null;
+    const buttons = useRef<HTMLDivElement>(null);
+    useStandsStill(card, buttons, "a");
+    return <div ref={buttons} />;
   }
   function Around() {
     const card = useRef<HTMLElement>(null);

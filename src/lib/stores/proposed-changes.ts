@@ -4,12 +4,14 @@
  *
  * A decision is of one change, by its id and the revision that stood on the screen, and one goes at a time: until it has its
  * answer no other is sent, however often and wherever it is pressed.
+ *
+ * What came of it is kept here by the change's key, so that it is told also to a person who went on meanwhile.
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { read, takenFrom } from "@/lib/changes/words";
-import { type WireProposalVm, wireProposalDecide } from "@/lib/ipc/client";
-import { syncErrorMessage } from "@/lib/stores/sync";
+import { logFailure } from "@/lib/failure";
+import { type WireProposalsVm, type WireProposalVm, wireProposalDecide } from "@/lib/ipc/client";
 
 export type Decision = "approve" | "reject";
 /** A change by what stood on the screen: another revision of it is another change. */
@@ -17,24 +19,45 @@ export type Shown = Pick<WireProposalVm, "proposalId" | "revision">;
 
 export interface Decided {
   decision: Decision;
-  /** keeper-hq has not answered yet: it may still land, and nothing is sent a second time. */
-  pending: string | null;
+  /**
+   * `yes`: it is decided. `coming`: keeper-hq has not said so yet, and nothing is sent a second time. `silent`: it has not for
+   * {@link NEWS_MS}, and the change may be answered again.
+   */
+  confirmed: "yes" | "coming" | "silent";
 }
 
-interface ProposedChangesState {
+export interface ProposedChangesState {
   /** What is on its way now. */
   sending: { key: string; decision: Decision } | null;
   /** What this window decided and the list may not say yet. */
   decided: Readonly<Record<string, Decided>>;
+  /** Why the last answer to a change came to nothing, in the words a person reads. */
+  refused: Readonly<Record<string, string>>;
 }
 
-export const NOT_DECIDED = "keeper could not send your answer, so nothing was decided.";
+/** For so long a decision nobody confirmed is taken to be on its way. */
+export const NEWS_MS = 30_000;
+
+/** What a person reads of their answer. Rust has its own sentences for it, in the words of whoever wrote the protocol. */
+export const NOT_SENT = "keeper could not send your answer. The change still waits.";
+export const CHANGED_NOTHING =
+  "Your answer changed nothing. The change is no longer as you saw it, or its time ran out.";
+export const AGAIN_CHANGED_NOTHING =
+  "This answer changed nothing. The one you gave before may have counted.";
+export const SENDING = "Sending your answer…";
+export const ANOTHER_SENDING = "Your answer to another change is on its way.";
+export const NOT_CONFIRMED = "Your answer is on its way. Nobody has confirmed it yet.";
+export const NO_NEWS =
+  "There is no news of your answer. It may still count, and you can answer again.";
+/** The answer Rust gives where keeper-hq was never reached (`wire_list.rs`); its other refusals are keeper-hq's own. */
+export const UNREACHED = "keeper could not reach the agents server; nothing was applied";
 
 export const keyOf = ({ proposalId, revision }: Shown): string => `${proposalId}/${revision}`;
 
 export const proposedChangesStore = createStore<ProposedChangesState>()(() => ({
   sending: null,
   decided: {},
+  refused: {},
 }));
 
 export const useProposedChanges = <T>(select: (state: ProposedChangesState) => T): T =>
@@ -72,42 +95,69 @@ export const canApprove = (proposal: WireProposalVm): boolean =>
 export const canReject = ({ status }: Pick<WireProposalVm, "status">): boolean =>
   status === "open" || status === "expired";
 
-/** What still waits for an answer from this window: open, and not decided here a moment ago. */
-export const waits = (proposal: WireProposalVm, decided: ProposedChangesState["decided"]) =>
-  proposal.status === "open" && decided[keyOf(proposal)] === undefined;
+type Answers = Pick<ProposedChangesState, "decided">;
+/** Whether an answer to it was given here that may still count, so that no other is sent. */
+export const isAnswered = (proposal: Shown, { decided }: Answers): boolean => {
+  const { confirmed = "silent" } = decided[keyOf(proposal)] ?? {};
+  return confirmed !== "silent";
+};
+/** What still waits: open, and not known to be decided here a moment ago. One whose answer nobody confirmed may wait yet. */
+export const waits = (proposal: WireProposalVm, { decided }: Answers): boolean =>
+  proposal.status === "open" && decided[keyOf(proposal)]?.confirmed !== "yes";
 
-/**
- * Send the answer to `proposal` as it stood on the screen. `null`: it is decided. A sentence: why it is not, or that the answer
- * may still land; then {@link Decided.pending} says so.
- */
-export async function decideChange(
-  proposal: WireProposalVm,
-  decision: Decision,
-): Promise<string | null> {
+/** `list` with the changes that wait alone: Notifications and the Changes stone say one number. */
+export const onlyWaiting = (list: WireProposalsVm, answers: Answers): WireProposalsVm => ({
+  ...list,
+  entries: list.entries.filter((one) => waits(one, answers)),
+});
+
+const without = <T>(all: Readonly<Record<string, T>>, key: string): Record<string, T> => {
+  const { [key]: _gone, ...rest } = all;
+  return rest;
+};
+
+/** What came of an answer; `null`: none was sent. */
+export type Came = "decided" | "coming" | "refused" | null;
+
+/** Send the answer to `proposal` as it stood on the screen. */
+export async function decideChange(proposal: WireProposalVm, decision: Decision): Promise<Came> {
   const key = keyOf(proposal);
-  const { sending, decided } = proposedChangesStore.getState();
-  if (sending !== null || decided[key] !== undefined) return null;
+  const { getState, setState } = proposedChangesStore;
+  if (getState().sending !== null || isAnswered(proposal, getState())) return null;
   if (!(decision === "approve" ? canApprove(proposal) : canReject(proposal))) return null;
-  proposedChangesStore.setState({ sending: { key, decision } });
+  const isAgain = getState().decided[key] !== undefined;
+  setState(({ refused }) => ({ sending: { key, decision }, refused: without(refused, key) }));
+  const refuse = (why: string): Came => {
+    setState(({ refused }) => ({ refused: { ...refused, [key]: why } }));
+    return "refused";
+  };
   try {
     const { ok, sentence } = await wireProposalDecide(
       proposal.proposalId,
       proposal.revision,
       decision,
     );
-    if (!ok) return sentence ?? NOT_DECIDED;
-    const now = proposedChangesStore.getState().decided;
-    proposedChangesStore.setState({
-      decided: { ...now, [key]: { decision, pending: sentence } },
-    });
-    return sentence;
+    if (!ok) {
+      if (sentence === UNREACHED) return refuse(NOT_SENT);
+      return refuse(isAgain ? AGAIN_CHANGED_NOTHING : CHANGED_NOTHING);
+    }
+    const now: Decided = { decision, confirmed: sentence === null ? "yes" : "coming" };
+    const say = (one: Decided) =>
+      setState(({ decided }) => ({ decided: { ...decided, [key]: one } }));
+    say(now);
+    if (now.confirmed === "yes") return "decided";
+    setTimeout(() => {
+      if (getState().decided[key] === now) say({ decision, confirmed: "silent" });
+    }, NEWS_MS);
+    return "coming";
   } catch (raw: unknown) {
-    return syncErrorMessage(raw, NOT_DECIDED);
+    logFailure("wire_proposal_decide")(raw);
+    return refuse(NOT_SENT);
   } finally {
-    proposedChangesStore.setState({ sending: null });
+    setState({ sending: null });
   }
 }
 
 /** Test-only: as a window that has decided nothing. */
 export const resetChangesForTest = (): void =>
-  proposedChangesStore.setState({ sending: null, decided: {} });
+  proposedChangesStore.setState({ sending: null, decided: {}, refused: {} });

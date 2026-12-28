@@ -284,13 +284,23 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   **An answer counts only on a card that has stood still in sight for half a second** (`standing-still.ts`), in Settings as well, for on a
   loaded laptop a stone changed under the pointer. The card is measured and not the causes, so nothing that moves it can be forgotten, and what
   changes in it without moving it holds nobody up. A click is asked when it was made; a key that went down before the card stood is no answer.
-  One answer goes at a time, with the revision that stood there. No surface of an agent's reaches any of it (`a2ui-walls.test.ts`).
+  The second click of two is never one: a double click on `Changes` in the list of places closed the list with the first and approved a
+  delete that lay under it with the second. So the half second does not run while something covers the card or the window is hidden, and
+  begins anew after. **In sight is measured** (`in-sight.ts`): a key and a voice press what nobody sees. The half second runs only while the
+  buttons are inside what the stone shows, and `Approve` counts only once every part above them has been there, line by line. Pressed sooner
+  it brings the first part not yet seen and says so; so a key alone leads through a long card. `Reject` asks for no reading. The folded record
+  does not count. One answer goes at a time, with the revision that stood there.
+  **What came of an answer is kept by the change's key** (`proposed-changes.ts`), for a person goes on before it comes: the card says it in
+  keeper's words and not in the protocol's, the list says it in the row, and the stone says it by the change's name to whoever stands at
+  another. An answer nobody confirmed leaves the change in the list and its buttons off for thirty seconds; then both are back, with the
+  sentence that it may still count. Notifications counts the same changes. A button that must not be pressed for a while keeps the focus. No surface of an agent's reaches any of it (`a2ui-walls.test.ts`).
   **What a program wrote cannot speak in keeper's voice** (`src/lib/changes/quoted.ts`, for the card, the rows and Settings): marks like
   keeper's own become others, and signs that hide or turn the direction of writing are shown by their number. Two things of one title are told
   apart by the folder each lies in, else by the id. **Where rules count and whether something ends being private is Rust's word**
   (`WireNameVm.rules`, `WireOperationVm.endsPrivate`); a mark in a file's own text is not known there, and the sentence leaves room for it. What
   is there now is read for open changes alone, within 512 KiB, and the whole list stays within 3 MiB of the 4 MiB line it travels in; past
-  that an open change loses its operations, cannot be approved and can be rejected. The reason a change waits is worked out again by the gate
+  that an open change loses its operations, cannot be approved and can be rejected, and the card says that deciding others makes room. The
+  want of room only ever takes an approval away. The reason a change waits is worked out again by the gate
   as the list is read, so the ledger stays as it was.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and

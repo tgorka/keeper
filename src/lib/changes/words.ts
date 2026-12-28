@@ -85,7 +85,7 @@ export const KIND_NOT_KNOWN =
 export const KIND_OF_CHANGE_NOT_KNOWN =
   "keeper has no words for a part of this change. It stands below as the program sent it.";
 export const TOO_LARGE =
-  "This change is too large to be shown here, so it cannot be approved. You can reject it.";
+  "The list has no room for this change now, so keeper cannot show it and you cannot approve it. Decide others first: it is shown as soon as there is room. You can also reject it.";
 /** Why a change sent under `Apply as mine` waits all the same, by the gate that kept it. */
 export const KEPT_BY = {
   rules:

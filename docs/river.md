@@ -183,9 +183,11 @@ vocabulary or of a claim you verified says that first, and so does a delete or a
 in a file that a program would write cannot be seen here, and the card says so. It also says when a rule for agents would stop
 counting, when something may stop being private, and which of two things of one name is meant. What a program wrote stands on a
 ground of its own, with every sign shown that would hide in it or turn the words around it. Where keeper has no words for a part of it, that part stands as the
-program sent it, and `The whole record` under it has every detail. The buttons answer once the card has stood still for half a
-second, so that a press meant for something else approves nothing. After your answer the next change stands there. The notice
-leads here; the texts a model proposed are listed too and are decided on their folder. Settings › Local socket has the same list
+program sent it, and `The whole record` under it has every detail. The buttons answer once the card has stood still in
+sight for half a second, so that a press meant for something else approves nothing. `Approve` also waits until you have had the whole
+card before you: press it sooner and the next part comes into sight. After your answer the next change stands there. While an answer is
+on its way the card and the list say so, and one that came to nothing says why; after half a minute without news you can answer again.
+The notice leads here; the texts a model proposed are listed too and are decided on their folder. Settings › Local socket has the same list
 as records.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand

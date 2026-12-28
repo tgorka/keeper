@@ -19,6 +19,8 @@ import {
   wireSettingsSet,
 } from "@/lib/ipc/client";
 import { openChange } from "@/lib/open-change";
+import { canLandOnRiverNow } from "@/lib/places/requested-place";
+import { useRiverState } from "@/lib/room/river-state";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { keyOf } from "@/lib/stores/proposed-changes";
 import { wireReachChanged } from "@/lib/stores/wire-reach";
@@ -212,6 +214,7 @@ function ReachList({
 }
 
 export function LocalApiSection({ open }: { open: boolean }) {
+  const onMap = useRiverState() === "there" && canLandOnRiverNow();
   const isReduced = useIsReducedCapabilityPlatform();
   const headingId = useId();
   const groupsHeadingId = useId();
@@ -555,9 +558,12 @@ export function LocalApiSection({ open }: { open: boolean }) {
                 )
               ) : (
                 <div className="space-y-3">
-                  <Button type="button" variant="outline" onClick={() => openChange(null)}>
-                    {WIRE_ON_THE_MAP}
-                  </Button>
+                  {/* Without a map it would lead back here. */}
+                  {onMap && (
+                    <Button type="button" variant="outline" onClick={() => openChange(null)}>
+                      {WIRE_ON_THE_MAP}
+                    </Button>
+                  )}
                   {proposals.map((proposal) => (
                     <ProposalCard key={proposal.proposalId} proposal={proposal} />
                   ))}

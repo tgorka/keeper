@@ -11,6 +11,6 @@ export const CHANGES_PLACE_ID = "changes";
 /** By the change's id: a newer revision of it opens in its place. */
 export const changesDrill = drillOf<string>(CHANGES_PLACE_ID);
 
-/** `Approved: Archive “Old plan”`, until the stone is left or something else is decided. */
+/** `Approved: Archive “Old plan”`, or what came of an answer to a change that is not open any more, until the stone is left. */
 export const lastDecidedStore = createStore<{ says: string | null }>(() => ({ says: null }));
 export const useLastDecided = (): string | null => useStore(lastDecidedStore, ({ says }) => says);

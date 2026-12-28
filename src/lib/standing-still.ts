@@ -8,9 +8,22 @@
  * asked when the hand made it.
  *
  * It does not run while nobody can see the card: under a list or a dialog, or in a window that is hidden. It begins anew when that
- * ends, for the click that closed what lay over the card may have a second one behind it.
+ * ends, for the click that closed what lay over the card may have a second one behind it. Nor does it run while the buttons are
+ * out of sight, where a key and a voice still reach them.
+ *
+ * And a card may be longer than what shows of it. Whoever says yes to it has had all of it before their eyes, from its top to the
+ * buttons (`in-sight.ts`); a press before that shows the next part instead, so that a key alone leads through it.
  */
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  areInSight,
+  bringIntoSight,
+  cutsOf,
+  firstUnseen,
+  joined,
+  type Span,
+  spanInSight,
+} from "@/lib/in-sight";
 import { type Click, followPresses, heldSince, meantForAnother, RIPE_MS } from "@/lib/presses";
 
 /** Between two looks at a card that has come to rest: what moves it without a word is seen then, and at the press itself. */
@@ -27,38 +40,93 @@ function placeOf(card: Element): string | null {
   return [left, top, width, height].map(Math.round).join(" ");
 }
 
+/** The card as it was seen last. */
+interface Seen {
+  place: string | null;
+  /** Since when it stands there; `null`: nobody sees it. */
+  standsMs: number | null;
+  /** Since when it stands there with its buttons in sight; `null`: they are not. */
+  readyMs: number | null;
+}
+const NOWHERE: Seen = { place: null, standsMs: null, readyMs: null };
+
+/** What of it was in sight so far, of a card so wide and so long. */
+interface Read {
+  size: string;
+  spans: readonly Span[];
+  /** The first part that was not, in pixels from its top; `null`: all of it was. */
+  unseen: number | null;
+}
+const UNREAD: Read = { size: "", spans: [], unseen: 0 };
+
+/** What a press is worth: it counts, or the next part to read was brought into sight for it; `null`: nothing. */
+export type Heard = "counts" | "rest" | null;
+
 export interface Still {
-  /** It has stood for its moment: what decides may look ready. */
+  /** It has stood for its moment, and its buttons are in sight: what decides may look ready. */
   readonly ready: boolean;
-  /** Whether `click` was made on the card as it stands now, after its moment. */
-  counts(click: Click): boolean;
+  /** All that stands above the buttons has been in sight. */
+  readonly whole: boolean;
+  /** `click` on one of its buttons. `all`: only for a person who has had the whole card in sight. */
+  hears(click: Click, all: boolean): Heard;
 }
 
-/** Whether the card in `ref` stands still. `says`: what a person reads on it; when that is another text the moment begins anew. */
-export function useStandsStill(ref: RefObject<Element | null>, says: string): Still {
+/**
+ * Whether `card` stands still, with `buttons` on it, the box around them alone. `says`: what a person reads on it; when that is
+ * another text all of this begins anew.
+ */
+export function useStandsStill(
+  card: RefObject<Element | null>,
+  buttons: RefObject<Element | null>,
+  says: string,
+): Still {
   const [ready, setReady] = useState(false);
-  /** Where it was seen last, and since when it is there. */
-  const seen = useRef<{ place: string | null; atMs: number } | null>(null);
+  const [whole, setWhole] = useState(false);
+  const seen = useRef(NOWHERE);
+  const read = useRef(UNREAD);
+  const cuts = useRef<readonly Element[]>([]);
 
-  /** Since when it stands where it is; `null`: it is not in sight. */
-  const look = useCallback((): number | null => {
-    const place = ref.current === null ? null : placeOf(ref.current);
-    if (seen.current === null || seen.current.place !== place) {
-      seen.current = { place, atMs: Date.now() };
-      setReady(false);
+  const look = useCallback((): Seen => {
+    const now = Date.now();
+    const was = seen.current;
+    const place = card.current === null ? null : placeOf(card.current);
+    if (card.current === null || buttons.current === null || place === null) {
+      seen.current = NOWHERE;
+    } else {
+      const stays = was.place === place;
+      const isInSight = areInSight(buttons.current, cuts.current);
+      seen.current = {
+        place,
+        standsMs: stays ? was.standsMs : now,
+        readyMs: isInSight ? ((stays ? was.readyMs : null) ?? now) : null,
+      };
+      const { top, width } = card.current.getBoundingClientRect();
+      const end = buttons.current.getBoundingClientRect().top - top;
+      // Drawn anew at another width the same words stand elsewhere. What was all read stays read.
+      const size = `${Math.round(width)} ${Math.round(end)}`;
+      const span = spanInSight(card.current, cuts.current);
+      if (read.current.unseen !== null && span !== null) {
+        const spans = joined(read.current.size === size ? read.current.spans : [], span);
+        read.current = { size, spans, unseen: firstUnseen(spans, end) };
+      }
     }
-    return place === null ? null : seen.current.atMs;
-  }, [ref]);
+    const { readyMs } = seen.current;
+    setReady(readyMs !== null && now - readyMs >= RIPE_MS);
+    setWhole(read.current.unseen === null);
+    return seen.current;
+  }, [card, buttons]);
 
   useLayoutEffect(followPresses, []);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `says` is what begins it anew.
   useLayoutEffect(() => {
-    seen.current = null;
+    seen.current = NOWHERE;
+    read.current = UNREAD;
     setReady(false);
+    setWhole(false);
   }, [says]);
 
-  // After the layout: only then is the card in `ref`, which may be drawn around whoever asks here.
+  // After the layout: only then is there a `card`, which may be drawn around whoever asks here.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `says` is what begins it anew.
   useEffect(() => {
     let frame = 0;
@@ -67,21 +135,22 @@ export function useStandsStill(ref: RefObject<Element | null>, says: string): St
     const watch = () => {
       cancelAnimationFrame(frame);
       clearTimeout(timer);
-      const atMs = look();
-      const stands = atMs !== null && Date.now() - atMs >= RIPE_MS;
-      if (stands) setReady(true);
-      if (stands || atMs === null) timer = setTimeout(watch, LOOK_MS);
-      else frame = requestAnimationFrame(watch);
+      const { readyMs } = look();
+      if (readyMs !== null && Date.now() - readyMs < RIPE_MS) frame = requestAnimationFrame(watch);
+      else timer = setTimeout(watch, LOOK_MS);
     };
-    watch();
-    const card = ref.current;
+    const resize = () => {
+      if (card.current !== null) cuts.current = cutsOf(card.current);
+      watch();
+    };
+    resize();
     const resized = new ResizeObserver(watch);
-    if (card !== null) resized.observe(card);
+    if (card.current !== null) resized.observe(card.current);
     // Something may come over it and go again between two looks.
     const covered = new MutationObserver(watch);
     covered.observe(document, { subtree: true, attributes: true, attributeFilter: COVERS });
     window.addEventListener("scroll", watch, true);
-    window.addEventListener("resize", watch);
+    window.addEventListener("resize", resize);
     document.addEventListener("visibilitychange", watch);
     return () => {
       cancelAnimationFrame(frame);
@@ -89,22 +158,34 @@ export function useStandsStill(ref: RefObject<Element | null>, says: string): St
       resized.disconnect();
       covered.disconnect();
       window.removeEventListener("scroll", watch, true);
-      window.removeEventListener("resize", watch);
+      window.removeEventListener("resize", resize);
       document.removeEventListener("visibilitychange", watch);
     };
-  }, [says, look, ref]);
+  }, [says, look, card]);
 
-  const counts = useCallback(
-    (click: Click): boolean => {
+  const hears = useCallback(
+    (click: Click, all: boolean): Heard => {
       // The second click of two is of a hand that pressed twice what stood there before.
-      if (click.detail > 1) return false;
+      if (click.detail > 1) return null;
+      // Made after it had stood for its moment. A key that went down before that answers nothing, however late it is let go.
+      const isAfter = (sinceMs: number | null) =>
+        sinceMs !== null &&
+        !meantForAnother(sinceMs, click) &&
+        (click.detail > 0 || !heldSince(sinceMs + RIPE_MS));
       // The page may have been too busy to see it move: it is looked at once more, now.
-      const atMs = look();
-      if (atMs === null || meantForAnother(atMs, click)) return false;
-      // A key that went down before the card had stood answers nothing, however late it is let go.
-      return click.detail > 0 || !heldSince(atMs + RIPE_MS);
+      const { standsMs, readyMs } = look();
+      if (card.current === null || !isAfter(standsMs)) return null;
+      const { unseen } = read.current;
+      if (all && unseen !== null) {
+        bringIntoSight(card.current, unseen, cuts.current);
+        return "rest";
+      }
+      if (isAfter(readyMs)) return "counts";
+      // A key or a voice pressed what nobody saw: now it is seen, and the next press counts.
+      if (readyMs === null) buttons.current?.scrollIntoView({ block: "center" });
+      return null;
     },
-    [look],
+    [look, card, buttons],
   );
-  return { ready, counts };
+  return { ready, whole, hears };
 }
