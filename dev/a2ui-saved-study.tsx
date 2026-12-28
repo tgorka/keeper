@@ -181,7 +181,7 @@ async function begin(): Promise<void> {
   if (Number(states) > 0) {
     await rememberPlace({
       ...{ server: MEMORY_SERVER, domain: "marshwatch", drive: "marshwatch", label: "" },
-      ...{ own: false, readers: [], writable: true },
+      ...{ own: false, readers: [], writable: true, hasGraph: true },
     });
     await long(Number(states));
   } else if (states !== "0") await history();

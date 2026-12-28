@@ -440,6 +440,7 @@ export async function askAgain(
       at,
       path: own.path,
       ...UNREAD,
+      nodeFollows: place.hasGraph,
     };
     return { kind: "saved", place, state, about: open.about };
   }

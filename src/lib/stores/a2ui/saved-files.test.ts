@@ -185,8 +185,23 @@ describe("a put of which it is not known what became (D-125)", () => {
     expect(await askAgain(files, open, false)).toEqual({ kind: "unknown", open, taken: false });
     expect(drive.calls.slice(before).map(({ operation }) => operation)).toEqual(["files.ls"]);
     drive.flush();
-    expect(await askAgain(files, open, false)).toMatchObject({ kind: "saved" });
+    const recovered = await askAgain(files, open, false);
+    expect(recovered).toMatchObject({ kind: "saved", state: { nodeFollows: true } });
     expect(paths()).toHaveLength(1);
+  });
+
+  it("reports nodeFollows on a recovered save according to whether the drive has a graph", async () => {
+    for (const hasGraph of [true, false]) {
+      const { drive, files } = begin();
+      const place = { ...PLACE, hasGraph };
+      drive.nextPut("silent");
+      const open = unknown(await saveState(files, ask({ place })));
+      drive.setSilent(false);
+      drive.flush();
+      const end = await askAgain(files, open, false);
+      expect(end.kind).toBe("saved");
+      if (end.kind === "saved") expect(end.state.nodeFollows).toBe(hasGraph);
+    }
   });
 
   it("is found beside its name where another's file came first", async () => {
