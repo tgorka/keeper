@@ -26,6 +26,7 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { splitEnding } from "@/lib/keeperbook/page-naming";
 import { keptAddress, programScheme } from "@/lib/sources/program";
@@ -166,6 +167,7 @@ export function JourneyActionDialog({
   const descId = useId();
   const inputId = useId();
   const pageTitleId = useId();
+  const dialog = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pageTitleRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -346,14 +348,11 @@ export function JourneyActionDialog({
   // is loading or when the Delete button is disabled by a refusal.
   useEffect(() => {
     if (request === null) return;
-    const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busyRef.current) return;
-      event.preventDefault();
-      event.stopPropagation();
+    return dialogEscape(dialog, () => {
+      if (busyRef.current) return false;
       restoreFocusAndClose();
-    };
-    window.addEventListener("keydown", onWindowKeyDown, true);
-    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
+      return true;
+    });
   }, [request, restoreFocusAndClose]);
 
   if (request === null || isElsewhere(request)) return null;
@@ -588,6 +587,7 @@ export function JourneyActionDialog({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

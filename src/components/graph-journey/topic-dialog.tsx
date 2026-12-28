@@ -6,6 +6,7 @@
  * A stone of several drives asks which one, as everything the map writes does (D-47); one where the
  * act cannot be done is listed with the reason. What an edit may be is Rust's to say.
  */
+
 import { Loader2, Tag, Tags, X } from "lucide-react";
 import {
   type Dispatch,
@@ -19,6 +20,7 @@ import {
   useState,
 } from "react";
 import type { CoreClient } from "@/lib/core";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { driveKey } from "./atlas";
 import { sentenceOf } from "./core-sentence";
@@ -92,6 +94,7 @@ function Asked({
   const [read, setRead] = useState<{ offer: Offer; topics: Topic[] } | null>(null);
   const offer = offers[at];
   const done = useRef(false);
+  const dialog = useRef<HTMLDivElement>(null);
   const close = useCallback(() => onState(null), [onState]);
 
   useEffect(() => {
@@ -119,16 +122,13 @@ function Asked({
     },
     [from],
   );
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (!busy) close();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [busy, close]);
+  useEffect(
+    () =>
+      dialogEscape(dialog, () => {
+        if (!busy) close();
+      }),
+    [busy, close],
+  );
 
   const run: FormProps["run"] = (make) => {
     if (busy) return;
@@ -157,6 +157,7 @@ function Asked({
     busy,
     error,
     onClose: close,
+    dialog,
   };
   const topics = read?.offer === offer ? read.topics : null;
   const Form = act === "new" ? NewTopic : MovePage;
@@ -171,6 +172,7 @@ interface FrameProps {
   busy: boolean;
   error: string | null;
   onClose(): void;
+  dialog: RefObject<HTMLDivElement | null>;
   submit: string;
   ready: boolean;
   onSubmit(): void;
@@ -184,6 +186,7 @@ function Frame({
   busy,
   error,
   onClose,
+  dialog,
   submit,
   ready,
   onSubmit,
@@ -194,6 +197,7 @@ function Frame({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

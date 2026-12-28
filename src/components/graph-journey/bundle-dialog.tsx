@@ -9,10 +9,12 @@
  * The first press of Export only looks: does the place hold what is private, the person says whether that
  * goes along before anything is written (D-99). Where nothing is private they are asked nothing.
  */
+
 import { FolderOpen, Loader2, Package, X } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphExportOutput } from "@/lib/core/gen/operations";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { driveKey, type Place } from "./atlas";
 import { sentenceOf } from "./core-sentence";
@@ -68,6 +70,7 @@ function Asked({
   /** How the export stands, or how it ended. */
   const [export_, setExport] = useState<GraphExportOutput | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const dialog = useRef<HTMLDivElement>(null);
   const choose = useRef<HTMLButtonElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const without = useRef<HTMLInputElement>(null);
@@ -86,16 +89,7 @@ function Asked({
       }
     };
   }, []);
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
+  useEffect(() => dialogEscape(dialog, onClose), [onClose]);
   const asks = found !== null && found.private_left > 0;
   useEffect(() => {
     if (!asks) return;
@@ -170,6 +164,7 @@ function Asked({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

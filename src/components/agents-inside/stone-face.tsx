@@ -5,6 +5,7 @@
  * which takes the client's place while it is open. Pull requests ask for inline confirmation over the slot
  * before opening GitHub in the browser.
  */
+
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowLeft, Link2 } from "lucide-react";
 import {
@@ -25,6 +26,7 @@ import type {
   ThreadAt,
 } from "@/components/graph-journey/places/contract";
 import { underDialog } from "@/lib/chord";
+import { keysInReach } from "@/lib/dialog-keys";
 import { logFailure, sayFailure } from "@/lib/failure";
 import {
   canonicalGitHubPullUrl,
@@ -54,7 +56,6 @@ import { cn } from "@/lib/utils";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import { BAR_BUTTON, CompanionWays, NOT_DETACHED } from "./companion-ways";
 import { goRound, RAIL, type Region } from "./regions";
-import { OUT_OF_REACH } from "./slot";
 import "./stone-face.css";
 
 const detach = () =>
@@ -189,14 +190,11 @@ function PullConfirm({
       ) {
         return;
       }
-      // Under the list of all places nobody sees the question.
-      if (cardRef.current?.closest(OUT_OF_REACH) != null) return;
       event.preventDefault();
       event.stopPropagation();
       cancelActionRef.current();
     };
-    window.addEventListener("keydown", onWindowKeyDown, true);
-    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
+    return keysInReach(cardRef, onWindowKeyDown);
   }, []);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -587,16 +585,14 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
       const { key, shiftKey, altKey, ctrlKey, metaKey, repeat, isComposing } = event;
       if (key !== "F6" || altKey || ctrlKey || metaKey || isComposing) return;
       if (event.defaultPrevented || underDialog()) return;
-      // Under the unfolded search or an open file nothing of the stone is in reach.
-      if (bar.current?.closest(OUT_OF_REACH) != null) return;
       event.preventDefault();
       if (repeat) return;
       // From elsewhere on the map the bar is the nearest, and the menu the other way.
       const at = regions.findIndex(({ holds }) => holds());
       goRound(regions, shiftKey, at >= 0 ? at : shiftKey ? 1 : 0);
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    // Under the unfolded search or an open file nothing of the stone is in reach.
+    return keysInReach(bar, onKeyDown, false);
   }, [regions]);
 
   const noteText = note?.trim() ? note.trim() : null;

@@ -5,7 +5,9 @@
  * open file or an unfolded search, and until what the slot stands on has come to rest: a native view
  * fades and moves with nothing.
  */
+
 import { type RefObject, useEffect, useRef, useState } from "react";
+import { OUT_OF_REACH } from "@/lib/dialog-keys";
 import type { CompanionInsideRect } from "@/lib/ipc/companion-inside";
 import { inTurn, onInsideHidden, placeInside } from "@/lib/stores/companion-inside";
 import { covered, floating, toasts } from "./covers";
@@ -30,8 +32,6 @@ const same = (a: CompanionInsideRect | null, b: CompanionInsideRect) =>
   a.height === b.height &&
   a.shown === b.shown;
 
-/** What puts a slot out of reach though nothing floats over it. */
-export const OUT_OF_REACH = "[inert], [data-sunk]";
 /** What of the elements around a slot may take it away or move it without its size changing. */
 const AROUND = { attributes: true, attributeFilter: ["inert", "data-sunk", "style", "class"] };
 
