@@ -69,7 +69,7 @@ impl Standing {
             }
         }
         if device.scan_stores {
-            match scan_stores(&device.dir) {
+            match scan_stores(&device.dir, is_plain(device)) {
                 Self::Nothing => {}
                 Self::Something => return Self::Something,
                 Self::Unknown => answer = Self::Unknown,
@@ -89,6 +89,9 @@ impl Standing {
 /// - `envelope=yes, latch=no` -> `Locked` (unlock rewrites latch per §48)
 /// - any unreadable/symlinked protection or latch folder/file, or unresolvable
 ///   latch path -> `Recovery` (never `Never`).
+///
+/// Where a core database is plain, another one that is not SQLite is damaged and not encrypted: with
+/// protection on all of them are closed. It is for whoever opens it to say so, and stops no other.
 ///
 /// When envelope or latch already settles protection, no database file is probed.
 #[must_use]
@@ -128,10 +131,18 @@ pub fn inspect(device: &Device) -> ProtectionStanding {
             return ProtectionStanding::Recovery;
         }
     }
-    if device.scan_stores && scan_stores(&device.dir) != Standing::Nothing {
+    if device.scan_stores && scan_stores(&device.dir, is_plain(device)) != Standing::Nothing {
         return ProtectionStanding::Recovery;
     }
     ProtectionStanding::Never
+}
+
+/// Whether a core database of `device` stands there as plain SQLite. Asked where each of them is
+/// either that or not there.
+fn is_plain(device: &Device) -> bool {
+    let is_there = |name: &&str| std::fs::symlink_metadata(device.dir.join(name));
+    let mut there = device.core.iter().filter_map(|name| is_there(name).ok());
+    there.any(|meta| meta.len() >= PLAIN.len() as u64)
 }
 
 enum FolderSeen {
@@ -217,8 +228,9 @@ fn is_sealed_name(name: &str) -> bool {
 /// database or `.kseal` sealed file (AD-9, vault format §48 row 2, INV-6),
 /// resolving a symlink alias on `dir` itself (matching `keeper-paths::protection::real`)
 /// while never following symlinks for entries inside `dir` and without walking
-/// WebView/user-body folders.
-fn scan_stores(dir: &Path) -> Standing {
+/// WebView/user-body folders. On a device that `is_plain` a database that is not SQLite is damaged,
+/// and says nothing of protection.
+fn scan_stores(dir: &Path, is_plain: bool) -> Standing {
     let root = match keeper_paths::protection::real(dir) {
         Ok(root) => root,
         Err(_) => return Standing::Unknown,
@@ -252,6 +264,7 @@ fn scan_stores(dir: &Path) -> Standing {
         } else if ROOT_DATABASES.contains(&name) {
             match database(&path) {
                 Standing::Nothing => {}
+                Standing::Something if is_plain => {}
                 Standing::Something => return Standing::Something,
                 Standing::Unknown => unknown = true,
             }
@@ -271,7 +284,11 @@ fn scan_stores(dir: &Path) -> Standing {
         ("device-source", 3, false, SubtreeKind::DeviceSource),
     ];
     for &(sub, max_depth, check_dbs, kind) in subtrees {
-        match scan_subtree(&root.join(sub), max_depth, check_dbs, kind, true) {
+        let seen = Databases {
+            check_dbs,
+            is_plain,
+        };
+        match scan_subtree(&root.join(sub), max_depth, seen, kind, true) {
             Standing::Nothing => {}
             Standing::Something => return Standing::Something,
             Standing::Unknown => unknown = true,
@@ -282,6 +299,13 @@ fn scan_stores(dir: &Path) -> Standing {
     } else {
         Standing::Nothing
     }
+}
+
+/// Whether the databases of a subtree are looked at, and on what device.
+#[derive(Clone, Copy)]
+struct Databases {
+    check_dbs: bool,
+    is_plain: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -318,7 +342,7 @@ fn should_skip_subdir(parent: &Path, name: &str, kind: SubtreeKind, at_top: bool
 fn scan_subtree(
     dir: &Path,
     depth_left: usize,
-    check_dbs: bool,
+    databases: Databases,
     kind: SubtreeKind,
     at_top: bool,
 ) -> Standing {
@@ -348,9 +372,10 @@ fn scan_subtree(
             }
             continue;
         }
-        if check_dbs && is_db_name(name) {
+        if databases.check_dbs && is_db_name(name) {
             match database(&path) {
                 Standing::Nothing => {}
+                Standing::Something if databases.is_plain => {}
                 Standing::Something => return Standing::Something,
                 Standing::Unknown => unknown = true,
             }
@@ -362,7 +387,7 @@ fn scan_subtree(
             }
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_dir() => {
-                    match scan_subtree(&path, depth_left - 1, check_dbs, kind, false) {
+                    match scan_subtree(&path, depth_left - 1, databases, kind, false) {
                         Standing::Nothing => {}
                         Standing::Something => return Standing::Something,
                         Standing::Unknown => unknown = true,
@@ -598,6 +623,64 @@ mod tests {
             let device = Device::new(&data, &[]).with_store_scan();
             assert_eq!(inspect(&device), *expected, "case {rel}");
         }
+    }
+
+    #[test]
+    fn a_damaged_store_beside_a_plain_core_is_no_encrypted_one() {
+        let mut plain = Vec::from(PLAIN);
+        plain.extend_from_slice(&[0_u8; 32]);
+        let closed = [0x5a_u8; 64];
+        // What a sudden stop leaves of a file whose first page never reached the disk.
+        let zeros = [0_u8; 4096];
+        const CORE: &[&str] = &["keeper.db", "wire/state.db"];
+        let standing = |files: &[(&str, &[u8])]| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            for (rel, bytes) in files {
+                let target = data.join(rel);
+                std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+                std::fs::write(&target, bytes).expect("write");
+            }
+            let device = Device::new(&data, CORE).with_store_scan();
+            let told = Standing::of(&device);
+            let inspected = inspect(&device);
+            assert_eq!(
+                told == Standing::Nothing,
+                inspected == ProtectionStanding::Never
+            );
+            inspected
+        };
+        let stores = [
+            "a2ui/a2ui.db",
+            "archive.db",
+            "sync.db",
+            "hq/servers/s/d/ana.sqlite",
+            "hq/servers/s/d/ana.search",
+            "accounts/one/sdk/matrix-sdk-crypto.sqlite3",
+        ];
+        for store in stores {
+            for bytes in [&closed[..], &zeros[..]] {
+                for core in CORE {
+                    let beside = standing(&[(core, &plain), (store, bytes)]);
+                    assert_eq!(beside, ProtectionStanding::Never, "{store} beside {core}");
+                }
+                // Nothing says what this device is: no core store, one that keeper only just made,
+                // or one that is no SQLite itself.
+                let unsure: [&[(&str, &[u8])]; 3] =
+                    [&[], &[("keeper.db", b"")], &[("keeper.db", &closed)]];
+                for core in unsure {
+                    let mut files = vec![(store, bytes)];
+                    files.extend_from_slice(core);
+                    assert_eq!(standing(&files), ProtectionStanding::Recovery, "{store}");
+                }
+            }
+        }
+        // One core store plain and the other not: half of a device is no plain one.
+        let torn = standing(&[("keeper.db", &plain), ("wire/state.db", &closed)]);
+        assert_eq!(torn, ProtectionStanding::Recovery);
+        // A sealed file is made by protection alone, and so are its own files.
+        let sealed = standing(&[("keeper.db", &plain), ("companion/told.kseal", b"KSEA")]);
+        assert_eq!(sealed, ProtectionStanding::Recovery);
     }
 
     #[cfg(unix)]
