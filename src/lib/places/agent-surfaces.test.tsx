@@ -9,13 +9,32 @@ import { useStore } from "zustand";
 
 const told = vi.hoisted(() => vi.fn());
 vi.mock("sonner", () => ({ toast: Object.assign(told, { error: told, dismiss: vi.fn() }) }));
+const shell = vi.hoisted(() => ({
+  drive: null as null | import("@/lib/stores/a2ui/memory-drive").MemoryDrive["shell"],
+}));
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  filesReadonlyRoots: async () => shell.drive?.filesReadonlyRoots() ?? [],
+  filesReadonlyGet: async (domain: string, id: string) => shell.drive?.filesReadonlyGet(domain, id),
+  filesReadonlyText: async (domain: string, id: string) =>
+    shell.drive?.filesReadonlyText(domain, id),
+}));
+const asked = vi.hoisted(() => vi.fn());
+const usable = vi.hoisted(() => ({ now: true }));
+vi.mock("@/lib/contributions/journey-companion-desktop", () => ({
+  desktopConversation: { canChat: () => usable.now, ask: asked },
+}));
 
 import { UNSENT_SENTENCE } from "@/components/a2ui/saved/panel-bar";
 import { sayBeside } from "@/components/a2ui/saved/say";
 import { LIST_LEAD, NONE_OPEN } from "@/components/a2ui/stone-body";
+import { resetAskAboutForTest } from "@/components/graph-journey/ask-about";
 import type { ThreadAt } from "@/components/graph-journey/places/contract";
 import { type KeptPlace, PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { PanelStrip } from "@/components/layout/panel-strip";
+import { resetCoreClientForTest } from "@/lib/core";
+import { createMemoryDrive } from "@/lib/stores/a2ui/memory-drive";
+import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
 import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -30,6 +49,7 @@ import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { askEveryWriter } from "@/lib/work-at-close";
 import registry from "../../../catalogue/shell-registry.json";
+import { HARBOR } from "../../../dev/a2ui-saved-fixture";
 import { AgentSurfacesPlace } from "./agent-surfaces";
 import { LateSurfacesPlace } from "./feeds";
 import { publishedStore, showPlaces } from "./published";
@@ -147,17 +167,22 @@ beforeEach(async () => {
   vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (text: string) => text });
   shellRegistryStore.setState({ registry: registry as never, failed: false });
   primaryViewStore.setState({ view: RIVER_VIEW });
+  usable.now = true;
   store = createMemoryA2uiTransport();
   resetA2uiAppForTest(store.transport);
   resetA2uiStoneForTest();
   resetRequestedPlaceForTest();
   panelsStore.setState(panelsStore.getInitialState(), true);
   kept.now = null;
+  shell.drive = null;
 });
 afterEach(() => {
   cleanup();
   resetA2uiAppForTest();
   resetA2uiStoneForTest();
+  resetCoreClientForTest();
+  forgetFoldersForTest();
+  resetAskAboutForTest();
   publishedStore.setState({ places: [] });
   vi.unstubAllGlobals();
   vi.clearAllMocks();
@@ -596,6 +621,84 @@ describe("a press that was not sent", () => {
     expect((await noteField()).value).toBe("a private word");
     expect(store.actions).toEqual([]);
     vi.mocked(console.error).mockRestore();
+  });
+});
+
+describe("Ask about this…", () => {
+  const FOLDER = "files/panels/Dawn-count";
+  /** The panel `birds`, saved once on the person's own drive; `imported`: the map knows the file. */
+  async function saved(imported: boolean) {
+    const drive = createMemoryDrive([HARBOR]);
+    shell.drive = drive.shell;
+    resetCoreClientForTest(drive.client);
+    startA2uiSurfaces();
+    await draws("birds", SECRET);
+    const { text } = await store.transport.call("a2ui.state_export", { surface_id: "birds" });
+    drive.write("harbor", `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`, text);
+    if (imported) drive.import("harbor");
+    const map = onTheMap();
+    await map.stand();
+    await screen.findByRole("button", { name: /^Saved states 1/ });
+    return { drive, map };
+  }
+  const askable = () => screen.queryByRole("button", { name: "Ask about this…" });
+  const openState = async () => {
+    await press(/^Saved states/);
+    const state = await screen.findByRole("button", { name: /^First sweep/ });
+    await act(async () => fireEvent.click(state));
+    await screen.findByText("Read only");
+  };
+
+  it("hands over the name on the drive and the link of the panel, and sends nothing", async () => {
+    asked.mockResolvedValue(true);
+    await saved(true);
+    fireEvent.change(await noteField(), { target: { value: "a private word" } });
+    await press(/^Ask about this/);
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(asked.mock.calls[0]?.[0]).toEqual({
+      title: "Dawn count",
+      link: expect.stringMatching(/^keeper:\/\/d\/harbor\/node\/node-entry-\d+$/),
+    });
+    expect(JSON.stringify(asked.mock.calls)).not.toMatch(/private|Egrets/);
+    expect(store.actions).toEqual([]);
+  });
+
+  it("asks at a saved state by its own name and link, and says there why nothing opened", async () => {
+    asked.mockResolvedValue(false);
+    await saved(true);
+    const of = "The conversation did not open.";
+    await openState();
+    const state = within(document.querySelector<HTMLElement>("[data-saved-state]") as HTMLElement);
+    await act(async () => fireEvent.click(state.getByRole("button", { name: "Ask about this…" })));
+    const [subject] = asked.mock.calls[0] ?? [];
+    expect(subject).toMatchObject({ title: "First sweep" });
+    expect((await state.findByRole("alert")).textContent).toBe(of);
+  });
+
+  it("is not there without a link: never saved, saved on this device, or not on the map yet", async () => {
+    const { drive } = await saved(false);
+    await noteField();
+    expect(askable()).toBeNull();
+    await openState();
+    expect(askable()).toBeNull();
+    await press(/^Saved states$/);
+    drive.import("harbor");
+    await act(
+      async () => void (await store.transport.call("a2ui.state_keep", { surface_id: "birds" })),
+    );
+    await press(/^Saved states/);
+    await press(/^Saved states/);
+    await waitFor(() => expect(askable()).not.toBeNull());
+    const kept = await screen.findByRole("button", { name: /^Saved by you/ });
+    await act(async () => fireEvent.click(kept));
+    await screen.findByText("Read only");
+    expect(screen.getAllByRole("button", { name: "Ask about this…" })).toHaveLength(1);
+  });
+
+  it("is not there where nobody can be asked", async () => {
+    usable.now = false;
+    await saved(true);
+    expect(askable()).toBeNull();
   });
 });
 

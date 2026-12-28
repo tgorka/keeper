@@ -13,6 +13,12 @@ import { isHostedSlot } from "@/lib/stores/a2ui-slots";
 
 export const AGENT_SURFACES_PLACE_ID = "agent-surfaces";
 
+/** What a draft names of a panel: a link to what the person saved of it, and that by its name on the drive. */
+export interface PanelSubject {
+  readonly title: string;
+  readonly link: string;
+}
+
 export interface A2uiStoneState {
   /** The surface that is open; `null`: the list. */
   readonly open: string | null;
@@ -26,6 +32,8 @@ export interface A2uiStoneState {
   readonly standing: boolean;
   /** The list is on the screen. */
   readonly listing: boolean;
+  /** What a conversation can be asked about a surface; none for one that was never saved. */
+  readonly subjects: Readonly<Record<string, PanelSubject>>;
 }
 
 const EMPTY: A2uiStoneState = {
@@ -35,6 +43,7 @@ const EMPTY: A2uiStoneState = {
   fresh: [],
   standing: false,
   listing: false,
+  subjects: {},
 };
 
 export const a2uiStoneStore = createStore<A2uiStoneState>(() => EMPTY);
@@ -82,9 +91,10 @@ export function watchArrivals(): void {
     if (arrived.length === 0 && gone.length === 0) return;
     for (const id of gone) tops.delete(id);
     const atMs = Date.now();
-    a2uiStoneStore.setState(({ came, fresh }) => ({
+    a2uiStoneStore.setState(({ came, fresh, subjects }) => ({
       came: { ...without(came, gone), ...Object.fromEntries(arrived.map((id) => [id, atMs])) },
       fresh: [...fresh.filter((id) => !gone.includes(id)), ...arrived],
+      subjects: without(subjects, gone),
     }));
   };
   look(store.getState());
@@ -122,6 +132,16 @@ function lasting(since: Partial<A2uiStoneState>, after: Partial<A2uiStoneState>)
 export const standOnSurfaces = lasting({ standing: true }, { standing: false });
 /** The list is on the screen: what is in it is no news once it goes. */
 export const seeList = lasting({ listing: true }, { listing: false, fresh: [] });
+
+/** What can be asked about `surfaceId`, as its bar read it on the drives. */
+export function tellSubject(surfaceId: string, subject: PanelSubject | null): void {
+  a2uiStoneStore.setState(({ subjects }) => {
+    if (subject === null) {
+      return surfaceId in subjects ? { subjects: without(subjects, [surfaceId]) } : {};
+    }
+    return { subjects: { ...subjects, [surfaceId]: subject } };
+  });
+}
 
 /** Leads to `surfaceId` on the stone; `false` where there is no river for one, and nothing was asked. */
 export function showOnStone(surfaceId: string): boolean {

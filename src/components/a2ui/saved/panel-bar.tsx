@@ -12,15 +12,17 @@ import { createPortal } from "react-dom";
 import { useStore } from "zustand";
 import { BAR_CLASS, type PanelBarProps } from "@/components/a2ui/surface-host";
 import { Button } from "@/components/ui/button";
+import { shownName } from "@/lib/stores/a2ui/saved-names";
 import { savedIn } from "@/lib/stores/a2ui/saved-states";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { type A2uiMirrorError, useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import { type PanelSubject, tellSubject } from "@/lib/stores/a2ui-stone";
 import { cn } from "@/lib/utils";
 import { useGate } from "./gate";
 import { NoticeLine, useNotice } from "./notice-line";
 import { barOpened, barUsed, type OpenBar, rememberSaved } from "./open-bars";
 import type { SavedView, StatesProps } from "./saved-pane";
-import { usePanelStates } from "./use-panel-states";
+import { type DriveGroup, usePanelStates } from "./use-panel-states";
 
 /** What a panel says that no agent hears of (AD-19). */
 export const UNHEARD_SENTENCE = "No agent is listening to this panel.";
@@ -84,6 +86,14 @@ function useUnsent(surfaceId: string, pending: boolean): boolean {
   return last !== null && last !== over;
 }
 
+/** What a conversation can be asked about the panel: its folder, on the person's own drive before any other. */
+function subjectOf(drives: readonly DriveGroup[]): PanelSubject | null {
+  const saved = drives.filter(({ link }) => link !== null);
+  const one = saved.find(({ place }) => place.own) ?? saved[0];
+  if (one === undefined || one.link === null || one.folder === null) return null;
+  return { title: shownName(one.folder.split("/").pop() ?? ""), link: one.link };
+}
+
 export default function PanelBar({
   surfaceId,
   name,
@@ -140,6 +150,10 @@ export default function PanelBar({
   useEffect(() => {
     if (device !== null && device !== "failed") rememberSaved(surfaceId, savedIn(device));
   }, [surfaceId, device]);
+  const { drives } = states;
+  useEffect(() => {
+    if (drives !== null) tellSubject(surfaceId, subjectOf(drives));
+  }, [surfaceId, drives]);
   const unsent = useUnsent(surfaceId, entry?.pendingActionId != null);
   const used = () => barUsed(me);
 

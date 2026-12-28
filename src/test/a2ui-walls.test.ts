@@ -612,6 +612,7 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     const seen = [...tree().keys()].filter(walled);
     for (const file of [
       "src/components/a2ui/stone-body.tsx",
+      "src/components/a2ui/saved/ask-about-this.tsx",
       "src/lib/stores/a2ui-stone.ts",
       "src/lib/places/agent-surfaces.tsx",
     ]) {

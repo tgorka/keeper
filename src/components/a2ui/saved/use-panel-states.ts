@@ -34,6 +34,8 @@ export interface DriveGroup {
   readonly states: readonly FileState[];
   /** The panel's folder there; `null` where it has none yet. */
   readonly folder: string | null;
+  /** The link of that folder's node: what a conversation is asked about the panel by. */
+  readonly link: string | null;
   /** Why it could not be read. */
   readonly failed: string | null;
 }
@@ -77,13 +79,14 @@ async function driveGroup(
       const folders = await everyFolder(files, place);
       const states = folders.flatMap((folder) => folder.states);
       states.sort((a, b) => (b.at?.getTime() ?? 0) - (a.at?.getTime() ?? 0));
-      return { place, states, folder: null, failed: null };
+      return { place, states, folder: null, link: null, failed: null };
     }
     const found = await folderOf(files, place, panelId, title);
-    return { place, states: found?.states ?? [], folder: found?.path ?? null, failed: null };
+    const { states = [], path = null, link = null } = found ?? {};
+    return { place, states, folder: path, link, failed: null };
   } catch (error: unknown) {
     logSaved("a2ui.saved_files", error);
-    return { place, states: [], folder: null, failed: whyNotRead(error) };
+    return { place, states: [], folder: null, link: null, failed: whyNotRead(error) };
   }
 }
 

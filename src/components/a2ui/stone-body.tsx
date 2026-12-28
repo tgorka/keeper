@@ -43,6 +43,7 @@ import {
   surfacesOnStone,
 } from "@/lib/stores/a2ui-stone";
 import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
+import { AskAboutThis } from "./saved/ask-about-this";
 import { sayTaken } from "./saved/say";
 
 export const NONE_OPEN = "No agent surface is open now.";
@@ -344,6 +345,8 @@ function OpenSurface({
 }) {
   const { surfaceId } = entry;
   const name = nameOf(entry);
+  const subject = useStore(a2uiStoneStore, ({ subjects }) => subjects[surfaceId] ?? null);
+  const [refused, setRefused] = useState<string | null>(null);
   const [heading, badge] = [useId(), useId()];
   const box = useRef<HTMLElement>(null);
   useKeptScroll(
@@ -389,7 +392,13 @@ function OpenSurface({
         <Badge id={badge} variant="outline" className="shrink-0">
           {A2UI_SOURCE_BADGE}
         </Badge>
+        {subject !== null && <AskAboutThis subject={subject} onRefused={setRefused} />}
       </header>
+      {refused !== null && (
+        <p role="alert" className="shrink-0 px-3 pb-1.5 text-sm font-medium text-destructive">
+          {refused}
+        </p>
+      )}
       <A2uiPanelContent surfaceId={surfaceId} name={name} />
     </section>
   );

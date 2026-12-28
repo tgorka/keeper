@@ -162,6 +162,7 @@ describe("the order of the list", () => {
       revision: "1",
       contentId: id,
       size: 1,
+      link: null,
     });
     const names = ["a", "b", "c", "d"];
     const of = (some: string[]) => [

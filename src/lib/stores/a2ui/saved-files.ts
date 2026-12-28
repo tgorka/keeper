@@ -13,6 +13,7 @@ import {
   type RefusalKind,
   refusalOf,
 } from "@/lib/keeperbook/session/page-files";
+import { nodeLink } from "@/lib/links/keeper-link";
 import {
   fileName,
   folderName,
@@ -43,7 +44,13 @@ export interface FileState {
   readonly contentId: string | null;
   /** In bytes, where the drive says. */
   readonly size: number | null;
+  /** The link of the node that stands for it; `null` while it has none. */
+  readonly link: string | null;
 }
+
+/** The link of what `entry` is on the map; `null` where it has no node there, or one that was put away. */
+const linkOf = ({ domain }: DrivePlace, { node }: Pick<FileEntry, "node">): string | null =>
+  node?.lifecycle === "active" ? nodeLink(domain, node.id) : null;
 
 /** Whether a listing says already that a file is too large to be a saved state: it is not fetched then. */
 export const isTooLarge = ({ size }: { readonly size: number | null }): boolean =>
@@ -77,7 +84,8 @@ const shown = (place: DrivePlace, entry: FileEntry): FileState => {
   const { id, name, path, changedMs, revision, contentId, size } = entry;
   const told = readFileName(name);
   const at = told.at ?? (changedMs > 0 ? new Date(changedMs) : null);
-  return { from: "drive", id, place, name: told.name, at, path, revision, contentId, size };
+  const link = linkOf(place, entry);
+  return { from: "drive", id, place, name: told.name, at, path, revision, contentId, size, link };
 };
 
 /** A saved state's text, brought to this device where it is not here yet. */
@@ -142,6 +150,8 @@ export interface PanelFolder {
   readonly path: string;
   /** Newest first. */
   readonly states: readonly FileState[];
+  /** The panel's node, which its folder is (A2UI/AD-16); `null` while that has none. */
+  readonly link: string | null;
 }
 
 /**
@@ -173,7 +183,8 @@ export async function folderOf(
       failed = error;
       continue;
     }
-    return { path: folder.path, states: states.map((one) => shown(place, one)) };
+    const link = linkOf(place, folder);
+    return { path: folder.path, states: states.map((one) => shown(place, one)), link };
   }
   // "None" is only said where every folder was read.
   if (failed !== null) throw failed;
@@ -189,9 +200,11 @@ export async function everyFolder(
   const found = await files.list({ drive, path: PANELS_FOLDER });
   const folders = (found ?? []).filter(({ dir }) => dir);
   const read = await Promise.all(
-    folders.map(async ({ path }) => {
+    folders.map(async (folder) => {
+      const { path } = folder;
       const states = statesIn((await files.list({ drive, path })) ?? []);
-      return { path, states: states.map((one) => shown(place, one)) };
+      const link = linkOf(place, folder);
+      return { path, states: states.map((one) => shown(place, one)), link };
     }),
   );
   return read.filter(({ states }) => states.length > 0);
@@ -243,7 +256,7 @@ export type SaveEnd =
   | { readonly kind: "unknown"; readonly open: OpenSave; readonly taken: boolean };
 
 /** The list reads these of a file that was just sent. */
-const UNREAD = { revision: "", contentId: null, size: null };
+const UNREAD = { revision: "", contentId: null, size: null, link: null };
 
 const fold = (name: string) => name.normalize("NFC").toLowerCase();
 

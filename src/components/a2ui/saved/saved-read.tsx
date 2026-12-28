@@ -43,6 +43,7 @@ import {
 import { differencesOf, valuesOf } from "@/lib/stores/a2ui/saved-values";
 import { a2uiApp, holdBeside, slotOfSurface } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import { AskAboutThis } from "./ask-about-this";
 import type { Gate } from "./gate";
 import type { Notice } from "./panel-bar";
 import { sayBeside, sayOver } from "./say";
@@ -251,6 +252,7 @@ export function SavedRead({
   const [doing, setDoing] = useState<"beside" | "here" | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const [notAsked, setNotAsked] = useState<string | null>(null);
   const [about, keeps, why] = [useId(), useId(), useId()];
   useEffect(() => back.current?.focus(), []);
 
@@ -384,6 +386,15 @@ export function SavedRead({
             )}
           </span>
         </p>
+        {/* Neither a state on this device alone nor a file the map does not know yet has a link. */}
+        {row.from === "drive" && row.link !== null && (
+          <AskAboutThis subject={{ title: row.name, link: row.link }} onRefused={setNotAsked} />
+        )}
+        {notAsked !== null && (
+          <p role="alert" className="w-full text-sm font-medium text-destructive">
+            {notAsked}
+          </p>
+        )}
       </header>
       {read.kind === "reading" && (
         <p role="status" className="p-3 text-sm text-muted-foreground">
