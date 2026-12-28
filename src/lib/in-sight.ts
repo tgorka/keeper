@@ -46,7 +46,7 @@ export function spanInSight(card: Element, cuts: readonly Element[]): Span | nul
 export function joined(spans: readonly Span[], more: Span): readonly Span[] {
   const all: Span[] = [];
   for (const [from, to] of [...spans, more].sort(([a], [b]) => a - b)) {
-    const last = all.at(-1);
+    const last: Span | undefined = all[all.length - 1];
     if (last !== undefined && from <= last[1] + NOTHING_PX) {
       all[all.length - 1] = [last[0], Math.max(last[1], to)];
     } else all.push([from, to]);
@@ -56,7 +56,7 @@ export function joined(spans: readonly Span[], more: Span): readonly Span[] {
 
 /** Where what is above `end` was not in sight yet, the first such place; `null`: all of it was. */
 export function firstUnseen(spans: readonly Span[], end: number): number | null {
-  const first = spans.at(0);
+  const first: Span | undefined = spans[0];
   const to = first === undefined || first[0] > NOTHING_PX ? 0 : first[1];
   return to >= end - NOTHING_PX ? null : to;
 }

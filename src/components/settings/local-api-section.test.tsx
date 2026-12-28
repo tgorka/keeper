@@ -56,6 +56,7 @@ import { openChange } from "@/lib/open-change";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import {
   ANOTHER_SENDING,
+  CHANGED_NOTHING,
   NOT_CONFIRMED,
   resetChangesForTest,
   SENDING,
@@ -1085,7 +1086,7 @@ describe("LocalApiSection", () => {
     expect(mockWireProposalDecide).toHaveBeenCalledWith("p-expired", "2", "reject");
   });
 
-  it("shows a refused decision sentence inside an alert", async () => {
+  it("says inside an alert, in keeper's own words, that the answer came to nothing", async () => {
     mockWireProposalDecide.mockResolvedValueOnce({
       ok: false,
       sentence: "the proposal moved; nothing was applied",
@@ -1102,7 +1103,8 @@ describe("LocalApiSection", () => {
     await decide(article, "Approve");
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("the proposal moved; nothing was applied");
+    // Rust's words are for whoever wrote the protocol.
+    expect(alert.textContent).toBe(CHANGED_NOTHING);
   });
 
   it("DR-12a: renders all 128 operations and the count line", async () => {
