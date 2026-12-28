@@ -116,7 +116,9 @@ async function openHere(where: "here" | "stone" = "here") {
   });
   await waitFor(() => expect(shown()).toBe(true));
 }
-function drawConversing({ domains, ...asked }: ShellAsked & { domains?: [] } = {}) {
+/** `domains`: the drives of this device, where they are not the fixture's. */
+type ConversingAsked = ShellAsked & { domains?: never[] };
+function drawConversing({ domains, ...asked }: ConversingAsked = {}) {
   const companion = companionFake("on", Date.now(), threads);
   drawShell({
     can: { companionInside: true },
@@ -452,7 +454,7 @@ describe("the keys of the conversation without the rail", () => {
   });
 
   // The focus is asked for as a browser gives it (`onAWideMap`): not to what is out of reach.
-  it.each([
+  it.each<[string, ConversingAsked, () => Promise<void>]>([
     ["Places", {}, async () => void fireEvent.click(await places())],
     ["the search", {}, async () => void press("k", { altKey: true })],
     ["Places where no drive is", { domains: [] }, async () => void fireEvent.click(await places())],
