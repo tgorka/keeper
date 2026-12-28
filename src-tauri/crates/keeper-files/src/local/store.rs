@@ -678,6 +678,7 @@ impl LocalStore {
             "stop_dirid",
             "stop_dirat",
             "held_id",
+            "last_copy",
         ];
         for key in keys {
             let key = key.map_err(db_err)?;
@@ -986,6 +987,7 @@ impl LocalStore {
             format!("stop_dirid:{}:{}:", self.server, self.domain),
             format!("stop_dirat:{}:{}:", self.server, self.domain),
             format!("held_id:{}:{}:", self.server, self.domain),
+            format!("last_copy:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",

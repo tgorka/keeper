@@ -966,6 +966,7 @@ impl Files {
         // Told once everybody had their turn.
         let mut trouble = None;
         for pending in self.queue.load()? {
+            let pending = self.as_it_waits(pending)?;
             let before = pending.clone();
             let is_copy = before.conflict_of.is_some();
             let report = match self.commit(pending, false, Relies::Nothing) {
@@ -993,6 +994,12 @@ impl Files {
             }
         }
         trouble.map_or(Ok(reports), Err)
+    }
+
+    /// `put` as the queue has it by now: one that went before it may have moved
+    /// it to another base, and what is noted when it is over goes by that.
+    fn as_it_waits(&self, put: Pending) -> Result<Pending, FilesError> {
+        Ok(self.queue.find_current(&put.request_id)?.unwrap_or(put))
     }
 
     /// What is told of the waiting `put` that failed with `error`: it stays as
@@ -1103,17 +1110,29 @@ impl Files {
     /// Clean away what this device noted of puts that are in no queue: they
     /// were settled, and only a stop between two steps left it. Of a new file
     /// the server never heard of, what says that this device has it as one
-    /// goes too: it is a new file still.
+    /// goes too: it is a new file still. Not of a drive whose files are looked at
+    /// after a stop: the look goes by these rows, and the drive's list here may be
+    /// from before it.
     fn forget_what_is_over(&self) -> Result<(), FilesError> {
         // Read before the queue: a put is in the queue before it has a row.
         let rows = self.local.pending_rows()?;
-        if rows.is_empty() && self.trouble().is_empty() {
+        let last_copies = self.local.last_copies()?;
+        if rows.is_empty() && last_copies.is_empty() && self.trouble().is_empty() {
             return Ok(());
         }
         let waiting = self.queue.load_raw()?;
+        for copy in &last_copies {
+            if !waiting.iter().any(|put| put.as_copy() == *copy) {
+                self.local.forget_last_copy(copy)?;
+            }
+        }
         let is_in = |id: &str| waiting.iter().any(|put| put.request_id == id);
         self.trouble().retain(|id, _| is_in(id));
+        let looked_at = self.local.unwalked()?;
         for row in rows.iter().filter(|row| !is_in(&row.request_id)) {
+            if !looked_at.is_empty() && self.is_in_one_of(row, &looked_at)? {
+                continue;
+            }
             if let (Some(id), Some(parent), None) =
                 (&row.entry_id, &row.parent_id, &row.base_revision)
             {
@@ -1128,6 +1147,22 @@ impl Files {
             self.local.delete_pending(&row.request_id)?;
         }
         Ok(())
+    }
+
+    /// Whether something here speaks of the file `row` was noted for, as one of `drives`.
+    fn is_in_one_of(
+        &self,
+        row: &crate::local::PendingRow,
+        drives: &[String],
+    ) -> Result<bool, FilesError> {
+        let Some(id) = &row.entry_id else {
+            return Ok(false);
+        };
+        let drive = match self.local.seen(id)? {
+            Some(seen) => Some(seen.drive),
+            None => self.local.row(id)?.map(|row| row.drive),
+        };
+        Ok(drive.is_some_and(|drive| drives.contains(&drive)))
     }
 
     /// Claim the single background flush slot for this domain without blocking.
@@ -1241,6 +1276,7 @@ impl Files {
         let _queue_guard = self.lock_queue();
         let waiting = self.queue.load()?;
         for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
+            let pending = self.as_it_waits(pending)?;
             let before = pending.clone();
             let report = self.commit(pending, false, Relies::Nothing)?;
             self.record_flushed(&before, &report)?;
@@ -2562,8 +2598,12 @@ impl Files {
     /// it is known what became of it. One refused for good is asked no more
     /// once a later one over the same revision waits: that one takes its place
     /// here, in the step before it goes itself, and never earlier, for until
-    /// its bytes are stored it may still be dropped.
+    /// its bytes are stored it may still be dropped. Where a stop took the
+    /// refused one's bytes from their file, the later one was not made over
+    /// them: then that one is kept beside the file, as after a conflict.
     fn takes_its_turn(&self, pending: &mut Pending) -> Result<bool, FilesError> {
+        let last_copies = self.local.last_copies()?;
+        let is_last_copy = |put: &Pending| last_copies.contains(&put.as_copy());
         let gives_way = |earlier: &Pending, later: &Pending| {
             earlier.is_refused_for_good()
                 && earlier.conflict_of.is_none()
@@ -2575,9 +2615,10 @@ impl Files {
             let Some(at) = waiting.iter().position(|put| put.same_state(pending)) else {
                 return Ok((false, None));
             };
-            if waiting[at + 1..]
-                .iter()
-                .any(|later| gives_way(pending, later))
+            if !is_last_copy(pending)
+                && waiting[at + 1..]
+                    .iter()
+                    .any(|later| gives_way(pending, later))
             {
                 return Ok((false, None));
             }
@@ -2608,6 +2649,10 @@ impl Files {
             }
             let changed = again != waiting[at].again || !over.is_empty();
             waiting[at].again.clone_from(&again);
+            for (gone, _) in over.iter().filter(|(gone, _)| is_last_copy(gone)) {
+                let copy = self.conflict_copy_among(gone, waiting)?;
+                waiting.push(copy);
+            }
             waiting.retain(|put| {
                 over.iter()
                     .all(|(gone, _)| gone.request_id != put.request_id)
@@ -2623,7 +2668,13 @@ impl Files {
             lock.remove();
             // What took its place may come from elsewhere, and its own bytes lie in the folder still.
             self.let_go(&gone)?;
-            tracing::info!("files: newer bytes take the place of a refused put");
+            let kept = is_last_copy(&gone);
+            if kept && matches!(gone.op, PendingOp::Create { .. }) {
+                // The file at its place is the later one's.
+                self.local.forget_seen(gone.entry_id())?;
+                self.local.delete_row(gone.entry_id())?;
+            }
+            tracing::info!(kept, "files: newer bytes take the place of a refused put");
         }
         Ok(true)
     }
@@ -3078,7 +3129,7 @@ fn over_the_same(a: &PendingOp, b: &PendingOp) -> bool {
 
 /// Whether two puts write the same place: one entry, or one name (under
 /// the fold) in one folder.
-fn same_place(a: &PendingOp, b: &PendingOp) -> bool {
+pub(crate) fn same_place(a: &PendingOp, b: &PendingOp) -> bool {
     match (a, b) {
         (
             PendingOp::Create {

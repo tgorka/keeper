@@ -1947,10 +1947,13 @@ impl Files {
         self.guard_left()?;
         wb.drain();
         wb.stirred = false;
-        if !wb.only_looks {
-            let _ = self.flush_for_sync(self.transfer.is_some())?;
-        }
+        let flushed = match wb.only_looks {
+            true => Ok(()),
+            false => self.flush_for_sync(self.transfer.is_some()).map(|_| ()),
+        };
+        // Whatever holds up the queue: what a stop left waits for the look, and for nothing else.
         wb.stirred = self.look_after_a_stop()?;
+        flushed?;
         let held = match wb.only_looks {
             true => Vec::new(),
             false => self.follow(None)?,
@@ -3389,6 +3392,7 @@ impl Files {
     /// (`parent_id`, fold), and the entries their replaces name with base.
     fn waiting_places(&self) -> Result<Waiting, FilesError> {
         let mut waiting = Waiting::default();
+        let last_copies = self.local.last_copies()?;
         // One the server has is no base for the next change, nor waits here.
         for pending in self.queue.load()?.iter().filter(|put| !put.landed) {
             match &pending.op {
@@ -3397,8 +3401,11 @@ impl Files {
                 } => {
                     let place = (parent_id.clone(), name_fold(name));
                     if pending.is_refused_for_good() {
-                        let id = pending.entry_id().to_owned();
-                        waiting.refused.insert(place, id);
+                        // Of one that is all a stop left of its file, nothing lies here.
+                        if !last_copies.contains(&pending.as_copy()) {
+                            let id = pending.entry_id().to_owned();
+                            waiting.refused.insert(place, id);
+                        }
                     } else {
                         waiting.creates.insert(place);
                     }

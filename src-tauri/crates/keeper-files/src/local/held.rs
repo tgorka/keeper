@@ -165,6 +165,9 @@ pub(crate) struct Hold {
     pub(crate) failed: Option<String>,
 }
 
+/// The entry and the content of a waiting put.
+pub(crate) type LastCopy = (String, String);
+
 impl LocalStore {
     /// Decide whether what the store says is sure in this run of the system. `written` is
     /// when the store was written last.
@@ -471,8 +474,9 @@ impl LocalStore {
 
     /// The files of `looked` were looked at, and `holds` came of it, while `drive` is still
     /// bound at `generation`: `lost` entries are forgotten, `seen_updates` refresh adopted
-    /// `seen` rows, `displaced` pre-stop inodes are remembered, and `verified_in_place`
-    /// clears stale wildcard entries from earlier unreadable checks — all in one transaction.
+    /// `seen` rows, `displaced` pre-stop inodes are remembered, `verified_in_place`
+    /// clears stale wildcard entries from earlier unreadable checks, and `last_copies` are
+    /// noted ([`Self::last_copies`]) — all in one transaction.
     /// `false`, changing nothing, if `drive` was bound anew meanwhile.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn looked_at_in(
@@ -485,6 +489,7 @@ impl LocalStore {
         holds: &[Hold],
         displaced: &[(u64, u64, &str)],
         verified_in_place: &[(u64, u64)],
+        last_copies: &[LastCopy],
     ) -> Result<bool, FilesError> {
         self.with_write_if(
             false,
@@ -534,10 +539,57 @@ impl LocalStore {
                     .map_err(db_err)?;
                 }
                 self.write_looks(&tx, looked, holds, displaced, verified_in_place)?;
+                self.note_last_copies(&tx, last_copies)?;
                 tx.commit().map_err(db_err)?;
                 Ok(true)
             },
         )
+    }
+
+    fn last_copy_prefix(&self) -> String {
+        format!("last_copy:{}:{}:", self.server(), self.domain())
+    }
+
+    fn note_last_copies(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        last_copies: &[LastCopy],
+    ) -> Result<(), FilesError> {
+        let prefix = self.last_copy_prefix();
+        for (id, content_id) in last_copies {
+            tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")
+                .and_then(|mut row| row.execute(params![format!("{prefix}{id}"), content_id]))
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// The waiting puts whose bytes did not lie at their place any more after a stop: nothing
+    /// that is saved there later was made over them, and nobody else may have them.
+    pub(crate) fn last_copies(&self) -> Result<HashSet<LastCopy>, FilesError> {
+        let prefix = self.last_copy_prefix();
+        let conn = self.conn()?;
+        let mut found = conn
+            .prepare_cached(
+                "SELECT substr(key, length(?1) + 1), value FROM meta WHERE key >= ?1 AND key < ?2",
+            )
+            .map_err(db_err)?;
+        let rows = found
+            .query_map(params![prefix, format!("{prefix}\u{10ffff}")], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// Its put is over: `copy` is noted no more.
+    pub(crate) fn forget_last_copy(&self, copy: &LastCopy) -> Result<(), FilesError> {
+        let key = format!("{}{}", self.last_copy_prefix(), copy.0);
+        self.with_write(false, |conn| {
+            conn.execute("DELETE FROM meta WHERE key = ?1", [key])
+                .map(|_| ())
+                .map_err(db_err)
+        })
     }
 
     /// The files of `looked` were looked at, and `holds` came of it.
@@ -926,6 +978,7 @@ impl LocalStore {
         drive: &str,
         generation: &str,
         holds: &[Hold],
+        last_copies: &[LastCopy],
         done: bool,
     ) -> Result<bool, FilesError> {
         self.with_write_if(
@@ -944,6 +997,7 @@ impl LocalStore {
                     return Ok(false);
                 }
                 self.write_looks(&tx, &[], holds, &[], &[])?;
+                self.note_last_copies(&tx, last_copies)?;
                 if done {
                     tx.execute(
                         "DELETE FROM unwalked WHERE server = ?1 AND domain = ?2 AND drive = ?3",

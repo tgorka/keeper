@@ -38,10 +38,10 @@ use sha2::{Digest as _, Sha256};
 use crate::command::unreachable;
 use crate::folder::{DirHandle, Item, ItemKind};
 use crate::live_tree::LiveTree;
-use crate::local::held::Hold;
+use crate::local::held::{Hold, LastCopy};
 use crate::local::{Seen, DOMAIN_WIDE};
-use crate::put::{PutOutcome, PutReport};
-use crate::queue::Pending;
+use crate::put::{same_place, PutOutcome, PutReport};
+use crate::queue::{Pending, PendingOp};
 use crate::writeback::{
     content_of, fold_path, identity_of, join, parent_of, under, Cards, Disk, DiskFile,
     DriveWriteBack, PutItem, Scan, WriteBack, WriteBackProblem,
@@ -239,6 +239,30 @@ impl<'a> Spelled<'a> {
             at = join(&at, found);
         }
         Some(at)
+    }
+}
+
+/// The last waiting put of each place in a drive, by its entry: what the file there holds
+/// was saved with it, if it is whole.
+struct LastPuts<'a>(HashMap<&'a str, &'a Pending>);
+
+impl<'a> LastPuts<'a> {
+    fn of(puts: &'a [Pending], drive: &str) -> Self {
+        let mut last: Vec<&Pending> = Vec::new();
+        for put in puts {
+            if put.drive == drive && !put.landed && put.conflict_of.is_none() {
+                last.retain(|earlier| !same_place(&earlier.op, &put.op));
+                last.push(put);
+            }
+        }
+        Self(last.into_iter().map(|put| (put.entry_id(), put)).collect())
+    }
+
+    /// The put of the file `id`, if it is not what lies `here`: then nothing but the put has
+    /// its bytes.
+    fn last_copy(&self, id: &str, here: Option<&str>) -> Option<LastCopy> {
+        let put = self.0.get(id)?;
+        (here != Some(put.content_id.as_str())).then(|| put.as_copy())
     }
 }
 
@@ -550,6 +574,12 @@ impl Files {
             .collect();
         let mut seen_updates: Vec<Seen> = Vec::new();
         let mut verified_in_place: Vec<(u64, u64)> = Vec::new();
+        let last_puts = LastPuts::of(&puts, drive);
+        let mut last_copies: Vec<LastCopy> = Vec::new();
+        for was in &anew {
+            let now = rows.get(&was.entry_id).map(|now| now.content_id.as_str());
+            last_copies.extend(last_puts.last_copy(&was.entry_id, now));
+        }
         let mut spelled = Spelled::new(&bound.dir);
         let look_at = |at: &str| match sample_at(&bound.dir, at) {
             Ok(there) => Ok(there.map(|(_, dev, sample)| (dev, sample))),
@@ -589,6 +619,8 @@ impl Files {
         let waiting: HashSet<&str> = puts.iter().map(Pending::entry_id).collect();
         for (was, at, there) in looks {
             let entry = entries.get(&was.entry_id).filter(|entry| is_file(entry));
+            // What the file holds, as far as it was read.
+            let mut here: Option<String> = None;
             // A new file whose put still waits has none yet.
             let awaited = waiting.contains(was.entry_id.as_str());
             let gone = |dev: u64, sample: &FileSample| {
@@ -646,6 +678,7 @@ impl Files {
                 Ok(Some((file_dev, sample)))
                     if identity_of(was, &sample) && sample.ctime_ns < lately =>
                 {
+                    here = Some(was.content_id.clone());
                     if unknown && self.server_had(was)? {
                         holds.push(held_as(
                             file_dev,
@@ -678,11 +711,14 @@ impl Files {
                     // Saved while the others were looked at.
                     if start.is_before(&sample) {
                         self.local.end_flight(&was.entry_id)?;
+                        last_copies.extend(last_puts.last_copy(&was.entry_id, None));
                         sure.push(&was.entry_id);
                         continue;
                     }
                     let abs = dir.path().join(leaf(&at));
-                    match content_of(&abs, &sample) {
+                    let content = content_of(&abs, &sample);
+                    here.clone_from(&content);
+                    match content {
                         None => {
                             if was.inode != 0 && sample.inode == was.inode {
                                 displaced.push((file_dev, was.inode, was.content_id.as_str()));
@@ -728,6 +764,7 @@ impl Files {
                     }
                 }
             }
+            last_copies.extend(last_puts.last_copy(&was.entry_id, here.as_deref()));
             sure.push(&was.entry_id);
             // What was done is not done again, whatever comes in between.
             if noted.elapsed() >= NOTE_EVERY {
@@ -740,6 +777,7 @@ impl Files {
                     &mut holds,
                     &mut displaced,
                     &mut verified_in_place,
+                    &mut last_copies,
                 )? {
                     return Ok(false);
                 }
@@ -755,6 +793,7 @@ impl Files {
             &mut holds,
             &mut displaced,
             &mut verified_in_place,
+            &mut last_copies,
         )? {
             return Ok(false);
         }
@@ -772,6 +811,7 @@ impl Files {
         holds: &mut Vec<Hold>,
         displaced: &mut Vec<(u64, u64, &str)>,
         verified_in_place: &mut Vec<(u64, u64)>,
+        last_copies: &mut Vec<LastCopy>,
     ) -> Result<bool, FilesError> {
         #[cfg(test)]
         if let Some(hook) = &self.seam.before_note_looks {
@@ -786,6 +826,7 @@ impl Files {
             holds,
             displaced,
             verified_in_place,
+            last_copies,
         )?;
         if kept && !holds.is_empty() {
             let count = holds.len();
@@ -797,6 +838,7 @@ impl Files {
         holds.clear();
         displaced.clear();
         verified_in_place.clear();
+        last_copies.clear();
         Ok(kept)
     }
 
@@ -1674,9 +1716,7 @@ impl Files {
         let puts = self.queue.load()?;
         let mut waiting: HashMap<(&str, String), Vec<&str>> = HashMap::new();
         for put in puts.iter().filter(|put| {
-            !put.landed
-                && put.drive == drive
-                && matches!(put.op, crate::queue::PendingOp::Create { .. })
+            !put.landed && put.drive == drive && matches!(put.op, PendingOp::Create { .. })
         }) {
             let (above, name) = put.place();
             waiting
@@ -1760,6 +1800,23 @@ impl Files {
                 Judged::Waits => looked = Looked::Waits,
             }
         }
+        // A new file of which only its put is left: no row says that there was one.
+        let known: HashSet<&str> = (rows.values().flatten())
+            .map(|row| row.entry_id.as_str())
+            .collect();
+        let mut last_copies: Vec<LastCopy> = Vec::new();
+        for put in LastPuts::of(&puts, drive).0.into_values() {
+            if known.contains(put.entry_id()) || !matches!(put.op, PendingOp::Create { .. }) {
+                continue;
+            }
+            let (above, name) = put.place();
+            let there = scan.tree.path_of(above)?.map(|dir| join(&dir, name));
+            let there = there.and_then(|path| disk.file_at(&path));
+            let here = there.and_then(|file| content_of(&file.abs, &file.sample));
+            if here.as_ref() != Some(&put.content_id) {
+                last_copies.push(put.as_copy());
+            }
+        }
         let filled: HashSet<String> = (disk.files.iter())
             .flat_map(|file| {
                 std::iter::successors(Some(parent_of(&file.rel)), |at| {
@@ -1795,7 +1852,7 @@ impl Files {
         let done = looked == Looked::Whole;
         if !self
             .local
-            .finish_walk(drive, &scan.generation, &holds, done)?
+            .finish_walk(drive, &scan.generation, &holds, &last_copies, done)?
         {
             judged.clear();
             return Ok(Looked::Again);

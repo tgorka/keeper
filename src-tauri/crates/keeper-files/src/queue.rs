@@ -176,6 +176,12 @@ impl Pending {
             && self.again == other.again
     }
 
+    /// What it is noted by where a stop left its bytes nowhere else
+    /// ([`crate::local::LocalStore::last_copies`]).
+    pub(crate) fn as_copy(&self) -> crate::local::held::LastCopy {
+        (self.entry_id().to_owned(), self.content_id.clone())
+    }
+
     /// Whether nothing of it can have been accepted: refused for good under
     /// its last request, and not sent since.
     pub(crate) fn is_refused_for_good(&self) -> bool {

@@ -55,6 +55,9 @@ On purpose, some things take longer after such a stop:
 - Without a connection the look cannot end, and a drive whose disk is not here waits for the disk.
 - A folder you had renamed without a connection comes back under its old name, and its files under the new one are to check.
 - The first start of the first keeper that knows of this treats the store of the one before in the same way, once.
+- A save the server had not decided about waits on after the look, and is asked again as before the stop. If the stop took its
+  file, that save is the only place that still has it: what you save there next goes up at once, and the waiting one comes to
+  the drive beside it as a copy.
 
 What keeper does not see:
 

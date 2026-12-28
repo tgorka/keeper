@@ -3137,7 +3137,11 @@ impl Files {
     /// drive whose slot has come runs its pass.
     pub fn on_round(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
-        let _ = self.flush_for_sync(self.transfer.is_some())?;
+        if let Err(error) = self.flush_for_sync(self.transfer.is_some()) {
+            // What a stop left waits for the look, and not for the queue.
+            self.mend_after_a_stop()?;
+            return Err(error);
+        }
         self.on_round_after_flush()
     }
 

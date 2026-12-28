@@ -373,6 +373,7 @@ impl Files {
                 &[],
                 &displaced,
                 &verified_in_place,
+                &[],
             )?;
         }
         Ok(())
