@@ -791,7 +791,8 @@ fn modules(
         Arc::new(
             keeper_a2ui::A2uiModule::opening_shared(a2ui_store)
                 .with_shared_failure(a2ui_failed)
-                .with_owner(a2ui_owner),
+                .with_owner(a2ui_owner)
+                .with_t3_environment(inner.companion.t3_environment()),
         ),
         // Story E05 S2 (D-1): the window's Hq-backed features, the person's
         // over the pair alone (every operation `decide` or `secret`).

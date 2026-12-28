@@ -3463,28 +3463,82 @@ impl Hq {
                 databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
             })
             .collect();
-        // A domain the person rejoined serves files again; clear any left marker
-        // from an earlier departure before readers check it (119.1).
+        // A domain the server lists serves files: a marker from an earlier departure goes before
+        // readers check it (119.1). No opening of its files takes it off, so this is done at each
+        // discovery: it may have failed before, or another process may have marked it since.
         if !authorization.removed {
-            for (name, _) in &reopen {
-                if !authorization.open.iter().any(|open| open == name) {
-                    continue;
-                }
-                let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
-                let (server_name, domain) = (server.as_str().to_owned(), name.clone());
-                let cleared = tokio::task::spawn_blocking(move || {
-                    keeper_files::local::clear_left(
-                        &keeper_files::Layout::under(&state_dir),
-                        &server_name,
-                        &domain,
-                    )
-                    .map_err(|error| error.to_string())
+            let listed: Vec<(String, std::path::PathBuf)> = authorization
+                .open
+                .iter()
+                .filter(|name| {
+                    databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
                 })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()));
-                if let Err(error) = cleared {
-                    tracing::warn!(%error, database = name.as_str(), "a rejoined domain's left files marker could not be cleared");
+                .map(|name| {
+                    let state = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
+                    (name.clone(), state)
+                })
+                .collect();
+            // The files of one it does not list are opened by nobody: what came back after the
+            // departure, from a transfer that was killed for one, goes here. Where no mark is and no
+            // replica but one that was kept for what it holds unsent, somebody late opened files
+            // that were never opened before, and the departure had found nothing to mark: it is
+            // made up for. Beside a copy that did not open nothing goes, for nobody can tell what
+            // waits there; where the file that says so does not read, any may be one. Nor does
+            // what waits beside one that was kept: it may have been damaged since.
+            use keeper_files::local::nothing_waits;
+            let (kept, unopened) = {
+                let inner = lock(&self.inner);
+                let names: Vec<String> = inner.unopened.keys().cloned().collect();
+                (inner.domains.clone(), names)
+            };
+            let markers = databases::WaitingStale::load(&data_dir, &server);
+            let may_be_unopened = |name: &String| {
+                left_unopened.contains(name)
+                    || unopened.contains(name)
+                    || kept.is_left_unopened(name)
+                    || !markers
+                        .as_ref()
+                        .is_ok_and(|ws| !ws.is_unopened(name, &pairing.actor_id))
+            };
+            let mut others = databases::files_states_of(&data_dir, &server, &pairing.actor_id);
+            others.retain(|(name, _)| !authorization.open.contains(name) && !may_be_unopened(name));
+            let others: Vec<_> = others
+                .into_iter()
+                .map(|(name, state)| {
+                    let replica = databases::replica(&data_dir, &server, &name, &pairing.actor_id);
+                    let gone = !found_set.contains(&name)
+                        && (matches!(databases::holds_copy(&replica), Ok(false))
+                            || kept.is_kept(&name)
+                                && nothing_waits(&keeper_files::Layout::under(&state)));
+                    (name, state, gone)
+                })
+                .collect();
+            let server_name = server.as_str().to_owned();
+            let cleared = tokio::task::spawn_blocking(move || {
+                use keeper_files::local::{has_left, leave, sweep};
+                for (domain, state_dir, gone) in others {
+                    let layout = keeper_files::Layout::under(&state_dir);
+                    let swept = if gone && !has_left(&layout, &server_name, &domain) {
+                        leave(&layout, &server_name, &domain)
+                    } else {
+                        sweep(&layout, &server_name, &domain)
+                    };
+                    if let Err(error) = swept {
+                        tracing::warn!(%error, database = domain.as_str(), "a left domain's files state could not be swept");
+                    }
                 }
+                for (domain, state_dir) in listed {
+                    let layout = keeper_files::Layout::under(&state_dir);
+                    if let Err(error) =
+                        keeper_files::local::clear_left(&layout, &server_name, &domain)
+                    {
+                        tracing::warn!(%error, database = domain.as_str(), "a listed domain's left files marker could not be cleared");
+                    }
+                }
+            })
+            .await;
+            if let Err(error) = cleared {
+                tracing::warn!(%error, "the domains' files states were not looked at");
             }
         }
         let specs = {

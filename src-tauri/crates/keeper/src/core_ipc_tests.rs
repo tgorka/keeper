@@ -1244,6 +1244,7 @@ mod daemon_mode {
             // Saved and kept states of a panel are the main window's alone.
             ("a2ui.state_check", false),
             ("a2ui.surface_restore", false),
+            ("a2ui.state_keep", false),
             ("a2ui.kept_list", false),
             ("a2ui.kept_remove", false),
             ("a2ui.typed_keep", false),
@@ -1326,6 +1327,7 @@ mod daemon_mode {
         assert_eq!(effect_of("a2ui.action_emit"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.surface_upsert"), Some(Effect::Present));
         assert_eq!(effect_of("a2ui.surface_restore"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.state_keep"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.kept_list"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.kept_remove"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.typed_keep"), Some(Effect::Decide));

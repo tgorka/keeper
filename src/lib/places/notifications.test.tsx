@@ -446,6 +446,31 @@ describe("NotificationsPlace", () => {
     expect(place()?.face.note).toBe(`${SEEN_NOTE} Not checked now: drafted messages.`);
   });
 
+  it("lets a failed job go once its day is over, with no word of anybody", async () => {
+    const hour = 60 * 60_000;
+    const failed = {
+      id: "j1",
+      kind: "files.extract",
+      state: "failed",
+      endedAtMs: Date.now() - 23 * hour,
+      updatedAtMs: Date.now() - 23 * hour,
+      failure: null,
+    } as JobVm;
+    vi.mocked(jobsSubscribe).mockImplementation(async (hear) => {
+      const heard = { freshness: "current" as const, asOfMs: Date.now(), pending: [] };
+      hear({ domains: [{ domain: "alpha", jobs: [failed], ...heard }] });
+      return "jobs";
+    });
+    // Its flag is out of sight, so no other read draws the list again.
+    showPlaces([]);
+    render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+    act(() => approve([]));
+    expect(rows()).toEqual([["Reading files failed", true]]);
+    await later(hour + 1);
+    expect(rows()).toEqual([]);
+  });
+
   it("shares one read of the drives with the Sync place", async () => {
     render(
       <>

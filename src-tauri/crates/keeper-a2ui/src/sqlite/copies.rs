@@ -360,9 +360,10 @@ mod tests {
             .expect("typed on it");
         }
         let into = dir.path().join("a2ui");
-        leave(&conn, &into, 8).expect("a copy");
+        let newest = MIGRATIONS.len();
+        leave(&conn, &into, newest).expect("a copy");
 
-        let path = into.join("a2ui.db.v8");
+        let path = into.join(named(newest));
         let bytes = fs::read(&path).expect("the copy");
         let has = |text: &[u8]| bytes.windows(text.len()).any(|at| at == text);
         assert!(!has(b"typed by hand"), "no piece of it either");
@@ -380,7 +381,7 @@ mod tests {
         conn.execute("VACUUM INTO ?1", [again.to_str().expect("a name")])
             .expect("the store as it is");
         let again = Connection::open(again).expect("conn");
-        let without = leave_out(&again, 8, now).expect("left out");
+        let without = leave_out(&again, newest, now).expect("left out");
         assert_eq!(without, LeftOut { typed: 2, kept: 1 });
         let there: i64 = conn
             .query_row("SELECT COUNT(*) FROM kept_typed", [], |r| r.get(0))

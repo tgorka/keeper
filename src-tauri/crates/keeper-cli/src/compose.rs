@@ -1146,6 +1146,9 @@ mod tests {
         assert_eq!(
             action_ids,
             [
+                // The two of saved panels (D-125).
+                keeper_a2ui::SAVE_STATE_ACTION,
+                keeper_a2ui::SAVED_STATES_ACTION,
                 "open-home",
                 "open-agents",
                 "open-sync",

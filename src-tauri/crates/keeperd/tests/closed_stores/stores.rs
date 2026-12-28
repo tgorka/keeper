@@ -228,6 +228,7 @@ fn surface(n: u32) -> Change {
         panel_id: format!("{n:032x}"),
         restored: false,
         unread_restore: 0,
+        origins: Default::default(),
     })
 }
 

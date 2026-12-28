@@ -146,6 +146,15 @@ describe("jobsVm", () => {
     expect(detail(vmOf(ended(8 * DAY)), "job:j")).toBeUndefined();
   });
 
+  it("speaks no more of a failure the same job made good, and says so in its week", () => {
+    const vm = vmOf(jobs(job("j", "failed", { madeGood: true })));
+    expect(vm.reading).toMatchObject({ tone: "quiet", text: "None running" });
+    expect(vm.face.rows[0]).toMatchObject({
+      tone: "quiet",
+      detail: "Failed: The folder moved. A later run succeeded.",
+    });
+  });
+
   it("tells a drive out of reach by its age, and never that nothing runs there (E05-REQ-06)", () => {
     const offline = (asOfMs: number | null, ...all: JobVm[]) =>
       domain("alpha", all, { freshness: "offline", asOfMs });
