@@ -78,7 +78,7 @@ letters move in it, and the row you used last has the focus the next time. `Esca
 were, also after a press on the empty space in it: the stone under it stays as you left it, with what you wrote there. If the row you are on
 goes away, the one that takes its place has the focus. From a view it stands over that view, which makes way and
 comes back with its cursor; a row leads to another view in its place, after the same question about unsaved work as ever. The list is
-no step of Back. If it could not be loaded, keeper says so where you are, and the view is back. If the map cannot be opened, `Places` is in what stands instead of it. In a node's own window, on a phone and on a
+no step of Back. If it could not be loaded, keeper says so where you are, and the view is back. If the map cannot be opened, `Places` is in what stands instead of it, and `Close` closes the list there. In a node's own window, on a phone and on a
 tablet `Options` lists the places of the map.
 
 **One key is keeper's search**, `Alt K`, on a Mac `⌘K`: on the map, in an open file, in a view on the stone or in full screen, in a text

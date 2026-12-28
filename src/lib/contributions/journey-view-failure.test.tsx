@@ -157,6 +157,11 @@ describe("the River view's boundary (INV-14, E02-REQ-22, E01-REQ-11)", () => {
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(screen.queryByRole("list", { name: "Places" })).toBeNull();
     expect(button).toHaveFocus();
+    // Nor is there a river to go back to.
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("list", { name: "Places" })).toBeNull();
+    expect(button).toHaveFocus();
     fireEvent.click(button);
     fireEvent.click(await screen.findByRole("button", { name: "Sync" }));
     expect(primaryViewStore.getState().view).toBe("sync");

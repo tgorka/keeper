@@ -248,7 +248,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
           Places
         </h3>
         <button type="button" className="places-back" onClick={leave}>
-          Back to {map?.room?.title ?? "river"}
+          {map === undefined ? "Close" : `Back to ${map.room?.title ?? "river"}`}
         </button>
       </div>
       {List === undefined ? (
