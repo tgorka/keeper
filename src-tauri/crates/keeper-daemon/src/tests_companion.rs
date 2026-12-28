@@ -11,7 +11,9 @@ use keeper_companion::history::render::{self, Entry, Meta, Pos};
 use keeper_companion_api::SaveInput;
 use keeper_files_api::roles::DriveRoles;
 use keeper_notes::outline::heading_in;
-use keeper_ports::companion::{Message, ProjectRecord, Reader, Role, ThreadRecord, Transcript};
+use keeper_ports::companion::{
+    Change, FinishedRun, Message, Pending, ProjectRecord, Reader, Role, ThreadRecord, Transcript,
+};
 use keeper_sessions::pool::{read_one, PoolEntry, PoolFile};
 use keeper_sessions::shape::KindTag;
 use keeper_testkit::companion::{FakeCompanionServer, FakeSwitch, FixedDrives, Script};
@@ -2490,6 +2492,7 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
             at_ms: 1_766_400_100_200,
         }],
         explicit_subjects: Vec::new(),
+        subjects_partial: false,
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -2826,6 +2829,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
     })
     .await
     .expect("both work and kept linked");
+    windows_set(&hq).await;
 
     // Mount `work/files`, leaving `kept` completely unmounted (no local_db at all).
     let work_mount = dir.path().join("work-files");
@@ -2915,7 +2919,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
         .expect("stamp_before");
     let rev_before = drives.binding_revision();
     let before = drives.resolve_neighbours(&query, &stamp_before, &not_cancelled);
-    assert!(!before.stale && !before.partial);
+    assert!(!before.stale && !before.partial, "{before:?}");
     assert!(before.files[0].is_some(), "work file resolves before leave");
     assert!(
         before.notes.iter().all(Option::is_some),
@@ -2962,6 +2966,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
             },
         ],
         explicit_subjects: Vec::new(),
+        subjects_partial: false,
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -5172,16 +5177,22 @@ esac
     })
     .await
     .expect("updated row indexed over live WS");
-    // Invalidation: updated row evicted the unsaved subject until rechecked!
+    // The conversation went on: the unsaved subject stays, and stands as its row
+    // does now, without anything read again over the wire!
     clock.advance(500);
-    let about_after_update = call_about_node("about_node after thread.updated invalidation").await;
+    let about_after_update = call_about_node("about_node after thread.updated").await;
     assert!(
-        !about_after_update["rows"]
+        about_after_update["rows"]
             .as_array()
             .expect("rows")
             .iter()
-            .any(|r| r["threadId"] == UNSAVED_THREAD_CANARY),
-        "thread.updated must evict stale unsaved subject before recheck: {about_after_update}"
+            .any(|r| r["threadId"] == UNSAVED_THREAD_CANARY
+                && r["live"]["updatedAtMs"] == 1_766_400_200_000_u64),
+        "thread.updated must keep the unsaved subject and show its row: {about_after_update}"
+    );
+    assert_eq!(
+        t3_state.subscribe_thread_calls.load(Ordering::SeqCst),
+        calls_after_initial
     );
 
     clock.advance(35_000);
@@ -5710,11 +5721,17 @@ async fn neighbours_clear_bindings_cache_fails_closed_with_zero_sidecars_and_upd
     assert!(!wal_path.exists() && !shm_path.exists());
     let before_reopened_state = snapshot_dir_tree(&state_dir);
     let rev_reopened = drives.binding_revision();
+    let written = || hq.sources()[0].replica.source_write_gen();
+    let gen_reopened = written();
     let stamp_reopened = drives
         .neighbours_stamp(&not_cancelled)
         .expect("stamp_reopened");
     let reopened = drives.resolve_neighbours(&query, &stamp_reopened, &not_cancelled);
-    assert!(!reopened.partial && !reopened.stale);
+    assert!(
+        !reopened.partial && !reopened.stale,
+        "written {gen_reopened} -> {}: {reopened:?}",
+        written()
+    );
     assert!(reopened.files[0].is_some());
     assert!(reopened.notes[0].is_some());
 
@@ -5788,6 +5805,7 @@ async fn watch_drives_bumps_drives_revision_on_parent_lifecycle_and_ignores_unre
         pulls: Vec::new(),
         note_tokens: Vec::new(),
         explicit_subjects: Vec::new(),
+        subjects_partial: false,
         partial: false,
     };
     let server = FakeCompanionServer::new(Script {
@@ -6009,6 +6027,7 @@ async fn watch_drives_bumps_drives_revision_on_files_entry_sources_label_insert(
             at_ms: 1_766_400_100_000,
         }],
         explicit_subjects: Vec::new(),
+        subjects_partial: false,
         partial: false,
     };
     let server = FakeCompanionServer::new(Script {
@@ -6433,6 +6452,7 @@ async fn watch_drives_detects_same_length_position_3_rename_and_single_batch_lab
         pulls: Vec::new(),
         note_tokens: Vec::new(),
         explicit_subjects: Vec::new(),
+        subjects_partial: false,
         partial: false,
     };
     let server = FakeCompanionServer::new(Script {
@@ -7074,6 +7094,7 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         pulls: Vec::new(),
         note_tokens: Vec::new(),
         explicit_subjects: Vec::new(),
+        subjects_partial: false,
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -7418,6 +7439,1057 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         .expect("follow_task join");
 }
 
+/// A row of the replica that no lookup and no visibility scan reads.
+fn unseen_row(id: &str) -> Vec<keeper_ports::RowOp> {
+    let Value::Object(values) = json!({
+        "id": id, "kind": "person", "display_name": "Unseen", "family": null, "dir": "work",
+        "created_at_ms": 2, "author_actor": "ana", "author_client": "dev1",
+    }) else {
+        unreachable!("literal object");
+    };
+    vec![keeper_ports::RowOp::Upsert {
+        table: "actors".to_owned(),
+        values,
+        base_version: None,
+    }]
+}
+
+/// Wait until `synced` counts `more` watcher passes from now on.
+async fn passes(synced: &mut tokio::sync::watch::Receiver<u64>, more: u64) {
+    let from = *synced.borrow();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        synced.wait_for(|&n| n >= from + more),
+    )
+    .await
+    .expect("the watcher goes on")
+    .expect("watch_synced alive");
+}
+
+/// keeper over the real replicas of two domains, `work` with two drives and
+/// `kept` beside it, whose drives it watches; and a companion with one
+/// conversation, in which the person wrote of one note of `work`.
+struct AskedAbout {
+    dir: tempfile::TempDir,
+    hq: Arc<Hq>,
+    host: Arc<CompanionHost>,
+    dispatcher: keeper_runtime::LocalDispatcher,
+    fake: FakeCompanionServer,
+    clock: keeper_testkit::companion::FakeClock,
+    synced: tokio::sync::watch::Receiver<u64>,
+    quit: tokio::sync::watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    _state: (tempfile::TempDir, DataLock),
+}
+
+impl AskedAbout {
+    const THREAD: &str = "t-found";
+
+    /// The drive's root, the note's file, the note, a saved conversation's
+    /// file, its node, and the edge from it to the note.
+    fn ids() -> [String; 6] {
+        [760, 761, 762, 763, 764, 765].map(about_ulid)
+    }
+    /// A folder of the same drive whose content is kept from the person.
+    fn hidden_folder() -> String {
+        about_ulid(766)
+    }
+    /// Another node of the same graph, of no file.
+    fn other_node() -> String {
+        about_ulid(767)
+    }
+    /// A file of the second drive, and one of the second domain and its node.
+    fn elsewhere() -> [String; 3] {
+        [768, 769, 770].map(about_ulid)
+    }
+
+    fn seed_work(path: &Path) {
+        let ids = Self::ids();
+        let [second_file, ..] = Self::elsewhere();
+        story_3_4_dual_recipient_harness::seed_edge_only_replica(
+            path, &ids[0], &ids[1], &ids[2], &ids[3], &ids[4], &ids[5],
+        );
+        let conn = rusqlite::Connection::open(path).expect("the replica");
+        let second = about_ulid(771);
+        conn.execute(
+            "UPDATE files_head SET drives = ?1 WHERE id = 'work'",
+            [json!([
+                {"name": "files", "root_id": ids[0]},
+                {"name": "second", "root_id": second},
+            ])
+            .to_string()],
+        )
+        .expect("two drives");
+        for (drive, id, parent, name, kind) in [
+            ("files", &Self::hidden_folder(), &ids[0], "hidden", "dir"),
+            ("second", &second, &second, "second", "dir"),
+            ("second", &second_file, &second, "second.md", "file"),
+        ] {
+            seed_file_entry(&conn, "work", drive, id, parent, name, kind, "live");
+        }
+        for (id, sources) in [(&ids[1], "[]"), (&Self::hidden_folder(), "[\"hidden\"]")] {
+            conn.execute(
+                "INSERT INTO files_entry_sources (id, domain, revision, sources, author_actor, \
+                 author_client, _syncular_version) VALUES (?1, 'work', 'r1', ?2, 'ana', 'dev1', 1)",
+                [id.as_str(), sources],
+            )
+            .expect("where an entry is from");
+        }
+        let other = Self::other_node();
+        seed_kg_node(
+            &conn, "work", &other, "Concept", "Other", "{}", "active", None,
+        );
+        mirror_base(&conn);
+    }
+
+    fn seed_kept(path: &Path) {
+        let conn = rusqlite::Connection::open(path).expect("the replica");
+        let [_, file, node] = Self::elsewhere();
+        let root = about_ulid(772);
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('kept', 'kept', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [json!([{"name": "files", "root_id": root}]).to_string()],
+        )
+        .expect("a drive");
+        for (id, parent, name, kind) in [
+            (&root, &root, "files", "dir"),
+            (&file, &root, "kept.md", "file"),
+        ] {
+            seed_file_entry(&conn, "kept", "files", id, parent, name, kind, "live");
+        }
+        seed_kg_node(
+            &conn, "kept", &node, "Resource", "Kept", "{}", "active", None,
+        );
+        mirror_base(&conn);
+    }
+
+    fn row() -> ThreadRecord {
+        ThreadRecord {
+            id: Self::THREAD.to_owned(),
+            project_id: "p1".to_owned(),
+            title: "Found".to_owned(),
+            created_at_ms: 1_766_400_000_000,
+            updated_at_ms: 1_766_400_100_000,
+            ..ThreadRecord::default()
+        }
+    }
+
+    async fn new() -> Self {
+        use keeper_ports::companion::{AboutSubjectLink, NeighbourFacts};
+        use keeper_ports::Replica as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = keeper_ports::server::ServerUrl::parse(crate::test_support::TEST_SERVER)
+            .expect("url")
+            .expect("server");
+        let kept = keeper_hq_client::databases::replica(dir.path(), &url, "kept", "ana");
+        std::fs::create_dir_all(kept.parent().expect("parent")).expect("dir");
+        let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+            database: "kept".to_owned(),
+            path: kept.clone(),
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("the second domain's replica");
+        replica.close();
+        replica.join();
+        Self::seed_kept(&kept);
+        let hq = crate::test_support::holding_opened(
+            (crate::test_support::TEST_SERVER, "keeper-test"),
+            dir.path(),
+            "work",
+            Self::seed_work,
+            crate::test_support::Discovers::of_beside("work", "kept"),
+            Arc::new(NoRoundsOpener),
+            Arc::new(keeper_hq_client::signin::NoAccount),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hq.domain_link("work").is_none()
+                || hq.domain_link("kept").is_none()
+                || hq.sources().len() < 2
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both domains are held");
+        windows_set(&hq).await;
+        crate::ports::open_files(&hq, "work")
+            .expect("open files")
+            .set_folder("files", &dir.path().join("drive-files"))
+            .expect("bind files");
+
+        let note = &Self::ids()[2];
+        let fake = FakeCompanionServer::new(Script {
+            projects: vec![ProjectRecord {
+                id: "p1".to_owned(),
+                title: "Work".to_owned(),
+                ..ProjectRecord::default()
+            }],
+            threads: vec![Self::row()],
+            neighbour_facts: std::collections::BTreeMap::from([(
+                Self::THREAD.to_owned(),
+                NeighbourFacts {
+                    explicit_subjects: vec![AboutSubjectLink {
+                        domain: "work".to_owned(),
+                        node_id: note.clone(),
+                        uri: keeper_link_api::node_link("work", note),
+                    }],
+                    ..NeighbourFacts::default()
+                },
+            )]),
+            ..Script::connected()
+        });
+        let state = tempfile::tempdir().unwrap();
+        let slot = slot();
+        let (store, lock) = fill(slot, state.path());
+        store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+        let clock = keeper_testkit::companion::FakeClock::at(1_766_400_200_000);
+        let host = Arc::new(CompanionHost::at_clock(
+            Some(StateHandle::Slot(slot)),
+            Some(Arc::new(fake.clone())),
+            Arc::new(clock.clone()),
+        ));
+        let reads = clock.clone();
+        host.drives
+            .set_about_clock(Some(Arc::new(move || Clock::now_ms(&reads))));
+        let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+            Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+            ShellLink::new(),
+        ));
+        host.bound(&shell);
+        let (_, dispatcher) = keeper_runtime::Runtime::build(
+            crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+            vec![keeper_runtime::app_module(), host.module()],
+        )
+        .expect("runtime builds");
+        let (quit, quit_rx) = tokio::sync::watch::channel(false);
+        let synced = host.watch_synced();
+        let follow = tokio::spawn({
+            let companion = Arc::clone(host.companion());
+            let mut stop = quit_rx.clone();
+            async move {
+                companion
+                    .follow(async move {
+                        let _ = stop.wait_for(|done| *done).await;
+                    })
+                    .await;
+            }
+        });
+        let watch = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move {
+                host.watch_drives_with_poll(quit_rx, Duration::from_millis(20))
+                    .await;
+            }
+        });
+        let mut this = Self {
+            dir,
+            hq,
+            host,
+            dispatcher,
+            fake,
+            clock,
+            synced,
+            quit,
+            tasks: vec![watch, follow],
+            _state: (state, lock),
+        };
+        this.passes(1).await;
+        wait_until_live_indexed(this.host.companion(), Self::THREAD).await;
+        this
+    }
+
+    async fn passes(&mut self, more: u64) {
+        passes(&mut self.synced, more).await;
+    }
+
+    fn revision(&self) -> u64 {
+        self.host.companion().notices().drives_revision()
+    }
+
+    /// Wait until the change made since `from` is told, and the passes it asks
+    /// for are over.
+    async fn told_since(&mut self, from: u64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.revision() == from {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the change is told");
+        self.passes(2).await;
+    }
+
+    /// Ask, and ask again while something moves, as the page does.
+    async fn ask(&self, id: &str, input: Value, pause_ms: u64) -> Result<Value, String> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.clock.advance(pause_ms);
+            match self.dispatcher.call(id, input.clone()).await {
+                Err(refused)
+                    if refused.reason == keeper_companion_api::NEIGHBOURS_BUSY
+                        && Instant::now() < until =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                answer => return answer.map_err(|refused| refused.reason.to_string()),
+            }
+        }
+    }
+
+    /// Open the conversation: its links are read, unless they are kept.
+    async fn open(&self) -> Value {
+        let input = json!({
+            "environmentId": keeper_testkit::companion::ENVIRONMENT, "threadId": Self::THREAD,
+        });
+        self.ask(keeper_companion_api::NEIGHBOURS, input, 0)
+            .await
+            .expect("the links around it")
+    }
+
+    /// Open it after so long that its links may be read again.
+    async fn open_later(&self) {
+        self.clock
+            .advance(keeper_companion::neighbours::IDENTITY_COOLDOWN_MS + 1);
+        let _ = self.open().await;
+    }
+
+    async fn answer_about(&self, node: &str) -> Result<Value, String> {
+        let input = json!({
+            "server": crate::test_support::TEST_SERVER, "domain": "work", "nodeId": node,
+        });
+        let pause_ms = keeper_companion::about_node::COOLDOWN_MS + 1;
+        self.ask(keeper_companion_api::ABOUT_NODE, input, pause_ms)
+            .await
+    }
+
+    async fn rows_about(&self, node: &str) -> Result<Value, String> {
+        let found = self.answer_about(node).await?;
+        Ok(found["rows"].clone())
+    }
+
+    /// How those conversations stand, as the answer about `node` says it: the
+    /// state, what is asked of the person, and the title.
+    async fn standing(&self, node: &str) -> Vec<(String, Value, String)> {
+        let rows = self.rows_about(node).await.expect("the note is there");
+        let rows = rows.as_array().expect("rows");
+        let live = rows.iter().filter(|row| row["live"].is_object());
+        let text = |value: &Value| value.as_str().expect("a word").to_owned();
+        live.map(|row| {
+            let live = &row["live"];
+            (
+                text(&live["state"]),
+                live["needs"].clone(),
+                text(&row["title"]),
+            )
+        })
+        .collect()
+    }
+
+    /// The server tells of a change, and it is taken in.
+    async fn told_by_server(&self, change: Change) {
+        let notices = self.host.companion().notices();
+        let from = notices.revision();
+        self.fake.send(change);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while notices.revision() == from {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the change is taken in");
+    }
+
+    /// The conversation's row is now `change` of what it is.
+    async fn step(&self, change: impl FnOnce(&mut ThreadRecord)) {
+        let row = self
+            .host
+            .companion()
+            .listing(|listing| listing.thread(Self::THREAD).cloned());
+        let mut row = row.unwrap_or_else(Self::row);
+        change(&mut row);
+        self.told_by_server(Change::Row(Box::new(row))).await;
+    }
+
+    /// Which conversations of the connected server are said to be about `node`.
+    async fn about(&self, node: &str) -> Result<Vec<String>, String> {
+        let rows = self.rows_about(node).await?;
+        let rows = rows.as_array().expect("rows");
+        let live = rows.iter().filter(|row| row["live"].is_object());
+        Ok(live
+            .filter_map(|row| row["threadId"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    /// Somebody changes a row of `domain`.
+    async fn change(&mut self, domain: &str, op: keeper_ports::RowOp) {
+        let sources = self.hq.sources();
+        let source = sources
+            .iter()
+            .find(|source| source.database == domain)
+            .expect("the domain");
+        let from = self.revision();
+        source.replica.mutate(vec![op]).expect("written");
+        self.told_since(from).await;
+    }
+
+    async fn end(self) {
+        self.quit.send_replace(true);
+        for task in self.tasks {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("it ends")
+                .expect("joined");
+        }
+    }
+}
+
+/// Give a seeded replica the server's own copy of each row, as a pull leaves it.
+fn mirror_base(conn: &rusqlite::Connection) {
+    for table in [
+        "files_head",
+        "files_entries",
+        "files_entry_sources",
+        "kg_nodes",
+        "kg_file_refs",
+    ] {
+        conn.execute_batch(&format!(
+            "INSERT OR REPLACE INTO \"_syncular_base_{table}\" SELECT * FROM \"{table}\""
+        ))
+        .expect("the server's copy");
+    }
+}
+
+/// `values` of one row of `table`, changed.
+fn patched(table: &str, values: Value) -> keeper_ports::RowOp {
+    let Value::Object(values) = values else {
+        unreachable!("literal object");
+    };
+    keeper_ports::RowOp::Patch {
+        table: table.to_owned(),
+        values,
+        base_version: None,
+    }
+}
+
+/// keeper opens a drive's own store again and again while it is idle: after a
+/// round with the server every half minute, for a sweep, for a view. That
+/// moves the time stamps of the store's files and may write what no lookup
+/// reads, and it changes nothing anybody sees: what was found stays found. A
+/// store that another program changed is still noticed, and once it is read
+/// again, that is too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_stays_while_the_store_is_only_worked_in() {
+    use keeper_files::local::LocalStore;
+
+    let mut k = AskedAbout::new().await;
+    let note = &AskedAbout::ids()[2];
+    let (server, state_dir) = k.hq.files_state("work").expect("files_state");
+    let local_db = keeper_files::Layout::under(&state_dir).local_db;
+    // Somebody holds the store, as a view does, so its log stays on the disk.
+    let held = LocalStore::open(&local_db, &server, "work").expect("the held store");
+    k.passes(2).await;
+
+    // Found once: the conversation is about the node.
+    let links = k.open().await;
+    let asked = k.fake.neighbour_calls().len();
+    assert_eq!(k.about(note).await, Ok(vec![AskedAbout::THREAD.to_owned()]));
+    let found = k.rows_about(note).await;
+    k.passes(2).await;
+    let before = k.revision();
+
+    let stamps = || {
+        let of = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok()
+        };
+        (of(&local_db), of(&sidecar_path(&local_db, "-wal")))
+    };
+    for round in 0..3 {
+        // Opened and closed, nothing written: what a round mostly is.
+        let was = stamps();
+        let files = crate::ports::open_files(&k.hq, "work").expect("a round opens it");
+        let _ = files.on_round();
+        drop(files);
+        assert_ne!(stamps(), was, "the files' time stamps moved");
+        k.passes(2).await;
+        // And written, as a scheduled drive or a waiting put does.
+        held.set_last_scheduled("files", round)
+            .expect("written beside the bindings");
+        k.passes(2).await;
+    }
+    assert_eq!(k.revision(), before, "nothing visible changed");
+    assert_eq!(k.rows_about(note).await, found, "what was found stays");
+    assert_eq!(k.open().await, links, "the links are kept");
+    assert_eq!(
+        k.fake.neighbour_calls().len(),
+        asked,
+        "and nothing is asked again"
+    );
+
+    // Another program writes into the store: what is known of it does not fit
+    // any more, which is said once.
+    let foreign = rusqlite::Connection::open(&local_db).expect("another program");
+    foreign
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('foreign', '1')",
+            [],
+        )
+        .expect("it writes");
+    k.told_since(before).await;
+    let unread = k.revision();
+    k.passes(3).await;
+    assert_eq!(k.revision(), unread, "an unreadable store is told once");
+    drop(foreign);
+    drop(LocalStore::open(&local_db, &server, "work").expect("keeper opens it again"));
+    k.told_since(unread).await;
+    let read = k.revision();
+    k.passes(3).await;
+    assert_eq!(k.revision(), read);
+    k.end().await;
+}
+
+/// What a conversation is about stands in the person's own message. A row that
+/// changes, of the same drive, of another or of another domain, or of the note
+/// itself, makes it no less true: the conversation is found without anybody
+/// opening it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_stays_when_rows_change() {
+    let mut k = AskedAbout::new().await;
+    let [_, _, note, same_drive, _, _] = AskedAbout::ids();
+    let [other_drive, other_domain, its_node] = AskedAbout::elsewhere();
+    let found = Ok(vec![AskedAbout::THREAD.to_owned()]);
+    let _ = k.open().await;
+    let asked = k.fake.neighbour_calls().len();
+    assert_eq!(k.about(&note).await, found);
+
+    let edited = |id: &str| {
+        let values = json!({"id": id, "revision": "r2", "updated_seq": "2"});
+        patched("files_entries", values)
+    };
+    let named = |id: &str| patched("kg_nodes", json!({"id": id, "title": "Said otherwise"}));
+    for (what, domain, change) in [
+        ("a file of the same drive", "work", edited(&same_drive)),
+        ("a file of another drive", "work", edited(&other_drive)),
+        ("a file of another domain", "kept", edited(&other_domain)),
+        ("a node of another domain", "kept", named(&its_node)),
+        ("the note itself", "work", named(&note)),
+    ] {
+        k.change(domain, change).await;
+        assert_eq!(k.about(&note).await, found, "{what} changed");
+    }
+    assert_eq!(
+        k.fake.neighbour_calls().len(),
+        asked,
+        "and nobody opened the conversation"
+    );
+    k.end().await;
+}
+
+/// What was found of a node is told only while the node is there and the person
+/// may see it, which every question asks anew; and where another node took its
+/// place, the conversation is not said to be about that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_tells_nothing_of_a_node_that_is_gone() {
+    let mut k = AskedAbout::new().await;
+    let [root, file, note, ..] = AskedAbout::ids();
+    let other = AskedAbout::other_node();
+    let found = Ok(vec![AskedAbout::THREAD.to_owned()]);
+    let gone = Err(keeper_companion_api::ABOUT_NODE_UNAVAILABLE.to_owned());
+    let _ = k.open().await;
+    let asked = k.fake.neighbour_calls().len();
+    assert_eq!(k.about(&note).await, found);
+
+    let hidden = AskedAbout::hidden_folder();
+    for (what, table, id, field, value, back) in [
+        (
+            "archived",
+            "kg_nodes",
+            &note,
+            "lifecycle",
+            json!("archived"),
+            json!("active"),
+        ),
+        (
+            "merged",
+            "kg_nodes",
+            &note,
+            "merged_into_id",
+            json!(other),
+            Value::Null,
+        ),
+        (
+            "deleted",
+            "files_entries",
+            &file,
+            "lifecycle",
+            json!("deleted"),
+            json!("live"),
+        ),
+        (
+            "made private",
+            "files_entry_sources",
+            &file,
+            "sources",
+            json!("[\"hidden\"]"),
+            json!("[]"),
+        ),
+        (
+            "moved out of sight",
+            "files_entries",
+            &file,
+            "parent_id",
+            json!(hidden),
+            json!(root),
+        ),
+    ] {
+        let set = |value: Value| patched(table, json!({"id": id, field: value}));
+        k.change("work", set(value)).await;
+        assert_eq!(k.about(&note).await, gone, "{what}");
+        assert_eq!(k.about(&other).await, Ok(Vec::new()), "{what}");
+        k.change("work", set(back)).await;
+        assert_eq!(k.about(&note).await, found, "no longer {what}");
+    }
+    assert_eq!(k.fake.neighbour_calls().len(), asked);
+
+    let row = keeper_ports::RowOp::Delete {
+        table: "kg_nodes".to_owned(),
+        row_id: note.clone(),
+        base_version: None,
+    };
+    k.change("work", row).await;
+    assert_eq!(k.about(&note).await, gone, "its row is gone");
+    k.end().await;
+}
+
+/// What was found was checked against the drives as they were bound: once a
+/// folder is taken out, let go or chosen anew, or the domain is left and joined
+/// again, it is forgotten until the conversation is opened again; and of a
+/// domain that is left or shut nothing is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_is_forgotten_when_the_drives_change() {
+    use keeper_files::local::{clear_left, LocalStore};
+
+    let mut k = AskedAbout::new().await;
+    let note = &AskedAbout::ids()[2];
+    let found = Ok(vec![AskedAbout::THREAD.to_owned()]);
+    let gone = Err(keeper_companion_api::ABOUT_NODE_UNAVAILABLE.to_owned());
+    let hq = Arc::clone(&k.hq);
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let files = || crate::ports::open_files(&hq, "work").expect("open files");
+    let _ = k.open().await;
+    assert_eq!(k.about(note).await, found);
+
+    // Its disk is taken out: no binding is written anew for that.
+    let (folder, aside) = (k.dir.path().join("drive-files"), k.dir.path().join("aside"));
+    let bound = keeper_files::read_only::bindings_revision();
+    let from = k.revision();
+    std::fs::rename(&folder, &aside).expect("taken out");
+    k.told_since(from).await;
+    assert_eq!(k.about(note).await, gone, "its folder is not here");
+    let from = k.revision();
+    std::fs::rename(&aside, &folder).expect("put back");
+    k.told_since(from).await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "and here again");
+    assert_eq!(keeper_files::read_only::bindings_revision(), bound);
+    k.open_later().await;
+    assert_eq!(k.about(note).await, found);
+
+    let from = k.revision();
+    LocalStore::open(&layout.local_db, &server, "work")
+        .expect("the store")
+        .unbind_folder("files")
+        .expect("let go");
+    k.told_since(from).await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "its folder is let go");
+    k.open_later().await;
+    assert_eq!(k.about(note).await, found);
+
+    let from = k.revision();
+    files()
+        .set_folder("files", &k.dir.path().join("elsewhere"))
+        .expect("bound anew");
+    k.told_since(from).await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "another folder");
+    k.open_later().await;
+    assert_eq!(k.about(note).await, found);
+
+    let from = k.revision();
+    files().leave().expect("left");
+    k.told_since(from).await;
+    assert_eq!(k.about(note).await, gone, "the domain is left");
+    let from = k.revision();
+    clear_left(&layout, &server, "work").expect("joined again");
+    files()
+        .set_folder("files", &k.dir.path().join("elsewhere"))
+        .expect("and its folder is bound again");
+    k.told_since(from).await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "and joined again");
+    k.open_later().await;
+    assert_eq!(k.about(note).await, found);
+
+    let from = k.revision();
+    let device = keeper_keyed::Device::new(k.dir.path(), &["keeper.db"]);
+    let _keyed = keeper_keyed::begin()
+        .expect("begin")
+        .locked(&device)
+        .expect("locked");
+    assert_eq!(k.about(note).await, gone, "the domain is shut");
+    k.told_since(from).await;
+    assert_eq!(k.about(note).await, gone, "and stays so");
+    k.end().await;
+}
+
+/// Rows and bindings that change between two passes of the watcher are told as a
+/// change of the bindings, which forgets what was found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_is_forgotten_when_drives_and_rows_change_at_once() {
+    let mut k = AskedAbout::new().await;
+    let [_, _, note, same_drive, _, _] = AskedAbout::ids();
+    let folder = k.dir.path().join("kept-files");
+    let from = k.revision();
+    crate::ports::open_files(&k.hq, "kept")
+        .expect("open files")
+        .set_folder("files", &folder)
+        .expect("bound");
+    k.told_since(from).await;
+    let _ = k.open().await;
+    assert_eq!(
+        k.about(&note).await,
+        Ok(vec![AskedAbout::THREAD.to_owned()])
+    );
+
+    // No pass falls between the two: the disk of the other domain is taken out,
+    // and a file of this one is edited.
+    let passes = Arc::clone(&k.host.watch_worker_permit);
+    let held = passes.acquire_owned().await.expect("no pass goes on");
+    let from = k.revision();
+    std::fs::rename(&folder, k.dir.path().join("aside")).expect("taken out");
+    let edited = json!({"id": same_drive, "revision": "r2", "updated_seq": "2"});
+    let work = k.hq.sources().into_iter().find(|s| s.database == "work");
+    work.expect("the domain")
+        .replica
+        .mutate(vec![patched("files_entries", edited)])
+        .expect("written");
+    drop(held);
+    k.told_since(from).await;
+    assert_eq!(k.revision(), from + 1, "told once, by one pass");
+    assert_eq!(k.about(&note).await, Ok(Vec::new()));
+    k.end().await;
+}
+
+/// The person asks about a note, puts the conversation away and comes back to
+/// the note: the conversation is found at every step its agent made meanwhile,
+/// without anybody opening it, and stands there as it stands now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_stays_while_the_agent_works() {
+    let k = AskedAbout::new().await;
+    let note = &AskedAbout::ids()[2];
+    let _ = k.open().await;
+    let asked = k.fake.neighbour_calls().len();
+    let stands =
+        |state: &str, needs: Value, title: &str| vec![(state.to_owned(), needs, title.to_owned())];
+    assert_eq!(k.standing(note).await, stands("idle", Value::Null, "Found"));
+
+    let run = |id: &str| {
+        Some(FinishedRun {
+            id: id.to_owned(),
+            ended_at_ms: 1_766_400_101_000,
+        })
+    };
+    k.step(|row| {
+        row.active = true;
+        row.updated_at_ms += 1_000;
+    })
+    .await;
+    assert_eq!(
+        k.standing(note).await,
+        stands("working", Value::Null, "Found")
+    );
+    k.step(|row| {
+        row.title = "Named by the server".to_owned();
+        row.updated_at_ms += 1_000;
+    })
+    .await;
+    let named = "Named by the server";
+    assert_eq!(
+        k.standing(note).await,
+        stands("working", Value::Null, named)
+    );
+    k.step(|row| {
+        row.pending = Some(Pending::Question);
+        row.updated_at_ms += 1_000;
+    })
+    .await;
+    let question = json!("question");
+    assert_eq!(k.standing(note).await, stands("needs_you", question, named));
+    // Answered and finished, in the same millisecond as far as the row says.
+    k.step(|row| {
+        row.pending = None;
+        row.active = false;
+        row.finished = run("run-1");
+    })
+    .await;
+    assert_eq!(k.standing(note).await, stands("idle", Value::Null, named));
+    k.step(|row| {
+        row.active = true;
+        row.finished = None;
+        row.updated_at_ms += 60_000;
+    })
+    .await;
+    assert_eq!(
+        k.standing(note).await,
+        stands("working", Value::Null, named)
+    );
+    k.step(|row| {
+        row.active = false;
+        row.finished = run("run-2");
+        row.settled = true;
+        row.updated_at_ms += 1_000;
+    })
+    .await;
+    assert_eq!(
+        k.standing(note).await,
+        stands("settled", Value::Null, named)
+    );
+    assert_eq!(k.fake.neighbour_calls().len(), asked, "nobody opened it");
+    k.end().await;
+}
+
+/// A conversation that did not just go on is found no more until it is opened
+/// again: one moved to another project, whose time went back, that was archived,
+/// or of a server the person disconnected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_is_forgotten_with_the_conversation() {
+    let k = AskedAbout::new().await;
+    let note = &AskedAbout::ids()[2];
+    let found = Ok(vec![AskedAbout::THREAD.to_owned()]);
+    k.told_by_server(Change::Project(ProjectRecord {
+        id: "p2".to_owned(),
+        title: "Elsewhere".to_owned(),
+        ..ProjectRecord::default()
+    }))
+    .await;
+    let _ = k.open().await;
+    assert_eq!(k.about(note).await, found);
+
+    k.step(|row| {
+        row.project_id = "p2".to_owned();
+        row.updated_at_ms += 1_000;
+    })
+    .await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "in another project");
+    k.open_later().await;
+    assert_eq!(k.about(note).await, found);
+
+    k.step(|row| row.updated_at_ms -= 500).await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "its time went back");
+    k.open_later().await;
+    assert_eq!(k.about(note).await, found);
+
+    let row = k
+        .host
+        .companion()
+        .listing(|listing| listing.thread(AskedAbout::THREAD).cloned())
+        .expect("its row");
+    k.fake.script(|script| {
+        script.archived = vec![ThreadRecord {
+            archived_at_ms: Some(row.updated_at_ms + 1),
+            ..row.clone()
+        }];
+    });
+    k.told_by_server(Change::RowGone(AskedAbout::THREAD.to_owned()))
+        .await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "archived");
+    k.fake.script(|script| script.archived.clear());
+    k.told_by_server(Change::Row(Box::new(row))).await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "and taken from there");
+    k.open_later().await;
+    assert_eq!(k.about(note).await, found);
+
+    let _ = keeper_companion::connect::disconnect(k.host.companion()).await;
+    assert_eq!(k.about(note).await, Ok(Vec::new()), "disconnected");
+    k.end().await;
+}
+
+/// The person asks, sees the agent begin and puts the conversation away: its
+/// links were read just once, and the agent went on in the midst of it. They
+/// are of a moment that passed and nobody is given them; what the message named
+/// is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_only_reading_named_is_found_though_the_agent_went_on() {
+    let k = AskedAbout::new().await;
+    let note = &AskedAbout::ids()[2];
+    let held = k.fake.hold("neighbour_facts");
+    let input = json!({
+        "environmentId": keeper_testkit::companion::ENVIRONMENT,
+        "threadId": AskedAbout::THREAD,
+    });
+    let (links, ()) = tokio::join!(
+        k.dispatcher.call(keeper_companion_api::NEIGHBOURS, input),
+        async {
+            k.fake.called("neighbour_facts", 1).await;
+            k.step(|row| {
+                row.active = true;
+                row.updated_at_ms += 1_000;
+            })
+            .await;
+            held.release();
+        }
+    );
+    assert_eq!(
+        links.expect_err("of a moment that passed").reason,
+        keeper_companion_api::NEIGHBOURS_BUSY
+    );
+    assert_eq!(
+        k.standing(note).await,
+        [("working".to_owned(), Value::Null, "Found".to_owned())]
+    );
+    assert_eq!(k.fake.neighbour_calls().len(), 1);
+    k.end().await;
+}
+
+/// A conversation of which a message of the person's was not read may be about
+/// any note, which is said until it is read whole, or gone. How many of its links
+/// were read is no matter here: a long conversation makes no other answer
+/// incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_not_known_of_a_conversation_ends_with_a_reading_or_with_it() {
+    let mut k = AskedAbout::new().await;
+    let [_, _, note, same_drive, _, _] = AskedAbout::ids();
+    let read_whole = |k: &AskedAbout, read: bool| {
+        k.fake.script(|script| {
+            let facts = script.neighbour_facts.get_mut(AskedAbout::THREAD);
+            let facts = facts.expect("its facts");
+            facts.explicit_subjects.clear();
+            facts.partial = true;
+            facts.subjects_partial = !read;
+        });
+    };
+    let partial =
+        |answer: Result<Value, String>| answer.expect("the note is there")["partial"].clone();
+    // Past the pause in which saved copies are not looked through again, which
+    // makes an answer incomplete by itself.
+    let later = |k: &AskedAbout| k.clock.advance(6_000);
+
+    read_whole(&k, false);
+    let _ = k.open().await;
+    assert_eq!(partial(k.answer_about(&note).await), true);
+    let edited = json!({"id": same_drive, "revision": "r2", "updated_seq": "2"});
+    k.change("work", patched("files_entries", edited)).await;
+    k.step(|row| row.updated_at_ms += 1_000).await;
+    later(&k);
+    assert_eq!(
+        partial(k.answer_about(&note).await),
+        true,
+        "still not known"
+    );
+    read_whole(&k, true);
+    k.open_later().await;
+    assert_eq!(partial(k.answer_about(&note).await), false, "it names none");
+
+    read_whole(&k, false);
+    k.open_later().await;
+    assert_eq!(partial(k.answer_about(&note).await), true);
+    k.told_by_server(Change::RowGone(AskedAbout::THREAD.to_owned()))
+        .await;
+    later(&k);
+    assert_eq!(partial(k.answer_about(&note).await), false, "it is gone");
+    k.end().await;
+}
+
+/// A row that comes in the midst of a visibility scan leaves its answer as it
+/// is, unless the scan itself read something else than before: the next pass,
+/// which that row asks for, sees the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_that_comes_during_a_scan_is_no_visible_change() {
+    struct ResetVisHook;
+    impl Drop for ResetVisHook {
+        fn drop(&mut self) {
+            set_vis_query_hook(None);
+        }
+    }
+    let _reset = ResetVisHook;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let host = Arc::new(CompanionHost::new(Some(StateHandle::Slot(slot)), None));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            host.watch_drives_with_poll(quit_rx, Duration::from_millis(20))
+                .await;
+        }
+    });
+    passes(&mut synced, 3).await;
+    let before = host.companion().notices().drives_revision();
+
+    // The next scan is begun by one such row and meets another.
+    let replica = Arc::clone(&hq.sources()[0].replica);
+    let met = Arc::new(AtomicBool::new(false));
+    set_vis_query_hook(Some(Arc::new({
+        let (replica, met) = (Arc::clone(&replica), Arc::clone(&met));
+        move |table| {
+            if table != "files_entries" || met.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let rows = replica.state().rows;
+            replica
+                .mutate(unseen_row("unseen_2"))
+                .expect("a row comes during the scan");
+            let until = Instant::now() + Duration::from_secs(10);
+            while replica.state().rows == rows && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_ne!(
+                replica.state().rows,
+                rows,
+                "it is published within the scan"
+            );
+        }
+    })));
+    replica
+        .mutate(unseen_row("unseen_1"))
+        .expect("a row comes before it");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !met.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the scan met the row");
+    passes(&mut synced, 3).await;
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        before,
+        "nothing visible changed"
+    );
+
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), watch_task)
+        .await
+        .expect("it ends")
+        .expect("joined");
+}
+
 /// Story 3.3 · B2/M2 Transient ABA Mount & Pre-Baseline Regression Proof:
 /// Proves that a foreground lookup observing a different mount state between
 /// two watcher passes — or before the watcher's very first baseline — cannot
@@ -7492,6 +8564,7 @@ async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baselin
                     pulls: Vec::new(),
                     note_tokens: Vec::new(),
                     explicit_subjects: Vec::new(),
+                    subjects_partial: false,
                     partial: false,
                 },
             );
@@ -8174,6 +9247,7 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
         pulls: Vec::new(),
         note_tokens: Vec::new(),
         explicit_subjects: Vec::new(),
+        subjects_partial: false,
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -8630,7 +9704,22 @@ async fn holding_opened_linked_at(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    windows_set(&hq).await;
     hq
+}
+
+/// Wait until `hq` has written into its replicas what it writes by itself once
+/// they are open: which sessions they are to hold, and the grants it asks for
+/// again. It does so beside whoever opened it, and a lookup that write falls
+/// into is refused. What is set here leaves it nothing to write.
+async fn windows_set(hq: &Arc<Hq>) {
+    let setting = Arc::clone(hq);
+    tokio::task::spawn_blocking(move || setting.reconcile_windows())
+        .await
+        .expect("joined");
+    for source in hq.sources() {
+        round_over(&source.replica).await;
+    }
 }
 
 async fn holding_quiet_linked(dir: &Path, domain: &str, seed: impl FnOnce(&Path)) -> Arc<Hq> {
@@ -8654,6 +9743,7 @@ impl keeper_ports::Replica for RelayReplica {
         sql: &str,
         params: &[serde_json::Value],
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError> {
+        self.late.asked(sql)?;
         let rows = self.inner.query(sql, params)?;
         let encoded = serde_json::to_vec(&rows).unwrap().len();
         self.bytes.fetch_add(encoded, Ordering::SeqCst);
@@ -8794,10 +9884,28 @@ impl keeper_ports::Replica for RelayReplica {
 /// What a replica published, kept back from its readers while a test holds it.
 /// The owner answers a write first and publishes the new `rows` after it, a
 /// whole round later when it syncs, so a reader may meet any order of the two.
+/// Beside it stands what a test does as a query comes, before it is answered.
 #[derive(Clone, Default)]
-struct LateState(Arc<std::sync::Mutex<Option<keeper_ports::ReplicaState>>>);
+struct LateState(
+    Arc<std::sync::Mutex<Option<keeper_ports::ReplicaState>>>,
+    Arc<std::sync::Mutex<Option<BeforeQuery>>>,
+);
+
+/// Told the statement of a query; an error of its is the query's answer.
+type BeforeQuery = Box<dyn FnMut(&str) -> Result<(), keeper_ports::ReplicaError> + Send>;
 
 impl LateState {
+    fn before_query(&self, act: Option<BeforeQuery>) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = act;
+    }
+
+    fn asked(&self, sql: &str) -> Result<(), keeper_ports::ReplicaError> {
+        match &mut *self.1.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(act) => act(sql),
+            None => Ok(()),
+        }
+    }
+
     fn held(&self) -> Option<keeper_ports::ReplicaState> {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -9070,6 +10178,155 @@ async fn about_node_survives_a_late_publication_in_its_midst() {
         !fresh.is_still_fresh(),
         "a write ends it before its publication"
     );
+}
+
+/// A node is called missing only by what was read of a source that stood still.
+/// One that is written while it is looked at, a read that fails and a store
+/// another program just wrote into say nothing of it: it is asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_is_not_called_missing_while_something_is_written() {
+    use keeper_files::local::LocalStore;
+    use keeper_ports::companion::AboutDriveTarget;
+
+    let ids: Vec<String> = (770..776).map(about_ulid).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let late = LateState::default();
+    let hq = holding_opened_linked_at(
+        crate::test_support::TEST_SERVER,
+        dir.path(),
+        "work",
+        |path| {
+            story_3_4_dual_recipient_harness::seed_edge_only_replica(
+                path, &ids[0], &ids[1], &ids[2], &ids[3], &ids[4], &ids[5],
+            );
+        },
+        Arc::new(LateOpener(late.clone())),
+    )
+    .await;
+    crate::ports::open_files(&hq, "work")
+        .expect("open files")
+        .set_folder("files", &dir.path().join("drive-files"))
+        .expect("bind files");
+    let drives = HqDrives::default();
+    drives.set_shell(Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    )));
+    let ask = |node_id: &str| {
+        drives
+            .about_node(
+                &AboutDriveTarget {
+                    server: crate::test_support::TEST_SERVER.to_owned(),
+                    domain: "work".to_owned(),
+                    node_id: node_id.to_owned(),
+                },
+                &AtomicBool::new(false),
+            )
+            .map(|reply| reply.candidates.len())
+    };
+    let node = &ids[2];
+    assert_eq!(ask(node), Ok(1), "it is there");
+    let missing = about_ulid(779);
+    assert_eq!(ask(&missing), Err(AboutDriveError::Unavailable));
+
+    // Its row is written as it is about to be read.
+    let replica = Arc::clone(&hq.sources()[0].replica);
+    let write = {
+        let (replica, node) = (Arc::clone(&replica), node.clone());
+        let locator = json!({
+            "$locator": {"kind": "internal", "locator": format!("files:work/{}", ids[1])}
+        });
+        move |lifecycle: &str| {
+            let Value::Object(values) = json!({
+                "id": node, "graph": "work", "kind": "Resource", "title": "Spec Note",
+                "description": null, "description_source_id": null,
+                "properties": locator.to_string(), "lifecycle": lifecycle,
+                "merged_into_id": null, "revision": "2", "lifecycle_revision": "2",
+                "created_event_id": "e1", "updated_event_id": "e2", "author_actor": "ana",
+                "author_client": "dev1",
+            }) else {
+                unreachable!("literal object");
+            };
+            replica
+                .mutate(vec![keeper_ports::RowOp::Upsert {
+                    table: "kg_nodes".to_owned(),
+                    values,
+                    base_version: None,
+                }])
+                .expect("written");
+        }
+    };
+    let of_target = |sql: &str| sql.contains("FROM kg_nodes WHERE graph = ?1 AND id = ?2");
+    late.before_query(Some(Box::new({
+        let (write, mut met) = (write.clone(), false);
+        move |sql| {
+            if of_target(sql) && !std::mem::replace(&mut met, true) {
+                write("archived");
+            }
+            Ok(())
+        }
+    })));
+    assert_eq!(
+        ask(node),
+        Err(AboutDriveError::Stale),
+        "what was read while it was written says nothing"
+    );
+    late.before_query(None);
+    assert_eq!(
+        ask(node),
+        Err(AboutDriveError::Unavailable),
+        "archived, and nothing moves"
+    );
+    write("active");
+    assert_eq!(ask(node), Ok(1), "it is there again");
+
+    // Every single read of the lookup may fail once.
+    let failing = |at: usize| {
+        let mut seen = 0;
+        late.before_query(Some(Box::new(move |_| {
+            seen += 1;
+            if seen == at {
+                return Err(keeper_ports::ReplicaError::Client("cut off".to_owned()));
+            }
+            Ok(())
+        })));
+        let answer = ask(node);
+        late.before_query(None);
+        answer
+    };
+    let mut failed = 0;
+    for at in 1..=40 {
+        match failing(at) {
+            Ok(found) => assert_eq!(found, 1),
+            answer => {
+                assert_eq!(answer, Err(AboutDriveError::Stale), "its read {at} fails");
+                failed += 1;
+            }
+        }
+    }
+    assert!(failed >= 5, "the lookup's reads were met: {failed}");
+    assert_eq!(ask(node), Ok(1));
+
+    // Another program writes into the drives' own store.
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let local_db = keeper_files::Layout::under(&state_dir).local_db;
+    let held = LocalStore::open(&local_db, &server, "work").expect("the held store");
+    assert_eq!(ask(node), Ok(1));
+    rusqlite::Connection::open(&local_db)
+        .expect("another program")
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('foreign', '1')",
+            [],
+        )
+        .expect("it writes");
+    assert_eq!(
+        ask(node),
+        Err(AboutDriveError::Stale),
+        "its drives are unread, not the node missing"
+    );
+    drop(LocalStore::open(&local_db, &server, "work").expect("keeper reads it again"));
+    assert_eq!(ask(node), Ok(1));
+    drop(held);
 }
 
 /// Story 3.4: `HqDrives::about_node` over a real SQLite replica verifies:
@@ -10219,7 +11476,7 @@ async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_del
         );
     }
 
-    // 6. Closed WAL store without valid cached binding -> fails closed `Unavailable`
+    // 6. Closed WAL store without valid cached binding -> fails closed `Stale`
     //    AND creates ZERO `-shm` / sidecar files!
     let wal_path = sidecar_path(&layout.local_db, "-wal");
     let shm_path = sidecar_path(&layout.local_db, "-shm");
@@ -10230,8 +11487,8 @@ async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_del
     let wal_bytes_before = std::fs::read(&wal_path).unwrap();
     assert_eq!(
         drives.about_node(&target, &not_cancelled),
-        Err(AboutDriveError::Unavailable),
-        "closed WAL store without cached binding must fail closed"
+        Err(AboutDriveError::Stale),
+        "closed WAL store without cached binding must fail closed, and the node is there"
     );
     assert!(!shm_path.exists(), "must not create -shm sidecar");
     assert_eq!(std::fs::read(&layout.local_db).unwrap(), db_bytes_before);
@@ -10436,6 +11693,15 @@ async fn about_node_refuses_when_keyed_dir_is_shut_or_closing() {
         Err(AboutDriveError::Unavailable),
         "shut directory must refuse about_node"
     );
+    // The page asks again when it is told of a change: the asking is none.
+    let told = drives.binding_revision();
+    for _ in 0..3 {
+        assert_eq!(
+            drives.about_node(&target, &not_cancelled),
+            Err(AboutDriveError::Unavailable)
+        );
+    }
+    assert_eq!(drives.binding_revision(), told, "asking again tells nobody");
     assert!(
         !drives.has_cached_about_map(),
         "shut transition must clear cached about_map"
@@ -11070,6 +12336,7 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
                 pulls: Vec::new(),
                 note_tokens: Vec::new(),
                 explicit_subjects: vec![subject_link],
+                subjects_partial: false,
                 partial: false,
             },
         )]),
@@ -11150,8 +12417,8 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     );
 
     // 2b. Completion with UNCHANGED `updatedAtMs` (`active: true -> false`,
-    //     `finished: Some(...)`) invalidates the live subject immediately
-    //     on freshness verification inside `companion.about_node`!
+    //     `finished: Some(...)`): the conversation went on, so it is still
+    //     about the node, and the answer says at once how it stands now!
     let finished_row = make_live_row(
         false,
         Some(FinishedRun {
@@ -11174,10 +12441,12 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
         .expect("after completion with unchanged updatedAtMs");
     assert_eq!(
         after_finish["rows"].as_array().unwrap().len(),
-        1,
-        "completion with unchanged updatedAtMs must evict live subject: {after_finish}"
+        2,
+        "completion with unchanged updatedAtMs must keep live subject: {after_finish}"
     );
-    assert_eq!(after_finish["rows"][0]["threadId"], "t-saved-1");
+    assert_eq!(after_finish["rows"][0]["threadId"], live_tid);
+    assert_eq!(after_finish["rows"][0]["live"]["state"], "idle");
+    assert_eq!(after_finish["rows"][1]["threadId"], "t-saved-1");
 
     // 2c. Re-seed live subject, then verify ARCHIVE FENCE evicts it!
     clock.advance(35_000);
@@ -11812,7 +13081,7 @@ async fn story_3_4_damaged_file_metadata_never_widens_to_graph_only() {
 /// active-target verifier (supporting files, directories, and graph-only
 /// concepts), refuses duplicate domains as `Ambiguous`, returns `Absent` for
 /// missing targets without borrowing another domain's server, and keeps
-/// nonexistent nodes from consuming the 8-subject cap or materializing later.
+/// nonexistent nodes from consuming the cap on subjects or materializing later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers() {
     use keeper_ports::companion::{
@@ -11839,7 +13108,9 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
     let n_dup = about_ulid(205);
     let n_missing_later = about_ulid(290);
     let n_missing_other = about_ulid(291);
-    let n_nine: Vec<String> = (300..309).map(about_ulid).collect();
+    // Two more than are kept of one conversation.
+    let kept = keeper_companion::neighbours::MAX_SUBJECTS_PER_THREAD;
+    let n_many: Vec<String> = (300..302 + kept as u64).map(about_ulid).collect();
 
     let dir_a = tempfile::tempdir().unwrap();
     let hq_a = holding_quiet_linked_at(server_a, dir_a.path(), "work", |path| {
@@ -11941,13 +13212,13 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
             None,
         );
         seed_kg_file_ref(&conn, "harbor", &e_file_b, &n_file_b, "Resource");
-        for (i, nid) in n_nine.iter().enumerate() {
+        for (i, nid) in n_many.iter().enumerate() {
             seed_kg_node(
                 &conn,
                 "harbor",
                 nid,
                 "Concept",
-                &format!("Nine {i}"),
+                &format!("Many {i}"),
                 "{}",
                 "active",
                 None,
@@ -12043,8 +13314,9 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
         ]
     );
 
-    // End-to-end through `Companion`: 2 missing + 9 verified subjects -> the 2
-    // missing take 0 slots, the 8 newest verified survive with exact `server_b`,
+    // End-to-end through `Companion`: 2 missing + more verified subjects than are
+    // kept -> the 2 missing take 0 slots, the newest verified survive with exact
+    // `server_b`, the oldest with them, which the first message names,
     // and inserting `n_missing_later` into SQLite later does NOT create evidence!
     let slot = slot();
     let (store, _lock) = fill(slot, dir_a.path());
@@ -12065,17 +13337,17 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
         updated_at_ms: 500,
         ..ThreadRecord::default()
     }];
-    let mut nine_plus_missing = vec![
+    let mut many_plus_missing = vec![
         link("harbor", &n_missing_later),
         link("harbor", &n_missing_other),
     ];
-    for nid in &n_nine {
-        nine_plus_missing.push(link("harbor", nid));
+    for nid in &n_many {
+        many_plus_missing.push(link("harbor", nid));
     }
     script.neighbour_facts.insert(
         "t-verified-subjects".to_owned(),
         NeighbourFacts {
-            explicit_subjects: nine_plus_missing,
+            explicit_subjects: many_plus_missing,
             ..NeighbourFacts::default()
         },
     );
@@ -12125,13 +13397,14 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
     .await
     .expect("neighbours ok");
 
-    // 1st..8th verified survive on `server_b`; 9th is cut by the 8-slot cap.
+    // The newest and the oldest survive on `server_b`; what has no place between
+    // them is cut.
     let first_vm = keeper_companion::about_node::about_node(
         &companion,
         keeper_companion_api::AboutNodeInput {
             server: server_b.to_owned(),
             domain: "harbor".to_owned(),
-            node_id: n_nine[0].clone(),
+            node_id: n_many[0].clone(),
         },
     )
     .await
@@ -12141,20 +13414,32 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
     assert!(first_vm.partial);
 
     clock.advance(500);
-    let ninth_vm = keeper_companion::about_node::about_node(
+    let cut_vm = keeper_companion::about_node::about_node(
         &companion,
         keeper_companion_api::AboutNodeInput {
             server: server_b.to_owned(),
             domain: "harbor".to_owned(),
-            node_id: n_nine[8].clone(),
+            node_id: n_many[kept].clone(),
         },
     )
     .await
-    .expect("ninth subject resolves as node but has no live row");
+    .expect("a subject that was cut resolves as node but has no live row");
     assert!(
-        ninth_vm.rows.is_empty(),
-        "9th verified subject must be cut by the 8-subject cap"
+        cut_vm.rows.is_empty(),
+        "a verified subject beyond the cap must be cut"
     );
+    clock.advance(500);
+    let oldest_vm = keeper_companion::about_node::about_node(
+        &companion,
+        keeper_companion_api::AboutNodeInput {
+            server: server_b.to_owned(),
+            domain: "harbor".to_owned(),
+            node_id: n_many[kept + 1].clone(),
+        },
+    )
+    .await
+    .expect("what the first message names");
+    assert_eq!(oldest_vm.rows.len(), 1);
 
     // Wrong server (`server_a`) must NEVER match `harbor`!
     clock.advance(500);
@@ -12163,7 +13448,7 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
         keeper_companion_api::AboutNodeInput {
             server: server_a.to_owned(),
             domain: "harbor".to_owned(),
-            node_id: n_nine[0].clone(),
+            node_id: n_many[0].clone(),
         },
     )
     .await
@@ -13569,12 +14854,14 @@ mod story_3_4_dual_recipient_harness {
                 }
             };
             if should_block {
-                if let Some((entered, gate)) = self
+                // Taken out first: held on by the wait below, the lock would
+                // keep whoever arms the switch meanwhile.
+                let armed = self
                     .active_gate
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                {
+                    .take();
+                if let Some((entered, gate)) = armed {
                     entered.notify_waiters();
                     let (m, cv) = &*gate;
                     let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
@@ -13640,12 +14927,12 @@ mod story_3_4_dual_recipient_harness {
             target: &AboutDriveTarget,
             cancelled: &AtomicBool,
         ) -> Result<AboutDriveReply, AboutDriveError> {
-            if let Some((entered, gate)) = self
+            let hold = self
                 .about_hold
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
+                .take();
+            if let Some((entered, gate)) = hold {
                 entered.notify_waiters();
                 let (m, cv) = &*gate;
                 let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
@@ -13661,8 +14948,8 @@ mod story_3_4_dual_recipient_harness {
     }
 
     pub(super) struct PausedDualRecipients {
-        pub(super) leader: tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
-        pub(super) waiter: tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
+        pub(super) leader: Recipient,
+        pub(super) waiter: Recipient,
         pub(super) switch_gate: Arc<(Mutex<bool>, Condvar)>,
         _release_about: ReleaseOnDrop,
         _release_rendezvous: ReleaseOnDrop,
@@ -13709,6 +14996,36 @@ mod story_3_4_dual_recipient_harness {
                 Err(Fault::Busy),
                 "joined waiter must refuse with Fault::Busy ({context})"
             );
+        }
+    }
+
+    type Recipient = tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>;
+
+    /// Wait for `state`, which comes while every one of `recipients` is still
+    /// under way. One that was answered before it will never come there, and
+    /// its answer says why: each has its own deadline, so nobody waits long.
+    async fn reached<const N: usize>(
+        what: &str,
+        state: impl std::future::Future<Output = ()>,
+        mut recipients: [(&str, &mut Recipient); N],
+    ) {
+        let answered = std::future::poll_fn(|cx| {
+            for (who, recipient) in &mut recipients {
+                if let std::task::Poll::Ready(answer) =
+                    std::future::Future::poll(std::pin::Pin::new(&mut **recipient), cx)
+                {
+                    return std::task::Poll::Ready(format!("the {who} was answered {answer:?}"));
+                }
+            }
+            std::task::Poll::Pending
+        });
+        tokio::select! {
+            biased;
+            () = state => {}
+            answered = answered => panic!("{what} was not reached: {answered}"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                panic!("{what} was not reached, and nobody was answered in 10 s")
+            }
         }
     }
 
@@ -13767,7 +15084,11 @@ mod story_3_4_dual_recipient_harness {
                     tokio::task::block_in_place(|| {
                         let (m, cv) = &*rendezvous_gate;
                         let mut both_ready = m.lock().unwrap_or_else(PoisonError::into_inner);
-                        if saw_leader.load(Ordering::SeqCst) && saw_waiter.load(Ordering::SeqCst) {
+                        // Both may come at once and see each other: one arms.
+                        if !*both_ready
+                            && saw_leader.load(Ordering::SeqCst)
+                            && saw_waiter.load(Ordering::SeqCst)
+                        {
                             sw.arm(1, (Arc::clone(&switch_entered), Arc::clone(&switch_gate)));
                             *both_ready = true;
                             cv.notify_all();
@@ -13791,9 +15112,7 @@ mod story_3_4_dual_recipient_harness {
             let inp = input.clone();
             async move { about_node(&c, inp).await }
         });
-        tokio::time::timeout(Duration::from_secs(2), about_wait)
-            .await
-            .expect("leader entered about_node scan");
+        reached("the leader's scan", about_wait, [("leader", &mut leader)]).await;
 
         let mut waiters_rx = companion
             .about_node()
@@ -13804,28 +15123,28 @@ mod story_3_4_dual_recipient_harness {
             let inp = input;
             async move { about_node(&c, inp).await }
         });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            waiters_rx
-                .wait_for(|&n| n >= 1)
-                .await
-                .expect("waiter coalesced onto leader");
-        })
-        .await
-        .expect("waiter coalesced");
+        reached(
+            "the waiter's joining of the leader",
+            async {
+                waiters_rx
+                    .wait_for(|&n| n >= 1)
+                    .await
+                    .expect("waiter coalesced onto leader");
+            },
+            [("leader", &mut leader), ("waiter", &mut waiter)],
+        )
+        .await;
 
         // Release scan: BOTH leader and joined waiter finish their async stamp
         // checks, meet at `before_final_switch_hook`, arm `switch_gate`, and
         // enter their final `Switch::on()` read simultaneously.
         PausedDualRecipients::release_gate(&about_gate);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                () = switch_wait => {}
-                ended = &mut leader => panic!("the leader ended before its final read: {ended:?}"),
-                ended = &mut waiter => panic!("the waiter ended before its final read: {ended:?}"),
-            }
-        })
-        .await
-        .expect("final Switch::on() probe entered switch_gate");
+        reached(
+            "the first final Switch::on() read",
+            switch_wait,
+            [("leader", &mut leader), ("waiter", &mut waiter)],
+        )
+        .await;
 
         // Clear the hook so subsequent fresh reads proceed normally.
         companion.about_node().set_before_final_switch_hook(None);
@@ -13835,14 +15154,17 @@ mod story_3_4_dual_recipient_harness {
         let mut probe_waiters_rx = companion
             .switch_probe_waiters_rx()
             .expect("final Switch::on() probe active");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            probe_waiters_rx
-                .wait_for(|&n| n >= 1)
-                .await
-                .expect("second recipient joined final Switch::on() probe");
-        })
-        .await
-        .expect("both leader and waiter parked in final Switch::on()");
+        reached(
+            "the second recipient's joining of that read",
+            async {
+                probe_waiters_rx
+                    .wait_for(|&n| n >= 1)
+                    .await
+                    .expect("second recipient joined final Switch::on() probe");
+            },
+            [("leader", &mut leader), ("waiter", &mut waiter)],
+        )
+        .await;
 
         assert!(
             saw_leader.load(Ordering::SeqCst),

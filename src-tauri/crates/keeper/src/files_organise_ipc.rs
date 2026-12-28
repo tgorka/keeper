@@ -11,8 +11,8 @@
 //! only absolute paths that cross in are the ones the person picked or
 //! dropped for an upload (AD-65).
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::organise::{
@@ -25,9 +25,12 @@ use tauri::ipc::Channel;
 use crate::hq_ipc::Relayed;
 
 /// The uploads asked to stop, by the run id the pane gave them.
-static CANCELLED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CANCELLED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
-fn cancelled() -> std::sync::MutexGuard<'static, HashSet<String>> {
+/// How many of them are kept, the newest.
+const STOPS_KEPT: usize = 32;
+
+fn cancelled() -> std::sync::MutexGuard<'static, VecDeque<String>> {
     CANCELLED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -119,13 +122,13 @@ pub async fn files_upload_run(
                 // A pane that went away stops listening; the upload goes on.
                 let _ = on_progress.send(Relayed::Here(step));
             },
-            &|| cancelled().contains(&run_id),
+            &|| cancelled().iter().any(|asked| *asked == run_id),
         )?;
         crate::picked_ipc::uploaded(files, &sources, &ran);
         Ok(ran)
     })
     .await;
-    cancelled().remove(&id);
+    cancelled().retain(|asked| *asked != id);
     ran.map(Relayed::Here)
 }
 
@@ -170,18 +173,28 @@ async fn upload_relayed(
 
 /// Stop the upload `run_id` before its next file; the file being sent
 /// finishes.
+///
+/// # Errors
+/// keeper's background service did not hear of it: the upload goes on.
 #[tauri::command]
-pub fn files_upload_cancel(run_id: String) {
+pub async fn files_upload_cancel(run_id: String) -> Result<(), IpcError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
-        tauri::async_runtime::spawn(async move {
-            let _ =
-                crate::relay::call("files_upload_cancel", serde_json::json!({"run_id": run_id}))
-                    .await;
-        });
-        return;
+        let args = serde_json::json!({ "run_id": run_id });
+        return crate::relay::call("files_upload_cancel", args)
+            .await
+            .map(|_| ());
     }
-    cancelled().insert(run_id);
+    keep_stop(&mut cancelled(), run_id);
+    Ok(())
+}
+
+/// One that came after its run's end finds nobody to take it away: the oldest goes.
+fn keep_stop(asked: &mut VecDeque<String>, run_id: String) {
+    if asked.len() >= STOPS_KEPT {
+        asked.pop_front();
+    }
+    asked.push_back(run_id);
 }
 
 /// Rename the entry at `path` of `drive` to `name` in its folder; its new
@@ -323,5 +336,20 @@ pub async fn files_reveal_here(
         let file = brought_here(domain, drive, path).await?;
         tauri_plugin_opener::reveal_item_in_dir(&file)
             .map_err(|error| refusal(format!("could not show the file: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_that_find_no_upload_do_not_pile_up() {
+        let mut asked = VecDeque::new();
+        for late in 0..1_000 {
+            keep_stop(&mut asked, late.to_string());
+        }
+        assert_eq!(asked.len(), STOPS_KEPT);
+        assert_eq!(asked.back().map(String::as_str), Some("999"));
     }
 }

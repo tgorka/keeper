@@ -41,6 +41,11 @@ pub const DEADLINE: Duration = Duration::from_secs(2);
 /// completely separate from `companion.neighbours`'s 5 s network cooldown.
 pub const COOLDOWN_MS: u64 = 250;
 
+/// How often an answer is read again because a conversation went on while it was
+/// checked. Between such a reading and its check nothing is waited for, so an
+/// agent that writes all the time comes between them now and then, not each time.
+const ROW_REREADS: usize = 8;
+
 /// Maximum rows returned in [`AboutNodeVm`].
 pub const MAX_ROWS: usize = 24;
 
@@ -649,9 +654,7 @@ async fn run_lead(
             &ctx.target,
             env,
             *conn_gen,
-            ctx.drives_gen_before,
             ctx.binding_rev_before,
-            ctx.drives_revision_before,
         );
         if !snap.matches.is_empty() {
             let stale: Vec<String> = companion.listing(|listing| {
@@ -665,9 +668,8 @@ async fn run_lead(
                             .index()
                             .lookup_local_state(listing, &m.thread_id)
                             .is_none_or(|(row, _, from_archive)| {
-                                from_archive != m.from_archive
-                                    || SubjectThreadFreshness::from_record(&row, from_archive)
-                                        != m.freshness
+                                let now = SubjectThreadFreshness::from_record(&row, from_archive);
+                                from_archive != m.from_archive || !m.freshness.went_on(&now)
                             })
                     })
                     .map(|m| m.thread_id.clone())
@@ -836,7 +838,8 @@ async fn run_wait(
     }
 }
 
-#[derive(Clone)]
+/// What the listing holds of one local conversation, as an answer shows it.
+#[derive(Clone, PartialEq)]
 struct LiveRowInfo {
     project_id: String,
     project: Option<ProjectRecord>,
@@ -871,6 +874,56 @@ impl LiveRowInfo {
             from_archive,
         }
     }
+
+    fn of(
+        companion: &Companion,
+        listing: &crate::Listing,
+        thread_id: &str,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let (row, project, from_archive) =
+            companion.index().lookup_local_state(listing, thread_id)?;
+        Some(Self::from_record(&row, project, from_archive, now_ms))
+    }
+}
+
+/// What became of the rows an answer was read of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Since {
+    Same,
+    /// A conversation went on: the answer is true, and no longer the latest.
+    WentOn,
+    /// One was moved, archived, taken away or put in the way.
+    Withdrawn,
+}
+
+impl Since {
+    fn of(read: Option<&LiveRowInfo>, now: Option<&LiveRowInfo>) -> Self {
+        match (read, now) {
+            _ if read == now => Self::Same,
+            (Some(read), Some(now))
+                if read.project == now.project
+                    && read.from_archive == now.from_archive
+                    && read.freshness.went_on(&now.freshness) =>
+            {
+                Self::WentOn
+            }
+            _ => Self::Withdrawn,
+        }
+    }
+}
+
+/// An answer as read of the listing and the evidence at one moment, and what of
+/// them it stands on.
+struct AboutRead {
+    vm: AboutNodeVm,
+    live: HashMap<String, LiveRowInfo>,
+    live_subjects: HashMap<String, (SubjectThreadFreshness, bool)>,
+    /// EVERY local-env saved candidate's observed listing state (`None` if
+    /// absent) so a newly listed conflicting (or matching) local row or evicted
+    /// project is rejected before publication.
+    local_saved: HashMap<String, Option<LiveRowInfo>>,
+    subject_mutation_gen: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1016,40 +1069,27 @@ async fn verify_recipient_drive_stamp(
     }
 }
 
-async fn finalize_about_node(
+/// Read the answer of `reply`, the listing and the local evidence as they are
+/// now, without waiting for anything.
+fn read_about_rows(
     companion: &Companion,
     ctx: &CallContext,
     reply: &AboutDriveReply,
-    #[cfg_attr(not(test), allow(unused_variables))] is_waiter: bool,
-    invalidated: &mut watch::Receiver<u64>,
-    drives_rev_rx: &mut watch::Receiver<u64>,
-) -> Result<AboutNodeVm, Fault> {
-    if tokio::time::Instant::now() >= ctx.deadline {
-        return Err(Fault::AboutTimeout);
-    }
-    recheck_call_valid(companion, ctx)?;
-
+) -> Result<AboutRead, Fault> {
     let mut partial = reply.partial;
     let now_ms = companion.now_ms();
 
     let mut live_subjects: HashMap<String, LiveRowInfo> = HashMap::new();
     let mut live_by_thread: HashMap<String, LiveRowInfo> = HashMap::new();
-    // Tracks EVERY local-env saved candidate's observed listing state
-    // (`Some((freshness, project, from_archive))` or `None` if absent) so a
-    // newly listed conflicting (or matching) local row or evicted project is
-    // rejected before publication.
-    let mut local_saved_checked: HashMap<
-        String,
-        Option<(SubjectThreadFreshness, Option<ProjectRecord>, bool)>,
-    > = HashMap::new();
+    let mut local_saved_checked: HashMap<String, Option<LiveRowInfo>> = HashMap::new();
     let shelf_rev: u64;
     let mut subject_mutation_gen: Option<u64> = None;
 
     match &ctx.mode {
         ReadMode::Connected { env, conn_gen, .. } => {
-            // 1. Capture shelf revision BEFORE evidence capture so the listing
-            //    snapshot is strictly bracketed by `shelf_rev`.
-            let shelf_rev_before = companion.notices().revision();
+            // 1. Capture shelf revision BEFORE evidence capture: rows that move
+            //    from here on are told apart by it before publication.
+            shelf_rev = companion.notices().revision();
 
             // 2. Copy local subject evidence and `subject_mutation_gen` under
             //    the neighbours leaf lock and release IMMEDIATELY before
@@ -1058,9 +1098,7 @@ async fn finalize_about_node(
                 &ctx.target,
                 env,
                 *conn_gen,
-                ctx.drives_gen_before,
                 ctx.binding_rev_before,
-                ctx.drives_revision_before,
             );
             if subject_snap.partial {
                 partial = true;
@@ -1079,14 +1117,11 @@ async fn finalize_about_node(
                         stale_threads.push(m.thread_id.clone());
                         continue;
                     }
-                    match companion.index().lookup_local_state(listing, &m.thread_id) {
-                        Some((row, project, from_archive))
-                            if from_archive == m.from_archive
-                                && SubjectThreadFreshness::from_record(&row, from_archive)
-                                    == m.freshness =>
+                    match LiveRowInfo::of(companion, listing, &m.thread_id, now_ms) {
+                        Some(info)
+                            if info.from_archive == m.from_archive
+                                && m.freshness.went_on(&info.freshness) =>
                         {
-                            let info =
-                                LiveRowInfo::from_record(&row, project, from_archive, now_ms);
                             live_by_thread.insert(m.thread_id.clone(), info.clone());
                             live_subjects.insert(m.thread_id.clone(), info);
                         }
@@ -1099,29 +1134,13 @@ async fn finalize_about_node(
                     if cand.environment_id == *env
                         && !local_saved_checked.contains_key(&cand.thread_id)
                     {
-                        if let Some(existing) = live_by_thread.get(&cand.thread_id) {
-                            local_saved_checked.insert(
-                                cand.thread_id.clone(),
-                                Some((
-                                    existing.freshness.clone(),
-                                    existing.project.clone(),
-                                    existing.from_archive,
-                                )),
-                            );
-                        } else if let Some((row, project, from_archive)) = companion
-                            .index()
-                            .lookup_local_state(listing, &cand.thread_id)
-                        {
-                            let info =
-                                LiveRowInfo::from_record(&row, project, from_archive, now_ms);
-                            local_saved_checked.insert(
-                                cand.thread_id.clone(),
-                                Some((info.freshness.clone(), info.project.clone(), from_archive)),
-                            );
-                            live_by_thread.insert(cand.thread_id.clone(), info);
-                        } else {
-                            local_saved_checked.insert(cand.thread_id.clone(), None);
+                        let info = live_by_thread.get(&cand.thread_id).cloned().or_else(|| {
+                            LiveRowInfo::of(companion, listing, &cand.thread_id, now_ms)
+                        });
+                        if let Some(info) = &info {
+                            live_by_thread.insert(cand.thread_id.clone(), info.clone());
                         }
+                        local_saved_checked.insert(cand.thread_id.clone(), info);
                     }
                 }
                 true
@@ -1134,11 +1153,6 @@ async fn finalize_about_node(
                     .unwrap_or(CompanionReason::NotConnected);
                 return Err(Fault::Unavailable(reason));
             }
-            let shelf_rev_after = companion.notices().revision();
-            if shelf_rev_after != shelf_rev_before {
-                return Err(Fault::Busy);
-            }
-            shelf_rev = shelf_rev_before;
 
             // 4. Evict any stale subjects discovered above AFTER releasing
             //    `listing`, confirming `subject_mutation_gen` has not moved
@@ -1224,8 +1238,7 @@ async fn finalize_about_node(
     };
 
     let mut rows: Vec<AboutRowVm> = Vec::with_capacity(groups.len());
-    let mut live_checked: HashMap<String, (SubjectThreadFreshness, Option<ProjectRecord>, bool)> =
-        HashMap::new();
+    let mut live_checked: HashMap<String, LiveRowInfo> = HashMap::new();
     let mut live_subject_checked: HashMap<String, (SubjectThreadFreshness, bool)> = HashMap::new();
 
     for ((env_id, thread_id), group) in groups {
@@ -1255,14 +1268,7 @@ async fn finalize_about_node(
             // independently proven live evidence only.
             if let Some(live_info) = group.live_subject {
                 let title = clean_title(companion, &live_info.title);
-                live_checked.insert(
-                    thread_id.clone(),
-                    (
-                        live_info.freshness.clone(),
-                        live_info.project.clone(),
-                        live_info.from_archive,
-                    ),
-                );
+                live_checked.insert(thread_id.clone(), live_info.clone());
                 live_subject_checked.insert(
                     thread_id.clone(),
                     (live_info.freshness.clone(), live_info.from_archive),
@@ -1331,14 +1337,7 @@ async fn finalize_about_node(
         }
 
         let live = live_info.map(|info| {
-            live_checked.insert(
-                thread_id.clone(),
-                (
-                    info.freshness.clone(),
-                    info.project.clone(),
-                    info.from_archive,
-                ),
-            );
+            live_checked.insert(thread_id.clone(), info.clone());
             AboutLiveVm {
                 state: info.state,
                 needs: info.needs,
@@ -1371,6 +1370,28 @@ async fn finalize_about_node(
         drives_revision: ctx.drives_revision_before,
     };
     enforce_encoded_ceiling(&mut vm);
+    Ok(AboutRead {
+        vm,
+        live: live_checked,
+        live_subjects: live_subject_checked,
+        local_saved: local_saved_checked,
+        subject_mutation_gen,
+    })
+}
+
+async fn finalize_about_node(
+    companion: &Companion,
+    ctx: &CallContext,
+    reply: &AboutDriveReply,
+    #[cfg_attr(not(test), allow(unused_variables))] is_waiter: bool,
+    invalidated: &mut watch::Receiver<u64>,
+    drives_rev_rx: &mut watch::Receiver<u64>,
+) -> Result<AboutNodeVm, Fault> {
+    if tokio::time::Instant::now() >= ctx.deadline {
+        return Err(Fault::AboutTimeout);
+    }
+    recheck_call_valid(companion, ctx)?;
+    let mut read = read_about_rows(companion, ctx, reply)?;
 
     // Complete ALL awaited work BEFORE the final synchronous validation so
     // ZERO `.await` points stand between the final evidence/authority checks
@@ -1391,7 +1412,11 @@ async fn finalize_about_node(
     //    for a moment: who only reads it changes nothing, and none of the checks
     //    below counts after a wait. The stamp above, which reads the disk, is
     //    not taken again: a drive changed there meanwhile is told by the watcher.
+    //    And again when a conversation only went on: the answer is then read
+    //    anew after the waits, so it says how each conversation stands now.
     let mut held_waits = SourceLook::HELD_WAITS.iter();
+    let mut rereads = 0..ROW_REREADS;
+    let mut went_on = false;
     loop {
         if companion.switch_generation() != ctx.switch_gen {
             let _ = companion
@@ -1426,14 +1451,16 @@ async fn finalize_about_node(
                 continue;
             }
         }
-        if companion.notices().revision() != shelf_rev {
-            return Err(Fault::Busy);
+        if went_on {
+            rereads.next().ok_or(Fault::Busy)?;
+            read = read_about_rows(companion, ctx, reply)?;
         }
 
+        let mut since = Since::Same;
         let mut live_subject_checks: Vec<(String, SubjectThreadFreshness, bool)> = Vec::new();
         if let ReadMode::Connected { env, .. } = &ctx.mode {
-            for row in &vm.rows {
-                if let Some((freshness, from_archive)) = live_subject_checked.get(&row.thread_id) {
+            for row in &read.vm.rows {
+                if let Some((freshness, from_archive)) = read.live_subjects.get(&row.thread_id) {
                     live_subject_checks.push((
                         row.thread_id.clone(),
                         freshness.clone(),
@@ -1441,52 +1468,35 @@ async fn finalize_about_node(
                     ));
                 }
             }
-            let rows_still_valid = companion.listing(|listing| {
+            let now_ms = companion.now_ms();
+            let rows_since = companion.listing(|listing| {
                 if !listing.live() || listing.as_of_ms().is_none() || listing.environment() != env {
-                    return Err(());
+                    return None;
                 }
-                for row in &vm.rows {
-                    if row.live.is_some() {
-                        let Some((expected_freshness, expected_project, expected_from_archive)) =
-                            live_checked.get(&row.thread_id)
-                        else {
-                            return Ok(false);
-                        };
-                        let still_same = companion
-                            .index()
-                            .lookup_local_state(listing, &row.thread_id)
-                            .is_some_and(|(rec, project, from_archive)| {
-                                from_archive == *expected_from_archive
-                                    && project == *expected_project
-                                    && SubjectThreadFreshness::from_record(&rec, from_archive)
-                                        == *expected_freshness
-                            });
-                        if !still_same {
-                            return Ok(false);
+                let now = |tid: &str| LiveRowInfo::of(companion, listing, tid, now_ms);
+                let shown = read
+                    .vm
+                    .rows
+                    .iter()
+                    .filter(|row| row.live.is_some())
+                    .map(|row| {
+                        let tid = row.thread_id.as_str();
+                        match read.live.get(tid) {
+                            Some(info) => Since::of(Some(info), now(tid).as_ref()),
+                            None => Since::Withdrawn,
                         }
-                    }
-                }
+                    });
                 // Validate saved-pair conflict decisions for EVERY local-env saved
                 // candidate (including previously saved-only rows with no local
                 // listing row at capture time).
-                for (tid, expected_local) in &local_saved_checked {
-                    let current = companion.index().lookup_local_state(listing, tid).map(
-                        |(rec, project, from_archive)| {
-                            (
-                                SubjectThreadFreshness::from_record(&rec, from_archive),
-                                project,
-                                from_archive,
-                            )
-                        },
-                    );
-                    if current != *expected_local {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                let saved = read
+                    .local_saved
+                    .iter()
+                    .map(|(tid, info)| Since::of(info.as_ref(), now(tid).as_ref()));
+                shown.chain(saved).max().or(Some(Since::Same))
             });
-            match rows_still_valid {
-                Err(()) => {
+            match rows_since {
+                None => {
                     let reason = companion
                         .neighbours()
                         .fenced_reason()
@@ -1494,11 +1504,8 @@ async fn finalize_about_node(
                         .unwrap_or(CompanionReason::NotConnected);
                     return Err(Fault::Unavailable(reason));
                 }
-                Ok(false) => return Err(Fault::Busy),
-                Ok(true) => {}
-            }
-            if companion.notices().revision() != shelf_rev {
-                return Err(Fault::Busy);
+                Some(Since::Withdrawn) => return Err(Fault::Busy),
+                Some(rows) => since = rows,
             }
         }
 
@@ -1507,7 +1514,7 @@ async fn finalize_about_node(
         //    `conn_gen`, `refusal_seq`, `drives_gen`, `binding_rev`,
         //    `drives_revision`, `switch_gen`, `subject_mutation_gen`, and live
         //    subject membership.
-        let connected_check = match (&ctx.mode, subject_mutation_gen) {
+        let connected_check = match (&ctx.mode, read.subject_mutation_gen) {
             (
                 ReadMode::Connected {
                     env, refusal_seq, ..
@@ -1554,8 +1561,11 @@ async fn finalize_about_node(
         {
             return Err(Fault::Unavailable(CompanionReason::NotConnected));
         }
-        if companion.notices().revision() != shelf_rev {
-            return Err(Fault::Busy);
+        // No evidence was taken back, and still the list moved: a conversation
+        // went on, or one that is not in this answer did.
+        went_on = since != Since::Same || companion.notices().revision() != read.vm.revision;
+        if went_on {
+            continue;
         }
         match reply.source_freshness.as_ref().map(|source| source.look()) {
             None | Some(SourceLook::Fresh) => {}
@@ -1570,7 +1580,7 @@ async fn finalize_about_node(
             return Err(Fault::AboutTimeout);
         }
 
-        return Ok(vm);
+        return Ok(read.vm);
     }
 }
 
@@ -2549,27 +2559,32 @@ mod tests {
             Err(Fault::Unavailable(CompanionReason::NotConnected))
         );
 
-        // 2. Drive rebind mid-call cancels and returns Fault::Busy.
-        let bench2 = connected_bench(Script::connected(), Vec::new()).await;
-        bench2.drives.set_about_node(
-            target(),
-            Ok(AboutDriveReply {
-                candidates: Vec::new(),
-                target_saved: None,
-                stamp: "stamp-1".to_owned(),
-                partial: false,
-                source_freshness: None,
-            }),
-        );
-        let (entered2, release2) = bench2.drives.hold_about_node();
-        let mut entered_wait2 = Box::pin(entered2.notified());
-        entered_wait2.as_mut().enable();
-        let c2 = Arc::clone(&bench2.companion);
-        let call2 = tokio::spawn(async move { about_node(&c2, valid_input()).await });
-        soon(entered_wait2).await;
-        bench2.companion.neighbours_rebound();
-        release2();
-        assert_eq!(soon(call2).await.expect("join2"), Err(Fault::Busy));
+        // 2. Drives bound anew or rows changed mid-call cancels and returns Fault::Busy.
+        for changed in [
+            Companion::neighbours_rebound,
+            Companion::neighbours_rows_changed,
+        ] {
+            let bench2 = connected_bench(Script::connected(), Vec::new()).await;
+            bench2.drives.set_about_node(
+                target(),
+                Ok(AboutDriveReply {
+                    candidates: Vec::new(),
+                    target_saved: None,
+                    stamp: "stamp-1".to_owned(),
+                    partial: false,
+                    source_freshness: None,
+                }),
+            );
+            let (entered2, release2) = bench2.drives.hold_about_node();
+            let mut entered_wait2 = Box::pin(entered2.notified());
+            entered_wait2.as_mut().enable();
+            let c2 = Arc::clone(&bench2.companion);
+            let call2 = tokio::spawn(async move { about_node(&c2, valid_input()).await });
+            soon(entered_wait2).await;
+            changed(&bench2.companion);
+            release2();
+            assert_eq!(soon(call2).await.expect("join2"), Err(Fault::Busy));
+        }
 
         // 3. `drives_moved()` mid-call cancels and returns Fault::Busy.
         let bench3 = connected_bench(Script::connected(), Vec::new()).await;
@@ -2592,6 +2607,126 @@ mod tests {
         let _ = bench3.companion.notices().drives_moved();
         release3();
         assert_eq!(soon(call3).await.expect("join3"), Err(Fault::Busy));
+    }
+
+    /// An agent at work moves its conversation's row all the time: while the
+    /// drives are read, before the settings are, and between a reading of the
+    /// rows and its check. The answer is given all the same, and says how the
+    /// conversation stands at its last step, never at two of them. Only a row
+    /// that moves within each and every reading has the question asked again.
+    #[tokio::test]
+    async fn an_agent_at_work_does_not_hold_up_the_answer() {
+        for (within, answered) in [
+            (0, true),
+            (1, true),
+            (ROW_REREADS, true),
+            (usize::MAX, false),
+        ] {
+            let mut script = Script::connected();
+            script.projects = vec![project("p1")];
+            script.threads = vec![thread("t-live", "p1", 500)];
+            script.neighbour_facts.insert(
+                "t-live".to_owned(),
+                NeighbourFacts {
+                    explicit_subjects: vec![AboutSubjectLink {
+                        domain: DOMAIN.to_owned(),
+                        node_id: NODE_ID.to_owned(),
+                        uri: keeper_link_api::node_link(DOMAIN, NODE_ID),
+                    }],
+                    ..NeighbourFacts::default()
+                },
+            );
+            let bench = connected_bench(script, Vec::new()).await;
+            bench.drives.set_neighbours_stamp("stamp-1");
+            bench.drives.verify_subject(SERVER, DOMAIN, NODE_ID);
+            bench.drives.set_about_node(
+                target(),
+                Ok(AboutDriveReply {
+                    candidates: Vec::new(),
+                    target_saved: None,
+                    stamp: "stamp-1".to_owned(),
+                    partial: false,
+                    source_freshness: None,
+                }),
+            );
+            let _ = neighbours::neighbours(
+                &bench.companion,
+                NeighboursInput {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    thread_id: "t-live".to_owned(),
+                },
+            )
+            .await
+            .expect("found");
+
+            // Working and asking by turns, its title saying which step it is.
+            let steps = Arc::new(AtomicUsize::new(0));
+            let step = {
+                let companion = Arc::downgrade(&bench.companion);
+                let steps = Arc::clone(&steps);
+                move || {
+                    let companion = companion.upgrade().expect("it is there");
+                    let n = steps.fetch_add(1, Ordering::SeqCst) + 1;
+                    let row = ThreadRecord {
+                        title: format!("Step {n}"),
+                        active: true,
+                        pending: n
+                            .is_multiple_of(2)
+                            .then_some(keeper_ports::companion::Pending::Question),
+                        ..thread("t-live", "p1", 500 + n as u64)
+                    };
+                    let now_ms = companion.now_ms();
+                    companion.listing(|listing| {
+                        let change = keeper_ports::companion::Change::Row(Box::new(row.clone()));
+                        let _ = listing.apply(100 + n as u64, change, now_ms);
+                    });
+                    companion
+                        .neighbours()
+                        .invalidate_thread_changed(&row, now_ms);
+                    companion.notices().moved();
+                }
+            };
+            let looks = AtomicUsize::new(0);
+            let at_reading = step.clone();
+            bench
+                .companion
+                .about_node()
+                .set_after_capture_hook(Some(Arc::new(move || {
+                    if looks.fetch_add(1, Ordering::SeqCst) < within {
+                        at_reading();
+                    }
+                })));
+            let at_settings = step.clone();
+            bench
+                .companion
+                .about_node()
+                .set_before_final_switch_hook(Some(Arc::new(move |_| at_settings())));
+
+            let (entered, release) = bench.drives.hold_about_node();
+            let mut entered = Box::pin(entered.notified());
+            entered.as_mut().enable();
+            let companion = Arc::clone(&bench.companion);
+            let asked = tokio::spawn(async move { about_node(&companion, valid_input()).await });
+            soon(entered).await;
+            step();
+            release();
+            let answer = soon(asked).await.expect("join");
+            if !answered {
+                assert_eq!(answer, Err(Fault::Busy), "it is asked again");
+                continue;
+            }
+            let rows = answer.expect("it is answered").rows;
+            assert_eq!(rows.len(), 1);
+            let last = steps.load(Ordering::SeqCst);
+            assert_eq!(last, within + 2, "it moved at each look");
+            let live = rows[0].live.as_ref().expect("it is live");
+            assert_eq!(rows[0].title, format!("Step {last}"));
+            assert_eq!(live.updated_at_ms, 500 + last as u64);
+            let asks = last.is_multiple_of(2);
+            assert_eq!(live.state == ThreadState::NeedsYou, asks);
+            assert_eq!(live.state == ThreadState::Working, !asks);
+            assert_eq!(live.needs.is_some(), asks);
+        }
     }
 
     #[tokio::test]
@@ -4328,9 +4463,7 @@ mod tests {
                     FinalMutation::ReplaceSameFreshnessEmpty => {
                         companion.neighbours().replace_thread_subjects_for_test(
                             companion.connection_generation(),
-                            companion.neighbours().drives_gen(),
                             companion.drives().binding_revision(),
-                            companion.notices().drives_revision(),
                             ENVIRONMENT,
                             "t-live",
                             SubjectThreadFreshness {

@@ -76,7 +76,7 @@
 //! [`RESUME_FAILURES_TOLERATED`] refusals in a row the port stops wanting,
 //! records `refused` with a sentence saying listening starts again when
 //! keeper is opened, and tells the turn `Failed` — which releases
-//! `Turn::armed`, so `voice_ipc::voice_rearm()` on `RunEvent::Resumed`
+//! `Turn::armed`, so `voice_ipc::voice_rearm()` on `lifecycle::came_back`
 //! (the phone's did-become-active) arms the phrase again from the persisted
 //! intent the moment keeper is in front, by AD-190's rule. Will-resign
 //! needs no hook: the capture is meant to outlive the foreground, which is
@@ -1240,7 +1240,13 @@ impl Worker {
                 // nothing, on the same path an interruption takes.
                 crate::voice_log::record(VoiceEventKind::MediaReset, None);
                 self.synthesizer = None;
+                // Also when it had just ended and its silence was still to be told.
+                let spoke = self.speaking_since.is_some() || self.silence_due.is_some();
                 self.speech_over();
+                if spoke {
+                    // As at an interruption: the answer is gone, and nothing else would end its turn.
+                    (self.sink)(TurnEvent::Silence);
+                }
                 if self.wanted.is_some() {
                     self.failed_resumes = 0;
                     self.resume();

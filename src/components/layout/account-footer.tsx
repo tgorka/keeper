@@ -239,8 +239,9 @@ function SignOutDialog({
       // On success this row unmounts (account removed); no need to close.
     } catch (raw) {
       logFailure("account.signOut")(raw);
-      // A cleanup failure keeps the account signed in; close for a retry.
-      close();
+      // A cleanup failure keeps the account signed in, which is said here.
+      setSigningOut(false);
+      setError("Could not sign out. Please try again.");
     }
   }
 
@@ -294,12 +295,12 @@ function SignOutDialog({
               onChange={(event) => setTypedIdentity(event.target.value)}
               className={FOCUS_RING}
             />
-            {error && (
-              <p role="alert" className="text-destructive text-sm">
-                {error}
-              </p>
-            )}
           </div>
+        )}
+        {error && (
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
         )}
 
         <AlertDialogFooter className="sm:flex-col sm:items-stretch sm:gap-2">
@@ -350,7 +351,10 @@ function SignOutDialog({
                   type="button"
                   variant="secondary"
                   disabled={signingOut}
-                  onClick={() => setArmed(true)}
+                  onClick={() => {
+                    setArmed(true);
+                    setError(null);
+                  }}
                 >
                   …and delete this Account's archive
                 </Button>

@@ -386,6 +386,16 @@ function Setting({ setting, driveOf }: { setting: PlaceSetting } & Pick<FromPlac
 const asksFor = ({ choices, fields, settings }: PlaceFace) =>
   (choices?.length ?? 0) + (fields?.length ?? 0) + (settings?.length ?? 0) > 0;
 
+/** What a place says to who does not see its lead change. */
+function Heard({ face }: { face: PlaceFace }) {
+  if (face.heard === undefined) return null;
+  return (
+    <p role="status" className="sr-only">
+      {face.heard}
+    </p>
+  );
+}
+
 /** What a stone asks in place: its choices, then what may be written, or its settings. */
 function Asked({
   face,
@@ -1408,6 +1418,7 @@ function Stone({
               {announcement}
             </p>
           )}
+          <Heard face={face} />
         </div>
       </div>
     </li>
@@ -1470,6 +1481,7 @@ export function PlaceStrip({
         </div>
         <div className="place-stone-pin">{pin}</div>
       </div>
+      <Heard face={face} />
       {/* Elsewhere the note is the whole stone's; of settings it says what could not be read. */}
       {face.settings !== undefined && face.note && (
         <p className="place-setting-note" role="status">

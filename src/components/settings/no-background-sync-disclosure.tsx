@@ -42,8 +42,8 @@ export const NO_BACKGROUND_SYNC_SENTENCE =
     "run, set in Settings › Notifications, your agents' approval requests and your own agent's " +
     "answers arrive as notifications, read on this phone. Nothing else shows, and only ids pass " +
     "through your gateway and Apple, never words. And a " +
-    "voice session you left listening keeps listening with keeper behind other apps or the " +
-    "screen locked, and posts what it heard and answered as a local banner from this phone.";
+    "voice session you left listening keeps listening for 15 minutes with keeper behind other " +
+    "apps or the screen locked, and posts what it heard and answered as a local banner from this phone.";
 
 /**
  * The badge-honesty note shown next to the canonical sentence in Settings →
