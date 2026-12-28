@@ -2,13 +2,23 @@
  * What was typed for a Matrix account and never sent is that account's, on this computer too: another one that signs in after it is
  * never shown it, and it goes with the account's archive.
  */
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalPane } from "@/components/approval/approval-pane";
+import { DraftsStoneBody } from "@/components/approval/drafts-stone-body";
 import { Composer } from "@/components/chat/composer";
 import { InlineEdit } from "@/components/chat/room-people/inline-edit";
 import { NewGroup } from "@/components/chat/room-people/new-group";
+import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
 import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useSignOut } from "@/hooks/use-sign-out";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
@@ -28,7 +38,9 @@ import {
 import { resetKeptBetweenForTest } from "@/lib/kept-between";
 import { resetKeptTextsForTest, untold } from "@/lib/kept-texts";
 import { accountsStore } from "@/lib/stores/accounts";
+import { ownRow } from "@/lib/stores/drafts-stone";
 import { accountEnded, followRoom } from "@/lib/stores/one-room";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { proposedDraftsStore, restForTest } from "@/lib/stores/proposed-drafts";
 import { draftFixture, draftsFake } from "../../dev/messenger/drafts";
 import {
@@ -54,6 +66,8 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   windowReportEdits: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
   listPendingDrafts: vi.fn(async () => []),
+  loadDraft: vi.fn(async () => null),
+  saveDraft: vi.fn(async () => {}),
   sessionRestore: vi.fn(async () => []),
   signOut: vi.fn(async () => {}),
   deleteAccountArchive: vi.fn(async () => {}),
@@ -247,6 +261,35 @@ it("does not stand in a program's draft for whoever signs in next", async () => 
   expect(screen.queryByText(WORDS)).toBeNull();
   expect(list()).toBeNull();
   expect(kept()).toHaveLength(1);
+});
+
+it("goes with the archive also where it was kept beside another draft of its room", async () => {
+  const draft = {
+    ...{ accountId: "a", accountUserId: "@ana:h", hueIndex: 0, roomId: "!r" },
+    ...{ displayName: "Family", network: null, body: "As it was", updatedTs: 0 },
+  };
+  vi.mocked(ipc.listPendingDrafts).mockResolvedValue([draft]);
+  // Another window wrote there meanwhile: neither text takes the other's place.
+  vi.mocked(ipc.loadDraft).mockResolvedValue("Of another window");
+  primaryViewStore.setState({ view: RIVER_VIEW });
+  const { rerender } = render(
+    <Page>
+      <DraftsStoneBody bodyKey={ownRow("a", "!r")} {...({} as PlaceBodyProps)} />
+    </Page>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  type(await screen.findByRole("textbox", { name: "Edit draft for Family" }), WORDS);
+  await pauses();
+  rerender(<Page />);
+  await pauses();
+  expect(kept()).toEqual([["Message for Family", WORDS]]);
+  expect([...keeper.disk.values()].map(({ text }) => text.nodeId)).toEqual(["matrix:@ana:h"]);
+  expect(list()).toBeVisible();
+  await signOut(true);
+  expect(kept()).toEqual([]);
+  expect(list()).toBeNull();
+  vi.mocked(ipc.loadDraft).mockResolvedValue(null);
+  vi.mocked(ipc.listPendingDrafts).mockResolvedValue([]);
 });
 
 it("is over though keeper was ended between the sign-out and its end", async () => {
