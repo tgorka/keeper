@@ -25,7 +25,7 @@ import { FOLLOW_FILE, OPEN_FILE } from "@/components/graph-journey/pressed";
 import RiverView from "@/components/graph-journey/river-view";
 import type { NoteInFrameProps } from "@/components/graph-journey/shell-port";
 import { resetCoreClientForTest } from "@/lib/core";
-import { entryOfOpenNote, newNote, onNoteFile } from "@/lib/open-note";
+import { entryOfOpenNote, newNote, noteAt, onNoteFile } from "@/lib/open-note";
 import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
@@ -107,7 +107,7 @@ async function onTheMap() {
   });
   const shell = {
     ...shellWith(placesPort(placesFixture(0), docFixture(0))),
-    notes: { editor, entryOf: entryOfOpenNote, onFile: onNoteFile },
+    notes: { editor, entryOf: entryOfOpenNote, onFile: onNoteFile, noteAt },
   };
   rig();
   render(<RiverView shell={shell} />);

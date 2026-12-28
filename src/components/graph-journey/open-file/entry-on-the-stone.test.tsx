@@ -433,7 +433,7 @@ it("tells by what other names a file's conversation may have been kept before it
   });
   await text(leafEntryId("f-notes-1"));
   expect(await before?.()).toEqual([`entry tgdrive ${leafEntryId("f-notes-1")}`, "note v1 n1"]);
-  expect(noteAt).toHaveBeenCalledExactlyOnceWith("tgdrive", expect.stringMatching(/\.md$/));
+  expect(noteAt).toHaveBeenCalledExactlyOnceWith("tgdrive", "10-notes/Coastal atlas.pdf");
 });
 
 it("steps between files of both kinds by Back and Forward", async () => {

@@ -474,7 +474,13 @@ describe("a page beside what else there is", () => {
 
   it.each<[string, () => unknown]>([
     ["a stroke", () => draw(1)],
-    ["a picture that is pasted", () => pasted()],
+    [
+      "a picture that is pasted",
+      () => {
+        nowhere("file");
+        pasted();
+      },
+    ],
     [
       "a picture that is dropped",
       () => {
