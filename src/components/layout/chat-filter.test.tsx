@@ -5,12 +5,14 @@ import type { AccountVm, InboxRoomVm } from "@/lib/ipc/client";
 
 const spaceFilter = vi.fn(async (_accountId: string | null, _spaceId: string | null) => {});
 const networkFilter = vi.fn(async (_name: string | null) => {});
+const mute = vi.fn(async (_name: string, _muted: boolean) => {});
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<object>()),
   setSpaceFilter: (accountId: string | null, spaceId: string | null) =>
     spaceFilter(accountId, spaceId),
   setNetworkFilter: (name: string | null) => networkFilter(name),
   networkMuteGet: async () => false,
+  networkMuteSet: (name: string, muted: boolean) => mute(name, muted),
   getFavoritesCollapsed: async () => false,
   listDrafts: async () => [],
   subscribeDraftMirror: async () => 1,
@@ -139,7 +141,12 @@ describe("the filter of Chats", () => {
     draw(true);
     const menu = within(screen.getByRole("navigation", { name: "Views" }));
     fireEvent.click(menu.getByRole("button", { name: "Telegram" }));
-    act(() => accountsStore.getState().toggleFilter(bob.accountId));
+    // By the menu's own row and the act it draws.
+    fireEvent.pointerDown(menu.getByRole("button", { name: `Account menu for ${bob.userId}` }));
+    fireEvent.click(
+      await screen.findByRole("menuitemcheckbox", { name: `Filter inbox to ${bob.userId}` }),
+    );
+    expect(chats()).toEqual(["Tides"]);
     expect(chips()).toEqual([`Clear ${bob.userId} filter`, "Clear Telegram filter"]);
     const groups = await open();
     const on = (name: string) => groups.getByRole("button", { name, pressed: true });
@@ -159,6 +166,27 @@ describe("the filter of Chats", () => {
     // Both groups are on the page, and each fold names its own rows.
     const ids = [...document.querySelectorAll("[id]")].map(({ id }) => id);
     expect(ids).toEqual([...new Set(ids)]);
+  });
+
+  it("mutes a network in one place for the menu too, at once, and takes both back where that was not kept", async () => {
+    draw(true);
+    const rows = () =>
+      screen.getAllByRole("button", { name: /^Signal/, hidden: true }).map((one) => one.ariaLabel);
+    await open();
+    expect(rows()).toEqual(["Signal", "Signal"]);
+    let refuse = () => {};
+    mute.mockImplementationOnce(
+      () =>
+        new Promise((_, no) => {
+          refuse = () => no(new Error("not kept"));
+        }),
+    );
+    fireEvent.contextMenu(screen.getAllByRole("button", { name: /^Signal/, hidden: true })[1]);
+    fireEvent.click(await screen.findByText("Mute Network"));
+    expect(mute).toHaveBeenLastCalledWith("Signal", true);
+    expect(rows()).toEqual(["Signal, muted", "Signal, muted"]);
+    await act(async () => refuse());
+    expect(rows()).toEqual(["Signal", "Signal"]);
   });
 
   it("clears everything by Escape in the list, and names an account nobody wrote to", async () => {

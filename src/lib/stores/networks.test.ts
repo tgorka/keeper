@@ -1,6 +1,17 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NetworkVm } from "@/lib/ipc/client";
-import { networksStore } from "@/lib/stores/networks";
+
+const ipc = vi.hoisted(() => ({
+  get: async (_name: string): Promise<boolean> => false,
+  set: async (_name: string, _muted: boolean): Promise<void> => {},
+}));
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<object>()),
+  networkMuteGet: (name: string) => ipc.get(name),
+  networkMuteSet: (name: string, muted: boolean) => ipc.set(name, muted),
+}));
+
+import { networksStore, readNetworkMute, toggleNetworkMute } from "@/lib/stores/networks";
 
 function network(name: string): NetworkVm {
   return { name };
@@ -41,5 +52,55 @@ describe("networksStore", () => {
     networksStore.getState().clear();
     expect(networksStore.getState().networks).toEqual([]);
     expect(networksStore.getState().activeNetwork).toBeNull();
+  });
+});
+
+describe("which Networks are muted", () => {
+  const muted = () => networksStore.getState().muted.Signal;
+  /** An answer that comes when it is told to. */
+  const later = <T>() => {
+    let done: { yes(value: T): void; no(): void } = { yes: () => {}, no: () => {} };
+    const answer = new Promise<T>((yes, no) => {
+      done = { yes, no: () => no(new Error("not kept")) };
+    });
+    return { answer, yes: (value: T) => done.yes(value), no: () => done.no() };
+  };
+
+  it("does not hear a read that was asked before a press", async () => {
+    const read = later<boolean>();
+    ipc.get = () => read.answer;
+    const reading = readNetworkMute("Signal");
+    ipc.set = async () => {};
+    await toggleNetworkMute("Signal");
+    read.yes(false);
+    await reading;
+    expect(muted()).toBe(true);
+  });
+
+  it("takes back what was not kept, but nothing that was pressed after it", async () => {
+    const [slow, second] = [later<void>(), later<void>()];
+    ipc.set = () => slow.answer;
+    const first = toggleNetworkMute("Signal");
+    ipc.set = () => second.answer;
+    const next = toggleNetworkMute("Signal");
+    expect(muted()).toBe(false);
+    slow.no();
+    await first;
+    expect(muted()).toBe(false);
+    second.yes();
+    await next;
+    ipc.set = async () => {
+      throw new Error("not kept");
+    };
+    await toggleNetworkMute("Signal");
+    expect(muted()).toBe(false);
+  });
+
+  it("knows nothing of one that could not be read", async () => {
+    ipc.get = async () => {
+      throw new Error("no answer");
+    };
+    await readNetworkMute("Signal");
+    expect(muted()).toBeUndefined();
   });
 });
