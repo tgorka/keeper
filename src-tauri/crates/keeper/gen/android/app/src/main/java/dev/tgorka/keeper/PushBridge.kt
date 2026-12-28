@@ -1,6 +1,7 @@
 package dev.tgorka.keeper
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -76,6 +77,9 @@ object PushBridge {
  * `user_info` that comes back with an action or a tap. Which actions a device gets
  * is Rust's answer alone (`unifiedpush::phone_notification` offers none below
  * Android 12, the first that can require the unlock); this adds what it was given.
+ * What a locked device shows of it are keeper's generic words, without its actions,
+ * where the system's own setting hides what is private: that setting decides, and
+ * shows a private notification whole where it is off.
  * Every intent carries a data URI naming its notification and action, so no two
  * notifications ever share a PendingIntent and its extras.
  */
@@ -152,6 +156,8 @@ object PushNotifier {
       .setGroup(notification.getString("group"))
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(publicVersion(context, channel))
       .setAutoCancel(true)
       .setContentIntent(openIntent(context, tag, userInfo))
     if (!notification.isNull("subtitle")) {
@@ -171,6 +177,16 @@ object PushNotifier {
       }
     }
     NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, builder.build())
+  }
+
+  /** Says that something arrived and nothing of what; `null` before Rust left its words. */
+  private fun publicVersion(context: Context, channel: String): Notification? {
+    val generic = JSONObject(prefs(context).getString(GENERIC, null) ?: return null)
+    return NotificationCompat.Builder(context, channel)
+      .setSmallIcon(R.drawable.ic_stat_keeper)
+      .setContentTitle(generic.getString("title"))
+      .setContentText(generic.getString("body"))
+      .build()
   }
 
   /**

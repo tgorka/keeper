@@ -572,7 +572,7 @@ whose widget goes with it, and what is left once it is gone. That last
 sentence follows the recording's durability in the index: only a recording
 that reached the drive's remote (`pushed`, `verified`) is "deleted from
 *drive* on every device. The drive's history still has it."; one committed
-here but not pushed "has not left this Mac yet — removing it deletes the only
+here but not pushed "has not left this device yet — removing it deletes the only
 copy"; one not even committed "has not reached *drive*'s history yet —
 removing it deletes the only copy". A plain folder on this Mac is "the only
 place it is". keeper deletes; it does not move the folder to a trash.

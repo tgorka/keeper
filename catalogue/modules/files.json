@@ -2125,6 +2125,26 @@
             ],
             "type": "object"
           },
+          "UnsentAnswer": {
+            "additionalProperties": false,
+            "description": "The bytes of a file that wait on this device to be sent.",
+            "properties": {
+              "content_id": {
+                "description": "What a put made from them gives as `expected_content`.",
+                "type": "string"
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "content_id",
+              "size"
+            ],
+            "type": "object"
+          },
           "VersionChange": {
             "description": "What gave the file this content.",
             "enum": [
@@ -2174,6 +2194,13 @@
             "type": "array"
           },
           "grants": true,
+          "not_shown": {
+            "description": "Something newer was saved on this device and cannot be shown: `file`\nis the drive's. It `waits` to be sent, or is `lost`: its own file was\nchanged or removed before that; `unknown` where this device cannot read\nwhat waits.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "out": {
             "type": [
               "string",
@@ -2182,6 +2209,17 @@
           },
           "round": true,
           "round_error": true,
+          "unsent": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/UnsentAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`file` is newer than `entry` says: it was saved on this device and\nwaits to be sent. The drive has the content and the size of `entry`."
+          },
           "version": {
             "anyOf": [
               {
@@ -6167,6 +6205,13 @@
               "null"
             ]
           },
+          "expected_content": {
+            "description": "The content whose bytes these were made from, with `entry`: what\n`files.get` named as `unsent`, or what the put before answered. The put\nfollows the one that waits here with those bytes and takes its place. It\nis refused (`files.changed`) when the newest bytes this device has of the\nfile are others.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expected_revision": {
             "description": "The revision whose bytes these were made from, with `entry`. The put\nis refused (`files.changed`) when this device has the file at another\none, or another put of it still waits here, and the server is asked to\nreplace that very revision.",
             "type": [
@@ -6981,7 +7026,7 @@
             ]
           },
           "note": {
-            "description": "Why there is no text.",
+            "description": "Why there is no text, or that this device has a newer one which the\ndrive has not got yet.",
             "type": [
               "string",
               "null"

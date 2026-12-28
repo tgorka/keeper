@@ -17,7 +17,8 @@ import {
   useRef,
   useState,
 } from "react";
-import type { AtlasFrame } from "../atlas";
+import { isSameLeaf } from "@/lib/leaf-key";
+import { type Atlas, type AtlasFrame, driveKey } from "../atlas";
 import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
 import type { Finder } from "../use-finder";
@@ -103,6 +104,17 @@ export interface WalkView {
 /** One stone, though a drive may have come to it or gone from it since. */
 export const sameFocus = (a: string | null, b: string | null): boolean =>
   a === b || (a !== null && b !== null && a.split("+").some((id) => b.split("+").includes(id)));
+
+/** Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. */
+export function isStone(map: Atlas | null, focus: string, to: string): boolean {
+  if (sameFocus(focus, to) || map === null) return sameFocus(focus, to);
+  const folders = map.foldersOf(focus);
+  return map
+    .placesOf(to)
+    .some((one) =>
+      folders.some(({ drive, id }) => id === one.id && driveKey(drive) === driveKey(one.drive)),
+    );
+}
 
 export interface Standing {
   id: string;
@@ -523,7 +535,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       const run = () => {
         const cur = now.current;
         const here = capture();
-        const open = cur.view.file(true)?.node.id;
+        const open = cur.view.file(true);
         const stack = way === "goBack" ? cur.visits.all().back : cur.visits.all().forward;
         const start = chosen === undefined ? stack.length - 1 : stack.indexOf(chosen);
         let target: Visit | null = null;
@@ -541,10 +553,10 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         }
         // To a room, or off an answer/room to the file already open underneath, that file is not left.
         const needAway =
-          open !== undefined &&
+          open !== null &&
           target !== null &&
           target.stand.at !== "room" &&
-          target.file?.node.id !== open;
+          !isSameLeaf(target.file ?? null, open);
         if (!needAway) {
           take(way, chosen);
           return;

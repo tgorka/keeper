@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/files.json` these types were generated from. */
-export const MODULE_DIGEST = "b5f87164818d1b84010f6c2dfb034b2066ee8d098cc2b38c5b84f1acaaca88d9";
+export const MODULE_DIGEST = "a914be9fb3b527137b30bdb0a144aa00602eb53edaf454cebd29ca4875984a85";
 
 /**
  * `files.acknowledge`' answer.
@@ -717,9 +717,21 @@ export type GetAnswer = {
   flush_error?: unknown;
   flushed: Array<unknown>;
   grants: unknown;
+  /**
+   * Something newer was saved on this device and cannot be shown: `file`
+   * is the drive's. It `waits` to be sent, or is `lost`: its own file was
+   * changed or removed before that; `unknown` where this device cannot read
+   * what waits.
+   */
+  not_shown?: string | null;
   out?: string | null;
   round?: unknown;
   round_error?: unknown;
+  /**
+   * `file` is newer than `entry` says: it was saved on this device and
+   * waits to be sent. The drive has the content and the size of `entry`.
+   */
+  unsent?: UnsentAnswer | null;
   version?: FileVersion | null;
 };
 
@@ -1595,6 +1607,14 @@ export type PutInput = {
    */
   entry?: string | null;
   /**
+   * The content whose bytes these were made from, with `entry`: what
+   * `files.get` named as `unsent`, or what the put before answered. The put
+   * follows the one that waits here with those bytes and takes its place. It
+   * is refused (`files.changed`) when the newest bytes this device has of the
+   * file are others.
+   */
+  expected_content?: string | null;
+  /**
    * The revision whose bytes these were made from, with `entry`. The put
    * is refused (`files.changed`) when this device has the file at another
    * one, or another put of it still waits here, and the server is asked to
@@ -1809,7 +1829,8 @@ export type TextAnswer = {
    */
   next?: string | null;
   /**
-   * Why there is no text.
+   * Why there is no text, or that this device has a newer one which the
+   * drive has not got yet.
    */
   note?: string | null;
   /**
@@ -1908,6 +1929,17 @@ export type UnreviewedInput = {
    */
   limit?: number;
   target: FilesDomainTarget;
+};
+
+/**
+ * The bytes of a file that wait on this device to be sent.
+ */
+export type UnsentAnswer = {
+  /**
+   * What a put made from them gives as `expected_content`.
+   */
+  content_id: string;
+  size: number;
 };
 
 /**

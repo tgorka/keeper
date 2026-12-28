@@ -61,7 +61,7 @@ fn legacy_sync_db_id(data_dir: &Path) -> Result<Option<String>, SettingsError> {
     let db_err =
         |error: rusqlite::Error| SettingsError::Identity(format!("{}: {error}", db_path.display()));
     let conn = Connection::open_with_flags(
-        &db_path,
+        keeper_paths::sqlite::behind_its_links(&db_path),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -124,6 +124,27 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    /// Android's `/data/user/0` and an iPhone's `/var` are links.
+    #[test]
+    fn an_old_id_is_taken_over_from_a_folder_behind_a_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("data");
+        std::fs::create_dir(&real).expect("a folder");
+        let link = dir.path().join("user0");
+        symlink(&real, &link).expect("a link");
+        Connection::open(real.join(SYNC_DB_FILE))
+            .expect("opens")
+            .execute_batch(
+                "CREATE TABLE device(singleton INTEGER PRIMARY KEY, id TEXT NOT NULL);
+                 INSERT INTO device VALUES(0, '01KDHJ9A0000000000000000AA');",
+            )
+            .expect("an old device");
+        assert_eq!(
+            device_id(&link).expect("an id"),
+            "01KDHJ9A0000000000000000AA"
+        );
+    }
 
     #[test]
     fn nofollow_refuses_live_and_dangling_symlinks_on_both_read_and_claim() {

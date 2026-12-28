@@ -565,6 +565,19 @@ function Refusal({ acts }: { acts: Acts }) {
   );
 }
 
+/** Why something asked for from elsewhere was not done: for as long as the face says it, and beside no act's own. */
+function RefusedElsewhere({ refused }: Pick<PlaceFace, "refused">) {
+  return refused == null ? null : (
+    <p key={refused.at} ref={toSight} className="place-stone-refusal" role="alert">
+      <PlaceGlyph icon="warning" className="place-stone-state-icon" />
+      <span>{refused.text}</span>
+    </p>
+  );
+}
+
+/** Nobody pressed anything on the stone: it may be scrolled, or its settings may be long. */
+const toSight = (el: HTMLElement | null) => el?.scrollIntoView({ block: "nearest" });
+
 /**
  * A feature that answers an act by taking its control away (a notice marked seen, `New recording`
  * that asks where to) leaves the focus nowhere, and the next key goes to the page. It goes on where
@@ -680,9 +693,9 @@ function StoneBody({
   load,
   bodyKey,
   title,
-}: {
+  onTarget,
+}: PlaceBodyProps & {
   load: NonNullable<PlaceFace["body"]>;
-  bodyKey?: string;
   title: string;
 }) {
   const [loaded, setLoaded] = useState<{
@@ -729,15 +742,26 @@ function StoneBody({
       // biome-ignore lint/a11y/noStaticElementInteractions: suppresses single-key map shortcuts bubbling from inline form controls
       <div
         className="dark room-river place-stone-surface"
+        // Also of a menu or a question the body opened: they stand elsewhere on the page, and React brings
+        // their keys here all the same. An arrow would leave the stone, and the question with it; so would
+        // Alt with one, Alt with a flag's number and the mouse's own Back, which go on from the body itself.
         onKeyDown={(event) => {
-          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target))
-            return;
           if (event.key === "Escape" || event.key === "Tab") return;
-          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          const inside = event.currentTarget.contains(event.target as Node);
+          if (inside && (event.ctrlKey || event.metaKey || event.altKey)) return;
+          event.stopPropagation();
+          // What the map did not take, a webview does by itself: it goes back in the page's own history.
+          const steps = event.altKey && /^Arrow(Left|Right)$/.test(event.key);
+          if (steps && !isTypingField(event.target)) event.preventDefault();
+        }}
+        onMouseUp={(event) => {
+          if (event.button !== 3 && event.button !== 4) return;
+          if (event.currentTarget.contains(event.target as Node)) return;
+          event.preventDefault();
           event.stopPropagation();
         }}
       >
-        <Body bodyKey={bodyKey} />
+        <Body bodyKey={bodyKey} onTarget={onTarget} />
       </div>
     );
   }
@@ -1137,6 +1161,7 @@ function Stone({
     };
   }, []);
   const wasCrumb = useRef<string | undefined>(undefined);
+  const wasView = useRef<string | undefined>(undefined);
   const appliedReturnSeq = useRef<number>(face.returnTo?.seq ?? 0);
   const [announcement, setAnnouncement] = useState("");
   const [restoredRow, setRestoredRow] = useState<string | null>(null);
@@ -1156,10 +1181,14 @@ function Stone({
 
   // Entry into a `crumb` sub-view focuses its back control ("All settings") and announces it;
   // returning to the top-level list restores the saved scroll offset and category row focus.
+  // One whose name changes under the person (a room that was looked up) is still the same view.
   useLayoutEffect(() => {
     const prevCrumb = wasCrumb.current;
+    const prevView = wasView.current;
+    const view = face.crumb === undefined ? undefined : (face.bodyKey ?? face.crumb);
     wasCrumb.current = face.crumb;
-    if (face.crumb !== undefined && face.crumb !== prevCrumb) {
+    wasView.current = view;
+    if (view !== undefined && view !== prevView) {
       if (body.current !== null) body.current.scrollTop = 0;
       stone.current
         ?.querySelector<HTMLElement>("[data-place-back], [data-focus-home]")
@@ -1182,7 +1211,10 @@ function Stone({
       if (scroller != null) scroller.scrollTop = top;
       if (body.current !== null) body.current.scrollTop = bodyTop;
       const by = CSS.escape(targetRow);
-      const rowEl = stone.current?.querySelector<HTMLElement>(`[data-place-row="${by}"]`);
+      // An act opens such a view too: then the focus is that act's again.
+      const rowEl = stone.current?.querySelector<HTMLElement>(
+        `[data-place-row="${by}"], [data-act="${by}"]`,
+      );
       if (rowEl != null) {
         rowEl.focus({ preventScroll: true });
       } else {
@@ -1194,7 +1226,7 @@ function Stone({
         face.rows.find((candidate) => candidate.id === targetRow)?.title ?? prevCrumb ?? title;
       setAnnouncement(restoredTitle);
     }
-  }, [face.crumb, face.returnTo, face.rows, title]);
+  }, [face.crumb, face.bodyKey, face.returnTo, face.rows, title]);
 
   const focus = useKeptFocus(body, rows);
   const drilled = face.crumb !== undefined;
@@ -1364,8 +1396,17 @@ function Stone({
             </div>
           )}
           <Refusal acts={acts} />
+          <RefusedElsewhere refused={face.refused} />
           {face.body !== undefined && (
-            <StoneBody load={face.body} bodyKey={face.bodyKey} title={face.crumb ?? title} />
+            <StoneBody
+              load={face.body}
+              bodyKey={face.bodyKey}
+              title={face.crumb ?? title}
+              onTarget={(target, row) => {
+                onRow(row);
+                onTarget(target);
+              }}
+            />
           )}
           {rows.length > 0 ? (
             <PlaceRows

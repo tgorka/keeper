@@ -353,6 +353,11 @@ export interface DrawnFaceProps {
 export interface PlaceBodyProps {
   /** Identifies what the body renders (for example, a Settings category id). */
   bodyKey?: string;
+  /**
+   * Go where a row of the stone would: over the map, or from this stone to another. `row` is what was pressed, by its
+   * `data-place-row`: it has the focus again on the way back.
+   */
+  onTarget(target: PlaceTarget, row: string): void;
 }
 
 /** Restores a row's focus and scroll offset when returning from a stone sub-view (`crumb`). */
@@ -403,6 +408,8 @@ export interface PlaceFace {
   done?: boolean;
   /** Restores a row's focus and scroll position after returning from a `crumb` sub-view. */
   returnTo?: PlaceReturn | null;
+  /** Why something asked for from elsewhere was not done, for as long as it holds. Another `at` is said anew. */
+  refused?: { readonly text: string; readonly at: number } | null;
   /**
    * Called when the ordinary `Stone` unmounts (leaving this place for another stone, folder, or
    * flag — never while a room opens over the River and keeps this stone mounted underneath).

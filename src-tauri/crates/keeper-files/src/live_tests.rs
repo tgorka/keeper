@@ -32,6 +32,7 @@ fn put(name: &str, refused: bool, sent: bool) -> Pending {
         membership: None,
         ambiguous_owner: false,
         again: None,
+        typed: false,
     }
 }
 

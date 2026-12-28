@@ -241,6 +241,14 @@ export function recordingMockHandlers(
       begin(`${HOME}/${into.domain}/${into.folder}/2026/${name}`);
       return status();
     },
+    // `New Recording`: what is recorded is the shell's own choice, which this mock only takes.
+    recording_start: () => {
+      if (session !== null && !["finalized", "failed"].includes(session.state)) {
+        return refuse("a recording is already running");
+      }
+      begin(`${HOME}/tgdrive/40-media/recordings/2026/2026-12-22 1012 screen`);
+      return { ...status(), sessionId: "01JSTARTED", linked: false };
+    },
     recording_pause: () => {
       close(pausable());
       return status();
