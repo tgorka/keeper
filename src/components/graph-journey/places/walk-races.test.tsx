@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { coreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphSearchOutput } from "@/lib/core/gen/operations";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { requestRiverNode, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
   altLeft,
   answer,
@@ -125,6 +127,43 @@ describe("a step while a frame is on its way", () => {
     await slow.open();
     await settle(200);
     expect(crumbs()).toEqual(["All drives", "Session records"]);
+  });
+
+  it("keeps nobody from what is asked for from outside once it failed, and comes with Retry", async () => {
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    resetRequestedPlaceForTest();
+    let broken = false;
+    rig({
+      answer: (op, input) => {
+        if (
+          broken &&
+          op === "graph.river" &&
+          (input as { focus?: string }).focus === RIVER_IDS.notes
+        ) {
+          throw { code: "UNAVAILABLE", reason: "gone", message: "not now", retryable: true };
+        }
+        return undefined;
+      },
+    });
+    await opened();
+    await enter("Notes");
+    await enter("Journal");
+    broken = true;
+    fireEvent.click(back());
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    broken = false;
+    fireEvent.click(retry);
+    await screen.findByRole("list", { name: "Notes entries" });
+    expect(forward()).toHaveAccessibleName("Forward to Journal");
+
+    fireEvent.click(forward());
+    await screen.findByRole("list", { name: "Journal entries" });
+    broken = true;
+    fireEvent.click(back());
+    await screen.findByRole("button", { name: "Retry" });
+    act(() => requestRiverNode(nodeLink("tgdrive", RIVER_IDS.sessions)));
+    await screen.findByRole("list", { name: "Session records entries" });
+    resetRequestedPlaceForTest();
   });
 
   it("is overtaken by a stone pressed after it, however slow it was", async () => {

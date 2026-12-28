@@ -79,6 +79,7 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { openSetting } from "@/lib/open-setting";
 import { giveFocusBack } from "@/lib/places/question-focus";
 import {
+  askedOfRiver,
   type LocatedRiverNode,
   useRequestedNode,
   useRequestedPlace,
@@ -2344,6 +2345,7 @@ export default function RiverView({
       drives: atlas?.drives.map(driveKey).join() ?? "",
       room: room === null ? null : { view: room.view, title: room.title },
       leavingRoomForMap,
+      requested: askedOfRiver,
       isRoomHere: (view) => rooms?.isHere(view) ?? room?.door.open !== undefined,
       leaveRoom: (commit, stays) => {
         if (rooms !== null) rooms.mayLeave(commit, stays);
@@ -2632,7 +2634,7 @@ export default function RiverView({
     askedHere.current = !standing;
     walk.toMap(null);
     // A travel still on its way would end the search as it lands.
-    river.stay();
+    walk.stay();
     search.ask(question);
   });
   askNow.current = askFrom;

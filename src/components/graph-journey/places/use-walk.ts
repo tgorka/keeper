@@ -86,6 +86,8 @@ export interface WalkView {
   room?: { readonly view: string; readonly title: string } | null;
   /** Positive while the map is leaving a room on its way to a map destination (e.g. a flag, stone, or agent show). */
   leavingRoomForMap?: RefObject<number>;
+  /** What something outside the map asked of it and it has not answered yet, by a name of its own. */
+  requested?(): string | null;
   /** Whether `view` can open as a room here right now. */
   isRoomHere?(view: string): boolean;
   /** Ask the current room's `beforeLeave` guard before committing a history step. */
@@ -143,8 +145,10 @@ export interface Walk {
   goStraight(way: "goBack" | "goForward", visit: Visit): void;
   /** Everything behind and ahead. */
   visited(): Visits;
-  /** The visit a step is on its way to. */
-  landing: RefObject<Visit | null>;
+  /** The visit a step is on its way to; `null` also once it failed, though Retry still leads there. */
+  landing: { readonly current: Visit | null };
+  /** They stay where they are: a journey that is on its way does not come, nor what a step would put back. */
+  stay(): void;
   /** How the person came to what stands now, until whoever writes it down has read it. */
   came: RefObject<Came | null>;
   /** Off the open file to the list it was opened from, and whether that was a step back. */
@@ -219,6 +223,15 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   const turn = useRef(0);
   // A map opened at something is a going there; one that is put back is none.
   const came = useRef<Came | null>(resume ? null : "going");
+
+  /** The request from outside that the last room closed for. */
+  const closedFor = useRef<string | null>(null);
+  /** Whether the way off that room goes on to the map: the stone under the room is no visit of its own. */
+  const ledToMap = useCallback(() => {
+    const { view } = now.current;
+    if ((view.leavingRoomForMap?.current ?? 0) > 0) return true;
+    return closedFor.current !== null && view.requested?.() === closedFor.current;
+  }, []);
 
   const captureAt = useCallback(
     (
@@ -330,12 +343,9 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       came.current = "going";
       setReturnedTo(null);
       now.current.visits.leave(from);
-      if (
-        prev !== null &&
-        roomView === null &&
-        (now.current.view.leavingRoomForMap?.current ?? 0) > 0
-      ) {
-        roomPushedOnLeave.current = true;
+      if (prev !== null && roomView === null) {
+        closedFor.current = now.current.view.requested?.() ?? null;
+        if (ledToMap()) roomPushedOnLeave.current = true;
       }
     }
   }, [roomView, roomTitle]);
@@ -476,7 +486,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
 
   const actions = useMemo(() => {
     const leave = (through: string | null = null, row?: KeptRow) => {
-      if (roomPushedOnLeave.current && (now.current.view.leavingRoomForMap?.current ?? 0) > 0) {
+      if (roomPushedOnLeave.current && ledToMap()) {
         roomPushedOnLeave.current = false;
         landing.current = null;
         turn.current += 1;
@@ -561,6 +571,10 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         run();
       }
     };
+    const stay = () => {
+      landing.current = null;
+      now.current.view.river.stay();
+    };
     const back = () => take("goBack");
     return {
       leave,
@@ -603,7 +617,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         if (view.searching) view.endSearch();
         view.placeKept.current = null;
         // A travel still on its way would change the map under the feature, and what is behind it.
-        view.river.stay();
+        stay();
         setStanding({ id, onlyFresh });
         view.focusRiver("place");
       },
@@ -613,7 +627,12 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       goForward: () => step("goForward"),
       goStraight: step,
       visited: () => now.current.visits.all(),
-      landing,
+      landing: {
+        get current() {
+          return now.current.view.river.settled() ? null : landing.current;
+        },
+      },
+      stay,
       came,
       offFile: () => {
         const here = capture();
@@ -641,7 +660,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       },
       capture,
     };
-  }, [capture, go]);
+  }, [capture, go, ledToMap]);
 
   return {
     standing: view.answer === null ? standing : null,
