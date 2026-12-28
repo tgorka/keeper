@@ -102,7 +102,6 @@ import type {
   DefaultAgentVm,
   DeviceNameVm,
   DocumentVm,
-  DomainSyncVm,
   DomainsVm,
   DrivesSyncVm,
   FailureOperation,
@@ -178,6 +177,7 @@ import type {
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";

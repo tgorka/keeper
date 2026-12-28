@@ -2602,9 +2602,20 @@ impl Hq {
                             actor_id: pairing.actor_id.clone(),
                         });
                     }
+                    // Which of them were left with a copy that did not open, by
+                    // the file that still reads; where neither does, any may be.
+                    let markers = databases::WaitingStale::load(&data_dir, &server);
+                    let nothing_reads = domains_unreadable && markers.is_err();
+                    let was_unopened = |name: &String| {
+                        left_unopened.contains(name)
+                            || markers
+                                .as_ref()
+                                .is_ok_and(|ws| ws.is_unopened(name, &pairing.actor_id))
+                    };
                     for name in &omitted_held {
+                        let unopened = was_unopened(name);
                         let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) =
-                            if left_unopened.contains(name) {
+                            if unopened || nothing_reads {
                                 (true, true, true)
                             } else if databases::is_real_database_dir(&data_dir, &server, name)
                                 && databases::is_safe_replica_path(
@@ -2670,15 +2681,19 @@ impl Hq {
                                 return Ok(());
                             }
                             if !inner.domains.is_kept(name) {
-                                inner.domains.leave(
-                                    name,
-                                    Unsent {
-                                        outbox: 0,
-                                        graph_intents: 0,
-                                        unreadable: true,
-                                    },
-                                    left_at,
-                                );
+                                if unopened {
+                                    inner.domains.leave_unopened(name, left_at);
+                                } else {
+                                    inner.domains.leave(
+                                        name,
+                                        Unsent {
+                                            outbox: 0,
+                                            graph_intents: 0,
+                                            unreadable: true,
+                                        },
+                                        left_at,
+                                    );
+                                }
                                 any_left = true;
                             }
                         }
@@ -2835,6 +2850,9 @@ impl Hq {
                             rejoin_deferred = true;
                             for (name, departed) in cleared_rejoins.drain(..) {
                                 authorization.open.retain(|open| open != &name);
+                                if base_stale.is_unopened(&name, &pairing.actor_id) {
+                                    candidate_stale.mark_unopened(&name, &pairing.actor_id);
+                                }
                                 candidate_stale.mark(&name, &pairing.actor_id);
                                 deferred_rejoins.push((name, departed));
                             }

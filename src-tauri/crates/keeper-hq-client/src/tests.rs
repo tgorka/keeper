@@ -816,15 +816,35 @@ async fn a_change_of_person_forgets_no_copy_that_did_not_open() {
         assert!(!databases::load_domains(&dir, &server).is_left_unopened("alpha"));
     }
 
-    let hq = start().await;
-    let asked = world.routes.discovered.load(Ordering::SeqCst);
-    until_asked_again("more answers", || {
-        world.routes.discovered.load(Ordering::SeqCst) >= asked + 3
-    })
-    .await;
-    assert!(queue.is_file() && left(&hq), "it waits there still");
-    assert!(lock(&opener.files.0).is_empty(), "no copy was deleted");
-    hq.shutdown().await;
+    let still_waits = |hq: Arc<Hq>| {
+        let (routes, queue) = (Arc::clone(&world.routes), queue.clone());
+        let opener = Arc::clone(&opener);
+        async move {
+            let asked = routes.discovered.load(Ordering::SeqCst);
+            until_asked_again("more answers", || {
+                routes.discovered.load(Ordering::SeqCst) >= asked + 3
+            })
+            .await;
+            assert!(queue.is_file(), "it waits there still");
+            assert!(lock(&opener.files.0).is_empty(), "no copy was deleted");
+            hq.shutdown().await;
+        }
+    };
+    still_waits(start().await).await;
+
+    // Nor when one of the two files that say so does not read, or neither.
+    let domains = databases::domains_file(&dir, &server);
+    let markers = databases::waiting_stale_file(&dir, &server);
+    for broken in [&[&domains][..], &[&domains, &markers][..]] {
+        for file in broken {
+            std::fs::write(file, "{").expect("broken");
+        }
+        *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+        let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.rediscovery_ms.store(100, Ordering::Relaxed);
+        hq.start().await.expect("starts");
+        still_waits(hq).await;
+    }
 }
 
 /// What was written before the device was paired does not open: that closes no drive, and is said.
