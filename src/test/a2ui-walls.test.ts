@@ -42,9 +42,9 @@ const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
  * And the call that says yes to the account's settings preview.
  */
 const APPROVAL =
-  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
+  /approv|propos(al|ed-)|changes-stone|open-change|decide-change|change-record|local-api-section|places\/changes|own-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
 /** What no function of `client.ts` calls; the others are read from it ({@link commandsOf}). */
-const APPROVAL_COMMANDS = ["messages.settle"];
+const APPROVAL_COMMANDS = ["messages.settle", "wire.proposal_decide"];
 
 /** What `stores/account` opens: the sheet that asks before a setup link is taken, and the one that asks for such a link. */
 const OPENS = ["openSetup", "openEntry"];

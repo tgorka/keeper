@@ -29,6 +29,7 @@ import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-
 import { usePlatformStore } from "@/lib/stores/platform";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import {
+  CHANGES_SIGN,
   COMPANION_SIGN,
   DRAFTS_SIGN,
   laterFeed,
@@ -99,6 +100,15 @@ export const LateDraftsPlace = laterFeed(
   async () => ({ default: (await import("./drafts")).DraftsPlace }),
   useDraftsWanted,
 );
+/** On a computer, once the map has drawn: whether a change waits only its own code can ask. */
+const useChangesWanted = (_given: object, drawn: boolean): boolean =>
+  usePlatformStore((s) => s.disclosure === null) && drawn;
+export const LateChangesPlace = laterFeed(
+  CHANGES_SIGN,
+  async () => ({ default: (await import("./changes")).ChangesPlace }),
+  useChangesWanted,
+  true,
+);
 const useSettingsWanted = (): boolean => !useHiddenViews().includes("settings");
 export const LateSettingsPlace = laterFeed(
   SETTINGS_SIGN,
@@ -117,6 +127,7 @@ export const LateWindowsPlace = laterFeed(
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["messages", LateMessagesPlace],
   ["drafts", LateDraftsPlace],
+  ["changes", LateChangesPlace],
   ["rooms", LateRoomsPlace],
   ["companion", LateCompanionPlace],
   ["pinned-companion", LatePinnedCompanionPlace],

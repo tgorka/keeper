@@ -1,24 +1,26 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  LocalApiSection,
   WIRE_CHANGED_SINCE_PROPOSED,
+  WIRE_HAND_IN,
+  WIRE_NO_PLACE,
+  WIRE_NO_PROPOSED_REVISION,
+  WIRE_UNRESOLVED,
+} from "@/components/settings/change-record";
+import {
+  LocalApiSection,
   WIRE_DAEMON_ANSWERS,
   WIRE_DIR_UNSAFE,
   WIRE_EGRESS,
   WIRE_EMBEDDED_FALLBACK,
   WIRE_FILE_KIND,
-  WIRE_GATED,
-  WIRE_GATED_FILE,
   WIRE_GROUPS_SENTENCE,
   WIRE_GROUPS_TITLE,
-  WIRE_HAND_IN,
   WIRE_HAND_IN_KIND,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
   WIRE_LOCK_PENDING,
-  WIRE_NO_PLACE,
-  WIRE_NO_PROPOSED_REVISION,
+  WIRE_ON_THE_MAP,
   WIRE_PANELS_LOCAL,
   WIRE_PROPOSALS_EMPTY,
   WIRE_PROPOSALS_TITLE,
@@ -26,13 +28,13 @@ import {
   WIRE_SURFACES_SENTENCE,
   WIRE_SURFACES_SWITCH,
   WIRE_SWITCH,
-  WIRE_UNRESOLVED,
   WIRE_VAULTS_EMPTY,
   WIRE_VAULTS_TITLE,
   WIRE_WEB_SENTENCE,
   WIRE_WEB_SWITCH,
   WIRE_WRITE_SENTENCES,
 } from "@/components/settings/local-api-section";
+import { KEPT_FOR_YOU } from "@/lib/changes/words";
 import type {
   WireOperationVm,
   WireProposalsVm,
@@ -47,7 +49,9 @@ import {
   wireSettingsGet,
   wireSettingsSet,
 } from "@/lib/ipc/client";
+import { openChange } from "@/lib/open-change";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { resetChangesForTest } from "@/lib/stores/proposed-changes";
 
 vi.mock("@/lib/ipc/client", () => ({
   wireSettingsGet: vi.fn(),
@@ -60,6 +64,7 @@ vi.mock("@/lib/ipc/client", () => ({
 vi.mock("@/lib/stores/capabilities", () => ({
   useIsReducedCapabilityPlatform: vi.fn(() => false),
 }));
+vi.mock("@/lib/open-change", () => ({ openChange: vi.fn() }));
 
 const mockWireSettingsGet = vi.mocked(wireSettingsGet);
 const mockWireSettingsSet = vi.mocked(wireSettingsSet);
@@ -167,8 +172,16 @@ async function renderEnabledAndWaitForSubscription(
   });
 }
 
+/** A press once its card has stood still in sight for its moment. */
+async function decide(card: HTMLElement, name: "Approve" | "Reject"): Promise<void> {
+  const button = within(card).getByRole("button", { name });
+  await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"), { timeout: 3_000 });
+  fireEvent.click(button);
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  resetChangesForTest();
   proposalListener = null;
   mockUseIsReducedCapabilityPlatform.mockReturnValue(false);
   mockWireSettingsGet.mockResolvedValue(makeSettings());
@@ -667,7 +680,7 @@ describe("LocalApiSection", () => {
     emit({ entries: [makeProposal({ proposalId: "p1" })] });
 
     const article = screen.getByRole("article", { name: "Proposal p1" });
-    fireEvent.click(within(article).getByRole("button", { name: "Approve" }));
+    await decide(article, "Approve");
 
     const note = await within(article).findByRole("status");
     expect(note.textContent).toBe(pending);
@@ -704,7 +717,7 @@ describe("LocalApiSection", () => {
     const graph = screen.getByRole("article", { name: "Proposal pg" });
     expect(within(graph).queryByText(WIRE_FILE_KIND)).toBeNull();
 
-    fireEvent.click(within(file).getByRole("button", { name: "Approve" }));
+    await decide(file, "Approve");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("pf", "1", "approve");
     });
@@ -765,7 +778,7 @@ describe("LocalApiSection", () => {
     expect(said(gone)).toEqual([`n4 (${WIRE_UNRESOLVED})`]);
     expect(isDisabled(within(gone).getByRole("button", { name: "Approve" }))).toBe(true);
 
-    fireEvent.click(within(tied).getByRole("button", { name: "Approve" }));
+    await decide(tied, "Approve");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p-tied", "1", "approve");
     });
@@ -774,10 +787,13 @@ describe("LocalApiSection", () => {
 
   it("says why a file put under apply was kept as a proposal (D-80)", async () => {
     await renderEnabledAndWaitForSubscription();
-    emit({ entries: [makeProposal({ module: "files", proposalId: "pf", gated: true })] });
+    const operations = [makeOperation({ kind: "replace" })];
+    emit({
+      entries: [makeProposal({ module: "files", proposalId: "pf", gated: true, operations })],
+    });
     const file = screen.getByRole("article", { name: "File proposal pf" });
-    expect(within(file).getByText(WIRE_GATED_FILE)).toBeTruthy();
-    expect(within(file).queryByText(WIRE_GATED)).toBeNull();
+    expect(within(file).getByText(/it replaces a file that waits in the inbox/)).toBeTruthy();
+    expect(within(file).queryByText(KEPT_FOR_YOU)).toBeNull();
   });
 
   it("shows a proposed delete as it was proposed, and says when the file changed since (123.7)", async () => {
@@ -872,19 +888,96 @@ describe("LocalApiSection", () => {
     ).toBe(true);
   });
 
-  it("marks a change sent under apply and kept as a proposal, and only that one", async () => {
+  it("says why a change sent under apply was kept as a proposal, by the true reason, and of that one alone", async () => {
     await renderEnabledAndWaitForSubscription();
+    const guidance = { id: "01ARZ3NDEKTSV4RRFFQ69G5FB4", title: "Rules", kind: "Guidance" };
     emit({
       entries: [
         makeProposal({ proposalId: "p-gated", gated: true }),
+        makeProposal({
+          proposalId: "p-rules",
+          gated: true,
+          operations: [makeOperation({ kind: "archive_node", names: [guidance] })],
+        }),
         makeProposal({ proposalId: "p-plain", gated: false }),
       ],
     });
+    const card = (id: string) => within(screen.getByRole("article", { name: `Proposal ${id}` }));
+    expect(card("p-gated").getByText(KEPT_FOR_YOU)).toBeTruthy();
+    expect(
+      card("p-rules").getByText(/rules for agents and the vocabulary change only/),
+    ).toBeTruthy();
+    expect(card("p-rules").queryByText(KEPT_FOR_YOU)).toBeNull();
+    expect(card("p-plain").queryByText(/not applied by itself/)).toBeNull();
+  });
 
-    const gated = screen.getByRole("article", { name: "Proposal p-gated" });
-    const plain = screen.getByRole("article", { name: "Proposal p-plain" });
-    expect(within(gated).getByText(WIRE_GATED)).toBeTruthy();
-    expect(within(plain).queryByText(WIRE_GATED)).toBeNull();
+  it.each([
+    "approved",
+    "rejected",
+    "expired",
+    "superseded",
+    "unknown",
+  ] as const)("tells a change that is %s as that, and nothing of whether it could be approved", async (status) => {
+    await renderEnabledAndWaitForSubscription();
+    const operations = [
+      makeOperation({
+        kind: "update_node",
+        values: [{ field: "title", old: '"Quay"', new: '"North quay"', generated: false }],
+        changedSinceProposed: true,
+      }),
+      // One that recorded no revision has a sentence of its own.
+      makeOperation({ kind: "delete", changedSinceProposed: true }),
+    ];
+    const same = { operations, gated: true };
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p-open", ...same }),
+        makeProposal({ proposalId: "p-over", status, approvable: false, ...same }),
+      ],
+    });
+    const open = within(screen.getByRole("article", { name: "Proposal p-open" }));
+    expect(open.getByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeTruthy();
+    expect(open.getByText(WIRE_NO_PROPOSED_REVISION)).toBeTruthy();
+    expect(open.getByText(KEPT_FOR_YOU)).toBeTruthy();
+    expect(open.getByText('"Quay"')).toBeTruthy();
+    const over = within(screen.getByRole("article", { name: "Proposal p-over" }));
+    expect(over.getByText(status)).toBeTruthy();
+    expect(over.queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(over.queryByText(WIRE_NO_PROPOSED_REVISION)).toBeNull();
+    expect(over.queryByText(KEPT_FOR_YOU)).toBeNull();
+    // What is there now is no longer what was there before it.
+    expect(over.getByText('"North quay"')).toBeTruthy();
+    expect(over.queryByText('"Quay"')).toBeNull();
+  });
+
+  it("approves nothing that changed since, and nothing by a press on a card that has only just come", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p-new" }),
+        makeProposal({
+          proposalId: "p-since",
+          operations: [makeOperation({ changedSinceProposed: true })],
+        }),
+      ],
+    });
+    const button = (id: string) =>
+      within(screen.getByRole("article", { name: `Proposal ${id}` })).getByRole("button", {
+        name: "Approve",
+      });
+    expect(isDisabled(button("p-since"))).toBe(true);
+    fireEvent.click(button("p-new"));
+    expect(mockWireProposalDecide).not.toHaveBeenCalled();
+    await decide(screen.getByRole("article", { name: "Proposal p-new" }), "Approve");
+    expect(mockWireProposalDecide).toHaveBeenCalledTimes(1);
+    expect(mockWireProposalDecide).toHaveBeenCalledWith("p-new", "1", "approve");
+  });
+
+  it("leads to the stone where each is said in plain words", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal()] });
+    fireEvent.click(screen.getByRole("button", { name: WIRE_ON_THE_MAP }));
+    expect(openChange).toHaveBeenCalledWith(null);
   });
 
   it("disables Approve and keeps Reject enabled for an expired proposal", async () => {
@@ -920,7 +1013,7 @@ describe("LocalApiSection", () => {
     });
 
     const article = screen.getByRole("article", { name: "Proposal p1" });
-    fireEvent.click(within(article).getByRole("button", { name: "Approve" }));
+    await decide(article, "Approve");
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("the proposal moved; nothing was applied");
