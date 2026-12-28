@@ -1547,7 +1547,7 @@ async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
         words.trim_end().lines().collect::<Vec<_>>(),
         [
             "Do not close keeper now.",
-            "Text that is not saved: files 2.",
+            "Text that is not safe on this disk: files 2.",
             "Changes not sent yet, kept on this device (one can be in two counts): file changes 3.",
             "Unknown: uploads.",
         ]

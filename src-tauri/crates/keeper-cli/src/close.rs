@@ -9,8 +9,9 @@
 //! `0` nothing is in the way · `3` it cannot be told · `5` locked and `6` needs recovery, as for
 //! every other command: such a keeper has nothing open. Each kind of work has a code of its own,
 //! and the first of them that is under way is the answer: `10` a recording · `11` a transfer
-//! from a sound device · `12` text nobody saved · `13` a transcription · `14` an upload · `15`
-//! changes that were not sent yet. `15` says too that none of the others is there.
+//! from a sound device · `12` text that is not safe on this disk · `13` a transcription · `14`
+//! an upload · `15` changes that were not sent yet. `15` says too that none of the others is
+//! there.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -193,7 +194,7 @@ fn human(report: Option<&SafeToCloseVm>) -> String {
         }
     };
     counts(
-        "Text that is not saved",
+        "Text that is not safe on this disk",
         &[
             (blocks.unsaved_files, "files"),
             (blocks.unsaved_drafts, "drafts"),
