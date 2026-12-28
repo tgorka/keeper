@@ -154,7 +154,8 @@ export const DRAFTS_SIGN = {
 export const CHANGES_SIGN = {
   id: "changes",
   title: "Changes",
-  icon: "check",
+  // Somebody proposes: a tick would say that it is done.
+  icon: "pencil",
   cloth: "jade",
 } as const satisfies PlaceSign;
 

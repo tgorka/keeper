@@ -180,6 +180,10 @@ describe("the list", () => {
       "And one more change · tgdrive · From a program on this computer",
       "Changes rules for agents · tgdrive · From an agent on this computer",
     ]);
+    // A tick would say that it is done: it is proposed, and nothing more.
+    expect(place()?.icon).toBe("pencil");
+    expect(place()?.reading.icon).toBe("pencil");
+    expect(place()?.face.rows.map(({ icon }) => icon)).toEqual(["pencil", "pencil", "warning"]);
     // Nothing is decided from a list, a flag or an edge.
     expect(place()?.face.rows.flatMap(({ acts }) => acts ?? [])).toEqual([]);
     expect(place()?.face.acts).toEqual([]);

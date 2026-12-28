@@ -84,7 +84,7 @@ function changeRow(proposal: WireProposalVm, go: ChangesGo): PlaceRow {
     title: spoken(head),
     // The drive is named here: beside the title it takes a narrow stone's sentence away.
     detail: [...weighs, ...and, proposal.domain, doorSays(proposal.door)].join(" · "),
-    icon: weighs.length > 0 ? "warning" : "check",
+    icon: weighs.length > 0 ? "warning" : "pencil",
     tone: "warn",
     drive: { domain: proposal.domain, server: proposal.server },
     atMs: proposal.madeAtMs,
@@ -123,12 +123,12 @@ export function changesVm(state: ChangesState): PlaceVm {
   const isKnown = proposals.value !== null && texts.value !== null;
   const reading: PlaceVm["reading"] =
     rows.length > 0
-      ? { tone: "warn", text: `${rows.length} to decide`, icon: "check" }
+      ? { tone: "warn", text: `${rows.length} to decide`, icon: "pencil" }
       : failed.length > 0
         ? { tone: "warn", text: "Not checked", icon: "warning", unknown: "now" }
         : isKnown
-          ? { tone: "quiet", text: "Nothing waits", icon: "check" }
-          : { tone: "quiet", text: "Not read yet", icon: "check", unknown: "yet" };
+          ? { tone: "quiet", text: "Nothing waits", icon: "pencil" }
+          : { tone: "quiet", text: "Not read yet", icon: "pencil", unknown: "yet" };
   const place = { ...CHANGES_SIGN, folders: [], reading, ties: [] };
   const note = failed.length === 0 ? null : failed.join(" ");
   if (open !== null) {

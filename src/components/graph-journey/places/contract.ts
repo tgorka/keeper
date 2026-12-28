@@ -136,6 +136,7 @@ export type PlaceIcon =
   | "moon"
   | "motion"
   | "pause"
+  | "pencil"
   | "person"
   | "pin"
   | "play"

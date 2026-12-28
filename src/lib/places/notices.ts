@@ -150,7 +150,7 @@ function proposalNotices({ proposals }: NoticeSignals): Notice[] {
       covers: open.map(({ proposalId }) => `proposal:${proposalId}`),
       title: `${plural(open.length, "change", "changes")} ${open.length === 1 ? "waits" : "wait"} for you`,
       detail: `Proposed by a program on this computer, in ${domains.join(", ")}`,
-      icon: "check",
+      icon: "pencil",
       tone: "warn",
       atMs: Math.max(...open.map(({ madeAtMs }) => madeAtMs)),
       domain: domains.length === 1 ? domains[0] : null,
