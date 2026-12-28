@@ -50,7 +50,6 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 import { SHARE_SHEET_TITLE } from "@/components/account/account-share-sheet";
 import { PlacesList } from "@/components/graph-journey/places/places-list";
 import { AppShell } from "@/components/layout/app-shell";
-import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import NeedsLine from "@/lib/contributions/needs-line";
 import {
   deleteAccountArchive,
@@ -135,7 +134,6 @@ async function open(accounts: AccountVm[] = [alice, bob], hides: string[] = []) 
     ...shellWith(placesPort(places, docFixture(0))),
     placesList: async () => PlacesList,
     Line: NeedsLine,
-    Accounts: AccountsInOptions,
   });
   publishedStore.setState({ places });
   capabilitiesStore.setState({

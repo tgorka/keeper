@@ -13,6 +13,7 @@ import {
   type ReactNode,
   Suspense,
   useEffect,
+  useMemo,
 } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
@@ -22,7 +23,6 @@ import type { StandaloneFileWindowProps } from "@/components/graph-journey/stand
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { closeThisWindow } from "@/lib/close-report";
-import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import {
   companionShell,
   desktopConversation,
@@ -279,7 +279,6 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   placesList,
   Line,
-  Accounts: AccountsInOptions,
   say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
@@ -351,7 +350,6 @@ export const phoneJourneyShell: JourneyShell = {
   ),
   placesList: undefined,
   Line: undefined,
-  Accounts: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -395,7 +393,6 @@ export const detachedJourneyShell: JourneyShell = {
   nodeOfEntry: undefined,
   placesList: undefined,
   Line: undefined,
-  Accounts: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   notes: undefined,
@@ -419,7 +416,13 @@ export const detachedJourneyShell: JourneyShell = {
  * one shows the same flags for what is on the map, and none of a feature's: their feeds read what the
  * window gate keeps to the app window (JP/AD-3).
  */
-export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
+export function DesktopJourneyView({
+  accounts,
+  ...props
+}: Omit<JourneyViewProps, "shell"> & {
+  /** The person's accounts for Options, from the window whose dialogs ask about them: no other loads them. */
+  accounts?: JourneyShell["Accounts"];
+}) {
   useEffect(() => {
     let live = true;
     void uiOpenFilesInWindowGet()
@@ -432,13 +435,14 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
     };
   }, []);
   const phone = onPhone();
+  const appShell = useMemo(() => ({ ...desktopJourneyShell, Accounts: accounts }), [accounts]);
   const shell = props.detached
     ? detachedJourneyShell
     : phone
       ? platformStore.getState().tablet
         ? tabletJourneyShell
         : phoneJourneyShell
-      : desktopJourneyShell;
+      : appShell;
   const Feeds = phone ? phonePlaceFeeds() : placeFeeds();
   const defaultRecovery = phone ? baseJourneyRecovery : desktopJourneyRecovery;
   return (

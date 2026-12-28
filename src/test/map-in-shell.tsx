@@ -6,10 +6,18 @@ import RiverView, { type RiverViewProps } from "@/components/graph-journey/river
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 
 let shell: JourneyShell | undefined;
+/** The same with the accounts, one object for as long as the map stands. */
+let withAccounts: JourneyShell | undefined;
 export const giveShell = (next: JourneyShell): void => {
   shell = next;
+  withAccounts = undefined;
 };
 
-export const MapInShell = (props: Omit<RiverViewProps, "shell">) => (
-  <RiverView {...props} shell={shell} />
-);
+/** `accounts` is what the ground hands to the shell's own binding, and goes the same way here. */
+export function MapInShell({
+  accounts,
+  ...props
+}: Omit<RiverViewProps, "shell"> & { accounts?: JourneyShell["Accounts"] }) {
+  if (shell !== undefined) withAccounts ??= { ...shell, Accounts: accounts };
+  return <RiverView {...props} shell={withAccounts} />;
+}

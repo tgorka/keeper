@@ -23,6 +23,7 @@ import {
 import { flushSync } from "react-dom";
 import type { RoomHandle, RoomProps } from "@/components/room/room";
 import { underDialog } from "@/lib/chord";
+import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
@@ -540,7 +541,12 @@ function Standing({
           inert={covered}
           data-covered={covered ? "" : undefined}
         >
-          <DesktopJourneyView room={onRiver} rooms={rooms} onFailed={onMapFailed} />
+          <DesktopJourneyView
+            room={onRiver}
+            rooms={rooms}
+            onFailed={onMapFailed}
+            accounts={AccountsInOptions}
+          />
         </div>
       )}
       {view !== null && (

@@ -5,12 +5,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesNodeOfEntry: vi.fn(),
 }));
 
-import {
-  desktopJourneyShell,
-  detachedJourneyShell,
-  phoneJourneyShell,
-  tabletJourneyShell,
-} from "@/lib/contributions/journey-shell";
+import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
 import { filesNodeOfEntry } from "@/lib/ipc/client";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
 
@@ -35,13 +30,5 @@ describe("the node of a file that was made this moment", () => {
   it("is none once it was archived: that one is not on the map", async () => {
     vi.mocked(filesNodeOfEntry).mockResolvedValueOnce(mark("archived"));
     expect(await desktopJourneyShell.nodeOfEntry?.("alpha", "e-1")).toBeNull();
-  });
-});
-
-describe("the accounts in Options", () => {
-  it("are the app window's alone: a node's window has no dialog that asks, a phone's and a tablet's drawer has them", () => {
-    expect(desktopJourneyShell.Accounts).toBeDefined();
-    for (const shell of [detachedJourneyShell, phoneJourneyShell, tabletJourneyShell])
-      expect(shell.Accounts).toBeUndefined();
   });
 });
