@@ -2,11 +2,12 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
 import { createMemoryDrive, MEMORY_SERVER } from "@/lib/stores/a2ui/memory-drive";
 import {
-  driveSentence,
+  askAgain,
   everyFolder,
   folderOf,
   forgetFoldersForTest,
   type NewState,
+  type SaveEnd,
   saveState,
 } from "@/lib/stores/a2ui/saved-files";
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
@@ -52,13 +53,9 @@ beforeEach(forgetFoldersForTest);
 describe("saving a panel's state to a drive (D-125)", () => {
   it("makes the panel's folder and one new file in it, not marked as the person's own writing", async () => {
     const { drive, files, paths } = begin();
-    const saved = await saveState(files, ask());
+    const end = await saveState(files, ask());
     const path = "files/panels/Dawn-bird-count/2026-06-18-0712-First-sweep.panel.json";
-    expect([saved.there, saved.folder, saved.state.path]).toEqual([
-      true,
-      "files/panels/Dawn-bird-count",
-      path,
-    ]);
+    expect(end).toMatchObject({ kind: "saved", state: { name: "First sweep", path } });
     expect(drive.files("harbor")).toEqual({ [path]: textOfPanel(PANEL) });
     expect(paths()).toHaveLength(1);
     const put = drive.calls.find(({ operation }) => operation === "files.put")?.input;
@@ -78,14 +75,15 @@ describe("saving a panel's state to a drive (D-125)", () => {
     expect(Object.values(drive.files("harbor"))[0]).toBe(textOfPanel(PANEL));
   });
 
-  it("finds its own file after an answer that was lost, and makes no second one", async () => {
-    const { drive, files, paths } = begin();
-    drive.loseNextAnswer();
-    const refused = await saveState(files, ask()).catch((error: unknown) => error);
-    expect(driveSentence(refused)).toBe("The drive cannot be reached right now.");
-    expect(paths()).toHaveLength(1);
-    const again = await saveState(files, ask());
-    expect([again.there, paths().length]).toEqual([true, 1]);
+  it("knows the folder it has whatever name is confirmed, so its states stay together", async () => {
+    const { files, paths } = begin();
+    await saveState(files, ask());
+    forgetFoldersForTest();
+    await saveState(files, ask({ folder: { wanted: "Evening roost" }, name: "Second sweep" }));
+    expect(paths().map((path) => path.split("/")[2])).toEqual([
+      "Dawn-bird-count",
+      "Dawn-bird-count",
+    ]);
   });
 
   it("gives a second panel of one title a folder of its own", async () => {
@@ -102,7 +100,98 @@ describe("saving a panel's state to a drive (D-125)", () => {
     const { drive, files, paths } = begin();
     drive.setOffline(true);
     await expect(saveState(files, ask())).rejects.toMatchObject({ kind: "offline" });
-    expect(paths()).toEqual([]);
+    expect([paths(), drive.waiting()]).toEqual([[], []]);
+  });
+});
+
+describe("a put of which it is not known what became (D-125)", () => {
+  const unknown = (end: SaveEnd) => {
+    if (end.kind !== "unknown") throw new Error(`${end.kind}, not unknown`);
+    return end.open;
+  };
+
+  it("is saved where the drive has these bytes, though the answer was lost", async () => {
+    const { drive, files, paths } = begin();
+    drive.nextPut("lost");
+    expect(await saveState(files, ask())).toMatchObject({ kind: "saved" });
+    expect(paths()).toHaveLength(1);
+  });
+
+  it.each([
+    "failed",
+    "refused",
+  ] as const)("waits where it %s after it was queued: its own name is taken, and it is counted up by no second file", async (how) => {
+    const { drive, files, paths } = begin();
+    drive.nextPut(how);
+    const end = await saveState(files, ask());
+    expect(end).toMatchObject({ kind: "waiting", name: "First sweep", proposed: false });
+    const refused = how === "refused" ? "You may not write to this drive." : null;
+    expect(end).toHaveProperty("refused", refused);
+    expect([paths(), drive.waiting()]).toEqual([
+      [],
+      ["files/panels/Dawn-bird-count/2026-06-18-0712-First-sweep.panel.json"],
+    ]);
+    drive.flush();
+    expect(paths()).toHaveLength(1);
+  });
+
+  it("is not said to be anything where nobody answers, and is asked about under its own name", async () => {
+    const { drive, files, paths } = begin();
+    drive.nextPut("silent");
+    const open = unknown(await saveState(files, ask()));
+    // Still nobody: still not known, and nothing more is sent.
+    expect(unknown(await askAgain(files, open, true))).toEqual(open);
+    drive.setSilent(false);
+    expect(await askAgain(files, open, true)).toMatchObject({ kind: "waiting" });
+    expect(drive.waiting()).toHaveLength(1);
+    drive.flush();
+    expect(await askAgain(files, open, true)).toMatchObject({ kind: "saved" });
+    expect(paths()).toHaveLength(1);
+  });
+
+  it("is only looked for where the drive may not be written to any more", async () => {
+    const { drive, files, paths } = begin();
+    drive.nextPut("silent");
+    const open = unknown(await saveState(files, ask()));
+    drive.setSilent(false);
+    const before = drive.calls.length;
+    expect(await askAgain(files, open, false)).toEqual({ kind: "unknown", open });
+    expect(drive.calls.slice(before).map(({ operation }) => operation)).toEqual(["files.ls"]);
+    drive.flush();
+    expect(await askAgain(files, open, false)).toMatchObject({ kind: "saved" });
+    expect(paths()).toHaveLength(1);
+  });
+
+  it("is found beside its name where another's file came first", async () => {
+    const { drive, files } = begin();
+    drive.nextPut("silent");
+    const open = unknown(await saveState(files, ask()));
+    drive.setSilent(false);
+    drive.write("harbor", open.path, textOfPanel(PANEL, 2));
+    expect((await askAgain(files, open, true)).kind).toBe("unknown");
+    drive.flush();
+    const end = await askAgain(files, open, true);
+    expect(end).toMatchObject({ kind: "saved", state: { path: expect.stringContaining("copy") } });
+  });
+
+  it("is told as not saved where it is out of the queue again", async () => {
+    const { drive, files, paths } = begin();
+    drive.nextPut("dropped");
+    await expect(saveState(files, ask())).rejects.toMatchObject({ outcome: "dropped" });
+    expect([paths(), drive.waiting()]).toEqual([[], []]);
+  });
+
+  it("counts up for another state that waits under the same name", async () => {
+    const { drive, files } = begin();
+    drive.nextPut("failed");
+    await saveState(files, ask());
+    const folder = { path: "files/panels/Dawn-bird-count" };
+    await saveState(files, ask({ folder, text: textOfPanel(PANEL, 2) }));
+    drive.flush();
+    expect(Object.values(drive.files("harbor")).sort()).toEqual([
+      textOfPanel(PANEL),
+      textOfPanel(PANEL, 2),
+    ]);
   });
 });
 

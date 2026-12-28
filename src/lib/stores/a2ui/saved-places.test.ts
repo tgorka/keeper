@@ -11,6 +11,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { createMemoryDrive, type MemoryDomain } from "@/lib/stores/a2ui/memory-drive";
 import {
+  askedAtTheSave,
   askedPlace,
   placeKey,
   readersSentence,
@@ -125,6 +126,16 @@ describe("the choice of this device", () => {
     expect(readCookies().toLowerCase()).not.toMatch(/teal|sedge|plover/);
   });
 
+  it("looks for saved states on every drive it saved to, not only the last", async () => {
+    const third = { ...GROUP, name: "saltmarsh", displayName: "Salt marsh" };
+    const drive = over(OWN, GROUP, third);
+    const { places } = await savePlaces(drive.client);
+    for (const place of places.filter(({ own }) => !own)) await rememberPlace(place);
+    const names = (await readPlaces(drive.client)).map(({ domain }) => domain);
+    expect(names).toEqual(["harbor", "marshwatch", "saltmarsh"]);
+    expect((await askedPlace(places)).place?.domain).toBe("saltmarsh");
+  });
+
   it("looks for saved states on the own drive and the chosen one, reached or not", async () => {
     const drive = over(OWN, GROUP);
     const names = async () => (await readPlaces(drive.client)).map(({ domain }) => domain);
@@ -134,5 +145,52 @@ describe("the choice of this device", () => {
     await rememberPlace(group);
     drive.setState("offline");
     expect(await names()).toEqual(["harbor", "marshwatch"]);
+  });
+});
+
+describe("the drive as the save is pressed", () => {
+  const shownGroup = async (drive: ReturnType<typeof over>) => {
+    const group = (await savePlaces(drive.client)).places.find(({ own }) => !own);
+    if (!group) throw new Error("the group's");
+    return group;
+  };
+
+  it("is taken where nothing changed since it was shown", async () => {
+    const drive = over(OWN, GROUP);
+    const shown = await shownGroup(drive);
+    expect(await askedAtTheSave(drive.client, shown)).toEqual({ same: shown });
+  });
+
+  it("is asked for anew where others read it now", async () => {
+    const drive = over(OWN, GROUP);
+    const shown = await shownGroup(drive);
+    drive.setDomains([OWN, { ...GROUP, readers: [...(GROUP.readers ?? []), "Knot"] }]);
+    const anew = await askedAtTheSave(drive.client, shown);
+    expect(anew).toMatchObject({ question: { why: "readers_differ", place: null } });
+  });
+
+  it("is asked for anew where the own one is no longer the person's alone", async () => {
+    const drive = over(OWN);
+    const own = (await savePlaces(drive.client)).places[0];
+    if (!own) throw new Error("the own one");
+    drive.setDomains([{ ...OWN, readers: ["Wren", "Teal"] }]);
+    expect(await askedAtTheSave(drive.client, own)).toMatchObject({
+      question: { why: "readers_differ" },
+    });
+  });
+
+  it.each([
+    ["its server's yes is gone", [{ ...GROUP, saidOutside: undefined }], "old_server"],
+    ["it is not on this device any more", [], "not_connected"],
+    ["another drive is still there", [OWN], undefined],
+  ] as const)("is asked for anew where %s", async (_, domains, none) => {
+    const drive = over(OWN, GROUP);
+    const shown = await shownGroup(drive);
+    drive.setDomains(domains);
+    const anew = await askedAtTheSave(drive.client, shown);
+    expect(anew).toEqual({
+      places: expect.any(Array),
+      question: { why: "gone", place: null, ...(none && { none }) },
+    });
   });
 });

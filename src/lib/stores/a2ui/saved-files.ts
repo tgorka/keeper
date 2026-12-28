@@ -22,6 +22,7 @@ import {
   readFileName,
 } from "@/lib/stores/a2ui/saved-names";
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
+import { logSaved } from "@/lib/stores/a2ui/saved-states";
 
 /** What is asked of a drive here. */
 export type StateFiles = Pick<PageFiles, "list" | "folder" | "put" | "bring" | "text">;
@@ -170,24 +171,41 @@ export interface NewState {
   readonly folder: { readonly path: string } | { readonly wanted: string };
   readonly name: string;
   readonly at: Date;
-  /** The whole text, as `a2ui.state_export` made it; a second try gives the same one. */
+  /** The whole text, as `a2ui.state_export` made it. */
   readonly text: string;
 }
 
-export interface SavedFile {
-  readonly state: FileState;
+/** A file that was sent and of which nobody said yet what became of it: its place and its very bytes. */
+export interface OpenSave {
+  readonly place: DrivePlace;
   readonly folder: string;
-  /** The drive has it; `false`: this device sends it when it can. */
-  readonly there: boolean;
-  /** Somebody of the drive decides first whether it is taken. */
-  readonly proposed: boolean;
+  readonly path: string;
+  readonly name: string;
+  readonly at: Date;
+  readonly text: string;
 }
+
+export type SaveEnd =
+  /** The drive has it. */
+  | { readonly kind: "saved"; readonly place: DrivePlace; readonly state: FileState }
+  /** It lies in this device's queue, or somebody of the drive decides first (`proposed`). */
+  | {
+      readonly kind: "waiting";
+      readonly place: DrivePlace;
+      readonly name: string;
+      readonly proposed: boolean;
+      /** The drive's server refused it for now: why. It stays in the queue and is sent again. */
+      readonly refused: string | null;
+    }
+  /** It may be on the drive, in the queue or nowhere; {@link askAgain} asks. */
+  | { readonly kind: "unknown"; readonly open: OpenSave };
+
+const fold = (name: string) => name.normalize("NFC").toLowerCase();
 
 /** The folder a new panel gets: one of that name nobody else's states lie in. */
 async function freeFolder(files: StateFiles, { place, panelId }: NewState, wanted: string) {
   const { drive } = place;
   const found = (await files.list({ drive, path: PANELS_FOLDER })) ?? [];
-  const fold = (name: string) => name.normalize("NFC").toLowerCase();
   for (let again = 1; again <= MOST_OF_A_NAME; again += 1) {
     const name = folderName(wanted, again);
     const taken = found.find((one) => fold(one.name) === fold(name));
@@ -201,48 +219,130 @@ async function freeFolder(files: StateFiles, { place, panelId }: NewState, wante
 }
 
 /**
- * Writes one new file and answers where it lies. Never over another: where the name is taken it is counted
- * up, but for a file that holds these very bytes, which is this save, tried again after an answer that was
- * lost.
+ * The file of these very bytes in its folder: under its own name, or beside it where the drive put a copy.
+ * `taken`: another file has the name. `null`: it is not there, or nobody can say.
  */
-export async function saveState(files: StateFiles, ask: NewState): Promise<SavedFile> {
-  const { place, name, at, text } = ask;
+async function findOwn(
+  files: StateFiles,
+  { place, folder, path, text }: OpenSave,
+): Promise<FileEntry | "taken" | null> {
+  const listed = statesIn((await files.list({ drive: place.drive, path: folder })) ?? []);
+  const own = path.slice(folder.length + 1);
+  const stem = fold(own).replace(/\.panel\.json$/, "");
+  let taken = false;
+  for (const entry of listed) {
+    const named = fold(entry.name) === fold(own);
+    if (!named && !fold(entry.name).startsWith(`${stem}.panel`)) continue;
+    if ((await textOf(files, entry.id)) === text) return entry;
+    taken ||= named;
+  }
+  return taken ? "taken" : null;
+}
+
+/** Refusals of a put that come before anything is queued. */
+const surelyNot = ({ kind }: FileRefusal): boolean =>
+  ["not_understood", "outdated", "not_held"].includes(kind);
+
+/**
+ * Sends the file once. `sent`: it was sent before, and what became of that is not known; a name that is taken
+ * and in no listing is then its own, which waits. `taken`: another's has the name.
+ */
+async function attempt(
+  files: StateFiles,
+  open: OpenSave,
+  sent: boolean,
+): Promise<SaveEnd | "taken"> {
+  const { place, path, name, at, text } = open;
+  const saved = (id: string, where: string): SaveEnd => ({
+    kind: "saved",
+    place,
+    state: { from: "drive", id, place, name, at, path: where },
+  });
+  const waiting = (proposed = false, refused: string | null = null): SaveEnd => ({
+    kind: "waiting",
+    place,
+    name,
+    proposed,
+    refused,
+  });
+  const unknown: SaveEnd = { kind: "unknown", open };
+  /** Looks for it on the drive; a drive that cannot be looked at says nothing. */
+  const look = () =>
+    findOwn(files, open).catch((error: unknown) => {
+      logSaved("a2ui.save_look", error);
+      return undefined;
+    });
+  try {
+    // An agent drew what is in it: it is not the person's own writing.
+    const put = await files.put({ drive: place.drive, path }, new TextEncoder().encode(text), {
+      written: false,
+    });
+    if (put.kind === "saved") return saved(put.entryId, path);
+    if (put.kind === "waiting") return waiting(put.proposed);
+    // The name was taken meanwhile, and the drive laid these bytes beside it.
+    const own = await look();
+    return own && own !== "taken" ? saved(own.id, own.path) : unknown;
+  } catch (error: unknown) {
+    const refusal = refusalOf(error);
+    logSaved("a2ui.save_put", refusal);
+    // Taken out again, its name was free: nothing of it is left, the one sent before included.
+    if (refusal.outcome === "dropped" || (!sent && surelyNot(refusal))) throw refusal;
+    // It may have been queued before it failed, or the answer alone was lost.
+    const own = await look();
+    if (own && own !== "taken") return saved(own.id, own.path);
+    if (refusal.outcome === "refused") return waiting(false, driveSentence(refusal));
+    if (refusal.kind !== "exists") return unknown;
+    // The first time these bytes were sent, and to a name that has another's: nothing of them is there.
+    if (!sent) return "taken";
+    return own === null ? waiting() : unknown;
+  }
+}
+
+/**
+ * Asks what became of a file that was sent: looks for it, and where it is not there sends it once more, the same
+ * bytes under the same name, which makes no second one. `maySend: false` only looks: the drive may not be
+ * written to any more.
+ */
+export async function askAgain(
+  files: StateFiles,
+  open: OpenSave,
+  maySend: boolean,
+): Promise<SaveEnd> {
+  if (maySend) {
+    const end = await attempt(files, open, true);
+    return end === "taken" ? { kind: "unknown", open } : end;
+  }
+  const own = await findOwn(files, open).catch((error: unknown) => {
+    logSaved("a2ui.save_look", error);
+    return null;
+  });
+  if (own === null || own === "taken") return { kind: "unknown", open };
+  const { place, name, at } = open;
+  const state: FileState = { from: "drive", id: own.id, place, name, at, path: own.path };
+  return { kind: "saved", place, state };
+}
+
+/**
+ * Writes one new file, never over another: where somebody else's has the name it is counted up. Throws only
+ * where nothing was sent; whatever else goes wrong is told as what is known of it.
+ */
+export async function saveState(files: StateFiles, ask: NewState): Promise<SaveEnd> {
+  const { place, at, text } = ask;
   const { drive } = place;
   const folder =
-    "path" in ask.folder ? ask.folder.path : await freeFolder(files, ask, ask.folder.wanted);
+    "path" in ask.folder
+      ? ask.folder.path
+      : ((await folderOf(files, place, ask.panelId, ask.folder.wanted))?.path ??
+        (await freeFolder(files, ask, ask.folder.wanted)));
   await files.folder(drive, folder);
-  const bytes = new TextEncoder().encode(text);
-  const saved = (id: string, path: string, there: boolean, proposed = false): SavedFile => ({
-    state: {
-      from: "drive",
-      id,
-      place,
-      name: readFileName(path.slice(folder.length + 1)).name,
-      at,
-      path,
-    },
-    folder,
-    there,
-    proposed,
-  });
   for (let again = 1; again <= MOST_OF_A_NAME; again += 1) {
-    const file = fileName(at, name, again);
-    const path = `${folder}/${file}`;
-    try {
-      // An agent drew what is in it: it is not the person's own writing.
-      const put = await files.put({ drive, path }, bytes, { written: false });
-      if (put.kind === "copy") throw new FileRefusal("exists", "the name was taken meanwhile");
-      const waits = put.kind === "waiting";
-      return saved(put.entryId, path, !waits, waits && put.proposed);
-    } catch (error: unknown) {
-      if (refusalOf(error).kind !== "exists") throw error;
-      const listed = (await files.list({ drive, path: folder })) ?? [];
-      const fold = (one: string) => one.normalize("NFC").toLowerCase();
-      const there = listed.find((one) => fold(one.name) === fold(file));
-      if (there !== undefined && (await textOf(files, there.id)) === text) {
-        return saved(there.id, there.path, true);
-      }
-    }
+    const file = fileName(at, ask.name, again);
+    const { name } = readFileName(file);
+    const open: OpenSave = { place, folder, path: `${folder}/${file}`, name, at, text };
+    const end = await attempt(files, open, false);
+    if (end === "taken") continue;
+    // Its own name tells whether it waits: asked at once, so that few are left open.
+    return end.kind === "unknown" ? askAgain(files, open, true) : end;
   }
   throw new FileRefusal("exists", "every number of this name is taken");
 }

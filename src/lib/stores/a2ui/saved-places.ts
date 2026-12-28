@@ -10,9 +10,13 @@ import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import type { CoreClient } from "@/lib/core";
 import type { DomainAnswer } from "@/lib/core/gen/modules/accounts";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
+import { apart } from "@/lib/stores/a2ui/saved-names";
 
 /** The drive that holds keeper's own logs: nobody writes there. */
 const RESERVED_DRIVE = "logs";
+
+/** The longest name of a drive or a person that is shown whole. */
+const NAME_SHOWN = 60;
 
 export interface Reader {
   readonly id: string;
@@ -81,13 +85,18 @@ async function drivesHere(client: Pick<CoreClient, "call">) {
     const known = told.domains.find((one) => one.name === domain);
     if (server === undefined || known === undefined || drive === RESERVED_DRIVE) return [];
     const alone = roots.filter((one) => one.domain === domain && one.drive !== RESERVED_DRIVE);
+    // The names are other people's text: they stand in keeper's own sentences.
+    const domainName = apart(known.displayName, NAME_SHOWN);
+    const readers = known.members?.map(({ actorId: id, name, me }) => {
+      return { id, name: apart(name, NAME_SHOWN), me };
+    });
     const place: DrivePlace = {
       server,
       domain,
       drive,
-      label: alone.length > 1 ? `${known.displayName} › ${drive}` : known.displayName,
+      label: alone.length > 1 ? `${domainName} › ${apart(drive, NAME_SHOWN)}` : domainName,
       own: isOwn(known),
-      readers: known.members?.map(({ actorId: id, name, me }) => ({ id, name, me })) ?? null,
+      readers: readers ?? null,
     };
     return [{ place, known, writable: write.writable }];
   });
@@ -114,13 +123,11 @@ export async function savePlaces(client: Pick<CoreClient, "call">): Promise<Save
   return places.length === 0 ? none("readers_unknown") : { places, why: null };
 }
 
-/** The drives saved states are looked for in: the person's own and the one chosen last, reached or not. */
+/** The drives saved states are looked for in: the person's own and those this device saved to, reached or not. */
 export async function readPlaces(client: Pick<CoreClient, "call">): Promise<readonly DrivePlace[]> {
   const { drives } = await drivesHere(client);
-  const last = chosenLast();
-  return drives
-    .map(({ place }) => place)
-    .filter((place) => place.own || (last !== null && last.at === placeKey(place)));
+  const used = chosenLast()?.used ?? [];
+  return drives.map(({ place }) => place).filter((one) => one.own || used.includes(placeKey(one)));
 }
 
 /** Who reads `place`, as a sentence. */
@@ -138,11 +145,16 @@ export function readersSentence({ label, own, readers }: DrivePlace): string {
 const COOKIE = "keeper_a2ui_save_place";
 const YEAR = 60 * 60 * 24 * 365;
 
+/** How many drives are remembered: what a cookie has room for. */
+const USED_MAX = 6;
+
 interface Chosen {
   /** {@link placeKey} of the drive. */
   readonly at: string;
   /** {@link readersMark} of who read it then. */
   readonly readers: string;
+  /** Every drive saved to, the last first. */
+  readonly used: readonly string[];
 }
 
 /** A mark of who reads a drive, of which nobody is read back. */
@@ -162,8 +174,9 @@ function chosenLast(): Chosen | null {
   try {
     const kept: unknown = JSON.parse(decodeURIComponent(pair.slice(COOKIE.length + 1)));
     if (!Array.isArray(kept)) return null;
-    const [at, readers] = kept as unknown[];
-    return typeof at === "string" && typeof readers === "string" ? { at, readers } : null;
+    const [readers, ...used] = kept.filter((one) => typeof one === "string");
+    const [at] = used;
+    return at === undefined || readers === undefined ? null : { at, readers, used };
   } catch {
     return null;
   }
@@ -171,7 +184,10 @@ function chosenLast(): Chosen | null {
 
 /** Keeps the person's choice of a drive for this device, with who read it then: neither a name nor a title. */
 export async function rememberPlace(place: DrivePlace): Promise<void> {
-  const kept = JSON.stringify([placeKey(place), await readersMark(place.readers)]);
+  const at = placeKey(place);
+  const before = (chosenLast()?.used ?? []).filter((one) => one !== at);
+  const used = [at, ...before].slice(0, USED_MAX);
+  const kept = JSON.stringify([await readersMark(place.readers), ...used]);
   writeCookie(`${COOKIE}=${encodeURIComponent(kept)}; path=/; max-age=${YEAR}; samesite=lax`);
 }
 
@@ -179,11 +195,36 @@ export async function rememberPlace(place: DrivePlace): Promise<void> {
 export interface PlaceQuestion {
   /**
    * `first`: this device saved to no drive yet, or that one is gone. `readers_changed`: others read it
-   * now than when it was chosen. `kept`: the choice stands, and is only shown.
+   * now than when it was chosen. `kept`: the choice stands, and is only shown. The other two are asked at
+   * the save itself, which was not done: `readers_differ` from those that were shown, and `gone`, the drive
+   * takes no panel any more.
    */
-  readonly why: "first" | "readers_changed" | "kept";
+  readonly why: "first" | "readers_changed" | "kept" | "readers_differ" | "gone";
   /** What is proposed; `null` where the person has to say it: never a drive others read. */
   readonly place: DrivePlace | null;
+  /** Of `gone`: why no drive takes one, where none does. */
+  readonly none?: WhyNoDrive;
+}
+
+/**
+ * Whether `shown` is still what the person was told as they pressed `Save state`: the drive, its server's yes and
+ * who reads it. Else the question to ask anew, over the drives there are now.
+ */
+export async function askedAtTheSave(
+  client: Pick<CoreClient, "call">,
+  shown: DrivePlace,
+): Promise<
+  | { readonly same: DrivePlace }
+  | { readonly places: readonly DrivePlace[]; readonly question: PlaceQuestion }
+> {
+  const { places, why } = await savePlaces(client);
+  const now = places.find((place) => placeKey(place) === placeKey(shown));
+  if (now === undefined) {
+    return { places, question: { why: "gone", place: null, ...(why && { none: why }) } };
+  }
+  const [before, after] = await Promise.all([readersMark(shown.readers), readersMark(now.readers)]);
+  if (before === after && shown.own === now.own) return { same: now };
+  return { places, question: { why: "readers_differ", place: null } };
 }
 
 export async function askedPlace(places: readonly DrivePlace[]): Promise<PlaceQuestion> {

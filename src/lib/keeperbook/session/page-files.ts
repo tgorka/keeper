@@ -59,10 +59,16 @@ export type RefusalKind =
 
 export class FileRefusal extends Error {
   readonly kind: RefusalKind;
-  constructor(kind: RefusalKind, message: string) {
+  /**
+   * What the drive answered of a put: `refused` stays in this device's queue and is asked again by the next
+   * flush, `dropped` is out of it. `null` where it was no answer of the drive's.
+   */
+  readonly outcome: "refused" | "dropped" | null;
+  constructor(kind: RefusalKind, message: string, outcome: FileRefusal["outcome"] = null) {
     super(message);
     this.name = "FileRefusal";
     this.kind = kind;
+    this.outcome = outcome;
   }
 }
 
@@ -191,7 +197,7 @@ function putResult(answer: unknown): PutResult {
   const contentId = textIn(bag, "content_id");
   if (outcome === "refused" || outcome === "dropped") {
     const why = textIn(bag, "refused") ?? textIn(bag, "dropped") ?? "";
-    throw new FileRefusal(FORBIDDEN.test(why) ? "forbidden" : "other", why);
+    throw new FileRefusal(FORBIDDEN.test(why) ? "forbidden" : "other", why, outcome);
   }
   if (outcome === "conflict_copy") return { kind: "copy", contentId };
   const made = isBag(bag.recreated) ? textIn(bag.recreated, "entry_id") : null;

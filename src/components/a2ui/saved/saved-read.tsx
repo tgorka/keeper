@@ -22,14 +22,19 @@ import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import type { SavedPart, StateCheckOutput } from "@/lib/core/gen/modules/a2ui";
 import { driveSentence, textOf } from "@/lib/stores/a2ui/saved-files";
+import { apart } from "@/lib/stores/a2ui/saved-names";
 import {
   checked,
+  deviceStates,
   logSaved,
+  madeRoom,
   restoredBeside,
   restoredHere,
   type StateSource,
+  savedIn,
   whyNot,
   whyNotDrawn,
+  whyNotReplaced,
 } from "@/lib/stores/a2ui/saved-states";
 import { differencesOf, valuesOf } from "@/lib/stores/a2ui/saved-values";
 import { a2uiApp, holdBeside, slotOfSurface } from "@/lib/stores/a2ui-app";
@@ -41,7 +46,7 @@ import { filesOf, type SavedRow } from "./use-panel-states";
 
 const SavedDrawing = lazy(() => import("./saved-drawing"));
 
-/** How long the panel may go on changing before what differs is asked again. */
+/** How long after a change of the panel what differs is asked again. */
 const ASK_AGAIN_MS = 400;
 
 const LOST: Record<SavedPart, string> = {
@@ -62,38 +67,66 @@ async function sourceOf(row: SavedRow): Promise<StateSource> {
   return { text: await textOf(filesOf(coreClient(), row.place), row.id) };
 }
 
-/** The state of `row` and what Rust says of it, asked again as the panel `revision`s. */
+/**
+ * The state of `row` and what Rust says of it, asked again as the panel `revision`s. While one answer is on its
+ * way the next is not asked for, and a panel that changes all the time is asked about all the same.
+ */
 function useRead(row: SavedRow, revision: number): [Read, () => void] {
   const [read, setRead] = useState<Read>({ kind: "reading" });
-  const [round, setRound] = useState(0);
-  const source = useRef<StateSource | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `revision` and `round` are the asks to look again
+  const look = useRef<(wait: number) => void>(() => undefined);
   useEffect(() => {
     let live = true;
-    const ask = async () => {
+    let asking = false;
+    let wanted = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let source: StateSource | null = null;
+    const ask = async (): Promise<Read> => {
       try {
-        source.current ??= await sourceOf(row);
+        source ??= await sourceOf(row);
       } catch (error: unknown) {
         logSaved("a2ui.saved_read", error);
-        if (live) setRead({ kind: "failed", why: driveSentence(error) });
-        return;
+        return { kind: "failed", why: driveSentence(error) };
       }
       try {
-        const answer = await checked(source.current);
-        if (live) setRead({ kind: "read", source: source.current, answer });
+        return { kind: "read", source, answer: await checked(source) };
       } catch (error: unknown) {
         logSaved("a2ui.state_check", error);
-        const why = whyNot(error, "keeper could not read this state.");
-        if (live) setRead({ kind: "failed", why });
+        return { kind: "failed", why: whyNot(error, "keeper could not read this state.") };
       }
     };
-    const timer = setTimeout(() => void ask(), source.current === null ? 0 : ASK_AGAIN_MS);
+    const run = async () => {
+      timer = null;
+      asking = true;
+      wanted = false;
+      const next = await ask();
+      asking = false;
+      if (!live) return;
+      setRead((was) => {
+        const saved = was.kind === "read" ? was.answer.saved : undefined;
+        // A saved state never changes, so its drawing is not made anew.
+        if (next.kind !== "read" || !next.answer.saved || !saved) return next;
+        return { ...next, answer: { ...next.answer, saved } };
+      });
+      if (wanted) later(ASK_AGAIN_MS);
+    };
+    const later = (wait: number) => {
+      if (asking) wanted = true;
+      else timer ??= setTimeout(() => void run(), wait);
+    };
+    look.current = later;
+    later(0);
     return () => {
       live = false;
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
     };
-  }, [row, revision, round]);
-  return [read, () => setRound((was) => was + 1)];
+  }, [row]);
+  const seen = useRef(revision);
+  useEffect(() => {
+    if (seen.current === revision) return;
+    seen.current = revision;
+    look.current(ASK_AGAIN_MS);
+  }, [revision]);
+  return [read, useCallback(() => look.current(0), [])];
 }
 
 /** Values as a list, where there is no drawing. */
@@ -106,8 +139,12 @@ function Values({ state }: { state: Record<string, unknown> }) {
       <dl className="m-0 flex flex-col gap-2">
         {rows.map(({ path, heading, saved }) => (
           <div key={path} className="flex min-w-0 flex-col">
-            <dt className="min-w-0 break-words text-meta text-muted-foreground">{heading}</dt>
-            <dd className="m-0 min-w-0 break-words text-sm">{saved ?? "none"}</dd>
+            <dt className="min-w-0 break-words text-meta text-muted-foreground">
+              <bdi>{heading}</bdi>
+            </dt>
+            <dd className="m-0 min-w-0 break-words text-sm">
+              {saved === null ? "none" : <bdi>{saved}</bdi>}
+            </dd>
           </div>
         ))}
       </dl>
@@ -160,13 +197,13 @@ function Differences({ answer, surfaceId }: { answer: StateCheckOutput; surfaceI
             {rows.map(({ path, heading, saved, now: present, change }) => (
               <tr key={path} className="border-b border-border/60 align-top">
                 <th scope="row" className="break-words py-1.5 pr-2 text-left font-normal">
-                  {heading}
+                  <bdi>{heading}</bdi>
                 </th>
                 <td className="break-words py-1.5 pr-2 tabular-nums">
-                  {change === "added" ? <Word>Not there</Word> : (saved ?? <Word>none</Word>)}
+                  {change === "added" ? <Word>Not there</Word> : <Side value={saved} />}
                 </td>
                 <td className="break-words py-1.5 tabular-nums">
-                  {change === "removed" ? <Word>Removed</Word> : (present ?? <Word>none</Word>)}
+                  {change === "removed" ? <Word>Removed</Word> : <Side value={present} />}
                 </td>
               </tr>
             ))}
@@ -181,6 +218,9 @@ function Differences({ answer, surfaceId }: { answer: StateCheckOutput; surfaceI
 const Word = ({ children }: { children: ReactNode }) => (
   <span className="text-muted-foreground italic">{children}</span>
 );
+
+const Side = ({ value }: { value: string | null }) =>
+  value === null ? <Word>none</Word> : <bdi>{value}</bdi>;
 
 export function SavedRead({
   row,
@@ -224,11 +264,8 @@ export function SavedRead({
       await run();
     } catch (error: unknown) {
       logSaved("a2ui.surface_restore", error);
-      const fallback =
-        what === "here"
-          ? "keeper could not restore it. Nothing was replaced."
-          : "keeper could not restore it.";
-      setRefused(whyNot(error, fallback));
+      const why = what === "here" ? whyNotReplaced : whyNot;
+      setRefused(why(error, "keeper could not restore it."));
       // What is there now may be another state, or this one may be gone.
       again();
     } finally {
@@ -238,27 +275,33 @@ export function SavedRead({
   const beside = () =>
     act("beside", async () => {
       if (read.kind !== "read") return;
-      const { surface_id: copy } = await restoredBeside(read.source);
+      // Asked before: the panel may go while its copy is drawn.
       const slot = surfaceId === null ? null : slotOfSurface(surfaceId);
+      const { surface_id: copy } = await restoredBeside(read.source);
       if (slot !== null) holdBeside(copy, slot);
-      sayBeside(row.name);
+      void sayBeside(row.name, copy);
       onDone(null);
     });
   const inPlace = useCallback(
     async (source: StateSource, target: string): Promise<Notice> => {
+      const saved = async () => savedIn(await deviceStates(target));
+      const before = await saved().catch((): readonly string[] => []);
       const { undo } = await restoredHere(source, target);
-      if (!undo) return { text: `“${row.name}” is restored.` };
+      const after = await saved().catch(() => before);
+      const room = madeRoom(before.filter((one) => !after.includes(one)).length);
+      const done = `“${apart(row.name)}” is restored.`;
+      if (!undo) return { text: done, surfaceId: target };
+      const kept = "Your previous state is under Kept on this device.";
       return {
-        text: `“${row.name}” is restored. Your previous state is under Kept on this device.`,
+        text: [done, kept, room].filter((part) => part !== null).join(" "),
+        surfaceId: target,
         undo: async () => {
           try {
             await restoredHere({ kept_id: undo }, target);
-            onDone({ text: "Your previous state is back." });
+            onDone({ text: "Your previous state is back.", surfaceId: target });
           } catch (error: unknown) {
             logSaved("a2ui.surface_restore", error);
-            onDone({
-              text: whyNot(error, "keeper could not bring it back. Nothing was replaced."),
-            });
+            onDone({ text: whyNotReplaced(error, "keeper could not bring it back.") });
           }
         },
       };
@@ -288,7 +331,9 @@ export function SavedRead({
           id={about}
           className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5 text-sm"
         >
-          <strong className="min-w-0 break-words font-semibold">{row.name}</strong>
+          <strong className="min-w-0 break-words font-semibold">
+            <bdi>{row.name}</bdi>
+          </strong>
           <span className="inline-flex shrink-0 items-center gap-1 font-medium text-primary">
             <Clock className="size-3.5" aria-hidden />
             Read only

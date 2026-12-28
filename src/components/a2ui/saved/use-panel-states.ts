@@ -3,7 +3,7 @@
  * device from Rust, those on a drive from its folder. Each part is read, fails and is read again by itself,
  * so a drive that is not reached hides nothing that is here.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
 import {
@@ -43,6 +43,9 @@ export interface PanelStates {
   /** How many there are; `null` while that is not known for certain. */
   readonly count: number | null;
 }
+
+/** How long what an agent's redraws leave is gathered before the kept states are read again. */
+const REDRAWN_MS = 500;
 
 const NOTHING_YET: PanelStates = {
   panelId: null,
@@ -86,8 +89,9 @@ const countOf = ({ device, drives, drivesFailed }: Omit<PanelStates, "count">): 
       : device.states.length + drives.reduce((sum, { states }) => sum + states.length, 0);
 
 /**
- * The states of the panel `surfaceId` shows, `title` being its name; of every panel for `null`. `revision`
- * reads them again: a new definition of the panel may have left a state behind.
+ * The states of the panel `surfaceId` shows, `title` being its name; of every panel for `null`. A new
+ * `revision` of the panel's definition may have left a state on this device, and nothing on a drive: only
+ * those here are read again then, once for all the redraws of a moment.
  */
 export function usePanelStates(
   surfaceId: string | null,
@@ -95,58 +99,82 @@ export function usePanelStates(
   revision: number,
 ): PanelStates & { reload: () => Promise<PanelStates> } {
   const [states, setStates] = useState<PanelStates>(NOTHING_YET);
-  const asked = useRef(0);
+  // The last reading of each part counts, whichever answers first.
+  const asked = useRef({ device: 0, drives: 0 });
   const name = useRef(title);
   name.current = title;
-  const reload = useCallback(async (): Promise<PanelStates> => {
-    asked.current += 1;
-    const mine = asked.current;
-    let read: Omit<PanelStates, "count"> = NOTHING_YET;
-    const tell = (part: Partial<PanelStates>) => {
-      read = { ...read, ...part };
-      // What was read before stands until all of this is, so a list under the person's hand does not blink.
-      if (mine === asked.current) {
-        setStates((was) => {
-          const next = {
-            ...read,
-            device: read.device ?? was.device,
-            drives: read.drives ?? was.drives,
-          };
-          return { ...next, count: countOf(next) };
-        });
+  const { readDevice, reload } = useMemo(() => {
+    const tell = (part: Partial<PanelStates>) =>
+      setStates((was) => {
+        const next = { ...was, ...part };
+        return { ...next, count: countOf(next) };
+      });
+    const readDevice = async (): Promise<Pick<PanelStates, "panelId" | "device">> => {
+      asked.current.device += 1;
+      const mine = asked.current.device;
+      let read: Pick<PanelStates, "panelId" | "device">;
+      try {
+        const { panelId, states: kept, typedDropped } = await deviceStates(surfaceId);
+        read = { panelId, device: { states: kept, typedDropped } };
+      } catch (error: unknown) {
+        logSaved("a2ui.kept_list", error);
+        read = { panelId: null, device: "failed" };
       }
+      if (mine === asked.current.device) tell(read);
+      return read;
     };
-    try {
-      const { panelId, states: kept, typedDropped } = await deviceStates(surfaceId);
-      tell({ panelId, device: { states: kept, typedDropped } });
-    } catch (error: unknown) {
-      logSaved("a2ui.kept_list", error);
-      tell({ device: "failed" });
-    }
-    try {
-      const { panelId } = read;
-      const client = coreClient();
-      // Without the panel's id no folder can be told for its own.
-      const known = surfaceId === null || panelId !== null;
-      const places = known ? await readPlaces(client) : [];
-      const drives = await Promise.all(
-        places.map((place) => driveGroup(client, place, panelId, name.current)),
-      );
-      tell({ drives, drivesFailed: false });
-    } catch (error: unknown) {
-      logSaved("a2ui.saved_places", error);
-      tell({ drives: [], drivesFailed: true });
-    }
-    return { ...read, count: countOf(read) };
+    const reload = async (): Promise<PanelStates> => {
+      asked.current.drives += 1;
+      const mine = asked.current.drives;
+      const here = await readDevice();
+      let there: Pick<PanelStates, "drives" | "drivesFailed">;
+      try {
+        const client = coreClient();
+        // Without the panel's id no folder can be told for its own.
+        const known = surfaceId === null || here.panelId !== null;
+        const places = known ? await readPlaces(client) : [];
+        const drives = await Promise.all(
+          places.map((place) => driveGroup(client, place, here.panelId, name.current)),
+        );
+        there = { drives, drivesFailed: false };
+      } catch (error: unknown) {
+        logSaved("a2ui.saved_places", error);
+        there = { drives: [], drivesFailed: true };
+      }
+      if (mine === asked.current.drives) tell(there);
+      const read = { ...here, ...there };
+      return { ...read, count: countOf(read) };
+    };
+    return { readDevice, reload };
   }, [surfaceId]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `revision` is the ask to read again
   useEffect(() => {
     void reload();
+    const mine = asked.current;
     return () => {
-      asked.current += 1;
+      mine.device += 1;
+      mine.drives += 1;
     };
-  }, [reload, revision]);
-  return { ...states, reload };
+  }, [reload]);
+
+  const seen = useRef(revision);
+  const again = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (seen.current === revision) return;
+    seen.current = revision;
+    // One that is set stands: a panel redrawn all the time is read all the same.
+    again.current ??= setTimeout(() => {
+      again.current = null;
+      void readDevice();
+    }, REDRAWN_MS);
+  }, [revision, readDevice]);
+  useEffect(
+    () => () => {
+      if (again.current !== null) clearTimeout(again.current);
+      again.current = null;
+    },
+    [],
+  );
+  return useMemo(() => ({ ...states, reload }), [states, reload]);
 }
 
 /** A row's own key: a kept state and a file never share one. */

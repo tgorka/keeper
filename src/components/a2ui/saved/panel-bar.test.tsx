@@ -34,12 +34,14 @@ import {
   type MemoryDrive,
 } from "@/lib/stores/a2ui/memory-drive";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
+import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
 import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import {
   createMemoryA2uiTransport,
   type MemoryA2uiTransport,
 } from "@/lib/stores/a2ui-memory-transport";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
+import { A2UI_CATALOG_ID } from "@/lib/stores/a2ui-transport";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import {
   BIRDS_COMPONENTS,
@@ -131,6 +133,7 @@ const saveNamed = async (name: string) => {
 beforeEach(() => {
   resetPanelsStoreForTest();
   forgetFoldersForTest();
+  forgetSavesForTest();
   writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
   shell.reported.length = 0;
   store = createMemoryA2uiTransport();
@@ -262,27 +265,296 @@ describe("the question before a save to a drive", () => {
     expect(within(changed).getByLabelText<HTMLSelectElement>("Place").value).toBe("");
   });
 
-  it("keeps the form where the drive fails, and makes one file of two tries", async () => {
+  it("finds a panel's folder on a drive it was not looked for in yet", async () => {
     await strip();
-    drive.loseNextAnswer();
     await saveNamed("At sunrise");
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("The drive cannot be reached right now.");
-    expect(within(await form()).getByLabelText("State name")).toHaveValue("At sunrise");
-    await press("Save state", await form());
     await screen.findByText(/is saved on Harbor/);
-    expect(Object.keys(drive.files("harbor"))).toHaveLength(1);
+    const [text = ""] = Object.values(drive.files("harbor"));
+    drive.write(MARSH.name, "files/panels/Birds-of-May/2026-05-02-0640-First.panel.json", text);
+    await press("Save state");
+    const asked = await form();
+    const place = within(asked).getByLabelText<HTMLSelectElement>("Place");
+    const marsh = within(asked).getByRole<HTMLOptionElement>("option", { name: "Marsh watch" });
+    await act(async () => fireEvent.change(place, { target: { value: marsh.value } }));
+    expect(await within(asked).findByText("files/panels/Birds-of-May")).toBeInTheDocument();
+    expect(within(asked).queryByLabelText("Folder of this panel")).toBeNull();
   });
+});
 
-  it("offers this device where the drive fails", async () => {
+describe("what the drive is at the press", () => {
+  /** The form over Marsh watch, its readers shown and the drive chosen. */
+  const chosen = async () => {
     await strip();
     await press("Save state");
     const asked = await form();
+    const place = within(asked).getByLabelText<HTMLSelectElement>("Place");
+    const marsh = within(asked).getByRole<HTMLOptionElement>("option", { name: "Marsh watch" });
+    await act(async () => fireEvent.change(place, { target: { value: marsh.value } }));
+    return asked;
+  };
+  const written = () => drive.calls.filter(({ operation }) => /put|mkdir/.test(operation));
+
+  it.each<[string, () => void, RegExp, string[]]>([
+    [
+      "has other readers",
+      () => drive.setDomains([HARBOR, { ...MARSH, readers: ["Heron", "Bittern"] }]),
+      /^Who reads Marsh watch has just changed\. Nothing was saved\./,
+      ["Harbor", "Marsh watch", "This device only"],
+    ],
+    [
+      "is gone",
+      () => drive.setDomains([HARBOR]),
+      /^Marsh watch takes no saved panels any more\. Nothing was saved\./,
+      ["Harbor", "This device only"],
+    ],
+    [
+      "has a server that takes it back",
+      () => drive.setDomains([HARBOR, { ...MARSH, saidOutside: undefined }]),
+      /^Marsh watch takes no saved panels any more\. Nothing was saved\./,
+      ["Harbor", "This device only"],
+    ],
+    [
+      "is not reached, nor any other",
+      () => drive.setState("offline"),
+      /^The drive cannot be reached right now\. Nothing was saved\./,
+      ["Harbor", "Marsh watch", "This device only"],
+    ],
+  ])("writes nothing where it %s, says so and asks again", async (_, change, why, places) => {
+    const asked = await chosen();
+    change();
+    await press("Save state", asked);
+    expect(await within(asked).findByRole("alert")).toHaveTextContent(why);
+    const place = within(asked).getByLabelText<HTMLSelectElement>("Place");
+    expect(place.value).toBe("");
+    expect(place).toHaveFocus();
+    const offered = [...place.options].filter(({ disabled }) => !disabled);
+    expect(offered.map(({ text }) => text)).toEqual(places);
+    expect(within(asked).getByRole("button", { name: "Save state" })).toBeDisabled();
+    expect(written()).toEqual([]);
+    expect(drive.files(MARSH.name)).toEqual({});
+  });
+
+  it("goes on once the person chose again among those it has now", async () => {
+    const asked = await chosen();
+    drive.setDomains([HARBOR, { ...MARSH, readers: ["Heron", "Bittern"] }]);
+    await press("Save state", asked);
+    const place = within(asked).getByLabelText<HTMLSelectElement>("Place");
+    await waitFor(() => expect(place.value).toBe(""));
+    const marsh = within(asked).getByRole<HTMLOptionElement>("option", { name: "Marsh watch" });
+    await act(async () => fireEvent.change(place, { target: { value: marsh.value } }));
+    expect(place).toHaveAccessibleDescription(/People: you, Bittern\./);
+    await press("Save state", asked);
+    expect(await screen.findByText(/is saved on Marsh watch\./)).toBeInTheDocument();
+  });
+});
+
+describe("a save that does not end well", () => {
+  const UNKNOWN = /keeper does not know whether “At sunrise” reached Harbor\./;
+  const files = () => Object.keys(drive.files("harbor"));
+
+  it("is told as saved where the answer alone was lost", async () => {
+    await strip();
+    drive.nextPut("lost");
+    await saveNamed("At sunrise");
+    expect(await screen.findByText("“At sunrise” is saved on Harbor.")).toBeInTheDocument();
+    expect(await row("At sunrise")).toHaveFocus();
+    expect(files()).toHaveLength(1);
+  });
+
+  it("is told as waiting where it failed after it was queued, and arrives once", async () => {
+    await strip();
+    drive.nextPut("failed");
+    await saveNamed("At sunrise");
+    expect(
+      await screen.findByText(
+        "“At sunrise” waits on this device and goes to Harbor as soon as it can.",
+      ),
+    ).toBeInTheDocument();
+    expect(drive.waiting()).toHaveLength(1);
+    drive.flush();
+    expect(files()).toHaveLength(1);
+    await press(/^Saved states/);
+    await press(/^Saved states/);
+    expect(await row("At sunrise")).toBeInTheDocument();
+  });
+
+  it("says why where the server refused it, and that it waits", async () => {
+    await strip();
+    drive.nextPut("refused");
+    await saveNamed("At sunrise");
+    expect(
+      await screen.findByText(
+        "“At sunrise” waits on this device, for Harbor did not take it. You may not write to this drive.",
+      ),
+    ).toBeInTheDocument();
+    expect(drive.waiting()).toHaveLength(1);
+  });
+
+  it("is told as not known where nobody says, and the next Save state asks about it", async () => {
+    await strip();
+    drive.nextPut("silent");
+    await saveNamed("At sunrise");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(UNKNOWN);
+    expect(alert).toHaveTextContent("The file may still arrive there.");
+    expect(document.body).not.toHaveTextContent(/not saved|Nothing was saved|cannot be reached/i);
+
+    await press("Ask again");
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNKNOWN);
+    await press("Close");
+
+    // Closed and opened again it is asked about, and no new question stands there.
+    await press("Save state");
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNKNOWN);
+    expect(screen.queryByRole("form")).toBeNull();
+    await press("Close");
+    drive.setSilent(false);
+    drive.flush();
+    await press("Save state");
+    expect(await screen.findByText("“At sunrise” is saved on Harbor.")).toBeInTheDocument();
+    expect(files()).toHaveLength(1);
+    // It is over: the next one is a new question.
+    await press("Save state");
+    expect(await form()).toBeInTheDocument();
+  });
+
+  it("says that it may still arrive where the state is kept here or another is saved", async () => {
+    await strip();
+    drive.nextPut("silent");
+    await saveNamed("At sunrise");
+    await screen.findByRole("alert");
+    await press("Keep on this device");
+    expect(
+      await screen.findByText(
+        "Kept on this device for 30 days. “At sunrise” may still arrive on Harbor.",
+      ),
+    ).toBeInTheDocument();
+    expect(await row("Saved by you")).toHaveFocus();
+
+    await press("Save state");
+    await screen.findByRole("alert");
+    drive.setSilent(false);
+    await press("Save another");
+    const asked = await form();
+    expect(within(asked).getByText("“At sunrise” may still arrive on Harbor.")).toBeVisible();
+    await press("Cancel", asked);
+    // The person saved nothing else: it is asked about as before.
+    await press("Save state");
+    expect(await screen.findByText(/^“At sunrise” waits on this device/)).toBeInTheDocument();
+    expect(drive.waiting()).toHaveLength(1);
+  });
+
+  it("only looks for it where its readers changed since", async () => {
+    await strip();
+    drive.nextPut("silent");
+    await saveNamed("At sunrise");
+    await screen.findByRole("alert");
+    drive.setSilent(false);
+    drive.setDomains([{ ...HARBOR, readers: ["Heron", "Bittern"] }, MARSH]);
+    const puts = () => drive.calls.filter(({ operation }) => operation === "files.put").length;
+    const before = puts();
+    await press("Ask again");
+    expect(
+      await screen.findByText(
+        "Who reads Harbor has changed since, so keeper sends nothing there again.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(UNKNOWN);
+    expect(puts()).toBe(before);
+  });
+
+  it("is told over the window where the form was closed, or the panel dismissed, meanwhile", async () => {
+    await strip();
+    drive.nextPut("failed");
+    await press("Save state");
+    const asked = await form();
+    fireEvent.change(within(asked).getByLabelText("State name"), {
+      target: { value: "At sunrise" },
+    });
+    fireEvent.click(within(asked).getByRole("button", { name: "Save state" }));
+    fireEvent.keyDown(asked, { key: "Escape" });
+    expect(screen.queryByRole("form")).toBeNull();
+    await press("Dismiss surface");
+    expect(await screen.findByText(/^“At sunrise” waits on this device/)).toBeInTheDocument();
+    expect(state()).toBeUndefined();
+  });
+
+  it("keeps the form where nothing was sent, and offers this device", async () => {
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    fireEvent.change(within(asked).getByLabelText("State name"), {
+      target: { value: "At sunrise" },
+    });
+    // A new folder cannot be made without the server.
     drive.setOffline(true);
     await press("Save state", asked);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The drive cannot be reached right now.",
+    );
+    expect(within(await form()).getByLabelText("State name")).toHaveValue("At sunrise");
     await press("Keep on this device");
+    expect(await screen.findByText("Kept on this device for 30 days.")).toBeInTheDocument();
     expect(await row("Saved by you")).toBeInTheDocument();
-    expect(drive.files("harbor")).toEqual({});
+    expect([files(), drive.waiting()]).toEqual([[], []]);
+  });
+});
+
+describe("what makes room for what", () => {
+  const saveHere = async () => {
+    await act(async () => {
+      await store.transport.call("a2ui.state_keep", { surface_id: BIRDS_ID });
+    });
+  };
+  const whys = () => store.saved.kept().map(({ why }) => why);
+
+  it("nothing an agent draws takes what the person saved, typed or not", async () => {
+    await strip();
+    await saveHere();
+    fireEvent.change(screen.getByLabelText("Field note"), { target: { value: NOTE } });
+    await act(async () => a2uiApp().flushTyped(BIRDS_ID));
+    const { panel_id = "" } = await store.transport.call("a2ui.kept_list", {
+      surface_id: BIRDS_ID,
+    });
+    // One an hour, as the store keeps them, for as long as nobody looks.
+    for (let hour = 1; hour <= 12; hour += 1) {
+      const surface = {
+        panelId: panel_id ?? "",
+        revision: hour,
+        catalogId: A2UI_CATALOG_ID,
+        components: BIRDS_COMPONENTS,
+        state: birds(hour, 1, 8),
+        restored: false,
+        unheard: false,
+      };
+      store.saved.keep(BIRDS_ID, surface, "replaced");
+    }
+    expect(whys()).toEqual([...Array(9).fill("replaced"), "saved"]);
+    await press(/^Saved states/);
+    expect(await row("Saved by you")).toBeInTheDocument();
+  });
+
+  it("Save state says that the person's own oldest went for the eleventh", async () => {
+    drives();
+    drive.setState("notConnected");
+    await strip();
+    for (let count = 0; count < 10; count += 1) await saveHere();
+    await press("Save state");
+    expect(await screen.findByText(/The oldest state you saved made room for it\.$/)).toBeVisible();
+    expect(whys()).toEqual(Array(10).fill("saved"));
+  });
+
+  it("a dismissal leaves its state among ten saved ones, and says which went", async () => {
+    await strip();
+    for (let count = 0; count < 10; count += 1) await saveHere();
+    await press(/^Saved states/);
+    await screen.findByRole("button", { name: /^Saved states 10/ });
+    await press("Dismiss surface");
+    expect(await screen.findByText("Kept on this device for 30 days")).toBeInTheDocument();
+    expect(screen.getByText("The oldest state you saved made room for it.")).toBeInTheDocument();
+    expect(whys()).toEqual(["dismissed", ...Array(9).fill("saved")]);
+    await press("Undo");
+    await screen.findByText("North hide");
   });
 });
 
@@ -386,6 +658,37 @@ describe("the list and a state opened to read", () => {
   });
 });
 
+describe("a panel that changes all the time", () => {
+  it("is compared all the same, and its drives are read once", async () => {
+    await strip();
+    await saveNamed("At sunrise");
+    await row("At sunrise");
+    const looked = drive.calls.length;
+    const kept = called("a2ui.kept_list").length;
+    await openRow("At sunrise");
+    let count = 10;
+    const busy = setInterval(() => {
+      count += 1;
+      act(() => {
+        store.agent.patch(BIRDS_ID, [{ path: "/state/birds/0/count", value: String(count) }]);
+        draw(birds(count, 1, 8));
+      });
+    }, 60);
+    try {
+      const heading = { name: /^\d values? differs? from now$/ };
+      expect(await screen.findByRole("heading", heading, { timeout: 3000 })).toBeVisible();
+      await waitFor(() => expect(called("a2ui.kept_list").length).toBeGreaterThan(kept), {
+        timeout: 3000,
+      });
+    } finally {
+      clearInterval(busy);
+    }
+    // Gathered: not one reading for each redraw, and none of the drive but the file itself.
+    expect(called("a2ui.kept_list").length - kept).toBeLessThan((count - 10) / 2);
+    expect(drive.calls.length).toBe(looked);
+  });
+});
+
 describe("restoring", () => {
   const begin = async () => {
     await strip();
@@ -481,6 +784,44 @@ describe("after a dismissal", () => {
     await screen.findByText("North hide");
     expect(document.querySelector("[data-agent-surface]")).not.toBeNull();
   });
+
+  it("brings a copy that stood in a slot back into it", async () => {
+    await slotted();
+    await saveNamed("At sunrise");
+    await openRow("At sunrise");
+    await press("Restore beside");
+    await screen.findByText(UNHEARD_SENTENCE);
+    const picker = () => screen.getByLabelText<HTMLSelectElement>("Agent surface to show");
+    const copy = picker().value;
+    await press(`Dismiss ${BIRDS_TITLE}`);
+    await waitFor(() => expect(state(copy)).toBeUndefined());
+    await press("Undo");
+    await waitFor(() => expect(picker().value).toMatch(/^restored_/));
+    const { panels } = panelsStore.getState();
+    expect(panels.filter(({ target }) => target?.kind === "a2ui")).toEqual([]);
+  });
+
+  it("by the keyboard hands the focus to Undo, which waits, and then to the panel's bar", async () => {
+    await strip();
+    const dismiss = screen.getByRole("button", { name: "Dismiss surface" });
+    dismiss.focus();
+    // A key's click has no count.
+    await act(async () => fireEvent.click(dismiss, { detail: 0 }));
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    await waitFor(() => expect(undo).toHaveFocus());
+    await act(async () => fireEvent.click(undo, { detail: 0 }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /^Saved states/ })).toHaveFocus(),
+    );
+    expect(state()).toEqual(birds(2, 1, 8));
+  });
+
+  it("by the pointer leaves the focus where it was", async () => {
+    await strip();
+    const dismiss = screen.getByRole("button", { name: "Dismiss surface" });
+    await act(async () => fireEvent.click(dismiss, { detail: 1 }));
+    expect(await screen.findByRole("button", { name: "Undo" })).not.toHaveFocus();
+  });
 });
 
 describe("in a journey slot", () => {
@@ -517,10 +858,12 @@ describe("what stays out of sight", () => {
   it("puts no title, name, value or typed text into a log or this window's memory", async () => {
     await strip();
     fireEvent.change(screen.getByLabelText("Field note"), { target: { value: NOTE } });
-    drive.loseNextAnswer();
+    drive.nextPut("silent");
     await saveNamed("At sunrise");
     await screen.findByRole("alert");
-    await press("Save state", await form());
+    drive.setSilent(false);
+    drive.flush();
+    await press("Ask again");
     await screen.findByText(/is saved on Harbor/);
     drive.setOffline(true);
     forgetFoldersForTest();

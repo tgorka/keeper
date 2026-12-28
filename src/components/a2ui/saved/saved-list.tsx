@@ -8,6 +8,7 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { shownName } from "@/lib/stores/a2ui/saved-names";
+import { placeKey } from "@/lib/stores/a2ui/saved-places";
 import { cn } from "@/lib/utils";
 import { fullTime, listTime } from "./times";
 import { type PanelStates, rowKey, type SavedRow } from "./use-panel-states";
@@ -42,8 +43,7 @@ function Row({
   onOpen: () => void;
 }) {
   const panel = everyPanel ? panelOf(row) : null;
-  const typed = row.from === "device" && row.typed ? "With what you typed" : null;
-  const more = [panel, typed].filter((one) => one !== null).join(" · ");
+  const typed = row.from === "device" && row.typed;
   return (
     <li>
       <button
@@ -55,7 +55,7 @@ function Row({
       >
         <span className="flex w-full min-w-0 flex-wrap items-baseline justify-between gap-x-3">
           <span className="min-w-0 break-words text-sm font-medium text-foreground">
-            {row.name}
+            <bdi>{row.name}</bdi>
           </span>
           {row.at !== null && (
             <time
@@ -67,8 +67,12 @@ function Row({
             </time>
           )}
         </span>
-        {more !== "" && (
-          <span className="min-w-0 break-words text-meta text-muted-foreground">{more}</span>
+        {(panel !== null || typed) && (
+          <span className="min-w-0 break-words text-meta text-muted-foreground">
+            {panel !== null && <bdi>“{panel}”</bdi>}
+            {panel !== null && typed && " · "}
+            {typed && "With what you typed"}
+          </span>
         )}
       </button>
     </li>
@@ -185,7 +189,7 @@ export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListPr
       </h3>
       {(drives ?? []).map(({ place, states: files, failed }) =>
         failed === null && files.length === 0 ? null : (
-          <Group key={place.label} title={`Saved on ${place.label}`} count={files.length}>
+          <Group key={placeKey(place)} title={`Saved on ${place.label}`} count={files.length}>
             {failed === null ? (
               shownRows(files)
             ) : (
