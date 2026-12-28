@@ -177,6 +177,7 @@ import type {
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
@@ -4784,6 +4785,8 @@ function mockCancelHeld(payload: Record<string, unknown>): HeldRestoreVm | Promi
 const hqParam = new URLSearchParams(window.location.search).get("hq");
 const HQ_SERVER = "https://agents.example.org";
 const HQ_HOST = "agents.example.org";
+const UNOPENED =
+  "This device's copy of this drive does not open, so the drive is closed here. keeper left it as it is, because changes not sent yet may be in it, and keeps trying. If a restart does not help, do not remove keeper from this device: those changes would go with it. On a computer, copy keeper's data folder first.";
 const hqDb = (
   name: string,
   state: HqStatusVm["databases"][number]["state"],
@@ -4799,6 +4802,7 @@ const hqDb = (
     removed:
       "The server does not recognise this device; keeper keeps asking. What it holds stays here.",
     noServer: "No server is set; what you write here waits on this device.",
+    unopened: UNOPENED,
   }[state],
 });
 const HQ_DEVICE = { clientId: "ana.0a1b2c3d", name: "keeper on laptop" };
@@ -4903,6 +4907,12 @@ function hqFixture(): HqStatusVm {
       return {
         ...hqPairedStatus("offline"),
         databases: ["tgdrive", "neuradrive", "makidrive"].map((name) => hqDb(name, "offline")),
+      };
+    // ?hq=unopened — this device's copy of one drive does not open.
+    case "unopened":
+      return {
+        ...hqPairedStatus("connected"),
+        databases: [hqDb("alpha", "connected"), hqDb("beta", "unopened")],
       };
     case "removed":
       return {
@@ -8941,6 +8951,40 @@ function mockDrivesSync(): DrivesSyncVm {
       server: HQ_SERVER,
       serverSentence: `${HQ_HOST} does not recognise this device, so nothing syncs. keeper keeps asking by itself, and what this device holds stays here. If someone removed it there, remove this server's copies and connect it again. What was not sent yet goes with them, saves of files too.`,
       domains: [unknown("tgdrive", "Tgdrive", 2), unknown("makidrive", "Makidrive", 0)],
+      empty: null,
+    };
+  }
+  // ?drivesSync=unopened — this device's copy of one drive does not open; two saves wait beside it.
+  if (drivesSyncParam === "unopened") {
+    const said = `${UNOPENED} 2 saves of files wait beside it.`;
+    const healthy: DomainSyncVm = {
+      domain: "beta",
+      displayName: "Beta",
+      writable: true,
+      writesSentence: "Writable: what you change here goes to the server.",
+      link: "connected",
+      linkSentence: "Connected.",
+      outbox: 0,
+      queue: { count: 0, bytes: 0, sentence: null, items: [] },
+      drives: [],
+      noDrive: "No drive in this domain yet.",
+      error: null,
+    };
+    return {
+      server: HQ_SERVER,
+      serverSentence: `Paired with ${HQ_HOST}.`,
+      domains: [
+        {
+          ...healthy,
+          domain: "alpha",
+          displayName: "Alpha",
+          link: "stopped",
+          linkSentence: said,
+          noDrive: null,
+          error: said,
+        },
+        healthy,
+      ],
       empty: null,
     };
   }

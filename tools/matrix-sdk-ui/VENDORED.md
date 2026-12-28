@@ -79,6 +79,11 @@ What a server has sent over a connection it does not send again, so keeper names
 the connection anew whenever this list grows (`ROOM_LIST_CONNECTION` in
 `keeper-core/src/account.rs`).
 
+## At the next raise of matrix-sdk
+
+Look whether it holds matrix-org/matrix-rust-sdk#7418, and if so take `#[ignore]`
+off `a_late_answer_leaves_the_newer_message_last` in `keeper-matrix`.
+
 ## Removal
 
 Delete this directory and its `[patch.crates-io]` entry, then run

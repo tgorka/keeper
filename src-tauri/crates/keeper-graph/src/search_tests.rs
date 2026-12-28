@@ -879,6 +879,7 @@ async fn a_collection_s_notes_are_found_by_meaning_whatever_is_nearer_elsewhere(
             client: "dev1".to_owned(),
         },
         default: None,
+        is_default_away: false,
         file: dir.path().join("graph.search"),
         texts: Arc::new(NoTexts),
         embedder: Some(Arc::new(Told)),

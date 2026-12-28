@@ -3,4 +3,4 @@
 /**
  * One database's state on this device.
  */
-export type HqDatabaseState = "connecting" | "connected" | "offline" | "notOpen" | "removed" | "noServer";
+export type HqDatabaseState = "connecting" | "connected" | "offline" | "notOpen" | "removed" | "noServer" | "unopened";

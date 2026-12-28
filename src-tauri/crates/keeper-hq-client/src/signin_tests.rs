@@ -3801,6 +3801,7 @@ async fn round15_starvation_forget_race_settle_cancel_admission_and_actor_rollba
             unsent: 0,
             graph_intents: 0,
             kept: true,
+            unopened: false,
             left_at_ms: 1,
         });
         databases::save_kept_domains(&data_dir, &server, &ana_domains).expect("save ana domains");
