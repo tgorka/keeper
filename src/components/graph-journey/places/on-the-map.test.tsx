@@ -37,13 +37,13 @@ import {
   TEAM_DOMAIN,
 } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
-import { RIVER_MENU } from "../pressed";
+import { FACE_FILTER, RIVER_MENU, SEARCH_ANSWER } from "../pressed";
 import RiverView from "../river-view";
 import type { JourneyShell } from "../shell-port";
 import type { PlaceVm } from "./contract";
 
 // A menu comes with its press (`pressed.test.tsx`): here it is there at once.
-beforeAll(() => RIVER_MENU.load());
+beforeAll(() => Promise.all([RIVER_MENU, FACE_FILTER, SEARCH_ANSWER].map((part) => part.load())));
 
 afterEach(() => {
   resetCoreClientForTest();
