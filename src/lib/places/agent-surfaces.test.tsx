@@ -10,6 +10,7 @@ import { useStore } from "zustand";
 const told = vi.hoisted(() => vi.fn());
 vi.mock("sonner", () => ({ toast: Object.assign(told, { error: told, dismiss: vi.fn() }) }));
 
+import { UNSENT_SENTENCE } from "@/components/a2ui/saved/panel-bar";
 import { sayBeside } from "@/components/a2ui/saved/say";
 import { LIST_LEAD, NONE_OPEN } from "@/components/a2ui/stone-body";
 import type { ThreadAt } from "@/components/graph-journey/places/contract";
@@ -543,6 +544,58 @@ describe("one place at a time", () => {
     expect(screen.getByRole("heading", { name: "copy_of_birds" })).toBeInTheDocument();
     act(() => openSurface(null));
     expect(showOnStone("birds")).toBe(true);
+  });
+});
+
+describe("a press that failed", () => {
+  it("is said at the panel until the next one, with nothing of it and nothing sent again", async () => {
+    startA2uiSurfaces();
+    await draws("birds");
+    const map = onTheMap();
+    await map.stand();
+    fireEvent.change(await noteField(), { target: { value: "a private word" } });
+    const { call } = store.transport;
+    const sent = vi.fn();
+    const failing = vi.spyOn(store.transport, "call").mockImplementation(((
+      operation: never,
+      input: never,
+    ) => {
+      if (operation !== "a2ui.action_emit") return call(operation, input);
+      sent(input);
+      return Promise.reject({ code: "UNAVAILABLE", reason: "offline", message: "a private word" });
+    }) as never);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await act(async () => fireEvent.click(row(/^Send it/)));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(`${UNSENT_SENTENCE} You can press it again.`);
+    expect(alert).not.toHaveTextContent("private");
+    expect(told).not.toHaveBeenCalled();
+    await act(async () => {});
+    expect(sent).toHaveBeenCalledTimes(1);
+    failing.mockRestore();
+    await act(async () => fireEvent.click(row(/^Send it/)));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(store.actions).toHaveLength(1);
+    vi.mocked(console.error).mockRestore();
+  });
+});
+
+describe("a press that was not sent", () => {
+  it("is said as well while keeper does not know whose the typed text is", async () => {
+    startA2uiSurfaces();
+    const { call } = store.transport;
+    vi.spyOn(store.transport, "call").mockImplementation(((operation: never, input: never) =>
+      operation === "a2ui.typed_get" ? new Promise(() => {}) : call(operation, input)) as never);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await draws("birds");
+    const map = onTheMap();
+    await map.stand();
+    fireEvent.change(await noteField(), { target: { value: "a private word" } });
+    await act(async () => fireEvent.click(row(/^Send it/)));
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNSENT_SENTENCE);
+    expect((await noteField()).value).toBe("a private word");
+    expect(store.actions).toEqual([]);
+    vi.mocked(console.error).mockRestore();
   });
 });
 

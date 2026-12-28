@@ -9,11 +9,12 @@
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useStore } from "zustand";
 import { BAR_CLASS, type PanelBarProps } from "@/components/a2ui/surface-host";
 import { Button } from "@/components/ui/button";
 import { savedIn } from "@/lib/stores/a2ui/saved-states";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
-import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import { type A2uiMirrorError, useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { cn } from "@/lib/utils";
 import { useGate } from "./gate";
 import { NoticeLine, useNotice } from "./notice-line";
@@ -23,6 +24,12 @@ import { usePanelStates } from "./use-panel-states";
 
 /** What a panel says that no agent hears of (AD-19). */
 export const UNHEARD_SENTENCE = "No agent is listening to this panel.";
+
+/**
+ * What a panel says after a press on it that failed. Whether the agent has it nobody can say for certain: the
+ * answer alone may be lost, and then a second press is a second one.
+ */
+export const UNSENT_SENTENCE = "What you pressed may not have reached the agent.";
 
 /** From this width of the stage on the list stands beside the drawing; below, it lies over it. */
 const BESIDE_FROM = 820;
@@ -56,6 +63,25 @@ function useWidth(element: HTMLElement | null): number {
     return () => observer.disconnect();
   }, [element]);
   return width;
+}
+
+/**
+ * Whether the last press on the panel failed, until the next one is on its way. keeper sends nothing again by
+ * itself, and what failed before this bar stood here was said there.
+ */
+function useUnsent(surfaceId: string, pending: boolean): boolean {
+  const last = useStore(a2uiApp().store, ({ errors }) => {
+    let found: A2uiMirrorError | null = null;
+    for (const error of errors) {
+      if (error.surfaceId === surfaceId && error.code === "ACTION_FAILED") found = error;
+    }
+    return found;
+  });
+  const [over, setOver] = useState(last);
+  useEffect(() => {
+    if (pending) setOver(last);
+  }, [pending, last]);
+  return last !== null && last !== over;
 }
 
 export default function PanelBar({
@@ -114,6 +140,7 @@ export default function PanelBar({
   useEffect(() => {
     if (device !== null && device !== "failed") rememberSaved(surfaceId, savedIn(device));
   }, [surfaceId, device]);
+  const unsent = useUnsent(surfaceId, entry?.pendingActionId != null);
   const used = () => barUsed(me);
 
   /** Closes the pane and gives the focus back to what opened it. */
@@ -183,6 +210,14 @@ export default function PanelBar({
         <p className="shrink-0 border-b border-border px-3 py-1.5 text-meta text-muted-foreground">
           <span className="font-medium text-foreground">{UNHEARD_SENTENCE}</span> You can use its
           fields, but nothing is sent.
+        </p>
+      )}
+      {unsent && (
+        <p
+          role="alert"
+          className="shrink-0 border-b border-border px-3 py-1.5 text-sm font-medium text-destructive"
+        >
+          {UNSENT_SENTENCE} You can press it again.
         </p>
       )}
       <NoticeLine

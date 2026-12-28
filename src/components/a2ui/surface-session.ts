@@ -115,11 +115,23 @@ export function useSurfaceSession(
         typeof action.name === "string" &&
         typeof action.sourceComponentId === "string"
       ) {
-        mirror.emitAction(surfaceId, {
+        const { errors, surfaces } = mirror.store.getState();
+        const sent = mirror.emitAction(surfaceId, {
           event: action.name,
           sourceComponentId: action.sourceComponentId,
           context: action.context,
         });
+        const { pendingActionId = "", unheard = true } = surfaces[surfaceId] ?? {};
+        const could = pendingActionId === null && !unheard;
+        if (!sent && could && mirror.store.getState().errors === errors) {
+          // The mirror lets it go without a word while it is not known whose the typed text in it is. The
+          // person pressed all the same, and the bar says that it may not have arrived.
+          mirror.recordError(
+            surfaceId,
+            "ACTION_FAILED",
+            "a2ui.action_emit was not sent: whose the typed text is was not known",
+          );
+        }
         return;
       }
       const error = message.error;
