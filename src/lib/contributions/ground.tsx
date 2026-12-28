@@ -134,9 +134,11 @@ export interface GroundProps {
   under?: UnderFullScreen;
 }
 
-/** Whatever stands on the map itself and waits for an answer. Those that stand beside the page's root lie over a view too. */
-const DIALOG_ON_MAP =
-  '[data-covered] :is([role="dialog"], [role="alertdialog"], [aria-modal="true"])';
+/**
+ * Whatever stands on the map itself and waits for an answer: a note that only tells, as one on a relationship, is not modal. Those that
+ * stand beside the page's root lie over a view too.
+ */
+const DIALOG_ON_MAP = '[data-covered] :is([role="alertdialog"], [aria-modal="true"])';
 
 /** What the map is told of the companion's view. Its rock, while the list of places stands over it, is one of a single column. */
 const WHOLE = { id: COMPANION_VIEW, title: "Companion" };
@@ -469,29 +471,29 @@ function Standing({
     [leave, open, makeWay],
   );
   const isCovered = useRef(false);
-  /**
-   * Opens something of the map's from a view: in full screen the map has to be in reach before anything in it can have the focus. A
-   * question or a dialog that was left standing there asks first: it is led to, and nothing is opened over it or under it.
-   */
+  /** A question or a dialog that was left standing on the covered map asks first: it is led to, and nothing opens over it or under it. */
+  const asks = useCallback(() => {
+    const dialog = ground.current?.querySelector<HTMLElement>(DIALOG_ON_MAP) ?? null;
+    if (!isCovered.current || dialog === null) return false;
+    leave(() => {
+      // The dialog and none of its buttons: the first may be the one that deletes.
+      if (!dialog.hasAttribute("tabindex")) dialog.tabIndex = -1;
+      dialog.focus({ preventScroll: true });
+    });
+    return true;
+  }, [leave]);
+  /** Opens something of the map's from a view: in full screen the map has to be in reach before anything in it can have the focus. */
   const overView = useCallback(
     (open: (() => void) | undefined) => {
       if (open === undefined) return;
       if (!isCovered.current) return open();
-      const dialog = ground.current?.querySelector<HTMLElement>(DIALOG_ON_MAP) ?? null;
-      if (dialog !== null) {
-        leave(() => {
-          // The dialog and none of its buttons: the first may be the one that deletes.
-          if (!dialog.hasAttribute("tabindex")) dialog.tabIndex = -1;
-          dialog.focus({ preventScroll: true });
-        });
-        return;
-      }
+      if (asks()) return;
       flushSync(() => makeWay(true));
       open();
       // By then what was opened holds the way itself.
       requestAnimationFrame(() => makeWay(false));
     },
-    [makeWay, leave],
+    [makeWay, asks],
   );
   const rooms = useMemo<RoomGround>(
     () => ({
@@ -508,6 +510,7 @@ function Standing({
         else switchView();
       },
       placeOf: (target) => roomPlaces.current.get(target),
+      asks,
       connect: (handlers) => {
         walkHandlers.current = handlers;
         registerWindowTopsReader(handlers?.readTops ?? null);
@@ -517,7 +520,7 @@ function Standing({
       },
       reportMapPlace: (snapshot) => setWindowMapPlace(snapshot),
     }),
-    [pass, leave, runKeepingDrafts, overView],
+    [pass, leave, runKeepingDrafts, overView, asks],
   );
   const openList = useCallback(() => overView(walkHandlers.current?.list), [overView]);
   const onBack = useCallback(() => {

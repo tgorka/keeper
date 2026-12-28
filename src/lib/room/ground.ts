@@ -76,6 +76,8 @@ export interface RoomGround {
   show(view: string): void;
   /** Latest id-only inner place reported by `view`, if any. */
   placeOf(view: string): unknown;
+  /** A dialog that was left standing on the covered map asks before anything there opens: leads out to it, and says whether there is one. */
+  asks?(): boolean;
   /** Connect the map's Back/Forward walk handlers so keys and mouse buttons inside a Room use them. */
   connect(handlers: RoomWalkHandlers | null): void;
   /** Report the map's current id-only place for D-118's in-memory `windowPlaceStore`. */

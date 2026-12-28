@@ -4649,7 +4649,13 @@ export default function RiverView({
     // non-editing open files in stone or full screen); every other place key keeps its own bounds.
     const inRoom = room !== null && (room.covered || file.owns(event));
     if (key.type === "flag") {
-      if (mapModal) return;
+      // Under the view a dialog may wait on the map: the key leads out to it, and the flag waits for the answer.
+      const asked = rooms?.asks?.() === true;
+      if (asked) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      if (asked || mapModal) return;
     } else {
       if (inRoom || covered || modalOpen) return;
       if (target !== document.body && target !== document.documentElement) return;

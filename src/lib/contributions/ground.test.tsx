@@ -718,6 +718,37 @@ describe("leaving", () => {
   });
 });
 
+describe("what stands on the map under a view in full screen", () => {
+  it("is led out to where it asks something, and left where it only tells", async () => {
+    await opened();
+    fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
+    const covered = await waitFor(() => {
+      const box = document.querySelector("[data-covered]");
+      expect(box).not.toBeNull();
+      return box as HTMLElement;
+    });
+    const asks = () => {
+      let asked: boolean | undefined;
+      act(() => {
+        asked = map.rooms?.asks?.();
+      });
+      return asked;
+    };
+    expect(asks()).toBe(false);
+    // As the note on a relationship is.
+    const dialog = covered.appendChild(document.createElement("div"));
+    dialog.setAttribute("role", "dialog");
+    expect(asks()).toBe(false);
+    expect(view()).toBe("sync");
+    dialog.setAttribute("aria-modal", "true");
+    expect(asks()).toBe(true);
+    await waitFor(() => expect(view()).toBe("journey"));
+    await waitFor(() => expect(dialog).toHaveFocus());
+    // In sight it is a dialog like any other.
+    expect(asks()).toBe(false);
+  });
+});
+
 describe("without a map", () => {
   it("draws the view as ever once the map failed, and tries the map again from the River", async () => {
     await opened();
