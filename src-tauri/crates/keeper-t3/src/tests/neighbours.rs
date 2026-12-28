@@ -1701,9 +1701,15 @@ fn recorded_populated_t3_0_1_17_snapshot_decodes_worktree_checkpoint_note_and_pr
         facts.note_tokens[0].token,
         "keeper://d/work/node/01JNOTE0000000000000000001"
     );
-    // The captured line has a trailing `: EDIT src/app.ts` suffix on line 1, so
-    // Story 3.4's strict subject parser must NOT count it as an explicit subject.
-    assert!(facts.explicit_subjects.is_empty());
+    // The captured message goes on right behind the subject's colon, on line 1.
+    assert_eq!(
+        facts.explicit_subjects,
+        [AboutSubjectLink {
+            domain: "work".to_owned(),
+            node_id: "01JNOTE0000000000000000001".to_owned(),
+            uri: "keeper://d/work/node/01JNOTE0000000000000000001".to_owned(),
+        }]
+    );
 }
 
 // ---- B4: pre-subscribe eligibility revalidation after open_with_env --------
@@ -3087,6 +3093,24 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
             "About \"CRLF empty body\" (keeper://d/harbor/node/n5):\r\n\r\n",
             expected("harbor", "n5", "keeper://d/harbor/node/n5"),
         ),
+        // What a person types right behind keeper's line once its blank line
+        // was cut off, and other ways to end that line.
+        (
+            "About \"Glued\" (keeper://d/harbor/node/n6):is the tide right?",
+            expected("harbor", "n6", "keeper://d/harbor/node/n6"),
+        ),
+        (
+            "About \"Below\" (keeper://d/harbor/node/n7):\nis the tide right?",
+            expected("harbor", "n7", "keeper://d/harbor/node/n7"),
+        ),
+        (
+            "About \"Double CR\" (keeper://d/harbor/node/n8):\r\rHi",
+            expected("harbor", "n8", "keeper://d/harbor/node/n8"),
+        ),
+        (
+            "About \"Spaces\" (keeper://d/harbor/node/n9):   \n \nHi",
+            expected("harbor", "n9", "keeper://d/harbor/node/n9"),
+        ),
         (
             "About \"Canonical encoded colon\" (keeper://d/work/node/node%3A123):\n\nCheck this",
             expected("work", "node:123", "keeper://d/work/node/node%3A123"),
@@ -3186,21 +3210,13 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
         "About \"\" (keeper://d/work/node/empty-title):\n\nHi",
         "About \"   \" (keeper://d/work/node/blank-title):\n\nHi",
         "About \"\t\" (keeper://d/work/node/tab-title):\n\nHi",
-        // Single trailing line endings / lone CR / mixed line endings.
-        "About \"Single trailing LF\" (keeper://d/harbor/node/n1):\n",
-        "About \"Single trailing CRLF\" (keeper://d/harbor/node/n2):\r\n",
-        "About \"Single trailing CR\" (keeper://d/harbor/node/n3):\r",
-        "About \"Double CR\" (keeper://d/work/node/n1):\r\rHi",
-        // Line 1 arbitrary suffix / missing blank line / whitespace separator.
-        "About \"Plan\" (keeper://d/work/node/n1): extra\n\nHi",
-        "About \"Plan\" (keeper://d/work/node/n1):   \n\nHi",
+        // No colon right behind the link; and a first link that is none of
+        // keeper's is not made good by a second one that is.
         "About \"Plan\" (keeper://d/work/node/n1) extra\n\nHi",
-        "About \"Plan\" (keeper://d/work/node/n1):\nNo blank line",
-        "About \"Plan\" (keeper://d/work/node/n1):\r\nNo blank line",
-        "About \"Plan\" (keeper://d/work/node/n1):\rNo blank line",
-        "About \"Plan\" (keeper://d/work/node/n1):\n \nSpaces on blank line",
-        "About \"Plan\" (keeper://d/work/node/n1):\n\r\nMixed line ending",
-        "About \"Plan\" (keeper://d/work/node/n1):\r\n\nMixed line ending",
+        "About \"Plan\" (keeper://d/work/node/n1)\n\nHi",
+        "About \"Plan\" (keeper://d/work/node/n1)\n:Hi",
+        "About \"Plan\" (https://example.org/x): About \"Plan\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"Plan\" (https://example.org/x):\nAbout \"Plan\" (keeper://d/work/node/n1):\n\nHi",
         // Not at byte 0 / blockquote / later line / BOM / wrong case.
         " About \"Plan\" (keeper://d/work/node/n1):\n\nHi",
         "\u{feff}About \"Plan\" (keeper://d/work/node/n1):\n\nHi",

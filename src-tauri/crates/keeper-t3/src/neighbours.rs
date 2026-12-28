@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_ports::companion::{
-    AboutSubjectLink, CompanionError, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken,
-    NeighbourPull, WorktreeBase,
+    parse_about_subject_line, AboutSubjectLink, CompanionError, NeighbourCheckpointFile,
+    NeighbourFacts, NeighbourNoteToken, NeighbourPull, WorktreeBase,
 };
 use serde_json::Value;
 
@@ -836,7 +836,14 @@ fn extract_note_tokens_and_subjects(
         let at_ms = decode::item_time(item);
         let mut subject_for_message = crate::subject::parse_about_subject(msg_text);
         let mut subject_recorded = false;
-        for word in msg_text.split_whitespace() {
+        // What a person types right behind the subject's colon is no part of
+        // its link: words are looked for on either side of that place.
+        let behind = subject_for_message
+            .as_ref()
+            .and_then(|_| parse_about_subject_line(msg_text))
+            .map_or(0, |line| line.rest.len());
+        let (line, rest) = msg_text.split_at(msg_text.len() - behind);
+        for word in line.split_whitespace().chain(rest.split_whitespace()) {
             if !is_keeper_candidate(word) {
                 continue;
             }
