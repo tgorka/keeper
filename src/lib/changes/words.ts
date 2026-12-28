@@ -466,13 +466,34 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
         op.vm.names.find((name) => name.id === id) ?? { id, title: null };
       return [
         ...absorbed.map((id) =>
-          line("Merge ", ...thing(nameOf(id)), " into ", ...target, ", and archive it"),
+          line(
+            "Merge ",
+            ...thing(nameOf(id)),
+            " into ",
+            ...target,
+            ". After that ",
+            ...named(nameOf(id)),
+            " is archived",
+          ),
         ),
         ...ids("edges").map((id): Line => {
           const edge = held.get(id);
-          if (edge === undefined) return line("Lead ", ...TIE_NOT_KNOWN, " to ", ...target);
-          const ends: Words = [" from ", ...thing(edge.from), " to ", ...thing(edge.to)];
-          return line("Lead the tie ", q(edge.type), ...ends, " to ", ...target, " instead");
+          if (edge === undefined) return line("Tie to ", ...target, " ", ...TIE_NOT_KNOWN);
+          // Every end that goes with the merge is the one that stays from then on.
+          const [begins, leads] = [absorbed.includes(edge.from.id), absorbed.includes(edge.to.id)];
+          const does =
+            begins && leads ? "begins at and leads to " : begins ? "begins at " : "leads to ";
+          return line(
+            "The tie ",
+            q(edge.type),
+            " from ",
+            ...thing(edge.from),
+            " to ",
+            ...thing(edge.to),
+            ` ${does}`,
+            ...target,
+            " after that",
+          );
         }),
       ];
     },
@@ -512,10 +533,12 @@ function rareLines(op: Op, name: Words): Line[] {
   return ["mode", "git_mode", "provenance"].flatMap((field) => {
     const value = op.value(field);
     if (value === undefined) return [];
+    // Of a file that is made nothing is there now, and that needs no line.
+    const now = op.vm.kind === "create" ? undefined : oldSide(value.old);
     if (field === "mode" && op.will(field) === "executable") {
-      return [{ says: ["Let ", ...name, " run as a program"], now: oldSide(value.old) }];
+      return [{ says: ["Let ", ...name, " run as a program"], now }];
     }
-    return [asItIs(value, name)];
+    return [{ ...asItIs(value, name), now }];
   });
 }
 
@@ -535,7 +558,7 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
       mtime_ms: "said",
     },
     says: (op) => {
-      const [name, folder] = [named(op.name()), named(op.name(1))];
+      const [name, folder] = [named(op.name()), thing(op.name(1))];
       const [bytes, written] = [size(op.will("size")), momentOf(op.will("mtime_ms"))];
       const about = [bytes, written && `written ${written}`].filter((one) => one !== null);
       const path = op.text("path");
@@ -586,7 +609,7 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
     members: { ...RELIES, ...PLACE, name: "said", provenance: "said" },
     says: (op) => {
       const path = op.value("path");
-      const [name, folder] = [thing(op.name()), named(op.name(1))];
+      const [name, folder] = [thing(op.name()), thing(op.name(1))];
       const next = op.text("name");
       const renamed = next !== undefined && next !== op.name()?.title;
       const as: Words = renamed ? [" as ", q(next)] : [];

@@ -295,6 +295,36 @@ describe("the sentences", () => {
     });
   });
 
+  it("says of a merge which one is archived, and where each tie begins or leads after it", () => {
+    const [stays, goes, other] = [notes, tides, name("Ferry times", "Resource")];
+    const merge = op(
+      "merge_nodes",
+      [
+        stays,
+        goes,
+        name("contains edge", undefined, { id: "a" }),
+        name("x edge", undefined, { id: "b" }),
+      ],
+      { absorbed: [{ id: goes.id }], edges: [{ id: "a" }, { id: "b" }], target_revision: "4" },
+      {
+        edges: [
+          { ...edge("contains", goes, other), id: "a" },
+          { ...edge("okf:links_to", other, goes), id: "b" },
+        ],
+      },
+    );
+    expect(sentences(change([merge]))).toEqual([
+      "Merge the folder “Tides” into the folder “Notes”. After that “Tides” is archived",
+      "The tie “contains” from the folder “Tides” to the file “Ferry times” begins at the folder “Notes” after that",
+      "The tie “okf:links_to” from the file “Ferry times” to the folder “Tides” leads to the folder “Notes” after that",
+    ]);
+  });
+
+  it("never says of what is made that it is not known what is there now", () => {
+    for (const [module, one] of EVERY.filter(([, { kind }]) => kind.startsWith("create")))
+      for (const { now } of operationLines({ module }, one)) expect(now, one.kind).toBeUndefined();
+  });
+
   it("lists every operation, and says how many there are more", () => {
     const many = Array.from({ length: 128 }, (_, at) =>
       op("archive_node", [name(`Note ${at}`, "Resource")]),
