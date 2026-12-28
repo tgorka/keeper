@@ -790,8 +790,8 @@ pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
     Ok(out)
 }
 
-/// `files.get`: the file, or one of its versions, into the cache, and a copy
-/// to `out`.
+/// `files.get`: the file as this device has it, or one of its versions, into the
+/// cache, and a copy to `out`.
 ///
 /// # Errors
 /// A usage error, or the file cannot be fetched or copied.
@@ -818,6 +818,12 @@ pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
     });
     if let Some(version) = version {
         answer["version"] = json!(version);
+    }
+    if let Some(unsent) = &fetched.unsent {
+        answer["unsent"] = json!(unsent);
+    }
+    if let Some(why) = fetched.not_shown {
+        answer["not_shown"] = json!(why.word());
     }
     Ok(answer)
 }
@@ -930,14 +936,21 @@ fn put_as(files: &Files, input: &PutInput, wire: bool) -> Result<Value, OpError>
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let relies = match (input.expected_revision.as_deref(), input.create) {
-        (None, false) => Relies::Nothing,
+    let made_from = input.expected_content.as_deref();
+    let relies = match (input.expected_revision.as_deref(), made_from, input.create) {
+        (None, None, false) => Relies::Nothing,
         _ if input.propose => return Err(usage(PROPOSAL_RELIES_ON_NOTHING)),
-        (Some(expected), false) if input.entry.is_some() => Relies::On(expected),
-        (None, true) if input.entry.is_none() => Relies::Free,
-        (Some(_), true) => return Err(usage("give expected_revision or create, not both")),
-        (Some(_), false) => return Err(usage("expected_revision goes with entry")),
-        (None, true) => return Err(usage("create goes with drive and path")),
+        (Some(expected), None, false) if input.entry.is_some() => Relies::On(expected),
+        (None, Some(content), false) if input.entry.is_some() => Relies::Bytes(content),
+        (None, None, true) if input.entry.is_none() => Relies::Free,
+        (Some(_), None, false) => return Err(usage("expected_revision goes with entry")),
+        (None, Some(_), false) => return Err(usage("expected_content goes with entry")),
+        (None, None, true) => return Err(usage("create goes with drive and path")),
+        _ => {
+            return Err(usage(
+                "give one of expected_revision, expected_content and create",
+            ))
+        }
     };
     let file = source_of(files, input.file.as_ref(), input.content.as_ref())?;
     if input.propose {

@@ -28,7 +28,13 @@ export interface SaveFileResult {
   nodeId?: string | null;
   /** What the graph did not take of a save the drive did. */
   notice?: string;
+  /** The content that waits on this device to be sent: what the next save is made from. */
+  unsent?: string;
 }
+
+/** Of a save the server refused for now: it is on this device, and is asked again. */
+const NOT_TAKEN_YET =
+  "Saved on this device. The server does not take it yet; keeper keeps it and asks again by itself.";
 
 /** The document a save is of: its node, and the text the drive held before it. */
 export interface SavedDocument {
@@ -53,6 +59,13 @@ export function actionErrorSentence(error: unknown, fallback: string): string {
     return error.message;
   }
   return fallback;
+}
+
+/** What a new file is refused with whose name one has that waits on this device: no list of the drive has it. */
+export function nameWaits(error: unknown, name: string): unknown {
+  return isCoreError(error) && error.reason === "files.exists"
+    ? new Error(`“${name}” waits on this device to be sent already. Give this one another name.`)
+    : error;
 }
 
 /** Encode a UTF-8 string into standard padded base64. */
@@ -161,25 +174,43 @@ export async function describeAnew(
   return refused === null ? null : `The map could not take its new details: ${refused}`;
 }
 
-/** Save UTF-8 text into an existing drive file entry, then its details onto its node. */
+/**
+ * Save UTF-8 text into an existing drive file entry, then its details onto its node. `madeFrom` is
+ * the content that waited on this device when the text was read: the save follows it, and is refused
+ * (`files.changed`) where something else was saved there meanwhile.
+ */
 export async function saveFileText(
   client: CoreClient,
   domain: DomainVm,
   entryId: string,
   text: string,
   document?: SavedDocument,
+  madeFrom: string | null = null,
 ): Promise<SaveFileResult> {
   const target = { server: domain.server, domain: domain.domain };
-  const answer: unknown = await client.call("files.put", {
+  const put = {
     target,
     entry: entryId,
     content: utf8ToBase64(text),
     // Typed in keeper's own editor: a note keeps the mark that its text is the person's (D-59).
     written: true,
-  });
+  };
+  const answer: unknown = await (madeFrom === null
+    ? client.call("files.put", put)
+    : client.call("files.put", { ...put, expected_content: madeFrom }).catch((error: unknown) => {
+        // keeper's service from before this window knows no such word.
+        const older =
+          isCoreError(error) &&
+          error.code === "INVALID_ARGUMENT" &&
+          /expected_content|does not take/.test(error.message);
+        if (older) return client.call("files.put", put);
+        throw error;
+      }));
   const outcome =
     isRecord(answer) && typeof answer.outcome === "string" ? answer.outcome : "accepted";
-  if (outcome === "refused" || outcome === "dropped") {
+  // Refused for now, a save stays on this device and is sent again: it is saved, and what the next one is made from.
+  const kept = outcome === "refused" ? stringField(answer, "content_id") : null;
+  if ((outcome === "refused" && kept === null) || outcome === "dropped") {
     const detail =
       stringField(answer, "refused") ??
       stringField(answer, "dropped") ??
@@ -225,14 +256,22 @@ export async function saveFileText(
         ? "Saved locally — syncing when online."
         : outcome === "sent"
           ? "Sent — waiting for server confirmation."
-          : "Saved.";
+          : kept !== null
+            ? NOT_TAKEN_YET
+            : "Saved.";
   const savedEntryId = stringField(answer, "entry_id") ?? entryId;
   // What the document now says of itself; a proposal says nothing until it is accepted.
   const notice =
     document === undefined || outcome === "proposed"
       ? null
       : await describeAnew(client, domain, document, text);
-  return notice === null
-    ? { outcome, sentence, entryId: savedEntryId }
-    : { outcome, sentence, entryId: savedEntryId, notice };
+  const waits = outcome === "queued" || outcome === "sent" || kept !== null;
+  const unsent = waits ? stringField(answer, "content_id") : null;
+  return {
+    outcome,
+    sentence,
+    entryId: savedEntryId,
+    ...(notice === null ? {} : { notice }),
+    ...(unsent === null ? {} : { unsent }),
+  };
 }
