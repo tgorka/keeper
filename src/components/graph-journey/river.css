@@ -2591,12 +2591,12 @@
 }
 
 /* Pressed, and its stone is still being read. */
-.journey-map [data-going] {
+.journey-view [data-going] {
   cursor: progress;
   animation: journey-going 700ms ease-in-out 250ms infinite alternate;
 }
 .journey-face-row[data-going],
-.journey-map button[data-going] {
+.journey-view button[data-going] {
   background: var(--river-row-selected);
 }
 @keyframes journey-going {

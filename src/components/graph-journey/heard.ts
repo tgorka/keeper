@@ -4,12 +4,33 @@
  * waits a moment before it is seen, so what comes at once does not flicker.
  */
 
+/** How many still wait on it: a press may be looked for, gone to and loaded, one after another or at once. */
+const waits = new WeakMap<Element, number>();
+const count = (one: Element, by: number) => {
+  const left = (waits.get(one) ?? 0) + by;
+  waits.set(one, left);
+  one.toggleAttribute("data-going", left > 0);
+};
+
 /** Marks each of `pressed` as heard, until the function handed back is called. */
 export function heard(...pressed: readonly (Element | null)[]): () => void {
-  for (const one of pressed) one?.setAttribute("data-going", "");
+  const marked = new Set(pressed);
+  for (const one of marked) if (one !== null) count(one, 1);
+  let done = false;
   return () => {
-    for (const one of pressed) one?.removeAttribute("data-going");
+    if (done) return;
+    done = true;
+    for (const one of marked) if (one !== null) count(one, -1);
+    // The next step of the same press begins now, however long this one took.
+    if (last !== null && marked.has(last)) at = performance.now();
   };
+}
+
+/** Shows on what was pressed just now that `answer` is on its way, and hands `answer` on. */
+export function underWay<T>(answer: Promise<T>, pressed = pressedNow()): Promise<T> {
+  const answered = heard(pressed);
+  answer.then(answered, answered);
+  return answer;
 }
 
 /** A row with all of its line, or the stone a name stands on. */
