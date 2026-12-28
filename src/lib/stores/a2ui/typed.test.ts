@@ -251,6 +251,27 @@ it("a click that waits for a save goes once the same person is confirmed, and ne
   }
 });
 
+it("a click without typed text that a lock refuses is let go, and is no failure", async () => {
+  const { store, mirror } = await setup();
+  store.agent.upsert(ID, {
+    components: [
+      { id: "root", component: "Button", label: "Defer", action: { event: { name: "defer" } } },
+    ],
+  });
+  await tick();
+  const { call } = store.transport;
+  store.transport.call = ((operation, input) =>
+    operation === SEND
+      ? Promise.reject({ code: "UNAVAILABLE", reason: "locked", message: "", retryable: true })
+      : call(operation, input)) as typeof call;
+  expect(mirror.emitAction(ID, { sourceComponentId: "root", event: "defer", context: {} })).toBe(
+    true,
+  );
+  await tick();
+  expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull();
+  expect(mirror.store.getState().errors).toEqual([]);
+});
+
 it("a dismissal and a quit are not told that all is kept while a loss is not over", async () => {
   const slow = gate();
   const { store, mirror, onTypedLost } = await setup({

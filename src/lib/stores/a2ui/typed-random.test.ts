@@ -74,11 +74,14 @@ async function session(kind: Kind, seed: number): Promise<void> {
   const steps: string[] = [];
   /** The first promise broken. What throws inside a call or a listener is caught there, so it is kept. */
   let broken: Error | null = null;
-  const fail = (what: string): never => {
+  const breaks = (what: string): Error => {
     broken ??= new Error(
       `${kind} seed ${seed}: ${what}\n${steps.map((s, i) => `${i}. ${s}`).join("\n")}`,
     );
-    throw broken;
+    return broken;
+  };
+  const fail = (what: string): never => {
+    throw breaks(what);
   };
   const check = () => {
     if (broken !== null) throw broken;
@@ -135,8 +138,9 @@ async function session(kind: Kind, seed: number): Promise<void> {
       calls += 1;
       if (calls > STEPS * 40) {
         steps.push(`${calls} calls, the last one ${operation} of ${panel}`);
-        // Nothing comes back, so that a loop ends here and not the run.
-        return new Promise<never>(() => fail("it asks without end"));
+        breaks("it asks without end");
+        // Nothing comes back, so that the loop ends here and not the run.
+        return new Promise<never>(() => undefined);
       }
       if (operation === "a2ui.typed_keep") {
         if (texts.includes("secret")) fail(`a secret text was sent to be kept: ${texts}`);

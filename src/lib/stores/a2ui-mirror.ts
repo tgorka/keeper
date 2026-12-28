@@ -1063,7 +1063,8 @@ export function createA2uiMirror(
       };
       const failed = (error: unknown) => {
         release();
-        if (!disposed) {
+        // Another person or a lock is no failure: the panel says so by what it shows.
+        if (!disposed && !isTurnOver(error) && !isLocked(error)) {
           recordError(surfaceId, "ACTION_FAILED", `a2ui.action_emit failed: ${messageOf(error)}`);
         }
       };
@@ -1083,12 +1084,7 @@ export function createA2uiMirror(
         context,
         send(turn, over) {
           const refused = (error: unknown) => {
-            // Another person or a lock: the panel says so by what it shows.
-            if (isTurnOver(error) || isLocked(error)) {
-              release();
-            } else {
-              failed(error);
-            }
+            failed(error);
             over(error);
           };
           try {
