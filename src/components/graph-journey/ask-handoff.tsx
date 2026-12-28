@@ -21,7 +21,6 @@ import { leafKey } from "@/lib/leaf-key";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
 import { givesFocusBack } from "@/lib/places/question-focus";
 import { currentPlaceViewActionId } from "@/lib/places/requested-place";
-import type { KeptOpenLeaf } from "@/lib/stores/leaf-drafts";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { askAbout } from "./ask-about";
 import {
@@ -85,8 +84,6 @@ export interface OpenViewerOptions {
   place?: Place;
   /** Re-checked right before committing `file.open(next)` (including inside deferred `file.leave`). */
   guard?: () => boolean;
-  /** A file the map has no node for (`src/lib/leaf-key.ts`), in place of a node of the map's. */
-  bare?: KeptOpenLeaf;
   /** Stay-open leave approval already completed for this transition: verify `guard()` then commit directly without closing source on refusal. */
   preApproved?: boolean;
 }

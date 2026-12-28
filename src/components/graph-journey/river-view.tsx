@@ -68,7 +68,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
-import { type BareEntry, bareLeaf, isSameLeaf, keptLeaf, knownLeaf, leafKey } from "@/lib/leaf-key";
+import { type BareEntry, isSameLeaf, keptLeaf, knownLeaf, leafKey } from "@/lib/leaf-key";
 import {
   agentShown,
   registerRiverShowHost,
@@ -89,7 +89,6 @@ import {
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
-import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
@@ -201,6 +200,7 @@ import {
   came,
   FEATURE_STONE,
   FOLDER_TEXTS_PANEL,
+  FOLLOW_FILE,
   LEAVE_OUT,
   OPEN_FILE,
   OPEN_MADE,
@@ -2833,70 +2833,42 @@ export default function RiverView({
       leaveFor(asked, may, go, stays);
     });
   };
-  /**
-   * A file the map has no node for: over the stone of its folder, which `folder` leads to, or where that is not
-   * on the map either over the one they stand on.
-   */
-  const followEntry = async (
-    entry: BareEntry,
-    folder: string,
-    onMissing?: () => void,
-    open?: RequestRiverNodeOptions["open"],
-  ): Promise<LocatedRiverNode | null> => {
-    const drive = atlasRef.current?.drives.find(({ domain }) => domain === entry.domain);
-    if (drive === undefined) {
-      if (onMissing === undefined) setRefusal(ASTRAY.away);
-      else onMissing();
-      return null;
-    }
-    const may = () => typeof open !== "function" || open();
-    let bare = bareLeaf(entry, drive);
-    // Open already, also under an answer: it is brought before them as it is, and is not asked to go.
-    const { openLeaf } = leafDraftsStore.getState();
-    const isOpen = openLeaf !== null && isSameLeaf(openLeaf, bare);
-    if (isOpen) bare = openLeaf;
-    let here = isOpen || folder === "";
-    if (!here) {
-      const there = await followNodeLink(
-        folder,
-        () => {
-          here = true;
-        },
-        may,
-      );
-      if (there === null && !here) return null;
-      if (there !== null) bare.path = frameRef.current?.path ?? [];
-    }
-    const asked = here ? walk.press() : walk.ticket();
-    return new Promise((done) => {
-      const go = () => {
-        if (asked !== walk.ticket() || !may()) return done(null);
-        // What stands over the map, as a room's chat, would lie over the file, and so would the bar and an
-        // answer that comes only now.
-        setOpened(null);
-        search.fold();
-        if (!standingRef.current && agentShowRef.current.searching) search.end();
-        openedNow.current(undefined, undefined, "inside", null, { bare });
-        done({ ...drive, node: bare.place.id, title: bare.node.title });
-      };
-      if (isOpen) go();
-      else leaveFor(asked, may, go, () => done(null));
-    });
-  };
   const goNodeLink = async (
     link: string,
     onMissing?: () => void,
     open?: RequestRiverNodeOptions["open"],
     bare?: BareEntry,
   ) => {
-    const located = await (bare === undefined
-      ? followNodeLink(link, onMissing, open)
-      : followEntry(bare, link, onMissing, open));
+    const asked = walk.press();
+    const located =
+      bare === undefined
+        ? await followNodeLink(link, onMissing, open)
+        : (await came(FOLLOW_FILE, setRefusal)) &&
+          asked === walk.ticket() &&
+          (await FOLLOW_FILE.get()?.(
+            {
+              now: agentShowRef,
+              map: mapRef,
+              walk,
+              holds: files.holds,
+              putFile,
+              setOpened,
+              setSelection,
+              followNodeLink,
+              leaveFor,
+            },
+            {
+              file: bare,
+              folder: link,
+              onMissing: onMissing ?? (() => setRefusal(ASTRAY.away)),
+              open,
+            },
+          ));
     // A room that was left for it gave the focus to nobody, for where it led would have it.
-    if (located === null && document.activeElement === document.body) {
+    if (!located && document.activeElement === document.body) {
       viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
     }
-    return located;
+    return located || null;
   };
   /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
   const goFile = async (link: string, through: string | null) => {
@@ -3514,8 +3486,12 @@ export default function RiverView({
     selection,
     searching,
     searchQuestion: search.question,
+    foldSearch: search.fold,
+    answering,
     openLeaf,
+    filed,
     atlas,
+    frame,
     revisit: river.revisit,
     stay: walk.stay,
     door: file.door,
@@ -3733,9 +3709,7 @@ export default function RiverView({
   ): boolean => {
     if (frame === null || atlas === null) return false;
     if (options?.guard !== undefined && !options.guard()) return false;
-    const bare = options?.bare;
     const node =
-      bare?.node ??
       target ??
       (selectedRow === null
         ? undefined
@@ -3753,9 +3727,7 @@ export default function RiverView({
     }
     const placesOfNode = atlas.placesOf(node.id);
     const wanted = options?.place;
-    const place =
-      bare?.place ??
-      (wanted ? placesOfNode.find((one) => samePlace(one, wanted)) : placesOfNode[0]);
+    const place = wanted ? placesOfNode.find((one) => samePlace(one, wanted)) : placesOfNode[0];
     if (place === undefined) return false;
     const holder =
       stoneOfRow(frame, node.id)?.node.id ?? (selection?.id === node.id ? selection.holder : null);
@@ -3778,10 +3750,9 @@ export default function RiverView({
           ? beforeMenu.current
           : (mapRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ?? null);
     const next = {
-      ...bare,
       node: { ...node, id: place.id },
       place,
-      path: bare?.path ?? resolvedPath,
+      path: resolvedPath,
       row: standing
         ? (found?.hits.find(({ placed }) => placed?.node.id === node.id)?.id ?? null)
         : node.id,
@@ -3798,14 +3769,12 @@ export default function RiverView({
     let committed = false;
     const put = (checked = false) => {
       if (!checked && options?.guard !== undefined && !options.guard()) return;
-      if (next.step && bare) walk.leave();
-      else if (next.step)
+      if (next.step)
         walk.leave(standing ? next.row : (through ?? node.id), picks && !linked ? its : undefined);
-      // One the map has no node for has no row to pick.
-      if (picks && (selectedRow !== node.id || linked)) setSelection(bare ? null : its);
+      if (picks && (selectedRow !== node.id || linked)) setSelection(its);
       // One that was open under an answer keeps the name it was opened by.
       file.open(isOpen && openLeaf?.bare ? { ...next, ...keptLeaf(openLeaf) } : next);
-      if (!bare) fileOpened.current?.(node);
+      fileOpened.current?.(node);
       committed = true;
     };
     // The same file, which an answer hid: it is not left, it stands before the answer now.
