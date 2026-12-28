@@ -36,15 +36,23 @@ const account = (name: string): AccountVm => ({
   provider: "password",
 });
 const [alice, bob] = [account("alice"), account("bob")];
-const room = (of: AccountVm, name: string) =>
+const room = (of: AccountVm, displayName: string): InboxRoomVm =>
   ({
     accountId: of.accountId,
-    roomId: `!${name}:example.org`,
-    name,
+    hueIndex: 0,
+    roomId: `!${displayName}:example.org`,
+    displayName,
+    lastMessage: "Until tomorrow.",
+    timestamp: 1_700_000_000_000,
     avatarUrl: null,
     isUnread: false,
-    hueIndex: 0,
-  }) as unknown as InboxRoomVm;
+    mentionCount: 0,
+    isArchived: false,
+    isFavourite: false,
+    isPinned: false,
+    network: null,
+    muteState: "none",
+  }) as InboxRoomVm;
 
 beforeEach(() => {
   spaceFilter.mockClear();

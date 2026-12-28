@@ -28,6 +28,8 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<object>()),
   encryptionPosture: async () => false,
   accountShare: async () => ({ link: "keeper://setup?descriptor=x", qrSvg: null }),
+  filesSyncOverview: async () =>
+    overviewFixture(domainFixture("garden", { drives: [driveFixture("main")] })),
   incognitoGetGlobal: async () => kept.incognito,
   incognitoSetGlobal: vi.fn((on: boolean) => write({ incognito: on })),
   incognitoGetAccount: async (id: string) => kept.ofAccount[id] ?? null,
@@ -71,6 +73,7 @@ import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { verificationStore } from "@/lib/stores/verification";
 import { accountVm } from "@/test/account-fixture";
+import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { homeVm } from "@/test/home-vm";
 import { giveShell } from "@/test/map-in-shell";
 import { onAWideMap } from "@/test/places-list-rig";
@@ -188,6 +191,8 @@ describe("each act of the menu's foot, from Options", () => {
     fireEvent.change(dialog.getByRole("textbox"), { target: { value: bob.userId } });
     expect(dialog.getByRole("button", { name: "Sign out and delete archive" })).toBeDisabled();
     fireEvent.keyDown(dialog.getByRole("textbox"), { key: "Escape" });
+    // The focus goes back once the key is let go, so that nothing there hears it.
+    fireEvent.keyUp(document.activeElement ?? document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     await waitFor(() => expect(options()).toHaveFocus());
     expect(signOut).not.toHaveBeenCalled();
