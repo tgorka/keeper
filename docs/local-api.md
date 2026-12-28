@@ -146,7 +146,7 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   `keeperd` has no key yet, it inspects protection before opening any database, replica, or network connection. It
   still takes `keeper.lock` and binds `wire.sock` as a small closed service with no catalogue: `hello` carries
   `"state": "locked"` (healthy protection awaiting unlock) or `"state": "recovery"` (damaged, unreadable, rolled-back,
-  or incomplete protection files, or any surviving encrypted store without an envelope; never falls back to plain) and
+  or incomplete protection files, or any surviving encrypted store without an envelope; never falls back to plain; a store that is no SQLite beside a plain `keeper.db` or `wire/state.db` is damaged, not encrypted, and does not count) and
   an empty `catalogue_digest`. Every `call`, `watch` and `describe` is answered `UNAVAILABLE` with reason `"locked"`
   (`retryable: true`, "keeper is locked: open keeper to unlock this device") or `"recovery"` (`retryable: false`,
   "keeper's data on this device needs recovery before it can open"), and `open_window` answers cleanly on the same

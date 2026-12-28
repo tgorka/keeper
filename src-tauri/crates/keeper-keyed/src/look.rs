@@ -60,16 +60,13 @@ impl Standing {
         if env == Self::Unknown || latch == Self::Unknown {
             return Self::Unknown;
         }
-        let mut answer = Self::Nothing;
-        for name in device.core {
-            match database(&device.dir.join(name)) {
-                Self::Nothing => {}
-                Self::Something => return Self::Something,
-                Self::Unknown => answer = Self::Unknown,
-            }
+        let (core, is_plain) = core_stores(device);
+        if core == Self::Something {
+            return core;
         }
+        let mut answer = core;
         if device.scan_stores {
-            match scan_stores(&device.dir, is_plain(device)) {
+            match scan_stores(&device.dir, is_plain) {
                 Self::Nothing => {}
                 Self::Something => return Self::Something,
                 Self::Unknown => answer = Self::Unknown,
@@ -85,13 +82,15 @@ impl Standing {
 ///
 /// Mirrors vault format §48 & §75/§82:
 /// - `envelope=no, latch=no, previous=no, encrypted_store=no` -> `Never`
-/// - `envelope=no` with latch, previous file, or any encrypted store -> `Recovery`
+/// - `envelope=no` with latch, previous file, or any encrypted store -> `Recovery`; what is no SQLite
+///   beside a plain core database is damaged and no such store (below)
 /// - `envelope=yes, latch=no` -> `Locked` (unlock rewrites latch per §48)
 /// - any unreadable/symlinked protection or latch folder/file, or unresolvable
 ///   latch path -> `Recovery` (never `Never`).
 ///
-/// Where a core database is plain, another one that is not SQLite is damaged and not encrypted: with
-/// protection on all of them are closed. It is for whoever opens it to say so, and stops no other.
+/// Where a core database is plain, another one that is not SQLite is damaged and not encrypted: where
+/// protection stands without its files all of them are closed. It is for whoever opens it to say so,
+/// and stops no other.
 ///
 /// When envelope or latch already settles protection, no database file is probed.
 #[must_use]
@@ -126,23 +125,29 @@ pub fn inspect(device: &Device) -> ProtectionStanding {
     }
     // Neither envelope, latch, nor previous files stand: probe core stores and
     // (when requested) the full encrypted-store inventory.
-    for name in device.core {
-        if database(&device.dir.join(name)) != Standing::Nothing {
-            return ProtectionStanding::Recovery;
-        }
+    let (core, is_plain) = core_stores(device);
+    if core != Standing::Nothing {
+        return ProtectionStanding::Recovery;
     }
-    if device.scan_stores && scan_stores(&device.dir, is_plain(device)) != Standing::Nothing {
+    if device.scan_stores && scan_stores(&device.dir, is_plain) != Standing::Nothing {
         return ProtectionStanding::Recovery;
     }
     ProtectionStanding::Never
 }
 
-/// Whether a core database of `device` stands there as plain SQLite. Asked where each of them is
-/// either that or not there.
-fn is_plain(device: &Device) -> bool {
-    let is_there = |name: &&str| std::fs::symlink_metadata(device.dir.join(name));
-    let mut there = device.core.iter().filter_map(|name| is_there(name).ok());
-    there.any(|meta| meta.len() >= PLAIN.len() as u64)
+/// What the core databases of `device` say, and whether one of them stands there as plain SQLite and
+/// none says anything else. Each is looked at once.
+fn core_stores(device: &Device) -> (Standing, bool) {
+    let (mut answer, mut is_plain) = (Standing::Nothing, false);
+    for name in device.core {
+        match header(&device.dir.join(name)) {
+            Header::Nothing => {}
+            Header::Plain => is_plain = true,
+            Header::Other => return (Standing::Something, false),
+            Header::Unknown => answer = Standing::Unknown,
+        }
+    }
+    (answer, is_plain && answer == Standing::Nothing)
 }
 
 enum FolderSeen {
@@ -439,14 +444,34 @@ fn sealed_file(path: &Path) -> Standing {
     }
 }
 
+/// How a database begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Header {
+    /// Not there, or not begun yet.
+    Nothing,
+    Plain,
+    /// Closed, or damaged.
+    Other,
+    Unknown,
+}
+
+/// What the database at `path` says of protection by itself.
+fn database(path: &Path) -> Standing {
+    match header(path) {
+        Header::Nothing | Header::Plain => Standing::Nothing,
+        Header::Other => Standing::Something,
+        Header::Unknown => Standing::Unknown,
+    }
+}
+
 /// Safe non-blocking database header probe (`O_NOFOLLOW | O_NONBLOCK` on Unix):
 /// never follows symlinks, never blocks on a FIFO, and treats dangling
-/// symlinks, directories, FIFOs, and unreadable entries as `Standing::Unknown`.
+/// symlinks, directories, FIFOs, and unreadable entries as `Header::Unknown`.
 ///
 /// A regular file shorter than 16 bytes is no sign of encryption: plain SQLite
 /// creates an empty file and populates it later.
 #[cfg(unix)]
-fn database(path: &Path) -> Standing {
+fn header(path: &Path) -> Header {
     use rustix::fs::{fstat, open, FileType, Mode, OFlags};
     use rustix::io::Errno;
 
@@ -455,42 +480,42 @@ fn database(path: &Path) -> Standing {
         Ok(fd) => fd,
         Err(Errno::NOENT) => {
             return match std::fs::symlink_metadata(path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Standing::Nothing,
-                _ => Standing::Unknown,
+                Err(error) if error.kind() == ErrorKind::NotFound => Header::Nothing,
+                _ => Header::Unknown,
             };
         }
-        Err(_) => return Standing::Unknown,
+        Err(_) => return Header::Unknown,
     };
     let Ok(st) = fstat(&fd) else {
-        return Standing::Unknown;
+        return Header::Unknown;
     };
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Standing::Unknown;
+        return Header::Unknown;
     }
     if st.st_size < 16 {
-        return Standing::Nothing;
+        return Header::Nothing;
     }
     let mut file = std::fs::File::from(fd);
     let mut head = [0_u8; 16];
     match file.read_exact(&mut head) {
-        Ok(()) if &head == PLAIN => Standing::Nothing,
+        Ok(()) if &head == PLAIN => Header::Plain,
         // Closed, or damaged: nothing is made anew over either.
-        Ok(()) => Standing::Something,
-        Err(_) => Standing::Unknown,
+        Ok(()) => Header::Other,
+        Err(_) => Header::Unknown,
     }
 }
 
 #[cfg(not(unix))]
-fn database(path: &Path) -> Standing {
+fn header(path: &Path) -> Header {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {
             if meta.len() < 16 {
-                return Standing::Nothing;
+                return Header::Nothing;
             }
         }
-        Ok(_) => return Standing::Unknown,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Standing::Nothing,
-        Err(_) => return Standing::Unknown,
+        Ok(_) => return Header::Unknown,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Header::Nothing,
+        Err(_) => return Header::Unknown,
     }
     let mut head = [0_u8; 16];
     let read = std::fs::File::open(path).and_then(|mut file| {
@@ -500,11 +525,11 @@ fn database(path: &Path) -> Standing {
         file.read_exact(&mut head).map(|()| true)
     });
     match read {
-        Ok(false) => Standing::Nothing,
-        Ok(true) if &head == PLAIN => Standing::Nothing,
-        Ok(true) => Standing::Something,
-        Err(error) if error.kind() == ErrorKind::NotFound => Standing::Nothing,
-        Err(_) => Standing::Unknown,
+        Ok(false) => Header::Nothing,
+        Ok(true) if &head == PLAIN => Header::Plain,
+        Ok(true) => Header::Other,
+        Err(error) if error.kind() == ErrorKind::NotFound => Header::Nothing,
+        Err(_) => Header::Unknown,
     }
 }
 
@@ -664,10 +689,21 @@ mod tests {
                     let beside = standing(&[(core, &plain), (store, bytes)]);
                     assert_eq!(beside, ProtectionStanding::Never, "{store} beside {core}");
                 }
+                // One core store plain, the other only just made.
+                let begun = standing(&[
+                    ("keeper.db", &plain),
+                    ("wire/state.db", b""),
+                    (store, bytes),
+                ]);
+                assert_eq!(begun, ProtectionStanding::Never, "{store}");
                 // Nothing says what this device is: no core store, one that keeper only just made,
                 // or one that is no SQLite itself.
-                let unsure: [&[(&str, &[u8])]; 3] =
-                    [&[], &[("keeper.db", b"")], &[("keeper.db", &closed)]];
+                let unsure: [&[(&str, &[u8])]; 4] = [
+                    &[],
+                    &[("keeper.db", b"")],
+                    &[("keeper.db", &PLAIN[..15])],
+                    &[("keeper.db", &closed)],
+                ];
                 for core in unsure {
                     let mut files = vec![(store, bytes)];
                     files.extend_from_slice(core);
@@ -681,6 +717,27 @@ mod tests {
         // A sealed file is made by protection alone, and so are its own files.
         let sealed = standing(&[("keeper.db", &plain), ("companion/told.kseal", b"KSEA")]);
         assert_eq!(sealed, ProtectionStanding::Recovery);
+    }
+
+    /// A link where a store should be cannot be looked into, on a plain device as on any.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_for_a_store_is_not_passed_by_beside_a_plain_core() {
+        let mut plain = Vec::from(PLAIN);
+        plain.extend_from_slice(&[0_u8; 32]);
+        for link in ["archive.db", "a2ui/a2ui.db", "wire/state.db"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let link = data.join(link);
+            std::fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+            std::fs::write(data.join("keeper.db"), &plain).expect("plain core");
+            std::fs::create_dir_all(data.join("hq")).expect("mkdir");
+            std::fs::write(data.join("hq/ana.sqlite"), [0_u8; 64]).expect("damaged");
+            std::os::unix::fs::symlink(data.join("keeper.db"), &link).expect("a link");
+            let device = Device::new(&data, &["keeper.db", "wire/state.db"]).with_store_scan();
+            assert_eq!(inspect(&device), ProtectionStanding::Recovery, "{link:?}");
+            assert_ne!(Standing::of(&device), Standing::Nothing, "{link:?}");
+        }
     }
 
     #[cfg(unix)]
