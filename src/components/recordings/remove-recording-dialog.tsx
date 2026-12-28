@@ -148,7 +148,8 @@ export function RemoveRecordingDialog({
     <AlertDialog
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        // Under way it cannot be taken back, so nothing here says that it can.
+        if (!open && !removing) onClose();
       }}
     >
       <AlertDialogContent>
@@ -180,7 +181,7 @@ export function RemoveRecordingDialog({
           </p>
         )}
         <AlertDialogFooter>
-          <AlertDialogCancel>{REMOVE_RECORDING_CANCEL}</AlertDialogCancel>
+          <AlertDialogCancel disabled={removing}>{REMOVE_RECORDING_CANCEL}</AlertDialogCancel>
           {plan !== null && (
             <AlertDialogAction
               variant="destructive"
