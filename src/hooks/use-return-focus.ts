@@ -1,10 +1,11 @@
 /**
  * A dialog that a key opens has no trigger, and Radix gives the focus back to a trigger alone: closed, it
  * would leave the keyboard on nothing. This gives it back to what had it when the dialog opened, unless
- * what was chosen in it leads elsewhere.
+ * what was chosen in it leads elsewhere. Where that is gone, as with the side menu that was hidden meanwhile, what the person is in has it.
  */
 import { useCallback, useLayoutEffect, useRef } from "react";
-import { focusedNow, refocusOnceReleased } from "@/lib/stores/companion-inside";
+import { riverGroundStore } from "@/lib/room/river-state";
+import { afterKeysReleased, focusedNow, refocusOnceReleased } from "@/lib/stores/companion-inside";
 
 /** What had the focus before the first of the dialogs that led to one another: the palette opens others. */
 let origin: HTMLElement | null = null;
@@ -30,9 +31,15 @@ export function useReturnFocus(isOpen: boolean) {
       from.current = null;
       if (leads.current) return;
       origin = null;
-      if (!to?.isConnected) return;
+      const beside = riverGroundStore.getState().focus;
+      if (to === null || (!to.isConnected && beside === null)) return;
       event.preventDefault();
-      refocusOnceReleased(to);
+      if (to.isConnected) refocusOnceReleased(to);
+      else
+        afterKeysReleased(() => {
+          const { activeElement, body } = document;
+          if (activeElement === null || activeElement === body) beside?.();
+        });
     }, []),
     /** What was chosen takes the person elsewhere: the focus is that place's. */
     leadsElsewhere: useCallback(() => {

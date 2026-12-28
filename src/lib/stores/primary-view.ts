@@ -107,10 +107,29 @@ export function hasViewDoor(): boolean {
   return viewDoor !== null;
 }
 
+const askedFor = new Set<() => void>();
+
+/**
+ * Hears that somebody asked for a view, also for the one that stands already, which changes nothing: a start that is on its way to
+ * another one stays with them then (`use-launch-into-agents.ts`). The answer ends it.
+ */
+export function hearViewAsked(hear: () => void): () => void {
+  askedFor.add(hear);
+  return () => {
+    askedFor.delete(hear);
+  };
+}
+
+/** For whoever does not set the view that stands already. {@link PrimaryViewState.setView} says it itself. */
+export const viewAsked = (): void => {
+  for (const hear of [...askedFor]) hear();
+};
+
 /** The vanilla store instance, created once at module load and shared app-wide. */
 export const primaryViewStore = createStore<PrimaryViewState>()((set, get) => ({
   view: "inbox",
   setView: (view, onCommit) => {
+    viewAsked();
     if ((view as string) === "sessions") {
       if (legacySessionsRedirect !== null) {
         legacySessionsRedirect();

@@ -65,7 +65,7 @@ it("records zero room titles to kept on-disk history and lists rooms in Places b
   const port = { ...placesPort(placesFixture(0), docFixture(0)), history };
   const shell = shellWith(port);
   const door: RoomDoor = {
-    leave: (go) => go(),
+    leave: (go) => go?.(),
     open: () => {},
     within: () => false,
     back: () => {},
