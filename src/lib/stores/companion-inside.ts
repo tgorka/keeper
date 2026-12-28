@@ -369,8 +369,11 @@ interface Asked {
 }
 let wantsIn: Asked | null = null;
 
-/** The one serialized line to the shell, whichever slot or view switch speaks. */
-export const placeInside: TurnQueue = Object.assign(
+/**
+ * The one serialized line to the shell, whichever slot or view switch speaks. Marked pure, and `places` read only when it is asked:
+ * the browser extension's page reaches this module through the map, uses none of it, and may not carry the shell's command path.
+ */
+export const placeInside: TurnQueue = /* @__PURE__ */ Object.assign(
   (place: CompanionInsideRect) => {
     // It goes away again before the keyboard was there, and nobody waits for it any more.
     if (toBeSeen && !place.shown) wantsIn = null;
@@ -379,7 +382,7 @@ export const placeInside: TurnQueue = Object.assign(
     enterOnceSeen();
   },
   {
-    after: places.after,
+    after: (run: () => void) => places.after(run),
     reset: () => {
       toBeSeen = false;
       wantsIn = null;
