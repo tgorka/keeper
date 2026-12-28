@@ -48,7 +48,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
         <div className="flex flex-col gap-0.5 px-4 pt-4 pr-12">
           <DialogTitle>Saved states of agent surfaces</DialogTitle>
           <DialogDescription className="text-sm text-muted-foreground">
-            Open one to look at it, or to restore it.
+            Open one to look at it, and to restore it where that can be done.
           </DialogDescription>
         </div>
         <div

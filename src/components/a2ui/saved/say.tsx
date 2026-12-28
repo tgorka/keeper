@@ -4,10 +4,10 @@ import { goToView } from "@/lib/go-to-view";
 import { apart } from "@/lib/stores/a2ui/saved-names";
 import {
   deviceStates,
-  dismissedOf,
   KEPT_SENTENCE,
+  lastOf,
   logSaved,
-  madeRoom,
+  noLongerKept,
   savedIn,
   undoDismissal,
   whyNot,
@@ -89,11 +89,20 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
     logSaved("a2ui.dismissed", error);
     return null;
   });
-  const state = kept && dismissedOf(kept, surfaceId);
-  // Nothing is said to be kept that is not.
-  if (!kept || !state) return;
+  const state = kept && lastOf(kept, surfaceId);
+  if (!kept || !state) {
+    // Nothing is said to be kept that is not, and nothing is lost in silence.
+    const none = kept
+      ? "keeper has no last state of it."
+      : "keeper could not look for its last state.";
+    toast(`The panel is gone, and ${none}`, { duration: UNDO_MS });
+    return;
+  }
   const id = `a2ui-dismissed-${surfaceId}`;
+  // Once it goes, the focus that leaves its button would say it anew.
+  let over = false;
   const undo = async (withKey: boolean) => {
+    over = true;
     toast.dismiss(id);
     try {
       const back = await undoDismissal(state);
@@ -106,11 +115,15 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
     }
   };
   let given = !byKey;
-  const say = (duration: number) =>
+  const say = (duration: number) => {
+    if (over) return;
     toast(KEPT_SENTENCE, {
       id,
       duration,
-      description: madeRoom(before.filter((one) => !savedIn(kept).includes(one)).length),
+      onDismiss: () => {
+        over = true;
+      },
+      description: noLongerKept(before.filter((one) => !savedIn(kept).includes(one)).length),
       action: (
         <button
           type="button"
@@ -130,5 +143,6 @@ export async function sayDismissed(surfaceId: string, { slot, byKey }: Dismissed
         </button>
       ),
     });
+  };
   say(UNDO_MS);
 }

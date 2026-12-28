@@ -18,16 +18,17 @@ import {
   useRef,
   useState,
 } from "react";
+import { useStore } from "zustand";
 import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import type { SavedPart, StateCheckOutput } from "@/lib/core/gen/modules/a2ui";
-import { driveSentence, textOf } from "@/lib/stores/a2ui/saved-files";
+import { textOf, whyNotRead } from "@/lib/stores/a2ui/saved-files";
 import { apart } from "@/lib/stores/a2ui/saved-names";
 import {
   checked,
   deviceStates,
   logSaved,
-  madeRoom,
+  noLongerKept,
   restoredBeside,
   restoredHere,
   type StateSource,
@@ -85,7 +86,7 @@ function useRead(row: SavedRow, revision: number): [Read, () => void] {
         source ??= await sourceOf(row);
       } catch (error: unknown) {
         logSaved("a2ui.saved_read", error);
-        return { kind: "failed", why: driveSentence(error) };
+        return { kind: "failed", why: whyNotRead(error) };
       }
       try {
         return { kind: "read", source, answer: await checked(source) };
@@ -172,10 +173,11 @@ function Differences({ answer, surfaceId }: { answer: StateCheckOutput; surfaceI
       {(drawing || title) && (
         <p className="text-sm text-muted-foreground">
           {drawing && title
-            ? "Its drawing and its title differ too."
+            ? "Its drawing and its title differ"
             : drawing
-              ? "Its drawing differs too."
-              : "Its title differs too."}
+              ? "Its drawing differs"
+              : "Its title differs"}
+          {count > 0 && " too"}.
         </p>
       )}
       {rows.length > 0 && (
@@ -254,6 +256,8 @@ export function SavedRead({
         : answer.here.includes(surfaceId)
           ? surfaceId
           : null;
+  /** The panel is still there, and has a state that has to be kept. */
+  const there = useStore(a2uiApp().store, ({ surfaces }) => surfaces[here ?? ""] !== undefined);
   const notDrawn = answer === null ? null : whyNotDrawn(answer);
 
   const act = async (what: "beside" | "here", run: () => Promise<void>) => {
@@ -284,11 +288,19 @@ export function SavedRead({
     });
   const inPlace = useCallback(
     async (source: StateSource, target: string): Promise<Notice> => {
-      const saved = async () => savedIn(await deviceStates(target));
-      const before = await saved().catch((): readonly string[] => []);
+      // What is not known to be gone is not said to be.
+      const saved = async (otherwise: readonly string[]) => {
+        try {
+          return savedIn(await deviceStates(target));
+        } catch (error: unknown) {
+          logSaved("a2ui.kept_list", error);
+          return otherwise;
+        }
+      };
+      const before = await saved([]);
       const { undo } = await restoredHere(source, target);
-      const after = await saved().catch(() => before);
-      const room = madeRoom(before.filter((one) => !after.includes(one)).length);
+      const after = await saved(before);
+      const room = noLongerKept(before.filter((one) => !after.includes(one)).length);
       const done = `“${apart(row.name)}” is restored.`;
       if (!undo) return { text: done, surfaceId: target };
       const kept = "Your previous state is under Kept on this device.";
@@ -382,7 +394,7 @@ export function SavedRead({
             )}
             {answer.changed && (
               <p className="pb-3 text-sm text-muted-foreground">
-                This file was changed after it was saved.
+                This file is not as keeper saved it.
               </p>
             )}
             <div className="rounded-lg border border-dashed border-border bg-card p-3">
@@ -407,8 +419,10 @@ export function SavedRead({
                 <footer className="sticky bottom-0 flex shrink-0 flex-col gap-2 border-t border-border bg-(--pane-ground) p-3 group-data-[layout=slot]/pane:static">
                   {here !== null && (
                     <p id={keeps} className="text-sm text-muted-foreground">
-                      <span className="font-medium text-foreground">Restore here</span> keeps the
-                      current state on this device first.
+                      <span className="font-medium text-foreground">Restore here</span>{" "}
+                      {there
+                        ? "keeps the current state on this device first."
+                        : "brings the panel back that is gone."}
                     </p>
                   )}
                   {refused !== null && (

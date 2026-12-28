@@ -63,6 +63,7 @@ describe("every saved state of this device", () => {
     expect(row).toHaveTextContent(`“${BIRDS_TITLE}”`);
     await act(async () => fireEvent.click(row));
     const here = await within(dialog).findByRole("button", { name: "Restore here" });
+    expect(here).toHaveAccessibleDescription("Restore here brings the panel back that is gone.");
     // There is no panel to compare it with.
     expect(within(dialog).queryByText(/differ/)).toBeNull();
     await act(async () => fireEvent.click(here));

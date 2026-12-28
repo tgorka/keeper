@@ -145,7 +145,7 @@ const KEPT_NAMES: Record<KeptWhy, string> = {
   replaced_by_person: "Before your change",
   dismissed: "When you dismissed it",
   deleted: "Before its agent removed it",
-  replaced: "Before its agent redrew it",
+  replaced: "Before its agent changed it",
   evicted: "Before it gave its place to another",
   refused: "As keeper found it at a start",
   changed_elsewhere: "Before another device changed it",

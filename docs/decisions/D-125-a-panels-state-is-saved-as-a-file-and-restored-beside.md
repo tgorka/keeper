@@ -54,14 +54,16 @@ says of such a text whether it may be drawn, and draws it again.
   here nor on another device; `a2ui.kept_remove` does, for one state or for all of a panel. A panel that another device removes, by a dismissal there or a
   delete, is kept here in the same way (`removed_elsewhere`). The panel itself goes as before: its agent finds `surface_dismissed` in the log, or has deleted it, and reads
   nothing of what is kept.
-- **Bounds.** At most 20 panels, 10 states of each, 32 MB together, 30 days (`a2uiKept*` in `limits.json`), and at most 64 KiB of unsent typed text per panel (`a2uiTypedMaxBytes`). What the person saved (`saved`) gives way last under each of the
-  first three, for they were told that it is kept. Of the rest, panels without typed text go before panels with typed text, and within each group the lowest of four kinds goes
-  first, and of one kind the oldest in the order they were kept: what an agent or another device only changed (`replaced`, `changed_elsewhere`); what an agent deleted; what was
-  lost (`evicted`, `refused`, `replaced_elsewhere`, `removed_elsewhere`), for an agent can bring that about by drawing, here and on another device; and what a person's act left
-  (`restored_over`, `replaced_by_person`, `dismissed`). Among the ten states of one panel that kind comes before typed text: an agent that redraws a panel
-  on which the person is typing leaves states with typed text, and those take no place of what a person's act left. The state such an act leaves right now stands above all of its panel's, so a dismissal and a
-  restore always have their way back; where the other nine are saved ones, the oldest saved goes for it, and the notice says so. So no calls of agents, on whichever device, remove
-  what the person saved, or of the same panel what a person's act left. When a kept state holding typed text is dropped under a bound, `a2ui.kept_list` reports `typed_dropped` for that account so nothing typed vanishes silently.
+- **Bounds.** At most 20 panels, 10 states of each, 32 MB together, 30 days (`a2uiKept*` in `limits.json`), and at most 64 KiB of unsent typed text per panel (`a2uiTypedMaxBytes`).
+  What the person saved (`saved`) and what keeper keeps by itself are two shelves: each has its own 20 panels and its own 10 states of a panel, so there neither pushes the other out. The 32 MB and the 30 days are common to both.
+  One order holds for all three bounds, the first of these the last to go:
+  1. what this commit leaves of a panel that goes, or that a person replaces: every reason but `replaced` and `changed_elsewhere`, whose panel is still there. So a dismissal, a delete, an eviction, another device's removal and a restore here always leave their state, with its typed text, unless one commit alone is past a bound;
+  2. what the person saved;
+  3. of the rest typed text before none, then the higher of four kinds, then the newer: what a person's act left (`restored_over`, `replaced_by_person`, `dismissed`); what was lost (`evicted`, `refused`, `replaced_elsewhere`, `removed_elsewhere`), for an agent can bring that about by drawing, here and on another device; what an agent deleted; what an agent or another device only changed;
+  4. what cannot be read.
+
+  So no call of an agent takes what the person saved but by the 32 MB. What an earlier act of the person's left without typed text gives way to states that hold some, also to those an agent's redraws leave, one an hour, of a panel the person is typing on.
+  All of it is of the device and not of the account: with two people on one device, one's acts may take what the other saved, only the first is told, and each sees the other's saved states as their own, without the typed text. When a kept state holding typed text is dropped under a bound, `a2ui.kept_list` reports `typed_dropped` for that account so nothing typed vanishes silently.
 - **A clock that jumps is not believed at once.** An age goes with the clock as long as that moves by no more than a day between two looks. A larger move is a jump. It counts when
   the clock has gone on from there for a day; the next jump confirms the time up to the one before and no more; and a clock that comes back is as if it had not been away. One before 2025 is never believed.
   Until then what would be too old is out of reach and not removed. What the store cannot tell from a device that was off is a clock that is ahead by one and then by another
@@ -84,8 +86,8 @@ says of such a text whether it may be drawn, and draws it again.
   it opens with a press. Where the bar cannot be loaded `Dismiss` stands alone. What it opens stands beside the drawing from 820 px on, over it below that, and
   in its place in a slot; the drawing stays mounted, and whatever is covered cannot be reached. `Save state` and the list of every panel are two commands of the
   module as well (`a2ui-save-state`, `a2ui-saved-states`): the second is the only way back to a panel that is gone once its notice is.
-- **The person may keep a state on this device alone.** `a2ui.state_keep` puts the present state among the kept ones, by the word `saved`. Only another act of the person's
-  takes it before its 30 days are over, and says so: `gave_way` counts what the person's own save pushed out. `saved` has no weight of its own, for an older keeper reads none above 3. It is
+- **The person may keep a state on this device alone.** `a2ui.state_keep` puts the present state among the kept ones, by the word `saved`. Another save of theirs takes the first
+  of eleven and says so (`gave_way`), and so does whatever has to find room in the 32 MB. `saved` has no weight of its own, for an older keeper reads none above 3. It is
   what `Save state` does where no drive takes the panel, and a choice where one does. The panel, its revision and its agent know nothing of it. Unlike what
   keeper kept by itself it stays in the list when it is drawn `here`, for the person put it there. A state that would not stay is refused and not said to be kept. An older keeper does not list
   it and keeps the rest.
@@ -98,13 +100,14 @@ says of such a text whether it may be drawn, and draws it again.
   in a cookie, with a digest of who read the drive then: when that changes, it is asked again with nothing proposed. The cookie names the last
   six drives saved to, so that their saved states are found, and holds that digest, no reader and nothing of a panel.
 - **Asked again at the save.** The question may stand there for an hour. As `Save state` is pressed the drives are asked for once more: where the drive is gone, its server says no more that it knows such
-  files, or others read it than those that were shown, nothing is written, and the question stands anew with the reason and nothing chosen. Between that answer and the write is the time of two or three calls; the server checks the right to
+  files, or others read it than those that were shown, nothing is written, and the question stands anew with the reason and nothing chosen. Between that answer and the write the panel's folder is found, which may read a file of up to 30 others; the server checks the right to
   write by itself, and who reads the drive at that moment is its word and not the window's.
-- **Never "not saved" where that is not known.** `files.put` queues first and may fail after that, or its answer alone may be lost. So after a failure the window looks for the very bytes of the save in the
-  folder: there, it is saved. Where they are not, the same name and the same bytes are sent once more, which makes no second file: a name that is taken and in no listing is this save's own, and it waits. Its name is not counted up then. Else keeper says that it does
-  not know, and that the file may still arrive. Only a refusal from before the queue, or one that says that the put is out of it (`dropped`), is told as not saved. While the end is not known, the next `Save state` of that panel asks about this save first; `Keep on this
-  device` and `Save another` are there, and say that the file may still arrive. Such a save lies in the window's memory alone, for it holds the whole text, and is shown to the person who made it alone: after a restart nobody asks any more, and the file is in the list, waits, or never left. A save
-  that waits on this device stands in the panel's list as waiting until the drive lists it, for as long as the window is open: no operation tells which puts wait.
+- **Never "not saved" where that is not known, and plainly so where it is.** `files.put` queues first and may fail after that, or its answer alone may be lost. So after a failure the window looks for the very bytes of the save in the
+  folder: there, it is saved. Where they are not, the same name and the same bytes are sent once more, which makes no second file: a name that is taken and in no listing is this save's own, and it is on its way. Its name is not counted up then. A refusal for the right to write or for the size
+  takes the put out of the queue again, but the same words may come from the connection while it stays there. So it is believed when it comes a second time: had the one before been queued, the name would be taken. Else keeper says that it does not know, and that the file may still arrive.
+- **Asking looks, a press sends.** While the end of a save is not known, the next `Save state` of that panel looks for it first and sends nothing. `Send again` does, after the drives were asked for as at a save; `Keep on this device` and `Save another` are there, and say that the file may still arrive. Where
+  the person kept a state on this device since, that was their last word: `Let it be` stands first then, and nobody asks about that file any more. Such a save lies in the window's memory alone, for it holds the whole text, and is shown to the person who made it alone: after a restart nobody asks any more, and the file is in the list, on its way, or never left. A save
+  that is on its way stands in the panel's list as not arrived until the drive lists it, for as long as the window is open: no operation tells which puts wait. One case is told wrongly: where a save's answer was lost and another device took the very name in the same minute, it is said to be on its way.
 - **A panel's folder is told by what its files hold.** The folders of its title are looked at first, then up to 30 others, the last changed first, one file of each. The folder's name is
   proposed from the title and confirmed by the person at the first save. The same is done on a drive that is chosen for the first
   time, for another device may have saved there. The file is not marked as written by the person: an agent drew what is in it.

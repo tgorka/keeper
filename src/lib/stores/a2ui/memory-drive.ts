@@ -2,8 +2,8 @@
  * An in-memory drive behind the Core API's `files.*`, `app.domains` and `accounts.domains` and the shell's
  * reads of its cache, for the tests of saved panels and the dev page only. It keeps names as a drive does
  * (one name once in a folder, whatever its case) and has the queue of `keeper-files`: a put is queued first,
- * may fail after that, holds its name while it waits, is in no listing then, and goes with the next flush. It
- * knows nothing of rights and revisions.
+ * may fail after that, holds its name while it waits, is in no listing then, and goes with the next flush; one
+ * the server refuses is out of it again. It knows nothing of revisions.
  */
 import type { CoreClient } from "@/lib/core";
 import type { DomainAnswer, DomainsAnswer } from "@/lib/core/gen/modules/accounts";
@@ -21,6 +21,11 @@ export interface MemoryDomain {
   /** What its server says of saved panels; left out where it says nothing. */
   readonly saidOutside?: boolean;
   readonly writable?: boolean;
+  /**
+   * What the server answers every new file and folder with, as `keeper-files` hands it on: the put is out of the
+   * queue again, and nothing the device lists says so beforehand.
+   */
+  readonly refuses?: "files.not_editor" | "files.too_large";
 }
 
 interface Entry {
@@ -53,17 +58,21 @@ export interface MemoryDrive {
   setSilent(silent: boolean): void;
   /**
    * What becomes of the next put. `lost`: it arrives, and its answer does not. `failed`: it is queued, and
-   * fails then. `refused`: the server refuses it, and it stays queued. `dropped`: it is out of the queue again.
+   * fails then. `refused`: the server refuses it, and it stays queued, as a file whose folder was removed there
+   * does; a plain refusal is `refuses` of the domain. `turned_away`: the connection is refused with the
+   * same words, and the put stays queued. `dropped`: it is out of the queue again.
    * `silent`: it is queued, and nothing is answered from then on.
    */
   nextPut(end: NextPut): void;
   /** What waits goes to the drive; one whose name was taken meanwhile lies beside it. */
   flush(): void;
+  /** What waited is gone, as if the service had stopped before it was written down. */
+  emptyQueue(): void;
   /** The paths of what waits on this device. */
   waiting(): readonly string[];
 }
 
-export type NextPut = "lost" | "failed" | "refused" | "dropped" | "silent";
+export type NextPut = "lost" | "failed" | "refused" | "turned_away" | "dropped" | "silent";
 
 const refusal = (code: string, reason: string): CoreError & Error =>
   Object.assign(new Error(`${code} ${reason}`), { code, reason, retryable: false }) as CoreError &
@@ -104,6 +113,10 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
   };
   const reached = () => {
     if (offline) throw refusal("UNAVAILABLE", "offline");
+  };
+  const refused = (domain: string) => {
+    const why = held.find(({ name }) => name === domain)?.refuses;
+    if (why !== undefined) throw refusal("REFUSED", why);
   };
   const shown = (domain: string, { id, path, dir, at, text }: Entry) => ({
     id,
@@ -153,7 +166,6 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       return { entries: inside.map((entry) => shown(domain, entry)) };
     },
     "files.mkdir": ({ drive, path }) => {
-      reached();
       const [domain, at] = [String(drive), String(path)];
       if (new TextEncoder().encode(at.slice(at.lastIndexOf("/") + 1)).byteLength > 255) {
         throw refusal("INVALID_ARGUMENT", "bad_name");
@@ -163,6 +175,9 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       if (there !== undefined) throw refusal("CONFLICT", "files.exists");
       const above = parentOf(at);
       if (above !== "" && !of(domain).has(fold(above))) throw refusal("NOT_FOUND", "no_entry");
+      // What the device has already it answers by itself; only a new one is the server's.
+      reached();
+      refused(domain);
       return { outcome: "created", id: add(domain, at, true).id, path: at };
     },
     "files.put": ({ drive, path, content, create }) => {
@@ -176,13 +191,16 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       if (waits || of(domain).has(fold(at))) throw refusal("CONFLICT", "files.exists");
       const bytes = Uint8Array.from(atob(String(content)), (char) => char.charCodeAt(0));
       const text = new TextDecoder().decode(bytes);
+      if (!offline) refused(domain);
       const end = next;
       next = null;
       if (end === "dropped") return { outcome: "dropped", dropped: "source_gone" };
-      if (offline || end === "failed" || end === "refused" || end === "silent") {
+      const stays: readonly (NextPut | null)[] = ["failed", "refused", "turned_away", "silent"];
+      if (offline || stays.includes(end)) {
         queue.push({ domain, path: at, text });
         if (end === "silent") silent = true;
         if (end === "refused") return { outcome: "refused", refused: "files.not_editor" };
+        if (end === "turned_away") throw refusal("REFUSED", "sync.forbidden");
         if (end !== null) throw refusal("INTERNAL", "store_uncertain");
         made += 1;
         return { outcome: "queued", entry_id: `entry-${made}` };
@@ -255,6 +273,9 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
         const taken = of(domain).has(fold(path));
         add(domain, taken ? path.replace(/\.json$/i, " (copy).json") : path, false, text);
       }
+    },
+    emptyQueue() {
+      queue = [];
     },
     waiting: () => queue.map(({ path }) => path),
   };

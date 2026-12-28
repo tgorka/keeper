@@ -5,7 +5,7 @@
 import { toast } from "sonner";
 import { barInUse } from "./open-bars";
 
-export const NO_PANEL_SENTENCE = "No agent surface is open.";
+export const NO_PANEL_SENTENCE = "No agent surface is open on the screen.";
 
 export function saveStateCommand(): void {
   const bar = barInUse();

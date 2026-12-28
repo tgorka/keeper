@@ -40,6 +40,7 @@ export interface DrivePlace {
 /** Why no drive takes a panel now. */
 export type WhyNoDrive =
   | "not_connected"
+  | "reading"
   | "unreachable"
   | "old_server"
   | "not_writable"
@@ -55,10 +56,11 @@ export interface SavePlaces {
 
 const WHY_NO_DRIVE: Record<WhyNoDrive, string> = {
   not_connected: "This device is not connected to a drive.",
-  unreachable: "The drive cannot be reached right now.",
+  reading: "keeper is still asking the server which drives you have.",
+  unreachable: "Your drives cannot be reached right now.",
   old_server: "The drive’s server has to be updated before a panel can be saved there.",
-  not_writable: "You may not write to any drive here.",
-  readers_unknown: "keeper does not know yet who reads the drive.",
+  not_writable: "You may not write to a drive that takes saved panels.",
+  readers_unknown: "keeper does not know yet who reads your drives.",
   unread: "keeper could not read which drives there are.",
 };
 
@@ -113,7 +115,7 @@ export async function savePlaces(client: Pick<CoreClient, "call">): Promise<Save
   const { state, drives } = await drivesHere(client);
   if (state === "notConnected" || state === "removed") return none("not_connected");
   // What is shown while the server is asked, or cannot be, is what it said another time.
-  if (state !== "current") return none("unreachable");
+  if (state !== "current") return none(state === "reading" ? "reading" : "unreachable");
   if (drives.length === 0) return none("not_connected");
   const said = drives.filter(({ known }) => known.savedPanelsOutside === true);
   if (said.length === 0) return none("old_server");
@@ -130,14 +132,19 @@ export async function readPlaces(client: Pick<CoreClient, "call">): Promise<read
   return drives.map(({ place }) => place).filter((one) => one.own || used.includes(placeKey(one)));
 }
 
-/** Who reads `place`, as a sentence. */
-export function readersSentence({ label, own, readers }: DrivePlace): string {
-  if (own) return `Only you, and agents with access to ${label}, can read this file.`;
+/** Who can read a file on `place`, as a sentence; `secluded`: it is kept from agents. */
+export function readersSentence({ label, own, readers }: DrivePlace, secluded = false): string {
+  if (own) {
+    return secluded
+      ? "Only you can read this file."
+      : `Only you, and agents with access to ${label}, can read this file.`;
+  }
   const others = (readers ?? []).filter(({ me }) => !me).map(({ name }) => name);
+  const you = readers?.some(({ me }) => me) ? "you, " : "";
   const shown = others.slice(0, 3).join(", ");
   const more = others.length > 3 ? ` and ${others.length - 3} more` : "";
-  const who = shown === "" ? "" : ` People: you, ${shown}${more}.`;
-  return `People and agents with access to ${label} can read this file.${who}`;
+  const who = shown === "" ? "" : ` People: ${you}${shown}${more}.`;
+  return `People${secluded ? "" : " and agents"} with access to ${label} can read this file.${who}`;
 }
 
 // ── The choice of this device ───────────────────────────────────────────────────────────────────
@@ -223,7 +230,7 @@ export async function askedAtTheSave(
     return { places, question: { why: "gone", place: null, ...(why && { none: why }) } };
   }
   const [before, after] = await Promise.all([readersMark(shown.readers), readersMark(now.readers)]);
-  if (before === after && shown.own === now.own) return { same: now };
+  if (before === after) return { same: now };
   return { places, question: { why: "readers_differ", place: null } };
 }
 

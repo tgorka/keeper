@@ -20,19 +20,24 @@ interface OnItsWay {
   readonly save: Saving;
   /** Set once it ended and is not known. */
   open: OpenSave | null;
+  /** The person kept a state on this device since: that was their last word on where it goes. */
+  kept: boolean;
 }
 
 const held = new Map<string, OnItsWay>();
-const queued: { readonly by: string | null; readonly surfaceId: string; readonly end: Waiting }[] =
-  [];
+let queued: readonly {
+  readonly by: string | null;
+  readonly surfaceId: string;
+  readonly end: Waiting;
+}[] = [];
 
 /** Follows `save` until its end is known. One it replaces is let go when this one arrives. */
 export function followSave(surfaceId: string, save: Saving): void {
   const before = held.get(surfaceId);
-  const mine: OnItsWay = { by: principalNow(), save, open: null };
+  const mine: OnItsWay = { by: principalNow(), save, open: null, kept: false };
   held.set(surfaceId, mine);
   const ended = (end: SaveEnd | null) => {
-    if (end?.kind === "waiting") queued.push({ by: mine.by, surfaceId, end });
+    if (end?.kind === "waiting") queued = [...queued, { by: mine.by, surfaceId, end }];
     if (held.get(surfaceId) !== mine) return;
     if (end?.kind === "unknown") mine.open = end.open;
     else if (end === null && before?.open) held.set(surfaceId, before);
@@ -44,10 +49,21 @@ export function followSave(surfaceId: string, save: Saving): void {
 /** What of `surfaceId` is on its way: the save that goes on, or the one that is not known. */
 export function saveOnItsWay(
   surfaceId: string,
-): { readonly open: OpenSave } | { readonly save: Saving } | null {
+): { readonly open: OpenSave; readonly kept: boolean } | { readonly save: Saving } | null {
   const mine = held.get(surfaceId);
   if (mine === undefined || mine.by !== principalNow()) return null;
-  return mine.open === null ? { save: mine.save } : { open: mine.open };
+  return mine.open === null ? { save: mine.save } : { open: mine.open, kept: mine.kept };
+}
+
+/** The person kept a state of `surfaceId` on this device. */
+export function keptInstead(surfaceId: string): void {
+  const mine = held.get(surfaceId);
+  if (mine !== undefined) mine.kept = true;
+}
+
+/** Nobody asks any more about the save of `surfaceId`: it is known, or the person let it be. */
+export function letSaveBe(surfaceId: string): void {
+  held.delete(surfaceId);
 }
 
 /** The saves of `surfaceId` that wait, the last first. Which of them arrived since, a listing tells. */
@@ -57,8 +73,13 @@ export const savesThatWait = (surfaceId: string): readonly Waiting[] =>
     .map(({ end }) => end)
     .reverse();
 
+/** `arrived` stand in a listing now. What becomes of them there, another name included, is no wait any more. */
+export function letGoOfArrived(arrived: readonly Waiting[]): void {
+  if (arrived.length > 0) queued = queued.filter(({ end }) => !arrived.includes(end));
+}
+
 /** Test-only: forget every one. */
 export function forgetSavesForTest(): void {
   held.clear();
-  queued.length = 0;
+  queued = [];
 }

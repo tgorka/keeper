@@ -8,6 +8,9 @@ import type { OpenSave, SaveEnd } from "@/lib/stores/a2ui/saved-files";
 import {
   followSave,
   forgetSavesForTest,
+  keptInstead,
+  letGoOfArrived,
+  letSaveBe,
   saveOnItsWay,
   savesThatWait,
 } from "@/lib/stores/a2ui/saves-on-their-way";
@@ -28,7 +31,7 @@ describe("a save on its way", () => {
     followSave("one", save);
     expect(saveOnItsWay("one")).toEqual({ save });
     await settled();
-    expect(saveOnItsWay("one")).toEqual({ open: open("a") });
+    expect(saveOnItsWay("one")).toEqual({ open: open("a"), kept: false });
     expect(saveOnItsWay("two")).toBeNull();
   });
 
@@ -46,9 +49,31 @@ describe("a save on its way", () => {
     await settled();
     followSave("one", Promise.reject("nothing was sent"));
     await settled();
-    expect(saveOnItsWay("one")).toEqual({ open: open("a") });
+    expect(saveOnItsWay("one")).toEqual({ open: open("a"), kept: false });
     followSave("one", Promise.resolve(waiting));
     await settled();
+    expect(saveOnItsWay("one")).toBeNull();
+  });
+
+  it("is no wait any more once it was seen on its drive, whatever becomes of it there", async () => {
+    const other = { kind: "waiting" } as SaveEnd;
+    followSave("one", Promise.resolve(waiting));
+    await settled();
+    followSave("one", Promise.resolve(other));
+    await settled();
+    const [last, first] = savesThatWait("one");
+    expect([last === other, first === waiting]).toEqual([true, true]);
+    letGoOfArrived(first ? [first] : []);
+    expect(savesThatWait("one")).toEqual([other]);
+  });
+
+  it("remembers that a state was kept on this device since, and is let go for good", async () => {
+    followSave("one", Promise.resolve(unknown("a")));
+    await settled();
+    keptInstead("one");
+    keptInstead("two");
+    expect(saveOnItsWay("one")).toEqual({ open: open("a"), kept: true });
+    letSaveBe("one");
     expect(saveOnItsWay("one")).toBeNull();
   });
 
@@ -63,6 +88,6 @@ describe("a save on its way", () => {
     expect(savesThatWait("one")).toEqual([]);
     expect(saveOnItsWay("one")).toBeNull();
     person.now = "wren";
-    expect(saveOnItsWay("one")).toEqual({ open: open("a") });
+    expect(saveOnItsWay("one")).toEqual({ open: open("a"), kept: false });
   });
 });

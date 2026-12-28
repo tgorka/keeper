@@ -135,6 +135,31 @@ describe("a put of which it is not known what became (D-125)", () => {
     expect(paths()).toHaveLength(1);
   });
 
+  it.each([
+    ["files.not_editor", "forbidden"],
+    ["files.too_large", "too_large"],
+  ] as const)("is told as refused where the drive says so twice and it is not there: %s", async (refuses, kind) => {
+    const { drive, files, paths } = begin();
+    const folder = { path: "files/panels/Dawn-bird-count" };
+    await saveState(files, ask({ folder }));
+    drive.setDomains([
+      { name: "harbor", displayName: "Harbor", kind: "personal", readers: ["Wren"], refuses },
+    ]);
+    const before = drive.calls.length;
+    const next = ask({ folder, name: "Second" });
+    await expect(saveState(files, next)).rejects.toMatchObject({ kind });
+    const puts = drive.calls.slice(before).filter(({ operation }) => operation === "files.put");
+    expect(puts).toHaveLength(2);
+    expect([paths().length, drive.waiting()]).toEqual([1, []]);
+  });
+
+  it("is not told as refused where that was the connection's word and it waits all the same", async () => {
+    const { drive, files } = begin();
+    drive.nextPut("turned_away");
+    expect(await saveState(files, ask())).toMatchObject({ kind: "waiting", refused: null });
+    expect(drive.waiting()).toHaveLength(1);
+  });
+
   it("is not said to be anything where nobody answers, and is asked about under its own name", async () => {
     const { drive, files, paths } = begin();
     drive.nextPut("silent");

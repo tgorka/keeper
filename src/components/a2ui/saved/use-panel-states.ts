@@ -7,11 +7,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
 import {
-  driveSentence,
   everyFolder,
   type FileState,
   folderOf,
   type StateFiles,
+  whyNotRead,
 } from "@/lib/stores/a2ui/saved-files";
 import { type DrivePlace, placeKey, readPlaces } from "@/lib/stores/a2ui/saved-places";
 import { type DeviceState, deviceStates, logSaved } from "@/lib/stores/a2ui/saved-states";
@@ -77,7 +77,7 @@ async function driveGroup(
     return { place, states: found?.states ?? [], folder: found?.path ?? null, failed: null };
   } catch (error: unknown) {
     logSaved("a2ui.saved_files", error);
-    return { place, states: [], folder: null, failed: driveSentence(error) };
+    return { place, states: [], folder: null, failed: whyNotRead(error) };
   }
 }
 

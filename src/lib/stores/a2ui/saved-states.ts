@@ -19,8 +19,8 @@ import { keptName, plainLine } from "@/lib/stores/a2ui/saved-names";
 import { a2uiApp, a2uiCall } from "@/lib/stores/a2ui-app";
 import { draftToTyped, secretDraftPathsOf } from "@/lib/stores/a2ui-mirror";
 
-/** How long a state stays on this device, as `a2uiKeptTtlMs` has it. */
-export const KEPT_SENTENCE = "Kept on this device for 30 days";
+/** How long a state stays on this device at most, as `a2uiKeptTtlMs` has it; a bound may take it before. */
+export const KEPT_SENTENCE = "Kept on this device for up to 30 days";
 
 /** One state kept on this device. */
 export interface DeviceState {
@@ -146,23 +146,32 @@ export async function undoDismissal(state: DeviceState): Promise<string> {
   return answer.surface_id;
 }
 
-/** The state the dismissal of `surfaceId` left among `states`. */
-export function dismissedOf({ states }: DeviceStates, surfaceId: string): DeviceState | null {
+/** The words of a state whose panel went with it. */
+const WENT: readonly KeptPanel["why"][] = [
+  "dismissed",
+  // It was gone already as the person dismissed it, and this window had not heard of it.
+  "deleted",
+  "evicted",
+  "removed_elsewhere",
+];
+
+/** The state that the panel `surfaceId`, which is gone, left among `states`. */
+export function lastOf({ states }: DeviceStates, surfaceId: string): DeviceState | null {
   const last = states.find((one) => one.surfaceId === surfaceId);
-  return last?.why === "dismissed" ? last : null;
+  return last !== undefined && WENT.includes(last.why) ? last : null;
 }
 
 /** The ids of what the person saved, of `states`. */
 export const savedIn = ({ states }: Pick<DeviceStates, "states">): readonly string[] =>
   states.filter(({ why }) => why === "saved").map(({ id }) => id);
 
-/** That a bound took `states` of the person's own; `null` for none. */
-export const madeRoom = (states: number): string | null =>
+/** That `states` of what the person saved here before are gone; `null` for none. Which, a bound's order says. */
+export const noLongerKept = (states: number): string | null =>
   states === 0
     ? null
     : states === 1
-      ? "The oldest state you saved made room for it."
-      : `The ${states} oldest states you saved made room for it.`;
+      ? "A state you saved here earlier is no longer kept."
+      : `${states} states you saved here earlier are no longer kept.`;
 
 // ── Why not ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -177,7 +186,8 @@ export class NotSaved extends Error {
 }
 
 const WHY: Readonly<Record<string, string>> = {
-  typed_unread: "keeper could not read what you typed. Try again, or save without it.",
+  typed_unread:
+    "What you typed could not be put by, so it cannot go into the file. Try again, or save without it.",
   typed_unkept: "Couldn’t keep what you typed.",
   a2ui_kept_bytes: "The current state is too large to be kept on this device.",
   a2ui_surface_limit:
@@ -189,7 +199,7 @@ const WHY: Readonly<Record<string, string>> = {
   a2ui_saved_damaged: "This saved state is damaged, so it cannot be restored.",
   a2ui_saved_bytes: "This file is too large to be a saved state.",
   a2ui_typed_owner_changed: "Somebody else is signed in now. Try again.",
-  a2ui_typed_owner_unknown: "keeper does not know who is signed in, so what was typed waits.",
+  a2ui_typed_owner_unknown: "keeper does not know yet who is signed in. Try again.",
   locked: "keeper is locked.",
 };
 

@@ -188,14 +188,19 @@ export interface OpenSave {
 export type SaveEnd =
   /** The drive has it. */
   | { readonly kind: "saved"; readonly place: DrivePlace; readonly state: FileState }
-  /** It lies in this device's queue, or somebody of the drive decides first (`proposed`). */
+  /**
+   * It is on its way: it lies in this device's queue, it was sent and is in no listing yet, or somebody of the
+   * drive decides first (`proposed`).
+   */
   | {
       readonly kind: "waiting";
       readonly place: DrivePlace;
       readonly path: string;
       readonly name: string;
       readonly proposed: boolean;
-      /** The drive's server refused it for now: why. It stays in the queue and is sent again. */
+      /** The drive's server was not reached: it goes with the next connection. */
+      readonly queued: boolean;
+      /** The server refused it and it stays in the queue all the same: why, `""` where nobody says. */
       readonly refused: string | null;
     }
   /** It may be on the drive, in the queue or nowhere; {@link askAgain} asks. */
@@ -246,28 +251,38 @@ async function findOwn(
 const surelyNot = ({ kind }: FileRefusal): boolean =>
   ["not_understood", "outdated", "not_held"].includes(kind);
 
+/** Refusals that are the drive's last word on a file, as `keeper-files` takes the put out of its queue for them. */
+const plain = ({ kind }: FileRefusal): boolean => ["forbidden", "too_large"].includes(kind);
+
+/** The drive said no, and the file is not there. Whether the put is out of the queue the next sending tells. */
+interface Refused {
+  readonly kind: "refused";
+  readonly refusal: FileRefusal;
+}
+
 /**
  * Sends the file once. `sent`: it was sent before, and what became of that is not known; a name that is taken
- * and in no listing is then its own, which waits. `taken`: another's has the name.
+ * and in no listing is then its own, which is on its way. `taken`: another's has the name.
  */
 async function attempt(
   files: StateFiles,
   open: OpenSave,
   sent: boolean,
-): Promise<SaveEnd | "taken"> {
+): Promise<SaveEnd | Refused | "taken"> {
   const { place, path, name, at, text } = open;
   const saved = (id: string, where: string): SaveEnd => ({
     kind: "saved",
     place,
     state: { from: "drive", id, place, name, at, path: where },
   });
-  const waiting = (proposed = false, refused: string | null = null): SaveEnd => ({
+  const waiting = (how: { proposed?: boolean; queued?: boolean; refused?: string }): SaveEnd => ({
     kind: "waiting",
     place,
     path,
     name,
-    proposed,
-    refused,
+    proposed: how.proposed ?? false,
+    queued: how.queued ?? false,
+    refused: how.refused ?? null,
   });
   const unknown: SaveEnd = { kind: "unknown", open };
   /** Looks for it on the drive; a drive that cannot be looked at says nothing. */
@@ -282,53 +297,74 @@ async function attempt(
       written: false,
     });
     if (put.kind === "saved") return saved(put.entryId, path);
-    if (put.kind === "waiting") return waiting(put.proposed);
+    if (put.kind === "waiting") return waiting(put);
     // The name was taken meanwhile, and the drive laid these bytes beside it.
     const own = await look();
     return own && own !== "taken" ? saved(own.id, own.path) : unknown;
   } catch (error: unknown) {
     const refusal = refusalOf(error);
     logSaved("a2ui.save_put", refusal);
-    // Taken out again, its name was free: nothing of it is left, the one sent before included.
-    if (refusal.outcome === "dropped" || (!sent && surelyNot(refusal))) throw refusal;
+    // Out of the queue, or never in it. One sent before may have arrived, and the listing not know it yet.
+    if (!sent && (refusal.outcome === "dropped" || surelyNot(refusal))) throw refusal;
     // It may have been queued before it failed, or the answer alone was lost.
     const own = await look();
     if (own && own !== "taken") return saved(own.id, own.path);
-    if (refusal.outcome === "refused") return waiting(false, driveSentence(refusal));
+    if (refusal.outcome === "refused") {
+      return waiting({ refused: WHY_NOT_SAVED[refusal.kind] ?? "" });
+    }
+    if (own === null && plain(refusal)) return { kind: "refused", refusal };
     if (refusal.kind !== "exists") return unknown;
     // The first time these bytes were sent, and to a name that has another's: nothing of them is there.
     if (!sent) return "taken";
-    return own === null ? waiting() : unknown;
+    return own === null ? waiting({}) : unknown;
   }
 }
 
 /**
- * Asks what became of a file that was sent: looks for it, and where it is not there sends it once more, the same
- * bytes under the same name, which makes no second one. `maySend: false` only looks: the drive may not be
- * written to any more.
+ * Sends the file until something is known of it, three times at most: once more after an end that is not known,
+ * and once more after a plain refusal. The same refusal twice is the end of it, for had the put before been
+ * queued, its name would be taken: it throws then, and nothing is left on its way.
+ */
+async function send(files: StateFiles, open: OpenSave, sent: boolean): Promise<SaveEnd | "taken"> {
+  let before: "unknown" | "refused" | null = sent ? "unknown" : null;
+  for (;;) {
+    const end = await attempt(files, open, before !== null);
+    if (end === "taken") return end;
+    if (end.kind === "refused") {
+      if (before === "refused") throw end.refusal;
+    } else if (end.kind !== "unknown" || before !== null) return end;
+    before = end.kind;
+  }
+}
+
+/**
+ * Asks what became of a file that was sent. With `maySend` false it only looks for it; else it sends it once
+ * more where it is not there, the same bytes under the same name, which makes no second one. Throws where the
+ * drive refuses it and nothing of it is on its way.
  */
 export async function askAgain(
   files: StateFiles,
   open: OpenSave,
   maySend: boolean,
 ): Promise<SaveEnd> {
-  if (maySend) {
-    const end = await attempt(files, open, true);
-    return end === "taken" ? { kind: "unknown", open } : end;
-  }
   const own = await findOwn(files, open).catch((error: unknown) => {
     logSaved("a2ui.save_look", error);
     return null;
   });
-  if (own === null || own === "taken") return { kind: "unknown", open };
-  const { place, name, at } = open;
-  const state: FileState = { from: "drive", id: own.id, place, name, at, path: own.path };
-  return { kind: "saved", place, state };
+  if (own !== null && own !== "taken") {
+    const { place, name, at } = open;
+    const state: FileState = { from: "drive", id: own.id, place, name, at, path: own.path };
+    return { kind: "saved", place, state };
+  }
+  const unknown: SaveEnd = { kind: "unknown", open };
+  if (!maySend || own === "taken") return unknown;
+  const end = await send(files, open, true);
+  return end === "taken" ? unknown : end;
 }
 
 /**
  * Writes one new file, never over another: where somebody else's has the name it is counted up. Throws only
- * where nothing was sent; whatever else goes wrong is told as what is known of it.
+ * where nothing of it is there or on its way; whatever else goes wrong is told as what is known of it.
  */
 export async function saveState(files: StateFiles, ask: NewState): Promise<SaveEnd> {
   const { place, at, text } = ask;
@@ -343,23 +379,34 @@ export async function saveState(files: StateFiles, ask: NewState): Promise<SaveE
     const file = fileName(at, ask.name, again);
     const { name } = readFileName(file);
     const open: OpenSave = { place, folder, path: `${folder}/${file}`, name, at, text };
-    const end = await attempt(files, open, false);
-    if (end === "taken") continue;
-    // Its own name tells whether it waits: asked at once, so that few are left open.
-    return end.kind === "unknown" ? askAgain(files, open, true) : end;
+    const end = await send(files, open, false);
+    if (end !== "taken") return end;
   }
   throw new FileRefusal("exists", "every number of this name is taken");
 }
 
 const WHY_NOT_SAVED: Partial<Record<RefusalKind, string>> = {
   offline: "The drive cannot be reached right now.",
-  not_held: "The drive is not on this device any more.",
+  not_held: "This device has no access to the drive.",
   forbidden: "You may not write to this drive.",
   too_large: "This state is too large for the drive.",
   outdated: "keeper’s service is older than this window. Restart keeper.",
-  exists: "This name is taken. Give it another one.",
+  exists: "The name of the file or of its folder is taken. Give it another one.",
 };
 
-/** Why a drive did not do it, in keeper's own words: its message may name a file. */
-export const driveSentence = (error: unknown): string =>
-  WHY_NOT_SAVED[refusalOf(error).kind] ?? "The drive did not take it.";
+/** Why a state was not written to a drive, in keeper's own words: the drive's message may name a file. */
+export const whyNotWritten = (error: unknown): string =>
+  WHY_NOT_SAVED[refusalOf(error).kind] ?? "Something went wrong on the way to the drive.";
+
+const WHY_NOT_READ: Partial<Record<RefusalKind, string>> = {
+  offline: "The drive cannot be reached right now.",
+  not_held: "This device has no access to the drive.",
+  gone: "It is not on the drive.",
+  forbidden: "You may not read it.",
+  too_large: "It is too large to be read here.",
+  not_text: "It is no text.",
+};
+
+/** Why something of a drive was not read. */
+export const whyNotRead = (error: unknown): string =>
+  WHY_NOT_READ[refusalOf(error).kind] ?? "Something went wrong on the way from the drive.";

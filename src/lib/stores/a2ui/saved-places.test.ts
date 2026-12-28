@@ -61,7 +61,7 @@ describe("the drives a panel may be saved to (D-125)", () => {
 
   it.each([
     ["offline", "unreachable"],
-    ["reading", "unreachable"],
+    ["reading", "reading"],
     ["notConnected", "not_connected"],
     ["removed", "not_connected"],
   ] as const)("are none while the server is %s, whatever it said another time", async (state, why) => {
@@ -90,6 +90,9 @@ describe("the drives a panel may be saved to (D-125)", () => {
     expect(readersSentence(group)).toBe(
       "People and agents with access to Marsh watch can read this file. People: you, Teal, Sedge, Rail and 1 more.",
     );
+    // Kept from agents, it names none.
+    expect(readersSentence(own, true)).toBe("Only you can read this file.");
+    expect(readersSentence(group, true)).toMatch(/^People with access to Marsh watch can read/);
   });
 });
 

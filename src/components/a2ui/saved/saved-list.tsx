@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { mayBe } from "@/lib/stores/a2ui/saved-files";
 import { shownName } from "@/lib/stores/a2ui/saved-names";
 import { placeKey } from "@/lib/stores/a2ui/saved-places";
-import { savesThatWait } from "@/lib/stores/a2ui/saves-on-their-way";
+import { letGoOfArrived, savesThatWait } from "@/lib/stores/a2ui/saves-on-their-way";
 import { cn } from "@/lib/utils";
 import { fullTime, listTime } from "./times";
 import { type PanelStates, rowKey, type SavedRow } from "./use-panel-states";
@@ -123,8 +123,15 @@ export function SavedList({ states, at, shown, surfaceId, onOpen }: SavedListPro
   const wanted = moved ?? at;
   const stop = wanted !== null && keys.includes(wanted) ? wanted : (keys[0] ?? null);
   const reading = device === null || drives === null;
-  const waits = (surfaceId === null ? [] : savesThatWait(surfaceId)).filter(
-    ({ path }) => !files.some((file) => mayBe(file.path, path)),
+  const groups = drives ?? [];
+  const places = ["this device", ...groups.map(({ place }) => place.label)].join(" or on ");
+  const sent = surfaceId === null ? [] : savesThatWait(surfaceId);
+  const arrived = sent.filter(({ path }) => files.some((file) => mayBe(file.path, path)));
+  const waits = sent.filter((one) => !arrived.includes(one));
+  useEffect(() => letGoOfArrived(arrived));
+  // Only a drive that was read tells that a file is not there yet.
+  const arriving = waits.filter((one) =>
+    groups.some(({ place, failed }) => failed === null && placeKey(place) === placeKey(one.place)),
   );
 
   const rowOf = (key: string) =>
@@ -195,10 +202,10 @@ export function SavedList({ states, at, shown, surfaceId, onOpen }: SavedListPro
       <h3 ref={top} tabIndex={-1} className="sr-only">
         Saved states
       </h3>
-      {waits.map(({ path, name, place }) => (
+      {arriving.map(({ path, name, place }) => (
         <p key={path} className="px-3 pb-2 text-sm text-muted-foreground">
-          <bdi className="font-medium text-foreground">{name}</bdi> waits on this device for{" "}
-          {place.label}.
+          <bdi className="font-medium text-foreground">{name}</bdi> has not arrived on {place.label}{" "}
+          yet.
         </p>
       ))}
       {(drives ?? []).map(({ place, states: saved, failed }) =>
@@ -232,13 +239,15 @@ export function SavedList({ states, at, shown, surfaceId, onOpen }: SavedListPro
       {device !== null && device !== "failed" && device.typedDropped > 0 && (
         <p className="px-3 pb-2 text-meta text-muted-foreground">
           {device.typedDropped === 1
-            ? "One kept state with what you typed made room for newer ones."
-            : `${device.typedDropped} kept states with what you typed made room for newer ones.`}
+            ? "One kept state with text you typed, of this panel or another, is no longer kept."
+            : `${device.typedDropped} kept states with text you typed, of this panel or others, are no longer kept.`}
         </p>
       )}
       {none && (
         <p className="px-3 py-2 text-sm text-muted-foreground">
-          No saved states yet. Save a state to come back to it.
+          {everyPanel
+            ? `keeper sees no saved states on ${places}.`
+            : `keeper sees no saved states of this panel on ${places}. Save a state to come back to it.`}
         </p>
       )}
       <p
