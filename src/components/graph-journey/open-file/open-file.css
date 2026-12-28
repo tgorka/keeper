@@ -25,6 +25,11 @@
   visibility: hidden;
 }
 
+/* Whole and at once, whatever in it animates all of itself (`room.css`). */
+.journey-file-box[data-hidden] * {
+  transition: none;
+}
+
 .journey-file-sheet {
   position: relative;
   display: flex;

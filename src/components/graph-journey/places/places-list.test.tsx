@@ -163,12 +163,32 @@ describe("Places beside the path", () => {
   });
 
   it("shows how every feature is while it is open, and only then", async () => {
-    await inTheShell();
+    const { port } = await inTheShell();
     const before = showingStore.getState().ids;
+    const every = expect.arrayContaining(["sync", "messages"]);
+    // Loaded by the first press; from then on it is drawn by the press itself.
     await openList();
-    expect(showingStore.getState().ids).toEqual(expect.arrayContaining(["sync", "messages"]));
     press("Escape");
     expect(showingStore.getState().ids).toEqual(before);
+    fireEvent.click(button());
+    expect(list()).not.toBeNull();
+    // It is drawn first: each of them wakes a feed.
+    expect(showingStore.getState().ids).toEqual(before);
+    await waitFor(() => expect(showingStore.getState().ids).toEqual(every));
+    // Another place comes or goes: the others are read on all the while.
+    const said: (readonly string[])[] = [];
+    const off = showingStore.subscribe(({ ids }) => said.push(ids));
+    act(() => port.publish(placesFixture(0).filter(({ id }) => id !== "notifications")));
+    await settle();
+    for (const ids of said) expect(ids).toEqual(every);
+    off();
+    press("Escape");
+    expect(before).toEqual(expect.arrayContaining([...showingStore.getState().ids]));
+    // Closed before it had begun, it never does.
+    fireEvent.click(button());
+    press("Escape");
+    await settle();
+    expect(showingStore.getState().ids).not.toEqual(every);
   });
 
   it("goes when the person goes on by any other way", async () => {
