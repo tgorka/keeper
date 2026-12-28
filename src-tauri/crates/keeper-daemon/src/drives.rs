@@ -415,7 +415,7 @@ impl Drives {
             }
             ran => ran,
         };
-        let ran = ran.as_ref().map(|()| ()).map_err(String::as_str);
+        let ran = ran.as_ref().copied().map_err(String::as_str);
         self.note(Pass::WriteBack, domain, ran);
     }
 
