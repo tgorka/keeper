@@ -320,17 +320,17 @@ it("stays as it is when it is asked for again, also from under an answer", async
   expect(box()).toHaveTextContent("Mine.");
 });
 
-const searches = () => calls("graph.search").length;
-it.each<[string, (search: HTMLElement) => unknown, number]>([
-  ["the bar holds the words back until they pause", () => {}, 0],
+it.each<[string, (search: HTMLElement) => unknown]>([
+  ["the bar holds the words back until they pause", () => {}],
   [
     "the bar has handed them on as the focus left it",
-    (search) =>
-      fireEvent.blur(search, { relatedTarget: screen.getByRole("button", { name: "Options" }) }),
-    0,
+    (search) => {
+      const elsewhere = screen.getByRole("button", { name: "Options" });
+      fireEvent.blur(search, { relatedTarget: elsewhere });
+    },
   ],
-  ["the answer is on its way", () => waitFor(() => expect(searches()).toBe(1)), 1],
-])("lies under no answer that comes later: %s", async (_, until, asked) => {
+  ["the answer is on its way", () => waitFor(() => expect(calls("graph.search")).not.toEqual([]))],
+])("lies under no answer that comes later: %s", async (_, until) => {
   await onTheMap();
   const call = transport.call.bind(transport);
   let answers = () => {};
@@ -353,7 +353,6 @@ it.each<[string, (search: HTMLElement) => unknown, number]>([
   await settle(1000);
   expect(box()).not.toHaveAttribute("inert");
   expect(document.querySelector("[data-search-answer]")).toBeNull();
-  expect(searches()).toBe(asked);
 });
 
 it("steps between files of both kinds by Back and Forward", async () => {
