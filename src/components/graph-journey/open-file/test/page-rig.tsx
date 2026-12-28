@@ -203,6 +203,20 @@ export async function openPage(entry = idOf("north")) {
   await waitFor(() => expect(room()).toBe("stone"));
   await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
   await screen.findByRole("button", { name: "Undo" });
+  await knowsItsView();
+}
+/**
+ * A page says that it fits before it knows how much of it is seen, and until then it takes a zoom and does nothing: the
+ * first key of a test was lost now and then. So it is asked for one until it answers, and then fits again.
+ */
+async function knowsItsView() {
+  const fits = "Fit width, 100%";
+  await waitFor(() => {
+    if (zoom() === fits) fireEvent.keyDown(paper(), { key: "-" });
+    expect(zoom()).not.toBe(fits);
+  });
+  fireEvent.keyDown(paper(), { key: "0" });
+  await waitFor(() => expect(zoom()).toBe(fits));
 }
 /** Somebody with a pen, as far as the page's own surface is concerned. */
 export function pen(name: string, x: number, buttons: number, id = 9) {

@@ -20,6 +20,7 @@ const labels = {
   note: "Recording note",
   node: "Graph node",
   file: "File",
+  message: "Message",
 };
 
 /**

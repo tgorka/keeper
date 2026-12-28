@@ -116,6 +116,20 @@
   margin-inline-start: auto;
 }
 
+.room-end {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-inline-start: auto;
+}
+
+/* A bar of 40 px. */
+.room-end .needs-line > button {
+  height: 30px;
+}
+
 .room-key {
   border: 1px solid var(--border);
   border-radius: 4px;

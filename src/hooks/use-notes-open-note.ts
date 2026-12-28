@@ -20,18 +20,10 @@
  * on screen. A listener living in `NotesPane` would only work once the user had
  * already navigated to the place the tray was supposed to take them.
  *
- * Three steps, in this order:
- *
- *   1. Switch to the notes view. A note created behind whatever is on screen is
- *      a note the user has to go looking for — the same reason the palette's
- *      `notes-new` sets the view before it creates.
- *   2. Make the note's vault active, if it is not. The ref carries its own
- *      `vaultId` because the tray acts on the active vault in Rust, which can
- *      differ from the one the webview last showed.
- *   3. Select the note. Selection is stored WITH its vault, so doing this before
- *      the vault switch resolves is safe: pane 3 shows the note the moment its
- *      vault is the active one, which is exactly what "a vault switch is a
- *      filter" already means.
+ * What it leads to is `src/lib/open-note.ts`'s, the one way to a note: over the map
+ * where there is one, else the Notes view with the note's own vault active, since
+ * the tray acts on the active vault in Rust, which can differ from the one the
+ * webview last showed.
  *
  * Registering is best-effort and graceful outside a Tauri webview (jsdom in
  * tests, or a future non-desktop port), mirroring {@link useNotifyNavigate}: a
@@ -39,10 +31,8 @@
  */
 import { useEffect } from "react";
 import { logFailure, sayFailure } from "@/lib/failure";
-import { goToView } from "@/lib/go-to-view";
 import { listenNotesOpenNote } from "@/lib/ipc/client";
-import { notesVaultsStore, setActiveVault } from "@/lib/stores/notes-vaults";
-import { panelsStore } from "@/lib/stores/panels";
+import { openNote } from "@/lib/open-note";
 
 export function useNotesOpenNote(): void {
   useEffect(() => {
@@ -50,21 +40,7 @@ export function useNotesOpenNote(): void {
     let cancelled = false;
     try {
       void listenNotesOpenNote((ref) => {
-        goToView("notes", () => {
-          if (notesVaultsStore.getState().activeVaultId !== ref.vaultId) {
-            // Tells Rust first and mirrors the answer, so the webview never holds
-            // an active vault the shell disagrees with. A rejection leaves the
-            // previous vault active and the selection below simply does not
-            // render — the note is still on disk and still in the list, but the
-            // person asked to see it, so they hear why they don't.
-            void setActiveVault(ref.vaultId).catch(
-              sayFailure("notes.openNote", "keeper couldn't open the note."),
-            );
-          }
-          panelsStore
-            .getState()
-            .setActiveTarget({ kind: "note", vaultId: ref.vaultId, noteId: ref.id });
-        });
+        void openNote(ref).catch(sayFailure("notes.openNote", "keeper couldn't open the note."));
       })
         .then((fn) => {
           if (cancelled) {

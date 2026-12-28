@@ -36,8 +36,9 @@ import {
 } from "./companion-load";
 import { FileConversationAside, FileConversationHeader } from "./file-conversation-aside";
 import {
+  carryFileConversation,
   classifyPinnedLocality,
-  readFileConversation,
+  findFileConversation,
   type WithOptionalEnvironmentId,
   writeFileConversation,
 } from "./file-conversation-storage";
@@ -58,8 +59,18 @@ export type AsideSide = "private" | "rooms";
 export interface OpenFileWorkspaceProps {
   /** Accessible name for the workspace region (the open file's title). */
   label: string;
-  /** Stable `keeper://` link identifying the open file on this device. */
+  /** The `keeper://` link of the open file, as a prompt names it. */
   fileLink: string;
+  /** What it was opened as, which stays while it is open whatever becomes known of it; its link by default. */
+  openAs?: string;
+  /**
+   * What its conversation is kept by on this device; its link by default. Of a file the map has no node for that link
+   * says where it lies, which is kept in no `localStorage`: then an id stands here. Once there is a better one the
+   * conversation goes on under that.
+   */
+  keptAs?: string;
+  /** Looks up what else it may have been kept by, for a file that was closed before there was the better one. */
+  keptBefore?: () => Promise<readonly string[]>;
   /** Domain of this file when it belongs to a domain's drive (enables file rooms, story 6.7). */
   domain?: DomainVm | null;
   /** File entry ULID when already known; otherwise reported by `LeafViewer` via `onFileResolved`. */
@@ -145,6 +156,9 @@ function shortPrivateAudienceForSwitch(
 export function OpenFileWorkspace({
   label,
   fileLink,
+  openAs = fileLink,
+  keptAs = fileLink,
+  keptBefore,
   domain = null,
   entryId: propEntryId = null,
   fileName: propFileName,
@@ -224,8 +238,14 @@ export function OpenFileWorkspace({
     };
   }, [rejectPendingHandovers]);
 
+  const kept = useRef({ openAs, keptAs });
+  useEffect(() => {
+    if (kept.current.openAs === openAs) carryFileConversation(kept.current.keptAs, keptAs);
+    kept.current = { openAs, keptAs };
+  }, [openAs, keptAs]);
+
   // Reset per-file state when switching to a different file.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset per-file state whenever fileLink changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset per-file state whenever the file changes.
   useEffect(() => {
     setFileAccessLost(null);
     setRoomsUnsupported(false);
@@ -233,12 +253,13 @@ export function OpenFileWorkspace({
     setRoomDraftHandover(null);
     setSide(initialSide);
     setRoomsOpened(initialSide === "rooms");
-  }, [fileLink, initialSide]);
+  }, [openAs, initialSide]);
 
   // Probe local companion status, settings, recent threads, and pinned conversation when a file opens,
   // on the map's stone only once it is seen in the full room.
   const [seen, setSeen] = useState(!alone);
   if (!alone && !seen) setSeen(true);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: read again for another file, not for another name of it.
   useEffect(() => {
     if (asideSlot !== undefined || !seen) return;
     let live = true;
@@ -249,7 +270,12 @@ export function OpenFileWorkspace({
     setDraftHandover(null);
     chatChunkFailedRef.current = false;
 
-    void loadCompanion(() => readFileConversation(fileLink), readPinnedCompanion).then((read) => {
+    const last = () =>
+      findFileConversation(() => kept.current.keptAs, keptBefore).catch((raw: unknown) => {
+        logFailure("workspace.conversationBefore")(raw);
+        return null;
+      });
+    void loadCompanion(last, readPinnedCompanion).then((read) => {
       if (!live) return;
       setCompanionState(read.state);
       setActiveThreadId(read.threadId);
@@ -258,17 +284,17 @@ export function OpenFileWorkspace({
     return () => {
       live = false;
     };
-  }, [fileLink, asideSlot, seen, readPinnedCompanion, rejectPendingHandovers]);
+  }, [openAs, keptBefore, asideSlot, seen, readPinnedCompanion, rejectPendingHandovers]);
 
   const handleSelectThread = useCallback(
     (threadId: string) => {
       rejectPendingHandovers();
       chatChunkFailedRef.current = false;
-      writeFileConversation(fileLink, threadId);
+      writeFileConversation(kept.current.keptAs, threadId);
       setActiveThreadId(threadId);
       setPickerOpen(false);
     },
-    [fileLink, rejectPendingHandovers],
+    [rejectPendingHandovers],
   );
 
   const handleRefreshThreads = useCallback(() => {
@@ -421,7 +447,7 @@ export function OpenFileWorkspace({
       }
       handoverSeq += 1;
       const handoverId = `comments-${Date.now()}-${handoverSeq}`;
-      writeFileConversation(fileLink, threadId);
+      writeFileConversation(kept.current.keptAs, threadId);
       setRevealAsideSeq((n) => n + 1);
 
       if (chatRef.current !== null && !pickerOpenRef.current) {
@@ -444,7 +470,7 @@ export function OpenFileWorkspace({
         setDraftHandover({ id: handoverId, text: draftText });
       });
     },
-    [fileLink, openCompanion, hasDomainFile],
+    [openCompanion, hasDomainFile],
   );
 
   if (asideSlot !== undefined) {

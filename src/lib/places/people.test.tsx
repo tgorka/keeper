@@ -925,6 +925,23 @@ describe("the People feed", () => {
     expect(left).toHaveBeenCalledTimes(1);
   });
 
+  it.each<[string, () => void]>([
+    ["its control", () => fireEvent.click(screen.getByRole("button", { name: "Back to Work" }))],
+    ["Alt and the arrow", () => fireEvent.keyDown(focused(), { key: "ArrowLeft", altKey: true })],
+    ["the mouse", () => fireEvent.mouseUp(focused(), { button: 3 })],
+  ])("leaves the map's Back (%s) to the list of all places over the stone", async (_, back) => {
+    const left = vi.fn();
+    render(<River onBack={left} />);
+    act(() => showPlaces(["people"]));
+    await later();
+    act(() => choosePerson(ADA));
+    await later();
+    document.querySelector("[data-place-stone]")?.setAttribute("inert", "");
+    back();
+    expect(left).toHaveBeenCalledTimes(1);
+    expect(peopleStore.getState().chosen).toEqual(ADA);
+  });
+
   it("leaves the map's Back alone while the person stands on no stone", async () => {
     const left = vi.fn();
     render(<River onBack={left} away />);

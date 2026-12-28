@@ -16,6 +16,7 @@
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
 import { renderedWindowRooms } from "@/lib/rendered-window";
+import { viewIsUnderMap } from "@/lib/room/river-state";
 import { accountsStore } from "@/lib/stores/accounts";
 import { archiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { composerStore } from "@/lib/stores/composer";
@@ -35,6 +36,7 @@ export function useUnreadJump(): void {
       if (!option || !mod || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) {
         return;
       }
+      if (viewIsUnderMap()) return;
       const rooms = renderedWindowRooms(
         primaryViewStore.getState().view,
         {

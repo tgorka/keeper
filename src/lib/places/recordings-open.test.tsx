@@ -156,6 +156,15 @@ function open(listed: SavedRecording, Mode: ComponentType<PropsWithChildren> = F
 const player = () => screen.findByRole("region", { name: "Transcript player" });
 const sound = (name: string) => screen.findByLabelText<HTMLMediaElement>(name);
 
+it("opens what the stone lists now, not what was once opened from Find", async () => {
+  // Found while its sound was only on the server; it came since.
+  recordingsHere.setState({ found: far(["entry audio-0000.m4a"]) });
+  device.mediaBlockResolve.mockReturnValue(new Promise(() => {}));
+  open(recording());
+  await waitFor(() => expect(device.mediaBlockResolve).toHaveBeenCalled());
+  expect(device.filesReadonlyList).not.toHaveBeenCalled();
+});
+
 describe("a recording on this disk (E03-REQ-16)", () => {
   const block = (parts: object) => ({
     transcribed: false,
