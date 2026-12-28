@@ -16,7 +16,7 @@ import { useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { readCookies } from "@/components/ui/cookie-writer";
-import { linuxChords } from "@/lib/chord";
+import { linuxChords, underDialog } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import { type CapabilitiesVm, companionOpen } from "@/lib/ipc/client";
 import {
@@ -359,15 +359,71 @@ export function inTurn(say: SayPlace): TurnQueue {
 
 const ZERO_PLACE: CompanionInsideRect = { x: 0, y: 0, width: 0, height: 0, shown: false };
 
+const places = inTurn(companionInsidePlace);
+/** Whether the client is to be seen by the newest place there is, said or on its way. */
+let toBeSeen = false;
+/** The keyboard was asked for in the client: what had it in keeper's page then, and whether a question stood there. */
+interface Asked {
+  from: Element | null;
+  question: boolean;
+}
+let wantsIn: Asked | null = null;
+
 /** The one serialized line to the shell, whichever slot or view switch speaks. */
-export const placeInside = inTurn(companionInsidePlace);
+export const placeInside: TurnQueue = Object.assign(
+  (place: CompanionInsideRect) => {
+    // It goes away again before the keyboard was there, and nobody waits for it any more.
+    if (toBeSeen && !place.shown) wantsIn = null;
+    toBeSeen = place.shown;
+    places(place);
+    enterOnceSeen();
+  },
+  {
+    after: places.after,
+    reset: () => {
+      toBeSeen = false;
+      wantsIn = null;
+      places.reset();
+    },
+  },
+);
+
+/** What keeper itself gives the focus to as the client comes: its bar in the whole window, its name on the stone. */
+const BESIDE_IT = '[data-whole], [data-place-stone="conversation"]';
+const WRITTEN_IN = "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
+
+/** Whether the person is somewhere else by now: at a key, before a question, or at something the client has nothing to do with. */
+const wentOn = ({ from, question }: Asked): boolean => {
+  // No key was down when this got its turn: one that is was pressed since.
+  if (held.size > 0 || (!question && underDialog())) return true;
+  const { activeElement: now, body } = document;
+  if (now === null || now === body || now === from) return false;
+  return now.matches(WRITTEN_IN) || now.closest(BESIDE_IT) === null;
+};
+
+function enterOnceSeen(): void {
+  if (wantsIn === null || !toBeSeen) return;
+  onceReleased(() =>
+    places.after(() => {
+      const asked = wantsIn;
+      // Asked for since the client went away again, it has its turn once that is back.
+      if (asked === null || !toBeSeen) return;
+      wantsIn = null;
+      if (wentOn(asked)) return;
+      void companionInsideFocus().catch(logFailure("companion.inside.focus"));
+    }),
+  );
+}
 
 /**
- * The keyboard goes into the client, once the shell has heard where that stands: asked for while the shell
- * still has it hidden, it is forgotten there, and the client comes to be seen without the keyboard.
+ * The keyboard goes into the client; no other way leads there. The shell forgets this while it has the client hidden, so it is asked for
+ * in the line its places are said in, once the last of them shows it and no key is down. Until then it is kept, the newest alone, and
+ * given up where the person went on in keeper or the client went away again.
  */
-export const enterInside = (): void =>
-  placeInside.after(() => void companionInsideFocus().catch(logFailure("companion.inside.focus")));
+export function enterInside(): void {
+  wantsIn = { from: document.activeElement, question: underDialog() };
+  enterOnceSeen();
+}
 
 const hiddenListeners = new Set<() => void>();
 
@@ -906,8 +962,10 @@ export const donePicking = (): void => setState({ peek: false });
 export const askForNeeds = (): void =>
   setState(({ needsAsked }) => ({ needsAsked: needsAsked + 1 }));
 
-/** The keyboard is meant for keeper after all, or it went in. */
+/** The keyboard is meant for keeper after all, or it is on its way in. */
 export const entered = (): void => {
+  wantsIn = null;
+  released = null;
   if (getState().enters) setState({ enters: false });
 };
 
@@ -933,8 +991,10 @@ export function followCompanionInside(): () => void {
   const follow = async () => {
     const unlisten = await listenCompanionInside(hear, ({ back, shrink }) => {
       if (!live) return;
-      if (!shrink) setState({ left: { back }, enters: false });
-      else if (standsVisible()) {
+      if (!shrink) {
+        entered();
+        setState({ left: { back } });
+      } else if (standsVisible()) {
         toggleCompanion(true);
       }
     });

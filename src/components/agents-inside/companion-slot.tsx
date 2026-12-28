@@ -119,7 +119,7 @@ export function CompanionSlot({ ref, brings = true, taken = false, least }: Comp
   const on = useCompanion((s) => s.on);
   const status = useCompanion((s) => s.status);
   const said = slotSays({ vm, opening, refusal, window }, { on, status });
-  const { shown, small } = useCompanionSlot(slot, said === null && !taken, least);
+  const { shown, small, comes } = useCompanionSlot(slot, said === null && !taken, least);
   // Why there is none at all comes before why it is not seen.
   const says = said ?? (small ? TOO_SMALL : null);
   useOwnFocus();
@@ -128,8 +128,8 @@ export function CompanionSlot({ ref, brings = true, taken = false, least }: Comp
     () => ({
       holds: () => slot.current?.contains(document.activeElement) === true,
       enter() {
-        if (shown) {
-          onceReleased(enterInside);
+        if (shown || comes()) {
+          enterInside();
           return true;
         }
         // Under the list, or with nothing to do, there is nothing to go to.
@@ -138,7 +138,7 @@ export function CompanionSlot({ ref, brings = true, taken = false, least }: Comp
         return button != null;
       },
     }),
-    [shown, says],
+    [shown, says, comes],
   );
 
   // The press named a conversation, so the person writes in it next: once it is there to write in.

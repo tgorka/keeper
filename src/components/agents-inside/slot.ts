@@ -6,7 +6,7 @@
  * fades and moves with nothing. It goes at once, and comes only when what its place is free in is drawn.
  */
 
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { OUT_OF_REACH } from "@/lib/dialog-keys";
 import type { CompanionInsideRect } from "@/lib/ipc/companion-inside";
 import { inTurn, onInsideHidden, placeInside } from "@/lib/stores/companion-inside";
@@ -71,6 +71,8 @@ export interface Least {
 export interface SlotFollower {
   /** Whether there is a page of T3's to show. */
   wants(shown: boolean): void;
+  /** Whether its place is free now: the client is there, or on its way. */
+  free(): boolean;
   /** Forget the cached placement after an out-of-band hide and re-measure on the next frame. */
   reset(): void;
   /** The slot goes away: the view is hidden at once, not a frame later. */
@@ -105,6 +107,13 @@ export function followSlot(
     say(place);
     onPlace(place);
   };
+  const isFree = (area: DOMRect, over: ReturnType<typeof floating>) =>
+    wanted &&
+    area.width >= least.width &&
+    area.height >= least.height &&
+    (toastSince === null || performance.now() - toastSince < TOAST_STAYS_MS) &&
+    slot.closest(OUT_OF_REACH) === null &&
+    !covered(over, area);
   const measure = (byTheClock: boolean) => {
     frame = 0;
     const area = slot.getBoundingClientRect();
@@ -112,16 +121,8 @@ export function followSlot(
     const said = wanted ? toasts() : [];
     if (!covered(said, area)) toastSince = null;
     else toastSince ??= performance.now();
-    const stays = toastSince !== null && performance.now() - toastSince >= TOAST_STAYS_MS;
     const moving = wanted && moves(around);
-    const shown =
-      wanted &&
-      area.width >= least.width &&
-      area.height >= least.height &&
-      !stays &&
-      !moving &&
-      slot.closest(OUT_OF_REACH) === null &&
-      !covered(over, area);
+    const shown = !moving && isFree(area, over);
     if (shown && last?.shown !== true && !byTheClock && freeFor < DRAWN_FRAMES) {
       freeFor += 1;
       drawnBy ??= setTimeout(() => {
@@ -158,6 +159,7 @@ export function followSlot(
       if (shown) everWanted = true;
       ask();
     },
+    free: () => isFree(slot.getBoundingClientRect(), floating(root, slot)),
     reset() {
       last = ZERO_RECT;
       ask();
@@ -182,7 +184,7 @@ export function useCompanionSlot(
   slot: RefObject<HTMLElement | null>,
   wanted: boolean,
   least?: Least,
-): { shown: boolean; small: boolean } {
+): { shown: boolean; small: boolean; comes(): boolean } {
   const [shown, setShown] = useState(false);
   const [small, setSmall] = useState(false);
   const follower = useRef<SlotFollower | null>(null);
@@ -202,5 +204,6 @@ export function useCompanionSlot(
     };
   }, [slot, least]);
   useEffect(() => follower.current?.wants(wanted && !small), [wanted, small]);
-  return { shown, small };
+  const comes = useCallback(() => follower.current?.free() === true, []);
+  return { shown, small, comes };
 }
