@@ -9,7 +9,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { HandIn, NotShown, OperationsRecord } from "@/components/settings/change-record";
 import { DecideChange } from "@/components/settings/decide-change";
 import { Button } from "@/components/ui/button";
-import { whyKept } from "@/lib/changes/words";
+import { TOO_LARGE, whyKept } from "@/lib/changes/words";
 import { logFailure } from "@/lib/failure";
 import type { WireProposalVm, WireReachVm, WireSettingsVm, WireVaultVm } from "@/lib/ipc/client";
 import {
@@ -105,6 +105,8 @@ export function wireLockSentence(lockHolder: string): string {
 }
 export const WIRE_PROPOSALS_TITLE = "Proposals made through the socket";
 export const WIRE_PROPOSALS_EMPTY = "No proposal is waiting.";
+export const WIRE_PROPOSALS_NOT_READ =
+  "The proposals could not be read just now, and what stands here may be old. keeper goes on trying.";
 /** The way to the stone where each is said in plain words. */
 export const WIRE_ON_THE_MAP = "Decide them on the map";
 /** The badge of a file put through the socket and kept as a proposal (123.7). */
@@ -169,6 +171,7 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
       {proposal.handIn === undefined ? null : <HandIn handIn={proposal.handIn} />}
       <OperationsRecord proposal={proposal} />
       <NotShown proposal={proposal} />
+      {isOpen && proposal.leftOut ? <p className="text-held text-sm">{TOO_LARGE}</p> : null}
       <DecideChange key={keyOf(proposal)} proposal={proposal} card={card} />
     </article>
   );
@@ -220,6 +223,10 @@ export function LocalApiSection({ open }: { open: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [proposals, setProposals] = useState<Array<WireProposalVm>>([]);
+  /** Why the list may not be how things are now. */
+  const [listFailed, setListFailed] = useState<string | null>(null);
+  /** How often the person asked for the list again. */
+  const [turn, setTurn] = useState(0);
 
   useEffect(() => {
     if (isReduced || !open) {
@@ -253,6 +260,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
   // Not this keeper's lock: its proposals and switches are the holder's.
   const locked = (settings?.lockHolder ?? null) !== null;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `turn` listens anew.
   useEffect(() => {
     if (isReduced || !open || !enabled || locked) {
       setProposals([]);
@@ -263,6 +271,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
     wireProposalsSubscribe((list) => {
       if (active) {
         setProposals(list.entries);
+        setListFailed(list.failed ?? null);
       }
     })
       .then((id) => {
@@ -290,7 +299,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
         );
       }
     };
-  }, [isReduced, open, enabled, locked]);
+  }, [isReduced, open, enabled, locked, turn]);
 
   if (isReduced || !open || unsupported || (settings === null && error === null)) {
     return null;
@@ -532,8 +541,18 @@ export function LocalApiSection({ open }: { open: boolean }) {
           {settings.enabled && !locked ? (
             <div className="space-y-2">
               <h4 className="text-sm font-medium">{WIRE_PROPOSALS_TITLE}</h4>
+              {listFailed !== null ? (
+                <p role="alert" className="text-destructive text-sm">
+                  {WIRE_PROPOSALS_NOT_READ} {listFailed}{" "}
+                  <Button type="button" variant="outline" onClick={() => setTurn((at) => at + 1)}>
+                    Try again
+                  </Button>
+                </p>
+              ) : null}
               {proposals.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{WIRE_PROPOSALS_EMPTY}</p>
+                listFailed !== null ? null : (
+                  <p className="text-sm text-muted-foreground">{WIRE_PROPOSALS_EMPTY}</p>
+                )
               ) : (
                 <div className="space-y-3">
                   <Button type="button" variant="outline" onClick={() => openChange(null)}>

@@ -11,10 +11,16 @@ import type { PlaceReturn, PlaceRow, PlaceVm } from "@/components/graph-journey/
 import {
   changeSaid,
   DELETES,
+  ENDS_PRIVATE,
+  ENDS_RULES,
   ENDS_VERIFIED,
+  KIND_NOT_KNOWN,
+  KIND_OF_CHANGE_NOT_KNOWN,
   MERGES,
+  MOVES_RULES,
   owns,
   spoken,
+  TOLD_TO_AGENTS,
   TOUCHES_RULES,
   TOUCHES_VOCABULARY,
 } from "@/lib/changes/words";
@@ -28,7 +34,7 @@ import { leadTo } from "./leads";
 import { textsWait } from "./notices";
 import { publishPlace } from "./published";
 import { requestedPlaceStore } from "./requested-place";
-import { type Heard, proposalsSignal, textsSignal, useSignal } from "./signals";
+import { type Heard, proposalsSignal, readProposalsAgain, textsSignal, useSignal } from "./signals";
 
 /** The map is on its way here for so long, after it took the request. */
 const COMING_MS = 1_000;
@@ -54,6 +60,7 @@ export interface ChangesGo {
   open(id: string): void;
   back(): void;
   leave(): void;
+  again(): null;
 }
 
 /** The changes that wait, the newest first, as Rust lists them. */
@@ -65,8 +72,14 @@ const WEIGHS: readonly (readonly [string, string])[] = [
   [TOUCHES_RULES, "Changes rules for agents"],
   [TOUCHES_VOCABULARY, "Changes the vocabulary"],
   [ENDS_VERIFIED, "Ends a verification"],
+  [ENDS_PRIVATE, "May end that it is private"],
+  [TOLD_TO_AGENTS, "Changes what agents are told"],
+  [ENDS_RULES, "Rules stop counting"],
+  [MOVES_RULES, "Changes which rules count"],
   [DELETES, "Cannot be undone here"],
   [MERGES, "Cannot be undone here"],
+  [KIND_OF_CHANGE_NOT_KNOWN, "Partly without words"],
+  [KIND_NOT_KNOWN, "keeper cannot tell what it touches"],
 ];
 
 /** Which way it came, as the program itself said: nobody checks that. */
@@ -158,7 +171,10 @@ export function changesVm(state: ChangesState): PlaceVm {
     face: {
       lead: rows.length === 0 ? null : "Nothing changes before you open it and press Approve.",
       heard: last,
-      acts: [],
+      acts:
+        proposals.failed === null
+          ? []
+          : [{ id: "again", label: "Try again", icon: "sync", run: go.again }],
       rows,
       empty:
         failed.length > 0
@@ -180,6 +196,10 @@ const go: ChangesGo = {
   leave() {
     changesDrill.leave();
     lastDecidedStore.setState({ says: null });
+  },
+  again() {
+    readProposalsAgain();
+    return null;
   },
 };
 

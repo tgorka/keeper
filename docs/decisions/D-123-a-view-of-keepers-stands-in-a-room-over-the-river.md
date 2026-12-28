@@ -285,6 +285,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   loaded laptop a stone changed under the pointer. The card is measured and not the causes, so nothing that moves it can be forgotten, and what
   changes in it without moving it holds nobody up. A click is asked when it was made; a key that went down before the card stood is no answer.
   One answer goes at a time, with the revision that stood there. No surface of an agent's reaches any of it (`a2ui-walls.test.ts`).
+  **What a program wrote cannot speak in keeper's voice** (`src/lib/changes/quoted.ts`, for the card, the rows and Settings): marks like
+  keeper's own become others, and signs that hide or turn the direction of writing are shown by their number. Two things of one title are told
+  apart by the folder each lies in, else by the id. **Where rules count and whether something ends being private is Rust's word**
+  (`WireNameVm.rules`, `WireOperationVm.endsPrivate`); a mark in a file's own text is not known there, and the sentence leaves room for it. What
+  is there now is read for open changes alone, within 512 KiB, and the whole list stays within 3 MiB of the 4 MiB line it travels in; past
+  that an open change loses its operations, cannot be approved and can be rejected. The reason a change waits is worked out again by the gate
+  as the list is read, so the ledger stays as it was.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

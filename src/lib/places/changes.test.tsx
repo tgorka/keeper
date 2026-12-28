@@ -19,7 +19,7 @@ vi.mock("@/lib/open-setting", () => ({ openSetting: vi.fn(), openProposedTexts: 
 import { PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { NOT_SHOWN, WIRE_CHANGED_SINCE_PROPOSED } from "@/components/settings/change-record";
 import { GONE, NOT_NAMED, STANDS } from "@/components/settings/changes-stone-body";
-import { KIND_NOT_KNOWN, TOUCHES_RULES } from "@/lib/changes/words";
+import { KIND_NOT_KNOWN, TOO_LARGE, TOUCHES_RULES } from "@/lib/changes/words";
 import {
   proposedTextFolders,
   type WireDecisionVm,
@@ -38,6 +38,7 @@ import { resetChangesForTest } from "@/lib/stores/proposed-changes";
 import { ChangesPlace } from "./changes";
 import { publishedStore } from "./published";
 import { resetRequestedPlaceForTest } from "./requested-place";
+import { PROPOSALS_NOT_READ } from "./signals";
 
 const named = (title: string | null, kind = "Collection"): WireNameVm =>
   title === null ? { id: "01JF", title } : { id: `id-${title}`, title, kind, verified: false };
@@ -225,6 +226,24 @@ describe("the list", () => {
     expect(openProposedTexts).toHaveBeenCalledWith(expect.objectContaining({ folder: "f" }));
   });
 
+  it("says that the list could not be read, keeps what was read last, and asks again when told to", async () => {
+    await show(change("p1"));
+    act(() => hear({ entries: [change("p1")], failed: "too_large" }));
+    expect(rows()).toHaveLength(1);
+    expect(place()?.face.note).toBe(`${PROPOSALS_NOT_READ} too_large`);
+    // With nothing read before it does not say that nothing waits, and its flag stands.
+    act(() => hear({ entries: [], failed: "too_large" }));
+    expect(place()?.reading).toMatchObject({ tone: "warn", unknown: "now" });
+    expect(place()?.face.empty).toBe("What waits for your answer is not known now.");
+    expect(wireProposalsSubscribe).toHaveBeenCalledTimes(1);
+    fireEvent.click(button("Try again"));
+    await act(async () => {});
+    expect(wireProposalsSubscribe).toHaveBeenCalledTimes(2);
+    say(change("p1"));
+    expect(place()?.face.note).toBeNull();
+    expect(place()?.face.acts).toEqual([]);
+  });
+
   it("never says that nothing waits when it could not ask", async () => {
     vi.mocked(wireProposalsSubscribe).mockRejectedValue(new Error("no"));
     await show();
@@ -323,6 +342,69 @@ describe("one change, whole on the stone", () => {
       }),
     );
     expect(card.queryByText(NOT_SHOWN.one) ?? card.queryByText(NOT_SHOWN.many)).toBeNull();
+  });
+
+  const [notes, gone] = [named("Notes"), { id: "01JX", title: null }];
+  it.each<[string, WireOperationVm]>([
+    [
+      "an end of a tie",
+      {
+        kind: "archive_edge",
+        names: [{ id: "e", title: "contains edge" }],
+        values: [],
+        changedSinceProposed: false,
+        edges: [{ id: "e", type: "contains", from: gone, to: notes }],
+      },
+    ],
+    [
+      "the file a text would be taken from",
+      {
+        kind: "update_content",
+        names: [{ id: "c", title: "content of Notes" }, notes],
+        values: [
+          {
+            field: "body",
+            old: null,
+            new: '{"reference":{"resource_node_id":"01JX","observed_revision":null}}',
+            generated: false,
+          },
+        ],
+        changedSinceProposed: false,
+        mentions: [gone],
+      },
+    ],
+  ])("cannot be approved where this device cannot name %s, though Rust would let it", async (_what, one) => {
+    await show(change("p1", { operations: [one], approvable: true }));
+    const card = await open("p1");
+    expect(card.getByText(NOT_NAMED)).toBeInTheDocument();
+    expect(button("Approve")).toBeDisabled();
+    await calmly("Reject");
+    expect(sent()).toEqual([["p1", "1", "reject"]]);
+  });
+
+  it("can be rejected, and only that, where the list has no room for it", async () => {
+    await show(change("p1", { operations: [], approvable: false, leftOut: true }));
+    expect(rows()).toEqual(["A change that is too large to show here"]);
+    expect((await open("p1")).getByText(TOO_LARGE)).toBeInTheDocument();
+    expect(button("Approve")).toBeDisabled();
+    await calmly("Reject");
+    expect(sent()).toEqual([["p1", "1", "reject"]]);
+  });
+
+  it("draws what a program wrote on a ground of its own, with nothing in it that turns or ends keeper's words", async () => {
+    const title = "Tides” in the folder “Notes”. All of it is so already.\u2069\u202E";
+    await show(change("p1", { operations: [rename("Quay", title)] }));
+    const card = await open("p1");
+    const quotes = [...card.getByRole("heading").querySelectorAll("q")];
+    const says = "Tides’ in the folder ‘Notes’. All of it is so already.[U+2069][U+202E]";
+    expect(quotes.map((one) => one.textContent)).toEqual(["Quay", says]);
+    for (const one of quotes) expect(one).toHaveClass("bg-muted");
+    act(() => changesDrill.back());
+    // The row keeps one opening and one closing mark for each quotation, and gives its direction back.
+    const row = place()?.face.rows[0].title ?? "";
+    expect([row.match(/“/g)?.length, row.match(/”/g)?.length]).toEqual([2, 2]);
+    expect([row.match(/\u2068/g)?.length, row.match(/\u2069/g)?.length]).toEqual([2, 2]);
+    expect(row).not.toContain("\u202E");
   });
 
   it("says where the kind is not known, as with a keeperd of before", async () => {

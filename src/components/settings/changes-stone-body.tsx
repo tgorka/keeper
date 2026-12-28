@@ -20,7 +20,16 @@ import {
 } from "@/components/settings/change-record";
 import { DecideChange } from "@/components/settings/decide-change";
 import { FOCUS_RING } from "@/components/ui/focus-ring";
-import { changeSaid, type Line, moment, type Side, spoken, type Words } from "@/lib/changes/words";
+import { framed } from "@/lib/changes/quoted";
+import {
+  changeSaid,
+  type Line,
+  moment,
+  type Side,
+  spoken,
+  TOO_LARGE,
+  type Words,
+} from "@/lib/changes/words";
 import { formatDraftAge } from "@/lib/format-time";
 import type { WireProposalVm } from "@/lib/ipc/client";
 import type { WireProposalStatus } from "@/lib/ipc/gen/WireProposalStatus";
@@ -36,6 +45,7 @@ import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import {
   type Decision,
   keyOf,
+  notNamed,
   proposedChangesStore,
   useProposedChanges,
   waits,
@@ -206,15 +216,11 @@ function ChangeCard({ proposal }: { proposal: WireProposalVm }) {
 
 /** Why `Approve` is off, where it is. */
 function WhyNot({ proposal }: { proposal: WireProposalVm }) {
-  const { operations, approvable, handIn } = proposal;
+  const { operations, approvable, leftOut } = proposal;
   const changed = operations.map(whyRefused).find((why) => why !== null);
-  const names = [
-    ...operations.flatMap((operation) => operation.names),
-    ...(handIn === undefined ? [] : [...handIn.sources, ...(handIn.place ? [handIn.place] : [])]),
-  ];
-  const why =
-    changed ??
-    (approvable ? null : names.some(({ title }) => title === null) ? NOT_NAMED : CANNOT_BE_READ);
+  const why = leftOut
+    ? TOO_LARGE
+    : (changed ?? (notNamed(proposal) ? NOT_NAMED : approvable ? null : CANNOT_BE_READ));
   return why === null ? null : (
     <p role="status" className="text-held">
       {why}
@@ -256,10 +262,20 @@ function SideOf({ label, side }: { label: string; side: Side }) {
           data-slot="change-text"
           className="isolate overflow-hidden whitespace-pre-wrap rounded-md border border-border bg-background px-3 py-2 [overflow-wrap:anywhere] [unicode-bidi:plaintext]"
         >
-          {side.text}
+          {side.text === "" ? "An empty text" : framed(side.text)}
         </blockquote>
       ) : (
-        <p>{side.is === "nothing" ? "Nothing" : "keeper does not know here what is there now"}</p>
+        <p>
+          {side.is === "taken" ? (
+            <>
+              The text of <Says words={side.from} />
+            </>
+          ) : side.is === "nothing" ? (
+            "Nothing"
+          ) : (
+            "keeper does not know here what is there now"
+          )}
+        </p>
       )}
     </figure>
   );

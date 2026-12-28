@@ -9,8 +9,10 @@
  * What somebody else wrote, a title, a text, a name of a property, is a {@link Quoted} piece, never part of keeper's own words.
  */
 
+import { quoted } from "@/lib/changes/quoted";
 import { formatFileSize } from "@/lib/file-size";
 import type { WireEdgeVm } from "@/lib/ipc/gen/WireEdgeVm";
+import type { WireGatedBy } from "@/lib/ipc/gen/WireGatedBy";
 import type { WireNameVm } from "@/lib/ipc/gen/WireNameVm";
 import type { WireOperationVm } from "@/lib/ipc/gen/WireOperationVm";
 import type { WireProposalVm } from "@/lib/ipc/gen/WireProposalVm";
@@ -26,6 +28,8 @@ export type Words = readonly Piece[];
 /** What is there now, or would be. */
 export type Side =
   | { readonly is: "text"; readonly text: string }
+  /** It stands in a file: whose, by its name. */
+  | { readonly is: "taken"; readonly from: Words }
   /** Nothing is there. */
   | { readonly is: "nothing" }
   /** This device cannot say what is there. */
@@ -62,11 +66,35 @@ export const DELETES =
   "This deletes from the drive, on every device that holds it. The drive's history keeps the delete, so it can be reversed; this window has no undo for it.";
 export const MERGES =
   "This window has no undo for a merge. The drive's history keeps it, so it can be reversed.";
+/** What the server sends to no agent (`nixi-rules.ts` of keeper-hq): a rule has exactly one text, and that is its own. */
+export const TWO_TEXTS =
+  "This rule would have more than one text. Agents are given no such rule, so none of its texts counts any more.";
+export const TAKEN_TEXT =
+  "The text of this rule would stand in a file. Agents are given no such rule, so it no longer counts.";
+export const ENDS_RULES =
+  "Rules for agents are written for this place. After this they no longer count here.";
+export const MOVES_RULES =
+  "Rules for agents count in one of these places. This changes which rules count for what is moved.";
+export const TOLD_TO_AGENTS =
+  "keeper and other tools give agents a file of this name before they work. This changes what they are told.";
+/** The mark in a file's own text is not known here, nor another folder it may lie in. */
+export const ENDS_PRIVATE =
+  "After this it may no longer be private. Unless something else marks it so, every program that may read this drive can read it.";
 export const KIND_NOT_KNOWN =
   "keeper cannot tell here whether this changes rules for agents, the vocabulary or a verified claim. Read the whole record before you decide.";
 export const KIND_OF_CHANGE_NOT_KNOWN =
   "keeper has no words for a part of this change. It stands below as the program sent it.";
-/** A change sent under `Apply as mine` that waits all the same, and nothing on it says why. */
+export const TOO_LARGE =
+  "This change is too large to be shown here, so it cannot be approved. You can reject it.";
+/** Why a change sent under `Apply as mine` waits all the same, by the gate that kept it. */
+export const KEPT_BY = {
+  rules:
+    "It was not applied by itself: rules for agents and the vocabulary change only when you approve it.",
+  private: "It was not applied by itself: it touches something marked private.",
+  inbox: "It was not applied by itself: it replaces a file that waits in the inbox.",
+  unknown: "It was not applied by itself: it names something this device does not hold.",
+} as const satisfies Record<WireGatedBy, string>;
+/** And where that can no longer be told. */
 export const KEPT_FOR_YOU =
   "It was not applied by itself: it touches something marked private, or something this device did not hold when it came.";
 
@@ -88,19 +116,33 @@ export function read(json: string): unknown {
 export const plain = (value: unknown): string =>
   typeof value === "string" ? value : JSON.stringify(value);
 
+/** `“5”` for the text and `5` for the number: a text that reads as something else keeps its marks. */
+const told = (value: unknown): string =>
+  typeof value === "string" && typeof read(value) !== "string"
+    ? JSON.stringify(value)
+    : plain(value);
+
 const side = (value: unknown): Side =>
-  value === null || value === undefined || value === ""
+  value === null || value === undefined
     ? { is: "nothing" }
-    : { is: "text", text: plain(value) };
+    : { is: "text", text: value === "" ? "" : told(value) };
 const oldSide = (json: string | null): Side =>
   json === null ? { is: "unknown" } : side(read(json));
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** What a record has under `key` itself: a property may be called `constructor`, and then nothing is there. */
+const valueAt = (record: unknown, key: string): unknown =>
+  isRecord(record) && owns(record, key) ? record[key] : undefined;
+
 /** One operation with what its words need. */
 class Op {
-  constructor(readonly vm: WireOperationVm) {}
+  /** What tells the thing it makes from another of the same title. */
+  readonly apart?: Words;
+  constructor(readonly vm: WireOperationVm & { readonly apart?: Words }) {
+    this.apart = vm.apart;
+  }
 
   value(field: string): WireValueVm | undefined {
     return this.vm.values.find((one) => one.field === field);
@@ -119,12 +161,15 @@ class Op {
   }
 }
 
+/** A name with what tells it from another of the same title on the card ({@link toldApart}). */
+type Told = WireNameVm & { readonly apart?: Words };
+
 /** A thing by its title; one this device cannot name by its id, and that it cannot. */
-export function named(name: WireNameVm | undefined): Words {
+export function named(name: Told | undefined): Words {
   if (name === undefined) return ["something keeper cannot name here"];
   return name.title === null
     ? ["something keeper cannot name here (", q(name.id), ")"]
-    : [q(name.title)];
+    : [q(name.title), ...(name.apart ?? [])];
 }
 
 const NOUNS: Readonly<Record<string, string>> = {
@@ -192,21 +237,23 @@ const of = (name: Words): Words => {
   return [begins, ...rest, ": "];
 };
 
-/** The names of what differs between two values, however deep it lies: `keeper.view.sort`. */
-function differs(one: unknown, other: unknown, at = ""): string[] {
+/**
+ * What differs between two values, however deep it lies, each by the keys that lead there. Never as one text: a key may have a dot
+ * of its own.
+ */
+function differs(one: unknown, other: unknown, at: readonly string[] = []): (readonly string[])[] {
   if (!isRecord(one) || !isRecord(other)) {
     return JSON.stringify(one) === JSON.stringify(other) ? [] : [at];
   }
   return [...new Set([...Object.keys(one), ...Object.keys(other)])].flatMap((key) =>
-    differs(
-      owns(one, key) ? one[key] : undefined,
-      owns(other, key) ? other[key] : undefined,
-      at === "" ? key : `${at}.${key}`,
-    ),
+    differs(owns(one, key) ? one[key] : undefined, owns(other, key) ? other[key] : undefined, [
+      ...at,
+      key,
+    ]),
   );
 }
 
-const SORT = "keeper.view.sort";
+const SORT = ["keeper", "view", "sort"];
 /** How a stone sorts what it lists, as its own menu calls it. */
 const SORTS: Readonly<Record<string, string>> = {
   updated: "last update",
@@ -214,8 +261,10 @@ const SORTS: Readonly<Record<string, string>> = {
   title: "title",
   order: "order",
 };
-const within = (value: unknown, path: string): unknown =>
-  path.split(".").reduce<unknown>((at, key) => (isRecord(at) ? at[key] : undefined), value);
+const within = (value: unknown, path: readonly string[]): unknown =>
+  path.reduce<unknown>((at, key) => valueAt(at, key), value);
+const isAt = (path: readonly string[] | undefined, other: readonly string[]): boolean =>
+  JSON.stringify(path) === JSON.stringify(other);
 
 interface PropertyWords {
   /** `had`: what is there now; `undefined` where that is not known, and then nothing may be claimed of what stays. */
@@ -253,7 +302,7 @@ export const PROPERTIES: Readonly<Record<string, PropertyWords>> = {
       // Where nothing is known to be there all of it differs, and so it stands as it is.
       const [only, ...others] = differs(had, value);
       const sort = within(value, SORT);
-      if (only !== SORT || others.length > 0 || typeof sort !== "string") return null;
+      if (!isAt(only, SORT) || others.length > 0 || typeof sort !== "string") return null;
       return [...of(name), "sort by ", owns(SORTS, sort) ? SORTS[sort] : q(sort)];
     },
     gone: (name) => ["Remove ", q("okf:extra"), " from ", ...name],
@@ -276,9 +325,14 @@ function propertyLines(op: Op, field: "set_properties" | "properties", name: Wor
   return Object.entries(will).map(([key, next]): Line => {
     // Of what is made nothing is there now, and that needs no line.
     const now: Side | undefined =
-      field === "properties" ? undefined : isRecord(had) ? side(had[key]) : { is: "unknown" };
+      field === "properties"
+        ? undefined
+        : isRecord(had)
+          ? side(valueAt(had, key))
+          : { is: "unknown" };
     // `null` where it is known that nothing is there.
-    const has = field === "properties" ? null : isRecord(had) ? (had[key] ?? null) : undefined;
+    const has =
+      field === "properties" ? null : isRecord(had) ? (valueAt(had, key) ?? null) : undefined;
     const said = owns(PROPERTIES, key) ? PROPERTIES[key].says(name, next, has) : null;
     if (said === null) return { says: ["Set ", q(key), " of ", ...name], now, next: side(next) };
     return PROPERTIES[key].whole ? { says: said, now } : { says: said, now, next: side(next) };
@@ -296,7 +350,7 @@ function removedLines(op: Op, name: Words): Line[] {
     const known = owns(PROPERTIES, key) ? PROPERTIES[key].gone(name) : null;
     return {
       says: known ?? ["Remove ", q(key), " from ", ...name],
-      now: isRecord(had) ? side(had[key]) : { is: "unknown" },
+      now: isRecord(had) ? side(valueAt(had, key)) : { is: "unknown" },
       next: { is: "nothing" },
     };
   });
@@ -309,33 +363,58 @@ const asItIs = (value: WireValueVm, name: Words): Line => ({
   next: side(read(value.new)),
 });
 
-/** A text that would stand on a node: whole, or which page it would be read from. */
-function bodyLine(op: Op, name: Words): Line {
+/** The file a text is taken from, by its id; `null`: it is a text of its own, or none that keeper can read. */
+export function takenFrom(body: unknown): string | null {
+  const reference = valueAt(body, "reference");
+  const id = valueAt(reference, "resource_node_id");
+  return typeof id === "string" ? id : null;
+}
+
+/** The texts that stand on a node already, as a `create_content` has them; `null`: that is not known here. */
+function textsThere(op: WireOperationVm): readonly unknown[] | null {
+  const old = op.values.find(({ field }) => field === "body")?.old;
+  const there = old === undefined || old === null ? null : read(old);
+  return Array.isArray(there) ? there : null;
+}
+
+/** A text that would stand on a node: whole, or which file it would be read from. */
+function bodyLines(op: Op, name: Words, isMade: boolean): Line[] {
   const value = op.value("body");
-  const body = op.will("body");
   const words = (raw: unknown): Side => {
-    if (!isRecord(raw)) return side(raw);
-    if (typeof raw.inline_text === "string") return side(raw.inline_text);
-    return side(raw);
+    const id = takenFrom(raw);
+    if (id !== null) {
+      const from = op.vm.mentions?.find((one) => one.id === id) ?? { id, title: null };
+      return { is: "taken", from: thing(from) };
+    }
+    const text = valueAt(raw, "inline_text");
+    return typeof text === "string" ? { is: "text", text } : side(raw);
   };
-  const isNew = op.vm.kind === "create_content";
-  return {
-    says: isNew ? ["New text on ", ...name] : ["Change the text of ", ...name],
-    now: isNew
-      ? undefined
-      : value === undefined || value.old === null
-        ? { is: "unknown" }
-        : words(read(value.old)),
-    next: words(body),
-    generated: value?.generated === true,
-  };
+  const next = words(op.will("body"));
+  const generated = value?.generated === true;
+  if (op.vm.kind === "update_content") {
+    const old = value?.old ?? null;
+    const now: Side = old === null ? { is: "unknown" } : words(read(old));
+    return [{ says: ["Change the text of ", ...name], now, next, generated }];
+  }
+  const there = isMade ? [] : textsThere(op.vm);
+  const made: Line = { says: ["New text on ", ...name], next, generated };
+  // What stands there already stays: who adds a text beside it has to see that.
+  if (there === null) return [{ ...made, now: { is: "unknown" } }];
+  const beside = there.map(
+    (one): Line => ({
+      says: ["A text that stands on ", ...name, " already, and stays"],
+      now: words(one),
+    }),
+  );
+  return [made, ...beside];
 }
 
 /** What a member is to the sentence: said by it, or a version the change relies on, which the whole record has. */
 type Member = "said" | "relies";
 interface KindWords {
   members: Readonly<Record<string, Member>>;
-  says(op: Op): Line[];
+  /** `isMade`: whether the same change makes the thing of that id. */
+  says(op: Op, isMade: (id: string | undefined) => boolean): Line[];
 }
 
 const RELIES = { expected_revision: "relies" } as const;
@@ -360,7 +439,7 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
   create_node: {
     members: { kind: "said", title: "said", description: "said", properties: "said" },
     says: (op) => {
-      const name: Words = [q(op.text("title") ?? "")];
+      const name = named({ id: "", title: op.text("title") ?? "", apart: op.apart });
       const description = op.will("description");
       return [
         line("New ", ...noun(op.text("kind")), " ", ...name),
@@ -409,12 +488,16 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
           generated: description.generated,
         });
       }
-      // Of a description a model wrote it only says from which text, which its mark says too.
-      if (source !== undefined && !source.generated) {
+      if (source !== undefined) {
+        const madeFrom = (json: string | null): Side => {
+          const id = json === null ? null : read(json);
+          const from = op.vm.mentions?.find((one) => one.id === id);
+          return from === undefined ? oldSide(json) : { is: "taken", from: thing(from) };
+        };
         lines.push({
           says: ["Change what the description of ", ...name, " was made from"],
-          now: oldSide(source.old),
-          next: side(read(source.new)),
+          now: madeFrom(source.old),
+          next: madeFrom(source.new),
         });
       }
       return [...lines, ...propertyLines(op, "set_properties", name), ...removedLines(op, name)];
@@ -478,7 +561,7 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
             ...target,
             ". After that ",
             ...named(nameOf(id)),
-            " is archived",
+            " is archived, with its text, its description and its tags: only its ties move",
           ),
         ),
         ...ids("edges").map((id): Line => {
@@ -503,10 +586,13 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
       ];
     },
   },
-  create_content: { members: { body: "said" }, says: (op) => [bodyLine(op, thing(op.name()))] },
+  create_content: {
+    members: { body: "said" },
+    says: (op, isMade) => bodyLines(op, thing(op.name()), isMade(op.name()?.id)),
+  },
   update_content: {
     members: { ...RELIES, body: "said" },
-    says: (op) => [bodyLine(op, thing(op.name(1) ?? op.name(0)))],
+    says: (op) => bodyLines(op, thing(op.name(1) ?? op.name(0)), false),
   },
   verify_assertion: {
     members: { ...RELIES, sources: "said", contents: "said" },
@@ -546,6 +632,10 @@ function rareLines(op: Op, name: Words): Line[] {
     return [{ ...asItIs(value, name), now }];
   });
 }
+
+/** Its folder is not held here: a file is replaced or comes back at a place nobody has been told. */
+const placeNotKnown = (path: string | undefined): Line[] =>
+  path === undefined ? [line("keeper cannot say here where this file lies")] : [];
 
 const RARE = { mode: "said", git_mode: "said", provenance: "said" } as const;
 const PLACE = { path: "said" } as const;
@@ -606,6 +696,7 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
           now: about("old"),
           next: about("new"),
         },
+        ...placeNotKnown(path),
         ...rareLines(op, name),
       ];
     },
@@ -651,6 +742,7 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
           says: ["Bring back ", ...thing(op.name()), ", which was deleted"],
           ...(path === undefined ? {} : { next: side(path) }),
         },
+        ...placeNotKnown(path),
         ...rareLines(op, named(op.name())),
       ];
     },
@@ -678,6 +770,7 @@ export function unsaid(
 export function operationLines(
   proposal: Pick<WireProposalVm, "module">,
   vm: WireOperationVm,
+  made: ReadonlySet<string | undefined> = new Set(),
 ): Line[] {
   const op = new Op(vm);
   const words = wordsOf(proposal, vm.kind);
@@ -688,7 +781,7 @@ export function operationLines(
   const said =
     words === undefined
       ? [line("Do ", q(vm.kind), ...(names.length === 0 ? [] : [" to ", ...names]))]
-      : words.says(op);
+      : words.says(op, (id) => id !== undefined && made.has(id));
   const about: Words = names.length === 0 ? ["this"] : named(vm.names[0]);
   const lines = [...said, ...unsaid(proposal, vm).map((value) => asItIs(value, about))];
   // An update that sets nothing keeper can see is still one.
@@ -701,6 +794,45 @@ const everyName = ({ names, edges }: WireOperationVm): WireNameVm[] => [
   ...(edges ?? []).flatMap(({ from, to }) => [from, to]),
 ];
 
+/**
+ * The operations with every name that another thing on the card shares told apart: by the folder each lies in, where that is known
+ * and differs, else by the id. A merge is mostly of two things of one name. What is compared is what a person sees.
+ */
+function toldApart(operations: readonly WireOperationVm[]): WireOperationVm[] {
+  const folders = new Map<string, Map<string, string | undefined>>();
+  const see = (title: string | null, id: string, folder?: string) => {
+    if (title === null) return;
+    const seen = quoted(title);
+    folders.set(seen, (folders.get(seen) ?? new Map()).set(id, folder));
+  };
+  const titleMade = ({ kind, values }: WireOperationVm) => {
+    const value =
+      kind === "create_node" ? values.find(({ field }) => field === "title") : undefined;
+    return value === undefined ? null : plain(read(value.new));
+  };
+  for (const op of operations) {
+    // An edge and a content are called by what they are of: they are no things of that name.
+    for (const { title, id, kind, folder } of [...everyName(op), ...(op.mentions ?? [])])
+      if (kind !== undefined) see(title, id, folder);
+    if (op.creates !== undefined) see(titleMade(op), op.creates);
+  }
+  const apart = (title: string | null, id: string): { apart?: Words } => {
+    const same = title === null ? undefined : folders.get(quoted(title));
+    if (same === undefined || same.size < 2 || !same.has(id)) return {};
+    const all = [...same.values()];
+    const tells = all.every((one) => one !== undefined) && new Set(all).size === all.length;
+    return { apart: tells ? [" (in ", q(same.get(id) ?? ""), ")"] : [" (", q(id), ")"] };
+  };
+  const tell = (name: WireNameVm): Told => ({ ...name, ...apart(name.title, name.id) });
+  return operations.map((op) => ({
+    ...op,
+    names: op.names.map(tell),
+    mentions: op.mentions?.map(tell),
+    edges: op.edges?.map((edge) => ({ ...edge, from: tell(edge.from), to: tell(edge.to) })),
+    ...(op.creates === undefined ? {} : apart(titleMade(op), op.creates)),
+  }));
+}
+
 const kindMade = (op: WireOperationVm): unknown => {
   const kind = op.kind === "create_node" ? op.values.find(({ field }) => field === "kind") : null;
   return kind ? read(kind.new) : null;
@@ -711,6 +843,70 @@ function lasts({ operations, ...proposal }: WireProposalVm): string[] {
   const kind = isFiles(proposal) ? "delete" : "merge_nodes";
   if (!operations.some((op) => op.kind === kind)) return [];
   return [isFiles(proposal) ? DELETES : MERGES];
+}
+
+/** What keeper and other tools give an agent by its name alone: `CONTEXT_FILE_NAMES` of `context_files.rs`, and an agent's own. */
+export const FILES_FOR_AGENTS: readonly string[] = [
+  "AGENTS.md",
+  "CLAUDE.md",
+  "GEMINI.md",
+  ".cursorrules",
+  "SOUL.md",
+  "USER.md",
+  "MEMORY.md",
+];
+
+/** What the operations on files change of what agents are told, and of who may read them. */
+function fileWeight(operations: readonly WireOperationVm[]): string[] {
+  const names = operations.flatMap((op) => [op.names[0]?.title, new Op(op).text("name")]);
+  const isTold = names.some((name) =>
+    FILES_FOR_AGENTS.some((file) => file.toLowerCase() === name?.toLowerCase()),
+  );
+  const moves = operations.some(
+    ({ kind, names: [what, into] }) =>
+      kind === "move" && (what?.rules === "above" || (into?.rules ?? "none") !== "none"),
+  );
+  const ends = operations.some(({ kind, names }) => kind === "delete" && names[0]?.rules === "own");
+  return [
+    ...(isTold ? [TOLD_TO_AGENTS] : []),
+    ...(ends ? [ENDS_RULES] : []),
+    ...(moves ? [MOVES_RULES] : []),
+  ];
+}
+
+/** Whether a rule would have a text that agents are not given: beside another, or one that stands in a file. */
+function ruleTexts(operations: readonly WireOperationVm[]): string[] {
+  const added = new Map<string, number>();
+  let [two, taken] = [false, false];
+  for (const op of operations) {
+    const isNew = op.kind === "create_content";
+    if (!isNew && op.kind !== "update_content") continue;
+    const owner = isNew ? op.names[0] : op.names[1];
+    if (owner?.kind !== "Guidance") continue;
+    if (takenFrom(new Op(op).will("body")) !== null) taken = true;
+    if (!isNew) continue;
+    const texts = (added.get(owner.id) ?? textsThere(op)?.length ?? 0) + 1;
+    added.set(owner.id, texts);
+    if (texts > 1) two = true;
+  }
+  return [...(two ? [TWO_TEXTS] : []), ...(taken ? [TAKEN_TEXT] : [])];
+}
+
+/** Whether rules stop counting in a place, or others count for what goes elsewhere. */
+function placeRules(operations: readonly WireOperationVm[]): string[] {
+  let [ends, moves] = [false, false];
+  for (const { kind, names, edges } of operations) {
+    if (kind === "archive_node" && names[0]?.rules === "own") ends = true;
+    if (kind === "merge_nodes" && names.some(({ rules }) => (rules ?? "none") !== "none"))
+      moves = true;
+    const isTie = ["create_edge", "archive_edge", "unarchive_edge"].includes(kind);
+    if (
+      isTie &&
+      edges?.some((one) => one.type === "contains" && (one.from.rules ?? "none") !== "none")
+    )
+      moves = true;
+  }
+  return [...(ends ? [ENDS_RULES] : []), ...(moves ? [MOVES_RULES] : [])];
 }
 
 /** What the operations of the graph touch that is no ordinary thing. */
@@ -725,11 +921,12 @@ function weight(operations: readonly WireOperationVm[]): string[] {
       op.values.some(({ field, new: type }) => field === "type" && read(type) === "guidance_scope")
     )
       kinds.add("Guidance");
+    // A tie leaves what it joins as it is: a claim it leads to stays verified.
+    const isEdge = op.kind.endsWith("_edge");
     if (op.kind === "verify_assertion") verifies = true;
-    else if (op.names.some(({ verified }) => verified === true)) ends = true;
+    else if (!isEdge && op.names.some(({ verified }) => verified === true)) ends = true;
     // An edge and a content have no kind of their own: what they are on has.
     const holders = op.edges?.flatMap(({ from, to }) => [from, to]) ?? [];
-    const isEdge = op.kind.endsWith("_edge");
     const asked = isEdge
       ? holders
       : op.kind === "update_content"
@@ -744,6 +941,8 @@ function weight(operations: readonly WireOperationVm[]): string[] {
   }
   return [
     ...(kinds.has("Guidance") ? [TOUCHES_RULES] : []),
+    ...ruleTexts(operations),
+    ...placeRules(operations),
     ...(kinds.has("Vocabulary") ? [TOUCHES_VOCABULARY] : []),
     ...(ends ? [ENDS_VERIFIED] : []),
     ...(verifies ? [VERIFIES] : []),
@@ -754,17 +953,7 @@ function weight(operations: readonly WireOperationVm[]): string[] {
 /** Why a change sent under `Apply as mine` waits, where its own words do not say it: Settings and the stone say the same. */
 export function whyKept(proposal: WireProposalVm): string | null {
   if (!proposal.gated) return null;
-  if (isFiles(proposal)) {
-    const replaces = proposal.operations.some(({ kind }) => kind === "replace");
-    return replaces
-      ? "It was not applied by itself: it replaces a file that waits in the inbox."
-      : KEPT_FOR_YOU;
-  }
-  const said = weight(proposal.operations);
-  const rules = said.includes(TOUCHES_RULES) || said.includes(TOUCHES_VOCABULARY);
-  return rules
-    ? "It was not applied by itself: rules for agents and the vocabulary change only when you approve it."
-    : KEPT_FOR_YOU;
+  return proposal.gatedBy === undefined ? KEPT_FOR_YOU : KEPT_BY[proposal.gatedBy];
 }
 
 /**
@@ -791,10 +980,11 @@ function madeIn(operations: readonly WireOperationVm[]): Map<WireOperationVm, Wi
 
 /** The lines of every operation, those that are one sentence together said by the first. */
 function linesOf(proposal: WireProposalVm): Line[][] {
-  const { operations } = proposal;
+  const operations = toldApart(proposal.operations);
   const joined = isFiles(proposal) ? new Map<WireOperationVm, WireEdgeVm>() : madeIn(operations);
+  const made = new Set(operations.map(({ creates }) => creates));
   return operations.map((op) => {
-    const lines = operationLines(proposal, op);
+    const lines = operationLines(proposal, op, made);
     const edge = joined.get(op);
     if (edge === undefined) return lines;
     // The tie itself was said with what is made; what else stands on it still has its line.
@@ -810,14 +1000,20 @@ export function changeSaid(proposal: WireProposalVm): ChangeSaid {
   const lines = operations.flat();
   const isUnsaid = proposal.operations.some((op) => wordsOf(proposal, op.kind) === undefined);
   const kept = whyKept(proposal);
+  const isLeftOut = proposal.leftOut === true;
   return {
     first: [
-      ...(isFiles(proposal) ? [] : weight(proposal.operations)),
+      ...(isFiles(proposal) ? fileWeight(proposal.operations) : weight(proposal.operations)),
+      ...(proposal.operations.some(({ endsPrivate }) => endsPrivate) ? [ENDS_PRIVATE] : []),
       ...lasts(proposal),
       ...(isUnsaid ? [KIND_OF_CHANGE_NOT_KNOWN] : []),
       ...(kept === null ? [] : [kept]),
     ],
-    head: lines[0]?.says ?? ["A change that keeper cannot read now"],
+    head: lines[0]?.says ?? [
+      isLeftOut
+        ? "A change that is too large to show here"
+        : "A change that keeper cannot read now",
+    ],
     more: Math.max(0, lines.length - 1),
     operations,
   };
@@ -825,7 +1021,9 @@ export function changeSaid(proposal: WireProposalVm): ChangeSaid {
 
 /** `words` as one text, for a name that is spoken and for a row of the map: what somebody else wrote stands in quotation marks. */
 export const spoken = (words: Words): string =>
-  words.map((piece) => (typeof piece === "string" ? piece : `“${isolated(piece.quote)}”`)).join("");
+  words
+    .map((piece) => (typeof piece === "string" ? piece : `“${isolated(quoted(piece.quote))}”`))
+    .join("");
 
-/** A text whose marks of direction end with it, as `<bdi>` does where there are elements. */
+/** A text whose direction ends with it, as `<bdi>` does where there are elements. It has none of these signs itself: {@link quoted} shows them. */
 const isolated = (text: string): string => `\u2068${text}\u2069`;

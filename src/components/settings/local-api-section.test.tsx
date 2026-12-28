@@ -24,6 +24,7 @@ import {
   WIRE_ON_THE_MAP,
   WIRE_PANELS_LOCAL,
   WIRE_PROPOSALS_EMPTY,
+  WIRE_PROPOSALS_NOT_READ,
   WIRE_PROPOSALS_TITLE,
   WIRE_REACH_EMPTY,
   WIRE_SURFACES_SENTENCE,
@@ -763,7 +764,8 @@ describe("LocalApiSection", () => {
       within(card)
         .getAllByRole("definition")
         .map((name) => name.textContent);
-    expect(said(tied)).toEqual(["Trips", "Ferry times", "Budget"]);
+    // Each with its id: two may have one title.
+    expect(said(tied)).toEqual(["Trips n1", "Ferry times n2", "Budget n3"]);
     expect(within(tied).getByText("Meant for")).toBeTruthy();
     expect(within(tied).getByText("Made from")).toBeTruthy();
 
@@ -784,7 +786,15 @@ describe("LocalApiSection", () => {
     await renderEnabledAndWaitForSubscription();
     const operations = [makeOperation({ kind: "replace" })];
     emit({
-      entries: [makeProposal({ module: "files", proposalId: "pf", gated: true, operations })],
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "pf",
+          gated: true,
+          gatedBy: "inbox",
+          operations,
+        }),
+      ],
     });
     const file = screen.getByRole("article", { name: "File proposal pf" });
     expect(within(file).getByText(/it replaces a file that waits in the inbox/)).toBeTruthy();
@@ -893,6 +903,7 @@ describe("LocalApiSection", () => {
         makeProposal({
           proposalId: "p-rules",
           gated: true,
+          gatedBy: "rules",
           operations: [makeOperation({ kind: "archive_node", names: [guidance] })],
         }),
         makeProposal({ proposalId: "p-plain", gated: false }),
@@ -993,9 +1004,23 @@ describe("LocalApiSection", () => {
     });
     const [ends, made] = screen.getAllByTestId("wire-op");
     expect(ends).toHaveTextContent(
-      `contains from Notes (Collection) to ${to.id} (${WIRE_UNRESOLVED})`,
+      `contains from Notes ${from.id} (Collection) to ${to.id} (${WIRE_UNRESOLVED})`,
     );
     expect(made).toHaveTextContent("id: 01ARZ3NDEKTSV4RRFFQ69G5FC3");
+  });
+
+  it("says that the list could not be read, keeps what stands, and asks again when told to", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal()], failed: "too_large" });
+    expect(screen.getByRole("alert")).toHaveTextContent(`${WIRE_PROPOSALS_NOT_READ} too_large`);
+    expect(screen.getByRole("article", { name: "Proposal p1" })).toBeTruthy();
+    emit({ entries: [], failed: "too_large" });
+    expect(screen.queryByText(WIRE_PROPOSALS_EMPTY)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalledTimes(2));
+    emit({ entries: [] });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(WIRE_PROPOSALS_EMPTY)).toBeTruthy();
   });
 
   it("leads to the stone where each is said in plain words", async () => {
@@ -1148,7 +1173,7 @@ describe("LocalApiSection", () => {
     expect(within(article).queryByRole("button", { name: /^Show all/ })).toBeNull();
   });
 
-  it("DR-12d: wraps bidi caller titles inside a bdi element whose parent is a q element", async () => {
+  it("DR-12d: shows the signs that turn a caller's title, inside a bdi element whose parent is a q element", async () => {
     await renderEnabledAndWaitForSubscription();
 
     const bidiTitle = "\u202Eevil\u202C";
@@ -1170,7 +1195,9 @@ describe("LocalApiSection", () => {
 
     const article = screen.getByRole("article", { name: "Proposal p-bidi" });
     const bdiElements = Array.from(article.querySelectorAll("bdi"));
-    const matchingBdi = bdiElements.find((element) => element.textContent === bidiTitle);
+    const matchingBdi = bdiElements.find(
+      (element) => element.textContent === "[U+202E]evil[U+202C]",
+    );
     expect(matchingBdi).toBeDefined();
     expect(matchingBdi?.parentElement?.tagName.toLowerCase()).toBe("q");
   });
@@ -1209,7 +1236,7 @@ describe("LocalApiSection", () => {
     });
   });
 
-  it("marks generated values and hides description_source id", async () => {
+  it("marks generated values, and has the id of the text a description was made from", async () => {
     await renderEnabledAndWaitForSubscription();
 
     const summaryId = "01J0000000000000000SUMMARY";
@@ -1260,7 +1287,8 @@ describe("LocalApiSection", () => {
     expect(within(descItem).getByText("generated")).toBeTruthy();
     expect(within(sourceItem).queryByText("generated")).toBeNull();
     expect(within(sourceItem).getByText("generated summary")).toBeTruthy();
-    expect(sourceItem.textContent).not.toContain(summaryId);
+    // The record is whole: nothing else on the card has it.
+    expect(sourceItem.textContent).toContain(summaryId);
 
     expect(within(titleItem).queryByText("generated")).toBeNull();
   });

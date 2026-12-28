@@ -2,6 +2,7 @@
  * What a proposed change says (all-in-river story 4.5): the table against every kind and member Rust can send, and that nothing it
  * does not know is left unsaid.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { WireEdgeVm } from "@/lib/ipc/gen/WireEdgeVm";
 import type { WireNameVm } from "@/lib/ipc/gen/WireNameVm";
@@ -11,19 +12,26 @@ import OPERATIONS from "../../../catalogue/wire-operations.json";
 import {
   changeSaid,
   DELETES,
+  ENDS_PRIVATE,
+  ENDS_RULES,
   ENDS_VERIFIED,
   FILE_WORDS,
+  FILES_FOR_AGENTS,
   GRAPH_WORDS,
   KEPT_FOR_YOU,
   KIND_NOT_KNOWN,
   KIND_OF_CHANGE_NOT_KNOWN,
   type Line,
   MERGES,
+  MOVES_RULES,
   operationLines,
   owns,
   spoken,
+  TAKEN_TEXT,
+  TOLD_TO_AGENTS,
   TOUCHES_RULES,
   TOUCHES_VOCABULARY,
+  TWO_TEXTS,
   unsaid,
   whyKept,
 } from "./words";
@@ -263,8 +271,8 @@ describe("the sentences", () => {
     ]);
     // Another folder of the same name is not the new one.
     expect(sentences(change([made, into("other")]))).toEqual([
-      "New folder “Tides”",
-      "Put the folder “Tides” in the folder “Notes”",
+      "New folder “Tides” (“t”)",
+      "Put the folder “Tides” (“other”) in the folder “Notes”",
     ]);
   });
 
@@ -316,14 +324,16 @@ describe("the sentences", () => {
       },
     );
     expect(sentences(change([merge]))).toEqual([
-      "Merge the folder “Tides” into the folder “Notes”. After that “Tides” is archived",
+      "Merge the folder “Tides” into the folder “Notes”. After that “Tides” is archived, with its text, its description and its tags: only its ties move",
       "The tie “contains” from the folder “Tides” to the file “Ferry times” begins at the folder “Notes” after that",
       "The tie “okf:links_to” from the file “Ferry times” to the folder “Tides” leads to the folder “Notes” after that",
     ]);
   });
 
   it("never says of what is made that it is not known what is there now", () => {
-    for (const [module, one] of EVERY.filter(([, { kind }]) => kind.startsWith("create")))
+    for (const [module, one] of EVERY.filter(
+      ([, { kind }]) => kind.startsWith("create") && kind !== "create_content",
+    ))
       for (const { now } of operationLines({ module }, one)) expect(now, one.kind).toBeUndefined();
   });
 
@@ -340,7 +350,7 @@ describe("the sentences", () => {
     const evil = "\u202Egpj.x";
     const [line] = operationLines({ module: "graph" }, op("update_node", [notes], { title: evil }));
     expect(line.says).toContainEqual({ quote: evil });
-    expect(spoken(line.says)).toContain(`“\u2068${evil}\u2069”`);
+    expect(spoken(line.says)).toContain("“\u2068[U+202E]gpj.x\u2069”");
     const long = "a".repeat(32_000);
     const [body] = operationLines(
       { module: "graph" },
@@ -436,12 +446,202 @@ describe("what weighs is said first", () => {
       expect(changeSaid(change([one])).first, one.kind).toEqual([KIND_NOT_KNOWN]);
   });
 
-  it("why a change waits though programs may apply theirs, by the true reason", () => {
-    const gated = (one: WireOperationVm) => whyKept(change([one], { gated: true }));
-    expect(gated(op("update_node", [rule], { title: "Rules" }))).toContain("rules for agents");
-    expect(gated(op("archive_node", [folder]))).toBe(KEPT_FOR_YOU);
-    expect(whyKept(change([op("archive_node", [folder])]))).toBeNull();
-    const file = change([op("replace", [name("a.md", "file")])], { gated: true, module: "files" });
-    expect(whyKept(file)).toContain("waits in the inbox");
+  it("why a change waits though programs may apply theirs, by the gate that kept it", () => {
+    const kept = (over: Partial<WireProposalVm>) => whyKept(change([], { gated: true, ...over }));
+    expect(kept({ gatedBy: "rules" })).toContain("rules for agents");
+    // The review's own: a private file outside the inbox is replaced.
+    expect(kept({ module: "files", gatedBy: "private" })).toContain("marked private");
+    expect(kept({ module: "files", gatedBy: "inbox" })).toContain("waits in the inbox");
+    expect(kept({})).toBe(KEPT_FOR_YOU);
+    expect(whyKept(change([], { gatedBy: "rules" }))).toBeNull();
+  });
+});
+
+describe("what the first review found", () => {
+  const rule = name("Rules of Quay", "Guidance");
+  const inline = (text: string) => ({ inline_text: text });
+  const taken = { reference: { resource_node_id: "id-Diary", observed_revision: "4" } };
+  const first = (...operations: WireOperationVm[]) => changeSaid(change(operations)).first;
+
+  it("2: tells two of one name apart, by the folder each lies in or by the id", () => {
+    const notes = (id: string, folder?: string) => name("Notes", "Collection", { id, folder });
+    const merge = (into: WireNameVm, gone: WireNameVm) => {
+      const all = { absorbed: [{ id: gone.id }], edges: [], target_revision: "1" };
+      return sentences(change([op("merge_nodes", [into, gone], all)]))[0];
+    };
+    const [home, archive] = [notes("a", "Home"), notes("b", "Archive")];
+    expect(merge(home, archive)).toMatch(
+      /^Merge the folder “Notes” \(in “Archive”\) into the folder “Notes” \(in “Home”\)\. After that “Notes” \(in “Archive”\) is archived/,
+    );
+    expect(merge(archive, home)).toMatch(
+      /^Merge the folder “Notes” \(in “Home”\) into the folder “Notes” \(in “Archive”\)/,
+    );
+    for (const other of [notes("b", "Home"), notes("b")])
+      expect(merge(home, other)).toMatch(
+        /^Merge the folder “Notes” \(“b”\) into the folder “Notes” \(“a”\)/,
+      );
+    // One that only looks the same is one of the same name, and one alone needs nothing.
+    expect(merge(home, name("Notes\u200B", "Collection", { id: "c" }))).toContain(
+      "“Notes[U+200B]”",
+    );
+    expect(sentences(change([op("archive_node", [home])]))).toEqual(["Archive the folder “Notes”"]);
+  });
+
+  it("3: shows the text that stands on a rule already, and says that two reach no agent", () => {
+    const add = (old?: unknown, owner = rule) =>
+      op(
+        "create_content",
+        [owner],
+        { body: inline("Greet people politely.") },
+        old === undefined ? {} : { old: { body: old } },
+      );
+    const beside = change([add([inline("Never send anything from here")])]);
+    expect(changeSaid(beside).first).toEqual([TOUCHES_RULES, TWO_TEXTS]);
+    expect(changeSaid(beside).operations.flat()[1]).toMatchObject({
+      now: { is: "text", text: "Never send anything from here" },
+    });
+    expect(sentences(beside)[1]).toBe(
+      "A text that stands on the rule for agents “Rules of Quay” already, and stays",
+    );
+    // The first text of a rule is an ordinary one; two in one change are two.
+    expect(first(add([]))).toEqual([TOUCHES_RULES]);
+    expect(first(add([]), add([]))).toContain(TWO_TEXTS);
+    // On a folder it is no rule, and where it is not known nothing is claimed.
+    expect(first(add([inline("a")], name("Quay", "Collection")))).toEqual([]);
+    expect(changeSaid(change([add()])).operations.flat()[0].now).toEqual({ is: "unknown" });
+  });
+
+  it("11: names the file a text is taken from, and says that a rule loses its text by it", () => {
+    const mentions = [name("Diary", "Resource")];
+    const put = (owner: WireNameVm, known = mentions) =>
+      op(
+        "update_content",
+        [name("content of it"), owner],
+        { body: taken },
+        { old: { body: inline("Ask") }, mentions: known },
+      );
+    const [line] = changeSaid(change([put(rule)])).operations.flat();
+    expect(line.next).toEqual({ is: "taken", from: ["the ", "file", " ", { quote: "Diary" }] });
+    expect(first(put(rule))).toEqual([TOUCHES_RULES, TAKEN_TEXT]);
+    expect(first(put(name("Quay", "Collection")))).toEqual([]);
+    const [unknown] = changeSaid(change([put(rule, [])])).operations.flat();
+    expect(unknown.next).toMatchObject({
+      is: "taken",
+      from: expect.arrayContaining([{ quote: "id-Diary" }]),
+    });
+  });
+
+  it("5: says first that something may stop being private, by Rust's word alone", () => {
+    const untag = op("remove_tag", [name("Diary", "Collection")], { tag: "private" });
+    expect(first({ ...untag, endsPrivate: true })).toEqual([ENDS_PRIVATE]);
+    expect(first(untag)).toEqual([]);
+    const file = change(
+      [op("move", [name("a.md", "file"), name("Trips", "dir")], {}, { endsPrivate: true })],
+      { module: "files" },
+    );
+    expect(changeSaid(file).first).toEqual([ENDS_PRIVATE]);
+  });
+
+  it("6: a tie to a verified claim leaves it verified", () => {
+    const claim = name("The quay is closed", "Concept", { verified: true });
+    const folder = name("recordings", "Collection");
+    const tie = op(
+      "create_edge",
+      [folder, claim],
+      { type: "contains", properties: {} },
+      { edges: [edge("contains", folder, claim)] },
+    );
+    expect(first(tie)).toEqual([]);
+    expect(first(op("archive_node", [claim]))).toEqual([ENDS_VERIFIED]);
+  });
+
+  it("9: says that the order changes only where it does", () => {
+    const set = (next: unknown, had: unknown) =>
+      sentences(
+        change([
+          op(
+            "update_node",
+            [name("recordings", "Collection")],
+            { set_properties: { "okf:extra": next } },
+            { old: { set_properties: { "okf:extra": had } } },
+          ),
+        ]),
+      )[0];
+    const view = { keeper: { view: { sort: "date" } } };
+    expect(set({ ...view, "keeper.view.sort": "x" }, view)).toBe(
+      "Set “okf:extra” of the folder “recordings”",
+    );
+    expect(set(view, { keeper: { view: { sort: "title" } } })).toBe(
+      "Folder “recordings”: sort by date",
+    );
+  });
+
+  it("10: says where rules stop counting, and what agents are told by its name", () => {
+    const place = (rules: "own" | "above" | "none") => name("Quay", "Collection", { rules });
+    expect(first(op("archive_node", [place("own")]))).toEqual([ENDS_RULES]);
+    for (const rules of ["above", "none"] as const)
+      expect(first(op("archive_node", [place(rules)])), rules).toEqual([]);
+    const out = (from: WireNameVm) =>
+      op(
+        "archive_edge",
+        [name("contains edge")],
+        {},
+        { edges: [edge("contains", from, name("Diary", "Resource"))] },
+      );
+    expect(first(out(place("above")))).toEqual([MOVES_RULES]);
+    expect(first(out(place("none")))).toEqual([]);
+    const merge = op("merge_nodes", [name("Home", "Collection"), place("above")], {
+      absorbed: [],
+      edges: [],
+    });
+    expect(first(merge)).toEqual([MOVES_RULES, MERGES]);
+    const files = (kind: string, title: string, values = {}, over: Partial<WireNameVm> = {}) =>
+      changeSaid(
+        change([op(kind, [name(title, "file", over), name("Trips", "dir")], values)], {
+          module: "files",
+        }),
+      ).first;
+    for (const file of [...FILES_FOR_AGENTS, "claude.MD"])
+      expect(files("replace", file), file).toEqual([TOLD_TO_AGENTS]);
+    expect(files("move", "a.md", { name: "AGENTS.md" })).toEqual([TOLD_TO_AGENTS]);
+    expect(files("move", "a.md", { name: "a.md" }, { rules: "above" })).toEqual([MOVES_RULES]);
+    expect(files("replace", "agents-of-change.md")).toEqual([]);
+  });
+
+  it("10: knows every name that keeper itself gives to agents", () => {
+    const source = readFileSync("src-tauri/crates/keeper-agents/src/bots/context_files.rs", "utf8");
+    const list = /CONTEXT_FILE_NAMES: \[&str; \d+\] = \[([^\]]+)\]/.exec(source)?.[1] ?? "";
+    const names = [...list.matchAll(/"([^"]+)"/g)].map(([, file]) => file);
+    expect(names.length).toBeGreaterThan(3);
+    expect(FILES_FOR_AGENTS).toEqual(expect.arrayContaining(names));
+  });
+
+  it("small: a property called constructor, an empty text, the text 5, and a file whose place is not known", () => {
+    const set = (next: unknown, had: object) => {
+      const [line] = changeSaid(
+        change([
+          op(
+            "update_node",
+            [name("Quay", "Collection")],
+            { set_properties: next },
+            { old: { set_properties: had } },
+          ),
+        ]),
+      ).operations.flat();
+      return [line.now, line.next];
+    };
+    expect(set({ constructor: "a" }, {})[0]).toEqual({ is: "nothing" });
+    expect(set({ a: "" }, { a: null })).toEqual([{ is: "nothing" }, { is: "text", text: "" }]);
+    expect(set({ a: "5" }, { a: 5 })).toEqual([
+      { is: "text", text: "5" },
+      { is: "text", text: '"5"' },
+    ]);
+    const back = change([op("restore", [name("a.md", "file")])], { module: "files" });
+    expect(sentences(back)[1]).toBe("keeper cannot say here where this file lies");
+  });
+
+  it("4: says of one there is no room for that it is too large", () => {
+    const said = changeSaid(change([], { leftOut: true, approvable: false }));
+    expect(text(said.head)).toBe("A change that is too large to show here");
   });
 });

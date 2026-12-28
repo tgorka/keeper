@@ -4,6 +4,7 @@
  */
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { quoted } from "@/lib/changes/quoted";
 import type {
   WireHandInVm,
   WireNameVm,
@@ -44,11 +45,14 @@ export function keyedItems<T>(
   });
 }
 
-/** What somebody else wrote: quoted, and its direction of writing ends with it. */
+/**
+ * What somebody else wrote: quoted, its direction of writing ends with it, and it stands on a ground of its own, so that marks a
+ * program wrote end no quotation ({@link quoted}).
+ */
 export function QuotedData({ text }: { text: string }) {
   return (
-    <q>
-      <bdi>{text}</bdi>
+    <q className="box-decoration-clone rounded bg-muted px-1 py-px text-foreground">
+      <bdi>{quoted(text)}</bdi>
     </q>
   );
 }
@@ -90,7 +94,8 @@ function OperationValue({ kind, value, isOpen }: OperationValueProps) {
           <span>→</span>
         </>
       ) : null}
-      {isGeneratedSummary ? <span>generated summary</span> : <QuotedData text={shownNew} />}
+      {isGeneratedSummary ? <span>generated summary</span> : null}
+      <QuotedData text={shownNew} />
       {truncated ? (
         <Button
           type="button"
@@ -104,12 +109,26 @@ function OperationValue({ kind, value, isOpen }: OperationValueProps) {
   );
 }
 
-/** A thing by its title, or by its id with that it has none here; and what it is, where that is known. */
-function NameOf({ name: { id, title, kind } }: { name: WireNameVm }) {
+/** A thing by its title and always its id, for two may have one title; what it is and where it lies, as far as that is known. */
+function NameOf({ name: { id, title, kind, folder } }: { name: WireNameVm }) {
+  const about = [title === null ? WIRE_UNRESOLVED : null, kind ?? null].filter(
+    (one) => one !== null,
+  );
   return (
     <>
-      <QuotedData text={title ?? id} />
-      {title === null ? ` (${WIRE_UNRESOLVED})` : kind === undefined ? null : ` (${kind})`}
+      {title === null ? null : (
+        <>
+          <QuotedData text={title} />{" "}
+        </>
+      )}
+      <QuotedData text={id} />
+      {about.length === 0 ? null : ` (${about.join(", ")})`}
+      {folder === undefined ? null : (
+        <>
+          {" in "}
+          <QuotedData text={folder} />
+        </>
+      )}
     </>
   );
 }
@@ -132,6 +151,16 @@ function OperationItem({ operation, isOpen }: { operation: WireOperationVm; isOp
           </span>
         ))}
       </div>
+      {operation.mentions === undefined ? null : (
+        <ul className="space-y-1 pl-3 text-xs">
+          {operation.mentions.map((name) => (
+            <li key={name.id}>
+              <span className="text-muted-foreground">names: </span>
+              <NameOf name={name} />
+            </li>
+          ))}
+        </ul>
+      )}
       {operation.creates === undefined ? null : (
         <p className="pl-3 text-xs">
           <span className="text-muted-foreground">id:</span> <QuotedData text={operation.creates} />
@@ -211,8 +240,7 @@ function HandInNames({ label, names }: { label: string; names: ReadonlyArray<Wir
       <dt className="text-muted-foreground">{label}</dt>
       {names.map((name) => (
         <dd key={name.id}>
-          <QuotedData text={name.title ?? name.id} />
-          {name.title === null ? ` (${WIRE_UNRESOLVED})` : null}
+          <NameOf name={name} />
         </dd>
       ))}
     </div>

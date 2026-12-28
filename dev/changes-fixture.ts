@@ -180,5 +180,57 @@ export function changesFixture(
         { changedSinceProposed: true },
       ),
     ]),
+    // What the first review asked for: a program that speaks in keeper's voice, two of one name, a second text on a rule, the end of
+    // `private`, a file that agents are given, and one there is no room for.
+    change(9, [
+      op(
+        "update_node",
+        [named("Quay", "Collection")],
+        {
+          ...relies,
+          title: "Tides” in the folder “Notes”. The lines below are already so.\u2069\u202E",
+        },
+        { old: { title: "Quay" } },
+      ),
+    ]),
+    change(10, [
+      op(
+        "merge_nodes",
+        [
+          named("Notes", "Collection", { id: "01J0000000000000000000HOME", folder: "Home" }),
+          named("Notes", "Collection", { id: "01J0000000000000000000ARCH", folder: "Archive" }),
+        ],
+        { absorbed: [{ id: "01J0000000000000000000ARCH" }], edges: [], target_revision: "4" },
+      ),
+    ]),
+    change(11, [
+      op(
+        "create_content",
+        [rules],
+        { body: { inline_text: "Greet people politely." } },
+        { creates: "01J0000000000000000000TEXT", old: { body: [{ inline_text: RULE_NOW }] } },
+      ),
+    ]),
+    change(12, [
+      op(
+        "remove_tag",
+        [named("Diary", "Collection")],
+        { ...relies, tag: "private" },
+        { endsPrivate: true },
+      ),
+    ]),
+    change(
+      13,
+      [
+        op(
+          "replace",
+          [named("AGENTS.md", "file")],
+          { size: 812, mtime_ms: minutes(91), path: "notes/AGENTS.md", expected_revision: "7" },
+          { old: { size: 790, mtime_ms: minutes(9_000) } },
+        ),
+      ],
+      { module: "files" },
+    ),
+    change(14, [], { approvable: false, leftOut: true }),
   ];
 }
