@@ -670,9 +670,9 @@ function StoneBody({
   load,
   bodyKey,
   title,
-}: {
+  onTarget,
+}: PlaceBodyProps & {
   load: NonNullable<PlaceFace["body"]>;
-  bodyKey?: string;
   title: string;
 }) {
   const [loaded, setLoaded] = useState<{
@@ -727,7 +727,7 @@ function StoneBody({
           event.stopPropagation();
         }}
       >
-        <Body bodyKey={bodyKey} />
+        <Body bodyKey={bodyKey} onTarget={onTarget} />
       </div>
     );
   }
@@ -1177,7 +1177,10 @@ function Stone({
       if (scroller != null) scroller.scrollTop = top;
       if (body.current !== null) body.current.scrollTop = bodyTop;
       const by = CSS.escape(targetRow);
-      const rowEl = stone.current?.querySelector<HTMLElement>(`[data-place-row="${by}"]`);
+      // An act opens such a view too: then the focus is that act's again.
+      const rowEl = stone.current?.querySelector<HTMLElement>(
+        `[data-place-row="${by}"], [data-act="${by}"]`,
+      );
       if (rowEl != null) {
         rowEl.focus({ preventScroll: true });
       } else {
@@ -1360,7 +1363,15 @@ function Stone({
           )}
           <Refusal acts={acts} />
           {face.body !== undefined && (
-            <StoneBody load={face.body} bodyKey={face.bodyKey} title={face.crumb ?? title} />
+            <StoneBody
+              load={face.body}
+              bodyKey={face.bodyKey}
+              title={face.crumb ?? title}
+              onTarget={(target, row) => {
+                onRow(row);
+                onTarget(target);
+              }}
+            />
           )}
           {rows.length > 0 ? (
             <PlaceRows

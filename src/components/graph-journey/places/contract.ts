@@ -353,6 +353,11 @@ export interface DrawnFaceProps {
 export interface PlaceBodyProps {
   /** Identifies what the body renders (for example, a Settings category id). */
   bodyKey?: string;
+  /**
+   * Go where a row of the stone would: over the map, or from this stone to another. `row` is what was pressed, by its
+   * `data-place-row`: it has the focus again on the way back.
+   */
+  onTarget(target: PlaceTarget, row: string): void;
 }
 
 /** Restores a row's focus and scroll offset when returning from a stone sub-view (`crumb`). */

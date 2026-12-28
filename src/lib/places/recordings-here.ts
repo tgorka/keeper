@@ -1,12 +1,17 @@
 /**
  * What the fills of Recordings know together (graph-modules E03 S3): the view (`recordings.tsx`), which
- * reads and publishes; the new action (`recordings-create.ts`), whose code comes later; and what opens a
- * recording (`recordings-open.tsx`), whose code comes with the press. It is the open map's: closing the
- * map forgets it.
+ * reads and publishes; the new action (`recordings-create.ts`), whose code comes later; what opens a
+ * recording (`recordings-open.tsx`) and what finds one (`recordings-stone-body.tsx`), whose code comes
+ * with the press; and `open-recording.ts`, which starts one from anywhere in keeper and shows it here. It
+ * is the open map's: closing the map forgets it.
  */
 import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
-import { type RecordingStatusVm, recordingAudioSetup } from "@/lib/ipc/client";
+import {
+  type RecordingProfileVm,
+  type RecordingStatusVm,
+  recordingAudioSetup,
+} from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { DriveAsked, DriveFolder } from "./drive-folders";
 import type { SavedRecording } from "./recordings";
@@ -28,11 +33,29 @@ export interface RecordingsHere {
   setup: RecordingAudioSetupVm | null;
   /** The session started from the stone, as Rust answered the start. */
   started: RecordingStatusVm | null;
+  /** How often one was asked for from elsewhere in keeper, to be seen on the stone: it looks for it at once. */
+  awaited: number;
   /** The recordings the stone lists. */
   listed: readonly SavedRecording[];
+  /** The one opened from `Find`, which the stone need not list. */
+  found: SavedRecording | null;
+  /** The recordings' folder of each drive on this disk. */
+  profiles: readonly RecordingProfileVm[];
+  /** The place stands on the map, said by its own feed: a session is in sight there as soon as it runs. */
+  stands: boolean;
 }
 
-const NOTHING: RecordingsHere = { setup: null, folders: [], drives: [], started: null, listed: [] };
+const NOTHING: RecordingsHere = {
+  setup: null,
+  folders: [],
+  drives: [],
+  started: null,
+  awaited: 0,
+  listed: [],
+  found: null,
+  profiles: [],
+  stands: false,
+};
 
 export const recordingsHere = createStore<RecordingsHere>(() => NOTHING);
 

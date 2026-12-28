@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountVm, HomeVm, HqStatusVm } from "@/lib/ipc/client";
+import type { AccountVm, HomeVm, HqStatusVm, WindowLockStateVm } from "@/lib/ipc/client";
 
 // Mount `App` runs `useSessionRestore`; override just `sessionRestore` with a
 // never-resolving stub so the boot hook never mutates the store (each test drives
@@ -49,7 +49,9 @@ const mockLockWindowUnlock = vi.hoisted(() =>
     message: "System unlock is not enabled in this build." as string | null,
   })),
 );
-const mockListenWindowLockChanged = vi.hoisted(() => vi.fn(async () => () => {}));
+const mockListenWindowLockChanged = vi.hoisted(() =>
+  vi.fn(async (_heard: (next: WindowLockStateVm) => void) => () => {}),
+);
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -100,6 +102,7 @@ import { homeStore } from "@/lib/stores/home";
 import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { filterRecordings, recordingsFilterStore } from "@/lib/stores/recordings-filter";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { wizardStore } from "@/lib/stores/wizard";
 import { homeVm } from "@/test/home-vm";
@@ -177,6 +180,25 @@ describe("App", () => {
     window.matchMedia = originalMatchMedia;
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
     primaryViewStore.getState().setView("inbox");
+  });
+
+  it("forgets what a person searched for among their recordings as the window locks (INV-1)", async () => {
+    let locks: ((next: WindowLockStateVm) => void) | undefined;
+    mockListenWindowLockChanged.mockImplementation(async (heard) => {
+      locks = heard;
+      return () => {};
+    });
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    try {
+      render(<App />);
+      filterRecordings({ query: "harbor", tags: ["calls"] });
+      await waitFor(() => expect(locks).toBeDefined());
+      expect(recordingsFilterStore.getState().query).toBe("harbor");
+      act(() => locks?.({ locked: true, reason: "manual", unlockAvailable: false }));
+      expect(recordingsFilterStore.getState()).toMatchObject({ query: "", tags: [] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders a splash while the boot restore is in flight (not hydrated)", () => {
