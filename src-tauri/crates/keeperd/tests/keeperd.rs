@@ -802,7 +802,7 @@ fn present_with_no_window_is_stored_and_starts_nothing() {
 }
 
 /// D-125: a store of agents' panels this keeper cannot open, one of a newer keeper (as after
-/// the way back to an older version) or a file that is none, stops neither the start nor
+/// the way back to an older version) or a damaged file, stops neither the start nor
 /// anything else. An agent is told that it is not available, and the file stays as it is.
 #[test]
 fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
@@ -822,11 +822,11 @@ fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
                 .unwrap();
             conn.pragma_update(None, "user_version", 99).unwrap();
         } else {
-            std::fs::write(
-                &file,
-                b"no database at all, and long enough to be read as one".repeat(40),
-            )
-            .unwrap();
+            // Damaged behind its first bytes: without those it is taken for an encrypted one
+            // (`keeper-keyed`, D-118), and keeper starts closed.
+            let mut damaged = b"SQLite format 3\0".to_vec();
+            damaged.extend(b"and nothing of a database after that".repeat(60));
+            std::fs::write(&file, damaged).unwrap();
         }
         let keeperd = Keeperd::start(&home);
         assert!(keeperd.said("the surfaces store did not open"));
@@ -859,9 +859,8 @@ fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
                 .unwrap();
             assert_eq!(held, 7);
         } else {
-            assert!(std::fs::read(&file)
-                .unwrap()
-                .starts_with(b"no database at all"));
+            let left = std::fs::read(&file).unwrap();
+            assert!(left.ends_with(b"nothing of a database after that"));
         }
         let beside = std::fs::read_dir(&folder).unwrap().flatten();
         let names: Vec<_> = beside.map(|entry| entry.file_name()).collect();
