@@ -11211,7 +11211,20 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
-    if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
+    // What the window calls; an agent's own calls come from the panel's stand-in agent.
+    const asked: (keyof A2uiCalls)[] = [
+      "a2ui.action_emit",
+      "a2ui.state_get",
+      "a2ui.surface_delete",
+      "a2ui.typed_keep",
+      "a2ui.typed_get",
+      "a2ui.state_export",
+      "a2ui.state_check",
+      "a2ui.surface_restore",
+      "a2ui.state_keep",
+      "a2ui.kept_list",
+    ];
+    if (!(asked as string[]).includes(operation)) {
       return Promise.reject(unknownOperation());
     }
     return a2uiFake.transport.call(
