@@ -36,9 +36,14 @@ export interface Chord {
   option: boolean;
 }
 
-/** Whether a question or a dialog of keeper's is open: the keys behind it wait until it is answered. */
+/**
+ * Whether a question or a dialog of keeper's is open: the keys behind it wait until it is answered. One that is out of reach itself, on
+ * the map under a view that covers it, holds back nothing: nobody could answer it there.
+ */
 export const underDialog = (): boolean =>
-  document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !== null;
+  [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].some(
+    (one) => one.closest("[inert]") === null,
+  );
 
 /** Whether this build binds keeper's shortcuts the Linux way. */
 export function linuxChords(): boolean {

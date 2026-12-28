@@ -1125,6 +1125,10 @@ mod tests {
                 asked.elapsed()
             );
             assert!(crate::a2ui_store::get().is_none());
+            // It is the first keeper's: nothing failed, and no window says so.
+            assert!(!crate::a2ui_store::slot()
+                .failed
+                .load(std::sync::atomic::Ordering::Acquire));
             assert!(
                 !data.join("a2ui").exists(),
                 "no store, no lock file of its own"

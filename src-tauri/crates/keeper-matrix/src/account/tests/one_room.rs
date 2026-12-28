@@ -6,11 +6,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use matrix_sdk::ruma::RoomId;
 use matrix_sdk::Client;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::account::tests::homeserver::{
-    bridge_state, bring, message, room_state, state, sync, text, Homeserver, Person, BEN, ME,
+    bridge_state, bring, cached, message, room_state, sent_back, state, sync, text, Homeserver,
+    Person, BEN, ME,
 };
 use crate::send::MessageKind;
 use crate::timeline::Shows;
@@ -80,6 +82,10 @@ async fn main_window(person: &Person) -> Rows {
     rows
 }
 
+fn id_of(event: &Value) -> String {
+    event["event_id"].as_str().expect("an event id").to_owned()
+}
+
 async fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !done() {
@@ -119,7 +125,16 @@ async fn two_windows_send_and_the_list_goes_on() {
         .collect();
     assert_eq!(said, ["from chats", "from the window"]);
 
-    let more = vec![message(BEN, text("and the list?"), 30)];
+    // The SDK takes in what was sent a moment after the server's answer. Ben's message comes
+    // after that here; what happens when it comes before is the test below.
+    let mut more: Vec<_> = sent
+        .iter()
+        .zip(20..)
+        .map(|(seen, n)| sent_back(seen, n))
+        .collect();
+    let ids: Vec<_> = more.iter().map(id_of).collect();
+    cached(&client, &RoomId::parse(ROOM).expect("a room id"), &ids).await;
+    more.push(message(BEN, text("and the list?"), 30));
     bring(&server, &client, sync(2, ROOM, Vec::new(), more, false)).await;
     let newest = |row: Option<InboxRoomVm>| row.and_then(|row| row.last_message);
     until("the list moves", || {
@@ -151,6 +166,48 @@ async fn two_windows_send_and_the_list_goes_on() {
         .expect("in the room");
     assert!(pinned.room.is_pinned);
     assert_eq!(Some(pinned.room.hue_index), hue);
+}
+
+/// The answer to a message sent here is late, and a sync brings that message and Ben's
+/// newer one first: Ben's stays the list's newest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "matrix-sdk 0.20.1 puts the own message behind Ben's when its answer comes; repaired by \
+            matrix-org/matrix-rust-sdk#7418, which is in no release yet (28 Dec 2026)"]
+async fn a_late_answer_leaves_the_newer_message_last() {
+    let (server, person, client) = room().await;
+    let inbox = main_window(&person).await;
+    until("the room's row", || inbox.row().is_some()).await;
+    let view = person.open(ACCOUNT, ROOM, Shows::Room).await;
+    server.stall("/send/", true);
+    person
+        .manager
+        .send_text(
+            &person.platform(),
+            ACCOUNT,
+            ROOM,
+            view.id,
+            "mine",
+            MessageKind::Text,
+            "mine",
+        )
+        .await
+        .expect("sent");
+    let sent = server.until_asked("/send/m.room.message/", 1).await;
+    let more = vec![
+        sent_back(&sent[0], 20),
+        message(BEN, text("and the list?"), 30),
+    ];
+    bring(&server, &client, sync(2, ROOM, Vec::new(), more, false)).await;
+    server.stall("/send/", false);
+    let newest = || inbox.row().and_then(|row| row.last_message);
+    until("the list moves", || {
+        newest().as_deref() == Some("and the list?")
+    })
+    .await;
+    // Nothing says when the answer has been taken in.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(newest().as_deref(), Some("and the list?"));
+    assert!(inbox.row().expect("the row").is_unread);
 }
 
 /// No room, no row: another account, a room it is not in, an id that is none.

@@ -22,6 +22,7 @@ beforeEach(() => {
   shellRegistryStore.setState({
     registry: SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm,
     failed: false,
+    hadRiver: false,
   });
 });
 

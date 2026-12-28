@@ -18,6 +18,7 @@
  *
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
+import { toast } from "sonner";
 import {
   type CoreCallId,
   type CoreClient,
@@ -28,6 +29,7 @@ import {
   coreClient,
 } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
+import { A2UI_STORE_FAILED_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import type { A2uiCalls, A2uiTransport } from "@/lib/stores/a2ui-transport";
 
 /** The reason a follower the store cut off for lagging ends with (`keeper-a2ui`'s `FELL_BEHIND`). */
@@ -58,6 +60,10 @@ type A2uiCallsDrift = {
  */
 export const A2UI_CALLS_AGREE: [A2uiCallsDrift] extends [never] ? true : A2uiCallsDrift = true;
 
+/** Said once a window, whose person sees no agent's panel then: the store is a newer keeper's, or damaged (D-125). */
+export const A2UI_STORE_FAILED =
+  "Agents' panels could not be opened on this device. Everything else in keeper works.";
+
 /** The stream ended before its opening, with no error of its own. */
 function endedEarly(): Error {
   return new Error("the surfaces stream ended before its opening");
@@ -85,6 +91,9 @@ export function createCoreA2uiTransport(client: () => CoreClient = coreClient): 
 
       const fail = (error: unknown) => {
         logFailure("a2ui.subscribe")(error);
+        if (isA2uiCallError(error) && error.reason === A2UI_STORE_FAILED_REASON) {
+          toast.error(A2UI_STORE_FAILED, { id: "a2ui-store-failed" });
+        }
         const failed = live && !opened;
         live = false;
         current?.stop();

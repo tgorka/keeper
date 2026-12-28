@@ -34,6 +34,7 @@ import { type Rect, type Room, useRoom } from "@/lib/room/room";
 import { NOTES_STONES, ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import {
+  companionInsideStore,
   openCompanion,
   resetCompanionInsideForTest,
   stoneAnew,
@@ -41,6 +42,7 @@ import {
 import { homeStore } from "@/lib/stores/home";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { sideMenuStore } from "@/lib/stores/side-menu";
 import { homeVm } from "@/test/home-vm";
 import { insideFake } from "../../../dev/companion-inside-fixture";
 import { Ground, VIEW_THINKS_MS } from "./ground";
@@ -139,11 +141,14 @@ beforeEach(() => {
     capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true },
     hydrated: true,
   });
+  // The menu is one of the ways to a view here, so it is shown.
+  sideMenuStore.setState({ shown: true });
 });
 afterEach(() => {
   cleanup();
   clearMocks();
   riverFailureStore.getState().setFailed(false);
+  riverGroundStore.setState({ search: null });
   clearWindowPlace();
   homeStore.getState().reset();
   resetPanelsStoreForTest();
@@ -157,14 +162,23 @@ afterEach(() => {
 });
 
 describe("a view over the map", () => {
-  it("is one mount of the map before, during and after, with the focus back on the row", async () => {
+  it.each([
+    ["beside the side menu", true],
+    ["without the side menu, as on a device where nobody chose", false],
+  ])("is one mount of the map before, during and after, with the focus back on the row, %s", async (_, shown) => {
+    const menu = () => screen.queryByRole("navigation", { name: "Views" }) !== null;
+    sideMenuStore.setState({ shown });
     render(<AppShell />);
     go("journey");
+    // The map says that its bar stands.
+    act(() => riverGroundStore.setState({ search: () => {} }));
+    expect(menu()).toBe(shown);
     const row = screen.getByRole("button", { name: "Open Sync" });
     row.focus();
     fireEvent.click(row);
     await inRoom();
     expect(view()).toBe("sync");
+    expect(menu()).toBe(shown);
     expect(roomBox()).toHaveStyle({ width: "720px" });
     expect(screen.getByRole("heading", { name: "Sync" })).toHaveFocus();
     fireEvent.keyDown(screen.getByRole("heading", { name: "Sync" }), {
@@ -177,6 +191,7 @@ describe("a view over the map", () => {
     expect(row.isConnected).toBe(true);
     expect(roomBox()).toBeNull();
     expect(map.mounts).toBe(1);
+    expect(menu()).toBe(shown);
   });
 
   it("gives the focus back to what opened it by the menu's River as well", async () => {
@@ -701,6 +716,91 @@ describe("leaving", () => {
     expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq: seqBefore + 2 });
     expect(stoneAnew()).toBe(false);
     consumer.unmount();
+  });
+});
+
+describe("what stands on the map under a view in full screen", () => {
+  it("is led out to where it asks something, and left where it only tells", async () => {
+    await opened();
+    fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
+    const covered = await waitFor(() => {
+      const box = document.querySelector("[data-covered]");
+      expect(box).not.toBeNull();
+      return box as HTMLElement;
+    });
+    const asks = () => {
+      let asked: boolean | undefined;
+      act(() => {
+        asked = map.rooms?.asks?.();
+      });
+      return asked;
+    };
+    expect(asks()).toBe(false);
+    // As the note on a relationship is.
+    const dialog = covered.appendChild(document.createElement("div"));
+    dialog.setAttribute("role", "dialog");
+    expect(asks()).toBe(false);
+    expect(view()).toBe("sync");
+    dialog.setAttribute("aria-modal", "true");
+    expect(asks()).toBe(true);
+    await waitFor(() => expect(view()).toBe("journey"));
+    await waitFor(() => expect(dialog).toHaveFocus());
+    // In sight it is a dialog like any other.
+    expect(asks()).toBe(false);
+  });
+});
+
+describe("the conversation's stone under a view", () => {
+  it("is where it stands again once somebody goes to the map alone, and not to something on it", async () => {
+    await opened();
+    const stands = () => companionInsideStore.getState().stood;
+    companionInsideStore.setState({ onStone: true, stood: "here" });
+    act(() => map.room?.door.leave(() => {}));
+    await waitFor(() => expect(view()).toBe("journey"));
+    expect(stands()).toBe("here");
+    go("sync");
+    await inRoom();
+    act(() => map.room?.door.leave());
+    await waitFor(() => expect(view()).toBe("journey"));
+    expect(stands()).toBe("stone");
+    // By the menu or the palette, and with something the caller does there.
+    for (const [then, where] of [
+      [undefined, "stone"],
+      [() => {}, "here"],
+    ] as const) {
+      companionInsideStore.setState({ stood: "here" });
+      go("sync");
+      await inRoom();
+      act(() => primaryViewStore.getState().setView(RIVER_VIEW, then));
+      await waitFor(() => expect(view()).toBe("journey"));
+      expect(stands()).toBe(where);
+    }
+  });
+});
+
+describe("two dialogs that wait on the covered map at once", () => {
+  it.each([
+    ["the first", 0],
+    ["the second", 1],
+  ])("lead to the one that is in reach, %s in the page", async (_, answerable) => {
+    await opened();
+    fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
+    const covered = await waitFor(() => {
+      const box = document.querySelector("[data-covered]");
+      expect(box).not.toBeNull();
+      return box as HTMLElement;
+    });
+    const dialogs = [0, 1].map((at) => {
+      const held = covered.appendChild(document.createElement("div"));
+      // What lies under another dialog is out of reach by itself, and stays so.
+      if (at !== answerable) held.setAttribute("inert", "");
+      const dialog = held.appendChild(document.createElement("div"));
+      dialog.setAttribute("aria-modal", "true");
+      return dialog;
+    });
+    act(() => void map.rooms?.asks?.());
+    await waitFor(() => expect(view()).toBe("journey"));
+    await waitFor(() => expect(dialogs[answerable]).toHaveFocus());
   });
 });
 

@@ -5,7 +5,7 @@ import { pageWords, parsePage } from "./format";
 import { createPageModel } from "./page-model";
 import { randomFrom } from "./page-model-harness";
 import { band, page, pid, stroke, strokeElement, words } from "./session/page-fixture";
-import type { PageElement, PageModel, PageOp } from "./types";
+import type { PageElement, PageModel, PageOp, TextElement } from "./types";
 import { carryOver } from "./words";
 
 const red = (text = "red", ...more: string[]) =>
@@ -221,6 +221,88 @@ describe("acts done again", () => {
           expect(said(all).split(word), `round ${round}: ${word}`).toHaveLength(2);
         }
       }
+    }
+  });
+});
+
+describe("a box that a merge tore", () => {
+  const box = (text: string) => parsePage(text).elements.get(pid("t1"));
+  const saidOn = (text: string) => {
+    const found = box(text);
+    return found?.type === "text" ? found.html.split(" ").filter((it) => it !== "") : [];
+  };
+  /** The page after a merge took the beginning of the box's line. */
+  const torn = (text: string) => {
+    const next = text.replace(/<div id="t1[^>]*class="t"[^>]*>[^<]*(?=<\/div>)/, "x");
+    expect(box(next)).toBeUndefined();
+    return next;
+  };
+
+  it("comes back as its writer last had it, whatever others did between the acts, and each word once", () => {
+    for (let round = 0; round < 500; round += 1) {
+      const random = randomFrom(round);
+      const pick = (max: number) => Math.floor(random() * max);
+      const model = createPageModel(page([band("b1", words("t1", "a b c d")), band("b2")]));
+      const now = () => model.doc.elements.get(pid("t1")) as TextElement;
+      const write = (one: PageModel, html: string) =>
+        one.apply({ kind: "text", id: pid("t1"), html });
+      /** One word comes, goes or becomes another; one that somebody took out may be written again. */
+      const change = () => {
+        const all = now()
+          .html.split(" ")
+          .filter((it) => it !== "");
+        const free = [..."abcdefghij"].filter((it) => !all.includes(it));
+        const [at, what] = [pick(all.length + 1), pick(3)];
+        const next = free[pick(free.length)];
+        if (what === 0 || all.length < 2) all.splice(at, 0, next);
+        else if (what === 1) all.splice(Math.min(at, all.length - 1), 1);
+        else all.splice(Math.min(at, all.length - 1), 1, next);
+        return all.join(" ");
+      };
+      const acts: PageAct[] = [];
+      for (let i = 0; i < 2 + pick(6); i += 1) {
+        for (let k = pick(3); k > 0; k -= 1) {
+          const other = createPageModel(model.text);
+          write(other, change());
+          model.acceptRemote(other.text);
+        }
+        const before = model.doc;
+        if (random() < 0.25) {
+          const to = pid(now().band === pid("b1") ? "b2" : "b1");
+          model.apply({ kind: "replace", elements: [{ ...now(), band: to, html: change() }] });
+        } else write(model, change());
+        acts.push(actBetween(before, model.doc, null));
+      }
+      const came = pick(acts.length + 1);
+      const how = {
+        isThere: (at: number) => at < came,
+        mayBeThere: (at: number) => at < came,
+        writer: () => "one",
+      };
+      const text = replay(torn(model.text), acts, how);
+      const why = `round ${round}, ${came} of ${acts.length} came`;
+      expect(saidOn(text), why).toEqual(
+        now()
+          .html.split(" ")
+          .filter((it) => it !== ""),
+      );
+      expect(box(text)?.band, why).toBe(now().band);
+      // By now all of them are there, and nothing is done again.
+      expect(replay(text, acts, { isThere: () => true }), why).toBe(text);
+    }
+  });
+
+  it("is brought together as before where two windows wrote on it, or nobody knows who", () => {
+    const start = page([band("b1", words("t1", "red ink")), band("b2")]);
+    const acts = ["red ink pen", "dark red ink"].map((html) => {
+      const model = createPageModel(start);
+      const before = model.doc;
+      model.apply({ kind: "text", id: pid("t1"), html });
+      return actBetween(before, model.doc, null);
+    });
+    for (const writer of [(at: number) => `window ${at}`, () => "", undefined]) {
+      const text = replay(torn(start), acts, { mayBeThere: () => false, writer });
+      expect(saidOn(text).sort()).toEqual(["dark", "ink", "pen", "red"]);
     }
   });
 });
