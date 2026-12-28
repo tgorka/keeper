@@ -127,7 +127,7 @@ export const coverageAct = (account: AccountVm): AccountPress | null =>
     : null;
 
 /**
- * Per-Account Incognito, tri-state (Story 8.1): "Inherit global" (`null`), "On" (`true`), "Off" (`false`). Precedence still
+ * Per-Account Incognito, tri-state (Story 8.1): "As by default" (`null`), "On" (`true`), "Off" (`false`). Precedence still
  * resolves in Rust — this only sets the account scope.
  */
 export const incognitoAct = ({ accountId }: AccountVm): AccountChoice => ({
@@ -136,7 +136,7 @@ export const incognitoAct = ({ accountId }: AccountVm): AccountChoice => ({
   label: "Incognito",
   mark: VenetianMask,
   options: [
-    { id: "inherit", label: "Inherit global", value: null },
+    { id: "inherit", label: "As by default", value: null },
     { id: "on", label: "On", value: true },
     { id: "off", label: "Off", value: false },
   ],
@@ -181,11 +181,11 @@ export const DO_NOT_DISTURB: AccountSwitch = {
 };
 
 let turned = 0;
-/** The default for every chat (Story 8.1), as Settings › Privacy has it. The chats and the line at the right of the bar follow. */
-export const INCOGNITO_FOR_EVERYONE: AccountSwitch = {
+/** The default for every chat (Story 8.1), under the name it has in Settings › Privacy: an account or a chat may have its own. The chats and the line at the right of the bar follow. */
+export const INCOGNITO_BY_DEFAULT: AccountSwitch = {
   kind: "switch",
-  id: "incognito-everyone",
-  label: "Incognito for everyone",
+  id: "incognito-default",
+  label: "Incognito by default",
   mark: VenetianMask,
   read: async () => {
     const asked = turned;

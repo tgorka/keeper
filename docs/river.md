@@ -104,9 +104,9 @@ the other thing, in words, and beside a recording on a map narrower than 1400 px
 its own bar, beside `Places`. That button says to who hears the screen how many places need them.
 
 **Your accounts are in `Options`**, in a group of their own before the look of the map. Each has a row that says when it is `syncing`,
-`offline` or `needs verification`, and unfolds, by a press or by `→`, into what can be done with it: filter the chats by it, Settings, verify this
-device, what keeper can sync of a Beeper account, incognito for it alone, and last `Sign out…`. Under the accounts stand `Add account`,
-`Share this setup` where you are signed in to a keeper account, `Incognito for everyone`, `Do not disturb`, and `Exit full screen` while
+`offline` or `needs verification`, and `incognito` or `not incognito` where its own setting differs from the default, and unfolds, by a press or by `→`, into what can be done with it: filter the chats by it, Settings, verify this
+device, what keeper can sync of a Beeper account, its own incognito (`As by default`, `On` or `Off`), and last `Sign out…`. Under the accounts stand `Add account`,
+`Share this setup` where you are signed in to a keeper account, `Incognito by default`, `Do not disturb`, and `Exit full screen` while
 the window is in it. Signing out asks as it does from the menu, about the account you pressed, and deleting an archive goes on asking for the
 account's name to be typed. `Options` signs nobody out by itself. The menu has all of it too. A node's own window, a phone and a tablet have no such group.
 

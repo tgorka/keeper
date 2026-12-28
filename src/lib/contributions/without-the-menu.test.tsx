@@ -272,16 +272,36 @@ describe("each act of the menu's foot, from Options", () => {
     expect(incognitoSetAccount).toHaveBeenLastCalledWith(bob.accountId, true);
     await settle(0);
     kept.refuses = true;
-    fireEvent.click(of("Inherit global"));
+    fireEvent.click(of("As by default"));
     await waitFor(() => expect(of("On")).toBeChecked());
     expect(acts.getByRole("menuitem", { name: "Incognito, On" })).toBeInTheDocument();
   });
 
-  it("turns incognito on for everyone in place, and the line says it at once", async () => {
+  it("says in an account's folded row where its own incognito differs from the default", async () => {
+    kept.ofAccount[bob.accountId] = true;
+    kept.ofAccount[alice.accountId] = false;
+    await open([alice, bob, carol]);
+    await openOptions();
+    // Not incognito is what the default says too, and one without a setting of its own says nothing.
+    expect(names().slice(0, 3)).toEqual([alice.userId, `${bob.userId}, incognito`, carol.userId]);
+    fireEvent.click(group().getByRole("menuitemcheckbox", { name: "Incognito by default" }));
+    expect(names().slice(0, 3)).toEqual([
+      `${alice.userId}, not incognito`,
+      bob.userId,
+      carol.userId,
+    ]);
+    // Chosen here, the row follows, beside how else the account stands.
+    act(() => accountStatusStore.getState().setStatus(bob.accountId, "offline"));
+    fireEvent.click(item(/^@bob/));
+    fireEvent.click(under(bob.userId).getByRole("menuitem", { name: "Incognito, On" }));
+    fireEvent.click(under(bob.userId).getByRole("menuitemradio", { name: "Off" }));
+    expect(item(/^@bob/)).toHaveAccessibleName(`${bob.userId}, offline, not incognito`);
+  });
+
+  it("turns incognito on by default in place, and the line says it at once", async () => {
     await open();
     await openOptions();
-    const everyone = () =>
-      group().getByRole("menuitemcheckbox", { name: "Incognito for everyone" });
+    const everyone = () => group().getByRole("menuitemcheckbox", { name: "Incognito by default" });
     expect(everyone()).not.toBeChecked();
     fireEvent.click(everyone());
     expect(everyone()).toBeChecked();
@@ -302,7 +322,7 @@ describe("each act of the menu's foot, from Options", () => {
     expect(kept.incognito).toBe(false);
   });
 
-  it("offers no change of incognito for everyone that a settings file decides, and says why", async () => {
+  it("offers no change of incognito by default that a settings file decides, and says why", async () => {
     kept.incognito = true;
     kept.layers = {
       tiers: [],
@@ -319,7 +339,7 @@ describe("each act of the menu's foot, from Options", () => {
     await open();
     await openOptions();
     const everyone = await group().findByRole("menuitemcheckbox", {
-      name: "Incognito for everyone, Set by a file",
+      name: "Incognito by default, Set by a file",
     });
     expect(everyone).toBeChecked();
     vi.mocked(incognitoSetGlobal).mockClear();
@@ -389,7 +409,7 @@ describe("the group Accounts", () => {
       `${alice.userId}, syncing`,
       `${bob.userId}, offline`,
       "Add account",
-      "Incognito for everyone",
+      "Incognito by default",
       "Do not disturb",
     ]);
     act(() => accountStatusStore.getState().setStatus(alice.accountId, "online"));

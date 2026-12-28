@@ -16,7 +16,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   signOut: ipc.signOut,
 }));
 
-import { DO_NOT_DISTURB, INCOGNITO_FOR_EVERYONE, signOutAct } from "@/lib/account-acts";
+import { DO_NOT_DISTURB, INCOGNITO_BY_DEFAULT, signOutAct } from "@/lib/account-acts";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
 import { accountsStore } from "@/lib/stores/accounts";
 import { incognitoStore } from "@/lib/stores/incognito";
@@ -35,11 +35,11 @@ afterEach(() => {
   accountsStore.getState().clear();
 });
 
-describe("incognito for everyone", () => {
+describe("incognito by default", () => {
   it("stays as it was last known where it cannot be read, and is never off by itself", async () => {
     incognitoStore.getState().applyGlobal(true);
     ipc.read = refuse;
-    expect(await INCOGNITO_FOR_EVERYONE.read()).toBe(true);
+    expect(await INCOGNITO_BY_DEFAULT.read()).toBe(true);
     expect(on()).toBe(true);
   });
 
@@ -49,11 +49,11 @@ describe("incognito for everyone", () => {
       new Promise((done) => {
         kept = done;
       });
-    const turning = INCOGNITO_FOR_EVERYONE.turn(true);
+    const turning = INCOGNITO_BY_DEFAULT.turn(true);
     expect(on()).toBe(true);
     kept();
     await turning;
-    const back = INCOGNITO_FOR_EVERYONE.turn(false);
+    const back = INCOGNITO_BY_DEFAULT.turn(false);
     expect(on()).toBe(true);
     kept();
     await back;
@@ -62,10 +62,10 @@ describe("incognito for everyone", () => {
 
   it("is what it was where the change was refused, and whoever pressed hears it", async () => {
     ipc.write = refuse;
-    await expect(INCOGNITO_FOR_EVERYONE.turn(true)).rejects.toThrow();
+    await expect(INCOGNITO_BY_DEFAULT.turn(true)).rejects.toThrow();
     expect(on()).toBe(false);
     incognitoStore.getState().applyGlobal(true);
-    await expect(INCOGNITO_FOR_EVERYONE.turn(false)).rejects.toThrow();
+    await expect(INCOGNITO_BY_DEFAULT.turn(false)).rejects.toThrow();
     expect(on()).toBe(true);
   });
 
@@ -75,8 +75,8 @@ describe("incognito for everyone", () => {
       new Promise((done) => {
         answer = done;
       });
-    const reading = INCOGNITO_FOR_EVERYONE.read();
-    await INCOGNITO_FOR_EVERYONE.turn(true);
+    const reading = INCOGNITO_BY_DEFAULT.read();
+    await INCOGNITO_BY_DEFAULT.turn(true);
     answer(false);
     expect(await reading).toBe(true);
     expect(on()).toBe(true);

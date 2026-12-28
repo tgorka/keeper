@@ -34,7 +34,7 @@ import {
   DO_NOT_DISTURB,
   EXIT_FULL_SCREEN,
   filterAct,
-  INCOGNITO_FOR_EVERYONE,
+  INCOGNITO_BY_DEFAULT,
   incognitoAct,
   SHARE_SETUP,
   settingsAct,
@@ -94,7 +94,7 @@ export function AccountsInOptions({ leave }: MenuPartProps) {
         {/* Without an account there are no chats to be incognito in. What is on can always be turned off. */}
         {(accounts.length > 0 || incognito) && (
           <Switch
-            act={INCOGNITO_FOR_EVERYONE}
+            act={INCOGNITO_BY_DEFAULT}
             known={incognito}
             why={locked ? FILE_CONTROLLED_LABEL : undefined}
           />
@@ -114,11 +114,16 @@ function AccountInOptions({ account }: { account: AccountVm }) {
   const unverified = useEncryptionStatus(accountId) === "unverified";
   const chats = !useHiddenViews().includes("inbox");
   const coverage = coverageAct(account);
+  // Read as the menu opens, so that the folded row can say what differs. Where it cannot be read it is as by default, and says nothing.
+  const incognito = incognitoAct(account);
+  const [own, choose] = useKept(accountId, incognito.read, incognito.choose);
+  const byDefault = useGlobalIncognito();
   const said = !here
     ? "signed out"
     : [
         status === undefined ? "syncing" : status === "offline" ? "offline" : null,
         unverified ? "needs verification" : null,
+        own == null || own === byDefault ? null : own ? "incognito" : "not incognito",
       ]
         .filter((word) => word !== null)
         .join(", ");
@@ -139,7 +144,7 @@ function AccountInOptions({ account }: { account: AccountVm }) {
       <Press act={settingsAct(false)} />
       {unverified && <Press act={verifyAct(account)} />}
       {coverage !== null && <Press act={coverage} />}
-      <Choice act={incognitoAct(account)} accountId={accountId} />
+      <Choice act={incognito} value={own} choose={choose} />
       <Press act={signOutAct(account)} />
     </Unfolding>
   );
@@ -235,8 +240,15 @@ function Switch({ act, known, why }: { act: AccountSwitch; known: boolean; why?:
   );
 }
 
-function Choice({ act, accountId }: { act: AccountChoice; accountId: string }) {
-  const [value, choose] = useKept(accountId, act.read, act.choose);
+function Choice({
+  act,
+  value,
+  choose,
+}: {
+  act: AccountChoice;
+  value: boolean | null | undefined;
+  choose(next: boolean | null, before: boolean | null): void;
+}) {
   const chosen = value === undefined ? undefined : act.options.find((one) => one.value === value);
   return (
     <Unfolding label={act.label} mark={act.mark} said={chosen?.label}>
