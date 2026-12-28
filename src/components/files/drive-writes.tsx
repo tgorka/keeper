@@ -197,7 +197,7 @@ export function UploadPanel({
       className="min-h-11"
       onClick={() => onClose(state.phase === "done" || state.phase === "failed")}
     >
-      {state.phase === "planned" ? CANCEL_LABEL : CLOSE_LABEL}
+      {state.phase === "planning" || state.phase === "planned" ? CANCEL_LABEL : CLOSE_LABEL}
     </Button>
   );
 
@@ -207,9 +207,12 @@ export function UploadPanel({
       className="mx-3 flex flex-col gap-2 rounded-md border p-3 text-sm"
     >
       {state.phase === "planning" && (
-        <p role="status" className="text-muted-foreground">
-          {UPLOAD_PLANNING_SENTENCE}
-        </p>
+        <>
+          <p role="status" className="text-muted-foreground">
+            {UPLOAD_PLANNING_SENTENCE}
+          </p>
+          <div>{close}</div>
+        </>
       )}
       {state.phase === "failed" && (
         <>

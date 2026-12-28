@@ -139,6 +139,7 @@ function makeInboxClient() {
       edits.push({ domain: dom, edit: input.edit });
       return { ok: true, kept: true, created_node: `n-${dom}-made-${made}`, sentence: "Added." };
     }
+    if (op === "files.put") return { outcome: "accepted", entry_id: "e-put" };
     throw new Error(`unexpected op ${op}`);
   });
   return { client: { call } as unknown as CoreClient, edits };
@@ -354,6 +355,48 @@ describe("InboxDropDialog", () => {
     const list = await screen.findByRole("list", { name: "Items that did not arrive" });
     expect(list.textContent).toContain("inbox/new/bad-link");
     expect(list.textContent).toContain("It is a link");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("stops after the file under way when the files come by their bytes, and says what went", async () => {
+    const { client } = makeInboxClient();
+    let read: () => void = () => {};
+    const first = new Promise<void>((done) => {
+      read = done;
+    });
+    const file = (name: string, before?: Promise<void>) =>
+      ({
+        name,
+        arrayBuffer: async () => {
+          await before;
+          return new ArrayBuffer(1);
+        },
+      }) as unknown as File;
+    const second = file("b.txt");
+    const bytes = vi.spyOn(second, "arrayBuffer");
+    const onClose = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "files",
+          files: [file("a.txt", first), second],
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        onClose={onClose}
+        onDone={vi.fn()}
+      />,
+    );
+    // Neither closes it: the file under way would go on unseen.
+    const close = await screen.findByRole("button", { name: "Close" });
+    expect((close as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Stop after this file" }));
+    read();
+    expect(await screen.findByText("1 file added, 1 not added.")).toBeDefined();
+    expect(screen.getByText(/b\.txt: Not sent: the upload was cancelled\./)).toBeDefined();
+    expect(bytes).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -895,8 +938,10 @@ describe("useInboxDrop", () => {
     const capture: {
       fireOsDrop: ((event: WindowFileDropEvent) => void) | null;
       latestRequest: InboxDropRequest | null;
-    } = { fireOsDrop: null, latestRequest: null };
+      clear: () => void;
+    } = { fireOsDrop: null, latestRequest: null, clear: () => {} };
     const onPasteStoneAddress = vi.fn();
+    const onRefuse = vi.fn();
     const stones = [makeStone("n-proj", "Projects")];
     const inboxPlace: PlaceVm = {
       id: "inbox",
@@ -935,10 +980,11 @@ describe("useInboxDrop", () => {
             return () => {};
           },
         },
-        onRefuse: vi.fn(),
+        onRefuse,
         onPasteStoneAddress,
       });
       capture.latestRequest = drop.request;
+      capture.clear = drop.clear;
       return (
         <section ref={viewRef} {...drop.dragProps}>
           <div data-place-stone="inbox">Inbox</div>
@@ -970,6 +1016,11 @@ describe("useInboxDrop", () => {
         getData: (t: string) => (t === "text/plain" ? "https://example.org/a" : ""),
       },
     });
+    // What came first keeps its place until it is done: its answer is for its own files.
+    inboxEl.dispatchEvent(pasteEvent);
+    await waitFor(() => expect(onRefuse).toHaveBeenCalledTimes(1));
+    expect(capture.latestRequest?.kind).toBe("paths");
+    act(() => capture.clear());
     inboxEl.dispatchEvent(pasteEvent);
     await waitFor(() => expect(capture.latestRequest?.kind).toBe("address"));
     expect(capture.latestRequest).toMatchObject({
@@ -979,6 +1030,7 @@ describe("useInboxDrop", () => {
     });
 
     // 3. DOM drop of a URL on Projects stone -> opens address request with Projects as target.
+    act(() => capture.clear());
     rerender(<Harness placeHere={null} />);
     const projEl = screen.getByText("Projects");
     fireEvent.drop(projEl, {
