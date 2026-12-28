@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, SavedPart, StateCheckInput,
-    StateExportInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
+    StateExportInput, StateKeepInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
     SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
 use keeper_a2ui_api::saved::KeptWhy;
@@ -104,6 +104,51 @@ fn raw_disk_contains(dir: &Path, needle: &str) -> bool {
         }
     }
     false
+}
+
+/// A state the person keeps on this device has what they typed and did not send,
+/// for each account its own, and the panel keeps it too. Nobody sees another's.
+#[test]
+fn a_state_the_person_keeps_has_what_they_typed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "user_a"));
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open store");
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn");
+    let typed = object(json!({"/draft/note": "Window seat please"}));
+    let turn = turn_for(&store, "booking");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "booking".to_owned(),
+            typed: typed.clone(),
+            turn,
+        })
+        .expect("typed");
+    let kept = store
+        .state_keep(&StateKeepInput {
+            surface_id: "booking".to_owned(),
+        })
+        .expect("kept");
+    let seen = || {
+        let list = store.kept_list(&KeptListInput::default()).expect("a list");
+        let checked = store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(kept.kept_id.clone()),
+            })
+            .expect("read");
+        (list.kept[0].has_typed, checked.saved.expect("whole").typed)
+    };
+    assert_eq!(seen(), (true, Some(typed.clone())));
+    let live = store.typed_get(TypedGetInput {
+        surface_id: "booking".to_owned(),
+    });
+    let live = live.expect("the panel's own");
+    assert_eq!((live.typed, live.turn), (typed, turn), "it stays typed");
+    owner.set(TypedOwner::paired("https://hq.example", "user_b"));
+    assert_eq!(seen(), (false, None), "another account's");
 }
 
 /// Half-typed form -> agent deletes -> restart/reopen -> typed text is in the

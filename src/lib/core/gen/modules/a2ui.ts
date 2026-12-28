@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "946288eb2cb75f9372836994e8c4ad65c2d24833f2f803d0349a379b008be0bf";
+export const MODULE_DIGEST = "54fae7181ea17b4cff1c490e7c576f84f53dd8b592ca20ecbd5bab3430061e14";
 
 export type { A2uiBatchVm };
 
@@ -99,6 +99,11 @@ export type KeptListInput = {
    * One panel's alone.
    */
   panel_id?: string | null;
+  /**
+   * The panel's alone that this surface shows, or showed until it went. Not
+   * together with `panel_id`.
+   */
+  surface_id?: string | null;
 };
 
 /**
@@ -115,6 +120,11 @@ export type KeptListOutput = {
    * person removes it.
    */
   left: Array<LeftPanel>;
+  /**
+   * The panel `surface_id` of the input is: the id its saved files hold.
+   * Absent where none was asked for, or nothing is known of that surface.
+   */
+  panel_id?: string | null;
   /**
    * How many kept states holding unsent typed text for the signed-in
    * account were dropped under a storage bound, so nothing typed vanishes
@@ -195,7 +205,7 @@ export type KeptRemoveOutput = {
 /**
  * Why keeper kept a panel's state by itself.
  */
-export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "replaced_by_person" | "restored_over" | "dismissed" | "deleted";
+export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "replaced_by_person" | "restored_over" | "dismissed" | "deleted" | "saved";
 
 /**
  * A stored panel keeper can neither draw nor keep.
@@ -420,6 +430,27 @@ export type StateGetOutput = {
    * The value at the path; `null` where there is none.
    */
   value: unknown;
+};
+
+/**
+ * `a2ui.state_keep`'s input.
+ */
+export type StateKeepInput = {
+  surface_id: string;
+};
+
+/**
+ * `a2ui.state_keep`'s answer: the state is among the kept ones, with what the
+ * person typed on the panel and has not sent. The panel is as it was.
+ */
+export type StateKeepOutput = {
+  /**
+   * When it was kept, in ms since the epoch.
+   */
+  kept_at_ms: number;
+  kept_id: string;
+  panel_id: string;
+  surface_id: string;
 };
 
 /**
@@ -720,6 +751,12 @@ export interface A2uiOperations {
     effect: "read";
     input: StateGetInput;
     output: StateGetOutput;
+  };
+  "a2ui.state_keep": {
+    kind: "command";
+    effect: "decide";
+    input: StateKeepInput;
+    output: StateKeepOutput;
   };
   "a2ui.state_patch": {
     kind: "command";

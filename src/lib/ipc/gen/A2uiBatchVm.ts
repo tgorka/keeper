@@ -43,4 +43,12 @@ slot?: string,
  * on a `/state`-only batch a renderer keeps what it last saw. Left out of
  * the operation's schema, as `newer_catalog` is.
  */
-restored?: boolean, turn?: number, };
+restored?: boolean, 
+/**
+ * `true` on a batch that carries the definition of a surface no agent can hear
+ * of here: a restored one, or one that came from another device, whose row
+ * has no owner token. `a2ui.action_emit` refuses both, so its buttons rest
+ * (D-125). Omitted otherwise; on a `/state`-only batch a renderer keeps what
+ * it last saw. Left out of the operation's schema, as `newer_catalog` is.
+ */
+unheard?: boolean, turn?: number, };

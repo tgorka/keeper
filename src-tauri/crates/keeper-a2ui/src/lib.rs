@@ -47,7 +47,9 @@ pub use compose::{
 pub use error::{A2uiError, Code};
 pub use keeper_a2ui_api::{OwnerProvider, OwnerSnapshot, TypedOwner};
 #[cfg(feature = "module")]
-pub use module::{A2uiModule, FAILED_REASON, NOT_OPEN_REASON};
+pub use module::{
+    A2uiModule, FAILED_REASON, NOT_OPEN_REASON, SAVED_STATES_ACTION, SAVE_STATE_ACTION,
+};
 pub use sqlite::LocalSqliteBackend;
 pub use store::{Caller, Store, Watch, WATCH_CAPACITY};
 pub use syncular::{PolicyFn, SyncPolicy, SyncularBackend};

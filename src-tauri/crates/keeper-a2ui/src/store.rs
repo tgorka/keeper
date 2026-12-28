@@ -192,6 +192,12 @@ impl Live {
     fn restored(&self) -> Option<bool> {
         self.row.restored.then_some(true)
     }
+
+    /// No agent here holds a token of it: it was restored, or it came from another
+    /// device (A2UI/AD-19). A click on it would be kept and never read.
+    fn unheard(&self) -> bool {
+        self.row.owner_token_sha256.is_none()
+    }
 }
 
 struct Inner {
@@ -904,6 +910,7 @@ fn full_batch(
         newer_catalog: newer.then_some(true),
         slot: live.slot(),
         restored: live.restored(),
+        unheard: live.unheard().then_some(true),
         turn,
     }
 }
@@ -917,6 +924,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         newer_catalog: None,
         slot: None,
         restored: None,
+        unheard: None,
         turn: None,
     }
 }
@@ -1819,6 +1827,7 @@ impl Store {
                 newer_catalog: None,
                 slot: live.slot(),
                 restored: live.restored(),
+                unheard: live.unheard().then_some(true),
                 turn: batch_turn,
             }
         };
@@ -1957,6 +1966,7 @@ impl Store {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: batch_turn,
         };
         let revision = row.revision;
@@ -2177,6 +2187,14 @@ impl Store {
             return Err(A2uiError::refuse(
                 reason::RESTORED,
                 "no agent is listening to a restored panel",
+            ));
+        }
+        if live.unheard() {
+            // It came from another device: its agent polls the store there, and
+            // no click travels.
+            return Err(A2uiError::refuse(
+                reason::UNHEARD,
+                "no agent on this device is listening to this panel",
             ));
         }
         validate::action_id(&input.action_id)?;
@@ -2614,6 +2632,7 @@ impl Store {
                 newer_catalog: None,
                 slot: None,
                 restored: None,
+                unheard: None,
                 turn: batch_turn,
             },
             false,
@@ -2886,6 +2905,7 @@ impl Store {
                 newer_catalog: None,
                 slot: live.slot(),
                 restored: live.restored(),
+                unheard: live.unheard().then_some(true),
                 turn: batch_turn,
             }
         } else {

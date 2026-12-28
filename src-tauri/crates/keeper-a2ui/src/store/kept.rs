@@ -1,5 +1,6 @@
-//! The last states of panels (D-125): what keeper keeps by itself before a panel
-//! goes or is replaced, on this device alone, and what the person sees of it.
+//! The kept states of panels (D-125): what keeper keeps by itself before a panel
+//! goes or is replaced, and what the person keeps of one that stays, on this
+//! device alone; and what they see of it.
 //!
 //! A state is kept by a change of the commit that takes it away, and before it,
 //! so there is no moment with neither and none with half. Nothing of its content
@@ -10,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 use keeper_a2ui_api::op::{
     KeptListInput, KeptListOutput, KeptPanel, KeptRemoveInput, KeptRemoveOutput, LeftPanel,
-    LeftWhy, SavedPart, SavedParts,
+    LeftWhy, SavedPart, SavedParts, StateKeepInput, StateKeepOutput,
 };
 use keeper_a2ui_api::saved::{KeptWhy, SavedPanel, FORMAT};
 use keeper_a2ui_api::{
@@ -24,7 +25,7 @@ use super::saved::{
     keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, parse_kept_typed,
     Reading,
 };
-use super::{check_definition, Caller, Inner, Live, Store};
+use super::{check_definition, traced, Caller, Inner, Key, Live, Store};
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
 use crate::validate;
@@ -530,6 +531,55 @@ impl Store {
         Ok(())
     }
 
+    /// `a2ui.state_keep`: put the present state of a live surface among the kept
+    /// ones at the person's word, with every account's unsent typed text on it, as
+    /// for a panel that goes. The surface stays as it is, and its agent hears
+    /// nothing of it. Weighs as every act of the person's, so nothing an agent
+    /// calls pushes it out.
+    ///
+    /// # Errors
+    /// `NOT_FOUND` for an unknown or dismissed surface; `RESOURCE_EXHAUSTED`
+    /// `a2ui_kept_bytes` for one too large to be kept.
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
+    pub(crate) fn state_keep(&self, input: &StateKeepInput) -> Result<StateKeepOutput, A2uiError> {
+        self.retry_erasure();
+        let id = input.surface_id.as_str();
+        traced(id, 0, || {
+            validate::surface_id(id)?;
+            // The write lock: what is kept is the state no other call is changing.
+            let inner = self.write()?;
+            let live = Self::reach(&inner, Key::Person, id, false)?;
+            let state = last_state(live, KeptWhy::Saved, self.clock.now_ms())?
+                .ok_or_else(A2uiError::unknown_surface)?;
+            let typed = self.backend.surface_typed_raw(id)?;
+            let typed: usize = typed.iter().flatten().map(String::len).sum();
+            self.keepable_with_extra(&state, u64::try_from(typed).unwrap_or(u64::MAX))?;
+            let out = StateKeepOutput {
+                surface_id: id.to_owned(),
+                kept_id: state.kept_id.clone(),
+                panel_id: state.panel_id.clone(),
+                kept_at_ms: state.kept_at_ms,
+            };
+            self.backend.commit(&[Change::KeepState(state)])?;
+            Ok((out, live.row.revision))
+        })
+    }
+
+    /// The panel the surface `id` shows, or showed when a state of it was last
+    /// kept: of `rows`, which are the oldest first.
+    fn panel_of(inner: &Inner, rows: &[KeptRow], id: &str) -> Option<String> {
+        let held = inner.surfaces.get(id).map(|live| &live.row);
+        held.or_else(|| inner.left.get(id).map(|left| &left.row))
+            .map(|row| row.panel_id.clone())
+            .or_else(|| {
+                let last = rows.iter().rev().find(|row| row.surface_id == id);
+                last.map(|row| row.panel_id.clone())
+            })
+    }
+
     /// One kept state whole for an explicit `owner`, unless it is too old,
     /// exposing only `owner`'s unsent typed text.
     pub(super) fn kept_state_for(
@@ -588,9 +638,12 @@ impl Store {
         self.kept_list_declared(input, &[])
     }
 
-    /// `a2ui.kept_list`: the states keeper kept by itself, newest first, without
+    /// `a2ui.kept_list`: the states kept on this device, newest first, without
     /// what is in them. The person alone asks. What is too old by now is not
     /// answered, and removed once the clock is believed.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT` `a2ui_saved_source` where a panel and a surface are named.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -600,6 +653,12 @@ impl Store {
         input: &KeptListInput,
         declared: &[&str],
     ) -> Result<KeptListOutput, A2uiError> {
+        if input.panel_id.is_some() && input.surface_id.is_some() {
+            return Err(A2uiError::refuse(
+                reason::SAVED_SOURCE,
+                "a panel or a surface, not both",
+            ));
+        }
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
         let owner = self.owner_snapshot()?.owner;
@@ -615,11 +674,20 @@ impl Store {
             }
         }
         let inner = self.read()?;
+        let rows: Vec<KeptRow> = rows.into_iter().filter(|row| !expired(row)).collect();
+        let of_surface = input
+            .surface_id
+            .as_deref()
+            .map(|id| Self::panel_of(&inner, &rows, id));
+        // A surface nothing is known of has no kept state, and not every one.
+        let asked = |panel_id: &str| match &of_surface {
+            Some(found) => found.as_deref() == Some(panel_id),
+            None => input.panel_id.as_deref().is_none_or(|id| id == panel_id),
+        };
         let kept = rows
             .into_iter()
             .rev()
-            .filter(|row| !expired(row))
-            .filter(|row| input.panel_id.as_ref().is_none_or(|id| *id == row.panel_id))
+            .filter(|row| asked(&row.panel_id))
             .map(|row| KeptPanel {
                 here: self.kept_here(&inner, &row, &owner, declared, now_ms),
                 kept_id: row.kept_id,
@@ -636,10 +704,7 @@ impl Store {
         let left = inner
             .left
             .iter()
-            .filter(|(_, left)| {
-                let asked = input.panel_id.as_ref();
-                asked.is_none_or(|id| *id == left.row.panel_id)
-            })
+            .filter(|(_, left)| asked(&left.row.panel_id))
             .map(|(surface_id, left)| LeftPanel {
                 surface_id: surface_id.clone(),
                 title: left.row.title.clone(),
@@ -648,6 +713,7 @@ impl Store {
             })
             .collect();
         Ok(KeptListOutput {
+            panel_id: of_surface.clone().flatten(),
             kept,
             left,
             typed_dropped,

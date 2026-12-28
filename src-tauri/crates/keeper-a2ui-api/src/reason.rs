@@ -86,6 +86,10 @@ pub const SAVED_NEWER: &str = "a2ui_saved_newer";
 /// `INVALID_ARGUMENT`: an action on a surface restored from a saved state,
 /// which no agent listens to.
 pub const RESTORED: &str = "a2ui_restored";
+/// `INVALID_ARGUMENT`: an action on a surface that came from another device: no
+/// agent here holds a token of it, and the one there never hears of a click made
+/// here.
+pub const UNHEARD: &str = "a2ui_unheard";
 
 /// `INVALID_ARGUMENT`: a check, a restore or a removal that names nothing, or more
 /// than one: a file's text or a kept state's id; or one of the three a removal
@@ -165,6 +169,7 @@ pub const ALL: &[(&str, &str)] = &[
     (SAVED_DAMAGED, INVALID_ARGUMENT),
     (SAVED_NEWER, INVALID_ARGUMENT),
     (RESTORED, INVALID_ARGUMENT),
+    (UNHEARD, INVALID_ARGUMENT),
     (SAVED_SOURCE, INVALID_ARGUMENT),
     (UNKNOWN_KEPT, NOT_FOUND),
     (OTHER_PANEL, INVALID_ARGUMENT),

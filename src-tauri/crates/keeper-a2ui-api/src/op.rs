@@ -427,6 +427,27 @@ pub struct SurfaceRestoreOutput {
     pub undo: Option<String>,
 }
 
+/// `a2ui.state_keep`'s input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateKeepInput {
+    pub surface_id: String,
+}
+
+/// `a2ui.state_keep`'s answer: the state is among the kept ones, with what the
+/// person typed on the panel and has not sent. The panel is as it was.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateKeepOutput {
+    pub surface_id: String,
+    pub kept_id: String,
+    pub panel_id: String,
+    /// When it was kept, in ms since the epoch.
+    pub kept_at_ms: u64,
+}
+
 /// `a2ui.kept_list`'s input.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
@@ -435,6 +456,10 @@ pub struct KeptListInput {
     /// One panel's alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_id: Option<String>,
+    /// The panel's alone that this surface shows, or showed until it went. Not
+    /// together with `panel_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_id: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -446,6 +471,10 @@ fn is_zero(n: &u64) -> bool {
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KeptListOutput {
+    /// The panel `surface_id` of the input is: the id its saved files hold.
+    /// Absent where none was asked for, or nothing is known of that surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
     /// Newest first.
     pub kept: Vec<KeptPanel>,
     /// Panels of this device that can neither be drawn nor kept, by their ids.

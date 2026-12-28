@@ -1317,7 +1317,7 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
             |r| r.get(0),
         )
         .map_err(storage)?;
-    if !there && state.why == KeptWhy::RestoredOver {
+    if !there && matches!(state.why, KeptWhy::RestoredOver | KeptWhy::Saved) {
         return Err(PortError::Storage(
             "a panel's last state did not stay among the kept ones".to_owned(),
         ));
@@ -2239,13 +2239,13 @@ mod tests {
     fn a_persons_act_stands_above_every_other() {
         use KeptWhy::{
             ChangedElsewhere, Deleted, Dismissed, Evicted, Refused, RemovedElsewhere, Replaced,
-            ReplacedByPerson, ReplacedElsewhere, RestoredOver,
+            ReplacedByPerson, ReplacedElsewhere, RestoredOver, Saved,
         };
         let ranks: [&[KeptWhy]; 4] = [
             &[Replaced, ChangedElsewhere],
             &[Deleted],
             &[Evicted, Refused, ReplacedElsewhere, RemovedElsewhere],
-            &[ReplacedByPerson, RestoredOver, Dismissed],
+            &[ReplacedByPerson, RestoredOver, Dismissed, Saved],
         ];
         let kind = |why, mut state: KeptState| {
             state.why = why;

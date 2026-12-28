@@ -8,8 +8,8 @@
 //!   only a `present` handler reaches the store's crate-private mutators;
 //!   whether a door may call one at all is the dispatcher's rule
 //!   (`wire.surfaces`), never this module's.
-//! - `action_emit`, `state_check`, `surface_restore`, `kept_list` and
-//!   `kept_remove` are `decide`: their facade takes [`Decide`], which only a
+//! - `action_emit`, `state_check`, `surface_restore`, `state_keep`, `kept_list`
+//!   and `kept_remove` are `decide`: their facade takes [`Decide`], which only a
 //!   local caller is ever given.
 //! - `state_get`, `state_snapshot`, `state_export` and `action_poll` are
 //!   reads, and `state_watch` a read stream. A poll changes nothing the store
@@ -38,28 +38,60 @@ use std::task::{Context, Poll};
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
-    StateExportInput, StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput,
-    SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
+    StateExportInput, StateGetInput, StateKeepInput, StatePatchInput, StateWatchInput,
+    SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
 use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind, OwnerProvider};
 use keeper_runtime_api::{
-    stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
-    ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply, StartContext,
+    stream_error, ActionContribution, Bindings, BoxStream, CallContext, Caller as RuntimeCaller,
+    Condition, Contributions, Decide, ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present,
+    Read, Reply, StartContext,
 };
 
 use crate::error::{A2uiError, Code};
 use crate::store::{Caller, Store, Watch};
 
+/// The command that saves the state of the agent's panel the person looks at, in
+/// the palette, the cheat sheet and the menu (D-125): what `Save state` in keeper's
+/// bar at that panel does.
+pub const SAVE_STATE_ACTION: &str = "a2ui-save-state";
+
+/// The command that shows every saved state this device knows of (D-125): the way
+/// back to a panel that is gone, when no bar of it stands anywhere.
+pub const SAVED_STATES_ACTION: &str = "a2ui-saved-states";
+
 /// What the module adds to the interface (A2UI/AD-13, MA/AD-9): one panel
-/// kind, `a2ui`, whose panel shows one surface. The shell binds it to a
-/// keeper-owned frame around the lazy renderer; no capability flag and no
-/// `app`-module kind stand in for it.
+/// kind, `a2ui`, whose panel shows one surface, and two actions. The shell binds
+/// the kind to a keeper-owned frame around the lazy renderer; no capability flag
+/// and no `app`-module kind stand in for it.
 static CONTRIBUTIONS: Contributions = Contributions {
     panel_kinds: &[PanelKindDecl {
         id: A2uiPanelKind::A2ui.id(),
         fallback_name: Some("Agent surface"),
         component: Some(A2uiPanelKind::A2ui.id()),
     }],
+    actions: &[
+        ActionContribution {
+            id: SAVE_STATE_ACTION,
+            title: "Save State of Agent Surface",
+            category: "Agents",
+            keywords: &["agent", "surface", "panel", "state", "save", "keep"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+        ActionContribution {
+            id: SAVED_STATES_ACTION,
+            title: "Show Saved States of Agent Surfaces",
+            category: "Agents",
+            keywords: &["agent", "surface", "panel", "state", "restore", "dismissed"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+    ],
     ..Contributions::NONE
 };
 
@@ -356,6 +388,14 @@ fn surface_restore(
     declared: &[&str],
 ) -> Result<keeper_a2ui_api::op::SurfaceRestoreOutput, A2uiError> {
     store.surface_restore_declared(input, declared)
+}
+
+fn state_keep(
+    store: &Store,
+    _: &Decide,
+    input: &StateKeepInput,
+) -> Result<keeper_a2ui_api::op::StateKeepOutput, A2uiError> {
+    store.state_keep(input)
 }
 
 fn kept_list(
@@ -676,6 +716,18 @@ impl Module for A2uiModule {
                     let store = store?;
                     blocking(move || surface_restore(&store, context.witness(), &input, &declared))
                         .await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let owner = self.owner.clone();
+        bindings.decide(
+            "a2ui.state_keep",
+            move |context: CallContext<Decide>, input: StateKeepInput| {
+                let store = source.get(owner.as_ref());
+                async move {
+                    let store = store?;
+                    blocking(move || state_keep(&store, context.witness(), &input)).await
                 }
             },
         );

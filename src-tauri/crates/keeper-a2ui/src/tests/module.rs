@@ -308,6 +308,7 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
         for operation in [
             "a2ui.state_check",
             "a2ui.surface_restore",
+            "a2ui.state_keep",
             "a2ui.kept_list",
             "a2ui.kept_remove",
             "a2ui.typed_keep",

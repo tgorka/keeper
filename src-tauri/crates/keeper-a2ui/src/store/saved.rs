@@ -435,6 +435,9 @@ pub(super) struct Reading {
     /// Originating `(surface_id, UndoTarget)` when the source is an Undo backup
     /// (`KeptWhy::RestoredOver`) with a recorded post-restore target.
     terminal_undo: Option<(String, UndoTarget)>,
+    /// The person kept it themselves (`KeptWhy::Saved`): it stays in the list when
+    /// it is drawn in the place of its panel, as a file of it stays.
+    by_person: bool,
 }
 
 impl Reading {
@@ -446,6 +449,7 @@ impl Reading {
                     .map(|target| (kept.row.surface_id.clone(), target))
             })
             .flatten();
+        let by_person = kept.row.why == KeptWhy::Saved;
         let (panel, parts) = saved_of(kept);
         Self {
             refused: panel
@@ -455,6 +459,7 @@ impl Reading {
             parts,
             changed: false,
             terminal_undo,
+            by_person,
         }
     }
 
@@ -465,6 +470,7 @@ impl Reading {
             changed: false,
             refused: Some(error),
             terminal_undo: None,
+            by_person: false,
         }
     }
 
@@ -538,6 +544,7 @@ impl Reading {
             changed,
             refused,
             terminal_undo: None,
+            by_person: false,
         }
     }
 }
@@ -1292,8 +1299,9 @@ impl Store {
                 // A kept state that is drawn in the place of its panel is live again
                 // and kept no more for this owner (while preserving the row if
                 // another account holds `kept_typed` on it). A look beside takes
-                // nothing.
-                let taken = input.kept_id.as_ref().map(|kept_id| Change::TakeKept {
+                // nothing, and what the person kept themselves stays.
+                let taken = input.kept_id.as_ref().filter(|_| !reading.by_person);
+                let taken = taken.map(|kept_id| Change::TakeKept {
                     kept_id: kept_id.clone(),
                     owner: initial_owner.owner.clone(),
                 });

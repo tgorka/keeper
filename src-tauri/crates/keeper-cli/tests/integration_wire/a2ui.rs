@@ -160,6 +160,7 @@ async fn the_wire_reaches_the_store_under_its_rule() {
         for operation in [
             "a2ui.state_check",
             "a2ui.surface_restore",
+            "a2ui.state_keep",
             "a2ui.kept_list",
             "a2ui.kept_remove",
             "a2ui.typed_keep",
@@ -340,6 +341,7 @@ async fn the_mcp_door_says_what_present_does() {
         "a2ui.action_emit",
         "a2ui.state_check",
         "a2ui.surface_restore",
+        "a2ui.state_keep",
         "a2ui.kept_list",
         "a2ui.kept_remove",
         "a2ui.typed_keep",

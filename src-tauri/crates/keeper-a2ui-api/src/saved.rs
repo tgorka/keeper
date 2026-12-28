@@ -100,11 +100,14 @@ pub enum KeptWhy {
     Dismissed,
     /// Its agent deleted it.
     Deleted,
+    /// The person saved it, on this device alone (`a2ui.state_keep`): the panel
+    /// stays as it is.
+    Saved,
 }
 
 impl KeptWhy {
     /// Every one.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Evicted,
         Self::Refused,
         Self::RemovedElsewhere,
@@ -115,6 +118,7 @@ impl KeptWhy {
         Self::RestoredOver,
         Self::Dismissed,
         Self::Deleted,
+        Self::Saved,
     ];
 
     /// Its word, as JSON and a store have it.
@@ -131,6 +135,7 @@ impl KeptWhy {
             Self::RestoredOver => "restored_over",
             Self::Dismissed => "dismissed",
             Self::Deleted => "deleted",
+            Self::Saved => "saved",
         }
     }
 
@@ -145,7 +150,7 @@ impl KeptWhy {
             Self::Replaced | Self::ChangedElsewhere => 0,
             Self::Deleted => 1,
             Self::Evicted | Self::Refused | Self::RemovedElsewhere | Self::ReplacedElsewhere => 2,
-            Self::ReplacedByPerson | Self::RestoredOver | Self::Dismissed => 3,
+            Self::ReplacedByPerson | Self::RestoredOver | Self::Dismissed | Self::Saved => 3,
         }
     }
 

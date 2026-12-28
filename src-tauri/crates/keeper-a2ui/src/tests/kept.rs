@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptPanel, KeptRemoveInput, SavedPart,
-    StateCheckInput, StateCheckOutput, StateGetInput, StatePatch, StatePatchInput, StateWatchInput,
-    SurfaceInput, SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput,
+    StateCheckInput, StateCheckOutput, StateGetInput, StateKeepInput, StateKeepOutput, StatePatch,
+    StatePatchInput, StateWatchInput, SurfaceInput, SurfaceRestoreInput, SurfaceRestoreOutput,
+    SurfaceUpsertInput,
 };
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
@@ -75,6 +76,24 @@ fn kept(store: &Store) -> Vec<KeptPanel> {
         .kept_list(&KeptListInput::default())
         .expect("a list")
         .kept
+}
+
+/// What is kept of the panel `id` shows or showed, and which panel that is.
+fn kept_of(store: &Store, id: &str) -> (Option<String>, Vec<KeptWhy>) {
+    let input = KeptListInput {
+        panel_id: None,
+        surface_id: Some(id.to_owned()),
+    };
+    let list = store.kept_list(&input).expect("a list");
+    let whys = list.kept.iter().map(|kept| kept.why).collect();
+    (list.panel_id, whys)
+}
+
+/// The person keeps the present state of `id`.
+fn keep(store: &Store, id: &str) -> Result<StateKeepOutput, A2uiError> {
+    store.state_keep(&StateKeepInput {
+        surface_id: id.to_owned(),
+    })
 }
 
 /// Why each state was kept, newest first.
@@ -990,6 +1009,128 @@ fn here_is_refused_where_there_would_be_no_undo() {
     );
     assert!(kept(&store).is_empty());
     restore_text(&store, &text, None).expect("beside takes nobody's place");
+}
+
+/// The person keeps a state of a panel that stays: the panel, its revision, its
+/// watchers and its agent know nothing of it. It is there after a restart, is
+/// drawn beside and here, and stays in the list either way, for the person put it
+/// there; only what keeper kept for the way back goes with the undo.
+#[test]
+fn what_the_person_keeps_stays_in_the_list() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let mut store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", json!({"n": 1}));
+    let before = held(dir.path(), "orders");
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    rx.try_recv().expect("the opening");
+    let saved = keep(&store, "orders").expect("kept");
+    assert_eq!(
+        (saved.surface_id.as_str(), saved.kept_at_ms),
+        ("orders", T0)
+    );
+    assert!(rx.try_recv().is_err(), "nothing is drawn anew");
+    assert_eq!(held(dir.path(), "orders"), before);
+    let polled = store.action_poll(
+        Caller::Agent,
+        ActionPollInput {
+            surface_id: "orders".to_owned(),
+            owner_token: Some(token.clone()),
+            cursor: None,
+            limit: None,
+        },
+    );
+    assert!(polled.expect("a page").actions.is_empty());
+
+    let patch = set("orders", Some(&token), "/state/n", json!(2));
+    store.state_patch(Caller::Agent, patch).expect("patched");
+    drop(rx);
+    drop(store);
+    store = open(dir.path(), &clock);
+    let of_it = (Some(saved.panel_id.clone()), vec![KeptWhy::Saved]);
+    assert_eq!(kept_of(&store, "orders"), of_it);
+    assert_eq!(kept(&store)[0].kept_id, saved.kept_id);
+    assert_eq!(kept(&store)[0].here, ["orders"]);
+    assert_eq!(kept_state(&store, &saved.kept_id), json!({"n": 1}));
+
+    let beside = restore(&store, &saved.kept_id, None).expect("beside");
+    assert_eq!(state(&store, &beside.surface_id), json!({"n": 1}));
+    assert_eq!(kept_of(&store, &beside.surface_id), of_it, "of one panel");
+    let here = restore(&store, &saved.kept_id, Some("orders")).expect("here");
+    assert_eq!(state(&store, "orders"), json!({"n": 1}));
+    assert_eq!(whys(&store), [KeptWhy::RestoredOver, KeptWhy::Saved]);
+    let undo = here.undo.expect("the way back");
+    restore(&store, &undo, Some("orders")).expect("undone");
+    assert_eq!(state(&store, "orders"), json!({"n": 2}));
+    assert_eq!(whys(&store), [KeptWhy::RestoredOver, KeptWhy::Saved]);
+    assert_eq!(kept_state(&store, &saved.kept_id), json!({"n": 1}));
+}
+
+/// What cannot be kept is refused and not said to be there: a panel that is
+/// unknown or dismissed, one too large, and one whose place among the kept states
+/// goes to others at once.
+#[test]
+fn a_state_that_is_not_kept_is_not_said_to_be() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let unknown = keep(&store, "orders").expect_err("nobody drew it");
+    assert_eq!(unknown.reason(), Some(reason::UNKNOWN_SURFACE));
+    draw(&store, "orders", json!({"n": 1}));
+    store.keep_at_most(10);
+    let large = keep(&store, "orders").expect_err("too large");
+    assert_eq!(large.reason(), Some(reason::KEPT_BYTES));
+    store.keep_at_most(LIMITS.kept_max_bytes);
+    Connection::open(dir.path().join("a2ui/a2ui.db"))
+        .expect("db")
+        .execute_batch(
+            "CREATE TRIGGER gone AFTER INSERT ON kept_content \
+             BEGIN DELETE FROM kept WHERE seq = NEW.seq; END;",
+        )
+        .expect("a trigger");
+    keep(&store, "orders").expect_err("it did not stay");
+    assert!(kept(&store).is_empty());
+    assert_eq!(state(&store, "orders"), json!({"n": 1}));
+}
+
+/// The list of one surface is that of its panel, whichever surface the state was
+/// of: one drawn anew under an id that was used before has nothing of the first,
+/// one that went answers by what was last kept of it, and one nobody knows has
+/// none. A panel and a surface at once are refused.
+#[test]
+fn the_list_of_a_surface_is_its_panels() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", json!({"n": 1}));
+    draw(&store, "other", json!({}));
+    keep(&store, "other").expect("kept");
+    let first = keep(&store, "orders").expect("kept").panel_id;
+    let copy = restore(&store, &kept(&store)[0].kept_id, None).expect("beside");
+    store
+        .surface_delete(Caller::Agent, surface("orders", Some(&token)))
+        .expect("deleted");
+    let both = vec![KeptWhy::Deleted, KeptWhy::Saved];
+    assert_eq!(
+        kept_of(&store, "orders"),
+        (Some(first.clone()), both.clone())
+    );
+    assert_eq!(
+        kept_of(&store, &copy.surface_id),
+        (Some(first.clone()), both)
+    );
+
+    draw(&store, "orders", json!({"n": 9}));
+    let (second, none) = kept_of(&store, "orders");
+    assert!(second.is_some_and(|id| id != first) && none.is_empty());
+    assert_eq!(kept_of(&store, "nobody"), (None, Vec::new()));
+    let asked = KeptListInput {
+        panel_id: Some(first),
+        surface_id: Some("orders".to_owned()),
+    };
+    let refused = store.kept_list(&asked).expect_err("which of the two");
+    assert_eq!(refused.reason(), Some(reason::SAVED_SOURCE));
 }
 
 /// Undo pressed to and fro keeps two states and pushes out no older one, for a

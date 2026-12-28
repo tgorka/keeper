@@ -1,4 +1,4 @@
-//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): fifteen
+//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): sixteen
 //! device-scoped operations, none with a proposal form, and one wire rule: a door
 //! may not name the tags or unsent typed text of a saved state's file.
 //!
@@ -11,8 +11,8 @@
 //!   exposes no stream).
 //! - `action_emit` is `decide`: a person's click, never on the wire. So are
 //!   `state_check` and `surface_restore`: only the person looks into a saved
-//!   state and draws it again; `kept_list` and `kept_remove`: what keeper
-//!   kept by itself is theirs alone; and `typed_keep` and `typed_get`: what
+//!   state and draws it again; `state_keep`, `kept_list` and `kept_remove`: what
+//!   is kept on this device is theirs alone; and `typed_keep` and `typed_get`: what
 //!   the person typed and has not sent stays on this device and under their
 //!   account alone (D-125).
 //!
@@ -28,10 +28,11 @@ use keeper_runtime_api::{
 use crate::op::{
     ActionEmitInput, ActionEmitOutput, ActionPollInput, ActionPollOutput, KeptListInput,
     KeptListOutput, KeptRemoveInput, KeptRemoveOutput, StateCheckInput, StateCheckOutput,
-    StateExportInput, StateExportOutput, StateGetInput, StateGetOutput, StatePatchInput,
-    StatePatchOutput, StateSnapshotOutput, StateWatchInput, SurfaceDeleteOutput, SurfaceInput,
-    SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput, SurfaceUpsertOutput,
-    TypedGetInput, TypedGetOutput, TypedKeepInput, TypedKeepOutput,
+    StateExportInput, StateExportOutput, StateGetInput, StateGetOutput, StateKeepInput,
+    StateKeepOutput, StatePatchInput, StatePatchOutput, StateSnapshotOutput, StateWatchInput,
+    SurfaceDeleteOutput, SurfaceInput, SurfaceRestoreInput, SurfaceRestoreOutput,
+    SurfaceUpsertInput, SurfaceUpsertOutput, TypedGetInput, TypedGetOutput, TypedKeepInput,
+    TypedKeepOutput,
 };
 use crate::A2uiBatchVm;
 
@@ -210,11 +211,21 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &[],
     ),
     op(
+        "a2ui.state_keep",
+        (Kind::Command, Effect::Decide),
+        "for the person alone: keep a panel's present state on this device, with what they typed on \
+         it and have not sent, among the states keeper keeps by itself; the panel stays as it is",
+        (schema::<StateKeepInput>, schema::<StateKeepOutput>),
+        None,
+        &["a2ui", "keep"],
+        SURFACE,
+    ),
+    op(
         "a2ui.kept_list",
         (Kind::Query, Effect::Decide),
-        "for the person alone: the last states of panels that went or were replaced, which keeper \
-         keeps on this device for a while, without what is in them; and the panels it can neither \
-         draw nor keep",
+        "for the person alone: the states of panels kept on this device for a while, those the \
+         person kept and the last ones of panels that went or were replaced, without what is in \
+         them; and the panels keeper can neither draw nor keep",
         (schema::<KeptListInput>, schema::<KeptListOutput>),
         None,
         &["a2ui", "kept"],
@@ -280,6 +291,7 @@ mod tests {
                 ("a2ui.state_export", Kind::Query, Effect::Read),
                 ("a2ui.state_check", Kind::Query, Effect::Decide),
                 ("a2ui.surface_restore", Kind::Command, Effect::Decide),
+                ("a2ui.state_keep", Kind::Command, Effect::Decide),
                 ("a2ui.kept_list", Kind::Query, Effect::Decide),
                 ("a2ui.kept_remove", Kind::Command, Effect::Decide),
                 ("a2ui.typed_keep", Kind::Command, Effect::Decide),

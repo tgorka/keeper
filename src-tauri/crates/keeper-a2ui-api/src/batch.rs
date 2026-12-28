@@ -65,6 +65,15 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional)]
     pub restored: Option<bool>,
+    /// `true` on a batch that carries the definition of a surface no agent can hear
+    /// of here: a restored one, or one that came from another device, whose row
+    /// has no owner token. `a2ui.action_emit` refuses both, so its buttons rest
+    /// (D-125). Omitted otherwise; on a `/state`-only batch a renderer keeps what
+    /// it last saw. Left out of the operation's schema, as `newer_catalog` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub unheard: Option<bool>,
     // The active signed-in account and panel document turn token for this
     // live surface, delivered to the person's local watch stream only so the
     // renderer can invalidate stale drafts immediately on account or document
@@ -247,6 +256,7 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
@@ -290,6 +300,7 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
@@ -320,6 +331,7 @@ mod tests {
             newer_catalog: Some(true),
             slot: None,
             restored: None,
+            unheard: None,
             turn: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
@@ -372,6 +384,7 @@ mod tests {
             newer_catalog: None,
             slot: Some("graph/journey-finder-agent/v1".to_owned()),
             restored: None,
+            unheard: None,
             turn: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
@@ -403,23 +416,25 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: Some(true),
+            unheard: Some(true),
             turn: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["restored"], json!(true));
-        assert!(!wire["messages"].to_string().contains("restored"));
+        assert_eq!(wire["unheard"], json!(true));
+        let messages = wire["messages"].to_string();
+        assert!(!messages.contains("restored") && !messages.contains("unheard"));
         assert_eq!(
             serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
             batch
         );
         let drawn = A2uiBatchVm {
             restored: None,
+            unheard: None,
             ..batch
         };
-        assert!(serde_json::to_value(&drawn)
-            .expect("json")
-            .get("restored")
-            .is_none());
+        let wire = serde_json::to_value(&drawn).expect("json");
+        assert!(wire.get("restored").is_none() && wire.get("unheard").is_none());
     }
 
     /// Story 1.4: the local account/document turn token rides on the batch
@@ -438,6 +453,7 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: Some(42),
         };
         let wire = serde_json::to_value(&batch).expect("json");

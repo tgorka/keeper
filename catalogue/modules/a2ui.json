@@ -249,6 +249,13 @@
               "string",
               "null"
             ]
+          },
+          "surface_id": {
+            "description": "The panel's alone that this surface shows, or showed until it went. Not\ntogether with `panel_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "title": "KeptListInput",
@@ -373,6 +380,11 @@
                 "const": "deleted",
                 "description": "Its agent deleted it.",
                 "type": "string"
+              },
+              {
+                "const": "saved",
+                "description": "The person saved it, on this device alone (`a2ui.state_keep`): the panel\nstays as it is.",
+                "type": "string"
               }
             ]
           },
@@ -440,6 +452,13 @@
             },
             "type": "array"
           },
+          "panel_id": {
+            "description": "The panel `surface_id` of the input is: the id its saved files hold.\nAbsent where none was asked for, or nothing is known of that surface.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "typed_dropped": {
             "description": "How many kept states holding unsent typed text for the signed-in\naccount were dropped under a storage bound, so nothing typed vanishes\nwithout notice.",
             "format": "uint64",
@@ -458,7 +477,7 @@
       "private": "not_reached",
       "proposal": "none",
       "scope": "app",
-      "summary": "for the person alone: the last states of panels that went or were replaced, which keeper keeps on this device for a while, without what is in them; and the panels it can neither draw nor keep",
+      "summary": "for the person alone: the states of panels kept on this device for a while, those the person kept and the last ones of panels that went or were replaced, without what is in them; and the panels keeper can neither draw nor keep",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -1084,6 +1103,78 @@
       "proposal": "none",
       "scope": "app",
       "summary": "a surface's /state, or the value at one path under it, with its revision",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/surface_id"
+        ],
+        "words": [
+          "a2ui",
+          "keep"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.state_keep",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_keep`'s input.",
+        "properties": {
+          "surface_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id"
+        ],
+        "title": "StateKeepInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_keep`'s answer: the state is among the kept ones, with what the\nperson typed on the panel and has not sent. The panel is as it was.",
+        "properties": {
+          "kept_at_ms": {
+            "description": "When it was kept, in ms since the epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kept_id": {
+            "type": "string"
+          },
+          "panel_id": {
+            "type": "string"
+          },
+          "surface_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id",
+          "kept_id",
+          "panel_id",
+          "kept_at_ms"
+        ],
+        "title": "StateKeepOutput",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: keep a panel's present state on this device, with what they typed on it and have not sent, among the states keeper keeps by itself; the panel stays as it is",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
