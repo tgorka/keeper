@@ -63,24 +63,25 @@ pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::C
 
 fn counts(domain: DomainQueues, window: &Window) -> WaitingChanges {
     let layout = keeper_files::Layout::under(&domain.files);
-    // The saves whose bytes the server has not, by their requests. The folders are asked after
+    // The saves whose bytes the server has not, each by its request. The folders are asked after
     // the queue: a save on its way from one to the other is counted twice, and never in neither.
-    let queued: Option<BTreeSet<String>> =
-        keeper_files::queue::Queue::new(layout.queue_file.clone())
-            .load()
-            .ok()
-            .map(|puts| {
-                let waiting = puts.into_iter().filter(|put| !put.landed);
-                waiting.map(|put| put.request_id).collect()
-            });
-    let none = BTreeSet::new();
-    // What was written here for no server is in no drive.
-    let folders = domain.name.as_deref().map_or(Some(0), |name| {
-        window.folder_changes(name, queued.as_ref().unwrap_or(&none))
+    let puts = keeper_files::queue::Queue::new(layout.queue_file.clone()).load();
+    let queued: Option<Vec<String>> = puts.ok().map(|puts| {
+        let waiting = puts.into_iter().filter(|put| !put.landed);
+        waiting.map(|put| put.request_id).collect()
     });
+    let files = queued
+        .as_ref()
+        .and_then(|queued| u32::try_from(queued.len()).ok());
+    let requests: BTreeSet<String> = queued.into_iter().flatten().collect();
+    // What was written here for no server is in no drive.
+    let folders = domain
+        .name
+        .as_deref()
+        .map_or(Some(0), |name| window.folder_changes(name, &requests));
     let jobs = keeper_jobs::queue::Queue::new(domain.jobs.join(keeper_jobs::QUEUE_FILE));
     WaitingChanges {
-        files: queued.and_then(|queued| u32::try_from(queued.len()).ok()),
+        files,
         folders,
         graph: domain.graph.map_or(Some(0), |queue| {
             databases::unresolved_graph_intents_untouched(&queue).ok()
