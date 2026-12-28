@@ -19,8 +19,11 @@ use keeper_settings::transcriber::{self, Word};
 use keeper_settings::{device, Settings};
 use serde::{Deserialize, Serialize};
 
+use crate::arrivals_here::{ArrivalsHere, Place};
+
 /// The person's records have not reached this device, or it has none among them.
-const NOT_KNOWN: &str = "keeper does not know yet which of your devices transcribes here. \
+pub(crate) const NOT_KNOWN: &str =
+    "keeper does not know yet which of your devices transcribes here. \
      It will once this device has synced with your account.";
 
 const NO_SUCH_DRIVE: &str = "This drive is not one of your own on this device.";
@@ -50,6 +53,9 @@ pub struct ArrivalsDrive {
     pub words: Vec<Word>,
     /// The name of the device that transcribes for it, where one does.
     pub named: Option<String>,
+    /// This device transcribes what arrives there: the records name it, and the drive is
+    /// on its own list ([`crate::arrivals_here`]).
+    pub here: bool,
     /// `None` where they were not asked for, or are not all known yet.
     pub arrivals: Option<Vec<Arrival>>,
     /// The holdings of each folder asked for; one that could not be read is left out.
@@ -57,21 +63,19 @@ pub struct ArrivalsDrive {
 }
 
 /// The person's personal domain and their records in it, as `device` reads them.
-fn records(hq: &Hq, device: &str) -> Result<(String, Settings), String> {
-    let domain = hq
-        .domains()
-        .borrow()
-        .domains
-        .iter()
-        .find(|entry| entry.kind == DomainKind::Personal && entry.files_writes.is_some())
-        .map(|entry| entry.name.clone())
-        .ok_or(NOT_KNOWN)?;
+///
+/// Only subscribes `settings_owner` when `allow_subscribe` is `true` so
+/// unopted devices never pull `settings_owner` opportunistically.
+fn records(hq: &Hq, device: &str, allow_subscribe: bool) -> Result<(String, Settings), String> {
+    let domain = own_domain(hq)?;
     let source: Source = hq.domain_link(&domain).ok_or(NOT_KNOWN)?.source;
-    // The replica keeps the unit; asking again changes nothing.
-    source
-        .replica
-        .subscribe(Unit::of("settings_owner", &source.actor))
-        .map_err(|error| error.to_string())?;
+    if allow_subscribe {
+        // The replica keeps the unit; asking again changes nothing.
+        source
+            .replica
+            .subscribe(Unit::of("settings_owner", &source.actor))
+            .map_err(|error| error.to_string())?;
+    }
     let settings = Settings::linked(source, device.to_owned());
     if !transcriber::known(&settings).map_err(|error| error.to_string())? {
         return Err(NOT_KNOWN.to_owned());
@@ -107,9 +111,26 @@ pub fn read(
     hq: &Hq,
     open: impl Fn(&str) -> Result<Files, String>,
     ask: &ArrivalsAsk,
+    list: &ArrivalsHere,
 ) -> Result<Vec<ArrivalsDrive>, String> {
-    let (domain, settings) = records(hq, &ask.device)?;
-    read_in(&open(&domain)?, &settings, ask)
+    read_with_subscribe(hq, open, ask, list, true)
+}
+
+/// [`read`] with explicit control over whether `settings_owner` may be
+/// subscribed (`false` on unopted daemon/preview-gated devices).
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_with_subscribe(
+    hq: &Hq,
+    open: impl Fn(&str) -> Result<Files, String>,
+    ask: &ArrivalsAsk,
+    list: &ArrivalsHere,
+    allow_subscribe: bool,
+) -> Result<Vec<ArrivalsDrive>, String> {
+    let (domain, settings) = records(hq, &ask.device, allow_subscribe)?;
+    read_in(&open(&domain)?, &settings, ask, list)
 }
 
 /// [`read`] of one domain, whose files and records are at hand.
@@ -117,6 +138,7 @@ fn read_in(
     files: &Files,
     settings: &Settings,
     ask: &ArrivalsAsk,
+    list: &ArrivalsHere,
 ) -> Result<Vec<ArrivalsDrive>, String> {
     let names = names(settings, &ask.device)?;
     let mut words = transcriber::words(settings).map_err(|error| error.to_string())?;
@@ -127,8 +149,8 @@ fn read_in(
         let words = words.remove(&row.reference.to_string()).unwrap_or_default();
         let named = transcriber::named(&words);
         let wrote_there = ask.folders.iter().any(|(drive, _)| *drive == id);
-        let named_here = named == Some(ask.device.as_str());
-        let arrivals = if ask.recordings && (named_here || wrote_there) {
+        let here = named == Some(ask.device.as_str()) && list.has(&id);
+        let arrivals = if ask.recordings && (here || wrote_there) {
             files.arrivals(&row.drive).unwrap_or_else(|error| {
                 tracing::info!(target: "keeper::daemon", drive = %row.drive, %error, "files: what arrived in a drive is not read");
                 None
@@ -152,6 +174,7 @@ fn read_in(
                 let name = names.get(device).filter(|name| !name.is_empty());
                 name.cloned().unwrap_or_else(|| "another device".to_owned())
             }),
+            here,
             id,
             name: row.drive,
             folder: row.folder,
@@ -161,6 +184,95 @@ fn read_in(
         });
     }
     Ok(drives)
+}
+
+/// One of the person's own drives on a device that has no record among theirs, for the
+/// switch in Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnboundDrive {
+    pub id: String,
+    pub name: String,
+    pub folder: PathBuf,
+    /// How it stands on this device's list.
+    pub place: Option<Place>,
+    /// While the drives wait: what arrived there; `None` where that is not known.
+    pub arrivals: Option<Vec<Arrival>>,
+}
+
+/// The domain the person's own drives are in, with a folder here for some.
+fn own_domain(hq: &Hq) -> Result<String, String> {
+    hq.domains()
+        .borrow()
+        .domains
+        .iter()
+        .find(|entry| entry.kind == DomainKind::Personal && entry.files_writes.is_some())
+        .map(|entry| entry.name.clone())
+        .ok_or_else(|| NOT_KNOWN.to_owned())
+}
+
+/// The person's own drives with a folder here, read without their records: those turned
+/// on in `list` alone where they `wait`, with what waits in each.
+///
+/// # Errors
+///
+/// A sentence: the person's domain is not known here, or does not open.
+pub fn unbound(
+    hq: &Hq,
+    open: impl Fn(&str) -> Result<Files, String>,
+    list: &ArrivalsHere,
+    wait: bool,
+) -> Result<Vec<UnboundDrive>, String> {
+    unbound_in(&open(&own_domain(hq)?)?, list, wait)
+}
+
+fn unbound_in(files: &Files, list: &ArrivalsHere, wait: bool) -> Result<Vec<UnboundDrive>, String> {
+    let held = files.held_drives().map_err(|error| error.to_string())?;
+    let mut drives = Vec::with_capacity(held.len());
+    for row in held {
+        let place = list.drives.get(&row.reference.to_string()).cloned();
+        let turned_on = matches!(place, Some(Place::On | Place::Asked { .. }));
+        if wait && !turned_on {
+            continue;
+        }
+        let arrivals = wait
+            .then(|| files.arrivals(&row.drive))
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::info!(target: "keeper::daemon", drive = %row.drive, %error, "files: what arrived in a drive is not read");
+                None
+            })
+            .flatten();
+        drives.push(UnboundDrive {
+            id: row.reference.drive_id(),
+            name: row.drive,
+            folder: row.folder,
+            place,
+            arrivals,
+        });
+    }
+    Ok(drives)
+}
+
+/// The `files:` reference of the drive whose id is `drive` among the person's own.
+///
+/// # Errors
+///
+/// A sentence: as [`unbound`], or the drive is not one of theirs.
+pub fn reference_of(
+    hq: &Hq,
+    open: impl Fn(&str) -> Result<Files, String>,
+    drive: &str,
+) -> Result<String, String> {
+    reference_in(&open(&own_domain(hq)?)?, drive)
+}
+
+fn reference_in(files: &Files, drive: &str) -> Result<String, String> {
+    let held = files.held_drives().map_err(|error| error.to_string())?;
+    held.into_iter()
+        .map(|row| row.reference)
+        .find(|reference| reference.drive_id() == drive)
+        .map(|reference| reference.to_string())
+        .ok_or_else(|| NO_SUCH_DRIVE.to_owned())
 }
 
 /// `device` transcribes what arrives in the drive whose id is `drive`, or no longer
@@ -177,8 +289,26 @@ pub fn say(
     drive: &str,
     transcribes: bool,
     now_ms: i64,
-) -> Result<(), String> {
-    let (domain, settings) = records(hq, device)?;
+) -> Result<String, String> {
+    say_with_subscribe(hq, open, device, drive, transcribes, now_ms, true)
+}
+
+/// [`say`] with explicit control over whether `settings_owner` may be
+/// subscribed (`false` on unopted daemon/preview-gated devices).
+///
+/// # Errors
+///
+/// As [`say`].
+pub fn say_with_subscribe(
+    hq: &Hq,
+    open: impl Fn(&str) -> Result<Files, String>,
+    device: &str,
+    drive: &str,
+    transcribes: bool,
+    now_ms: i64,
+    allow_subscribe: bool,
+) -> Result<String, String> {
+    let (domain, settings) = records(hq, device, allow_subscribe)?;
     say_in(
         &open(&domain)?,
         &settings,
@@ -196,17 +326,12 @@ fn say_in(
     drive: &str,
     transcribes: bool,
     now_ms: i64,
-) -> Result<(), String> {
+) -> Result<String, String> {
     names(settings, device)?;
-    let held = files.held_drives().map_err(|error| error.to_string())?;
-    let reference = held
-        .into_iter()
-        .map(|row| row.reference)
-        .find(|reference| reference.drive_id() == drive)
-        .ok_or(NO_SUCH_DRIVE)?;
-    transcriber::say(settings, &reference.to_string(), transcribes, now_ms)
-        .map(drop)
-        .map_err(|error| error.to_string())
+    let reference = reference_in(files, drive)?;
+    transcriber::say(settings, &reference, transcribes, now_ms)
+        .map_err(|error| error.to_string())?;
+    Ok(reference)
 }
 
 #[cfg(test)]
@@ -232,6 +357,7 @@ mod tests {
         device: String,
         settings: Settings,
         files: Files,
+        list: std::cell::RefCell<ArrivalsHere>,
         _dirs: [tempfile::TempDir; 2],
     }
 
@@ -275,6 +401,7 @@ mod tests {
             device: bound.device_id,
             settings,
             files,
+            list: std::cell::RefCell::default(),
             _dirs: dirs,
         }
     }
@@ -290,13 +417,18 @@ mod tests {
                     .map(|(drive, folder)| ((*drive).to_owned(), (*folder).to_owned()))
                     .collect(),
             };
-            let mut drives = read_in(&self.files, &self.settings, &ask).expect("read");
+            let mut drives =
+                read_in(&self.files, &self.settings, &ask, &self.list.borrow()).expect("read");
             assert_eq!(drives.len(), 1);
             drives.remove(0)
         }
 
         fn says(&self, drive: &str, on: bool, now_ms: i64) -> Result<(), String> {
-            say_in(&self.files, &self.settings, &self.device, drive, on, now_ms)
+            let reference = say_in(&self.files, &self.settings, &self.device, drive, on, now_ms)?;
+            self.list.replace_with(|list| {
+                std::mem::take(list).after("ana", "ana", &reference, on.then_some(Place::On))
+            });
+            Ok(())
         }
     }
 
@@ -341,6 +473,28 @@ mod tests {
             lap.says("files-of-somebody-else", true, 300),
             Err(NO_SUCH_DRIVE.to_owned())
         );
+    }
+
+    /// A record that names this Mac starts nothing here by itself: a Mac set up anew
+    /// takes over its old one. The person's own word on this Mac does.
+    #[test]
+    fn a_record_taken_over_starts_nothing_until_the_person_says_so_here() {
+        let (hub, server) = (Hub::checking_settings(), domain());
+        let desk = mac(&hub, &server, "desk", DESK);
+        let id = desk.read(true, &[]).id;
+        desk.says(&id, true, 100).expect("said");
+        assert!(desk.read(true, &[]).here);
+
+        desk.list.take();
+        let anew = desk.read(true, &[]);
+        assert_eq!(anew.named.as_deref(), Some("desk"), "the record stands");
+        assert_eq!((anew.here, anew.arrivals), (false, None));
+
+        desk.says(&id, true, 200).expect("said");
+        let on = desk.read(true, &[]);
+        assert_eq!((on.here, on.arrivals), (true, Some(Vec::new())));
+        desk.says(&id, false, 300).expect("said");
+        assert!(!desk.read(true, &[]).here);
     }
 
     /// A folder is asked for in its own drive alone, and one that is gone holds nothing.
@@ -389,7 +543,7 @@ mod tests {
             ..ArrivalsAsk::default()
         };
         assert_eq!(
-            read_in(&desk.files, &desk.settings, &ask),
+            read_in(&desk.files, &desk.settings, &ask, &ArrivalsHere::default()),
             Err(NOT_KNOWN.to_owned())
         );
         assert_eq!(desk.says("files-x", true, 1), Err(NOT_KNOWN.to_owned()));

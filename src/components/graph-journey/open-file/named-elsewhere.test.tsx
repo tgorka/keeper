@@ -7,7 +7,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
-import { mountedRiver } from "@/lib/links/agent-show-river";
+import { agentShown, mountedRiver } from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
 import {
   landOnRiverNodeNow,
@@ -16,7 +16,7 @@ import {
 } from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { back, gate, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
-import { RIVER_IDS } from "../../../../dev/river-fixture";
+import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { LeafViewerProps } from "../leaf-viewer";
 import { FEATURE_STONE, OPEN_FILE } from "../pressed";
@@ -130,6 +130,28 @@ it("stays over the stone they stand on, though they were on the way to another",
   expect(leaf()).toHaveTextContent("f-readme");
   expect(screen.queryByRole("list", { name: "Notes entries", hidden: true })).toBeNull();
   expect(first).not.toHaveBeenCalled();
+});
+
+it("opens after a step back that an agent's search stopped on its way", async () => {
+  const slow = gate((op, { focus }) => op === "graph.river" && focus !== RIVER_IDS.notes);
+  const transport = slow.rig();
+  await atRoot();
+  ask(RIVER_IDS.notes);
+  await screen.findByRole("list", { name: "Notes entries" });
+  // The drive changed: the stone behind is read anew.
+  act(() => transport.emit([], true));
+  await settle();
+  slow.shut();
+  fireEvent.click(back());
+  await waitFor(() => expect(slow.held()).toBeGreaterThan(0));
+  const { server, domain } = RIVER_DRIVES[0];
+  const from = { server, domain, by: "mcp", bringForward: true } as const;
+  act(() => agentShown.setState({ active: { ...from, seq: 1, kind: "search", query: "plan" } }));
+  await settle();
+  await slow.open();
+  ask("f-notes-0");
+  await shown("f-notes-0");
+  act(() => agentShown.setState({ active: null }));
 });
 
 it("says nothing of a file that is gone to whoever may not be moved", async () => {

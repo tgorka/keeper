@@ -94,7 +94,7 @@ risk sections.
 Reviewed **2026-10-25**. The ends were set **2026-12-23**: 2027-01-31 for the updater's
 `zip`, the sign-in's `rsa`, `crypto-bigint` and `curve25519-dalek`, so that somebody looks at them
 again soon, and 2027-03-31 for what is only unmaintained; confirmed by the coordinating agent of the
-companion initiative, the owner told. `src-tauri/deny.toml` lists individual, dated waivers;
+companion initiative, the owner told. `zbus` was added on **2026-12-27**, also until 2027-03-31. `src-tauri/deny.toml` lists individual, dated waivers;
 these are accepted limitations, not patched vulnerabilities. Run `bun run check:advisories`
 after changing the dependency graph. New advisory IDs still fail.
 
@@ -163,6 +163,11 @@ after changing the dependency graph. New advisory IDs still fail.
 - **curve25519-dalek / RUSTSEC-2026-0620** (waived 2026-12-23): 4.1.3 through
   `openidconnect -> ed25519-dalek 2`. The fault is in the AVX-512 backend, which 4.x builds on nightly Rust alone.
   Matrix's own is on the mended 5.1. Follow-up: an openidconnect on 5.1.
+
+- **zbus / RUSTSEC-2026-0724** (waived 2026-12-27): zbus 5 on Linux alone, in keeper's own crates and under
+  `tauri-plugin-opener`, `tauri-plugin-single-instance` and `notify-rust`. A local program can cut keeper off
+  from D-Bus until it connects again or is restarted; nothing leaks. Mended in 6.9, while both Tauri plugins
+  require zbus 5. Follow-up: zbus 6.9 throughout, once both are on zbus 6.
 
 `bun run check:advisories` holds the lock file against the advisories of the day
 (`.github/workflows/advisories.yml`: every day, and when `src-tauri/Cargo.lock` or the

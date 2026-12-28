@@ -141,6 +141,7 @@ const deeds = () => ({
   ask: vi.fn(() => null),
   change: vi.fn(),
   cancel: vi.fn(),
+  close: vi.fn(),
   start: vi.fn(async () => null),
   pause: vi.fn(async () => null),
   resume: vi.fn(async () => null),
@@ -1064,6 +1065,53 @@ describe("the Recordings feed", () => {
     expect(place()?.face.choices).toHaveLength(3);
     await act(async () => place()?.face.cancel?.());
     expect(place()?.face.choices).toBeUndefined();
+  });
+
+  it("says nothing of a Cancel when the running recording closed the question itself", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    let go: (started: unknown) => void = () => {};
+    device.recordingAudioStart.mockImplementation(
+      () =>
+        new Promise((done) => {
+          go = done;
+        }),
+    );
+    const start = place()?.face.acts.find(({ id }) => id === "start");
+    const said = vi.fn();
+    await act(async () => void Promise.resolve(start?.run()).then(said));
+    // Seen running by the status before the start itself is answered.
+    session = status({ ...LIVE, startedAtEpochMs: NOW });
+    await pass(6_000);
+    expect(place()?.reading.tone).toBe("live");
+    expect(place()?.face.choices).toBeUndefined();
+    await act(async () => go(session));
+    expect(said).toHaveBeenCalledWith(null);
+  });
+
+  it("says that a recording runs which had started when it was cancelled", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    let go: (started: unknown) => void = () => {};
+    device.recordingAudioStart.mockImplementation(
+      () =>
+        new Promise((done) => {
+          go = done;
+        }),
+    );
+    const start = place()?.face.acts.find(({ id }) => id === "start");
+    let said: unknown;
+    await act(async () => {
+      const starting = Promise.resolve(start?.run());
+      place()?.face.cancel?.();
+      session = status({ ...LIVE, startedAtEpochMs: NOW });
+      go(session);
+      said = await starting;
+    });
+    expect(said).toMatch(/had already started when you cancelled/);
+    expect(place()?.reading.tone).toBe("live");
   });
 
   it("asks only while a person can see it: once for whether it is there, at once when they look", async () => {

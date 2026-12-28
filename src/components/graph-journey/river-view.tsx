@@ -79,6 +79,7 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { openSetting } from "@/lib/open-setting";
 import { giveFocusBack } from "@/lib/places/question-focus";
 import {
+  askedOfRiver,
   type LocatedRiverNode,
   type RequestRiverNodeOptions,
   useRequestedNode,
@@ -2347,6 +2348,7 @@ export default function RiverView({
       drives: atlas?.drives.map(driveKey).join() ?? "",
       room: room === null ? null : { view: room.view, title: room.title },
       leavingRoomForMap,
+      requested: askedOfRiver,
       isRoomHere: (view) => rooms?.isHere(view) ?? room?.door.open !== undefined,
       leaveRoom: (commit, stays) => {
         if (rooms !== null) rooms.mayLeave(commit, stays);
@@ -2635,7 +2637,7 @@ export default function RiverView({
     askedHere.current = !standing;
     walk.toMap(null);
     // A travel still on its way would end the search as it lands.
-    river.stay();
+    walk.stay();
     search.ask(question);
   });
   askNow.current = askFrom;
@@ -2663,7 +2665,7 @@ export default function RiverView({
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
     const there = isStone(atlasRef.current, liveFrame.focus, to);
     // A travel still on its way would take them from here as it lands.
-    if (there && river.asked.focus !== shown.focus) river.stay();
+    if (there && (river.asked.focus !== shown.focus || walk.landing.current !== null)) walk.stay();
     if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
       river.toggleDrive(drive);
     }
@@ -3458,7 +3460,7 @@ export default function RiverView({
     openLeaf,
     atlas,
     revisit: river.revisit,
-    stay: river.stay,
+    stay: walk.stay,
     door: file.door,
     ask: search.ask,
     endSearch: search.end,

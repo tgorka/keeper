@@ -52,6 +52,8 @@ pub struct ArrivalsDriveVm {
     pub here: bool,
     /// The name of the person's other device that does.
     pub elsewhere: Option<String>,
+    /// Why it does not run now though it is turned on here, as a sentence.
+    pub waits: Option<String>,
 }
 
 /// The models Settings may pick for each role: the directories under the

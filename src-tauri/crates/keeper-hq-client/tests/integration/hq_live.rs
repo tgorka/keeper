@@ -3946,6 +3946,7 @@ impl LiveSignIn {
                 client_id: env("KEEPER_HQ_LIVE_SIGNIN_CLIENT"),
                 scopes,
                 sign_in: Some("hq-live".to_owned()),
+                subject_hash: None,
             },
             refresh_file: PathBuf::from(env("KEEPER_HQ_LIVE_SIGNIN_REFRESH_FILE")),
             minted: Mutex::new(Vec::new()),

@@ -10,6 +10,7 @@ import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isCoreError } from "@/lib/core/error";
+import { binaryBody } from "./binary-body";
 import type { AgentCommandResultVm } from "./gen/AgentCommandResultVm";
 import type { AgentSettingsChange } from "./gen/AgentSettingsChange";
 import type { AgentSettingsChangedVm } from "./gen/AgentSettingsChangedVm";
@@ -80,6 +81,7 @@ import type { MediaRef } from "./gen/MediaRef";
 import type { MediaSpeakerVm } from "./gen/MediaSpeakerVm";
 import type { MediaWindowVm } from "./gen/MediaWindowVm";
 import type { NavState } from "./gen/NavState";
+import type { NodeMark } from "./gen/NodeMark";
 import type { NotificationPermission } from "./gen/NotificationPermission";
 import type { NotifyTarget } from "./gen/NotifyTarget";
 import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
@@ -2906,7 +2908,7 @@ export async function sendAttachmentPath(
 
 /**
  * Send a path-less pasted clipboard image (FR-13, AD-4, Story 3.7). The image
- * **bytes** ride as a **raw binary IPC body** (never base64/JSON — the sanctioned
+ * **bytes** ride as a **raw binary IPC body** ({@link binaryBody} — the sanctioned
  * exception for pastes with no OS path), with `accountId`/`roomId`/`filename`/
  * `mime`/`caption` in **request headers** (filename + caption percent-encoded so
  * non-ASCII survives an ASCII-only header). The Rust core reads the raw body,
@@ -2946,10 +2948,9 @@ export async function sendAttachmentBytes(
     }
   }
   try {
-    // Raw-body invoke: the `ArrayBuffer` becomes the `InvokeBody::Raw` payload;
-    // metadata rides in headers. `invoke` in `@tauri-apps/api/core` maps a
+    // Raw-body invoke: the bytes are the payload; metadata rides in headers. `invoke` in `@tauri-apps/api/core` maps a
     // rejection to a value, so mirror the shared client's IpcError normalization.
-    await tauriInvoke<void>("send_attachment_bytes", bytes, { headers });
+    await tauriInvoke<void>("send_attachment_bytes", binaryBody(bytes), { headers });
   } catch (raw) {
     if (isIpcError(raw)) {
       throw raw;
@@ -4794,8 +4795,8 @@ export async function agentAttachPath(target: AgentSessionRef, paths: string[]):
 
 /**
  * Stage a pasted file for a message of an agents session (story 107.1); resolves to its handle.
- * The **bytes** ride as a raw binary IPC body — never base64 inside JSON, as `sendAttachmentBytes`
- * does for a Matrix room — with the session, type and the percent-encoded name in request headers.
+ * The **bytes** ride as a raw binary IPC body ({@link binaryBody}), as `sendAttachmentBytes`
+ * does for a Matrix room, with the session, type and the percent-encoded name in request headers.
  * Rejects with the refusal sentence (a file over the bound among them).
  */
 export async function agentAttachBytes(
@@ -4811,8 +4812,7 @@ export async function agentAttachBytes(
     "x-mime": mime,
   };
   try {
-    // Raw-body invoke: the `ArrayBuffer` becomes the `InvokeBody::Raw` payload.
-    return await tauriInvoke<string>("agent_attach_bytes", bytes, { headers });
+    return await tauriInvoke<string>("agent_attach_bytes", binaryBody(bytes), { headers });
   } catch (raw) {
     if (isIpcError(raw)) {
       throw raw;
@@ -5239,6 +5239,14 @@ export async function filesReadonlyRoots(): Promise<ReadOnlyRootVm[]> {
 }
 
 /**
+ * The graph node of a file or folder entry, from the drive's rows, on every system; `null` while it has none, as a file that was
+ * made this moment.
+ */
+export async function filesNodeOfEntry(domain: string, entryId: string): Promise<NodeMark | null> {
+  return await invoke<NodeMark | null>("files_node_of_entry", { domain, entryId });
+}
+
+/**
  * The recordings of every drive on this device, a page of the newest of each, from the drives' rows:
  * one made elsewhere is among them before its files are here. A drive that could not be read says so.
  * `only` those of a kind, as their nodes say: the newest of that kind, however many others are newer.
@@ -5397,10 +5405,16 @@ export async function pickedTake(paths: string[]): Promise<string[]> {
 
 /**
  * The copies of picked files that earlier runs left on an iPhone and no drive is seen to have; Rust
- * words what there is to say, and deletes none of those.
+ * words what there is to say, and deletes none of those by itself. `again` looks through the drives
+ * anew, behind the answer: until that is done it says `looking`.
  */
-export async function pickedLeft(): Promise<PickedLeftVm> {
-  return await invoke<PickedLeftVm>("picked_left");
+export async function pickedLeft(again: boolean): Promise<PickedLeftVm> {
+  return await invoke<PickedLeftVm>("picked_left", { again });
+}
+
+/** Delete the copies `ids`, as the person confirmed a question of {@link pickedLeft}; what is left. */
+export async function pickedDelete(ids: string[], known: boolean): Promise<PickedLeftVm> {
+  return await invoke<PickedLeftVm>("picked_delete", { ids, known });
 }
 
 /**
