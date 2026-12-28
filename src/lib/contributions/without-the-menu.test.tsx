@@ -393,6 +393,18 @@ describe("the group Accounts", () => {
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
   });
 
+  it("hangs from the button however long the menu is, so that the second press of two closes it", async () => {
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(5_000);
+    await open();
+    options().getBoundingClientRect = () => new DOMRect(1_000, 14, 90, 34);
+    await openOptions();
+    const menu = screen.getByRole("menu");
+    expect(menu.style.top).toBe("54px");
+    expect(menu.style.maxHeight).toContain("62px");
+    fireEvent.click(options(), { detail: 2 });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("unfolds and folds with the arrows, and the focus stays on it", async () => {
     await open();
     await openOptions();

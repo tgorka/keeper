@@ -24,6 +24,9 @@ const topFor = (y: number, height: number) => {
   return Math.max(top, Math.min(y, vh - height - bottom));
 };
 
+/** Whether another part of keeper draws in it, whose rows unfold. */
+const unfolds = ({ entries }: RiverMenuState) => entries.some(({ kind }) => kind === "part");
+
 export interface RiverContextMenuProps {
   menu: RiverMenuState | null;
   onClose(): void;
@@ -54,7 +57,12 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     const later = menu.entries.some((entry) => entry.kind === "later") ? LATER : 0;
     const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
     const left = Math.max(PAD, Math.min(menu.end ? menu.x - width : menu.x, vw - width - PAD));
-    setPos({ left, top: topFor(menu.y, (el?.offsetHeight || 200) + later) });
+    // One that unfolds hangs from its button and scrolls: over the button it would hear the second press of two.
+    const top =
+      menu.trigger !== undefined && unfolds(menu)
+        ? menu.y
+        : topFor(menu.y, (el?.offsetHeight || 200) + later);
+    setPos({ left, top });
   }, [menu]);
   useLayoutEffect(() => {
     if (came === NONE) return;
@@ -172,7 +180,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     then();
   };
   // What unfolds in it grows down to the window's edge and scrolls there: nothing above it moves.
-  const grows = pos !== null && menu.entries.some(({ kind }) => kind === "part");
+  const grows = pos !== null && unfolds(menu);
 
   return (
     <div
