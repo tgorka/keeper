@@ -359,6 +359,7 @@ type Listener = (change: PageChange) => void;
 /** A box that went while this window typed in it, and its letters. */
 interface Left extends Loose {
   readonly box: TextElement;
+  readonly lost: OwnLetters;
 }
 
 /** How the id begins of a box that holds what was typed into one that went. An attribute could stay behind alone after a merge. */
@@ -523,7 +524,7 @@ class Model implements PageModel {
       if (mine === null || mine.cuts.some(([a, b]) => taken.some(([c, d]) => a < d && c < b)))
         continue;
       taken.push(...mine.cuts);
-      out.push({ ...mine, box });
+      out.push({ ...mine, box, lost });
     }
     return out;
   }
@@ -575,18 +576,47 @@ class Model implements PageModel {
     const needsPlaces = this.left.length > 0 || (this.own.size > 0 && state.doc.unread.size > 0);
     if (needsPlaces) {
       const change = splices ?? pageSplices(text, nextText);
-      this.moveLeft(change);
+      this.moveLeft(change, state);
       const left = this.leftBy(state, change);
       this.left = [...this.left, ...left];
     }
     this.commit(state, "remote", touched, null);
   }
 
-  private moveLeft(splices: readonly TextSplice[]): void {
-    this.left = this.left.flatMap((one) => {
+  private moveLeft(splices: readonly TextSplice[], next?: PageState): void {
+    if (this.left.length === 0) return;
+    const kept: Left[] = [];
+    const shifted: Left[] = [];
+    const taken: Range[] = [];
+    for (const one of this.left) {
       const cuts = movedAlong(one.cuts, splices);
-      return cuts === null ? [] : [{ ...one, cuts }];
-    });
+      if (cuts !== null) {
+        kept.push({ ...one, cuts });
+        taken.push(...cuts);
+      } else if (next !== undefined) {
+        shifted.push(one);
+      }
+    }
+    if (shifted.length > 0 && next !== undefined) {
+      const { lines } = this.state;
+      const [starts, nextStarts] = [lineStarts(lines), lineStarts(next.lines)];
+      for (const one of shifted) {
+        // When `pageSplices` re-lines loose text onto a neighbouring line (e.g. `</section>`), re-find it in the band.
+        const now = next.doc.elements.get(one.box.id);
+        if (now === undefined && hasTraces(next.text, one.box.id)) continue;
+        const lost = lostFrom(one.lost, wordsOf(now));
+        const band = bandRange(lines, starts, one.box.band);
+        const [bandFrom, bandTo] =
+          band === null ? [0, next.text.length] : placeAfter(splices, band[0], band[1]);
+        const mine = ownAmong(lost, looseIn(next.lines, nextStarts, [bandFrom, bandTo]));
+        if (mine === null || mine.cuts.some(([a, b]) => taken.some(([c, d]) => a < d && c < b))) {
+          continue;
+        }
+        taken.push(...mine.cuts);
+        kept.push({ ...one, ...mine, lost });
+      }
+    }
+    this.left = kept;
   }
 
   /**

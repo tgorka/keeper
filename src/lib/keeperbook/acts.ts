@@ -602,7 +602,8 @@ function withoutLooseAll(
   const pieces = moved.filter((one) => one !== "").sort((a, b) => b.length - a.length);
   if (pieces.length === 0) return text;
   const allSegments: LooseSegment[] = [];
-  const presentBands = new Set<string>();
+  const presentOrder: string[] = [];
+  const presentIndex = new Map<string, number>();
   let band = "";
   let start = 0;
   for (const line of readLines(text)) {
@@ -618,7 +619,10 @@ function withoutLooseAll(
     for (const token of line.tokens) {
       if (token.t === "open") {
         band = token.value;
-        presentBands.add(band);
+        if (!presentIndex.has(band)) {
+          presentIndex.set(band, presentOrder.length);
+          presentOrder.push(band);
+        }
       } else if (token.t === "close" || token.t === "end") {
         band = "";
       }
@@ -674,12 +678,28 @@ function withoutLooseAll(
       .sort((a, b) => a[0] - b[0]);
   };
 
-  const scoped =
+  // `below()` + `settle()` places `left-…` in the removed box's band or one or more bands below it.
+  // Prefer the target band and the band right above it, then any band at or above it, then all bands.
+  const nearBands = new Set<string>(targetBands);
+  let maxRow = -1;
+  for (const id of targetBands) {
+    const row = presentIndex.get(id);
+    if (row === undefined) continue;
+    if (row > maxRow) maxRow = row;
+    if (row > 0) nearBands.add(presentOrder[row - 1]);
+  }
+  const near =
     targetBands.size === 0
       ? allSegments
-      : allSegments.filter((seg) => seg.band === "" || targetBands.has(seg.band));
-  const missingBand = [...targetBands].some((id) => !presentBands.has(id));
-  const cuts = pickCuts(scoped) ?? (missingBand ? pickCuts(allSegments) : null);
+      : allSegments.filter((seg) => seg.band === "" || nearBands.has(seg.band));
+  const atOrAbove =
+    maxRow < 0
+      ? allSegments
+      : allSegments.filter(
+          (seg) =>
+            seg.band === "" || (presentIndex.get(seg.band) ?? Number.POSITIVE_INFINITY) <= maxRow,
+        );
+  const cuts = pickCuts(near) ?? pickCuts(atOrAbove) ?? pickCuts(allSegments);
   if (cuts === null) return text;
   let out = "";
   let at = 0;
