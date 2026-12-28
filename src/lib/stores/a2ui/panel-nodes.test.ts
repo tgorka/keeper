@@ -719,4 +719,46 @@ describe("what follows a saved panel (D-125)", () => {
     expect(await queuedRename).toBe(false);
     expect(c.graph.nodeAt(state.path)?.title).toBe("Dawn");
   });
+
+  it("makes no new node when the folder node is archived, still writes the page and clears owed, and Undo still revives an existing state node", async () => {
+    const { drive, graph, place, save, follow, page } = begin();
+    const { state: first } = await save("First sweep");
+    graph.settle();
+    const folderEntry = drive.idAt("harbor", FOLDER);
+    const folderNode = graph.nodeAt(FOLDER);
+    const firstNode = graph.nodeAt(first.path);
+    if (!folderEntry || !folderNode || !firstNode) throw new Error("missing nodes");
+    expect(await nodeChanged(graph.client, place, folderNode.id, "gone")).toBe(true);
+    graph.settle();
+    expect(folderNode.active).toBe(false);
+
+    // Saving a new state in the archived folder writes the page, creates no second folder or state node, and clears owed.
+    const { state: second, followed } = await save("Second sweep");
+    expect(followed).toEqual({ page: true, nodes: true });
+    expect(page()).toContain("[Second sweep](");
+    expect(graph.nodes.filter((one) => one.entry === folderEntry)).toHaveLength(1);
+    expect(folderNode.active).toBe(false);
+    expect(graph.nodeAt(second.path)).toBeUndefined();
+    expect(cookie()).toBe("");
+
+    // Deleting and undoing the first state still unarchives its existing node without doubling or reviving the folder.
+    const removed = await drive.client.call("files.delete", {
+      target: { server: MEMORY_SERVER, domain: "harbor" },
+      entry: first.id,
+      expected_revision: "1",
+    });
+    expect(await nodeChanged(graph.client, place, firstNode.id, "gone")).toBe(true);
+    graph.settle();
+    expect(firstNode.active).toBe(false);
+    await drive.client.call("files.reverse", {
+      target: { server: MEMORY_SERVER, domain: "harbor" },
+      event_id: String((removed as { event_id?: unknown }).event_id),
+    });
+    oweNode(first.id, []);
+    expect(await follow([first.id])).toEqual({ page: true, nodes: true });
+    expect(firstNode.active).toBe(true);
+    expect(graph.nodes.filter((one) => one.entry === folderEntry)).toHaveLength(1);
+    expect(folderNode.active).toBe(false);
+    expect(cookie()).toBe("");
+  });
 });

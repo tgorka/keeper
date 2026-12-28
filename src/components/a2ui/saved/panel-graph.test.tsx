@@ -541,4 +541,38 @@ describe("a saved panel in the graph, through the window", () => {
     act(() => setPrincipalForTest("ann"));
     expect(owedOf(entryId)).toBeDefined();
   });
+
+  it("shows no row note and creates no duplicate folder node when the folder node is archived, while Undo still revives a deleted state", async () => {
+    await strip();
+    await save("Dawn");
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    graph.settle();
+    const folderEntry = drive.idAt("harbor", "files/panels/Dawn-bird-count");
+    const folderNode = graph.nodeAt("files/panels/Dawn-bird-count");
+    const dawnNode = nodeOf("Dawn");
+    if (!folderEntry || !folderNode || !dawnNode) throw new Error("missing nodes");
+    folderNode.active = false;
+    graph.settle();
+
+    await save("Dusk");
+    await waitFor(() => expect(Object.values(drive.files("harbor")).join()).toContain("[Dusk]("));
+    await waitFor(async () => expect(await row("Dusk")).not.toHaveTextContent(FOLLOWS));
+    expect(graph.nodes.filter((one) => one.entry === folderEntry)).toHaveLength(1);
+    expect(folderNode.active).toBe(false);
+    expect(nodeOf("Dusk")).toBeUndefined();
+
+    // Refresh list so Dawn has its settled node, then Delete and Undo.
+    await press(/^Saved states/);
+    await press(/^Saved states/);
+    await more("Dawn");
+    await press("Delete");
+    await screen.findByText(/^“Dawn” is deleted from Harbor\.$/);
+    expect(dawnNode.active).toBe(false);
+    graph.settle();
+    await press("Undo");
+    await row("Dawn");
+    await waitFor(() => expect(dawnNode.active).toBe(true));
+    expect(graph.nodes.filter((one) => one.entry === folderEntry)).toHaveLength(1);
+    expect(folderNode.active).toBe(false);
+  });
 });

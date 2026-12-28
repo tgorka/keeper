@@ -461,10 +461,42 @@ async function followOnce(
     const dir = above.find((one) => one.dir && fold(one.path) === fold(folder));
     const title = shownName(folder.slice(folder.lastIndexOf("/") + 1));
     // The folder first: what lies in it is held by its node.
-    if (dir === undefined || (await nodeFor(graph, files, place, dir, title, "Panel")) === null) {
-      return { page, nodes: false };
-    }
+    const folderNode =
+      dir === undefined ? null : await nodeFor(graph, files, place, dir, title, "Panel", false);
     if (!owner.still()) return { page: false, nodes: false };
+    if (folderNode === null) return { page, nodes: false };
+    if (!folderNode.active) {
+      // The person archived the folder's node: make no new node in this folder (add_entry for a new file would
+      // cause way() to mint a second unmarked Collection node). Undo still revives a state that already has a node.
+      for (const entry of wanted) {
+        if (!owner.still()) return { page: false, nodes: false };
+        const owed = owedOf(entry.id, owner.principal);
+        const existingId = entry.node?.id ?? knownNodeOf(place, entry.id);
+        const revive = asked.includes(entry.id) || owed !== undefined;
+        if (revive && existingId !== null) {
+          const seen = await graph.told(existingId);
+          if (!owner.still()) return { page: false, nodes: false };
+          if (seen !== null && seen.lifecycle === "archived") {
+            const back = await nodeFor(
+              graph,
+              files,
+              place,
+              entry,
+              readFileName(entry.name).name,
+              "Panel state",
+              true,
+            );
+            if (!owner.still()) return { page: false, nodes: false };
+            if (back === null) {
+              nodes = false;
+              continue;
+            }
+          }
+        }
+        if (owner.still() && page) paid(entry.id, owner.principal);
+      }
+      return { page, nodes };
+    }
     const own = pageName(folder.slice(folder.lastIndexOf("/") + 1));
     const text = listed.find((one) => !one.dir && fold(one.name) === fold(own));
     const pageNode =
