@@ -136,8 +136,6 @@ const newPanel = (id: string) => ({
   aside: new Map() as Leaves,
   /** Typed while nobody was known: it is nobody's, and never saved. */
   stray: new Map() as Leaves,
-  /** What was stray and went: a page that does not count generations may hand it over once more. */
-  echo: new Map() as Leaves,
   edits: 0,
   /**
    * `typed` up to this edit is from before the panel was hidden, and not shown until it is read: a batch from before a change of
@@ -291,7 +289,6 @@ export function createTypedText(options: TypedTextOptions) {
       if (filled(panel.stray).size > 0) {
         lose(panel);
       }
-      panel.echo = panel.stray;
       panel.stray = new Map();
       redraw(panel);
     }
@@ -504,7 +501,6 @@ export function createTypedText(options: TypedTextOptions) {
     panel.base = typedLeaves(typed, panel.secrets);
     panel.stage = "read";
     panel.hiddenAt = -1;
-    panel.echo = new Map();
     if (!panel.bound && !held(panel)) {
       // Read for whose it is, and not for a text: there is no field to show it in.
       panel.base = new Map();
@@ -547,6 +543,8 @@ export function createTypedText(options: TypedTextOptions) {
             panel.typed.delete(pointer);
           }
         }
+        // What was changed meanwhile follows at once: a field that was emptied is not left on the disk.
+        panel.keep = held(panel);
         return;
       }
       trouble(panel);
@@ -608,8 +606,8 @@ export function createTypedText(options: TypedTextOptions) {
         turned.delete(path);
       }
     }
-    const { base, typed, aside, stray, echo, click } = panel;
-    for (const layer of [base, typed, aside, stray, echo, click?.leaves ?? new Map()]) {
+    const { base, typed, aside, stray, click } = panel;
+    for (const layer of [base, typed, aside, stray, click?.leaves ?? new Map()]) {
       for (const pointer of [...layer.keys()].filter((at) => isSecretLeaf(at, turned))) {
         layer.delete(pointer);
       }
@@ -722,8 +720,7 @@ export function createTypedText(options: TypedTextOptions) {
       const after = leavesOf(value);
       const changes: Leaves = new Map();
       for (const [pointer, now] of after) {
-        const isEcho = generation === undefined && panel.echo.get(pointer) === now;
-        if (!isEcho && !(before.has(pointer) && before.get(pointer) === now)) {
+        if (!(before.has(pointer) && before.get(pointer) === now)) {
           changes.set(pointer, now ?? null);
         }
       }

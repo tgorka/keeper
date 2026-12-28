@@ -341,20 +341,19 @@ it("a click is not sent where the button says something else by the time it coul
 });
 
 it("a click that is refused for its turn takes the former person's words off the screen", async () => {
-  const { store, mirror } = await setup({ disk: { "/draft/a": "of ana" } });
-  store.setOwner("ben");
-  store.seedTyped(ID, { "/draft/a": "of ben" }, "ben");
-  // This window has not heard of it: only the refusal says so.
-  const { call } = store.transport;
-  store.transport.call = ((operation, input) =>
-    operation === SEND
-      ? Promise.reject({
-          code: "CONFLICT",
-          reason: "a2ui_typed_owner_changed",
-          message: "",
-          retryable: false,
-        })
-      : call(operation, input)) as typeof call;
+  let sent = () => {};
+  const { store, mirror } = await setup({
+    disk: { "/draft/a": "of ana" },
+    before(operation) {
+      if (operation === SEND) sent();
+      return undefined;
+    },
+  });
+  // The text was read once more for the click, and then another person came: only the refusal says so.
+  sent = () => {
+    store.setOwner("ben");
+    store.seedTyped(ID, { "/draft/a": "of ben" }, "ben");
+  };
   mirror.emitAction(ID, click("of ana"));
   await tick();
   expect(store.actions).toHaveLength(0);
@@ -369,17 +368,43 @@ it("a batch from before a change of person, that arrives after it, does not brin
   const batches: A2uiBatchVm[] = [];
   store.transport.subscribe((batch) => batches.push(batch));
   store.agent.patch(ID, [{ path: "/state/n", value: 1 }]);
-  const late = batches[batches.length - 1];
+  const last = batches[batches.length - 1];
+  store.dropNextBatch();
+  store.agent.patch(ID, [{ path: "/state/n", value: 1 }]);
   mirror.rememberDraft(ID, { a: "of ana, not saved" });
   store.setOwner("ben");
   mirror.invalidateAccount();
   expect(mirror.draft(ID)).toBeUndefined();
-  mirror.receive({ ...late, messages: [], fromRevision: late.revision });
-  await tick();
+  // The one that was on its way names the turn of ana.
+  mirror.receive({ ...last, revision: last.revision + 1 });
+  expect(mirror.store.getState().surfaces[ID]?.revision).toBe(last.revision + 1);
   expect(mirror.draft(ID)).toBeUndefined();
   slow.release();
   await tick();
   expect(mirror.draft(ID)).toBeUndefined();
+});
+
+it("what comes of a click of a turn that is over counts as no text and no loss of the next person", async () => {
+  const slow = gate();
+  const { store, mirror, onTypedLost } = await setup({
+    disk: { "/draft/a": "yes" },
+    before: (operation, _panel, nth) => (operation === READ && nth === 3 ? slow.wait : undefined),
+  });
+  store.setHoldActions(true);
+  expect(mirror.emitAction(ID, click("yes"))).toBe(true);
+  await tick();
+  expect(store.heldActions()).toBe(1);
+  mirror.rememberDraft(ID, { a: "yes", b: "of ana, not saved" });
+  store.setOwner("ben");
+  expect(await mirror.flushTyped(ID)).toBe(false);
+  expect(onTypedLost).toHaveBeenCalledTimes(1);
+  // Whose the panel is now is not answered yet, and only then the click comes back.
+  store.releaseActions();
+  await tick();
+  slow.release();
+  await tick();
+  expect(onTypedLost).toHaveBeenCalledTimes(1);
+  expect(mirror.hasPendingTyped(ID)).toBe(false);
 });
 
 it("a page that drew the former person's words cannot hand them to the next one", async () => {
@@ -400,21 +425,27 @@ it("text over a forgotten save is written again by itself, also where a read fai
   const { store, mirror } = await setup({
     before(operation, _panel, nth) {
       if (operation === SAVE && nth === 1) return slow.wait;
-      if (operation === READ && failing) return Promise.reject(new Error("the store hiccups"));
+      return operation === READ && failing
+        ? Promise.reject(new Error("the store hiccups"))
+        : undefined;
     },
   });
-  mirror.rememberDraft(ID, { a: "typed" });
+  mirror.rememberDraft(ID, { a: "first" });
   void mirror.flushTyped(ID);
   mirror.invalidateAccount();
+  await tick();
+  mirror.rememberDraft(ID, { a: "second" });
   await vi.advanceTimersByTimeAsync(5_000);
+  // The save of "second" waits for the forgotten one, and a read that fails gives it up.
   failing = true;
   store.agent.upsert(ID, { components: form() });
-  await tick();
-  store.seedTyped(ID, { "/draft/a": "an older text that landed late" });
-  store.transport.call(SAVE, { surface_id: "nobody", typed: {}, turn: 0 }).catch(() => undefined);
-  slow.release();
   await vi.advanceTimersByTimeAsync(5_000);
-  expect(store.peekTyped(ID)).toEqual({ "/draft/a": "typed" });
+  expect(store.peekTyped(ID)).toBeNull();
+  slow.release();
+  await tick();
+  expect(store.peekTyped(ID)).toEqual({ "/draft/a": "first" });
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(store.peekTyped(ID)).toEqual({ "/draft/a": "second" });
 });
 
 it("a panel whose stored text is damaged can be dismissed once what was typed is emptied again", async () => {
