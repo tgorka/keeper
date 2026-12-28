@@ -448,6 +448,7 @@ pub(crate) fn transcript_for(
                     crate::subject::parse_about_subject(msg_text)
                 }
                 crate::neighbours::DirectUserMessage::OmittedOrMissingText
+                | crate::neighbours::DirectUserMessage::NotYetCompleted { .. }
                 | crate::neighbours::DirectUserMessage::NotDirectUser => None,
             }
         } else {

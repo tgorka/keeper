@@ -13,6 +13,10 @@ serde = { workspace = true }
 unicase = { workspace = true }
 unicode-normalization = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Atomic `openat(..., O_NOFOLLOW)` + `fstat` regular-file checks in `identity`.
+rustix = { workspace = true }
+
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = { workspace = true }

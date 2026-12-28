@@ -562,6 +562,14 @@ impl Companion {
         self.about_node.cancel_busy();
     }
 
+    /// Invalidate the same lookups when only rows of the drives changed. Which
+    /// conversations were found to be about a node is kept: that stands in the
+    /// person's own message (Story 3.4).
+    pub fn neighbours_rows_changed(&self) {
+        self.neighbours.rows_changed();
+        self.about_node.cancel_busy();
+    }
+
     /// Monotonic connection generation; bumped whenever the companion connects,
     /// disconnects, stops, or switches server environment.
     #[must_use]
