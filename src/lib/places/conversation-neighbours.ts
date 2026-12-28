@@ -1014,7 +1014,7 @@ function createManagedRunner(owner: OwnerRecord): {
         runner.inFlight = false;
         const stillSameGeneration = capturedEnv === envVersion && capturedEpoch === connectionEpoch;
         if (!stillSameGeneration) return;
-        // The agent stepped on in the middle: the links are read again, but what the message names is known.
+        // Where the agent stepped on in the middle, what its messages name may be known all the same.
         if (isBusyRefusal(raw)) notifyLocalObservation();
         const isCurrent = runner.live && currentRunner === runner;
         const isHandoff = !runner.live && handoff?.runner === runner;
