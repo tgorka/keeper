@@ -1334,82 +1334,168 @@ fn visible_turn_items_cap_512_keeps_newest_and_marks_partial() {
     );
 }
 
-/// What a conversation is about is said in its first message, which is read
-/// however long the conversation is. Only where that message is missing, or
-/// came without its text, is it not known; what is missing further on is not
-/// asked here.
+/// keeper puts what the person has before them ahead of every message, so a
+/// conversation is about whatever any of its messages names on line 1. All are
+/// looked at, wherever they stand and however long they are; not known is only
+/// what a message says that is not there or came without its text.
 #[test]
-fn what_a_long_conversation_is_about_is_read_at_its_beginning() {
-    const ABOUT: &str = "About \"Spec\" (keeper://d/work/node/n1):\n\nWhat is missing?";
+fn what_a_conversation_is_about_is_read_of_every_message() {
     let at = "2026-12-22T10:00:00.000Z";
-    let message = |position, text: &str| synthetic_user_item(position, THREAD_ID, "web", text, at);
-    let conversation = |first: &str| -> Vec<Value> {
-        let mut items: Vec<Value> = (0..700).map(|n| message(n, "go on")).collect();
-        // The agent's own words may come before the person's.
-        items[0]["item"]["createdBy"] = json!("agent");
-        items[1] = message(1, first);
+    let message = |position: usize, text: &str| {
+        synthetic_user_item(position as u64, THREAD_ID, "web", text, at)
+    };
+    let about =
+        |id: &str| format!("About \"{id}\" (keeper://d/work/node/{id}):\n\nWhat is missing?");
+    // A long conversation: the agent's own words between the person's.
+    let conversation = |named: &[(usize, &str)]| -> Vec<Value> {
+        let mut items: Vec<Value> = (0..2_000).map(|n| message(n, "go on")).collect();
+        for (n, item) in items.iter_mut().enumerate() {
+            if n % 4 != 0 {
+                item["item"]["createdBy"] = json!("agent");
+            }
+        }
+        for (n, id) in named {
+            items[*n] = message(*n, &about(id));
+        }
         items
     };
-    let read = |items: Vec<Value>, more: Value| {
+    let read_all = |items: Vec<Value>, more: Value| {
         let mut frame = snapshot_frame(json!({
             "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
             "visibleTurnItems": items,
         }));
         frame["hasMoreHistory"] = more;
         let facts = decode_snapshot(THREAD_ID, PROJECT_ID, &frame).expect("decodes");
-        let subjects: Vec<String> = facts
-            .explicit_subjects
-            .iter()
-            .map(|subject| subject.node_id.clone())
-            .collect();
-        (subjects, facts.subjects_partial, facts.partial)
+        let subjects = facts.explicit_subjects.into_iter();
+        let subjects: Vec<String> = subjects.map(|subject| subject.node_id).collect();
+        (subjects, facts.subjects_partial)
     };
+    let read = |items: Vec<Value>| read_all(items, Value::Null);
     let named = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
 
+    // The fifth of 2,000 items, neither the first message nor a late one.
     assert_eq!(
-        read(conversation(ABOUT), Value::Null),
-        (named(&["n1"]), false, true)
+        read(conversation(&[(4, "early")])),
+        (named(&["early"]), false)
     );
+    // Whatever the person turned to since, newest first, each once.
+    let turns: Vec<String> = (0..10).map(|n| format!("turn-{n}")).collect();
+    let mut turned: Vec<(usize, &str)> = (0..10).map(|n| (n * 190, turns[n].as_str())).collect();
+    turned.push((1_996, "turn-3"));
+    let newest_first = [3, 9, 8, 7, 6, 5, 4, 2, 1, 0].map(|n| turns[n].clone());
+    assert_eq!(read(conversation(&turned)), (newest_first.to_vec(), false));
     assert_eq!(
-        read(conversation("Good morning"), Value::Null),
-        (named(&[]), false, true)
+        read(conversation(&[])),
+        (named(&[]), false),
+        "it names none"
     );
-    // Named again later, it is one subject, and a later one comes before it.
-    let mut again = conversation(ABOUT);
-    again[600] = message(600, ABOUT);
-    assert_eq!(read(again, Value::Null), (named(&["n1"]), false, true));
-    let mut later = conversation(ABOUT);
-    later[600] = message(600, &ABOUT.replace("n1", "n2"));
-    assert_eq!(
-        read(later, Value::Null),
-        (named(&["n2", "n1"]), false, true)
-    );
-    // However long the message itself is.
-    let long = format!("{ABOUT}{}", "x".repeat(17 * 1024));
-    assert_eq!(
-        read(conversation(&long), Value::Null),
-        (named(&["n1"]), false, true)
-    );
-    // A gap, or a text that did not come, after the beginning.
-    let mut gap = conversation(ABOUT);
-    gap.remove(300);
-    gap[650]["item"]["textOmitted"] = json!(true);
-    assert_eq!(read(gap, Value::Null), (named(&["n1"]), false, true));
+    assert_eq!(read(Vec::new()), (named(&[]), false), "nobody wrote yet");
+    // However long the texts are, one or all of them together.
+    let mut long = conversation(&[(4, "early"), (900, "later")]);
+    for n in (0..2_000).step_by(4) {
+        let text = long[n]["item"]["text"].as_str().expect("text");
+        long[n]["item"]["text"] = json!(format!("{text}{}", "ż".repeat(9 * 1024)));
+    }
+    assert_eq!(read(long), (named(&["later", "early"]), false));
 
-    // The beginning did not come: not at all, not its text, not in its place, or
-    // the server counts from where it began to send.
-    let unread = (named(&[]), true, true);
-    assert_eq!(read(conversation(ABOUT).split_off(2), Value::Null), unread);
-    let mut hole = conversation(ABOUT);
-    hole.remove(0);
-    assert_eq!(read(hole, Value::Null), unread);
-    let mut cut = conversation(ABOUT);
-    cut[1]["item"]["textOmitted"] = json!(true);
-    assert_eq!(read(cut, Value::Null), unread);
-    let (subjects, not_known, partial) = read(conversation("go on"), json!(true));
-    assert_eq!((subjects, not_known, partial), unread);
-    // Nobody wrote anything yet.
-    assert_eq!(read(Vec::new(), Value::Null), (named(&[]), false, false));
+    // One message that may say more: its text did not come, it is not there, or
+    // the server sent only the latest part.
+    let with = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut items = conversation(&[(4, "early"), (900, "later")]);
+        change(&mut items);
+        items
+    };
+    let known = || (named(&["later", "early"]), true);
+    assert_eq!(
+        read(with(
+            &|items| items[400]["item"]["textOmitted"] = json!(true)
+        )),
+        known()
+    );
+    assert_eq!(read(with(&|items| drop(items.remove(400)))), known());
+    assert_eq!(read(with(&|items| items[400] = json!("cut"))), known());
+    assert_eq!(read_all(with(&|_| ()), json!(true)), known());
+    // One that waits to be taken up, however the server calls that, is read
+    // where its text is there; where it is not, it says nothing yet.
+    for status in ["pending", "running", "waiting", "queued"] {
+        let waits = |change: &dyn Fn(&mut Value)| {
+            with(&|items| {
+                items[1_996] = message(1_996, &about("waits"));
+                items[1_996]["item"]["status"] = json!(status);
+                change(&mut items[1_996]["item"]);
+            })
+        };
+        let read_too = named(&["waits", "later", "early"]);
+        assert_eq!(read(waits(&|_| ())), (read_too, false), "{status}");
+        let not_yet = (named(&["later", "early"]), false);
+        let omitted = waits(&|item| item["textOmitted"] = json!(true));
+        assert_eq!(read(omitted), not_yet, "{status}");
+        let none = waits(&|item| item["text"] = Value::Null);
+        assert_eq!(read(none), not_yet, "{status}");
+    }
+    // Those that were called off, or an item of the agent's, say nothing more.
+    let settled = |items: &mut Vec<Value>| {
+        let over =
+            ["cancelled", "failed", "interrupted", "rolled_back"].map(|status| json!(status));
+        for (n, status) in (500..)
+            .step_by(4)
+            .zip(over.into_iter().chain([Value::Null]))
+        {
+            items[n] = message(n, &about("called-off"));
+            items[n]["item"]["status"] = status;
+        }
+        items[401]["item"]["status"] = json!("running");
+        items[402]["item"]["textOmitted"] = json!(true);
+    };
+    assert_eq!(read(with(&settled)), (named(&["later", "early"]), false));
+}
+
+/// Of more subjects than are read, the newest are, and what the first message
+/// names; of more than are kept, that one stands last, where it is kept too.
+#[test]
+fn of_very_many_subjects_the_newest_are_read_and_the_first() {
+    use keeper_ports::companion::{ABOUT_SUBJECTS_KEPT, ABOUT_SUBJECTS_READ};
+
+    let read = |ids: Vec<usize>| {
+        let items: Vec<Value> = (0..)
+            .zip(&ids)
+            .map(|(position, id)| {
+                let text = format!("About \"N\" (keeper://d/work/node/n{id}):\n\nAnd this?");
+                synthetic_user_item(
+                    position,
+                    THREAD_ID,
+                    "web",
+                    &text,
+                    "2026-12-22T10:00:00.000Z",
+                )
+            })
+            .collect();
+        let projection = json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": items,
+        });
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect("decodes");
+        let ids: Vec<usize> = facts
+            .explicit_subjects
+            .iter()
+            .map(|subject| subject.node_id[1..].parse().expect("its number"))
+            .collect();
+        (ids, facts.subjects_partial)
+    };
+    let newest = |from: usize, to: usize| (from..to).rev();
+
+    let few = ABOUT_SUBJECTS_KEPT;
+    // The first message's is named again at the end, and is the newest then.
+    let again = (0..few).chain([0]).collect();
+    let expected = [0].into_iter().chain(newest(1, few)).collect();
+    assert_eq!(read(again), (expected, false));
+    let many = ABOUT_SUBJECTS_READ;
+    let again = (0..many).chain([0]).collect();
+    assert_eq!(read(again), (newest(0, many).collect(), false));
+
+    let over = many + 5;
+    let expected = newest(over - many + 1, over).chain([0]).collect();
+    assert_eq!(read((0..over).collect()), (expected, true));
 }
 
 /// Caps `checkpoints` at 128, `checkpointScopes` at 128 (suppressing file joins
@@ -3523,8 +3609,8 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
 
 /// Snapshot extraction extracts explicit canonical subjects for notes, files,
 /// collections, and people before any Markdown filter, deduplicates newest-first,
-/// enforces strict direct-user provenance on envelope and item, and counts
-/// subjects within the shared 512 items / 16 KiB / 128 KiB / 32 candidate budget.
+/// enforces strict direct-user provenance on envelope and item, and finds them
+/// outside the 512 items / 16 KiB / 128 KiB / 32 candidate budget of the links.
 #[test]
 fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
     let other_thread = "00000000-0000-4000-8000-000000000099";
@@ -3628,8 +3714,9 @@ fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
         with_env_field(8, "sourceThreadId", json!(other_thread), "deny-src"),
         with_env_field(9, "threadId", json!(other_thread), "deny-env-tid"),
         with_item_field(10, "threadId", json!(other_thread), "deny-item-tid"),
-        // Wrong status / createdBy / creationSource -> rejected.
-        with_item_field(11, "status", json!("running"), "deny-running"),
+        // Runs still, its text there already -> read.
+        with_item_field(11, "status", json!("running"), "runs-5"),
+        // Wrong createdBy / creationSource -> rejected.
         with_item_field(12, "createdBy", json!("agent"), "deny-agent"),
         with_item_field(13, "creationSource", json!("provider"), "deny-provider"),
         // All 5 disqualifying markers on item -> rejected.
@@ -3668,6 +3755,7 @@ fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
     )
     .expect("snapshot with subjects");
     assert!(!facts.partial);
+    assert!(!facts.subjects_partial);
     let uris: Vec<&str> = facts
         .explicit_subjects
         .iter()
@@ -3677,6 +3765,7 @@ fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
         uris,
         vec![
             "keeper://d/work/node/note-1",
+            "keeper://d/work/node/runs-5",
             "keeper://d/harbor/node/person-4",
             "keeper://d/harbor/node/col-3",
             "keeper://d/work/node/file-pdf-2",
@@ -3703,11 +3792,12 @@ fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
         )
         .expect("omitted");
         assert!(f.partial);
+        assert!(f.subjects_partial);
         assert!(f.explicit_subjects.is_empty());
     }
 
-    // 3. Budget: 35 distinct subject messages -> counted once each against the 32-candidate cap,
-    //    keeping the 32 newest and marking partial.
+    // 3. Budget: 35 distinct subject messages -> as links counted once each against the
+    //    32-candidate cap, keeping the 32 newest and marking partial; as subjects all known.
     let many: Vec<Value> = (0..35u64)
         .map(|i| {
             synthetic_user_item(
@@ -3730,11 +3820,14 @@ fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
     .expect("capped subjects");
     assert!(capped.partial);
     assert_eq!(capped.note_tokens.len(), 32);
-    assert_eq!(capped.explicit_subjects.len(), 32);
+    assert_eq!(capped.explicit_subjects.len(), 35);
     assert_eq!(capped.explicit_subjects[0].node_id, "n34");
     assert_eq!(capped.explicit_subjects[31].node_id, "n3");
+    assert_eq!(capped.explicit_subjects[34].node_id, "n0");
+    assert!(!capped.subjects_partial);
 
-    // 4. Single > 16 KiB subject message skipped whole and marks partial.
+    // 4. Single > 16 KiB message: its links are skipped whole and mark partial, its
+    //    subject on line 1 is known.
     let huge = format!(
         "About \"Huge\" (keeper://d/work/node/huge-1):\n\n{}",
         "x".repeat(16 * 1024)
@@ -3752,8 +3845,11 @@ fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
     )
     .expect("16k subject skip");
     assert!(huge_facts.partial);
-    assert_eq!(huge_facts.explicit_subjects.len(), 1);
-    assert_eq!(huge_facts.explicit_subjects[0].node_id, "ok-1");
+    assert_eq!(huge_facts.note_tokens.len(), 1);
+    assert!(!huge_facts.subjects_partial);
+    assert_eq!(huge_facts.explicit_subjects.len(), 2);
+    assert_eq!(huge_facts.explicit_subjects[0].node_id, "huge-1");
+    assert_eq!(huge_facts.explicit_subjects[1].node_id, "ok-1");
 }
 
 /// HTTP transcript decoder (`decode::transcript`) replays the recorded 0.1.17

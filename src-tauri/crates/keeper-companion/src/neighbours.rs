@@ -26,7 +26,7 @@ use keeper_ports::companion::{
     AboutDriveTarget, AboutSubjectLink, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts,
     NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, ProjectRecord,
     ResolvedNeighbourKind, ResolvedNeighbourSubject, ThreadRecord, WorktreeBase,
-    ABOUT_SUBJECT_MAX_BYTES, THREAD_ID_MAX,
+    ABOUT_SUBJECTS_KEPT, ABOUT_SUBJECTS_READ, ABOUT_SUBJECT_MAX_BYTES, THREAD_ID_MAX,
 };
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
@@ -80,8 +80,11 @@ const MAX_JS_SAFE_INT: u64 = 9_007_199_254_740_991;
 /// (Story 3.4).
 pub const MAX_SUBJECT_THREADS: usize = 64;
 
-/// Maximum distinct newest subjects stored per local thread entry (Story 3.4).
-pub const MAX_SUBJECTS_PER_THREAD: usize = 8;
+/// Maximum distinct subjects stored per local thread entry (Story 3.4): keeper
+/// puts the present one before each message, so a conversation the person keeps
+/// may name many. Few do; how many of those fit is for
+/// [`MAX_SUBJECT_INDEX_BYTES`] to say.
+pub const MAX_SUBJECTS_PER_THREAD: usize = ABOUT_SUBJECTS_KEPT;
 
 /// Maximum estimated byte footprint of the in-memory subject evidence index
 /// (256 KiB; Story 3.4).
@@ -259,9 +262,12 @@ struct SubjectThreadEntry {
     freshness: SubjectThreadFreshness,
     from_archive: bool,
     subjects: Vec<SubjectNodeKey>,
-    /// Whether it may name more than `subjects`: its beginning was not read, a
-    /// node could not be verified, or there was no room for all. Kept without
-    /// any subject too, until it is read whole or gone.
+    /// Whether it may name more than `subjects`: a message of the person's was
+    /// not read, a node could not be verified, or there was no room for all. Kept
+    /// without any subject too, until it is read whole or gone.
+    ///
+    /// Of what was read, that is: what the person writes afterwards is no more
+    /// known than a conversation nobody opened yet, and marks nothing.
     incomplete: bool,
     heap_bytes: usize,
 }
@@ -3080,9 +3086,9 @@ fn local_row_since(
 
 /// Validate bounded canonical explicit node subjects from
 /// `facts.explicit_subjects` BEFORE drive verification and BEFORE applying the
-/// 8-valid-subject cap (Story 3.4): deduplicates newest-first up to
-/// [`MAX_NOTE_CANDIDATES`] (32) so nonexistent references never displace valid
-/// older matches from the 8 stored slots.
+/// cap on valid subjects (Story 3.4): deduplicates newest-first up to
+/// [`ABOUT_SUBJECTS_READ`] so nonexistent references never displace valid
+/// older matches from the [`MAX_SUBJECTS_PER_THREAD`] stored slots.
 fn validate_explicit_subjects(
     companion: &Companion,
     explicit_subjects: &[AboutSubjectLink],
@@ -3115,7 +3121,7 @@ fn validate_explicit_subjects(
         if !seen.insert(key) {
             continue;
         }
-        if out.len() >= MAX_NOTE_CANDIDATES {
+        if out.len() >= ABOUT_SUBJECTS_READ {
             truncated = true;
             continue;
         }
@@ -3131,9 +3137,11 @@ fn validate_explicit_subjects(
 /// Bind each verified explicit subject from `reply.subjects` to its EXACT
 /// uniquely held server (never borrowing another domain's server, never storing
 /// a wildcard, and never retaining absent/unverified targets), applying the
-/// [`MAX_SUBJECTS_PER_THREAD`] (8) cap ONLY after verification (Story 3.4). Also
-/// whether one of them could not be decided, or was cut: a conversation that
-/// names none is known whole, whatever of the drives could not be read.
+/// [`MAX_SUBJECTS_PER_THREAD`] cap ONLY after verification (Story 3.4): the
+/// newest stay, and the last of a list that long, which is what the first message
+/// names. Also whether one of them could not be decided, or was cut: a
+/// conversation that names none is known whole, whatever of the drives could not
+/// be read.
 fn bind_explicit_subjects(
     companion: &Companion,
     validated: &[AboutSubjectLink],
@@ -3148,7 +3156,7 @@ fn bind_explicit_subjects(
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
     let mut partial = reply.subjects.len() != validated.len();
 
-    for (subject, outcome) in validated.iter().zip(reply.subjects.iter()) {
+    for (at, (subject, outcome)) in validated.iter().zip(reply.subjects.iter()).enumerate() {
         match outcome {
             ResolvedNeighbourSubject::Verified(target) => {
                 if target.domain != subject.domain
@@ -3173,7 +3181,10 @@ fn bind_explicit_subjects(
                 }
                 if bound.len() >= MAX_SUBJECTS_PER_THREAD {
                     partial = true;
-                    continue;
+                    if at + 1 < validated.len() {
+                        continue;
+                    }
+                    bound.pop();
                 }
                 bound.push(SubjectNodeKey {
                     server: target.server.clone(),
@@ -8645,7 +8656,7 @@ mod tests {
     }
 
     /// Story 3.4: Explicit subjects are resolved against held servers BEFORE
-    /// the 8-valid-subject cap; never borrow an unrelated server or store a
+    /// the cap on valid subjects; never borrow an unrelated server or store a
     /// wildcard; nonexistent targets never displace valid older matches and
     /// creating a previously missing node later creates zero evidence without
     /// another observation.
@@ -8672,7 +8683,7 @@ mod tests {
 
         let mut script = Script::connected();
         script.projects = vec![project("p1", Some("/drives/work/repo"))];
-        script.threads = vec![thread("t-mix", "p1", 100), thread("t-nine", "p1", 200)];
+        script.threads = vec![thread("t-mix", "p1", 100), thread("t-many", "p1", 200)];
 
         // t-mix has:
         // - an unrelated Markdown note on srv-a / dom-a (in `note_tokens`)
@@ -8700,17 +8711,19 @@ mod tests {
             },
         );
 
-        // t-nine has 9 verified subjects + 2 missing newer ones ->
-        // the 2 missing MUST NOT take slots, so the 8 newest verified survive
-        // and the 9th verified is truncated with partial=true!
-        let mut nine_subjects = vec![subj("domb", "ghost-a"), subj("domb", "ghost-b")];
-        for i in 0..9 {
-            nine_subjects.push(subj("domb", &format!("real-{i}")));
+        // t-many has 2 verified subjects more than are kept + 2 missing newer
+        // ones -> the 2 missing MUST NOT take slots, so the newest verified
+        // survive and the oldest, which the first message names; the 2 between
+        // them are truncated with partial=true!
+        const MANY: usize = MAX_SUBJECTS_PER_THREAD + 2;
+        let mut many_subjects = vec![subj("domb", "ghost-a"), subj("domb", "ghost-b")];
+        for i in 0..MANY {
+            many_subjects.push(subj("domb", &format!("real-{i}")));
         }
         script.neighbour_facts.insert(
-            "t-nine".to_owned(),
+            "t-many".to_owned(),
             NeighbourFacts {
-                explicit_subjects: nine_subjects,
+                explicit_subjects: many_subjects,
                 ..NeighbourFacts::default()
             },
         );
@@ -8737,7 +8750,7 @@ mod tests {
         bench.drives.verify_subject(srv_b, "domb", "graph-only-1");
         bench.drives.verify_subject(srv_b, "domb", "dir-1");
         bench.drives.verify_subject(srv_a, "doma", "file-a-1");
-        for i in 0..9 {
+        for i in 0..MANY {
             bench
                 .drives
                 .verify_subject(srv_b, "domb", format!("real-{i}"));
@@ -8815,13 +8828,13 @@ mod tests {
             "previously missing node must not materialize evidence retroactively"
         );
 
-        // 9 verified + 2 missing -> missing take 0 slots; newest 8 verified (real-0..real-7)
-        // survive and real-8 is truncated with partial=true.
+        // Missing take 0 slots; the newest verified survive with the oldest, and
+        // the two before it are truncated with partial=true.
         bench.clock.advance(GLOBAL_COOLDOWN_MS + 1);
-        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t-nine"))
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t-many"))
             .await
-            .expect("t-nine ok");
-        for i in 0..8 {
+            .expect("t-many ok");
+        for i in (0..MAX_SUBJECTS_PER_THREAD - 1).chain([MANY - 1]) {
             let snap = bench.companion.neighbours().snapshot_subjects_for_target(
                 &target_of(srv_b, "domb", &format!("real-{i}")),
                 ENVIRONMENT,
@@ -8830,17 +8843,16 @@ mod tests {
             );
             assert_eq!(snap.matches.len(), 1, "real-{i} must survive");
         }
-        assert!(bench
-            .companion
-            .neighbours()
-            .snapshot_subjects_for_target(
-                &target_of(srv_b, "domb", "real-8"),
+        for i in [MANY - 3, MANY - 2] {
+            let snap = bench.companion.neighbours().snapshot_subjects_for_target(
+                &target_of(srv_b, "domb", &format!("real-{i}")),
                 ENVIRONMENT,
                 conn_gen,
                 binding_rev,
-            )
-            .matches
-            .is_empty());
+            );
+            assert!(snap.matches.is_empty(), "real-{i} has no place");
+            assert!(snap.partial);
+        }
     }
 
     /// Rows of the drives change all day, by anybody's hand. What a
@@ -9093,7 +9105,9 @@ mod tests {
     /// The agent goes on while its conversation is read. Before anything of it
     /// was asked for, it is read as it stands then; later, nobody is given links
     /// of a moment that passed, and what its messages name is kept. A
-    /// conversation that did anything else meanwhile leaves nothing.
+    /// conversation that did anything else meanwhile leaves nothing, and neither
+    /// does one that went on while keeper itself was switched off, disconnected
+    /// or given other drives.
     #[tokio::test]
     async fn a_reading_outlives_a_step_of_the_agent() {
         #[derive(Clone, Copy, Debug)]
@@ -9108,10 +9122,21 @@ mod tests {
             WentBack,
             Moved,
             Gone,
+            WentOnSwitchedOff,
+            WentOnRebound,
+            WentOnDisconnected,
         }
 
         for at in [At::Stamp, At::Facts, At::Drives] {
-            for then in [Then::WentOn, Then::WentBack, Then::Moved, Then::Gone] {
+            for then in [
+                Then::WentOn,
+                Then::WentBack,
+                Then::Moved,
+                Then::Gone,
+                Then::WentOnSwitchedOff,
+                Then::WentOnRebound,
+                Then::WentOnDisconnected,
+            ] {
                 let mut script = Script::connected();
                 script.projects = vec![
                     project("p1", Some("/drives/work/repo")),
@@ -9167,13 +9192,13 @@ mod tests {
 
                 let now_ms = bench.companion.now_ms();
                 let row = match then {
-                    Then::WentOn => ThreadRecord {
-                        active: true,
-                        ..thread("t1", "p1", 101)
-                    },
                     Then::WentBack => thread("t1", "p1", 99),
                     Then::Moved => thread("t1", "p2", 101),
                     Then::Gone => thread("t1", "p1", 100),
+                    _ => ThreadRecord {
+                        active: true,
+                        ..thread("t1", "p1", 101)
+                    },
                 };
                 let change = match then {
                     Then::Gone => Change::RowGone("t1".to_owned()),
@@ -9188,6 +9213,14 @@ mod tests {
                     slot.invalidate_thread_changed(&row, now_ms);
                 }
                 bench.companion.notices().moved();
+                match then {
+                    Then::WentOnSwitchedOff => bench.switch.turn(false),
+                    Then::WentOnRebound => bench.companion.neighbours_rebound(),
+                    Then::WentOnDisconnected => {
+                        let _ = crate::connect::disconnect(&bench.companion).await;
+                    }
+                    _ => {}
+                }
                 drop(held);
                 if let Some(go) = release {
                     go();
@@ -9620,8 +9653,10 @@ mod tests {
             heap
         };
 
-        // 1. > 8 subjects on one thread truncates to 8 and marks partial.
-        let many: Vec<SubjectNodeKey> = (0..12).map(|i| key(&format!("n-{i}"))).collect();
+        // 1. More subjects on one thread than are kept truncates and marks partial.
+        let many: Vec<SubjectNodeKey> = (0..MAX_SUBJECTS_PER_THREAD + 4)
+            .map(|i| key(&format!("n-{i}")))
+            .collect();
         idx.replace_thread(
             0,
             0,
@@ -9643,6 +9678,8 @@ mod tests {
         );
         assert_eq!(idx.total_bytes, independent_retained_bytes(&idx));
         assert!(idx.total_bytes <= MAX_SUBJECT_INDEX_BYTES);
+        // Twenty such conversations fit beside each other.
+        assert!(idx.total_bytes * 20 <= MAX_SUBJECT_INDEX_BYTES);
 
         // 2. 64-thread LRU eviction: insert t0..t63, touch t0, insert t64 -> t1 evicted, t0 kept!
         idx.clear_all();

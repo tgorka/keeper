@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_companion_api::{
@@ -18,7 +18,7 @@ use keeper_testkit::companion::{
     Command, FakeCompanionServer, RecordedHome, Script, ENVIRONMENT, HOLDS_UNTIL_MS, WINDOW_CODE,
 };
 
-use crate::bench::{settle, soon, Bench, Planted};
+use crate::bench::{at_rest, settle, soon, Bench, Planted};
 use crate::health::Stopped;
 use crate::{
     about_node, connect, history, index, neighbours, organize, send, settings, status, transcript,
@@ -1054,7 +1054,7 @@ fn row(id: &str) -> ThreadRecord {
 /// The start and stop hooks: the run follows the switch, a stop is quick,
 /// what was read of the server is forgotten and what history remembers is
 /// not, and a page that waits is told.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_run_starts_and_stops_with_the_switch() {
     let bench = Bench::new(Script::connected());
     bench.switch.turn(false);
@@ -1100,19 +1100,38 @@ async fn the_run_starts_and_stops_with_the_switch() {
     );
     assert_eq!(companion.saved("t2"), None);
 
+    // A page is told that the list is live no more once the run lets go of the
+    // server, and once again when the stop has forgotten what was read. What is
+    // there is looked at in the midst of each telling, before anybody runs.
+    let found: Arc<Mutex<Vec<bool>>> = Arc::default();
+    companion.notices().look_when_moved({
+        let (companion, found) = (Arc::downgrade(companion), Arc::clone(&found));
+        move || {
+            let companion = companion.upgrade().expect("it is there");
+            let known = companion.environment().is_some() || companion.health().of(DRIVE).is_some();
+            found.lock().expect("not poisoned").push(known);
+        }
+    });
     let seen = companion.notices().revision();
-    let waiting = Arc::clone(companion);
-    let waiting = tokio::spawn(async move { waiting.notices().passes(seen).await });
+    let waiting = tokio::spawn({
+        let companion = Arc::clone(companion);
+        async move { companion.notices().passes(seen).await }
+    });
     settle().await;
     bench.switch.turn(false);
     soon(waiting).await.expect("told of the stop");
-    // What the start had still to tell may have come first.
     soon(async {
         while companion.environment().is_some() || companion.health().of(DRIVE).is_some() {
             tokio::task::yield_now().await;
         }
     })
     .await;
+    at_rest().await;
+    assert_eq!(
+        found.lock().expect("not poisoned").last(),
+        Some(&false),
+        "it is told after all is forgotten"
+    );
     assert_eq!(companion.environment(), None);
     companion.listing(|listing| {
         assert_eq!(listing.threads().count(), 0);

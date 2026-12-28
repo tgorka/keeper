@@ -8357,14 +8357,15 @@ async fn what_the_only_reading_named_is_found_though_the_agent_went_on() {
     k.end().await;
 }
 
-/// A conversation whose beginning was not read may be about any note, which is
-/// said until it is read from there, or gone. How much of the rest was read is
-/// no matter here: a long conversation makes no other answer incomplete.
+/// A conversation of which a message of the person's was not read may be about
+/// any note, which is said until it is read whole, or gone. How many of its links
+/// were read is no matter here: a long conversation makes no other answer
+/// incomplete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_not_known_of_a_conversation_ends_with_a_reading_or_with_it() {
     let mut k = AskedAbout::new().await;
     let [_, _, note, same_drive, _, _] = AskedAbout::ids();
-    let read_from_its_beginning = |k: &AskedAbout, read: bool| {
+    let read_whole = |k: &AskedAbout, read: bool| {
         k.fake.script(|script| {
             let facts = script.neighbour_facts.get_mut(AskedAbout::THREAD);
             let facts = facts.expect("its facts");
@@ -8379,7 +8380,7 @@ async fn what_is_not_known_of_a_conversation_ends_with_a_reading_or_with_it() {
     // makes an answer incomplete by itself.
     let later = |k: &AskedAbout| k.clock.advance(6_000);
 
-    read_from_its_beginning(&k, false);
+    read_whole(&k, false);
     let _ = k.open().await;
     assert_eq!(partial(k.answer_about(&note).await), true);
     let edited = json!({"id": same_drive, "revision": "r2", "updated_seq": "2"});
@@ -8391,11 +8392,11 @@ async fn what_is_not_known_of_a_conversation_ends_with_a_reading_or_with_it() {
         true,
         "still not known"
     );
-    read_from_its_beginning(&k, true);
+    read_whole(&k, true);
     k.open_later().await;
     assert_eq!(partial(k.answer_about(&note).await), false, "it names none");
 
-    read_from_its_beginning(&k, false);
+    read_whole(&k, false);
     k.open_later().await;
     assert_eq!(partial(k.answer_about(&note).await), true);
     k.told_by_server(Change::RowGone(AskedAbout::THREAD.to_owned()))
@@ -13080,7 +13081,7 @@ async fn story_3_4_damaged_file_metadata_never_widens_to_graph_only() {
 /// active-target verifier (supporting files, directories, and graph-only
 /// concepts), refuses duplicate domains as `Ambiguous`, returns `Absent` for
 /// missing targets without borrowing another domain's server, and keeps
-/// nonexistent nodes from consuming the 8-subject cap or materializing later.
+/// nonexistent nodes from consuming the cap on subjects or materializing later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers() {
     use keeper_ports::companion::{
@@ -13107,7 +13108,9 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
     let n_dup = about_ulid(205);
     let n_missing_later = about_ulid(290);
     let n_missing_other = about_ulid(291);
-    let n_nine: Vec<String> = (300..309).map(about_ulid).collect();
+    // Two more than are kept of one conversation.
+    let kept = keeper_companion::neighbours::MAX_SUBJECTS_PER_THREAD;
+    let n_many: Vec<String> = (300..302 + kept as u64).map(about_ulid).collect();
 
     let dir_a = tempfile::tempdir().unwrap();
     let hq_a = holding_quiet_linked_at(server_a, dir_a.path(), "work", |path| {
@@ -13209,13 +13212,13 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
             None,
         );
         seed_kg_file_ref(&conn, "harbor", &e_file_b, &n_file_b, "Resource");
-        for (i, nid) in n_nine.iter().enumerate() {
+        for (i, nid) in n_many.iter().enumerate() {
             seed_kg_node(
                 &conn,
                 "harbor",
                 nid,
                 "Concept",
-                &format!("Nine {i}"),
+                &format!("Many {i}"),
                 "{}",
                 "active",
                 None,
@@ -13311,8 +13314,9 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
         ]
     );
 
-    // End-to-end through `Companion`: 2 missing + 9 verified subjects -> the 2
-    // missing take 0 slots, the 8 newest verified survive with exact `server_b`,
+    // End-to-end through `Companion`: 2 missing + more verified subjects than are
+    // kept -> the 2 missing take 0 slots, the newest verified survive with exact
+    // `server_b`, the oldest with them, which the first message names,
     // and inserting `n_missing_later` into SQLite later does NOT create evidence!
     let slot = slot();
     let (store, _lock) = fill(slot, dir_a.path());
@@ -13333,17 +13337,17 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
         updated_at_ms: 500,
         ..ThreadRecord::default()
     }];
-    let mut nine_plus_missing = vec![
+    let mut many_plus_missing = vec![
         link("harbor", &n_missing_later),
         link("harbor", &n_missing_other),
     ];
-    for nid in &n_nine {
-        nine_plus_missing.push(link("harbor", nid));
+    for nid in &n_many {
+        many_plus_missing.push(link("harbor", nid));
     }
     script.neighbour_facts.insert(
         "t-verified-subjects".to_owned(),
         NeighbourFacts {
-            explicit_subjects: nine_plus_missing,
+            explicit_subjects: many_plus_missing,
             ..NeighbourFacts::default()
         },
     );
@@ -13393,13 +13397,14 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
     .await
     .expect("neighbours ok");
 
-    // 1st..8th verified survive on `server_b`; 9th is cut by the 8-slot cap.
+    // The newest and the oldest survive on `server_b`; what has no place between
+    // them is cut.
     let first_vm = keeper_companion::about_node::about_node(
         &companion,
         keeper_companion_api::AboutNodeInput {
             server: server_b.to_owned(),
             domain: "harbor".to_owned(),
-            node_id: n_nine[0].clone(),
+            node_id: n_many[0].clone(),
         },
     )
     .await
@@ -13409,20 +13414,32 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
     assert!(first_vm.partial);
 
     clock.advance(500);
-    let ninth_vm = keeper_companion::about_node::about_node(
+    let cut_vm = keeper_companion::about_node::about_node(
         &companion,
         keeper_companion_api::AboutNodeInput {
             server: server_b.to_owned(),
             domain: "harbor".to_owned(),
-            node_id: n_nine[8].clone(),
+            node_id: n_many[kept].clone(),
         },
     )
     .await
-    .expect("ninth subject resolves as node but has no live row");
+    .expect("a subject that was cut resolves as node but has no live row");
     assert!(
-        ninth_vm.rows.is_empty(),
-        "9th verified subject must be cut by the 8-subject cap"
+        cut_vm.rows.is_empty(),
+        "a verified subject beyond the cap must be cut"
     );
+    clock.advance(500);
+    let oldest_vm = keeper_companion::about_node::about_node(
+        &companion,
+        keeper_companion_api::AboutNodeInput {
+            server: server_b.to_owned(),
+            domain: "harbor".to_owned(),
+            node_id: n_many[kept + 1].clone(),
+        },
+    )
+    .await
+    .expect("what the first message names");
+    assert_eq!(oldest_vm.rows.len(), 1);
 
     // Wrong server (`server_a`) must NEVER match `harbor`!
     clock.advance(500);
@@ -13431,7 +13448,7 @@ async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers(
         keeper_companion_api::AboutNodeInput {
             server: server_a.to_owned(),
             domain: "harbor".to_owned(),
-            node_id: n_nine[0].clone(),
+            node_id: n_many[0].clone(),
         },
     )
     .await

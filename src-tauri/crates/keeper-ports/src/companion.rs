@@ -357,6 +357,13 @@ pub enum Role {
 /// (Story 3.4).
 pub const ABOUT_SUBJECT_MAX_BYTES: usize = 1_024;
 
+/// Most subjects kept of one conversation (Story 3.4).
+pub const ABOUT_SUBJECTS_KEPT: usize = 64;
+
+/// Most distinct subjects read of one conversation, before it is known which
+/// of them are there: one that is gone takes no place among those kept.
+pub const ABOUT_SUBJECTS_READ: usize = 128;
+
 /// Maximum Unicode scalar characters allowed in a quoted subject title
 /// (matches TypeScript `TITLE_MAX`, Story 3.4).
 pub const ABOUT_SUBJECT_TITLE_MAX_CHARS: usize = 120;
@@ -1353,13 +1360,15 @@ pub struct NeighbourFacts {
     pub note_tokens: Vec<NeighbourNoteToken>,
     /// Validated canonical explicit node subjects parsed from line 1 of
     /// completed local direct-user messages, newest first and deduplicated by
-    /// canonical URI (Story 3.4); omitted from [`std::fmt::Debug`]. The first
-    /// such message's is among them however long the conversation is.
+    /// canonical URI (Story 3.4); omitted from [`std::fmt::Debug`]. Read of
+    /// every such message, wherever it stands and however long it is, up to
+    /// [`ABOUT_SUBJECTS_READ`]. Where they are more than [`ABOUT_SUBJECTS_KEPT`],
+    /// what the first message names stands last, and is kept.
     pub explicit_subjects: Vec<AboutSubjectLink>,
-    /// Whether that first message, where the person says what the conversation
-    /// is about, could not be read, or more was named than is kept: what the
-    /// conversation is about is then not fully known. A part missing further on
-    /// makes the rest `partial`, not this.
+    /// Whether a subject may be missing from them: a message was not there or
+    /// came without its text, or more were named than are read. One that still
+    /// waits to be taken up is no such message. What limits the rest makes that
+    /// `partial`, not this.
     pub subjects_partial: bool,
     /// `true` when any snapshot bound cut entries or the server reported omitted text/files.
     pub partial: bool,
