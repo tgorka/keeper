@@ -920,7 +920,8 @@
     grid-column: 1 / -1;
   }
 
-  .journey-topline[data-search="open"] > :is(.journey-breadcrumb, .journey-map-options) {
+  .journey-topline[data-search="open"]
+    > :is(.journey-breadcrumb, .journey-places, .journey-map-options) {
     opacity: 0;
     pointer-events: none;
   }

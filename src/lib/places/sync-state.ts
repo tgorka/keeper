@@ -140,18 +140,27 @@ const NOT_SENT: readonly WriteBackProblem[] = [
   "failed",
 ];
 
+/** Where `DomainSync` lists a file that was not sent: in the domain's queue, or among a drive's own. */
+export type NotSentAt = { requestId: string } | { drive: string; path: string };
+
 export interface Refused {
   id: string;
   name: string;
   /** Rust's reason. */
   sentence: string;
+  at: NotSentAt;
 }
 
 /** The files of `drive` the server refused, or its folder here could not send. */
 export function refusedOf(domain: DomainSyncVm, drive: DriveSyncVm): Refused[] {
   const queued = domain.queue.items
     .filter((put) => put.drive === drive.drive && put.refused)
-    .map(({ requestId, name, sentence }) => ({ id: `sync:refused:${requestId}`, name, sentence }));
+    .map(({ requestId, name, sentence }) => ({
+      id: `sync:refused:${requestId}`,
+      name,
+      sentence,
+      at: { requestId },
+    }));
   // A refused put is named by its folder's card too: once is enough.
   const known = new Set(queued.map(({ name }) => name));
   const kept = (drive.card.writeBack?.problems ?? [])
@@ -160,6 +169,7 @@ export function refusedOf(domain: DomainSyncVm, drive: DriveSyncVm): Refused[] {
       id: `sync:refused:${domain.domain}:${drive.drive}:${escaped ?? path}`,
       name: fileName(escaped ?? path),
       sentence,
+      at: { drive: drive.drive, path },
     }));
   return [...queued, ...kept];
 }

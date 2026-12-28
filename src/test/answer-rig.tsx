@@ -137,12 +137,15 @@ export const MOMENTS = [
   "while its write is under way",
   "just as it was typed",
 ] as const;
-/** Come to `moment` with what was typed in `page`, `then` do something, and wait until all is over: what was offered here since. */
+/** `typing` in `page`, and at `moment` `then` something else; wait until all is over: what was offered here since. */
 export async function at(
   moment: (typeof MOMENTS)[number],
+  typing: () => unknown,
   then: () => unknown,
   page = PAGE,
 ): Promise<string[]> {
+  if (moment === "while its write is under way") keeper.waits = [];
+  typing();
   if (moment === "after keeper asked for it") {
     // keeper was about to quit, and the person stayed.
     expect(await asked("quitting", page)).toBe(true);
@@ -151,10 +154,8 @@ export async function at(
     await pauses();
     expect(kept()).toHaveLength(1);
   } else if (moment === "while its write is under way") {
-    keeper.waits = [];
     await pauses();
     expect(keeper.waits).toHaveLength(1);
-  } else {
     expect(kept()).toEqual([]);
   }
   const offered: string[] = [];

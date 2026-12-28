@@ -23,7 +23,7 @@ import { HeldWords, markPreAnswerEdit, type Turn, turnNow } from "./kept-texts";
 /** Unsaved text and what it belongs to: a key no other thing a person edits has. */
 export interface Unsaved {
   key: string;
-  kind?: "session" | "note" | "node" | "file";
+  kind?: "session" | "note" | "node" | "file" | "message";
   text: string;
   /** What the text was before the person changed it, for an editor that must see it moved. */
   base?: string;
@@ -112,15 +112,17 @@ const defaultNameFor = (kind?: Unsaved["kind"]) =>
       ? "Session draft"
       : kind === "node"
         ? "Node edit"
-        : "Recording note";
+        : kind === "message"
+          ? "Message"
+          : "Recording note";
 
 const domainFor = (kind?: Unsaved["kind"]) =>
   kind === "file"
     ? "file:embed"
     : kind === "session"
       ? "session"
-      : kind === "node"
-        ? "node"
+      : kind === "node" || kind === "message"
+        ? kind
         : "recording";
 
 /**

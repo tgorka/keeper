@@ -3,6 +3,7 @@
  * so `river-view` guards `graph.search` without pulling the parser into its initial chunk.
  */
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
+import { platformStore } from "@/lib/stores/platform";
 
 /** Text that begins as a Cypher query does, after optional comments. */
 export const CLAUSE =
@@ -17,6 +18,10 @@ export const isQuery = (text: string): boolean => CLAUSE.test(text);
 export const isSlashSyntax = (trimmed: string): boolean =>
   /^\/(?:[\p{L}\p{N}-][^\s/]*)?(?=\s|$)/u.test(trimmed);
 
+/** `>` and what follows it: the palette's commands, which the bar has too. A phone and a tablet have none, and there it is text. */
+export const isOwnCommand = (text: string): boolean =>
+  text.trimStart().startsWith(">") && platformStore.getState().disclosure === null;
+
 /** The word before the first `::`, when `text` is one word with one; `null` otherwise. */
 const headOf = (trimmed: string): string | null => {
   const at = trimmed.indexOf("::");
@@ -25,7 +30,7 @@ const headOf = (trimmed: string): string | null => {
 
 /**
  * Whether `text` is a command or an attempt at one, which must never reach `graph.search`
- * (C3-REQ-05): `/name`, or `module::…` with a module or an alias keeper knows. Anything else is
+ * (C3-REQ-05): `/name`, `>` and a command of the palette's, or `module::…` with a module or an alias keeper knows. Anything else is
  * searched for: a plain word that is also an alias (`recording`), and code (`std::vec`). With
  * `prefix`, also a word that Tab can complete to a command.
  */
@@ -36,7 +41,7 @@ export function isCommandInput(
 ): boolean {
   const trimmed = text.trim();
   if (trimmed === "" || CLAUSE.test(trimmed)) return false;
-  if (isSlashSyntax(trimmed)) return true;
+  if (isSlashSyntax(trimmed) || isOwnCommand(trimmed)) return true;
   const named = (test: (name: string) => boolean) =>
     commands.some(({ module, aliases }) =>
       [module, ...aliases].some((name) => !name.startsWith("/") && test(name.toLowerCase())),

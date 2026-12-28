@@ -201,8 +201,7 @@ describe("beside another window", () => {
   )("is offered there neither while it is typed nor once it was given up, %s", async (moment) => {
     const { container } = render(<Page />);
     const other = await opensAnother("topic");
-    type(other.field, WORDS);
-    const offered = await at(moment, other.cancels, 8);
+    const offered = await at(moment, () => type(other.field, WORDS), other.cancels, 8);
     expect(kept()).toEqual([]);
     expect(offered).toEqual([]);
     expect(container).toHaveTextContent("");

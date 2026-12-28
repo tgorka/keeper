@@ -52,6 +52,7 @@ import {
   notesSpaceTouch,
 } from "@/lib/ipc/client";
 import { ALL_SPACE_ID } from "@/lib/notes/all-spaces";
+import { tellNoteGone } from "@/lib/notes/gone";
 import { captureSheetStore } from "@/lib/stores/capture-sheet";
 import { openCaptureWindow } from "@/lib/stores/capture-windows";
 import type { TagChip } from "@/lib/stores/notes-filters";
@@ -104,10 +105,26 @@ export async function createNote(
   spaceId: string | null = null,
   vaultId: string | null = activeVaultId(),
 ): Promise<NoteCreateVm | null> {
+  const created = await makeNote(spaceId, vaultId);
+  if (created !== null && vaultId !== null) {
+    panelsStore.getState().setActiveTarget({ kind: "note", vaultId, noteId: created.note.id });
+  }
+  return created;
+}
+
+/**
+ * The making alone, for whoever shows the note elsewhere than in a panel: the map's file frame
+ * (`src/lib/open-note.ts`). No panel may hold it then, or an empty one would stay in the vault when it is
+ * closed (`mayDiscard` in `use-notes-body.ts`).
+ */
+export async function makeNote(
+  spaceId: string | null = null,
+  vaultId: string | null = activeVaultId(),
+): Promise<NoteCreateVm | null> {
   if (vaultId === null) {
     return null;
   }
-  const created = await notesCreate(vaultId, {
+  return await notesCreate(vaultId, {
     title: null,
     body: null,
     template: null,
@@ -116,18 +133,20 @@ export async function createNote(
     space: spaceId,
     spaceVaultId: spaceId === null ? null : vaultId,
   });
-  panelsStore.getState().setActiveTarget({ kind: "note", vaultId, noteId: created.note.id });
-  return created;
 }
 
-/** Open today's journal entry, creating it from the template if needed (FR-99). */
-export async function openJournalToday(): Promise<NoteRefVm | null> {
+/** Today's journal entry, created from the template if needed (FR-99), shown nowhere yet. */
+export async function journalToday(): Promise<NoteRefVm | null> {
   const vaultId = activeVaultId();
-  if (vaultId === null) {
-    return null;
+  return vaultId === null ? null : await notesJournalToday(vaultId);
+}
+
+/** Open today's journal entry in a panel, creating it from the template if needed (FR-99). */
+export async function openJournalToday(): Promise<NoteRefVm | null> {
+  const ref = await journalToday();
+  if (ref !== null) {
+    panelsStore.getState().setActiveTarget({ kind: "note", vaultId: ref.vaultId, noteId: ref.id });
   }
-  const ref = await notesJournalToday(vaultId);
-  panelsStore.getState().setActiveTarget({ kind: "note", vaultId, noteId: ref.id });
   return ref;
 }
 
@@ -219,6 +238,7 @@ export async function deleteNote(vaultId: string, noteId: string): Promise<void>
   // explaining its absence would be keeper reporting the user's own action back
   // to them as a fault.
   panelsStore.getState().closeTarget({ kind: "note", vaultId, noteId });
+  tellNoteGone(vaultId, noteId);
 }
 
 /** Reveal a note's real path in the OS file manager (UX-DR38). */

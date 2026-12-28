@@ -11,8 +11,10 @@ import { InlineEdit } from "@/components/chat/room-people/inline-edit";
 import { NewGroup } from "@/components/chat/room-people/new-group";
 import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useSignOut } from "@/hooks/use-sign-out";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import * as ipc from "@/lib/ipc/client";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
+import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { conversationRoom } from "@/lib/ipc/messenger/window";
 import {
   accountsRestored,
@@ -27,6 +29,8 @@ import { resetKeptBetweenForTest } from "@/lib/kept-between";
 import { resetKeptTextsForTest, untold } from "@/lib/kept-texts";
 import { accountsStore } from "@/lib/stores/accounts";
 import { accountEnded, followRoom } from "@/lib/stores/one-room";
+import { proposedDraftsStore, restForTest } from "@/lib/stores/proposed-drafts";
+import { draftFixture, draftsFake } from "../../dev/messenger/drafts";
 import {
   account,
   asked,
@@ -37,6 +41,7 @@ import {
   kept,
   MOMENTS,
   Page,
+  pauses,
   settled,
   type,
 } from "./answer-rig";
@@ -56,6 +61,10 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 vi.mock("@/lib/ipc/messenger/window", async (original) => ({
   ...(await original<object>()),
   conversationRoom: vi.fn(async () => null),
+}));
+vi.mock("@/lib/ipc/messenger/addresses", async (original) => ({
+  ...(await original<object>()),
+  roomsAt: vi.fn(async () => []),
 }));
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { error: vi.fn(), info: vi.fn(), dismiss: vi.fn() }),
@@ -140,6 +149,29 @@ const PLACES: [string, () => ReactNode, () => HTMLElement | Promise<HTMLElement>
     },
   ],
   [
+    "a program's draft for one of its rooms",
+    () => {
+      const fake = draftsFake([draftFixture("d1")]);
+      resetCoreClientForTest({
+        call: (operation: string, input: unknown) => fake.operations[operation](input),
+      } as unknown as CoreClient);
+      const room = { accountId: "a", roomId: "!r", name: "Family", network: null, members: 3 };
+      vi.mocked(roomsAt).mockImplementation(
+        async (addresses) =>
+          addresses.map((address) => ({ address, rooms: [room] })) as unknown as Awaited<
+            ReturnType<typeof roomsAt>
+          >,
+      );
+      return <ApprovalPane />;
+    },
+    async () => {
+      const edit = await screen.findByRole("button", { name: "Edit" });
+      restForTest();
+      act(() => edit.click());
+      return screen.getByRole("textbox", { name: "Text of the draft" });
+    },
+  ],
+  [
     "a room's topic",
     () => (
       <InlineEdit
@@ -168,8 +200,12 @@ describe.each(PLACES)("%s", (_, draw, field) => {
   )("goes with the archive of its account, from the disk and from every list, %s", async (moment) => {
     render(<Page>{draw()}</Page>);
     await settled();
-    type(await field(), WORDS);
-    await at(moment, () => signOut(true));
+    const it = await field();
+    await at(
+      moment,
+      () => type(it, WORDS),
+      () => signOut(true),
+    );
     expect(kept()).toEqual([]);
     // What the editor still has of it is not kept again.
     await asked("quitting");
@@ -182,8 +218,12 @@ describe.each(PLACES)("%s", (_, draw, field) => {
   it.each(MOMENTS)("stays after a plain sign-out, for that account alone, %s", async (moment) => {
     render(<Page>{draw()}</Page>);
     await settled();
-    type(await field(), WORDS);
-    await at(moment, () => signOut(false));
+    const it = await field();
+    await at(
+      moment,
+      () => type(it, WORDS),
+      () => signOut(false),
+    );
     await restarts([account("b", "@bo:h")]);
     expect(kept()).toHaveLength(1);
     expect(list()).toBeNull();
@@ -191,6 +231,22 @@ describe.each(PLACES)("%s", (_, draw, field) => {
     act(() => accountsStore.getState().addAccount(account("a2", "@ana:h")));
     expect(await screen.findByRole("button", { name: "Unsaved text (1)" })).toBeVisible();
   });
+});
+
+it("does not stand in a program's draft for whoever signs in next", async () => {
+  const [, draw, field] = PLACES.find(([place]) => place.startsWith("a program's")) ?? PLACES[0];
+  render(<Page>{draw()}</Page>);
+  await settled();
+  type(await field(), WORDS);
+  await pauses();
+  expect(Object.values(proposedDraftsStore.getState().edits)).toEqual([WORDS]);
+  await signOut(false);
+  act(() => accountsStore.getState().addAccount(account("b", "@bo:h")));
+  await pauses();
+  expect(proposedDraftsStore.getState().edits).toEqual({});
+  expect(screen.queryByText(WORDS)).toBeNull();
+  expect(list()).toBeNull();
+  expect(kept()).toHaveLength(1);
 });
 
 it("is over though keeper was ended between the sign-out and its end", async () => {

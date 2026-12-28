@@ -25,7 +25,11 @@ type Counts = Record<string, number>;
 
 /** Marked `KEPT` by hand, and how often: where its words are kept. Each names what registers it. */
 const KEPT_BY: Record<string, [number, string]> = {
-  "components/approval/drafted-section.tsx": [1, "lib/stores/proposed-drafts.ts: keepsTextsOf("],
+  "components/approval/drafted-section.tsx": [1, "lib/stores/proposed-drafts.ts: words.rescue("],
+  "components/approval/drafts-stone-body.tsx": [
+    1,
+    "components/approval/drafts-stone-body.tsx: useKeptDraft(",
+  ],
   "components/chat/composer.tsx": [1, "components/chat/composer.tsx: writesWhenAsked("],
   "components/companion-chat/companion-chat.tsx": [
     1,
@@ -138,7 +142,7 @@ const NOTHING: Record<string, [number, string]> = {
   "components/notes/media-picker-dialog.tsx": [1, SEARCH],
   "components/notes/search-field.tsx": [1, SEARCH],
   "components/notes/signed-popover.tsx": [1, SEARCH],
-  "components/recordings/recordings-pane.tsx": [4, SEARCH],
+  "components/recordings/recordings-browser.tsx": [4, SEARCH],
   "components/search/document-search-panel.tsx": [1, SEARCH],
   "components/search/search-panel.tsx": [4, SEARCH],
   "components/transcription/copy-clip.tsx": [2, "from when until when something is copied"],

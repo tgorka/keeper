@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { DraftedBy, LeadsAndCalls, readersOf, Theirs } from "@/lib/drafted-facts";
 import { isACommand } from "@/lib/drafted-text";
 import { KEPT } from "@/lib/field-marks";
@@ -32,6 +33,7 @@ import {
   standingOf,
   textOf,
   useDrafted,
+  useKeptEdit,
 } from "@/lib/stores/proposed-drafts";
 import { cn } from "@/lib/utils";
 
@@ -102,7 +104,8 @@ function Failed({ sentence }: { sentence: string }) {
   );
 }
 
-function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
+/** One draft whole, with all a person should know of it: here, and by itself on the Drafts stone. */
+export function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
   // `undefined` until the address was looked up.
   const rooms = useDrafted((state) => state.rooms[draft.room]);
   const edits = useDrafted((state) => state.edits);
@@ -144,6 +147,9 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
   const standing = standingOf(draft, sending);
   const text = textOf(draft, edits);
   const changed = text !== draft.text;
+  // A quit is asked about like that of any unsent text, and what an earlier run kept is there again.
+  useUnkeptFile(changed, `drafted ${draft.id}`, "message");
+  useKeptEdit(draft);
   const here = now ?? rooms?.[0];
   const looksAgain = read !== null && now !== undefined && !sameRoom(read, now);
   const busy = standing === "sending";
@@ -354,7 +360,7 @@ function AccountChoice({ accountId, phone }: { accountId: string; phone: boolean
   );
 }
 
-function Warns({ children }: { children: ReactNode }) {
+export function Warns({ children }: { children: ReactNode }) {
   return (
     <p role="status" className="flex items-start gap-2 text-foreground">
       <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-held" />

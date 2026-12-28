@@ -613,7 +613,9 @@ function useBack(chosen: boolean): void {
     const hear = (event: Event) => {
       if (!isBack(event)) return;
       const map = (event.target as Element).closest(".journey-view");
-      if (map?.querySelector(`[data-place-stone="${ID}"]`) == null) return;
+      const stone = map?.querySelector(`[data-place-stone="${ID}"]`);
+      // Under the list of all places the first Back is that list's.
+      if (stone == null || stone.closest("[inert]") !== null) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       choosePerson(null);

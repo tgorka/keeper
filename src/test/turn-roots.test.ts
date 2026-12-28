@@ -22,6 +22,8 @@ const ROOTS = {
 const HOLDS_WORDS = [
   "components/agents/session-view.tsx",
   "components/approval/approval-pane.tsx",
+  "components/approval/drafted-section.tsx",
+  "components/approval/drafts-stone-body.tsx",
   "components/chat/composer.tsx",
   "components/chat/room-people/inline-edit.tsx",
   "components/chat/room-people/new-group.tsx",

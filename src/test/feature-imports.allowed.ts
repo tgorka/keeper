@@ -86,7 +86,8 @@ export const ALLOWED: readonly string[] = [
   "recordings/recording-row.tsx -> recording/active-recording-banner",
   "recordings/recording-row.tsx -> transcription/transcribe-again",
   "recordings/recording-row.tsx -> transcription/transcription-job",
-  "recordings/recordings-pane.tsx -> transcription/transcript-viewer",
+  // The same edge as before: the list moved here out of `recordings-pane.tsx` (all-in-river E03-REQ-06).
+  "recordings/recordings-browser.tsx -> transcription/transcript-viewer",
   "settings/account-section.tsx -> account/account-setup-sheet",
   "settings/account-section.tsx -> account/account-share-sheet",
   "settings/account-section.tsx -> auth/sign-in-link",

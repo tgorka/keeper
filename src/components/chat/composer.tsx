@@ -74,6 +74,7 @@ import { useSlashMenu } from "@/hooks/use-slash-menu";
 import {
   clearDraft,
   DraftsAtOnce,
+  isKeptAs,
   keepDraft,
   loadDraft,
   markChatDraftQueued,
@@ -290,14 +291,6 @@ const DRAFT_SAVE_DEBOUNCE_MS = 200;
  * mirroring runs off the keystroke path and is best-effort.
  */
 const DRAFT_MIRROR_DEBOUNCE_MS = 1000;
-
-/** So many characters of a draft Rust keeps, with a note after them (`cap_draft_body`). */
-const DRAFT_KEEPS = 16_384;
-
-/** Whether a kept draft that reads `row` is `text`. */
-const isKeptAs = (row: string, text: string | null): boolean =>
-  row === text ||
-  (text !== null && text.length > DRAFT_KEEPS && row.startsWith(text.slice(0, DRAFT_KEEPS)));
 
 /** `back`, which Undo gave back, before `theirs`, which has it already where it stands there first. */
 const givenBack = (back: string, theirs: string): string => {
