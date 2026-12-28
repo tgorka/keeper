@@ -110,6 +110,8 @@ function questionSentence({ why, none }: PlaceQuestion, before = "The drive"): s
       return "Who reads the drive chosen last on this device has changed. Choose again where this state goes.";
     case "readers_differ":
       return `Who reads ${before} has changed meanwhile. This state was not saved. Choose again where it goes.`;
+    case "not_own":
+      return `${before} is no longer your own drive. This state was not saved. Choose again where it goes.`;
     case "gone": {
       const gone = none ? whyNoDrive(none) : `Nothing can be saved to ${before} right now.`;
       return `${gone} This state was not saved. Choose again where it goes.`;
@@ -251,7 +253,9 @@ export function SaveForm({
         why =
           changed === "readers_differ"
             ? `Who reads ${label} has changed since, so keeper sent nothing there.`
-            : `${none ? whyNoDrive(none) : `Nothing can be saved to ${label} right now.`} keeper sent nothing.`;
+            : changed === "not_own"
+              ? `${label} is no longer your own drive, so keeper sent nothing there.`
+              : `${none ? whyNoDrive(none) : `Nothing can be saved to ${label} right now.`} keeper sent nothing.`;
       }
     } catch (error: unknown) {
       logSaved("a2ui.save_places", error);
@@ -450,7 +454,7 @@ export function SaveForm({
     );
   }
   const { places, question: asks, before, earlier } = asked;
-  const anew = asks.why === "gone" || asks.why === "readers_differ";
+  const anew = ["gone", "readers_differ", "not_own"].includes(asks.why);
   const drawnBy = place === null ? null : originSentence(origin, place);
   return (
     <form

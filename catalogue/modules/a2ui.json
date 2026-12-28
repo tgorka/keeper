@@ -1838,7 +1838,7 @@
             "description": "What an agent says of itself as it draws a panel (`a2ui.surface_upsert`).",
             "properties": {
               "agent": {
-                "description": "The name you go by, one line of at most `a2uiOriginNameMaxBytes`.",
+                "description": "The name you go by, one line of at most `a2uiOriginNameMaxBytes`. One that\nholds your conversation's id is refused (`a2ui_origin`): say a name, the\nconversation is known.",
                 "type": [
                   "string",
                   "null"

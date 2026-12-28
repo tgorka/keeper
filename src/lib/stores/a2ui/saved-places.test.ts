@@ -106,6 +106,7 @@ describe("what the file says of who drew the panel, as the question tells it", (
     ["a name", { told_by: "agent", agent: "Sedge" } as const, NAME, NAME],
     ["a conversation", conversation, ID, null],
     ["both", { ...conversation, agent: "Sedge" }, ID, NAME],
+    ["a name that holds the id", { ...conversation, agent: "Sedge of THREAD-1" }, ID, null],
   ])("%s", (_, origin, alone, withOthers) => {
     expect(originSentence(origin, { own: true })).toBe(alone);
     expect(originSentence(origin, { own: false })).toBe(withOthers);
@@ -204,8 +205,13 @@ describe("the drive as the save is pressed", () => {
     if (!own) throw new Error("the own one");
     drive.setDomains([{ ...OWN, kind: "group" }]);
     expect(await askedAtTheSave(drive.client, own)).toMatchObject({
-      question: { why: "readers_differ", place: null },
+      question: { why: "not_own", place: null },
     });
+    // The other way round nothing in the file is for fewer than were shown.
+    const group = (await savePlaces(drive.client)).places[0];
+    if (!group) throw new Error("the group's");
+    drive.setDomains([OWN]);
+    expect(await askedAtTheSave(drive.client, group)).toMatchObject({ same: { own: true } });
   });
 
   it.each([

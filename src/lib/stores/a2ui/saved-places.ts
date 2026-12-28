@@ -156,10 +156,13 @@ export function originSentence(
   origin: A2uiPanelOrigin | null,
   { own }: Pick<DrivePlace, "own">,
 ): string | null {
-  if (own && origin?.t3_thread !== undefined) {
+  const { agent, t3_thread: thread } = origin ?? {};
+  if (own && thread !== undefined) {
     return "The file also says who drew this panel, and names the T3 conversation by its id.";
   }
-  return origin?.agent === undefined ? null : "The file also says which agent drew this panel.";
+  // A name that holds the id is left out with it.
+  const isId = thread !== undefined && agent?.toLowerCase().includes(thread.toLowerCase());
+  return agent === undefined || isId ? null : "The file also says which agent drew this panel.";
 }
 
 // ── The choice of this device ───────────────────────────────────────────────────────────────────
@@ -217,11 +220,11 @@ export async function rememberPlace(place: DrivePlace): Promise<void> {
 export interface PlaceQuestion {
   /**
    * `first`: this device saved to no drive yet, or that one is gone. `readers_changed`: others read it
-   * now than when it was chosen. `kept`: the choice stands, and is only shown. The other two are asked at
-   * the save itself, which was not done: `readers_differ` from those that were shown, and `gone`, the drive
-   * takes no panel any more.
+   * now than when it was chosen. `kept`: the choice stands, and is only shown. The other three are asked at
+   * the save itself, which was not done: `readers_differ` from those that were shown; `not_own`, nobody else
+   * reads it yet, but it is the person's own drive no more; and `gone`, the drive takes no panel any more.
    */
-  readonly why: "first" | "readers_changed" | "kept" | "readers_differ" | "gone";
+  readonly why: "first" | "readers_changed" | "kept" | "readers_differ" | "not_own" | "gone";
   /** What is proposed; `null` where the person has to say it: never a drive others read. */
   readonly place: DrivePlace | null;
   /** Of `gone`: why no drive takes one, where none does. */
@@ -245,9 +248,10 @@ export async function askedAtTheSave(
     return { places, question: { why: "gone", place: null, ...(why && { none: why }) } };
   }
   const [before, after] = await Promise.all([readersMark(shown.readers), readersMark(now.readers)]);
-  // What the file says of its panel goes by whose the drive is, so that has to be as it was too.
-  if (before === after && shown.own === now.own) return { same: now };
-  return { places, question: { why: "readers_differ", place: null } };
+  if (before !== after) return { places, question: { why: "readers_differ", place: null } };
+  // What the file says of its panel was made for a drive of the person's own.
+  if (shown.own && !now.own) return { places, question: { why: "not_own", place: null } };
+  return { same: now };
 }
 
 export async function askedPlace(places: readonly DrivePlace[]): Promise<PlaceQuestion> {

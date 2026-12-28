@@ -830,6 +830,25 @@
           ]
         },
         {
+          "name": "an origin whose name holds its conversation's id, in other letters and with a hidden one between",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c3_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": {
+                  "agent": "Sedge of THREAD:\u200bSub%3a1",
+                  "t3_thread": "thread:sub%3A1"
+                }
+              },
+              "expect": { "code": "INVALID_ARGUMENT", "reason": "a2ui_origin" }
+            }
+          ]
+        },
+        {
           "name": "an origin of an environment without a conversation",
           "steps": [
             {

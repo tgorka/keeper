@@ -1667,7 +1667,11 @@ impl Store {
         if let Some(title) = &input.title {
             validate::scan(&Value::String(title.clone()), false)?;
         }
-        let said = input.origin.as_ref().map(origin::said).transpose()?;
+        let said = input
+            .origin
+            .as_ref()
+            .map(|said| origin::said(said, by_t3.as_ref()))
+            .transpose()?;
         validator.definition(&input.catalog_id, &input.components)?;
         // The digest of the catalog that validated it; none at v1's
         // baseline (E03-REQ-30, E03-REQ-31), always for a graph one.
