@@ -302,6 +302,8 @@ export interface JourneyShell {
    * (`ground.tsx`), for its dialogs ask: the web and a node's own window load nothing of it, and a phone's and a tablet's drawer has them.
    */
   accounts?(): Promise<ComponentType<MenuPartProps>>;
+  /** keeper's side menu, which Options shows and hides (E04-REQ-04). Absent where there is none, as `placesList` is. */
+  sideMenu?: { shown(): boolean; toggle(): void; chord(): string };
   /** Puts what stands in the river out of reach, from the press that asks for that list until the answer is called. Given wherever the
    * list is, and not imported: what the map loads first keeps its size. */
   coverRiver?(view: Element | null): () => void;

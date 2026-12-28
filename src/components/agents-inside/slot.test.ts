@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanionInsideRect } from "@/lib/ipc/companion-inside";
-import { followSlot, inTurn, type SlotFollower } from "./slot";
+import { DRAWN_BY_MS, DRAWN_FRAMES, followSlot, inTurn, type SlotFollower } from "./slot";
 
 /** jsdom lays nothing out: each element has the box it is given here. */
 const boxes = new Map<Element, [number, number, number, number]>();
@@ -18,6 +18,10 @@ const frame = async () => {
   const due = frames;
   frames = [];
   for (const run of due) run(0);
+};
+/** The frame in which the place is free, and those until that is drawn: the client comes with the last. */
+const comes = async () => {
+  for (let one = 0; one <= DRAWN_FRAMES; one += 1) await frame();
 };
 const put = (tag: string, box: [number, number, number, number], into: Element = document.body) => {
   const element = document.createElement(tag);
@@ -67,7 +71,7 @@ describe("the slot's place", () => {
     resized();
     window.dispatchEvent(new Event("resize"));
     expect(frames).toHaveLength(1);
-    await frame();
+    await comes();
     expect(said).toEqual([{ ...HERE, shown: true }]);
     resized();
     await frame();
@@ -90,7 +94,7 @@ describe("the slot's place", () => {
 
   it("is given up at once when the slot goes away, not a frame later", async () => {
     follower?.wants(true);
-    await frame();
+    await comes();
     follower?.stop();
     expect(last(said)).toEqual({ ...HERE, shown: false });
   });
@@ -103,10 +107,10 @@ describe("the slot's place", () => {
 
   it("re-sends shown after reset clears the cached placement", async () => {
     follower?.wants(true);
-    await frame();
+    await comes();
     expect(said).toEqual([{ ...HERE, shown: true }]);
     follower?.reset();
-    await frame();
+    await comes();
     expect(said).toEqual([
       { ...HERE, shown: true },
       { ...HERE, shown: true },
@@ -126,7 +130,7 @@ describe("a slot on the map's stone", () => {
     said = [];
     follower = followSlot(slot, (place) => said.push(place), undefined, least);
     follower.wants(true);
-    await frame();
+    await comes();
     expect(last(said)?.shown).toBe(true);
   });
 
@@ -141,7 +145,7 @@ describe("a slot on the map's stone", () => {
     expect(last(said)?.shown).toBe(false);
     boxes.set(slot, [350, 230, 640, 420]);
     resized();
-    await frame();
+    await comes();
     expect(last(said)?.shown).toBe(true);
   });
 
@@ -155,7 +159,7 @@ describe("a slot on the map's stone", () => {
       await frame();
       expect(last(said)?.shown).toBe(false);
       element.removeAttribute(name);
-      await frame();
+      await comes();
       expect(last(said)?.shown).toBe(true);
     }
   });
@@ -180,16 +184,88 @@ describe("a slot on the map's stone", () => {
     running = [
       { playState: "running", effect: { getComputedTiming: () => ({ endTime: Infinity }) } },
     ];
-    await frame();
+    await comes();
     expect(last(said)?.shown).toBe(true);
     expect(frames).toHaveLength(0);
+  });
+});
+
+describe("the way back", () => {
+  let over: HTMLElement;
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    follower?.wants(true);
+    await comes();
+    over = put("div", [0, 0, 1416, 910]);
+    await frame();
+    // It goes at once.
+    expect(last(said)?.shown).toBe(false);
+    said.length = 0;
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("waits until what the place is free in is drawn, and takes no longer", async () => {
+    over.remove();
+    for (let one = 0; one < DRAWN_FRAMES; one += 1) {
+      await frame();
+      expect(said).toEqual([]);
+    }
+    await frame();
+    expect(said).toEqual([{ ...HERE, shown: true }]);
+    // The clock has nothing more to say.
+    vi.advanceTimersByTime(DRAWN_BY_MS * 2);
+    expect(said).toHaveLength(1);
+  });
+
+  it("ends by the clock in a window that gets no frames, at the place it has by then", async () => {
+    over.remove();
+    await frame();
+    boxes.set(slot, [48, 40, 1368, 870]);
+    vi.advanceTimersByTime(DRAWN_BY_MS - 1);
+    expect(said).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(said).toEqual([{ ...HERE, x: 48, width: 1368, shown: true }]);
+  });
+
+  it("is none for what is hidden again meanwhile, by a frame or by the clock", async () => {
+    over.remove();
+    await frame();
+    put("div", [0, 0, 1416, 910]);
+    await comes();
+    vi.advanceTimersByTime(DRAWN_BY_MS * 2);
+    await comes();
+    expect(said).toEqual([]);
+  });
+
+  it("begins anew each time, and leads to the newest place", async () => {
+    for (let turn = 0; turn < 5; turn += 1) {
+      over.remove();
+      await frame();
+      over = put("div", [0, 0, 1416, 910]);
+      await frame();
+    }
+    expect(said).toEqual([]);
+    over.remove();
+    await frame();
+    boxes.set(slot, [48, 40, 1368, 870]);
+    resized();
+    await comes();
+    expect(said).toEqual([{ ...HERE, x: 48, width: 1368, shown: true }]);
+  });
+
+  it("is over when the slot goes away", async () => {
+    over.remove();
+    await frame();
+    follower?.stop();
+    vi.advanceTimersByTime(DRAWN_BY_MS * 2);
+    expect(said).toEqual([]);
   });
 });
 
 describe("something of keeper's over the slot", () => {
   beforeEach(async () => {
     follower?.wants(true);
-    await frame();
+    await comes();
     expect(last(said)?.shown).toBe(true);
   });
 
@@ -202,7 +278,7 @@ describe("something of keeper's over the slot", () => {
     await frame();
     expect(last(said)?.shown).toBe(false);
     dialog.remove();
-    await frame();
+    await comes();
     expect(last(said)).toEqual({ ...HERE, shown: true });
   });
 
@@ -229,7 +305,7 @@ describe("something of keeper's over the slot", () => {
     await frame();
     expect(last(said)?.shown).toBe(false);
     boxes.set(toast, [60, 820, 264, 60]);
-    await frame();
+    await comes();
     expect(last(said)?.shown).toBe(true);
   });
 
@@ -258,4 +334,24 @@ it("tells the shell one place at a time, and the newest last", async () => {
   expect(heard).toEqual([true]);
   answers.shift()?.();
   await vi.waitFor(() => expect(heard).toEqual([true, false]));
+});
+
+it("lets the keyboard into the client only after every place is said", async () => {
+  const heard: string[] = [];
+  const answers: (() => void)[] = [];
+  const say = inTurn((place) => {
+    heard.push(place.shown ? "shown" : "hidden");
+    return new Promise((done) => answers.push(done));
+  });
+  say.after(() => heard.push("at once"));
+  say({ ...HERE, shown: false });
+  say({ ...HERE, shown: true });
+  say.after(() => heard.push("dropped"));
+  say.after(() => heard.push("keyboard"));
+  // The shell forgets a keyboard asked for while it has the client hidden.
+  expect(heard).toEqual(["at once", "hidden"]);
+  answers.shift()?.();
+  await vi.waitFor(() => expect(heard).toEqual(["at once", "hidden", "shown"]));
+  answers.shift()?.();
+  await vi.waitFor(() => expect(heard).toEqual(["at once", "hidden", "shown", "keyboard"]));
 });

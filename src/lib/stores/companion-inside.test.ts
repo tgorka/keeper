@@ -19,6 +19,8 @@ import {
   companionWhere,
   detachCompanion,
   discardPendingCompanionDraft,
+  entered,
+  enterInside,
   followCompanionInside,
   followKeys,
   inClient,
@@ -739,6 +741,167 @@ describe("a key that is held", () => {
     cancel();
     key("keyup", "Enter");
     expect(cancelled).not.toHaveBeenCalled();
+  });
+});
+
+describe("the keyboard on its way into the client, with a shell that answers late", () => {
+  /** What the shell was told and has not done yet: it does it, and answers, when the test says so. */
+  let due: (() => void)[] = [];
+  let offKeys = () => {};
+  const THERE = { x: 40, y: 0, width: 900, height: 600, shown: true };
+  const AWAY = { ...THERE, shown: false };
+  const asks = () => fake.calls.filter(({ command }) => command === "focus").length;
+  const later = () => new Promise((done) => setTimeout(done, 0));
+  const answer = async () => {
+    due.shift()?.();
+    await later();
+  };
+  const answerAll = async () => {
+    while (due.length > 0) await answer();
+  };
+  const key = (type: string, code: string, repeat = false) =>
+    window.dispatchEvent(new KeyboardEvent(type, { code, key: code, repeat }));
+  const put = (html: string) => {
+    document.body.innerHTML = html;
+    return document.body.querySelector<HTMLElement>("[data-it]") as HTMLElement;
+  };
+
+  beforeEach(async () => {
+    offKeys = followKeys();
+    await follow();
+    due = [];
+    const place = fake.handlers.companion_inside_place;
+    fake.handlers.companion_inside_place = (input) =>
+      new Promise((done) => due.push(() => done(place(input))));
+  });
+  afterEach(() => {
+    offKeys();
+    document.body.innerHTML = "";
+  });
+
+  it("is asked for once the place that shows it is said, and not beside that", async () => {
+    placeInside(AWAY);
+    placeInside(THERE);
+    enterInside();
+    await answer();
+    expect(asks()).toBe(0);
+    await answer();
+    expect(asks()).toBe(1);
+    expect(fake.focused()).toBe(true);
+    // Once: the next place asks for nothing.
+    placeInside({ ...THERE, width: 800 });
+    await answerAll();
+    expect(asks()).toBe(1);
+  });
+
+  it("is kept while the client is hidden, and the newest alone", async () => {
+    placeInside(AWAY);
+    enterInside();
+    await answerAll();
+    placeInside({ ...AWAY, x: 0 });
+    enterInside();
+    await answerAll();
+    expect(asks()).toBe(0);
+    placeInside(THERE);
+    expect(asks()).toBe(0);
+    await answerAll();
+    expect(asks()).toBe(1);
+    expect(fake.focused()).toBe(true);
+  });
+
+  it("waits for the client that comes back, asked for since that went away", async () => {
+    placeInside(THERE);
+    enterInside();
+    placeInside(AWAY);
+    enterInside();
+    await answerAll();
+    expect(asks()).toBe(0);
+    placeInside(THERE);
+    await answerAll();
+    expect(asks()).toBe(1);
+    expect(fake.focused()).toBe(true);
+  });
+
+  it.each<[string, () => void]>([
+    ["a press or a key in keeper", () => entered()],
+    ["F6 out of the client", () => fake.leave()],
+    ["the focus on something else", () => put("<button data-it>Elsewhere</button>").focus()],
+    ["a field beside the client", () => put('<div data-whole=""><input data-it></div>').focus()],
+    ["a question", () => void put('<div data-it role="alertdialog">Leave it?</div>')],
+    [
+      "the client going away again",
+      () => {
+        placeInside(AWAY);
+        placeInside(THERE);
+      },
+    ],
+  ])("is given up for %s", async (_, goesOn) => {
+    placeInside(AWAY);
+    placeInside(THERE);
+    enterInside();
+    await answer();
+    goesOn();
+    await later();
+    await answerAll();
+    placeInside({ ...THERE, width: 800 });
+    await answerAll();
+    expect(asks()).toBe(0);
+  });
+
+  it.each([
+    ["its bar in the whole window", '<div data-whole=""><button data-it>List</button></div>'],
+    [
+      "its name on the stone",
+      '<div data-place-stone="conversation"><h3 data-it tabindex="-1">A talk</h3></div>',
+    ],
+  ])("is not given up for what keeper itself gives the focus to: %s", async (_, html) => {
+    const it = put(html);
+    placeInside(THERE);
+    enterInside();
+    it.focus();
+    await answerAll();
+    expect(fake.focused()).toBe(true);
+  });
+
+  it("is not given up for a question that was on its way out already", async () => {
+    put('<div data-it role="dialog">Go to…</div>');
+    placeInside(THERE);
+    enterInside();
+    await answerAll();
+    expect(fake.focused()).toBe(true);
+  });
+
+  it("lets no key in that is held, and none that was pressed since", async () => {
+    key("keydown", "Enter");
+    placeInside(THERE);
+    enterInside();
+    await answerAll();
+    key("keydown", "Enter", true);
+    await later();
+    expect(asks()).toBe(0);
+    key("keyup", "Enter");
+    await later();
+    expect(asks()).toBe(1);
+
+    placeInside({ ...THERE, width: 800 });
+    enterInside();
+    key("keydown", "KeyA");
+    await answerAll();
+    key("keyup", "KeyA");
+    placeInside(THERE);
+    await answerAll();
+    expect(asks()).toBe(1);
+  });
+
+  it("is given up for a press while the key that asked for it is still down", async () => {
+    placeInside(THERE);
+    await answerAll();
+    key("keydown", "F6");
+    enterInside();
+    entered();
+    key("keyup", "F6");
+    await answerAll();
+    expect(asks()).toBe(0);
   });
 });
 

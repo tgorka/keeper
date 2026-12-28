@@ -1,13 +1,16 @@
 /**
  * The shell's three states for the River ground (all-in-river AR/AD-5, E01-REQ-11).
  *
- * - `"not-yet"`: the shell registry has not answered yet.
- * - `"not-here"`: the River is absent from this build's registry, hidden by this device's home,
- *   gated off by capabilities, or failed to load/render.
+ * - `"not-yet"`: the shell registry has not answered yet, or has no River so far. The shell is drawn
+ *   from the first answer, which comes before this device's drives are bound, and the River joins it
+ *   with them (`shell-registry-follow.ts`), also on a device that has no drive and no account: only
+ *   its absence says nothing.
+ * - `"not-here"`: the River is hidden by this device's home, gated off by capabilities, failed to
+ *   load/render, or was there and went.
  * - `"there"`: the River is present and healthy; desktop views in `ROOMS` stand in rooms over it.
  *
- * When the state is `"not-yet"` or `"not-here"`, views open directly without `<Ground>` and the
- * side menu is forced visible (overriding any `ui.menu = hidden` preference in Epic 4).
+ * When the state is `"not-yet"` or `"not-here"`, views open directly without `<Ground>`. Whether the side
+ * menu stands beside them then is `sideMenuShows` (`@/lib/stores/side-menu`).
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
@@ -30,6 +33,8 @@ export interface RiverStateInput {
   capabilities: CapabilitiesState;
   hiddenViews: readonly string[];
   failed: boolean;
+  /** It was in the registry before: missing from it now, it went, and is not one that is still to join. */
+  hadRiver: boolean;
 }
 
 export interface RiverFailureState {
@@ -49,7 +54,8 @@ export const riverFailureStore = createStore<RiverFailureState>()((set) => ({
  * Whether a view stands out of sight under something of the map's, the list of places or the unfolded search: a chord that acts inside
  * that view would act on what nobody sees.
  */
-export const viewIsUnderMap = (): boolean => document.querySelector(".room[data-hidden]") !== null;
+export const viewIsUnderMap = (): boolean =>
+  document.querySelector(".room[data-hidden], [data-whole][data-hidden]") !== null;
 
 export interface RiverGroundState {
   /** Whether `<Ground>` (hosting the mounted River map and any room over it) is currently mounted. */
@@ -57,19 +63,25 @@ export interface RiverGroundState {
   setMounted: (mounted: boolean) => void;
   /** Unfolds the River's search from wherever the person is; `null` while no map stands that has one. */
   search: (() => void) | null;
+  /** Gives the focus to what the person is in: the view over the map, else what stands in the river. `null` while neither does. */
+  focus: (() => void) | null;
+  /** A view of `ROOMS` is drawn without its room, which failed: no bar with `Places` stands over it. */
+  roomless: boolean;
 }
 
 /**
  * Tracks whether `<Ground>` is actively mounted in the desktop shell.
  *
- * Non-room views (`keeperbook`, `companion`), narrowed `<768px` PhoneShell
- * layouts, and map/room error fallbacks unmount `<Ground>` even while `riverState === "there"`.
+ * Non-room views (`keeperbook`), narrowed `<768px` PhoneShell layouts, and map/room error fallbacks
+ * unmount `<Ground>` even while `riverState === "there"`. The companion's own view stands over it.
  * When `<Ground>` is not mounted, `river-view.tsx`'s flag listener is not installed, so Linux
  * `Alt+1..5` must stay live as view shortcuts rather than becoming dead keys.
  */
 export const riverGroundStore = createStore<RiverGroundState>()((set) => ({
   mounted: false,
   search: null,
+  focus: null,
+  roomless: false,
   setMounted: (mounted) => set((state) => (state.mounted === mounted ? state : { mounted })),
 }));
 
@@ -90,12 +102,16 @@ export function deriveRiverState({
   capabilities,
   hiddenViews,
   failed,
+  hadRiver,
 }: RiverStateInput): RiverState {
   if (registry === null) {
     return "not-yet";
   }
-  if (failed) {
+  if (failed || hiddenViews.includes(RIVER_VIEW)) {
     return "not-here";
+  }
+  if (!hadRiver && !registry.views.some(({ id }) => id === RIVER_VIEW)) {
+    return "not-yet";
   }
   const present = presentViews(registry, capabilities, hiddenViews);
   return present.some((entry) => entry.id === RIVER_VIEW) ? "there" : "not-here";
@@ -107,13 +123,16 @@ export function useRiverState(): RiverState {
   const capabilities = useCapabilitiesStore((s) => s);
   const hiddenViews = useHiddenViews();
   const failed = useStore(riverFailureStore, (s) => s.failed);
-  return deriveRiverState({ registry, capabilities, hiddenViews, failed });
+  const hadRiver = useShellRegistry((s) => s.hadRiver);
+  return deriveRiverState({ registry, capabilities, hiddenViews, failed, hadRiver });
 }
 
 /** Synchronous River state for non-React callers (shortcuts, global summon, home fallback). */
 export function currentRiverState(): RiverState {
+  const { registry, hadRiver } = shellRegistryStore.getState();
   return deriveRiverState({
-    registry: shellRegistryStore.getState().registry,
+    registry,
+    hadRiver,
     capabilities: capabilitiesStore.getState(),
     hiddenViews: hiddenViews(),
     failed: riverFailureStore.getState().failed,
@@ -123,7 +142,7 @@ export function currentRiverState(): RiverState {
 /**
  * Whether `Alt+1..5` belong to the River's flags rather than keeper's view chords 1..5
  * (AR/AD-9, E01-REQ-07). True on Linux while `<Ground>` is mounted and the River ground
- * is active (`"there"`). Non-room views (`keeperbook`, `companion`) and
+ * is active (`"there"`). Non-room views (`keeperbook`) and
  * narrowed PhoneShell unmount `<Ground>`, keeping `Alt+1..5` live there. macOS binds
  * `⌘1..5` for views and `Alt+1..5` for flags, so there is no collision there.
  */

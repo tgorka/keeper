@@ -9,8 +9,8 @@ use matrix_sdk::Client;
 use serde_json::{json, Value};
 
 use super::homeserver::{
-    bring, in_thread, message, page, room_state, sync, text, Drawn, Homeserver, Person, View, BEN,
-    ME,
+    bring, in_thread, message, page, room_state, sent_back, sync, text, Drawn, Homeserver, Person,
+    View, BEN, ME,
 };
 use crate::account::{AccountManager, Answers};
 use crate::send::MessageKind;
@@ -1029,11 +1029,7 @@ async fn the_first_answer_begins_a_thread() {
     lands_in(&sent[0], "$m20:h");
 
     // The server says it back.
-    let path = server.asked("/send/m.room.message/")[0].path.clone();
-    let mut back = message(ME, in_thread(text("me"), "$m20:h"), 21);
-    let txn = path.rsplit('/').next().expect("a transaction");
-    back["event_id"] = json!(format!("$sent-{txn}:h"));
-    let back = vec![back];
+    let back = vec![sent_back(&server.asked("/send/m.room.message/")[0], 21)];
     bring(&server, &client, sync(2, ROOM, Vec::new(), back, false)).await;
     room.drawn
         .until("one answer", |_| {

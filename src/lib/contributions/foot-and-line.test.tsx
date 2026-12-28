@@ -23,6 +23,7 @@ import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { sideMenuStore } from "@/lib/stores/side-menu";
 import { accountVm } from "@/test/account-fixture";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { homeVm } from "@/test/home-vm";
@@ -62,6 +63,8 @@ async function open() {
   });
   homeStore.getState().applyHome(homeVm());
   primaryViewStore.setState({ view: RIVER_VIEW });
+  // The foot is the menu's, which is hidden until somebody asks for it.
+  sideMenuStore.setState({ shown: true });
   render(<AppShell />);
   await screen.findByRole("list", { name: "All drives entries" });
   await settle();
