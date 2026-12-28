@@ -779,8 +779,10 @@ function menuFor({
       {
         kind: "item",
         id: "map-need",
-        label: need.short ?? need.text,
-        hint: need.short && need.text,
+        // Incognito's sentence is its name, and there is room for it.
+        ...(need.what === "incognito"
+          ? { label: need.text }
+          : { label: need.short ?? need.text, hint: need.short && need.text }),
         icon: <PlaceGlyph icon={NEED_ICON[need.what]} className="size-3.5" />,
         onSelect: lead,
       },

@@ -43,7 +43,8 @@ describe("what needs the person", () => {
     });
     expect(needOf({ ...all, recordings: undefined, sync: fine })).toEqual({
       what: "incognito",
-      text: "Incognito",
+      text: "Incognito by default",
+      short: "Incognito",
     });
   });
 
@@ -162,8 +163,10 @@ describe("what needs the person", () => {
 
   it("leaves incognito in sight beside whatever else has the line, and says it once", () => {
     const now = { sync: offline({ garden: 1 }), incognito: true };
-    expect(besideNeed(needOf(now), true)?.text).toBe("Incognito");
-    expect(besideNeed(needOf({ ...now, recordings: RUNS }), true)?.text).toBe("Incognito");
+    expect(besideNeed(needOf(now), true)?.text).toBe("Incognito by default");
+    expect(besideNeed(needOf({ ...now, recordings: RUNS }), true)?.text).toBe(
+      "Incognito by default",
+    );
     expect(besideNeed(needOf({ ...now, sync: fine }), true)).toBeNull();
     expect(besideNeed(needOf(now), false)).toBeNull();
     expect(besideNeed(null, false)).toBeNull();
@@ -197,7 +200,7 @@ describe("what needs the person", () => {
     const twice = drives({ conflicts: [copy] });
     expect(syncReading(twice)).toMatchObject({ tone: "warn", text: "1 conflict" });
     expect(need(twice)).toBeNull();
-    expect(needOf({ sync: twice, incognito: true })?.text).toBe("Incognito");
+    expect(needOf({ sync: twice, incognito: true })?.text).toBe("Incognito by default");
     const problems = [
       { path: "a.txt", escaped: null, problem: "failed" as const, sentence: "Not sent." },
     ];

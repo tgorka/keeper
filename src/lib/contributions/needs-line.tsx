@@ -269,12 +269,12 @@ function Said({
             type="button"
             className="needs-beside"
             aria-label={`Also ${beside.text.toLowerCase()}`}
-            title={WAY[beside.what]}
+            title={`${beside.text}\n${WAY[beside.what]}`}
             onFocus={onFocus}
             onClick={leadBeside}
           >
             <VenetianMask aria-hidden />
-            <span className="needs-words">{beside.text}</span>
+            <span className="needs-words">{(!whole && beside.short) || beside.text}</span>
           </button>
           <span className="needs-mark" aria-hidden>
             <VenetianMask />

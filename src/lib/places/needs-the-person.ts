@@ -21,7 +21,7 @@ export interface Need {
   what: "recording" | "stands" | AccountNeed | "offline" | "sync" | "incognito";
   /** Words that stand alone. */
   text: string;
-  /** They are a sentence of the menu's foot, for which the map's bar has no room: what stands of it there. */
+  /** They are longer than the map's bar has room for: what stands of them there. */
   short?: string;
   clock?: PlaceClock;
   /** Ends the recording and saves it. */
@@ -40,7 +40,8 @@ export interface Needing {
   chatsOffline?: string | null;
 }
 
-const INCOGNITO: Need = { what: "incognito", text: "Incognito" };
+/** The default's, as its switch is called: an account or a chat may have its own. */
+const INCOGNITO: Need = { what: "incognito", text: "Incognito by default", short: "Incognito" };
 
 export function needOf({
   recordings,

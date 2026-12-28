@@ -344,15 +344,15 @@ describe("each act of the menu's foot, from Options", () => {
     await waitFor(() => expect(everyone()).toBeChecked());
     const line = document.querySelector(".journey-topline > .needs-line") as HTMLElement;
     const told = line.querySelector("[aria-live]");
-    expect(told).toHaveTextContent("Incognito");
+    expect(told).toHaveTextContent("Incognito by default");
 
     // It is off only once that was kept: until then, and where it was not, it is said.
     await settle(0);
     kept.refuses = true;
     fireEvent.click(everyone());
-    expect(told).toHaveTextContent("Incognito");
+    expect(told).toHaveTextContent("Incognito by default");
     await waitFor(() => expect(everyone()).toBeChecked());
-    expect(told).toHaveTextContent("Incognito");
+    expect(told).toHaveTextContent("Incognito by default");
     kept.refuses = false;
     fireEvent.click(everyone());
     await waitFor(() => expect(told).toHaveTextContent(/^$/));
