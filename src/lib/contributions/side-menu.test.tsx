@@ -114,9 +114,10 @@ const entry = () => screen.getByRole("menuitemcheckbox", { name: /^Side menu/ })
 const setting = () => screen.getByRole("switch", { name: "Show side menu" });
 
 describe("a start", () => {
-  it("without a choice draws no menu at any moment", async () => {
+  // The first of the file loads the whole map: seconds on an idle machine, and many on a busy one.
+  it("without a choice draws no menu at any moment", { timeout: 60_000 }, async () => {
     drawShell();
-    await mapStands();
+    await mapStands(45_000);
     await settle();
     expect(menu.drawn).toBe(0);
     expect(placesButton()).toBeVisible();

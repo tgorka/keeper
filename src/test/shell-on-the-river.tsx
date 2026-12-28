@@ -97,7 +97,9 @@ export function drawShell({
   );
 }
 
-export const mapStands = () => screen.findByRole("list", { name: "All drives entries" });
+/** `timeout`: for the first of a file, which loads the map. */
+export const mapStands = (timeout?: number) =>
+  screen.findByRole("list", { name: "All drives entries" }, { timeout });
 export const sideMenu = () => screen.queryByRole("navigation", { name: "Views" });
 
 /** The chord of the side menu, as Linux sends it. */
