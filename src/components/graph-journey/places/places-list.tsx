@@ -127,9 +127,27 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     };
   }, []);
 
-  // Each row says how its feature is: what the map shows of it now is this list.
+  // Each row says how its feature is: what the map shows of it now is this list. That wakes every feed there is, which is work: the list
+  // is on the screen first.
   const ids = all.map(({ id }) => id).join("\n");
-  useEffect(() => showAlso(ids === "" ? [] : ids.split("\n")), [ids]);
+  const shows = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const show = () => {
+      const before = shows.current;
+      shows.current = showAlso(ids === "" ? [] : ids.split("\n"));
+      before?.();
+    };
+    if (shows.current !== null) return show();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const frame = requestAnimationFrame(() => {
+      timer = setTimeout(show);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [ids]);
+  useEffect(() => () => shows.current?.(), []);
 
   const List = map?.List;
   useEffect(() => {

@@ -1835,7 +1835,6 @@ export default function RiverView({
     refuse: (sentence) => sentence && (shell?.say ?? setRefusal)(sentence),
     until: "press",
   });
-  const overStone = listing && PlacesList !== null;
   /** Closes it and gives the focus back, once it stands. */
   const leaveList = useRef(() => setListing(false));
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
@@ -1951,7 +1950,7 @@ export default function RiverView({
     },
   });
   /** An open file covers the map, but for what is asked for over it: the search, the list of places. */
-  const filesOver = file.covers && !search.unfolded && !overStone;
+  const filesOver = file.covers && !search.unfolded && !listing;
   const modalOpen = room?.covered === true || (filesOver && OpenFile !== null) || mapModal;
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
@@ -5376,24 +5375,29 @@ export default function RiverView({
                   filed={filed}
                   onFace={file.setFace}
                   room={roomHere}
-                  hideMultiRocks={fileWay > 0 || overStone}
+                  hideMultiRocks={fileWay > 0 || listing}
                   list={
-                    overStone
-                      ? (rock) => (
-                          <PlacesList
-                            places={places.byId}
-                            map={{
-                              rock,
-                              Glyph: PlaceGlyph,
-                              List: FaceList,
-                              room,
-                              standing: onPlace,
-                              turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
-                              leaving: leaveList,
-                            }}
-                            onClose={() => setListing(false)}
-                          />
-                        )
+                    listing
+                      ? (rock) =>
+                          PlacesList === null ? (
+                            <p className="places-waits" role="status" style={rock}>
+                              Opening Places…
+                            </p>
+                          ) : (
+                            <PlacesList
+                              places={places.byId}
+                              map={{
+                                rock,
+                                Glyph: PlaceGlyph,
+                                List: FaceList,
+                                room,
+                                standing: onPlace,
+                                turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
+                                leaving: leaveList,
+                              }}
+                              onClose={() => setListing(false)}
+                            />
+                          )
                       : null
                   }
                   onAskBeside={setAskBeside}
@@ -5631,7 +5635,7 @@ export default function RiverView({
               filed &&
               room === null &&
               !search.unfolded &&
-              !overStone &&
+              !listing &&
               (frame !== null || status !== "loading")
             }
             shell={shell}

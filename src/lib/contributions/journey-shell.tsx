@@ -148,17 +148,33 @@ const LateLine = lazy(async (): Promise<{ default: ComponentType }> => {
     return { default: () => null };
   }
 });
+const placesList = async () =>
+  (await import("@/components/graph-journey/places/places-list")).PlacesList;
+
+/** Not every webview tells when it is idle: then this long after the map has drawn. */
+const IDLE_MS = 1_500;
+/** Runs `then` once the window has nothing better to do; the answer calls it off. */
+function whenIdle(then: () => void): () => void {
+  if (typeof requestIdleCallback === "function") {
+    const asked = requestIdleCallback(then, { timeout: IDLE_MS * 4 });
+    return () => cancelIdleCallback(asked);
+  }
+  const timer = setTimeout(then, IDLE_MS);
+  return () => clearTimeout(timer);
+}
+
 function Line() {
   const drawn = useStore(drawnStore, (s) => s.drawn);
+  // The list of places comes ahead of its press, for that one is waited for; what fails here is said by the press.
+  useEffect(() => {
+    if (drawn) return whenIdle(() => void placesList().catch(logFailure("journey.placesAhead")));
+  }, [drawn]);
   return drawn ? (
     <Suspense fallback={null}>
       <LateLine />
     </Suspense>
   ) : null;
 }
-
-const placesList = async () =>
-  (await import("@/components/graph-journey/places/places-list")).PlacesList;
 
 /** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
 const desktopJourneyRecovery: JourneyRecovery = {
