@@ -38,7 +38,7 @@ import { FileConversationAside, FileConversationHeader } from "./file-conversati
 import {
   carryFileConversation,
   classifyPinnedLocality,
-  readFileConversation,
+  findFileConversation,
   type WithOptionalEnvironmentId,
   writeFileConversation,
 } from "./file-conversation-storage";
@@ -69,6 +69,8 @@ export interface OpenFileWorkspaceProps {
    * conversation goes on under that.
    */
   keptAs?: string;
+  /** Looks up what else it may have been kept by, for a file that was closed before there was the better one. */
+  keptBefore?: () => Promise<readonly string[]>;
   /** Domain of this file when it belongs to a domain's drive (enables file rooms, story 6.7). */
   domain?: DomainVm | null;
   /** File entry ULID when already known; otherwise reported by `LeafViewer` via `onFileResolved`. */
@@ -156,6 +158,7 @@ export function OpenFileWorkspace({
   fileLink,
   openAs = fileLink,
   keptAs = fileLink,
+  keptBefore,
   domain = null,
   entryId: propEntryId = null,
   fileName: propFileName,
@@ -267,18 +270,21 @@ export function OpenFileWorkspace({
     setDraftHandover(null);
     chatChunkFailedRef.current = false;
 
-    void loadCompanion(() => readFileConversation(kept.current.keptAs), readPinnedCompanion).then(
-      (read) => {
-        if (!live) return;
-        setCompanionState(read.state);
-        setActiveThreadId(read.threadId);
-      },
-    );
+    const last = () =>
+      findFileConversation(() => kept.current.keptAs, keptBefore).catch((raw: unknown) => {
+        logFailure("workspace.conversationBefore")(raw);
+        return null;
+      });
+    void loadCompanion(last, readPinnedCompanion).then((read) => {
+      if (!live) return;
+      setCompanionState(read.state);
+      setActiveThreadId(read.threadId);
+    });
 
     return () => {
       live = false;
     };
-  }, [openAs, asideSlot, seen, readPinnedCompanion, rejectPendingHandovers]);
+  }, [openAs, keptBefore, asideSlot, seen, readPinnedCompanion, rejectPendingHandovers]);
 
   const handleSelectThread = useCallback(
     (threadId: string) => {

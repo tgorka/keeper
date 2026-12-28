@@ -30,7 +30,7 @@ import { toast } from "sonner";
 import { bareLeaf } from "@/lib/bare-leaf";
 import type { PlatformDisclosureVm } from "@/lib/ipc/client";
 import type { NamedFile } from "@/lib/leaf-key";
-import { leadToOpenNote, newNote, openNote, todaysJournal } from "@/lib/open-note";
+import { leadToOpenNote, newNote, noteAt, openNote, todaysJournal } from "@/lib/open-note";
 import {
   requestedNodeStore,
   resetRequestedPlaceForTest,
@@ -38,13 +38,14 @@ import {
 } from "@/lib/places/requested-place";
 import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { filesTargetStore } from "@/lib/stores/files-target";
 import { homeStore } from "@/lib/stores/home";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { activePanel, panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { platformStore } from "@/lib/stores/platform";
 import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { openNoteForFile } from "@/lib/vault-link";
+import { openNoteForFile, showNoteInFiles } from "@/lib/vault-link";
 import { homeVm } from "@/test/home-vm";
 
 const VAULT = { id: "v1", profileId: "p1", name: "Garden", subfolder: "notes" };
@@ -315,18 +316,36 @@ describe("today's journal and a recent note", () => {
   });
 });
 
+/** Words in the open file that no drive has yet. */
+const unsaved = (domain: string, entryId: string) => {
+  const draft = { domain, entryId, nodeId: entryId, name: "", draft: "Mine.", baseText: "" };
+  leafDraftsStore.setState({ drafts: { [`${domain}/${entryId}`]: draft } });
+};
+
 describe("today's journal while a file is open", () => {
   const entry = { domain: "alpha", entryId: "e-1", path: FILE.path };
   beforeEach(() => riverGroundStore.getState().setMounted(true));
 
+  it("is not looked for, and so not made, while a room or a file that asks nothing is to be left", async () => {
+    primaryViewStore.setState({ view: "sync" });
+    const release = holdViewDoor(() => {});
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf({ ...entry, entryId: "e-2" }, DRIVE));
+    await act(() => todaysJournal());
+    release();
+    expect(ipc.journal).not.toHaveBeenCalled();
+    expect(view()).toBe("sync");
+  });
+
   it("is led to with no question where it is that file", async () => {
     leafDraftsStore.getState().setOpenLeaf(bareLeaf(entry, DRIVE));
+    unsaved("alpha", "e-1");
     await act(() => todaysJournal());
     expect(goNode).toHaveBeenCalledExactlyOnceWith("", undefined, true, LISTED);
   });
 
   it("is made once where it is another file of the drive, and opened when that has let them go", async () => {
     leafDraftsStore.getState().setOpenLeaf(bareLeaf({ ...entry, entryId: "e-2" }, DRIVE));
+    unsaved("alpha", "e-2");
     await act(() => todaysJournal());
     expect(goNode).toHaveBeenCalledExactlyOnceWith("", undefined, true, expect.any(Function));
     expect(await make()).toMatchObject({ file: LISTED });
@@ -336,9 +355,83 @@ describe("today's journal while a file is open", () => {
   it("is not made before they have left a file of another drive", async () => {
     const drive = { ...DRIVE, domain: "beta" };
     leafDraftsStore.getState().setOpenLeaf(bareLeaf({ ...entry, domain: "beta" }, drive));
+    unsaved("beta", "e-1");
     await act(() => todaysJournal());
     expect(ipc.journal).not.toHaveBeenCalled();
     expect(goNode).toHaveBeenCalledExactlyOnceWith("", undefined, true, expect.any(Function));
+  });
+});
+
+describe("a vault whose folder has other letters in Settings than on the drive", () => {
+  const real = "Notes/journal/2026-12-28.md";
+  beforeEach(() => {
+    const there = listing("k-1");
+    ipc.list.mockResolvedValue({
+      ...there,
+      path: "Notes/journal",
+      entries: there.entries.map((one) => ({ ...one, path: real })),
+    });
+  });
+
+  it("knows the entry and the node of a note, and goes to them", async () => {
+    await act(() => openNote(REF));
+    expect(goNode).toHaveBeenCalledExactlyOnceWith(
+      "keeper://d/alpha/node/k-1",
+      expect.any(Function),
+      true,
+    );
+  });
+
+  it("finds a note open that was opened as its file", async () => {
+    notesVaultsStore.getState().setVaults([VAULT as never]);
+    riverGroundStore.getState().setMounted(true);
+    const entry = { domain: "alpha", entryId: "e-1", path: real };
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf(entry, DRIVE));
+    await act(async () => {
+      expect(await leadToOpenNote({ vaultId: "v1", noteId: "n1", path: REF.path })).toBe(true);
+    });
+  });
+
+  it("knows the note of a file on that drive", async () => {
+    expect(await noteAt("alpha", "Notes/Plan.md")).toEqual({ vaultId: "v1", noteId: "n1" });
+    expect(await noteAt("alpha", "Notes/Other.md")).toBeNull();
+    expect(await noteAt("alpha", "docs/Plan.md")).toBeNull();
+    expect(await noteAt("beta", "Notes/Plan.md")).toBeNull();
+  });
+});
+
+describe("Show in Files", () => {
+  beforeEach(() => {
+    notesVaultsStore.getState().setVaults([VAULT as never]);
+    filesTargetStore.setState({ target: null });
+  });
+
+  it("marks the row of a note that the map has open, and opens no second editor of it", async () => {
+    riverGroundStore.getState().setMounted(true);
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf(FILE, DRIVE));
+    await act(async () => {
+      expect(showNoteInFiles(VAULT, REF.path)).toBe(true);
+    });
+    expect(view()).toBe("files");
+    expect(filesTargetStore.getState().target).toMatchObject({
+      domain: "alpha",
+      drive: "main",
+      folder: "notes/journal",
+      entryId: "e-1",
+    });
+    expect(filesTargetStore.getState().target?.open).toBeUndefined();
+    expect(panel()).toBeNull();
+  });
+
+  it("opens the file of any other, as ever", async () => {
+    riverGroundStore.getState().setMounted(true);
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf({ ...FILE, inVault: "Other.md" }, DRIVE));
+    await act(async () => {
+      expect(showNoteInFiles(VAULT, REF.path)).toBe(true);
+    });
+    expect(view()).toBe("files");
+    expect(panel()).toEqual({ kind: "file", profileId: "p1", relativePath: FILE.path });
+    expect(filesTargetStore.getState().target).toBeNull();
   });
 });
 

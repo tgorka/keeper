@@ -79,8 +79,22 @@ export const FILE_HAS_NO_NOTE_SENTENCE =
   "This file is not inside a notes vault any more, so it has no note to open.";
 
 /**
+ * Leads to the note where the map's file frame has it open, and says whether it does. keeper's own window gives it
+ * (`src/lib/open-note.ts`): another, as quick capture's, has no map, and may not load what asks for it (A-15).
+ */
+type NoteLead = (note: { vaultId: string; noteId: string; path: string }) => Promise<boolean>;
+/** Shows in Files where the note lies that the map has open, and opens no file; `false`: the map has not got it. */
+type NoteInFiles = (vaultId: string, notePath: string) => boolean;
+let leadToNote: NoteLead = async () => false;
+let showInFiles: NoteInFiles = () => false;
+export function provideNoteLead(lead: NoteLead, inFiles: NoteInFiles): void {
+  leadToNote = lead;
+  showInFiles = inFiles;
+}
+
+/**
  * Open the file behind this note, in the Files tab, beside what is already
- * open.
+ * open. A note that is open over the map keeps its one editor: Files shows its row then.
  *
  * Returns whether it acted, so a caller can decide not to offer the control at
  * all — which is what both callers do. `false` means the vault carries no
@@ -95,6 +109,9 @@ export function showNoteInFiles(vault: VaultLocation, notePath: string): boolean
   if (!viewIsThere("files")) {
     return false;
   }
+  if (showInFiles(vault.id, notePath)) {
+    return true;
+  }
   panelsStore.getState().openPanel({
     kind: "file",
     profileId: resolved.profileId,
@@ -102,16 +119,6 @@ export function showNoteInFiles(vault: VaultLocation, notePath: string): boolean
   });
   primaryViewStore.getState().setView("files");
   return true;
-}
-
-/**
- * Leads to the note where the map's file frame has it open, and says whether it does. keeper's own window gives it
- * (`src/lib/open-note.ts`): another, as quick capture's, has no map, and may not load what asks for it (A-15).
- */
-type NoteLead = (note: { vaultId: string; noteId: string; path: string }) => Promise<boolean>;
-let leadToNote: NoteLead = async () => false;
-export function provideNoteLead(lead: NoteLead): void {
-  leadToNote = lead;
 }
 
 /**

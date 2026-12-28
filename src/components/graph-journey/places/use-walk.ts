@@ -18,7 +18,7 @@ import {
   useState,
 } from "react";
 import { isSameLeaf } from "@/lib/leaf-key";
-import type { AtlasFrame } from "../atlas";
+import { type Atlas, type AtlasFrame, driveKey } from "../atlas";
 import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
 import type { Finder } from "../use-finder";
@@ -104,6 +104,17 @@ export interface WalkView {
 /** One stone, though a drive may have come to it or gone from it since. */
 export const sameFocus = (a: string | null, b: string | null): boolean =>
   a === b || (a !== null && b !== null && a.split("+").some((id) => b.split("+").includes(id)));
+
+/** Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. */
+export function isStone(map: Atlas | null, focus: string, to: string): boolean {
+  if (sameFocus(focus, to) || map === null) return sameFocus(focus, to);
+  const folders = map.foldersOf(focus);
+  return map
+    .placesOf(to)
+    .some((one) =>
+      folders.some(({ drive, id }) => id === one.id && driveKey(drive) === driveKey(one.drive)),
+    );
+}
 
 export interface Standing {
   id: string;

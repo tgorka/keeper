@@ -23,7 +23,6 @@ import {
   useState,
 } from "react";
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
-import { pathLink } from "@/lib/links/keeper-link";
 import { keepQuiet } from "@/lib/quiet";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
 import {
@@ -36,7 +35,9 @@ import {
 } from "@/lib/room/room";
 import { chooseRoomSize, type RoomView, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { cn } from "@/lib/utils";
+import { notePathForFile } from "@/lib/vault-link";
 
 /** How long a map that is only just coming may take to say where its stone is, before the view has all of it. */
 export const STONE_COMES_MS = 700;
@@ -385,8 +386,13 @@ export default function RoomOverRiver(props: RoomProps) {
         const matchesNode = node !== undefined && its.includes(node);
         const matchesEntry = entryId !== undefined && open.entryId === entryId;
         // A note is open before its drive has said which entry it is.
+        const { note } = open;
+        const vault = notesVaultsStore.getState().vaults?.find(({ id }) => id === note?.vaultId);
         const liesThere =
-          path !== undefined && open.bare === true && open.node.link === pathLink(domain, path);
+          path !== undefined &&
+          note?.path !== undefined &&
+          vault !== undefined &&
+          notePathForFile([vault], vault.profileId, path)?.vaultPath === note.path;
         if (!matchesNode && !matchesEntry && !liesThere) return false;
         latest.current.onLeave("elsewhere");
         return true;

@@ -103,8 +103,10 @@ export interface JourneyNotesShell {
   editor(): Promise<ComponentType<NoteInFrameProps>>;
   /** The id of a note's entry in its drive, once that has it. `path` is where it lay when it was opened. */
   entryOf(note: NoteId & { path?: string }): Promise<string | null>;
-  /** Tells the link of the open note's file each time it lies elsewhere. Answers what ends it. */
-  onFile(note: NoteId, heard: (link: string) => void): () => void;
+  /** Tells where the open note's file lies in its vault, and its link, each time that is elsewhere. Answers what ends it. */
+  onFile(note: NoteId, heard: (at: { path: string; link: string }) => void): () => void;
+  /** The note whose file lies at `path` of a domain's drive; `null` where that is none. */
+  noteAt(domain: string, path: string): Promise<NoteId | null>;
 }
 
 /** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */

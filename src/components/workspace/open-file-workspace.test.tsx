@@ -273,6 +273,27 @@ describe("OpenFileWorkspace (story 1.5; C1-REQ-16, C1-REQ-17, CV/AD-3, CV/AD-5, 
     expect(await screen.findByText("Ready on Draw the berth map again.")).toBeInTheDocument();
   });
 
+  it.each([
+    ["the entry", "entry alpha e-1"],
+    ["the note", "note v1 n1"],
+  ])("finds the conversation of a file that was closed as %s it was, before its node came", async (_, name) => {
+    setupMockCompanion({});
+    writeFileConversation(name, "t-dates");
+    const keptBefore = vi.fn(async () => ["entry alpha e-1", "note v1 n1"]);
+    const file = (
+      <OpenFileWorkspace label="Harbor plan" fileLink={FILE_LINK} keptBefore={keptBefore}>
+        {() => <div>File body</div>}
+      </OpenFileWorkspace>
+    );
+    const { unmount } = render(file);
+    expect(await screen.findByText("Ready on Move the opening dates.")).toBeInTheDocument();
+    unmount();
+    // It is kept by the node from here on, and nothing is looked up again.
+    render(file);
+    expect(await screen.findByText("Ready on Move the opening dates.")).toBeInTheDocument();
+    expect(keptBefore).toHaveBeenCalledOnce();
+  });
+
   it("opens the local pinned conversation when the file has no previous conversation", async () => {
     setupMockCompanion({});
     const pinned: PinnedConversationVm = {

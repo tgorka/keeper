@@ -419,6 +419,23 @@ it("keeps its conversation by an id, not by where it lies, and by its node once 
   expect(seen.pop()).toEqual({ openAs, keptAs: nodeLink("tgdrive", NODE) });
 });
 
+it("tells by what other names a file's conversation may have been kept before it had its node", async () => {
+  const noteAt = vi.fn(async () => ({ vaultId: "v1", noteId: "n1" }));
+  let before: (() => Promise<readonly string[]>) | undefined;
+  const FileWorkspace: JourneyShell["FileWorkspace"] = ({ children, keptBefore }) => {
+    before = keptBefore;
+    return children({});
+  };
+  const notes = { noteAt } as unknown as JourneyShell["notes"];
+  await onTheMap({ FileWorkspace, notes });
+  act(() => {
+    landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-1"), { open: true });
+  });
+  await text(leafEntryId("f-notes-1"));
+  expect(await before?.()).toEqual([`entry tgdrive ${leafEntryId("f-notes-1")}`, "note v1 n1"]);
+  expect(noteAt).toHaveBeenCalledExactlyOnceWith("tgdrive", expect.stringMatching(/\.md$/));
+});
+
 it("steps between files of both kinds by Back and Forward", async () => {
   await onTheMap();
   act(() => {

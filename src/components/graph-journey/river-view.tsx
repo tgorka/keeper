@@ -190,7 +190,7 @@ import { nodesOn, PLACE_END, type RelationEnd } from "./places/relation-of";
 import { placesLayout } from "./places/slots";
 import { type FlagTie, flagEnd, tieEdges } from "./places/ties";
 import { flagTies, type Pinning, usePinning, usePlaces } from "./places/use-places";
-import { type KeptWalk, sameFocus, useWalk } from "./places/use-walk";
+import { isStone, type KeptWalk, sameFocus, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
 import {
   ACTION_DIALOG,
@@ -293,17 +293,6 @@ function Landscape({ id }: { id: LandscapeId }) {
       <img src={sources.fallback} alt="" decoding="async" draggable={false} />
     </picture>
   );
-}
-
-/** Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. */
-function isStone(map: Atlas | null, focus: string, to: string): boolean {
-  if (sameFocus(focus, to) || map === null) return sameFocus(focus, to);
-  const folders = map.foldersOf(focus);
-  return map
-    .placesOf(to)
-    .some((one) =>
-      folders.some(({ drive, id }) => id === one.id && driveKey(drive) === driveKey(one.drive)),
-    );
 }
 
 function openDriveSettings() {
@@ -3495,6 +3484,7 @@ export default function RiverView({
     answering,
     openLeaf,
     filed,
+    onPlace,
     atlas,
     frame,
     revisit: river.revisit,

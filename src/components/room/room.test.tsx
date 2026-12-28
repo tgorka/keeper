@@ -4,11 +4,11 @@ import { resolve } from "node:path";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createRef, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { pathLink } from "@/lib/links/keeper-link";
 import { isQuiet } from "@/lib/quiet";
 import { type Rect, type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { platformStore } from "@/lib/stores/platform";
 import RoomOverRiver, { type RoomHandle, type RoomProps, STONE_COMES_MS } from "./room";
 
@@ -431,13 +431,17 @@ describe("what a view may ask", () => {
   it("leads to one the map had no node for by the node it got since, and before by where it lies", () => {
     const { onLeave } = drawn();
     const drive = { server: "https://hq.example.org", domain: "harbor" };
-    const link = pathLink("harbor", "notes/Week plan.md");
+    // The folder is written in other letters in Settings than on the drive.
+    const vault = { id: "v1", profileId: "p1", subfolder: "notes" };
+    notesVaultsStore.getState().setVaults([vault as never]);
+    const note = { vaultId: "v1", noteId: "n1", path: "Week plan.md" };
     const found = { node: { id: "k" }, place: { drive, id: "k" }, path: [] };
     const id = "note v1 n1";
-    const open = { node: { id, link }, place: { drive, id }, path: [], bare: true };
+    const open = { node: { id }, place: { drive, id }, path: [], bare: true, note };
     act(() => leafDraftsStore.setState({ openLeaf: open as never }));
-    const inFiles = { domain: "harbor", entryId: "e-1", path: "notes/Week plan.md" };
-    expect(room.leadToOpen({ ...inFiles, path: "notes/Other.md" })).toBe(false);
+    const inFiles = { domain: "harbor", entryId: "e-1", path: "Notes/Week plan.md" };
+    expect(room.leadToOpen({ ...inFiles, path: "Notes/Other.md" })).toBe(false);
+    expect(room.leadToOpen({ ...inFiles, path: "Week plan.md" })).toBe(false);
     expect(room.leadToOpen({ ...inFiles, domain: "highlands" })).toBe(false);
     expect(room.leadToOpen({ domain: "harbor", node: "k" })).toBe(false);
     expect(onLeave).not.toHaveBeenCalled();

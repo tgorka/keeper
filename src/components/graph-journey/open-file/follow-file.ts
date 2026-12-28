@@ -6,11 +6,13 @@
  */
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { bareLeaf, isOpenNow, linkOf } from "@/lib/bare-leaf";
-import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import type { DomainVm } from "@/lib/core/gen/operations";
 import type { BareFile, NamedFile } from "@/lib/leaf-key";
+import { parseKeeperLink } from "@/lib/links/keeper-link";
 import type { LocatedRiverNode, RequestRiverNodeOptions } from "@/lib/places/requested-place";
+import type { Atlas, AtlasFrame } from "../atlas";
 import type { Opened } from "../places/contract";
-import type { Walk } from "../places/use-walk";
+import { isStone, type Walk } from "../places/use-walk";
 import { came, OPEN_FILE } from "../pressed";
 import type { SearchQuestion } from "../search-question";
 import type { JourneyNotesShell } from "../shell-port";
@@ -28,8 +30,12 @@ export type LeaveFor = (
 /** What the map lends it: what is so now, and its ways to go somewhere. */
 export interface FollowOnMap {
   now: RefObject<{
-    atlas: { drives: readonly DomainVm[] } | null;
-    frame: { path: readonly GraphRiverNodeVm[] } | null;
+    atlas: Atlas | null;
+    frame: AtlasFrame | null;
+    /** The feature whose own stone stands in the river. */
+    onPlace: string | null;
+    /** What is on its way does not come. */
+    stay(): void;
     openLeaf: OpenLeaf | null;
     /** The open file stands before the person. */
     filed: boolean;
@@ -171,6 +177,16 @@ async function show(
 const willAnswer = ({ searching, unfolded, searchQuestion }: FollowOnMap["now"]["current"]) =>
   searching || unfolded || (searchQuestion.how !== "cypher" && searchQuestion.text !== "");
 
+/** Whether the folder that `link` leads to is the stone they stand on. */
+function standsOn(on: FollowOnMap, drive: DomainVm, link: string): boolean {
+  const { atlas, frame, onPlace, answering } = on.now.current;
+  const id = parseKeeperLink(link)?.node;
+  if (id === undefined || atlas === null || frame === null) return false;
+  return (
+    onPlace === null && answering === null && isStone(atlas, frame.focus, atlas.idOf(drive, id))
+  );
+}
+
 async function follow(
   on: FollowOnMap,
   { file, folder, onMissing, open }: FileToFollow & { file: BareFile },
@@ -187,7 +203,10 @@ async function follow(
   const bare = bareLeaf(file, drive);
   // Open already, also under an answer: it is brought before them as it is, and is not asked to go.
   const isOpen = isOpenNow(file);
-  let here = isOpen || folder === "";
+  // To the stone they stand on is no going, and nothing would keep it for Back as one.
+  const onFolder = !isOpen && drive !== undefined && standsOn(on, drive, folder);
+  let here = isOpen || folder === "" || onFolder;
+  if (onFolder) bare.path = now.current.frame?.path ?? [];
   if (!here) {
     const astray = () => {
       here = true;
@@ -198,7 +217,8 @@ async function follow(
   }
   const asked = here ? walk.press() : walk.ticket();
   const put = () => {
-    const { openLeaf, filed, answering, endSearch, foldSearch } = now.current;
+    const { openLeaf, filed, answering, endSearch, foldSearch, stay } = now.current;
+    if (onFolder) stay();
     // What stands over the map, as a room's chat, would lie over the file, and so would the bar and an
     // answer that comes only now.
     on.setOpened(null);

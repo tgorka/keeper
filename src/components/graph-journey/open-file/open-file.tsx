@@ -28,7 +28,8 @@ import { underDialog } from "@/lib/chord";
 import { coreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { entryKey, knownLeaf } from "@/lib/leaf-key";
+import { entryKey, knownLeaf, noteKey } from "@/lib/leaf-key";
+import { parseKeeperLink } from "@/lib/links/keeper-link";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
@@ -337,7 +338,12 @@ function Frame(props: OpenFileProps) {
   };
   useEffect(() => {
     let lastState = store.said().state?.words;
+    let wasBusy = store.said().busy === true;
     return store.subscribe(() => {
+      // A page of Keeperbook never says that it is unsaved: a stroke that begins is an edit.
+      const isBusy = store.said().busy === true;
+      if (isBusy && !wasBusy) editVersionRef.current += 1;
+      wasBusy = isBusy;
       const nextState = store.said().state?.words;
       if (nextState !== lastState) {
         lastState = nextState;
@@ -349,6 +355,17 @@ function Frame(props: OpenFileProps) {
       }
     });
   }, [store]);
+  // Nor of what is pasted or dropped, which is kept only after a while. It takes a paste on the window before anybody
+  // in the page hears of it, and this listener was there first.
+  useEffect(() => {
+    const given = (event: Event) => {
+      if (door.owns(event)) editVersionRef.current += 1;
+    };
+    for (const name of ["paste", "drop"]) window.addEventListener(name, given, true);
+    return () => {
+      for (const name of ["paste", "drop"]) window.removeEventListener(name, given, true);
+    };
+  }, [door]);
   const { onAskAboutFile, askHint, linuxAskShortcuts = false } = props;
   useEffect(() => {
     if (onAskAboutFile === undefined || !linuxAskShortcuts) return;
@@ -420,9 +437,9 @@ function Frame(props: OpenFileProps) {
     // Its body has come, or a title renamed it: only then can the drive be asked for it.
     const off =
       note &&
-      shell.notes?.onFile(note, (link) => {
+      shell.notes?.onFile(note, ({ path, link }) => {
         const { node } = latest.current.leaf;
-        if (mounted.current && link !== node.link) learn({ node: { ...node, link } });
+        if (mounted.current) learn({ node: { ...node, link }, note: { ...note, path } });
         entry.look();
       });
     return () => {
@@ -605,6 +622,27 @@ function Frame(props: OpenFileProps) {
   const keptAs =
     known?.node.link ??
     (leaf.entryId === undefined ? leaf.node.id : entryKey(leaf.place.drive.domain, leaf.entryId));
+  /** The names it may have been kept by while the map had no node for it, as the entry and the note it is. */
+  const keptBefore = useCallback(async (): Promise<string[]> => {
+    const { leaf, shell } = latest.current;
+    const { drive } = leaf.place;
+    const node = knownLeaf(leaf)?.place.id;
+    const target = { server: drive.server, domain: drive.domain };
+    const locator =
+      node === undefined
+        ? null
+        : (await coreClient().call("graph.view_node", { target, node })).locator;
+    const entryId = locator?.entry_id ?? leaf.entryId;
+    const path = locator?.path ?? parseKeeperLink(leaf.node.link)?.path;
+    const note =
+      leaf.note ??
+      (path === undefined ? null : await shell.notes?.noteAt(drive.domain, path)) ??
+      null;
+    return [
+      ...(entryId === undefined ? [] : [entryKey(drive.domain, entryId)]),
+      ...(note === null ? [] : [noteKey(note)]),
+    ];
+  }, []);
   // A note whose vault is in no drive here has no address that a conversation could be about. It keeps its
   // host for as long as it is open, or its editor would be another one.
   const [hosted] = useState(leaf.node.link !== "");
@@ -785,6 +823,7 @@ function Frame(props: OpenFileProps) {
               fileLink={leaf.node.link}
               openAs={leaf.node.id}
               keptAs={keptAs}
+              keptBefore={keptBefore}
               domain={leaf.place.drive}
               alone={onStone}
               openCompanion={shell.commands?.openCompanion}

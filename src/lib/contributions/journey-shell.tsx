@@ -56,7 +56,7 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
-import { entryOfOpenNote, onNoteFile } from "@/lib/open-note";
+import { entryOfOpenNote, noteAt, onNoteFile } from "@/lib/open-note";
 import { openSetting } from "@/lib/open-setting";
 import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
@@ -261,6 +261,7 @@ export const desktopJourneyShell: JourneyShell = {
     editor: async () => (await import("./note-in-frame")).default,
     entryOf: entryOfOpenNote,
     onFile: onNoteFile,
+    noteAt,
   },
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,

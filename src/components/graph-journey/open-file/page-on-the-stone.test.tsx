@@ -472,6 +472,52 @@ describe("a page beside what else there is", () => {
     resetRequestedPlaceForTest();
   }, 30_000);
 
+  it.each<[string, () => unknown]>([
+    ["a stroke", () => draw(1)],
+    ["a picture that is pasted", () => pasted()],
+    [
+      "a picture that is dropped",
+      () => {
+        const files = [new File([new Uint8Array([1, 2, 3])], "map.png", { type: "image/png" })];
+        fireEvent.drop(paper(), { dataTransfer: { files, types: ["Files"], getData: () => "" } });
+      },
+    ],
+  ])(
+    "is asked again before it goes for %s that came after their yes",
+    async (_, change) => {
+      await atBook();
+      await openPage();
+      resetRequestedPlaceForTest();
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      let made = () => {};
+      const making = vi.fn(async () => {
+        await new Promise<void>((done) => {
+          made = done;
+        });
+        const path = `wiki/notebooks/${book()}/Lake at noon.page.html`;
+        return { file: { domain: "neuradrive", entryId: idOf("lake"), path }, folder: "" };
+      });
+      act(() => {
+        landOnRiverNodeNow("", { open: true, bare: making });
+      });
+      // Everything is kept: it lets them go without a word.
+      await waitFor(() => expect(making).toHaveBeenCalledOnce(), { timeout: 8000 });
+      const was = paper();
+      lose();
+      act(() => paper().focus());
+      change();
+      await settle(100);
+      await act(async () => made());
+      const asked = await screen.findByRole("alertdialog", {}, { timeout: 8000 });
+      fireEvent.click(within(asked).getByRole("button", { name: "Stay" }));
+      await settle(200);
+      expect(paper()).toBe(was);
+      find();
+      resetRequestedPlaceForTest();
+    },
+    40_000,
+  );
+
   it("is a step of Back and Forward where the map has no node for it", async () => {
     await atBook({ nodeOfEntry: async () => null });
     resetRequestedPlaceForTest();

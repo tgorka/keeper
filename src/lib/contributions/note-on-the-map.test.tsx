@@ -47,6 +47,7 @@ import { dispatchPaletteAction } from "@/components/command-palette/actions";
 import { LeafViewer } from "@/components/graph-journey/leaf-viewer";
 import { FEATURE_STONE, FOLLOW_FILE, OPEN_FILE } from "@/components/graph-journey/pressed";
 import RiverView from "@/components/graph-journey/river-view";
+import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import { useNotesOpenNote } from "@/hooks/use-notes-open-note";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
 import { resetCoreClientForTest } from "@/lib/core";
@@ -55,6 +56,7 @@ import { tellNoteGone } from "@/lib/notes/gone";
 import {
   entryOfOpenNote,
   leadToOpenNote,
+  noteAt,
   onNoteFile,
   openLinkedNote,
   openNote,
@@ -73,7 +75,7 @@ import { refuseInertFocus } from "@/test/inert-focus";
 import { withRangeRects } from "@/test/layout";
 import { settleNoteEditorBoot } from "@/test/note-editor-boot";
 import { back, crumbs, forward, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
-import { leafEntryId } from "../../../dev/river-fixture";
+import { leafEntryId, RIVER_IDS } from "../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import type { RiverTransport } from "../../../dev/river-transport";
 import NoteInFrame from "./note-in-frame";
@@ -93,6 +95,7 @@ const NOTES = {
   editor: async () => NoteInFrame,
   entryOf: entryOfOpenNote,
   onFile: onNoteFile,
+  noteAt,
 };
 let transport: RiverTransport;
 let made = 0;
@@ -203,7 +206,11 @@ const write = (text: string) =>
   act(() => editor().dispatch({ changes: { from: editor().state.doc.length, insert: text } }));
 const holds = () => editor().state.doc.toString();
 
-function Keeper() {
+/** Where a conversation would stand beside a file. */
+const Beside: JourneyShell["FileWorkspace"] = ({ children }) => (
+  <div data-testid="beside">{children({})}</div>
+);
+function Keeper({ more = {} }: { more?: Partial<JourneyShell> }) {
   useNotesShortcut();
   useNotesOpenNote();
   const shell = {
@@ -211,14 +218,15 @@ function Keeper() {
     LeafViewer,
     nodeOfEntry: async () => (hasNode ? NODE : null),
     notes: NOTES,
+    ...more,
   };
   return <RiverView shell={shell} />;
 }
-async function onTheMap() {
+async function onTheMap(more?: Partial<JourneyShell>) {
   transport = rig({
     answer: (operation) => (operation === "files.put" ? { outcome: "accepted" } : undefined),
   });
-  render(<Keeper />);
+  render(<Keeper more={more} />);
   await screen.findByRole("list", { name: "All drives entries" });
   // As the ground of keeper's own window says once the map stands.
   riverGroundStore.getState().setMounted(true);
@@ -577,6 +585,51 @@ describe("today's journal on the real map", () => {
     fireEvent.click(back());
     await fileIsThere("f-notes-1");
   });
+});
+
+describe("over the stone of the very folder they stand on", () => {
+  const river = () => document.querySelector<HTMLElement>('[data-place="river"]')?.dataset.stone;
+  const NOTES_LINK = nodeLink("tgdrive", RIVER_IDS.notes);
+
+  it.each<[string, () => Promise<unknown>, string]>([
+    ["today's journal, made for the first time", journal, "# Today"],
+    ["a new note", () => newNote(), ""],
+    [
+      "a link to a file without a node",
+      async () => {
+        const bare = { domain: "tgdrive", entryId: "e-plan", path: "wiki/notes/Week plan.md" };
+        act(() => {
+          landOnRiverNodeNow(NOTES_LINK, { open: true, bare });
+        });
+      },
+      "Text of e-plan.\n",
+    ],
+  ])("Back leads from %s to the file that was open", async (_, open, words) => {
+    // The drive has not got the journal yet, and its folder is the stone of the open file.
+    ipc.list.mockResolvedValue({
+      path: "notes/journal",
+      collection: RIVER_IDS.notes,
+      entries: [],
+    });
+    bodies.set("journal", "# Today");
+    await onTheMap();
+    await openFile("f-notes-1");
+    expect(river()).toBe(RIVER_IDS.notes);
+    await open();
+    await waitFor(() => expect(holds()).toBe(words));
+    await settle();
+    expect(river()).toBe(RIVER_IDS.notes);
+    fireEvent.click(back());
+    await fileIsThere("f-notes-1");
+  });
+});
+
+it("one that another note links to can have a conversation beside it", async () => {
+  bodies.set("new-1", "Linked.");
+  await onTheMap({ FileWorkspace: Beside });
+  await act(() => openLinkedNote({ vaultId: "v1", noteId: "new-1" }));
+  await noteIsThere("Linked.");
+  expect(within(screen.getByTestId("beside")).getByRole("textbox")).toBeInTheDocument();
 });
 
 describe("a yes that is old by the time the note is made", () => {

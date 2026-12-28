@@ -16,7 +16,7 @@ import { isOpenNow, linkOf } from "@/lib/bare-leaf";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
-import { filesDriveOf, notesDeletePlan } from "@/lib/ipc/client";
+import { filesDriveOf, notesDeletePlan, notesTree } from "@/lib/ipc/client";
 import type { DriveOfVm } from "@/lib/ipc/gen/DriveOfVm";
 import type { NoteRefVm } from "@/lib/ipc/gen/NoteRefVm";
 import type { BareFile, BareNote, NamedFile } from "@/lib/leaf-key";
@@ -25,6 +25,7 @@ import type { NoteId } from "@/lib/notes/gone";
 import { asking, placeOnMap } from "@/lib/open-entry";
 import { canLandOnRiverNow, landOnRiverNodeNow } from "@/lib/places/requested-place";
 import { riverGroundStore } from "@/lib/room/river-state";
+import { showEntryInFiles } from "@/lib/stores/files-target";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { notesEditorStore, readNoteDocument } from "@/lib/stores/notes-editor";
 import {
@@ -34,7 +35,7 @@ import {
 } from "@/lib/stores/notes-vaults";
 import { panelsStore, sameTarget } from "@/lib/stores/panels";
 import { primaryViewStore } from "@/lib/stores/primary-view";
-import { filePathForNote, provideNoteLead } from "@/lib/vault-link";
+import { filePathForNote, notePathForFile, provideNoteLead } from "@/lib/vault-link";
 
 /** A note, and where it lies in its vault as far as whoever names it knows. */
 export interface NoteAt extends NoteId {
@@ -66,14 +67,20 @@ function bareNote(
   return { vaultId, noteId, title, inVault: path, domain, path: at?.relativePath };
 }
 
-/** What the folder it lies in says of a note's file; `null` where that cannot be asked. */
-async function listed({ path }: BareNote, drive: DriveOfVm | null) {
-  if (drive === null || path === undefined) return null;
+/**
+ * What the folder it lies in says of a note's file; `null` where that cannot be asked. The folder of the vault may be
+ * written in other letters in Settings than on the drive, which lists it all the same: the rule of vaults compares.
+ */
+async function listed({ vaultId, inVault, path }: BareNote, drive: DriveOfVm | null) {
+  const vault = vaultOf(vaultId);
+  if (drive === null || vault === null || path === undefined) return null;
   const folder = path.slice(0, Math.max(path.lastIndexOf("/"), 0));
   try {
     const listing = await filesReadonlyListAll(drive.domain, drive.drive, folder);
-    const entry = listing.entries.find((one) => one.path === path);
-    return { ...placeOnMap(entry, listing), entryId: entry?.id, listing };
+    const entry = listing.entries.find(
+      (one) => notePathForFile([vault], vault.profileId, one.path)?.vaultPath === inVault,
+    );
+    return { ...placeOnMap(entry, listing), entryId: entry?.id, path: entry?.path, listing };
   } catch (raw: unknown) {
     logFailure("notes.listFolder")(raw);
     return null;
@@ -91,10 +98,13 @@ export async function entryOfOpenNote({ vaultId, noteId, path }: NoteAt): Promis
 }
 
 /**
- * Tells the link of the file of a note in an editor, each time it lies elsewhere: once its body has come, and as a
- * title renames it. Answers what ends it.
+ * Tells where the file of a note in an editor lies, in its vault and by its link, each time that is elsewhere: once
+ * its body has come, and as a title renames it. Answers what ends it.
  */
-export function onNoteFile({ vaultId, noteId }: NoteId, heard: (link: string) => void): () => void {
+export function onNoteFile(
+  { vaultId, noteId }: NoteId,
+  heard: (at: { path: string; link: string }) => void,
+): () => void {
   let was: string | null = null;
   const look = () => {
     const { path } = readNoteDocument(vaultId, noteId);
@@ -102,7 +112,8 @@ export function onNoteFile({ vaultId, noteId }: NoteId, heard: (link: string) =>
     was = path;
     void driveOfVault(vaultId).then((drive) => {
       const at = bareNote({ vaultId, noteId, path }, drive);
-      if (was === path) heard(at.domain && at.path ? pathLink(at.domain, at.path) : "");
+      const link = at.domain && at.path ? pathLink(at.domain, at.path) : "";
+      if (was === path) heard({ path, link });
     });
   };
   const off = notesEditorStore.subscribe(look);
@@ -122,15 +133,38 @@ async function named(note: NoteAt): Promise<NamedFile> {
   if (at === null || drive === null) return { file, folder: "" };
   const { collection } = at.listing;
   return {
-    file: { ...file, entryId: at.entryId, node: at.node ?? undefined },
+    file: {
+      ...file,
+      path: at.path ?? file.path,
+      entryId: at.entryId,
+      node: at.node ?? undefined,
+    },
     folder: collection ? nodeLink(drive.domain, collection) : "",
   };
 }
 
 /**
- * The note as the map has it open, by whatever name; `null`: it has not. Where the note lies is asked by its id alone,
- * of the plan of a deletion, which reads and nothing more: the list of Notes has only what its search lets through.
+ * Where a note lies in its vault, asked by its id alone of the plan of a deletion, which reads and nothing more: the
+ * list of Notes has only what its search lets through.
  */
+const pathOfNote = async ({ vaultId, noteId }: NoteId): Promise<string> =>
+  (await notesDeletePlan(vaultId, noteId)).path;
+
+/** The note whose file lies at `path` of `domain`'s drive; `null` where it is none of a vault here. */
+export async function noteAt(domain: string, path: string): Promise<NoteId | null> {
+  await ensureNotesVaultsHydrated();
+  const vaults = notesVaultsStore.getState().vaults ?? [];
+  for (const profileId of new Set(vaults.map((vault) => vault.profileId))) {
+    const at = notePathForFile(vaults, profileId, path);
+    if (at === null || (await driveOfVault(at.vaultId))?.domain !== domain) continue;
+    const { notes } = await notesTree(at.vaultId, at.vaultDir);
+    const row = notes.find((one) => one.path === at.vaultPath);
+    return row === undefined ? null : { vaultId: at.vaultId, noteId: row.id };
+  }
+  return null;
+}
+
+/** The note as the map has it open, by whatever name; `null`: it has not. */
 async function openAs(note: NoteAt): Promise<BareFile | null> {
   const { openLeaf } = leafDraftsStore.getState();
   if (openLeaf === null || !riverGroundStore.getState().mounted) return null;
@@ -140,7 +174,7 @@ async function openAs(note: NoteAt): Promise<BareFile | null> {
   // Another note is open, or a file of another drive.
   if (openLeaf.note !== undefined || drive?.domain !== openLeaf.place.drive.domain) return null;
   try {
-    const path = note.path ?? (await notesDeletePlan(note.vaultId, note.noteId)).path;
+    const path = note.path ?? (await pathOfNote(note));
     const { file } = await named({ ...note, path });
     return isOpenNow(file) ? file : null;
   } catch (raw: unknown) {
@@ -214,8 +248,8 @@ export async function todaysJournal(): Promise<void> {
     if (ref !== null) await openNote(ref);
     return;
   }
-  // So may the map, as a file of the drive: nobody is asked to leave what they asked for. Only Rust knows which note
-  // it is, and makes it where it is not there, so it is looked up first where such a file is open, and nowhere else.
+  // So may the map, as a file of the drive with something unsaved in it: nobody is asked to leave what they asked for.
+  // Only Rust knows which note it is, and makes it where it is not there, so it is looked up first there alone.
   let ref: NoteRefVm | null = null;
   if (await hasFileOfVault()) {
     ref = await journalToday().catch((raw: unknown) => {
@@ -233,9 +267,12 @@ export async function todaysJournal(): Promise<void> {
   landOnRiverNodeNow("", { open: true, bare: said("notes.journal", make) });
 }
 
-/** Whether the map has a file open that may be a note of the active vault, opened as a file of its drive. */
+/**
+ * Whether the map has a file open that they would be asked about, and that may be a note of the active vault, opened as
+ * a file of its drive. One with nothing unsaved lets them go without a word, and is found to be the journal after.
+ */
 async function hasFileOfVault(): Promise<boolean> {
-  const { openLeaf } = leafDraftsStore.getState();
+  const openLeaf = leafDraftsStore.getState().restorableOpenLeaf();
   const { activeVaultId } = notesVaultsStore.getState();
   if (openLeaf === null || openLeaf.note !== undefined || activeVaultId === null) return false;
   return (await driveOfVault(activeVaultId))?.domain === openLeaf.place.drive.domain;
@@ -286,8 +323,28 @@ export async function openNote(ref: NoteRefVm): Promise<void> {
 /** Another note, which one that is open over the map links to. */
 export async function openLinkedNote(note: NoteId): Promise<void> {
   const still = asking();
-  const bare = bareNote(note, await driveOfVault(note.vaultId));
+  const path = await pathOfNote(note).catch((raw: unknown) => {
+    logFailure("notes.whereItLies")(raw);
+    return undefined;
+  });
+  const bare = bareNote({ ...note, path }, await driveOfVault(note.vaultId));
   if (still()) landOnRiverNodeNow("", { open: true, bare });
 }
 
-provideNoteLead(leadToOpenNote);
+/** Files goes to the folder of a note that the map has open and marks its row. It opens no second editor of it. */
+function showOpenNoteInFiles(vaultId: string, path: string): boolean {
+  const note = leafDraftsStore.getState().openLeaf?.note;
+  if (note?.vaultId !== vaultId || !riverGroundStore.getState().mounted) return false;
+  if ((readNoteDocument(vaultId, note.noteId).path ?? note.path) !== path) return false;
+  const show = async () => {
+    const drive = await driveOfVault(vaultId);
+    const at = await listed(bareNote({ ...note, path }, drive), drive);
+    // Of a vault that is in no drive, or whose folder cannot be listed, Files has no such row.
+    if (drive === null || at === null) goToView("files");
+    else showEntryInFiles({ ...drive, folder: at.listing.path, entryId: at.entryId ?? "" });
+  };
+  void show().catch(logFailure("notes.showInFiles"));
+  return true;
+}
+
+provideNoteLead(leadToOpenNote, showOpenNoteInFiles);
