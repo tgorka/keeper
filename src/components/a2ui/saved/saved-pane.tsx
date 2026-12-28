@@ -47,7 +47,8 @@ function paneClass({ layout, beside, view }: Pick<StatesProps, "layout" | "besid
     // A pixel off the edges: the strip marks the panel in use with a line inside them.
     beside
       ? "mr-px mb-px w-[45%] max-w-[520px] shrink-0"
-      : "absolute top-0 right-px bottom-px w-[calc(100%-2px)] max-w-[414px]",
+      : // In a narrow panel all of it: what would be left of the drawing beside it is cut-off words.
+        "absolute top-0 right-px bottom-px w-[calc(100%-2px)] max-w-[414px] @max-[520px]/panel:max-w-none",
   );
 }
 

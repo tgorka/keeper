@@ -21,27 +21,32 @@ import {
   NODE_VIEW_SLOT,
   type NodeSlotProps,
 } from "@/lib/contributions/nodes";
+import { A2UI_PANEL_KIND } from "@/lib/stores/a2ui-transport";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { usePlatformStore } from "@/lib/stores/platform";
-import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
+import { panelKindOf, presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import {
+  AGENT_SURFACES_SIGN,
   COMPANION_SIGN,
   DRAFTS_SIGN,
+  laterCode,
   laterFeed,
   MESSAGES_SIGN,
   PEOPLE_SIGN,
   PINNED_COMPANION_SIGN,
   ROOMS_SIGN,
   SETTINGS_SIGN,
+  unloadedPlace,
   WINDOWS_SIGN,
   WORKFLOWS_SIGN,
 } from "./later";
 import { useModuleNodes, useSettingsNodes } from "./module-nodes";
 import { areOpen, offerSettings, settingsStore } from "./module-settings";
+import { publishPlace } from "./published";
 
 /** Whether the companion is on; where the switch could not be read its feed asks on by itself. */
 function useCompanionWanted(): boolean {
@@ -99,6 +104,19 @@ export const LateDraftsPlace = laterFeed(
   async () => ({ default: (await import("./drafts")).DraftsPlace }),
   useDraftsWanted,
 );
+/** Where agents can draw: a phone has no store of their surfaces. */
+const useSurfacesWanted = (): boolean =>
+  useShellRegistry(({ registry }) => panelKindOf(registry, A2UI_PANEL_KIND) !== undefined);
+/** It says nothing until there is a surface, and so nothing while it loads: only that it did not come. */
+export const LateSurfacesPlace = laterCode(
+  AGENT_SURFACES_SIGN.id,
+  async () => ({ default: (await import("./agent-surfaces")).AgentSurfacesPlace }),
+  (now, again) => {
+    const vm = now === "failed" ? unloadedPlace(AGENT_SURFACES_SIGN, again) : null;
+    publishPlace(AGENT_SURFACES_SIGN.id, vm);
+  },
+  useSurfacesWanted,
+);
 const useSettingsWanted = (): boolean => !useHiddenViews().includes("settings");
 export const LateSettingsPlace = laterFeed(
   SETTINGS_SIGN,
@@ -121,6 +139,7 @@ export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["companion", LateCompanionPlace],
   ["pinned-companion", LatePinnedCompanionPlace],
   ["workflows", LateWorkflowsPlace],
+  ["agent-surfaces", LateSurfacesPlace],
   ["people", LatePeoplePlace],
   ["settings", LateSettingsPlace],
   ["windows", LateWindowsPlace],

@@ -124,6 +124,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
       "Approvals' own card of one draft on the Drafts stone, loaded only when one is opened (all-in-river E03-REQ-04)",
   },
   {
+    name: "Agent surfaces' face",
+    module: /\/src\/components\/a2ui\/stone-body\.tsx$/,
+    reason:
+      "the panel strip's own drawing of an agent's surface on the Agent surfaces stone, loaded only by standing there (D-125)",
+  },
+  {
     name: "Sync stone body",
     module: /\/src\/components\/sync\/sync-stone-body\.tsx$/,
     reason:
@@ -146,6 +152,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Rooms", module: /\/src\/lib\/places\/rooms\.tsx$/ },
   { name: "Messages", module: /\/src\/lib\/places\/messages\.tsx$/ },
   { name: "Drafts", module: /\/src\/lib\/places\/drafts\.tsx$/ },
+  { name: "Agent surfaces", module: /\/src\/lib\/places\/agent-surfaces\.tsx$/ },
   { name: "Settings", module: /\/src\/lib\/places\/settings\.tsx$/ },
   { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },
   { name: "Notifications", module: /\/src\/lib\/places\/notifications\.tsx$/ },

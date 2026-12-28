@@ -20,6 +20,7 @@ export const PLACE_ORDER = [
   "drafts",
   "companion",
   "conversation",
+  "agent-surfaces",
   "pinned-companion",
   "people",
   "settings",

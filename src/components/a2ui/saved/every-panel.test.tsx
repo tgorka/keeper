@@ -9,6 +9,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 
 import { Toaster } from "@/components/ui/sonner";
 import { resetCoreClientForTest } from "@/lib/core";
+import { requestedPlaceStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { riverFailureStore } from "@/lib/room/river-state";
 import { createMemoryDrive } from "@/lib/stores/a2ui/memory-drive";
 import {
   a2uiApp,
@@ -20,6 +22,7 @@ import {
   createMemoryA2uiTransport,
   type MemoryA2uiTransport,
 } from "@/lib/stores/a2ui-memory-transport";
+import { AGENT_SURFACES_PLACE_ID } from "@/lib/stores/a2ui-stone";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { BIRDS_COMPONENTS, BIRDS_ID, BIRDS_TITLE, birds } from "../../../../dev/a2ui-saved-fixture";
@@ -49,6 +52,8 @@ afterEach(async () => {
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   resetA2uiAppForTest();
   resetCoreClientForTest();
+  resetRequestedPlaceForTest();
+  riverFailureStore.getState().setFailed(false);
 });
 
 const open = async () => {
@@ -74,7 +79,7 @@ describe("every saved state of this device", () => {
     expect(await screen.findByRole("button", { name: "Show" })).toBeInTheDocument();
   });
 
-  it("shows the way to a copy where the view in front has no place for panels", async () => {
+  const besideFromTheList = async () => {
     primaryViewStore.setState({ view: RIVER_VIEW });
     const dialog = await open();
     const row = await within(dialog).findByRole("button", { name: /^When you dismissed it/ });
@@ -86,8 +91,19 @@ describe("every saved state of this device", () => {
     ).toBeInTheDocument();
     const show = await screen.findByRole("button", { name: "Show" });
     await act(async () => fireEvent.click(show));
+    return Object.keys(a2uiApp().store.getState().surfaces).find((id) => id !== BIRDS_ID);
+  };
+
+  it("shows the way to a copy on the river's stone, and leaves nobody's view", async () => {
+    await besideFromTheList();
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe(AGENT_SURFACES_PLACE_ID);
+  });
+
+  it("shows it in a view that has a place for panels where there is no river", async () => {
+    riverFailureStore.getState().setFailed(true);
+    const copy = await besideFromTheList();
     expect(primaryViewStore.getState().view).toBe("files");
-    const copy = Object.keys(a2uiApp().store.getState().surfaces).find((id) => id !== BIRDS_ID);
     const { panels } = panelsStore.getState();
     expect(panels.map(({ target }) => target)).toContainEqual({ kind: "a2ui", surfaceId: copy });
   });
