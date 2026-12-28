@@ -86,7 +86,10 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
 - **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
   healthy), `"not-yet"` (the shell registry has not answered, or has no River so far), and `"not-here"` (hidden by the home,
   capability-gated, failed, or there before and gone). Rust answers first from before the drives are bound, without a River, and the River
-  joins a moment later on every computer, also on one without an account or a drive: that it is missing says nothing yet. In
+  joins a moment later on every computer, also on one without an account or a drive: that it is missing says nothing yet. A start that
+  is on its way to the River shows `Opening the river map…` until it is there, and no Chats that would go again; after the menu's two seconds,
+  or once there will be none, Chats. Whatever leads elsewhere meanwhile leads there. A view leaves the screen with the registry only if the
+  registry had it: the conversation is in none, and stays through every reading. In
   `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>`; the side menu then stands by itself (Story 4.3, below). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
   & about › Debug mode), **Update** (Settings › Updates & about), and — on desktop only — **Quit** (through `@tauri-apps/plugin-process`
   `exit(0)` and Rust's save checks) beside **Retry**; `FeedsBoundary` isolates failing feature feeds so neither the map nor a standing room

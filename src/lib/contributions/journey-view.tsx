@@ -81,6 +81,16 @@ function nextGeneration(view: LazyExoticComponent<ComponentType<RiverViewProps>>
 
 /** What shows while the journey's chunk loads. */
 export const JOURNEY_LOADING_SENTENCE = "Opening the river map…";
+/** The same while the River itself is on its way, at a start (`app-shell.tsx`): one face from the first moment to the map. */
+export const JourneyLoading = () => (
+  <section
+    aria-busy="true"
+    aria-label="River"
+    className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
+  >
+    {JOURNEY_LOADING_SENTENCE}
+  </section>
+);
 /** What shows when the chunk could not load or the map threw. */
 export const JOURNEY_FAILED_SENTENCE = "The river map could not open.";
 
@@ -238,13 +248,7 @@ export function JourneyView({ crumb, onFailed, recovery, ...props }: JourneyView
         fallback={
           <>
             {crumb}
-            <section
-              aria-busy="true"
-              aria-label="River"
-              className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
-            >
-              {JOURNEY_LOADING_SENTENCE}
-            </section>
+            <JourneyLoading />
           </>
         }
       >

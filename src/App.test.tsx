@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountVm, HomeVm, HqStatusVm } from "@/lib/ipc/client";
+import type { AccountVm, HomeVm, HqStatusVm, ShellRegistryVm, StartView } from "@/lib/ipc/client";
 
 // Mount `App` runs `useSessionRestore`; override just `sessionRestore` with a
 // never-resolving stub so the boot hook never mutates the store (each test drives
@@ -34,7 +34,7 @@ const mockCoreWatch = vi.hoisted(() =>
 );
 // The agents server's status: `offer` names the server of a pairing link that waits.
 const mockHqStatusSubscribe = vi.hoisted(() => vi.fn());
-const mockStartViewGet = vi.hoisted(() => vi.fn(async () => "journey" as const));
+const mockStartViewGet = vi.hoisted(() => vi.fn<() => Promise<StartView>>(async () => "journey"));
 const mockWindowFullscreenGet = vi.hoisted(() => vi.fn(async () => false));
 const mockLockStateGet = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -88,6 +88,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 });
 
 import { CHOICE_TITLE } from "@/components/settings/at-rest-encryption-choice";
+import { JOURNEY_LOADING_SENTENCE } from "@/lib/contributions/journey-view";
 import { firstRunSetupSkippedSet } from "@/lib/ipc/client";
 import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import { readersStore } from "@/lib/people/readers";
@@ -99,9 +100,10 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/home";
 import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
-import { sideMenuStore } from "@/lib/stores/side-menu";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { MAP_COMES_MS, sideMenuStore } from "@/lib/stores/side-menu";
 import { wizardStore } from "@/lib/stores/wizard";
 import { homeVm } from "@/test/home-vm";
 import App from "./App";
@@ -654,6 +656,93 @@ describe("App", () => {
       expect(screen.getByRole("button", { name: "River" })).toHaveAttribute("aria-current", "page");
     else expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
     expect(document.querySelector("[data-river-state]")).not.toBeNull();
+  });
+
+  describe("while the River has not joined the registry yet", () => {
+    let whole: ShellRegistryVm;
+    beforeEach(() => {
+      whole = shellRegistryStore.getState().registry as ShellRegistryVm;
+      // Rust's first answer, from before the drives are bound.
+      shellRegistryStore
+        .getState()
+        .applyRegistry({ ...whole, views: whole.views.filter(({ id }) => id !== RIVER_VIEW) });
+      sideMenuStore.setState({ shown: false });
+      mockCapabilities.mockResolvedValue({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+      mockStartViewGet.mockResolvedValue("journey");
+      accountsStore.getState().addAccount(account);
+      accountsStore.getState().markHydrated();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      homeStore.getState().reset();
+      act(() => shellRegistryStore.getState().applyRegistry(whole));
+    });
+    const opening = () => screen.queryByText(JOURNEY_LOADING_SENTENCE);
+    const chats = () => screen.queryByLabelText("Loading conversations");
+    const nav = () => screen.queryByRole("navigation", { name: "Views" });
+    const joins = () => act(() => shellRegistryStore.getState().applyRegistry(whole));
+    const answered = () => act(async () => {});
+
+    it("says from the first moment what it opens, and draws no Chats on the way", async () => {
+      const drawn: string[] = [];
+      const watch = new MutationObserver(() => {
+        if (chats() !== null) drawn.push("chats");
+      });
+      watch.observe(document.body, { childList: true, subtree: true });
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      expect(nav()).toBeNull();
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      await answered();
+      watch.disconnect();
+      expect(drawn).toEqual([]);
+    });
+
+    it("shows Chats and the menu after two seconds, and the River whenever it comes", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      expect(opening()).toBeInTheDocument();
+      act(() => void vi.advanceTimersByTime(MAP_COMES_MS));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+      expect(nav()).toBeInTheDocument();
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(chats()).toBeNull();
+    });
+
+    it("shows Chats at once to whoever starts there, and nothing before that is known", async () => {
+      let answer: (view: StartView) => void = () => {};
+      mockStartViewGet.mockReturnValue(new Promise((done) => (answer = done)));
+      render(<App />);
+      await waitFor(() => expect(document.querySelector("[data-river-state]")).not.toBeNull());
+      expect(opening()).toBeNull();
+      expect(chats()).toBeNull();
+      await act(async () => answer("inbox"));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+    });
+
+    it("shows Chats at once where this device's home hides the River", async () => {
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] })));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+    });
+
+    it("goes where a link or a notice leads meanwhile, and stays there", async () => {
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      act(() => primaryViewStore.getState().setView("settings"));
+      expect(opening()).toBeNull();
+      expect(await screen.findByRole("region", { name: "Settings" })).toBeInTheDocument();
+      joins();
+      await answered();
+      expect(primaryViewStore.getState().view).toBe("settings");
+    });
   });
 
   it("keeps closed-at-boot dialogs unmounted until opened and lazy-mounts them on demand", async () => {

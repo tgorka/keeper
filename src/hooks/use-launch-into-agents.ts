@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { agentSessionDefault, type StartView, uiStartViewGet } from "@/lib/ipc/client";
 import { COMPANION_PLACE_ID, requestRiverPlace } from "@/lib/places/requested-place";
@@ -18,6 +19,13 @@ import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 const logStartView = logFailure("launch.startView");
+
+/**
+ * Where the start is on its way to, for as long as nobody has moved: `asking` until it is known what this device starts on, `river` while
+ * that is the River and it has not joined the registry. The shell shows no other view meanwhile, which would go again at once.
+ */
+export const startStore = createStore<{ to: "asking" | "river" | null }>()(() => ({ to: null }));
+const startsOn = (to: "asking" | "river" | null) => startStore.setState({ to });
 
 function isViewPresent(id: string): boolean {
   return presentViews(
@@ -43,28 +51,37 @@ export function useLaunchIntoAgents(): void {
   const applying = useRef(false);
 
   useEffect(() => {
+    const move = () => {
+      moved.current = true;
+      startsOn(null);
+    };
+    if (!moved.current) startsOn("asking");
     const offView = primaryViewStore.subscribe((state, previous) => {
       // keeper leaving a view this device's home hides (`home.ts`) is not the person moving.
       const left = hiddenViews().includes(previous.view);
-      if (state.view !== previous.view && !left && !applying.current) moved.current = true;
+      if (state.view !== previous.view && !left && !applying.current) move();
     });
     const offRoom = roomsStore.subscribe((state, previous) => {
-      if (state.selected !== previous.selected && !applying.current) moved.current = true;
+      if (state.selected !== previous.selected && !applying.current) move();
     });
     const offSession = agentSessionsStore.subscribe((state, previous) => {
-      if (state.selected !== previous.selected && !applying.current) moved.current = true;
+      if (state.selected !== previous.selected && !applying.current) move();
     });
     return () => {
       offView();
       offRoom();
       offSession();
+      startsOn(null);
     };
   }, []);
 
   useEffect(() => {
     if (asked.current || !ready || (phone && navRestore === "pending")) return;
     asked.current = true;
-    if (moved.current || (phone && navRestore === "restored")) return;
+    if (moved.current || (phone && navRestore === "restored")) {
+      startsOn(null);
+      return;
+    }
 
     let cancelled = false;
     // Whether the start is over: the view was opened, or there is nothing left to open.
@@ -73,6 +90,7 @@ export function useLaunchIntoAgents(): void {
 
     const applyView = (view: StartView | "sessions") => {
       if (cancelled || moved.current) return;
+      startsOn(null);
       if (view === "journey" || view === "sessions") {
         if (view === "sessions") {
           requestRiverPlace(COMPANION_PLACE_ID);
@@ -91,9 +109,11 @@ export function useLaunchIntoAgents(): void {
         };
         over = landOnRiver();
         if (!over) {
+          startsOn("river");
           offRegistry = shellRegistryStore.subscribe(() => {
             if (landOnRiver()) {
               over = true;
+              startsOn(null);
               offRegistry?.();
               offRegistry = null;
             }

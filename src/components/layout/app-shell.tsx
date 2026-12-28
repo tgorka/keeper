@@ -7,6 +7,7 @@ import {
   useLayoutEffect,
   useState,
 } from "react";
+import { useStore } from "zustand";
 import { AccountDialogs } from "@/components/account/account-dialogs";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatsRoom } from "@/components/layout/chats-room";
@@ -30,6 +31,7 @@ import { useFullscreenControl } from "@/hooks/use-fullscreen";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
 import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
+import { startStore } from "@/hooks/use-launch-into-agents";
 import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
@@ -46,6 +48,7 @@ import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { LazyCompanionView } from "@/lib/contributions/companion-view";
 import { Ground } from "@/lib/contributions/ground";
+import { JourneyLoading } from "@/lib/contributions/journey-view";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import { riverFailureStore, useRiverState } from "@/lib/room/river-state";
 import { isRoomView } from "@/lib/room/rooms";
@@ -313,6 +316,12 @@ export function AppShell() {
   const menuShows = useSideMenuShows(inGround || (companionHere && riverHere), !phoneLayout);
   useSideMenuShortcut(!phoneLayout);
   const menuSaid = useSideMenu((s) => s.said);
+  // A start on the River begins before the River is there. What stood here until then would go again at once: it is waited for, and no
+  // longer than the menu waits for it (`forced`).
+  const late = useSideMenu((s) => s.forced);
+  const startsOn = useStore(startStore, (s) => s.to);
+  const opening =
+    riverState === "not-yet" && !late && (startsOn !== null || primaryView === RIVER_VIEW);
   // Whether ANY panel is holding something (Story 59.13).
   //
   // It decides whether the strip is mounted at all beside a view whose
@@ -512,6 +521,9 @@ export function AppShell() {
                   whole={companionHere ? <LazyCompanionView /> : null}
                   map={riverHere || !companionHere}
                 />
+              ) : opening ? (
+                // Nothing yet while it is not known whether this device starts there.
+                startsOn !== "asking" && <JourneyLoading />
               ) : view === undefined ? (
                 <ChatsRoom />
               ) : (
