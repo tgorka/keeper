@@ -166,6 +166,9 @@ pub(crate) struct Hidden {
     pub(crate) paths: HashMap<String, HashMap<String, String>>,
     /// Live files left out for being unread and for nothing else.
     pub(crate) unread: Vec<Unread>,
+    /// The entries left out for good: marked, or private with something marked, whatever else is
+    /// unread. What is left out and not here may turn out to be open.
+    pub(crate) private: HashSet<String>,
     /// The nodes of each unread file.
     pub(crate) of_entry: HashMap<String, Vec<String>>,
     /// Judgement-independent snapshot metadata shared from `Rows`.
@@ -317,6 +320,12 @@ impl Hidden {
                 .iter()
                 .filter(|(_, entry)| is_out(entry) || !entries.contains_key(entry.as_str()))
                 .map(|(room, _)| room.clone())
+                .collect(),
+            private: rows
+                .entries
+                .iter()
+                .filter(|entry| ways.of.get(&*entry.id).is_some_and(|at| private[*at]))
+                .map(|entry| entry.id.clone())
                 .collect(),
             unread: waits
                 .into_iter()
@@ -493,11 +502,19 @@ impl Hidden {
         false
     }
 
-    /// Whether `sentence` has the path of a file that is left out in it.
+    /// Whether `sentence` has the path of a file that is left out in it: that path, and not the end
+    /// of another file's. `a.md` is in `/home/Notes/a.md`, and neither in `data.md` nor in `work/a.md`.
     pub(crate) fn path_in(&self, sentence: &str) -> bool {
         let sentence = name_fold(sentence);
-        let mut places = self.paths.values().flat_map(HashMap::keys);
-        places.any(|place| place.contains('.') && sentence.contains(place.as_str()))
+        self.paths.iter().any(|(drive, places)| {
+            let mut files = places.keys().filter(|place| place.contains('.'));
+            files.any(|place| {
+                sentence.match_indices(place.as_str()).any(|(at, _)| {
+                    begins_after(&sentence[..at], drive)
+                        && ends_before(&sentence[at + place.len()..])
+                })
+            })
+        })
     }
 
     /// Whether something left out lies below `path` of `drive`.
@@ -517,6 +534,58 @@ impl Hidden {
                     .keys()
                     .any(|place| parts.is_empty() || place.starts_with(&folder))
             })
+    }
+}
+
+/// Whether `letter` goes on with the word beside it, as its accent does. Where words are not set apart
+/// by spaces a path may stand beside any letter.
+fn joins(letter: char) -> bool {
+    letter == '_'
+        || ('\u{300}'..='\u{36f}').contains(&letter)
+        || (letter < '\u{590}' && letter.is_alphanumeric())
+}
+
+/// Whether a path of `drive` may begin right after `before`, the beginning of a sentence.
+fn begins_after(before: &str, drive: &str) -> bool {
+    // `_a.md_` is `a.md` set apart, and `za_a.md` another file.
+    let set_apart = |text: &str| !text.trim_end_matches('_').ends_with(joins);
+    let mut back = before.chars().rev();
+    match back.next() {
+        // Of a drive's paths only the whole one is this file's, below its folder on a disk or its name.
+        Some('/') => {
+            let whole = |word: &str| {
+                let begins = |c: char| c.is_alphanumeric() || c == '/' || c == '~';
+                word.contains("://")
+                    || word
+                        .trim_start_matches(|c| !begins(c))
+                        .starts_with(['/', '~'])
+                    || word
+                        .split([
+                            '=', ':', '(', '[', '{', '<', '>', ',', ';', '|', '"', '\'', '`',
+                        ])
+                        .skip(1)
+                        .any(|part| part.starts_with(['/', '~']))
+            };
+            before.split_whitespace().any(whole)
+                || before[..before.len() - 1]
+                    .strip_suffix(drive)
+                    .is_some_and(set_apart)
+        }
+        Some('-' | '.') => set_apart(&before[..before.len() - 1]),
+        Some('_') => set_apart(before),
+        Some(letter) => !joins(letter),
+        None => true,
+    }
+}
+
+/// Whether a path may end right before `after`, the rest of a sentence.
+fn ends_before(after: &str) -> bool {
+    let mut on = after.chars();
+    match on.next() {
+        Some('.') => !on.as_str().trim_start_matches('_').starts_with(joins),
+        Some('_') => !after.trim_start_matches('_').starts_with(joins),
+        Some(letter) => !joins(letter),
+        None => true,
     }
 }
 

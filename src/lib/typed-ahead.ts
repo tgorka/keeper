@@ -5,41 +5,84 @@
  * It happens in two ways. A press can lead to a field that is still on its way, a folder that is read first or a part that is loaded:
  * whoever takes such a press says so ({@link awaitField}). And on a busy page a key can overtake the press made before it: a webview
  * hands keys and presses on in two lines, and a press waits in its own until the page has answered the last move of the pointer. That
- * key comes late by the page's clock, and nothing else tells: it waits a moment for the press it may have overtaken.
+ * key comes late by the page's clock, and nothing else tells. So the map asks before it acts on a letter ({@link onceSure}), and a late
+ * one waits a moment for the press it may have overtaken.
  *
- * The field gets them, in their order, the moment it has the focus. Where none comes they are the map's again: a late one is pressed
- * then, and what was typed for a field that never came is forgotten, for whoever could not open it says so.
+ * The field gets them, in their order, once it has the focus. Where none comes, a letter of the map's does what it does, and what was
+ * typed for a field that never came is forgotten, for whoever could not open it says so.
  *
- * Import it before anything that hears keys on the window: it has to be the first to hear them.
+ * Nobody else's key passes through here: this hears the window only while something waits, and touches a key only while a field was
+ * promised.
  */
+import { flushSync } from "react-dom";
+import { underDialog } from "@/lib/chord";
 
 /** A key heard this long after it was pressed may have overtaken a press. */
 export const LATE_MS = 100;
 const BEHIND_MOST_MS = 10_000;
-/** So long a late key waits for that press: by then the webview has handed it on. */
+/** So long a late letter waits for that press: by then the webview has handed it on. */
 export const OVERTAKEN_MS = 80;
 /** And so long for what that press opens. */
-const OPENS_MS = 400;
+export const OPENS_MS = 400;
 /** Nobody waits longer for a field, whatever became of it. */
 const FIELD_MS = 15_000;
 
 const OWN_LETTERS =
   "textarea, select, [contenteditable]:not([contenteditable='false']), [role='textbox'], [role='combobox'], input:not([type='button'], [type='checkbox'], [type='color'], [type='file'], [type='radio'], [type='range'], [type='reset'], [type='submit'])";
-const isField = (target: EventTarget | null): target is HTMLElement =>
+const isField = (target: EventTarget | null | undefined): target is HTMLElement =>
   target instanceof HTMLElement && target.closest(OWN_LETTERS) !== null;
 
+const isButton = (target: EventTarget | null | undefined): boolean =>
+  target instanceof HTMLElement && target.closest("button, summary, [role='button']") !== null;
+
+interface Kept {
+  key: string;
+  code: string;
+  /** What the letter does on the map; `null` for one that was typed for a field, or that is no letter of the map's. */
+  does: (() => void) | null;
+  /** Its own event, where that was let go on to the page: whoever took it there has it. */
+  event?: KeyboardEvent;
+}
+
+/** Somebody else on the page did something with it. */
+const isTaken = ({ does, event }: Kept): boolean =>
+  does === null && event?.defaultPrevented === true;
+
 interface Waiting {
-  keys: KeyboardEvent[];
-  /** A field was promised: else a late key waits, which may be the map's after all. */
+  keys: Kept[];
+  /** A field was promised: else a letter of the map's waits, which may be meant for one after all. */
   promised: boolean;
-  timer: ReturnType<typeof setTimeout>;
+  /** The press that the first letter overtook has come. */
+  pressed: boolean;
+  /** It has the focus: it is written in as soon as the press has set its cursor. */
+  field: HTMLElement | null;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 let waiting: Waiting | null = null;
-/** Pressed again by this module, and not to be held a second time. */
-const again = new WeakSet<Event>();
 
-function end(): KeyboardEvent[] {
+const HEARS = [
+  ["keydown", (event: Event) => onKey(event as KeyboardEvent)],
+  ["pointerdown", (event: Event) => onPress(event)],
+  ["focusin", (event: Event) => onFocus(event)],
+] as const;
+
+function begin(): Waiting {
+  if (waiting === null) {
+    for (const [name, hear] of HEARS) window.addEventListener(name, hear, true);
+    waiting = {
+      keys: [],
+      promised: false,
+      pressed: false,
+      field: null,
+      timer: undefined,
+    };
+  }
+  return waiting;
+}
+
+function end(): Kept[] {
   if (waiting === null) return [];
+  for (const [name, hear] of HEARS) window.removeEventListener(name, hear, true);
   clearTimeout(waiting.timer);
   const { keys } = waiting;
   waiting = null;
@@ -52,59 +95,54 @@ function until(ms: number, then: () => void): void {
   waiting.timer = setTimeout(then, ms);
 }
 
-function begin(promised: boolean): Waiting {
-  waiting ??= { keys: [], promised, timer: setTimeout(() => {}, 0) };
-  waiting.promised ||= promised;
-  until(waiting.promised ? FIELD_MS : OVERTAKEN_MS, waiting.promised ? end : giveBack);
-  return waiting;
+/** Each letter does what it does on the map, and sees what the one before it did. */
+function giveBack(keys: readonly Kept[] = end()): void {
+  // What came meanwhile and asks something has the keys now.
+  if (underDialog()) return;
+  for (const { does } of keys) if (does !== null) flushSync(does);
 }
 
 const isCharacter = (key: string): boolean => [...key].length === 1;
 
 /** Writes `text` into `field` as if it was typed there, over what is chosen in it. */
 function write(field: HTMLElement, text: string): void {
-  if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
-    const { selectionStart, selectionEnd, value } = field;
-    field.setRangeText(text, selectionStart ?? value.length, selectionEnd ?? value.length, "end");
-    field.dispatchEvent(
-      new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }),
-    );
-  } else document.execCommand?.("insertText", false, text);
+  const plain = field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement;
+  // A field for an address, a number or a date tells nothing of its cursor, and takes no text at one.
+  if (!plain || field.selectionStart === null) {
+    document.execCommand?.("insertText", false, text);
+    return;
+  }
+  field.setRangeText(text, field.selectionStart, field.selectionEnd ?? field.selectionStart, "end");
+  field.dispatchEvent(
+    new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }),
+  );
 }
 
-function pressAgain(target: Element, event: KeyboardEvent): void {
-  const { key, code, altKey, ctrlKey, metaKey, shiftKey, repeat } = event;
-  const how = { key, code, altKey, ctrlKey, metaKey, shiftKey, repeat };
-  const next = new KeyboardEvent("keydown", { ...how, bubbles: true, cancelable: true });
-  again.add(next);
-  target.dispatchEvent(next);
-}
-
-function put(field: HTMLElement, keys: readonly KeyboardEvent[]): void {
+/** The field has its cursor where the press set it, or whoever gave it the focus has chosen what is in it. */
+function fill(): void {
+  const field = waiting?.field ?? null;
+  if (field === null || document.activeElement !== field) {
+    giveBack();
+    return;
+  }
   let text = "";
   const written = () => {
     if (text !== "") write(field, text);
     text = "";
   };
-  for (const event of keys) {
-    if (event.key === "Backspace") text = [...text].slice(0, -1).join("");
-    else if (isCharacter(event.key)) text += event.key;
+  for (const { key, code } of end().filter((one) => !isTaken(one))) {
+    if (key === "Backspace") text = [...text].slice(0, -1).join("");
+    else if (isCharacter(key)) text += key;
     else {
       written();
-      pressAgain(field, event);
+      // Let go too: whoever knows the keys that are down would wait for that.
+      for (const name of ["keydown", "keyup"])
+        field.dispatchEvent(
+          new KeyboardEvent(name, { key, code, bubbles: true, cancelable: true }),
+        );
     }
   }
   written();
-}
-
-/** No press had been overtaken: the keys mean what they always do. */
-function giveBack(): void {
-  const keys = end();
-  for (const event of keys) {
-    const target = document.activeElement ?? document.body;
-    if (isField(target)) put(target, [event]);
-    else pressAgain(target, event);
-  }
 }
 
 /** A character, also one that is written with AltGr or, on a Mac, with Option; what the app's chords are written with is none. */
@@ -114,26 +152,57 @@ const writes = (event: KeyboardEvent): boolean =>
   !event.metaKey &&
   (!event.altKey || event.getModifierState("AltGraph") || event.key > "\x7f");
 
+/** Half of a letter: what is held for it, or goes before it. */
+const isHalf = ({ key }: KeyboardEvent): boolean => /^(Alt|Control|Meta|Shift|Dead)/.test(key);
+
+/** One more letter, for a press that is on its way still or for what that opens. */
+const joins = (event: KeyboardEvent): boolean =>
+  waiting !== null && !waiting.promised && !event.repeat && writes(event);
+
+function keep(event: KeyboardEvent, does: Kept["does"]): void {
+  const { key, code } = event;
+  const { keys, pressed } = begin();
+  keys.push({ key, code, does, event });
+  if (!pressed) until(OVERTAKEN_MS, giveBack);
+}
+
+/** Heard only while something waits. */
 function onKey(event: KeyboardEvent): void {
-  if (again.has(event) || event.defaultPrevented) return;
+  if (waiting === null) return;
+  // The field has the focus already: what was typed before this key stands in it first.
+  if (waiting.field !== null) {
+    fill();
+    return;
+  }
+  if (!waiting.promised) {
+    // The map took it first ({@link onceSure}), or it is kept here, and goes on to whoever wants it; any other comes after what waits.
+    if (waiting.keys.some((one) => one.event === event)) return;
+    if (isHalf(event)) return;
+    const on = event.composedPath()[0] as EventTarget | undefined;
+    // Space on a button presses that.
+    const own = isField(on) || (event.key === " " && isButton(on)) || underDialog();
+    if (!own && joins(event)) keep(event, null);
+    else giveBack();
+    return;
+  }
+  if (event.defaultPrevented || underDialog()) return;
   // An input method composes in a field alone, and its keys are its own.
   if (event.isComposing || event.key === "Process" || event.key === "Dead") return;
-  if (isField(event.target)) return;
+  // Also one in the page of an HTML file, which is a tree of its own.
+  if (isField(event.composedPath()[0] as EventTarget | undefined)) return;
   const { key } = event;
-  // It takes the press back, and that is somebody else's to do.
-  if (key === "Escape") return void end();
   const letter = writes(event);
-  if (waiting?.promised) {
-    // Enter held down is still the press that asked for the field.
-    if (letter || key === "Backspace" || (key === "Enter" && !event.repeat))
-      waiting.keys.push(event);
-    // No key of the map's either: neither the arrows nor Home.
-    else if (!/^(Arrow|Home$|End$|Page|Delete$|Enter$)/.test(key) || event.altKey) return;
-  } else {
-    // A late Space or Enter presses the button that has the focus, which nobody could do for it afterwards.
-    if (!letter || key === " " || (waiting === null && !isLate(event))) return;
-    begin(false).keys.push(event);
+  const chord = event.ctrlKey || event.metaKey || event.altKey;
+  // It takes the press back, or is a press of its own: whose it is, is somebody else's to say.
+  if (key === "Escape" || (chord && !letter)) {
+    if (!isHalf(event)) end();
+    return;
   }
+  // Enter held down is still the press that asked for the field.
+  if (letter || key === "Backspace" || (key === "Enter" && !event.repeat))
+    waiting.keys.push({ key, code: event.code, does: null });
+  // No key of the map's either: neither the arrows nor Home.
+  else if (!/^(Arrow|Home$|End$|Page|Delete$|Enter$)/.test(key)) return;
   event.preventDefault();
   event.stopImmediatePropagation();
 }
@@ -146,40 +215,73 @@ const isLate = ({ timeStamp }: Event): boolean => {
 
 function onPress(event: Event): void {
   if (waiting === null) return;
+  if (waiting.field !== null) fill();
   // Somebody went on to something else.
-  if (waiting.promised) return void end();
-  // Made before the key that waits, it is what the key was for; made after it, the key comes first.
-  if (event.timeStamp <= waiting.keys[0].timeStamp) until(OPENS_MS, giveBack);
-  else giveBack();
+  else if (waiting.promised) end();
+  else {
+    // A letter that was made before it comes first; one that was made after it, and overtook it, is for what it opens.
+    const { keys } = waiting;
+    const behind = keys.findIndex((one) => (one.event?.timeStamp ?? 0) > event.timeStamp);
+    const before = keys.splice(0, behind < 0 ? keys.length : behind);
+    if (behind < 0) end();
+    else {
+      waiting.pressed = true;
+      until(OPENS_MS, giveBack);
+    }
+    giveBack(before);
+  }
 }
 
 function onFocus({ target }: Event): void {
-  if (waiting === null || !isField(target)) return;
-  const keys = end();
-  // Whoever gave it the focus may choose what is in it, and what is typed takes the place of that.
-  queueMicrotask(() => put(target, keys));
+  if (waiting === null || !isField(target) || underDialog()) return;
+  // A field that came by itself is nothing the letter was typed for.
+  if (!waiting.promised && !waiting.pressed) return;
+  waiting.field = target;
+  // A press sets the cursor right after it gave the focus.
+  until(0, fill);
 }
 
-if (typeof window !== "undefined") {
-  window.addEventListener("keydown", onKey, true);
-  window.addEventListener("pointerdown", onPress, true);
-  window.addEventListener("focusin", onFocus, true);
+/**
+ * The map's `event` is about to do `does`. It does so at once; only a letter that may have overtaken a press waits for that, and is the
+ * field's if one opens by it. What waits already comes first. `does` reads the map as it is when it runs, for that may be later.
+ */
+export function onceSure(event: KeyboardEvent, does: () => void): void {
+  const kept = waiting?.keys.find((one) => one.event === event);
+  if (kept !== undefined) {
+    kept.does = does;
+    return;
+  }
+  // One that repeats is no word.
+  const letter = writes(event) && !event.repeat;
+  if (letter && (waiting === null ? isLate(event) : joins(event))) {
+    keep(event, does);
+    return;
+  }
+  // No key of the map's but its chords while a field is promised.
+  if (waiting?.promised && (writes(event) || !(event.ctrlKey || event.metaKey || event.altKey))) {
+    if (letter) waiting.keys.push({ key: event.key, code: event.code, does: null });
+    return;
+  }
+  if (waiting !== null && !waiting.promised) giveBack();
+  does();
 }
 
 /**
  * A press led to a field that is not there yet. From now on no key is the map's, and what is typed is kept for the field that has the
- * focus next. Escape and any other press end it, and so does what is answered here, for a field that never comes.
+ * focus next. Escape, a chord and any other press end it, and so does what is answered here, for a field that never comes. While a
+ * dialog stands every key is the dialog's.
  */
 export function awaitField(): () => void {
-  const mine = begin(true);
+  const mine = begin();
+  mine.promised = true;
+  mine.keys = mine.keys
+    .filter((one) => !isTaken(one))
+    .map(({ key, code }) => ({ key, code, does: null }));
+  until(FIELD_MS, end);
   return () => {
     if (waiting === mine) end();
   };
 }
 
-/** What was typed for something that takes letters and is no field: the list of places. It begins to hear them itself. */
-export const typedAhead = (): string =>
-  end()
-    .filter(({ key }) => isCharacter(key))
-    .map(({ key }) => key)
-    .join("");
+/** What was typed for something that takes letters and is no field, the list of places, key by key. It begins to hear them itself. */
+export const typedAhead = (): string[] => end().flatMap((one) => (isTaken(one) ? [] : one.key));

@@ -14,14 +14,15 @@ use keeper_a2ui_api::op::{
 };
 use keeper_a2ui_api::saved::{KeptWhy, SavedPanel, FORMAT};
 use keeper_a2ui_api::{
-    reason, Change, Floors, KeptContent, KeptRow, KeptState, KeptWhole, StateBackend, StateCodec,
-    StoredSurface, SurfaceRow, LIMITS,
+    reason, Change, Floors, KeptContent, KeptRow, KeptState, KeptWhole, OwnerSnapshot,
+    StateBackend, StateCodec, StoredSurface, SurfaceRow, TypedOwner, LIMITS,
 };
 use loro::LoroDoc;
 use serde_json::Value;
 
 use super::saved::{
-    keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, Reading,
+    keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, parse_kept_typed,
+    Reading,
 };
 use super::{check_definition, Caller, Inner, Live, Store};
 use crate::codec::LoroCodec;
@@ -124,6 +125,27 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
     if state.is_none() {
         lost.push(SavedPart::State);
     }
+    let mut typed_lost = kept.typed_lost;
+    let typed = if typed_lost {
+        None
+    } else if let Some(text) = kept.typed.as_deref() {
+        if let Some(mut map) = parse_kept_typed(text) {
+            if let Some(def) = &definition {
+                let secrets = validate::secret_draft_paths(&def.components);
+                validate::strip_secret_typed(&mut map, &secrets);
+            }
+            let ordered = keys_in_order(map);
+            (!ordered.is_empty()).then_some(ordered)
+        } else {
+            typed_lost = true;
+            None
+        }
+    } else {
+        None
+    };
+    if typed_lost {
+        lost.push(SavedPart::Typed);
+    }
     let title = kept.row.title;
     let parts = (!lost.is_empty()).then(|| SavedParts {
         title: title.clone(),
@@ -132,8 +154,8 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
         state: state.clone(),
         lost,
     });
-    // A state that lacks its last changes is not the panel's last state, and is
-    // not drawn as if it were.
+    // A state that lacks its last changes or its unsent typed text is not the
+    // panel's last state, and is not drawn as if it were.
     let whole = parts
         .as_ref()
         .is_none_or(|parts| parts.lost == [SavedPart::Title]);
@@ -152,7 +174,7 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
             components: definition.components,
             state,
             origin: None,
-            typed: None,
+            typed,
             digest: None,
         });
     (saved, parts)
@@ -201,12 +223,15 @@ pub(super) fn whole_of(state: &KeptState) -> KeptWhole {
             wire_authored: state.wire_authored,
             bytes: state.bytes(),
             raw,
+            has_typed: false,
         },
         title_lost: false,
         state_lost,
+        typed_lost: false,
         definition,
         state: json,
         blobs,
+        typed: None,
         undo_target: state.undo_target,
     }
 }
@@ -455,7 +480,8 @@ pub(super) fn let_go_of_refused(
 /// pending disk rewrite could not finish yet. No failure of these tables keeps
 /// the panels from opening: it is said, and they count as empty.
 pub(super) fn kept_at_opening(backend: &dyn StateBackend, now: u64) -> (Vec<KeptRow>, bool) {
-    let kept = backend.kept(now).unwrap_or_else(|error| {
+    let owner = TypedOwner::local_unpaired();
+    let kept = backend.kept(now, &owner).unwrap_or_else(|error| {
         tracing::warn!(%error, "a2ui: the kept states cannot be read");
         Vec::new()
     });
@@ -488,9 +514,14 @@ impl Store {
         self.keeps_at_most.store(bytes, Ordering::SeqCst);
     }
 
-    /// `state` is what an undo will need: refuse where it would not be kept.
-    pub(super) fn keepable(&self, state: &KeptState) -> Result<(), A2uiError> {
-        if state.bytes() > self.keeps_at_most.load(Ordering::SeqCst) {
+    /// `state` (plus any live typed bytes carried into `kept_typed`) is what an
+    /// undo will need: refuse where it would not be kept.
+    pub(super) fn keepable_with_extra(
+        &self,
+        state: &KeptState,
+        extra_bytes: u64,
+    ) -> Result<(), A2uiError> {
+        if state.bytes().saturating_add(extra_bytes) > self.keeps_at_most.load(Ordering::SeqCst) {
             return Err(A2uiError::refuse(
                 reason::KEPT_BYTES,
                 "the present state is too large to be kept, so nothing takes its place",
@@ -499,10 +530,15 @@ impl Store {
         Ok(())
     }
 
-    /// One kept state whole, unless it is too old.
-    pub(super) fn kept_state(&self, kept_id: &str) -> Result<KeptWhole, A2uiError> {
+    /// One kept state whole for an explicit `owner`, unless it is too old,
+    /// exposing only `owner`'s unsent typed text.
+    pub(super) fn kept_state_for(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+    ) -> Result<KeptWhole, A2uiError> {
         self.backend
-            .kept_whole(kept_id, self.clock.now_ms())?
+            .kept_whole(kept_id, self.clock.now_ms(), owner)?
             .filter(|kept| !expired(&kept.row))
             .ok_or_else(unknown_kept)
     }
@@ -514,6 +550,7 @@ impl Store {
         &self,
         inner: &Inner,
         row: &KeptRow,
+        owner: &TypedOwner,
         declared: &[&str],
         now_ms: u64,
     ) -> Vec<String> {
@@ -524,7 +561,7 @@ impl Store {
         {
             return Vec::new();
         }
-        let whole = match self.backend.kept_whole(&row.kept_id, now_ms) {
+        let whole = match self.backend.kept_whole(&row.kept_id, now_ms, owner) {
             Ok(Some(whole)) if !expired(&whole.row) => whole,
             Ok(_) => return Vec::new(),
             Err(error) => {
@@ -565,8 +602,10 @@ impl Store {
     ) -> Result<KeptListOutput, A2uiError> {
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
-        let rows = self.backend.kept(now_ms)?;
+        let owner = self.owner_snapshot()?.owner;
+        let rows = self.backend.kept(now_ms, &owner)?;
         let_go_of_old(self.backend.as_ref(), now_ms);
+        let typed_dropped = self.backend.typed_dropped(&owner)?;
         let seen = self.erasure_pending.load(Ordering::Acquire);
         match self.backend.wipe(now_ms) {
             Ok(()) => self.clear_erasure_pending(seen),
@@ -582,7 +621,7 @@ impl Store {
             .filter(|row| !expired(row))
             .filter(|row| input.panel_id.as_ref().is_none_or(|id| *id == row.panel_id))
             .map(|row| KeptPanel {
-                here: self.kept_here(&inner, &row, declared, now_ms),
+                here: self.kept_here(&inner, &row, &owner, declared, now_ms),
                 kept_id: row.kept_id,
                 panel_id: row.panel_id,
                 surface_id: row.surface_id,
@@ -591,6 +630,7 @@ impl Store {
                 kept_at_ms: row.kept_at_ms,
                 bytes: row.bytes,
                 raw: row.raw,
+                has_typed: row.has_typed,
             })
             .collect();
         let left = inner
@@ -607,7 +647,11 @@ impl Store {
                 why: left.why,
             })
             .collect();
-        Ok(KeptListOutput { kept, left })
+        Ok(KeptListOutput {
+            kept,
+            left,
+            typed_dropped,
+        })
     }
 
     /// `a2ui.kept_remove`: remove one kept state, every one of a panel, or a panel
@@ -628,11 +672,22 @@ impl Store {
     ) -> Result<KeptRemoveOutput, A2uiError> {
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
+        let initial_owner = self.owner_snapshot()?;
         let removed = match (&input.kept_id, &input.panel_id, &input.surface_id) {
-            (Some(kept_id), None, None) => self.backend.remove_kept(kept_id)?,
-            (None, Some(panel_id), None) => self.backend.remove_kept_of(panel_id)?,
+            (Some(kept_id), None, None) => {
+                self.backend
+                    .remove_kept_guarded(kept_id, &initial_owner.owner, &|| {
+                        self.guard_owner_snapshot(&initial_owner)
+                    })?
+            }
+            (None, Some(panel_id), None) => {
+                self.backend
+                    .remove_kept_of_guarded(panel_id, &initial_owner.owner, &|| {
+                        self.guard_owner_snapshot(&initial_owner)
+                    })?
+            }
             (None, None, Some(surface_id)) => {
-                self.remove_left(surface_id)?;
+                self.remove_left(surface_id, &initial_owner)?;
                 1
             }
             _ => {
@@ -661,15 +716,25 @@ impl Store {
     }
 
     /// Remove a surface that was left where it lay, and give its id back. As an
-    /// eviction it is this device's alone: a replica keeps the surface.
-    fn remove_left(&self, surface_id: &str) -> Result<(), A2uiError> {
+    /// eviction it is this device's alone: a replica keeps the surface. Guarded
+    /// against concurrent account switches and refuses with `OtherOwnerTyped`
+    /// when another account holds live `typed` text on the left surface.
+    fn remove_left(
+        &self,
+        surface_id: &str,
+        initial_owner: &OwnerSnapshot,
+    ) -> Result<(), A2uiError> {
         let mut inner = self.write()?;
         if !inner.left.contains_key(surface_id) {
             return Err(unknown_kept());
         }
-        self.backend.commit(&[Change::RemoveLeft {
-            surface_id: surface_id.to_owned(),
-        }])?;
+        self.backend.commit_guarded(
+            &[Change::RemoveLeft {
+                surface_id: surface_id.to_owned(),
+                owner: initial_owner.owner.clone(),
+            }],
+            &|| self.guard_owner_snapshot(initial_owner),
+        )?;
         if let Some(left) = inner.left.remove(surface_id) {
             inner.removed(&left.row, false);
         }

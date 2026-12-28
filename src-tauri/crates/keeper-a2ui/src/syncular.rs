@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use keeper_a2ui_api::{
     reason, Arrival, Change, Floors, KeptRow, KeptWhole, PeerId, PortError, Receipt, Remote,
-    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
+    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner, LIMITS,
 };
 use keeper_ports::{LinkState, RefusedCommit, ReplicaError, RowOp, Source, Unit};
 use serde_json::{json, Map, Value};
@@ -991,14 +991,19 @@ impl SyncularBackend {
                     // write of it that fails is not given back.
                     state.forget(surface_id);
                 }
-                // Kept states are this device's alone (D-125): nothing of one
-                // is a row of the replica, whatever the policy says.
+                // Kept states and unsent typed text are this device's alone
+                // (D-125, AD-18): nothing of them is ever a row of the replica,
+                // whatever the policy says.
                 Change::KeepState(_)
                 | Change::TakeKept { .. }
                 | Change::RemoveKept { .. }
                 | Change::RemoveKeptOf { .. }
-                | Change::ExpireKept { .. } => {}
-                Change::RemoveLeft { surface_id } => state.forget(surface_id),
+                | Change::ExpireKept { .. }
+                | Change::PutTyped { .. }
+                | Change::DeleteTyped { .. }
+                | Change::ClearSurfaceTyped { .. }
+                | Change::StripTypedSecrets { .. } => {}
+                Change::RemoveLeft { surface_id, .. } => state.forget(surface_id),
             }
         }
         self.sweep(state, now, policy)?;
@@ -2091,20 +2096,57 @@ impl StateBackend for SyncularBackend {
         self.inner.local.floors()
     }
 
-    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
-        self.inner.local.kept(now_ms)
+    fn kept(&self, now_ms: u64, owner: &TypedOwner) -> Result<Vec<KeptRow>, PortError> {
+        self.inner.local.kept(now_ms, owner)
     }
 
-    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
-        self.inner.local.kept_whole(kept_id, now_ms)
+    fn kept_whole(
+        &self,
+        kept_id: &str,
+        now_ms: u64,
+        owner: &TypedOwner,
+    ) -> Result<Option<KeptWhole>, PortError> {
+        self.inner.local.kept_whole(kept_id, now_ms, owner)
     }
 
-    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
-        self.inner.local.remove_kept(kept_id)
+    fn typed_get(&self, surface_id: &str, owner: &TypedOwner) -> Result<Option<String>, PortError> {
+        self.inner.local.typed_get(surface_id, owner)
     }
 
-    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
-        self.inner.local.remove_kept_of(panel_id)
+    fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError> {
+        self.inner.local.surface_typed_raw(surface_id)
+    }
+
+    fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.inner.local.typed_dropped(owner)
+    }
+
+    fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.inner.local.remove_kept(kept_id, owner)
+    }
+
+    fn remove_kept_guarded(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        self.inner.local.remove_kept_guarded(kept_id, owner, guard)
+    }
+
+    fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.inner.local.remove_kept_of(panel_id, owner)
+    }
+
+    fn remove_kept_of_guarded(
+        &self,
+        panel_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        self.inner
+            .local
+            .remove_kept_of_guarded(panel_id, owner, guard)
     }
 
     fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
@@ -2129,6 +2171,19 @@ impl StateBackend for SyncularBackend {
     fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
         let now = self.inner.clock.now_ms();
         self.inner.local.commit_at(changes, now)?;
+        self.queue_logged(changes, Origin::Local, now);
+        Ok(())
+    }
+
+    /// `a2ui.db` first, guarded inside `BEGIN IMMEDIATE` right before commit;
+    /// rows are queued only after the guarded commit succeeds.
+    fn commit_guarded(
+        &self,
+        changes: &[Change],
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        let now = self.inner.clock.now_ms();
+        self.inner.local.commit_at_guarded(changes, now, guard)?;
         self.queue_logged(changes, Origin::Local, now);
         Ok(())
     }

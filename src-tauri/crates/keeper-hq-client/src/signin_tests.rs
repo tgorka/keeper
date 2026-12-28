@@ -605,6 +605,27 @@ async fn a_paired_device_is_adopted_under_its_client_id_with_its_token_in_the_bo
     assert_eq!(status.device.expect("device").client_id, "ana.1");
 }
 
+/// The credential a sign-in brings is put in before the restart, which so finds
+/// nobody new. Whoever keeps text by person ([`Hq::paired_owner_snapshot`]) has
+/// to see a change all the same: this may have been another person in between.
+#[tokio::test]
+async fn a_sign_in_advances_the_owner_epoch_though_the_person_is_the_same() {
+    let world = World::new(false);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    let (before, first) = hq.paired_owner_snapshot();
+    assert!(matches!(&before, crate::PairedOwner::Person { .. }));
+
+    world.sign_in.set(|account| account.signed_in = true);
+    hq.reconcile().await.expect("told of the sign-in");
+    status_until(&hq, "adopted", enrolled).await;
+    let (after, second) = hq.paired_owner_snapshot();
+    assert_eq!(after, before);
+    assert!(second > first, "{first} then {second}");
+    hq.shutdown().await;
+}
+
 /// An older keeper kept a credential and not whose sign-in it came from. The server says
 /// it with an attestation, which is made as soon as somebody is signed in and not when it
 /// is due, days later; whoever follows the service hears of it. Once said it is kept: the

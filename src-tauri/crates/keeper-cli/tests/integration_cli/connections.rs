@@ -905,6 +905,45 @@ fn files_mirror_brings_three_hundred_files_in_three_changes() {
     );
 }
 
+/// A connection's runner empties the folder it fills, a private file too. With a person's own client
+/// the verb is a program like any other: a folder with something private in it stays as it is, and a
+/// file that was deleted there does not count.
+#[test]
+fn files_mirror_empties_no_private_folder_but_its_runners() {
+    for (client, is_runner) in [(CLIENT, true), ("ada.laptop", false)] {
+        let hq = Hq::new();
+        let put = |name: &str, text: &[u8]| {
+            let content = hq.store.seed(text);
+            let size = u64::try_from(text.len()).unwrap();
+            hq.files.create_file(TOOL, &hq.code, name, &content, size)
+        };
+        let gone = put("gone.md", b"nobody read this one here");
+        hq.files.delete_entry(TOOL, &gone);
+        hq.publish();
+        let list = hq.file(
+            "all.json",
+            &json!({"version": 1, "complete": true, "items": []}),
+        );
+        let mirror = || {
+            let words = ["mirror", "--json", "--drive", "main", "--to", &hq.code];
+            let words = [&words[..], &["--changes", &list]].concat();
+            answer(hq.command("files", client, &words))
+        };
+        assert_eq!(mirror().0, 0, "{client}: nothing in it is private");
+        put("open.md", b"open words");
+        let private = put("diary.md", b"mine alone #private");
+        hq.publish();
+        let (code, told) = mirror();
+        assert_eq!(code == 0, is_runner, "{client}: {told}");
+        if !is_runner {
+            assert_eq!(told["code"], "private", "{told}");
+            assert!(!told.to_string().contains("diary"), "{told}");
+        }
+        let stays = hq.files.entry(&private).unwrap().lifecycle == Lifecycle::Live;
+        assert_eq!(stays, !is_runner, "{client}");
+    }
+}
+
 /// What `files mirror` refuses, by the codes a runner tells apart: 2 for good,
 /// 1 when the server is away.
 #[test]

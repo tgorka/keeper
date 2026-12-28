@@ -42,6 +42,7 @@
   "a2uiKeptMaxBytes": 33554432,
   "a2uiKeptTtlMs": 2592000000,
   "a2uiKeptReplacedEveryMs": 3600000,
+  "a2uiTypedMaxBytes": 65536,
   "roomTitleMaxBytes": 200,
   "roomMaxMembers": 64,
   "roomMessageMaxBytes": 65536,

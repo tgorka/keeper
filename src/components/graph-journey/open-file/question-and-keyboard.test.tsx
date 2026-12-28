@@ -11,7 +11,7 @@ import { chooseRoomSize } from "@/lib/room/rooms";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { list, onAWideMap, openList, press, row, standsOn } from "@/test/places-list-rig";
 import { goToView, inTheShell, roomBox } from "@/test/river-in-the-shell-rig";
-import { flags, rig, river, settle, shellWith } from "@/test/river-map-rig";
+import { flags, gate, rig, river, settle, shellWith } from "@/test/river-map-rig";
 import { RIVER_IDS, riverLeafText } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import { LeafViewer } from "../leaf-viewer";
@@ -76,8 +76,8 @@ const write = async () => {
   const view = EditorView.findFromDOM(text());
   act(() => view?.dispatch({ changes: { from: 0, insert: "Mine. " } }));
 };
-const inTheFile = async (panes = {}) => {
-  await inTheShell({ more: { LeafViewer }, panes });
+const inTheFile = async (panes = {}, more = {}) => {
+  await inTheShell({ more: { LeafViewer }, panes, ...more });
   await toYear();
   await write();
 };
@@ -124,6 +124,85 @@ const hasFocus = async (who: () => HTMLElement) => {
   expect(who()).toHaveFocus();
   expect(box()).toHaveTextContent("Mine.");
 };
+
+describe("the question about unsaved words hears only what was meant for it", () => {
+  const enter = (repeat: boolean) =>
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Enter",
+      code: "Enter",
+      repeat,
+    });
+
+  const discard = () => within(question() as HTMLElement).getByRole("button", { name: "Discard" });
+
+  it.each([
+    ["as it repeats", true],
+    ["by a click that comes of it", false],
+  ])("not Enter held on what led to it, %s", async (_, repeat) => {
+    await inTheFile();
+    act(() => flag("Recordings").focus());
+    enter(false);
+    fireEvent.click(flag("Recordings"));
+    await waitFor(() => expect(choice()).toHaveFocus());
+    // `false`: the browser does not press the button by it.
+    if (repeat) expect(enter(true)).toBe(false);
+    // Discard, for it would show: there the question goes at once.
+    else fireEvent.click(discard());
+    await settle(120);
+    expect(question()).not.toBeNull();
+    // Let go and pressed anew it is an answer.
+    fireEvent.keyUp(choice(), { key: "Enter", code: "Enter" });
+    expect(enter(false)).toBe(true);
+    fireEvent.click(discard());
+    await waitFor(() => expect(question()).toBeNull());
+  });
+
+  it("not the second click of two on what led to it, though it falls on Discard", async () => {
+    await inTheFile();
+    fireEvent.click(flag("Recordings"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(discard(), { detail: 2 });
+    await settle(600);
+    expect(question()).not.toBeNull();
+    fireEvent.click(discard(), { detail: 1 });
+    await waitFor(() => expect(question()).toBeNull());
+  });
+
+  it("but Enter at once after the press that led to it is one", async () => {
+    await inTheFile();
+    fireEvent.pointerDown(flag("Recordings"), { pointerId: 1 });
+    fireEvent.pointerUp(flag("Recordings"), { pointerId: 1 });
+    fireEvent.click(flag("Recordings"), { detail: 1 });
+    await waitFor(() => expect(choice()).toHaveFocus());
+    act(() => discard().focus());
+    expect(enter(false)).toBe(true);
+    fireEvent.click(discard());
+    await waitFor(() => expect(question()).toBeNull());
+  });
+
+  it("nor is a key of it kept for the filter of the stone they want to go to", async () => {
+    const drives = gate(() => true);
+    await inTheFile({}, { gate: drives });
+    fireEvent.contextMenu(parent());
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByText(/^Filter inside /));
+    await waitFor(() => expect(choice()).toHaveFocus());
+    expect(enter(false)).toBe(true);
+    expect(fireEvent.keyDown(choice(), { key: " ", code: "Space" })).toBe(true);
+    drives.shut();
+    fireEvent.keyUp(choice(), { key: "Enter", code: "Enter" });
+    fireEvent.keyUp(choice(), { key: " ", code: "Space" });
+    fireEvent.click(discard());
+    await waitFor(() => expect(question()).toBeNull());
+    await settle();
+    // Now they go, and what is typed from here on is for the field there.
+    press("w");
+    await drives.open();
+    const field = () => river().querySelector<HTMLInputElement>("[data-filter-field]");
+    await waitFor(() => expect(field()).toHaveFocus());
+    await waitFor(() => expect(field()).toHaveValue("w"));
+  });
+});
 
 describe("the question about unsaved words has the keyboard, and whoever stays is where they were", () => {
   it("over the file on the stone, by a flag that had the focus and by Escape", async () => {
