@@ -2826,6 +2826,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
     })
     .await
     .expect("both work and kept linked");
+    windows_set(&hq).await;
 
     // Mount `work/files`, leaving `kept` completely unmounted (no local_db at all).
     let work_mount = dir.path().join("work-files");
@@ -2915,7 +2916,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
         .expect("stamp_before");
     let rev_before = drives.binding_revision();
     let before = drives.resolve_neighbours(&query, &stamp_before, &not_cancelled);
-    assert!(!before.stale && !before.partial);
+    assert!(!before.stale && !before.partial, "{before:?}");
     assert!(before.files[0].is_some(), "work file resolves before leave");
     assert!(
         before.notes.iter().all(Option::is_some),
@@ -5710,11 +5711,17 @@ async fn neighbours_clear_bindings_cache_fails_closed_with_zero_sidecars_and_upd
     assert!(!wal_path.exists() && !shm_path.exists());
     let before_reopened_state = snapshot_dir_tree(&state_dir);
     let rev_reopened = drives.binding_revision();
+    let written = || hq.sources()[0].replica.source_write_gen();
+    let gen_reopened = written();
     let stamp_reopened = drives
         .neighbours_stamp(&not_cancelled)
         .expect("stamp_reopened");
     let reopened = drives.resolve_neighbours(&query, &stamp_reopened, &not_cancelled);
-    assert!(!reopened.partial && !reopened.stale);
+    assert!(
+        !reopened.partial && !reopened.stale,
+        "written {gen_reopened} -> {}: {reopened:?}",
+        written()
+    );
     assert!(reopened.files[0].is_some());
     assert!(reopened.notes[0].is_some());
 
@@ -7418,6 +7425,332 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         .expect("follow_task join");
 }
 
+/// A row of the replica that no lookup and no visibility scan reads.
+fn unseen_row(id: &str) -> Vec<keeper_ports::RowOp> {
+    let Value::Object(values) = json!({
+        "id": id, "kind": "person", "display_name": "Unseen", "family": null, "dir": "work",
+        "created_at_ms": 2, "author_actor": "ana", "author_client": "dev1",
+    }) else {
+        unreachable!("literal object");
+    };
+    vec![keeper_ports::RowOp::Upsert {
+        table: "actors".to_owned(),
+        values,
+        base_version: None,
+    }]
+}
+
+/// Wait until `synced` counts `more` watcher passes from now on.
+async fn passes(synced: &mut tokio::sync::watch::Receiver<u64>, more: u64) {
+    let from = *synced.borrow();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        synced.wait_for(|&n| n >= from + more),
+    )
+    .await
+    .expect("the watcher goes on")
+    .expect("watch_synced alive");
+}
+
+/// keeper opens a drive's own store again and again while it is idle: after a
+/// round with the server every half minute, for a sweep, for a view. That
+/// moves the time stamps of the store's files and may write what no lookup
+/// reads, and it changes nothing anybody sees: what was found stays found. A
+/// store that another program changed is still noticed, and once it is read
+/// again, that is too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_found_stays_while_the_store_is_only_worked_in() {
+    use keeper_files::local::LocalStore;
+    use keeper_ports::companion::{AboutSubjectLink, NeighbourFacts, WorktreeBase};
+    use keeper_runtime::Runtime;
+    use keeper_testkit::companion::ENVIRONMENT as FAKE_ENV;
+
+    let ids: Vec<String> = (760..766).map(about_ulid).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_without_rounds(dir.path(), "work", |path| {
+        story_3_4_dual_recipient_harness::seed_edge_only_replica(
+            path, &ids[0], &ids[1], &ids[2], &ids[3], &ids[4], &ids[5],
+        );
+    })
+    .await;
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let local_db = keeper_files::Layout::under(&state_dir).local_db;
+    crate::ports::open_files(&hq, "work")
+        .expect("open files")
+        .set_folder("files", &dir.path().join("drive-files"))
+        .expect("bind files");
+    // Somebody holds the store, as a view does, so its log stays on the disk.
+    let held = LocalStore::open(&local_db, &server, "work").expect("the held store");
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let thread_id = "t-found";
+    let row = ThreadRecord {
+        id: thread_id.to_owned(),
+        project_id: "p1".to_owned(),
+        title: "Found".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let fake = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Work".to_owned(),
+            ..ProjectRecord::default()
+        }],
+        threads: vec![row],
+        neighbour_facts: std::collections::BTreeMap::from([(
+            thread_id.to_owned(),
+            NeighbourFacts {
+                worktree: WorktreeBase::Absent,
+                checkpoint_files: Vec::new(),
+                pulls: Vec::new(),
+                note_tokens: Vec::new(),
+                explicit_subjects: vec![AboutSubjectLink {
+                    domain: "work".to_owned(),
+                    node_id: ids[2].clone(),
+                    uri: keeper_link_api::node_link("work", &ids[2]),
+                }],
+                partial: false,
+            },
+        )]),
+        ..Script::connected()
+    });
+    let host = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot)),
+        Some(Arc::new(fake.clone())),
+    ));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host.module()],
+    )
+    .expect("runtime builds");
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let follow_task = tokio::spawn({
+        let companion = Arc::clone(host.companion());
+        let mut stop = quit_rx.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            host.watch_drives_with_poll(quit_rx, Duration::from_millis(20))
+                .await;
+        }
+    });
+    passes(&mut synced, 1).await;
+    wait_until_live_indexed(host.companion(), thread_id).await;
+
+    // Found once: the conversation is about the node.
+    let around = json!({"environmentId": FAKE_ENV, "threadId": thread_id});
+    let links = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, around.clone())
+        .await
+        .expect("the links around it");
+    let asked = fake.neighbour_calls().len();
+    let about = || async {
+        // Past the pause between two of these reads.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let found = dispatcher
+            .call(
+                keeper_companion_api::ABOUT_NODE,
+                json!({"server": server, "domain": "work", "nodeId": ids[2]}),
+            )
+            .await
+            .expect("what is about the node");
+        found["rows"].clone()
+    };
+    let found = about().await;
+    assert!(
+        found
+            .as_array()
+            .expect("rows")
+            .iter()
+            .any(|row| row["threadId"] == thread_id && row["live"].is_object()),
+        "{found}"
+    );
+    let revision = || host.companion().notices().drives_revision();
+    passes(&mut synced, 2).await;
+    let before = revision();
+
+    let stamps = || {
+        let of = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok()
+        };
+        (of(&local_db), of(&sidecar_path(&local_db, "-wal")))
+    };
+    for round in 0..3 {
+        // Opened and closed, nothing written: what a round mostly is.
+        let was = stamps();
+        let files = crate::ports::open_files(&hq, "work").expect("a round opens it");
+        let _ = files.on_round();
+        drop(files);
+        assert_ne!(stamps(), was, "the files' time stamps moved");
+        passes(&mut synced, 2).await;
+        // And written, as a scheduled drive or a waiting put does.
+        held.set_last_scheduled("files", round)
+            .expect("written beside the bindings");
+        passes(&mut synced, 2).await;
+    }
+    assert_eq!(revision(), before, "nothing visible changed");
+    assert_eq!(about().await, found, "what was found stays found");
+    assert_eq!(
+        dispatcher
+            .call(keeper_companion_api::NEIGHBOURS, around)
+            .await
+            .expect("the links are kept"),
+        links
+    );
+    assert_eq!(
+        fake.neighbour_calls().len(),
+        asked,
+        "and nothing is asked again"
+    );
+
+    // Another program writes into the store: what is known of it does not fit
+    // any more, which is said once.
+    let foreign = rusqlite::Connection::open(&local_db).expect("another program");
+    foreign
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('foreign', '1')",
+            [],
+        )
+        .expect("it writes");
+    let risen = |from: u64| {
+        let host = &host;
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while host.companion().notices().drives_revision() == from {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the revision rises");
+            host.companion().notices().drives_revision()
+        }
+    };
+    risen(before).await;
+    passes(&mut synced, 2).await;
+    let unread = revision();
+    passes(&mut synced, 3).await;
+    assert_eq!(revision(), unread, "an unreadable store is told once");
+    drop(foreign);
+    drop(LocalStore::open(&local_db, &server, "work").expect("keeper opens it again"));
+    risen(unread).await;
+    passes(&mut synced, 2).await;
+    let read = revision();
+    passes(&mut synced, 3).await;
+    assert_eq!(revision(), read);
+
+    quit.send_replace(true);
+    for task in [watch_task, follow_task] {
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("it ends")
+            .expect("joined");
+    }
+}
+
+/// A row that comes in the midst of a visibility scan leaves its answer as it
+/// is, unless the scan itself read something else than before: the next pass,
+/// which that row asks for, sees the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_that_comes_during_a_scan_is_no_visible_change() {
+    struct ResetVisHook;
+    impl Drop for ResetVisHook {
+        fn drop(&mut self) {
+            set_vis_query_hook(None);
+        }
+    }
+    let _reset = ResetVisHook;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let host = Arc::new(CompanionHost::new(Some(StateHandle::Slot(slot)), None));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            host.watch_drives_with_poll(quit_rx, Duration::from_millis(20))
+                .await;
+        }
+    });
+    passes(&mut synced, 3).await;
+    let before = host.companion().notices().drives_revision();
+
+    // The next scan is begun by one such row and meets another.
+    let replica = Arc::clone(&hq.sources()[0].replica);
+    let met = Arc::new(AtomicBool::new(false));
+    set_vis_query_hook(Some(Arc::new({
+        let (replica, met) = (Arc::clone(&replica), Arc::clone(&met));
+        move |table| {
+            if table != "files_entries" || met.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let rows = replica.state().rows;
+            replica
+                .mutate(unseen_row("unseen_2"))
+                .expect("a row comes during the scan");
+            let until = Instant::now() + Duration::from_secs(10);
+            while replica.state().rows == rows && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_ne!(
+                replica.state().rows,
+                rows,
+                "it is published within the scan"
+            );
+        }
+    })));
+    replica
+        .mutate(unseen_row("unseen_1"))
+        .expect("a row comes before it");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !met.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the scan met the row");
+    passes(&mut synced, 3).await;
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        before,
+        "nothing visible changed"
+    );
+
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), watch_task)
+        .await
+        .expect("it ends")
+        .expect("joined");
+}
+
 /// Story 3.3 · B2/M2 Transient ABA Mount & Pre-Baseline Regression Proof:
 /// Proves that a foreground lookup observing a different mount state between
 /// two watcher passes — or before the watcher's very first baseline — cannot
@@ -8630,7 +8963,22 @@ async fn holding_opened_linked_at(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    windows_set(&hq).await;
     hq
+}
+
+/// Wait until `hq` has written into its replicas what it writes by itself once
+/// they are open: which sessions they are to hold, and the grants it asks for
+/// again. It does so beside whoever opened it, and a lookup that write falls
+/// into is refused. What is set here leaves it nothing to write.
+async fn windows_set(hq: &Arc<Hq>) {
+    let setting = Arc::clone(hq);
+    tokio::task::spawn_blocking(move || setting.reconcile_windows())
+        .await
+        .expect("joined");
+    for source in hq.sources() {
+        round_over(&source.replica).await;
+    }
 }
 
 async fn holding_quiet_linked(dir: &Path, domain: &str, seed: impl FnOnce(&Path)) -> Arc<Hq> {
@@ -8654,6 +9002,7 @@ impl keeper_ports::Replica for RelayReplica {
         sql: &str,
         params: &[serde_json::Value],
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError> {
+        self.late.asked(sql)?;
         let rows = self.inner.query(sql, params)?;
         let encoded = serde_json::to_vec(&rows).unwrap().len();
         self.bytes.fetch_add(encoded, Ordering::SeqCst);
@@ -8794,10 +9143,28 @@ impl keeper_ports::Replica for RelayReplica {
 /// What a replica published, kept back from its readers while a test holds it.
 /// The owner answers a write first and publishes the new `rows` after it, a
 /// whole round later when it syncs, so a reader may meet any order of the two.
+/// Beside it stands what a test does as a query comes, before it is answered.
 #[derive(Clone, Default)]
-struct LateState(Arc<std::sync::Mutex<Option<keeper_ports::ReplicaState>>>);
+struct LateState(
+    Arc<std::sync::Mutex<Option<keeper_ports::ReplicaState>>>,
+    Arc<std::sync::Mutex<Option<BeforeQuery>>>,
+);
+
+/// Told the statement of a query; an error of its is the query's answer.
+type BeforeQuery = Box<dyn FnMut(&str) -> Result<(), keeper_ports::ReplicaError> + Send>;
 
 impl LateState {
+    fn before_query(&self, act: Option<BeforeQuery>) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = act;
+    }
+
+    fn asked(&self, sql: &str) -> Result<(), keeper_ports::ReplicaError> {
+        match &mut *self.1.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(act) => act(sql),
+            None => Ok(()),
+        }
+    }
+
     fn held(&self) -> Option<keeper_ports::ReplicaState> {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -9070,6 +9437,155 @@ async fn about_node_survives_a_late_publication_in_its_midst() {
         !fresh.is_still_fresh(),
         "a write ends it before its publication"
     );
+}
+
+/// A node is called missing only by what was read of a source that stood still.
+/// One that is written while it is looked at, a read that fails and a store
+/// another program just wrote into say nothing of it: it is asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_is_not_called_missing_while_something_is_written() {
+    use keeper_files::local::LocalStore;
+    use keeper_ports::companion::AboutDriveTarget;
+
+    let ids: Vec<String> = (770..776).map(about_ulid).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let late = LateState::default();
+    let hq = holding_opened_linked_at(
+        crate::test_support::TEST_SERVER,
+        dir.path(),
+        "work",
+        |path| {
+            story_3_4_dual_recipient_harness::seed_edge_only_replica(
+                path, &ids[0], &ids[1], &ids[2], &ids[3], &ids[4], &ids[5],
+            );
+        },
+        Arc::new(LateOpener(late.clone())),
+    )
+    .await;
+    crate::ports::open_files(&hq, "work")
+        .expect("open files")
+        .set_folder("files", &dir.path().join("drive-files"))
+        .expect("bind files");
+    let drives = HqDrives::default();
+    drives.set_shell(Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    )));
+    let ask = |node_id: &str| {
+        drives
+            .about_node(
+                &AboutDriveTarget {
+                    server: crate::test_support::TEST_SERVER.to_owned(),
+                    domain: "work".to_owned(),
+                    node_id: node_id.to_owned(),
+                },
+                &AtomicBool::new(false),
+            )
+            .map(|reply| reply.candidates.len())
+    };
+    let node = &ids[2];
+    assert_eq!(ask(node), Ok(1), "it is there");
+    let missing = about_ulid(779);
+    assert_eq!(ask(&missing), Err(AboutDriveError::Unavailable));
+
+    // Its row is written as it is about to be read.
+    let replica = Arc::clone(&hq.sources()[0].replica);
+    let write = {
+        let (replica, node) = (Arc::clone(&replica), node.clone());
+        let locator = json!({
+            "$locator": {"kind": "internal", "locator": format!("files:work/{}", ids[1])}
+        });
+        move |lifecycle: &str| {
+            let Value::Object(values) = json!({
+                "id": node, "graph": "work", "kind": "Resource", "title": "Spec Note",
+                "description": null, "description_source_id": null,
+                "properties": locator.to_string(), "lifecycle": lifecycle,
+                "merged_into_id": null, "revision": "2", "lifecycle_revision": "2",
+                "created_event_id": "e1", "updated_event_id": "e2", "author_actor": "ana",
+                "author_client": "dev1",
+            }) else {
+                unreachable!("literal object");
+            };
+            replica
+                .mutate(vec![keeper_ports::RowOp::Upsert {
+                    table: "kg_nodes".to_owned(),
+                    values,
+                    base_version: None,
+                }])
+                .expect("written");
+        }
+    };
+    let of_target = |sql: &str| sql.contains("FROM kg_nodes WHERE graph = ?1 AND id = ?2");
+    late.before_query(Some(Box::new({
+        let (write, mut met) = (write.clone(), false);
+        move |sql| {
+            if of_target(sql) && !std::mem::replace(&mut met, true) {
+                write("archived");
+            }
+            Ok(())
+        }
+    })));
+    assert_eq!(
+        ask(node),
+        Err(AboutDriveError::Stale),
+        "what was read while it was written says nothing"
+    );
+    late.before_query(None);
+    assert_eq!(
+        ask(node),
+        Err(AboutDriveError::Unavailable),
+        "archived, and nothing moves"
+    );
+    write("active");
+    assert_eq!(ask(node), Ok(1), "it is there again");
+
+    // Every single read of the lookup may fail once.
+    let failing = |at: usize| {
+        let mut seen = 0;
+        late.before_query(Some(Box::new(move |_| {
+            seen += 1;
+            if seen == at {
+                return Err(keeper_ports::ReplicaError::Client("cut off".to_owned()));
+            }
+            Ok(())
+        })));
+        let answer = ask(node);
+        late.before_query(None);
+        answer
+    };
+    let mut failed = 0;
+    for at in 1..=40 {
+        match failing(at) {
+            Ok(found) => assert_eq!(found, 1),
+            answer => {
+                assert_eq!(answer, Err(AboutDriveError::Stale), "its read {at} fails");
+                failed += 1;
+            }
+        }
+    }
+    assert!(failed >= 5, "the lookup's reads were met: {failed}");
+    assert_eq!(ask(node), Ok(1));
+
+    // Another program writes into the drives' own store.
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let local_db = keeper_files::Layout::under(&state_dir).local_db;
+    let held = LocalStore::open(&local_db, &server, "work").expect("the held store");
+    assert_eq!(ask(node), Ok(1));
+    rusqlite::Connection::open(&local_db)
+        .expect("another program")
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('foreign', '1')",
+            [],
+        )
+        .expect("it writes");
+    assert_eq!(
+        ask(node),
+        Err(AboutDriveError::Stale),
+        "its drives are unread, not the node missing"
+    );
+    drop(LocalStore::open(&local_db, &server, "work").expect("keeper reads it again"));
+    assert_eq!(ask(node), Ok(1));
+    drop(held);
 }
 
 /// Story 3.4: `HqDrives::about_node` over a real SQLite replica verifies:
@@ -10219,7 +10735,7 @@ async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_del
         );
     }
 
-    // 6. Closed WAL store without valid cached binding -> fails closed `Unavailable`
+    // 6. Closed WAL store without valid cached binding -> fails closed `Stale`
     //    AND creates ZERO `-shm` / sidecar files!
     let wal_path = sidecar_path(&layout.local_db, "-wal");
     let shm_path = sidecar_path(&layout.local_db, "-shm");
@@ -10230,8 +10746,8 @@ async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_del
     let wal_bytes_before = std::fs::read(&wal_path).unwrap();
     assert_eq!(
         drives.about_node(&target, &not_cancelled),
-        Err(AboutDriveError::Unavailable),
-        "closed WAL store without cached binding must fail closed"
+        Err(AboutDriveError::Stale),
+        "closed WAL store without cached binding must fail closed, and the node is there"
     );
     assert!(!shm_path.exists(), "must not create -shm sidecar");
     assert_eq!(std::fs::read(&layout.local_db).unwrap(), db_bytes_before);
@@ -10436,6 +10952,15 @@ async fn about_node_refuses_when_keyed_dir_is_shut_or_closing() {
         Err(AboutDriveError::Unavailable),
         "shut directory must refuse about_node"
     );
+    // The page asks again when it is told of a change: the asking is none.
+    let told = drives.binding_revision();
+    for _ in 0..3 {
+        assert_eq!(
+            drives.about_node(&target, &not_cancelled),
+            Err(AboutDriveError::Unavailable)
+        );
+    }
+    assert_eq!(drives.binding_revision(), told, "asking again tells nobody");
     assert!(
         !drives.has_cached_about_map(),
         "shut transition must clear cached about_map"
@@ -13569,12 +14094,14 @@ mod story_3_4_dual_recipient_harness {
                 }
             };
             if should_block {
-                if let Some((entered, gate)) = self
+                // Taken out first: held on by the wait below, the lock would
+                // keep whoever arms the switch meanwhile.
+                let armed = self
                     .active_gate
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                {
+                    .take();
+                if let Some((entered, gate)) = armed {
                     entered.notify_waiters();
                     let (m, cv) = &*gate;
                     let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
@@ -13640,12 +14167,12 @@ mod story_3_4_dual_recipient_harness {
             target: &AboutDriveTarget,
             cancelled: &AtomicBool,
         ) -> Result<AboutDriveReply, AboutDriveError> {
-            if let Some((entered, gate)) = self
+            let hold = self
                 .about_hold
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
+                .take();
+            if let Some((entered, gate)) = hold {
                 entered.notify_waiters();
                 let (m, cv) = &*gate;
                 let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
@@ -13661,8 +14188,8 @@ mod story_3_4_dual_recipient_harness {
     }
 
     pub(super) struct PausedDualRecipients {
-        pub(super) leader: tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
-        pub(super) waiter: tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
+        pub(super) leader: Recipient,
+        pub(super) waiter: Recipient,
         pub(super) switch_gate: Arc<(Mutex<bool>, Condvar)>,
         _release_about: ReleaseOnDrop,
         _release_rendezvous: ReleaseOnDrop,
@@ -13709,6 +14236,36 @@ mod story_3_4_dual_recipient_harness {
                 Err(Fault::Busy),
                 "joined waiter must refuse with Fault::Busy ({context})"
             );
+        }
+    }
+
+    type Recipient = tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>;
+
+    /// Wait for `state`, which comes while every one of `recipients` is still
+    /// under way. One that was answered before it will never come there, and
+    /// its answer says why: each has its own deadline, so nobody waits long.
+    async fn reached<const N: usize>(
+        what: &str,
+        state: impl std::future::Future<Output = ()>,
+        mut recipients: [(&str, &mut Recipient); N],
+    ) {
+        let answered = std::future::poll_fn(|cx| {
+            for (who, recipient) in &mut recipients {
+                if let std::task::Poll::Ready(answer) =
+                    std::future::Future::poll(std::pin::Pin::new(&mut **recipient), cx)
+                {
+                    return std::task::Poll::Ready(format!("the {who} was answered {answer:?}"));
+                }
+            }
+            std::task::Poll::Pending
+        });
+        tokio::select! {
+            biased;
+            () = state => {}
+            answered = answered => panic!("{what} was not reached: {answered}"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                panic!("{what} was not reached, and nobody was answered in 10 s")
+            }
         }
     }
 
@@ -13767,7 +14324,11 @@ mod story_3_4_dual_recipient_harness {
                     tokio::task::block_in_place(|| {
                         let (m, cv) = &*rendezvous_gate;
                         let mut both_ready = m.lock().unwrap_or_else(PoisonError::into_inner);
-                        if saw_leader.load(Ordering::SeqCst) && saw_waiter.load(Ordering::SeqCst) {
+                        // Both may come at once and see each other: one arms.
+                        if !*both_ready
+                            && saw_leader.load(Ordering::SeqCst)
+                            && saw_waiter.load(Ordering::SeqCst)
+                        {
                             sw.arm(1, (Arc::clone(&switch_entered), Arc::clone(&switch_gate)));
                             *both_ready = true;
                             cv.notify_all();
@@ -13791,9 +14352,7 @@ mod story_3_4_dual_recipient_harness {
             let inp = input.clone();
             async move { about_node(&c, inp).await }
         });
-        tokio::time::timeout(Duration::from_secs(2), about_wait)
-            .await
-            .expect("leader entered about_node scan");
+        reached("the leader's scan", about_wait, [("leader", &mut leader)]).await;
 
         let mut waiters_rx = companion
             .about_node()
@@ -13804,28 +14363,28 @@ mod story_3_4_dual_recipient_harness {
             let inp = input;
             async move { about_node(&c, inp).await }
         });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            waiters_rx
-                .wait_for(|&n| n >= 1)
-                .await
-                .expect("waiter coalesced onto leader");
-        })
-        .await
-        .expect("waiter coalesced");
+        reached(
+            "the waiter's joining of the leader",
+            async {
+                waiters_rx
+                    .wait_for(|&n| n >= 1)
+                    .await
+                    .expect("waiter coalesced onto leader");
+            },
+            [("leader", &mut leader), ("waiter", &mut waiter)],
+        )
+        .await;
 
         // Release scan: BOTH leader and joined waiter finish their async stamp
         // checks, meet at `before_final_switch_hook`, arm `switch_gate`, and
         // enter their final `Switch::on()` read simultaneously.
         PausedDualRecipients::release_gate(&about_gate);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                () = switch_wait => {}
-                ended = &mut leader => panic!("the leader ended before its final read: {ended:?}"),
-                ended = &mut waiter => panic!("the waiter ended before its final read: {ended:?}"),
-            }
-        })
-        .await
-        .expect("final Switch::on() probe entered switch_gate");
+        reached(
+            "the first final Switch::on() read",
+            switch_wait,
+            [("leader", &mut leader), ("waiter", &mut waiter)],
+        )
+        .await;
 
         // Clear the hook so subsequent fresh reads proceed normally.
         companion.about_node().set_before_final_switch_hook(None);
@@ -13835,14 +14394,17 @@ mod story_3_4_dual_recipient_harness {
         let mut probe_waiters_rx = companion
             .switch_probe_waiters_rx()
             .expect("final Switch::on() probe active");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            probe_waiters_rx
-                .wait_for(|&n| n >= 1)
-                .await
-                .expect("second recipient joined final Switch::on() probe");
-        })
-        .await
-        .expect("both leader and waiter parked in final Switch::on()");
+        reached(
+            "the second recipient's joining of that read",
+            async {
+                probe_waiters_rx
+                    .wait_for(|&n| n >= 1)
+                    .await
+                    .expect("second recipient joined final Switch::on() probe");
+            },
+            [("leader", &mut leader), ("waiter", &mut waiter)],
+        )
+        .await;
 
         assert!(
             saw_leader.load(Ordering::SeqCst),

@@ -64,6 +64,13 @@ pub(crate) fn is_over() -> bool {
     })
 }
 
+/// Whether anything on this thread runs under a deadline, over or not: who
+/// waits for somebody else under one looks at it again and again.
+#[must_use]
+pub fn under_deadline() -> bool {
+    ACTIVE.with(|stack| !stack.borrow().is_empty())
+}
+
 /// The error returned when an active deadline expires inside `Lesser`.
 pub(crate) fn too_long() -> ReplicaError {
     ReplicaError::Client("search_too_long".to_owned())
