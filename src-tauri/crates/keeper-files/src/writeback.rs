@@ -72,7 +72,7 @@ use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
 use crate::local::store::FolderId;
 use crate::local::{Row, Seen, Unbound, DOMAIN_WIDE};
-use crate::queue::{PendingBody, PendingOp};
+use crate::queue::PendingOp;
 use crate::tree::Folders;
 use crate::{Dropped, Files, FilesError, PutOutcome, Target};
 
@@ -3836,10 +3836,15 @@ impl Files {
             sample,
             entry,
         } = item;
+        if let Some(entry) = &entry {
+            let holds = content_of(&abs, &sample);
+            if !self.set_aside(entry, (&abs, holds.as_deref()))? {
+                report.settling.push(rel);
+                return Ok(false);
+            }
+        }
         let planned = match &entry {
-            Some(entry) => self
-                .base_of(entry, &abs, &sample)
-                .map(|(op, of)| (drive.clone(), op, of)),
+            Some(entry) => self.base_of(entry).map(|(op, of)| (drive.clone(), op, of)),
             None => self
                 .plan(&Target::Path {
                     drive: drive.clone(),
@@ -3995,48 +4000,27 @@ impl Files {
     /// revision its bytes came from: a waiting replace's base, the
     /// manifest's revision while it still holds the bytes this device had,
     /// or the fetched revision (a stale one comes back as a conflict copy);
-    /// with none known, a conflict copy beside it. So it is where bytes wait
-    /// that this folder never had: they were saved from elsewhere on this
-    /// device, and the file at `abs` was changed without them.
-    fn base_of(
-        &self,
-        entry: &Entry,
-        abs: &Path,
-        sample: &FileSample,
-    ) -> Result<(PendingOp, Option<String>), FilesError> {
+    /// with none known, a conflict copy beside it.
+    fn base_of(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
         let replace = |expected_revision: String| PendingOp::Replace {
             entry_id: entry.id.clone(),
             expected_revision,
             parent_id: entry.parent_id.clone(),
             name: entry.name.clone(),
         };
-        let seen = self.local.seen(&entry.id)?;
-        let waiting = self.queue.load()?;
-        let waits = crate::unsent::newest(&waiting, &entry.id);
-        let without_it = match waits {
-            Some(put) => {
-                let is_its_file =
-                    matches!(&put.body, Some(PendingBody::Source(file)) if file.as_path() == abs);
-                !is_its_file
-                    && seen
-                        .as_ref()
-                        .is_some_and(|seen| seen.content_id != put.content_id)
-                    && content_of(abs, sample).as_ref() != Some(&put.content_id)
-                    && !self.is_lost(put)?
-            }
-            None => false,
-        };
-        if !without_it {
-            if let Some(base) = self.waiting_places()?.replaces.remove(&entry.id) {
-                return Ok((replace(base), None));
-            }
-            if seen.is_some_and(|seen| entry.content_id.as_ref() == Some(&seen.content_id)) {
-                return Ok((replace(entry.revision.clone()), None));
-            }
-            if let Some(row) = self.local.row(&entry.id)? {
-                if !row.revision.is_empty() {
-                    return Ok((replace(row.revision), None));
-                }
+        if let Some(base) = self.waiting_places()?.replaces.remove(&entry.id) {
+            return Ok((replace(base), None));
+        }
+        let had = self
+            .local
+            .seen(&entry.id)?
+            .is_some_and(|seen| entry.content_id.as_deref() == Some(seen.content_id.as_str()));
+        if had {
+            return Ok((replace(entry.revision.clone()), None));
+        }
+        if let Some(row) = self.local.row(&entry.id)? {
+            if !row.revision.is_empty() {
+                return Ok((replace(row.revision), None));
             }
         }
         let taken: Vec<String> = self

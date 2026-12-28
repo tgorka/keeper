@@ -29,7 +29,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use keeper_files_api::drive_file::is_an_inbox;
-use keeper_files_api::rows::{Kind, Lifecycle, Outcome};
+use keeper_files_api::rows::{Entry, Kind, Lifecycle, Outcome};
 use keeper_folder::conflict::{resolve, ChangeKind, Resolution};
 use keeper_ports::transfer::Progress;
 use keeper_ports::ReplicaError;
@@ -382,6 +382,16 @@ impl Files {
             Relies::Nothing => Relies::Unsaid,
             other => other,
         };
+        if relies == Relies::Unsaid {
+            // Before a mark is taken off or a byte goes up for it; and again as it is queued.
+            let content = || {
+                let read = crate::cache::digest_file(file);
+                let (hex, _) = read.map_err(|error| FilesError::storage("put", &error))?;
+                Ok(format!("sha256:{hex}"))
+            };
+            let waiting = self.queue.load()?;
+            self.passes_nothing((&drive, &op), (file, &content), written, &waiting)?;
+        }
         self.put_planned_relying(file, drive, op, None, written, progress, &|| true, relies)
             .map(Some)
     }
@@ -452,31 +462,41 @@ impl Files {
         }
     }
 
-    /// Refuse `put`, sent `from` a file by somebody who did not say what it was
-    /// made from, where it would pass something that waits here and that it does
-    /// not have. Words a person typed are not passed ([`FilesError::Changed`]), and
-    /// theirs (`typed`) pass nobody's. A new file takes no name that a waiting one
-    /// has ([`FilesError::Exists`]): that one would be dropped for it, and no list
-    /// of the drive has shown it. What can never be sent any more is passed.
+    /// Refuse a put of `content_id` to where `op` says, sent from `file` by somebody
+    /// who did not say what it was made from, where it would pass something that
+    /// waits here and that it does not have. Words a person typed are not passed
+    /// ([`FilesError::Changed`]), and theirs (`typed`) pass nobody's. A new file
+    /// takes no name that a waiting one has ([`FilesError::Exists`]): that one would
+    /// be dropped for it, and no list of the drive has shown it. What can never be
+    /// sent any more is passed, and what the drive's folder has was judged by
+    /// write-back ([`Files::set_aside`]).
     fn passes_nothing(
         &self,
-        put: &Pending,
-        from: Option<&Path>,
+        (drive, op): (&str, &PendingOp),
+        (file, content_id): (&Path, &dyn Fn() -> Result<String, FilesError>),
         typed: bool,
         waiting: &[Pending],
     ) -> Result<(), FilesError> {
-        let is_new = matches!(put.op, PendingOp::Create { .. });
+        let is_new = matches!(op, PendingOp::Create { .. });
         let earlier = if is_new {
             let mut earlier = waiting.iter().rev();
-            earlier.find(|earlier| same_place(&earlier.op, &put.op))
+            earlier.find(|earlier| same_place(&earlier.op, op))
         } else {
-            crate::unsent::newest(waiting, put.entry_id())
-                .filter(|earlier| typed || earlier.written)
+            entry_of(op)
+                .and_then(|entry_id| crate::unsent::newest(waiting, entry_id))
+                .filter(|earlier| typed || earlier.is_typed())
         };
         let Some(earlier) = earlier else {
             return Ok(());
         };
-        if has_all_of(put, from, earlier) || self.is_lost(earlier)? {
+        let from = std::path::absolute(file).ok();
+        let in_folder = self
+            .here_of(drive, op)
+            .is_some_and(|(_, there)| from.as_ref() == Some(&there));
+        if in_folder
+            || has_all_of(&content_id()?, from.as_deref(), earlier)
+            || self.is_lost(earlier)?
+        {
             return Ok(());
         }
         let id = earlier.entry_id();
@@ -775,6 +795,7 @@ impl Files {
             membership: None,
             ambiguous_owner: false,
             again: None,
+            typed,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -782,10 +803,6 @@ impl Files {
         // whose bytes it does not have goes first, as it would have gone with
         // the server there: nothing else has them.
         let from = std::path::absolute(file).ok();
-        // What the folder has was judged by write-back ([`Files::base_of`]).
-        let in_folder = self
-            .here_of(&pending.drive, &pending.op)
-            .is_some_and(|(_, there)| from.as_ref() == Some(&there));
         let _queue_guard = self.lock_queue();
         // Again, in the step that writes it, serialized under the queue file lock.
         let coalesced = self.queue.mutate(|waiting| {
@@ -801,8 +818,10 @@ impl Files {
             {
                 *expected_revision = self.made_over(entry_id, content_id, waiting)?;
             }
-            if relies == Relies::Unsaid && !in_folder {
-                self.passes_nothing(&pending, from.as_deref(), typed, waiting)?;
+            if relies == Relies::Unsaid {
+                let place = (pending.drive.as_str(), &pending.op);
+                let content = || Ok(pending.content_id.clone());
+                self.passes_nothing(place, (file, &content), typed, waiting)?;
             }
             let is_cached = |put: &Pending| {
                 let cached = self.cache.path(&put.content_id);
@@ -973,7 +992,7 @@ impl Files {
         // As it was, or as the copy it became meanwhile.
         let still = self.queue.load()?.iter().any(|other| {
             other.request_id == put.request_id
-                || other.conflict_of.as_deref() == Some(id)
+                || (other.conflict_of.as_deref() == Some(id) && other.content_id == put.content_id)
                 || (other.conflict_of.is_some() && other.entry_id() == id)
         });
         if still {
@@ -1039,7 +1058,9 @@ impl Files {
             .seen(id)?
             .is_some_and(|seen| seen.content_id == put.content_id);
         // Kept beside the file by now, or on its way there: then its place is the copy's.
-        let is_copied = |other: &Pending| other.conflict_of.as_deref() == Some(id);
+        let is_copied = |other: &Pending| {
+            other.conflict_of.as_deref() == Some(id) && other.content_id == put.content_id
+        };
         if !claims || self.queue.load()?.iter().any(is_copied) {
             return Ok(());
         }
@@ -2208,7 +2229,51 @@ impl Files {
             membership: None,
             ambiguous_owner: false,
             again: None,
+            typed: pending.typed,
         })
+    }
+
+    /// Before the file at `abs`, in the drive's folder, goes into `entry`: a save
+    /// that a person typed and that waits, and that this folder never had, becomes
+    /// the one conflict copy beside it. The folder's file goes on as the file
+    /// itself, so however often a program writes it, no other copy comes of that.
+    /// `false`: somebody is sending that save just now, and the next pass looks.
+    ///
+    /// Where the server had it all the same and nobody heard, the copy holds what
+    /// the file held once: a copy too many, and no word too few.
+    pub(crate) fn set_aside(
+        &self,
+        entry: &Entry,
+        (abs, content_id): (&Path, Option<&str>),
+    ) -> Result<bool, FilesError> {
+        let waiting = self.queue.load()?;
+        let Some(put) = crate::unsent::newest(&waiting, &entry.id).filter(|put| put.is_typed())
+        else {
+            return Ok(true);
+        };
+        let had = self
+            .local
+            .seen(&entry.id)?
+            .is_some_and(|seen| seen.content_id == put.content_id);
+        if had || has_all_of(content_id.unwrap_or_default(), Some(abs), put) || self.is_lost(put)? {
+            return Ok(true);
+        }
+        let Some(lock) = self.queue.try_lock_request(&put.request_id)? else {
+            return Ok(false);
+        };
+        let mut copy = self.conflict_copy_among(put, &waiting)?;
+        copy.body.clone_from(&put.body);
+        if !self.queue.settle(put, Some(&copy))? {
+            return Ok(false);
+        }
+        crate::queue::Queue::release_handoff(&self.queue.handoff(&put.request_id))?;
+        lock.remove();
+        self.local.delete_pending(&put.request_id)?;
+        let mut row = crate::local::pending_row(&copy.request_id, &copy.op, &copy.content_id);
+        row.outcome = Some("queued".to_owned());
+        self.local.upsert_pending(&row)?;
+        tracing::info!("files: a save that waits becomes a copy beside what its folder has");
+        Ok(true)
     }
 
     /// A create whose folder was deleted elsewhere (119.3): a change beats a
@@ -2848,18 +2913,18 @@ fn takes_in(
     is_kept: bool,
 ) -> bool {
     (is_kept && relies == Relies::Bytes(&earlier.content_id))
-        || has_all_of(later, from, earlier)
+        || has_all_of(&later.content_id, from, earlier)
         || matches!(later.op, PendingOp::Create { .. })
 }
 
-/// Whether nothing of `earlier` is left that `later` has not: they are the same
-/// bytes, or `later` comes `from` the very file, saved once more.
-fn has_all_of(later: &Pending, from: Option<&Path>, earlier: &Pending) -> bool {
+/// Whether nothing of `earlier` is left that a put of `content_id` has not: they
+/// are the same bytes, or it comes `from` the very file, saved once more.
+fn has_all_of(content_id: &str, from: Option<&Path>, earlier: &Pending) -> bool {
     let source = match &earlier.body {
         Some(PendingBody::Source(file)) => Some(file.as_path()),
         _ => None,
     };
-    later.content_id == earlier.content_id || (from.is_some() && from == source)
+    content_id == earlier.content_id || (from.is_some() && from == source)
 }
 
 /// Whether two puts write the same place over the same state of it: new bytes
@@ -2873,6 +2938,14 @@ fn over_the_same(a: &PendingOp, b: &PendingOp) -> bool {
         PendingOp::Create { .. } => None,
     };
     same_place(a, b) && base(a) == base(b)
+}
+
+/// The file on the drive that `op` puts bytes into.
+fn entry_of(op: &PendingOp) -> Option<&str> {
+    match op {
+        PendingOp::Replace { entry_id, .. } => Some(entry_id),
+        PendingOp::Create { .. } => None,
+    }
 }
 
 /// Whether two puts write the same place: one entry, or one name (under

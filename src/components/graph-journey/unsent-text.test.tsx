@@ -14,9 +14,9 @@ import { leafEntryId, RIVER_DOMAIN, riverViewNode } from "../../../dev/river-fix
 import {
   CHANGED_ON_DISK,
   LeafViewer,
-  NEWER_NOT_SHOWN,
   NOT_OVER_WAITING,
   NOT_SENT_YET,
+  NOT_SHOWN_HERE,
 } from "./leaf-viewer";
 
 vi.mock("@/lib/ipc/client", async (real) => ({
@@ -179,7 +179,7 @@ describe("a text that waits to be sent", () => {
 
   it("is said to be there where it cannot be shown, and stays", async () => {
     holds("theirs\n");
-    const text = { text: "theirs\n", truncated: false, newer_waits: true };
+    const text = { text: "theirs\n", truncated: false, not_shown: "waits" };
     vi.mocked(filesReadonlyText).mockResolvedValue(text);
     const message = "it changed";
     answers = [
@@ -189,12 +189,21 @@ describe("a text that waits to be sent", () => {
     ];
     open();
     await shows("theirs\n");
-    expect(await screen.findByText(NEWER_NOT_SHOWN)).toBeInTheDocument();
+    expect(await screen.findByText(NOT_SHOWN_HERE.waits)).toBeInTheDocument();
     expect(asked).not.toContain("files.live_join");
     type("mine\n");
     await save(1);
     expect(await screen.findByText(NOT_OVER_WAITING)).toBeInTheDocument();
     await shows("mine\ntheirs\n");
+  });
+
+  it.each(["lost", "unknown"])("says what to do where it is %s", async (why) => {
+    holds("theirs\n");
+    const text = { text: "theirs\n", truncated: false, not_shown: why };
+    vi.mocked(filesReadonlyText).mockResolvedValue(text);
+    open();
+    await shows("theirs\n");
+    expect(await screen.findByText(NOT_SHOWN_HERE[why])).toBeInTheDocument();
   });
 
   it("goes to a service that knows no such word as every save did", async () => {
@@ -220,7 +229,9 @@ describe("a text that waits to be sent", () => {
     await shows("theirs\n");
     type("mine\n");
     await save(1);
-    await screen.findByText("not now");
+    await screen.findByText(/The server does not take it yet/);
+    // It is saved: the next look at the file finds nothing changed under the person.
+    expect(screen.queryByText("Unsaved")).toBeNull();
     type("and more\n");
     await save(2);
     expect(puts[1].madeFrom).toBe("sha256:one");

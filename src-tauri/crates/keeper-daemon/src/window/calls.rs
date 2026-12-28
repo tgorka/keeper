@@ -1589,7 +1589,7 @@ async fn drive_reads(
                         file: cached.file,
                         media_type: cached.media_type,
                         unsent: cached.unsent,
-                        newer_waits: cached.newer_waits,
+                        not_shown: cached.not_shown,
                     })
                     .map_err(|error| {
                         refusal(
@@ -1617,7 +1617,7 @@ async fn drive_reads(
                     file: PathBuf::from(name),
                     media_type: Some(opened.mime.to_owned()),
                     unsent: None,
-                    newer_waits: false,
+                    not_shown: None,
                 })
             })
             .await
@@ -1637,7 +1637,7 @@ async fn drive_reads(
                     file: PathBuf::from(name),
                     media_type: Some("image/png".to_owned()),
                     unsent: None,
-                    newer_waits: false,
+                    not_shown: None,
                 })
             })
             .await

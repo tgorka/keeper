@@ -15,6 +15,7 @@ truncated: boolean,
  */
 unsent?: string, 
 /**
- * Something newer was saved on this device and cannot be shown: the text is the drive's.
+ * Something newer was saved on this device and cannot be shown: the text is the drive's. It
+ * `waits` to be sent or is `lost`, or `unknown` where this device cannot read what waits.
  */
-newer_waits?: boolean, };
+not_shown?: string, };

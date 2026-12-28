@@ -594,10 +594,11 @@ pub struct ReadOnlyTextVm {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub unsent: Option<String>,
-    /// Something newer was saved on this device and cannot be shown: the text is the drive's.
+    /// Something newer was saved on this device and cannot be shown: the text is the drive's. It
+    /// `waits` to be sent or is `lost`, or `unknown` where this device cannot read what waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub newer_waits: Option<bool>,
+    pub not_shown: Option<String>,
 }
 
 /// Why a cached body is not handed over as text.
@@ -677,7 +678,7 @@ pub(crate) fn keeperds_cached_file(
                 file: vouched.file,
                 media_type: vouched.media_type,
                 unsent: vouched.unsent,
-                newer_waits: vouched.newer_waits,
+                not_shown: vouched.not_shown,
             })
             .map_err(|error| FilesError::Storage(error.to_string())),
         // keeperd's `files_cached_file` names the kind: gone for good, or
@@ -772,7 +773,7 @@ fn text_answer(
             text,
             truncated: false,
             unsent: body.unsent,
-            newer_waits: body.newer_waits.then_some(true),
+            not_shown: body.not_shown,
         }),
         Err(refusal) => {
             tracing::info!(

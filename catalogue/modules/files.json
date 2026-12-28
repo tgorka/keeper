@@ -2194,9 +2194,12 @@
             "type": "array"
           },
           "grants": true,
-          "newer_waits": {
-            "description": "Something newer waits on this device to be sent and cannot be shown:\n`file` is the drive's.",
-            "type": "boolean"
+          "not_shown": {
+            "description": "Something newer was saved on this device and cannot be shown: `file`\nis the drive's. It `waits` to be sent, or is `lost`: its own file was\nchanged or removed before that; `unknown` where this device cannot read\nwhat waits.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "out": {
             "type": [

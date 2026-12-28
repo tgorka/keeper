@@ -794,8 +794,9 @@ pub struct CachedFile {
     pub media_type: Option<String>,
     /// The content, when it is newer than the drive's: it waits here to be sent.
     pub unsent: Option<String>,
-    /// Newer bytes than these wait here, and they are not to be had.
-    pub newer_waits: bool,
+    /// Something newer than these was saved here, and it cannot be shown
+    /// ([`crate::unsent::NotShown::word`]).
+    pub not_shown: Option<String>,
 }
 
 impl Files {
@@ -865,14 +866,14 @@ impl Files {
             None if self.transfer.is_some() => self.unsent(&entry, Look::Quick)?,
             _ => Waits::Nothing,
         };
-        let newer_waits = matches!(waits, Waits::NotHere);
+        let not_shown = waits.not_shown().map(|why| why.word().to_owned());
         if let Waits::Here(unsent, file) = waits {
             self.lets_read(&entry, &self.listed(&entry)?.path)?;
             return Ok(CachedFile {
                 file,
                 media_type: entry.media_type,
                 unsent: Some(unsent.content_id),
-                newer_waits,
+                not_shown,
             });
         }
 
@@ -912,7 +913,7 @@ impl Files {
             file: path,
             media_type: entry.media_type,
             unsent: None,
-            newer_waits,
+            not_shown,
         })
     }
 }

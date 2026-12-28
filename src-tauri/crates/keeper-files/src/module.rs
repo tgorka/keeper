@@ -809,8 +809,8 @@ pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
     if let Some(unsent) = &fetched.unsent {
         answer["unsent"] = json!(unsent);
     }
-    if fetched.newer_waits {
-        answer["newer_waits"] = json!(true);
+    if let Some(why) = fetched.not_shown {
+        answer["not_shown"] = json!(why.word());
     }
     Ok(answer)
 }

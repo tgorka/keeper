@@ -34,9 +34,40 @@ pub(crate) enum Waits {
     Nothing,
     /// Bytes newer than the drive's, and where they lie.
     Here(Unsent, PathBuf),
-    /// Newer ones as well, and they are not to be had: only the store has them
-    /// yet, or their file is gone or holds others by now.
-    NotHere,
+    /// There may be newer ones, which cannot be shown.
+    NotShown(NotShown),
+}
+
+/// Why what was saved last on this device is not what is shown of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotShown {
+    /// It waits to be sent, and only the store has its bytes. No save passes it.
+    Waits,
+    /// Its file is gone or holds others by now: it is never sent.
+    Lost,
+    /// This device cannot read what waits. Nothing is saved until it can.
+    Unknown,
+}
+
+impl NotShown {
+    /// The word an answer names it by.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Waits => "waits",
+            Self::Lost => "lost",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl Waits {
+    pub(crate) fn not_shown(&self) -> Option<NotShown> {
+        match self {
+            Self::NotShown(why) => Some(*why),
+            Self::Nothing | Self::Here(..) => None,
+        }
+    }
 }
 
 /// How the bytes are looked at before they are shown.
@@ -71,7 +102,14 @@ impl Files {
         if self.lesser || entry.lifecycle != Lifecycle::Live {
             return Ok(Waits::Nothing);
         }
-        let waiting = self.queue.load()?;
+        let waiting = match self.queue.load() {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                // What the drive has can be read all the same.
+                tracing::warn!(%error, "files: what waits to be sent could not be read");
+                return Ok(Waits::NotShown(NotShown::Unknown));
+            }
+        };
         let Some(put) = newest(&waiting, &entry.id)
             .filter(|put| entry.content_id.as_deref() != Some(put.content_id.as_str()))
         else {
@@ -83,7 +121,8 @@ impl Files {
         };
         Ok(match self.bytes_of_put(put, look)? {
             Some(file) => Waits::Here(unsent, file),
-            None => Waits::NotHere,
+            None if self.is_lost(put)? => Waits::NotShown(NotShown::Lost),
+            None => Waits::NotShown(NotShown::Waits),
         })
     }
 
@@ -126,7 +165,7 @@ impl Files {
             Waits::Here(unsent, file) => (unsent, file),
             other => {
                 let mut fetched = self.get(target, progress)?;
-                fetched.newer_waits = matches!(other, Waits::NotHere);
+                fetched.not_shown = other.not_shown();
                 return Ok(fetched);
             }
         };
@@ -140,7 +179,7 @@ impl Files {
             bytes_fetched: 0,
             grants: 0,
             unsent: Some(unsent),
-            newer_waits: false,
+            not_shown: None,
         })
     }
 

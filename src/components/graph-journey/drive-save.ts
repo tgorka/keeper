@@ -32,16 +32,9 @@ export interface SaveFileResult {
   unsent?: string;
 }
 
-/** A save the server refused for now. Its bytes stay on this device and are sent again. */
-export class SaveRefused extends Error {
-  constructor(
-    message: string,
-    readonly unsent: string | null,
-  ) {
-    super(message);
-    this.name = "SaveRefused";
-  }
-}
+/** Of a save the server refused for now: it is on this device, and is asked again. */
+const NOT_TAKEN_YET =
+  "Saved on this device. The server does not take it yet; keeper keeps it and asks again by itself.";
 
 /** The document a save is of: its node, and the text the drive held before it. */
 export interface SavedDocument {
@@ -215,14 +208,14 @@ export async function saveFileText(
       }));
   const outcome =
     isRecord(answer) && typeof answer.outcome === "string" ? answer.outcome : "accepted";
-  if (outcome === "refused" || outcome === "dropped") {
+  // Refused for now, a save stays on this device and is sent again: it is saved, and what the next one is made from.
+  const kept = outcome === "refused" ? stringField(answer, "content_id") : null;
+  if ((outcome === "refused" && kept === null) || outcome === "dropped") {
     const detail =
       stringField(answer, "refused") ??
       stringField(answer, "dropped") ??
       "keeper could not save this file.";
-    throw outcome === "refused"
-      ? new SaveRefused(detail, stringField(answer, "content_id"))
-      : new Error(detail);
+    throw new Error(detail);
   }
   if (outcome === "conflict_copy") {
     const conflictName =
@@ -263,14 +256,16 @@ export async function saveFileText(
         ? "Saved locally — syncing when online."
         : outcome === "sent"
           ? "Sent — waiting for server confirmation."
-          : "Saved.";
+          : kept !== null
+            ? NOT_TAKEN_YET
+            : "Saved.";
   const savedEntryId = stringField(answer, "entry_id") ?? entryId;
   // What the document now says of itself; a proposal says nothing until it is accepted.
   const notice =
     document === undefined || outcome === "proposed"
       ? null
       : await describeAnew(client, domain, document, text);
-  const waits = outcome === "queued" || outcome === "sent";
+  const waits = outcome === "queued" || outcome === "sent" || kept !== null;
   const unsent = waits ? stringField(answer, "content_id") : null;
   return {
     outcome,

@@ -119,7 +119,7 @@ mod tests {
                 file,
                 media_type: Some("video/mp4".into()),
                 unsent: None,
-                newer_waits: false,
+                not_shown: None,
             }),
             Some("bytes=10-19".into()),
         );
@@ -157,7 +157,7 @@ mod tests {
                 file,
                 media_type: Some("text/html".into()),
                 unsent: None,
-                newer_waits: false,
+                not_shown: None,
             }),
             None,
         );

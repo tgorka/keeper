@@ -417,10 +417,12 @@ answer!(
         /// waits to be sent. The drive has the content and the size of `entry`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unsent: Option<UnsentAnswer>,
-        /// Something newer waits on this device to be sent and cannot be shown:
-        /// `file` is the drive's.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        newer_waits: bool,
+        /// Something newer was saved on this device and cannot be shown: `file`
+        /// is the drive's. It `waits` to be sent, or is `lost`: its own file was
+        /// changed or removed before that; `unknown` where this device cannot read
+        /// what waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_shown: Option<String>,
     }
 );
 
