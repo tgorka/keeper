@@ -40,9 +40,9 @@ sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
 [[classified]]
 id = "a2ui.state_export"
 change = "added"
-reviewer = "a2ui-saved-states S1 (D-125), Opus 5.6 implementer; the review lane's check against the built code is owed"
-reason = "read: one live surface as the text of a *.panel.json file: what a2ui.state_snapshot says, with the panel's own id, slot, time and a digest; never an owner token, an action or unsent typing, and it writes no file; the file's tags are the person's alone to give, so a door refuses /tags; owner token as action_poll, so an unknown, a dismissed and another's surface answer the same NOT_FOUND; device-scoped; proposal \"none\", wire_forbid /tags"
-sha256 = "441665142f8aa68b3b584545b7136fbd56573668c38d89a8192f5aa12e41082e"
+reviewer = "a2ui-saved-states S1 & S4 (D-125), implementer; the review lane's check against the built code is owed"
+reason = "read: one live surface as the text of a *.panel.json file: what a2ui.state_snapshot says, with the panel's own id, slot, time and a digest; never an owner token or an action, and it writes no file; the file's tags and optional unsent typed text (include_typed) are the person's alone to give, so a door refuses /tags and /include_typed (and the store refuses Caller::Agent on both); owner token as action_poll, so an unknown, a dismissed and another's surface answer the same NOT_FOUND; device-scoped; proposal \"none\", wire_forbid ['/tags', '/include_typed']"
+sha256 = "714d61acc52200fa4f06bf47ae95686985a563bf1898b4a213ffed772ac59214"
 
 [[classified]]
 id = "a2ui.state_get"
@@ -92,6 +92,20 @@ change = "added"
 reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "present (A2UI/AD-8): draws or replaces one agent surface on this device from keeper:a2ui/v1 components (INV-1); a create answers its owner token once and keeper keeps only its SHA-256; bound by E02 behind the present witness and reached from the wire only while wire.surfaces is on; proposal \"none\", no wire rule"
 sha256 = "f657683b577bd6f6cea23ee64f758d025b0858753dc5e4398fff7d9f85afa539"
+
+[[classified]]
+id = "a2ui.typed_get"
+change = "added"
+reviewer = "a2ui-saved-states S4 (D-125, AD-18), implementer; the review lane's check against the built code is owed"
+reason = "decide: reads the current authoritative signed-in account's unsent typed text for a live surface on this device alone, with its monotonic owner turn token; secret-marked fields are stripped and nothing is replicated or reachable from the wire; device-scoped; proposal \"none\", no wire rule"
+sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
+
+[[classified]]
+id = "a2ui.typed_keep"
+change = "added"
+reviewer = "a2ui-saved-states S4 (D-125, AD-18), implementer; the review lane's check against the built code is owed"
+reason = "decide: durably persists the current authoritative signed-in account's unsent typed text for a live surface on this device alone (or deletes and physically erases it when cleared), refusing stale owner turns with CONFLICT; secret-marked fields are stripped and nothing is replicated or reachable from the wire; device-scoped; proposal \"none\", no wire rule"
+sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
 
 [[classified]]
 id = "accounts.domains"

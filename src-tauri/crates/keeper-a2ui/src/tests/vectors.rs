@@ -7,7 +7,7 @@
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
     StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput, SurfaceRestoreInput,
-    SurfaceUpsertInput,
+    SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
 use keeper_a2ui_api::LIMITS;
 use serde::de::DeserializeOwned;
@@ -129,6 +129,8 @@ fn call(store: &Store, operation: &str, caller: Caller, input: Value) -> Result<
         }
         "a2ui.kept_list" => answer(store.kept_list(&typed::<KeptListInput>(input))),
         "a2ui.kept_remove" => answer(store.kept_remove(&typed::<KeptRemoveInput>(input))),
+        "a2ui.typed_keep" => answer(store.typed_keep(typed::<TypedKeepInput>(input))),
+        "a2ui.typed_get" => answer(store.typed_get(typed::<TypedGetInput>(input))),
         "a2ui.state_watch" => store
             .watch(caller, typed::<StateWatchInput>(input))
             .map(|_| Value::Null),

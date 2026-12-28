@@ -268,6 +268,20 @@ struct Contacts {
     live: Mutex<Vec<(u64, String)>>,
 }
 
+/// Whose this device is: what [`Hq::paired_owner_snapshot`] answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairedOwner {
+    /// Not known: the start has not read it yet, could not (the secret store
+    /// does not answer), or another person is being signed in this moment.
+    Unknown,
+    /// Nobody: not paired, signed out, or removed by the server.
+    Nobody,
+    Person {
+        server: String,
+        actor_id: String,
+    },
+}
+
 /// One holder of a server in [`Contacts`]; released when dropped.
 struct Contact {
     contacts: Arc<Contacts>,
@@ -454,6 +468,11 @@ struct Inner {
     dbs: Vec<Db>,
     /// Bumped on every reconfiguration, so work of an older one lands nowhere.
     generation: u64,
+    /// Monotonic counter bumped on every authoritative account/server/pairing
+    /// lifecycle transition (sign-in, sign-out, unpair, server change, device
+    /// removal, or credential replacement) so even an unobserved `A -> B -> A`
+    /// cycle advances the epoch.
+    owner_epoch: u64,
     tasks: Vec<JoinHandle<()>>,
     /// A discovery is pending or running.
     discovering: bool,
@@ -939,6 +958,35 @@ impl Hq {
         let data_dir = self.platform.data_dir().ok()?;
         let state_dir = databases::files_state(&data_dir, server, database, &pairing.actor_id);
         Some((server.as_str().to_owned(), state_dir))
+    }
+
+    fn paired_owner_of(inner: &Inner) -> PairedOwner {
+        // Not read yet, not readable, or being changed: that is another thing than nobody.
+        if inner.actor_switch_fenced || matches!(inner.holder, None | Some(HqHolderVm::Failed)) {
+            return PairedOwner::Unknown;
+        }
+        match (&inner.server, &inner.pairing) {
+            (Some(server), Some(pairing))
+                if !inner.authorization.removed
+                    && !server.as_str().is_empty()
+                    && !pairing.actor_id.is_empty() =>
+            {
+                PairedOwner::Person {
+                    server: server.as_str().to_owned(),
+                    actor_id: pairing.actor_id.clone(),
+                }
+            }
+            _ => PairedOwner::Nobody,
+        }
+    }
+
+    /// Who is signed in or paired on this device, together with its monotonic
+    /// transition epoch. Even an unobserved `A -> B -> A` or unpair -> re-pair
+    /// cycle carries a strictly greater epoch.
+    #[must_use]
+    pub fn paired_owner_snapshot(&self) -> (PairedOwner, u64) {
+        let inner = lock(&self.inner);
+        (Self::paired_owner_of(&inner), inner.owner_epoch)
     }
 
     /// Updates the lock-free pairing-ownership mirror and bumps the pairing
@@ -1495,6 +1543,11 @@ impl Hq {
         let host = known_host(&hosts.name);
         let (retired, generation) = {
             let mut inner = lock(&self.inner);
+            let before_owner = Self::paired_owner_of(&inner);
+            let before_cred = inner
+                .pairing
+                .as_ref()
+                .map(|p| (p.client_id.clone(), p.token.clone()));
             inner.generation += 1;
             let retired = Self::retire_all(&mut inner);
             if inner.server != server {
@@ -1530,6 +1583,14 @@ impl Hq {
             inner.domains = domains;
             inner.private_stale = private_stale;
             inner.actor_switch_fenced = false;
+            let after_owner = Self::paired_owner_of(&inner);
+            let after_cred = inner
+                .pairing
+                .as_ref()
+                .map(|p| (p.client_id.clone(), p.token.clone()));
+            if before_owner != after_owner || before_cred != after_cred {
+                inner.owner_epoch = inner.owner_epoch.saturating_add(1);
+            }
             inner.answered = false;
             inner.offline = false;
             inner.sign_in = signin::SignInMemo::default();
@@ -2621,8 +2682,12 @@ impl Hq {
                     }
                 }
             }
+            let before_owner = Self::paired_owner_of(&inner);
             let removed_changed = inner.authorization.removed != authorization.removed;
             inner.authorization = authorization.clone();
+            if Self::paired_owner_of(&inner) != before_owner {
+                inner.owner_epoch = inner.owner_epoch.saturating_add(1);
+            }
             if removed_changed {
                 self.set_pairing_ownership_state(pairing_ownership_of(
                     inner.server.as_ref(),
@@ -3799,6 +3864,7 @@ impl Hq {
         crate::drive_settings::clear(&data_dir);
         {
             let mut inner = lock(&self.inner);
+            inner.owner_epoch = inner.owner_epoch.saturating_add(1);
             inner.refusals.clear();
             inner.stores.clear();
         }
