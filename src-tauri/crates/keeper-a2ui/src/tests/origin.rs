@@ -425,7 +425,10 @@ fn what_a_file_says_is_never_what_t3_says() {
 
     draw(&store, "orders", Some(&token), None, None);
     assert_eq!(shown(&store, "orders"), Some(from_t3()), "its own again");
-    assert!(own().contains(THREAD));
+    // Its export has the name it gave itself again, not the file's, and no conversation.
+    let text = own();
+    assert!(text.contains("Sedge") && !text.contains("Rush"), "{text}");
+    assert!(!text.contains(THREAD), "{text}");
 
     // And back to before: the store's own memory of the panel, not a file.
     restore(&store, Some(&with), None, Some("orders"));
