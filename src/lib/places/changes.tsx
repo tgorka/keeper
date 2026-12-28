@@ -82,11 +82,11 @@ function changeRow(proposal: WireProposalVm, go: ChangesGo): PlaceRow {
   return {
     id: proposal.proposalId,
     title: spoken(head),
-    detail: [...weighs, ...and, doorSays(proposal.door)].join(" · "),
+    // The drive is named here: beside the title it takes a narrow stone's sentence away.
+    detail: [...weighs, ...and, proposal.domain, doorSays(proposal.door)].join(" · "),
     icon: weighs.length > 0 ? "warning" : "check",
     tone: "warn",
     drive: { domain: proposal.domain, server: proposal.server },
-    namesDrive: true,
     atMs: proposal.madeAtMs,
     opens: true,
     target: { to: "elsewhere", run: () => go.open(proposal.proposalId) },

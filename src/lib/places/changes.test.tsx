@@ -176,9 +176,9 @@ describe("the list", () => {
       "Archive the rule for agents “Rules of Quay”",
     ]);
     expect(place()?.face.rows.map(({ detail }) => detail)).toEqual([
-      "From an agent on this computer",
-      "And one more change · From a program on this computer",
-      "Changes rules for agents · From an agent on this computer",
+      "tgdrive · From an agent on this computer",
+      "And one more change · tgdrive · From a program on this computer",
+      "Changes rules for agents · tgdrive · From an agent on this computer",
     ]);
     // Nothing is decided from a list, a flag or an edge.
     expect(place()?.face.rows.flatMap(({ acts }) => acts ?? [])).toEqual([]);
