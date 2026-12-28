@@ -7,15 +7,15 @@ use std::future::Future;
 use std::sync::Arc;
 
 use keeper_companion_api::{
-    CompanionNoInput, KeepInput, NeedsInput, NeighboursInput, NextInput, OrganizeInput,
-    OtherMachinesInput, SaveInput, SendInput, StopInput, ThreadsInput, TranscribeInput,
-    TranscriptInput, WindowInput, WindowSignInInput, WorkflowAnswerInput, WorkflowCancelInput,
-    WorkflowStartInput, WorkflowsInput, ASK_FIRST, CONNECT, DISCONNECT, KEEP, LINK_EXPIRED,
-    LINK_NOT_PAIRED, LINK_REFUSED, LINK_TOO_OLD, MODULE, NEEDS, NEIGHBOURS, NEIGHBOURS_BUSY, NEXT,
-    OPERATIONS, ORGANIZE, OTHER_MACHINE, OTHER_MACHINES, PEER_UNREACHABLE, SAVE, SEND,
-    SERVER_REFUSED, SETTINGS, SPEECH_STATUS, STATUS, STOP, THREADS, TRANSCRIBE, TRANSCRIPT,
-    UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN, WORKFLOWS, WORKFLOW_ANSWER, WORKFLOW_CANCEL,
-    WORKFLOW_START,
+    AboutNodeInput, CompanionNoInput, KeepInput, NeedsInput, NeighboursInput, NextInput,
+    OrganizeInput, OtherMachinesInput, SaveInput, SendInput, StopInput, ThreadsInput,
+    TranscribeInput, TranscriptInput, WindowInput, WindowSignInInput, WorkflowAnswerInput,
+    WorkflowCancelInput, WorkflowStartInput, WorkflowsInput, ABOUT_NODE, ABOUT_NODE_UNAVAILABLE,
+    ABOUT_TIMEOUT, ASK_FIRST, CONNECT, DISCONNECT, KEEP, LINK_EXPIRED, LINK_NOT_PAIRED,
+    LINK_REFUSED, LINK_TOO_OLD, MODULE, NEEDS, NEIGHBOURS, NEIGHBOURS_BUSY, NEXT, OPERATIONS,
+    ORGANIZE, OTHER_MACHINE, OTHER_MACHINES, PEER_UNREACHABLE, SAVE, SEND, SERVER_REFUSED,
+    SETTINGS, SPEECH_STATUS, STATUS, STOP, THREADS, TRANSCRIBE, TRANSCRIPT, UNKNOWN_THREAD, WINDOW,
+    WINDOW_SIGN_IN, WORKFLOWS, WORKFLOW_ANSWER, WORKFLOW_CANCEL, WORKFLOW_START,
 };
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -24,8 +24,8 @@ use keeper_runtime_api::{
 use serde::Serialize;
 
 use crate::{
-    connect, history, index, machines, neighbours, organize, send, settings, speech, status,
-    transcript, window, workflows, Companion, Fault,
+    about_node, connect, history, index, machines, neighbours, organize, send, settings, speech,
+    status, transcript, window, workflows, Companion, Fault,
 };
 
 /// The companion module over the one state its composition root keeps: each
@@ -93,6 +93,16 @@ pub fn op_error(fault: Fault) -> OpError {
             ErrorCode::Refused,
             NEIGHBOURS_BUSY,
             "The companion is busy checking links; try again in a moment.",
+        ),
+        Fault::AboutNodeUnavailable => OpError::new(
+            ErrorCode::NotFound,
+            ABOUT_NODE_UNAVAILABLE,
+            "This node is not available to check for linked conversations.",
+        ),
+        Fault::AboutTimeout => OpError::new(
+            ErrorCode::Unavailable,
+            ABOUT_TIMEOUT,
+            "Checking linked conversations timed out; try again in a moment.",
         ),
         Fault::Speech { kind, sentence } => {
             let code = match kind {
@@ -277,6 +287,13 @@ impl Module for CompanionModule {
         });
         bindings.secret(NEIGHBOURS, move |_: CallContext<Secret>, input| {
             linked_neighbours(input)
+        });
+
+        let node_about = run(&self.companion, |c, input: AboutNodeInput| async move {
+            about_node::about_node(&c, input).await
+        });
+        bindings.secret(ABOUT_NODE, move |_: CallContext<Secret>, input| {
+            node_about(input)
         });
     }
 }

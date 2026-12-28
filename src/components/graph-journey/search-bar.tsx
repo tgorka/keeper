@@ -46,7 +46,7 @@ import {
 } from "./find-rules";
 import { AddChip, BANDS, Chip, KINDS, TagChip } from "./finder";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
-import { FACE_FILTER } from "./pressed";
+import { FACE_FILTER, SEARCH_ANSWER } from "./pressed";
 import type { SearchQuestion } from "./search-question";
 import type { JourneyCommandsShell } from "./shell-port";
 import {
@@ -81,42 +81,6 @@ const HOW: { id: SearchQuestion["how"]; label: string }[] = [
 
 const plural = (count: number, one: string, many: string) =>
   `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
-
-/** Where something was found: the drive when it is one, else how many. */
-export function whereFound(drives: readonly string[]): string {
-  return drives.length === 1 ? `in ${drives[0]}` : `in ${drives.length} drives`;
-}
-
-/** A sentence of the Cypher engine's: the words of a query it puts in backticks, in quotes. */
-export const quoted = (sentence: string): string => sentence.replace(/`([^`]+)`/g, "“$1”");
-
-/** Which drives are waited for. */
-export function awaited(away: readonly string[]): string {
-  return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
-}
-
-/** How many were found, or that there are more than were counted. */
-export const counted = ({ count, beyond }: Pick<SearchAnswer, "count" | "beyond">): string =>
-  `${beyond ? "more than " : ""}${count.toLocaleString("en")}`;
-
-/** What an answer with nothing in it says. */
-export function nothingFound({ question: { how } }: SearchAnswer): string {
-  if (how === "cypher") return "The query ran and matched nothing.";
-  return how === "words" ? "No file has these words." : "Nothing says or means this.";
-}
-
-/** The answer in one sentence, for a person who does not see the stone. */
-export function announced(answer: SearchAnswer | null): string {
-  if (answer === null) return "";
-  if (answer.status === "failed") return answer.error ?? "";
-  if (answer.problem !== null) return quoted(answer.problem.message);
-  // Else the stone's own sentences say it.
-  if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
-  if (answer.count === 0) return nothingFound(answer);
-  const far = answer.slow.length === 0 ? "" : " so far";
-  if (answer.question.how === "cypher") return plural(answer.count, "row", "rows") + far;
-  return `${counted(answer)} found${far} ${whereFound(answer.drives)}`;
-}
 
 /** One filter that is on: what it is called, and the question without it. */
 export interface NamedFilter {
@@ -1056,7 +1020,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
         </div>
       )}
       <p className="sr-only" role="status" aria-live="polite">
-        {waiting ? "" : announced(answer)}
+        {waiting || answer === null ? "" : (SEARCH_ANSWER.get()?.announced(answer) ?? "")}
       </p>
     </search>
   );

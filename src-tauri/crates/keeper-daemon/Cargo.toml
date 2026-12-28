@@ -160,8 +160,12 @@ tracing-subscriber = { workspace = true }
 # The modules' tests hand the composition a real `Hq` (keeper-replica is a
 # desktop dependency since E05 S1).
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+keeper-companion = { path = "../keeper-companion", features = ["module", "test-support"] }
+keeper-hq-client = { path = "../keeper-hq-client", features = ["test-support"] }
+keeper-replica = { path = "../keeper-replica", features = ["test-support"] }
 keeper-notes-api = { path = "../keeper-notes-api" }
 # The in-memory server a window's Save is published to.
 keeper-testkit = { path = "../keeper-testkit" }
 # The account's refresh, run by two processes at once (`tests_signin.rs`).
 keeper-oidc = { path = "../keeper-oidc" }
+tungstenite = "0.30"

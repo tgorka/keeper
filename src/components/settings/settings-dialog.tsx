@@ -12,6 +12,7 @@ import { BackgroundServiceRow } from "@/components/settings/background-service-r
 import { FileControlled } from "@/components/settings/config-source-section";
 import { BADGE_NOT_LIVE_SENTENCE } from "@/components/settings/no-background-sync-disclosure";
 import { PhonePush } from "@/components/settings/phone-push";
+import { PickedCopies } from "@/components/settings/picked-copies";
 import { RecordingSettingsControls } from "@/components/settings/recording-settings-controls";
 import {
   SETTINGS_TRAVEL_SENTENCE,
@@ -249,7 +250,10 @@ export function StorageSection({ open }: { open: boolean }) {
       <p>{sdkStatus}</p>
       <p className="text-muted-foreground">{STORAGE_HONESTY_SENTENCE}</p>
       {reducedPlatform && (
-        <p className="text-muted-foreground">{ARCHIVE_BACKUP_EXCLUSION_SENTENCE}</p>
+        <>
+          <p className="text-muted-foreground">{ARCHIVE_BACKUP_EXCLUSION_SENTENCE}</p>
+          <PickedCopies open={open} />
+        </>
       )}
       <HonorRemoteDeletionsRow />
     </div>

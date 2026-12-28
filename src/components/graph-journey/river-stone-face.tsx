@@ -43,6 +43,7 @@ import type { StoneNotebook } from "@/components/keeperbook/river/river-parts";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
+import { ASK_ABOUT } from "./ask-gate";
 import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
 import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-rules";
@@ -139,6 +140,13 @@ export interface RiverStoneFaceProps {
   touch?: boolean;
   onNewFile?(stone: GraphRiverStoneVm): void;
   onNewFolder?(stone: GraphRiverStoneVm): void;
+  /** Optional 32 px icon action to start a new conversation about this stone. */
+  ask?: {
+    title: string;
+    shortcut?: string;
+    icon?: ReactNode;
+    onAsk(options?: { keyboard?: boolean }): void;
+  } | null;
   onStoneContextMenu?(event: MouseEvent<HTMLElement>, stone: GraphRiverStoneVm): void;
   onRowContextMenu?(event: MouseEvent<HTMLElement>, hit: FinderHit): void;
   /** The variants of a row's file, under the number that was pressed. */
@@ -179,6 +187,7 @@ export function RiverStoneFace({
   touch = false,
   onNewFile,
   onNewFolder,
+  ask = null,
   onStoneContextMenu,
   onRowContextMenu,
   onVariants,
@@ -370,6 +379,7 @@ export function RiverStoneFace({
     <li
       className={cn("journey-stone journey-stone-expanded", hasChildren && "journey-stone-mixed")}
       data-stone={stone.node.id}
+      data-stone-title={stone.node.title}
       data-place="river"
       data-mode={filtering ? "filter" : "records"}
       data-view-sort={stone.view.sort}
@@ -400,6 +410,7 @@ export function RiverStoneFace({
         className="journey-expanded-hit"
         aria-label={stone.node.title}
         data-stone-button={stone.node.id}
+        data-stone-title={stone.node.title}
         aria-current="location"
         onClick={() => onInspectStone(stone)}
       />
@@ -437,6 +448,24 @@ export function RiverStoneFace({
                 </select>
               </label>
               {pin}
+              {ask !== null && (
+                <button
+                  type="button"
+                  className="journey-face-minor journey-ask-icon"
+                  data-testid="stone-ask-about"
+                  data-ask-node={stone.node.id}
+                  data-ask-title={stone.node.title}
+                  aria-label={ASK_ABOUT}
+                  title={ask.title}
+                  aria-keyshortcuts={ask.shortcut}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    ask.onAsk({ keyboard: event.detail === 0 });
+                  }}
+                >
+                  {ask.icon}
+                </button>
+              )}
               {onNewFile !== undefined && (
                 <button
                   type="button"
@@ -507,14 +536,29 @@ export function RiverStoneFace({
         {lead === false ? (
           lines > 0 &&
           stone.sentence != null && (
-            <div className="journey-overview">
+            <div
+              className="journey-overview"
+              data-ask-node={stone.node.id}
+              data-ask-title={stone.node.title}
+            >
               <Said said={stone.sentence} lines={Math.min(lines, 2)} hover />
             </div>
           )
         ) : Unfolding === null ? (
-          <div className="journey-overview">{lead}</div>
+          <div
+            className="journey-overview"
+            data-ask-node={stone.node.id}
+            data-ask-title={stone.node.title}
+          >
+            {lead}
+          </div>
         ) : (
-          <Unfolding overviews={overviews} shared={shared}>
+          <Unfolding
+            overviews={overviews}
+            shared={shared}
+            nodeId={stone.node.id}
+            title={stone.node.title}
+          >
             {lead}
           </Unfolding>
         )}

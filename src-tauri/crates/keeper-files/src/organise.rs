@@ -190,7 +190,7 @@ pub fn size_text(bytes: u64) -> String {
     format!("{value:.digits$} {}", UNITS[unit])
 }
 
-fn count_text(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn count_text(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
@@ -423,8 +423,9 @@ impl UploadPlan {
 }
 
 /// A picked or dropped path: a file system path, or the `file://` URI a
-/// phone's picker answers (Tauri's dialog on iOS).
-fn source_path(raw: &str) -> Option<PathBuf> {
+/// phone's picker answers (Tauri's dialog on iOS). `None` for anything else.
+#[must_use]
+pub fn source_path(raw: &str) -> Option<PathBuf> {
     let path = match raw.strip_prefix("file://") {
         Some(rest) => PathBuf::from(crate::readonly::percent_decode(rest)?),
         None => PathBuf::from(raw),

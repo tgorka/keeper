@@ -374,7 +374,7 @@ describe("pinning (E06-REQ-03, 04)", () => {
     await enter("Notes");
     fireEvent.click(within(river()).getByRole("button", { name: /^Pin Notes/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Give it a flag" }));
-    fireEvent.click(within(river()).getByRole("button", { name: /Settings/ }));
+    fireEvent.click(await within(river()).findByRole("button", { name: /Settings/ }));
     await waitFor(() =>
       expect(port.changes).toEqual([
         { kind: "pinMore", pin: expect.objectContaining({ kind: "node", title: "Notes" }) },

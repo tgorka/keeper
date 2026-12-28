@@ -30,6 +30,7 @@ import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import { isIpcError } from "@/lib/panel-kinds";
+import { pickedFiles } from "@/lib/picked-files";
 import { classifyAddress } from "@/lib/sources/classify-address";
 import { type GoogleAddress, googleAddressLabel } from "@/lib/sources/google-address";
 import {
@@ -715,10 +716,8 @@ export function useInboxIntake(
       const available = readyRef.current;
       if (available.length === 0) return "No drive's inbox is ready yet.";
       try {
-        const picked = await openDialog({ multiple: true, directory: folders });
-        if (picked === null) return null;
-        const sources = Array.isArray(picked) ? picked : [picked];
-        if (sources.length === 0) return null;
+        const sources = await pickedFiles(await openDialog({ multiple: true, directory: folders }));
+        if (sources === null) return null;
         if (available.length > 1) {
           put({ kind: "drive", sources, chosen: null });
           return null;
