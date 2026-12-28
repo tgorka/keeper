@@ -93,9 +93,9 @@ const edited = () =>
 const message = () => screen.getByRole("textbox", { name: "Message" });
 const list = () => screen.queryByRole("button", { name: /^Unsaved text/ });
 
-const signOut = async (deleteArchive: boolean) => {
+const signOut = async (deleteArchive: boolean, accountId = "a") => {
   const { result } = renderHook(useSignOut);
-  await act(async () => await result.current("a", { deleteArchive }));
+  await act(async () => await result.current(accountId, { deleteArchive }));
   await settled();
 };
 /** Another window's note that Ana's account signed out with its archive, as it stands on the device. */
@@ -263,7 +263,31 @@ it("does not stand in a program's draft for whoever signs in next", async () => 
   expect(kept()).toHaveLength(1);
 });
 
-it("goes with the archive also where it was kept beside another draft of its room", async () => {
+it.each([
+  ["a", 1],
+  ["b", 0],
+])("belongs to the account the person chose in the form last: account %s takes it along or not", async (gone, left) => {
+  act(() => accountsStore.getState().addAccount(account("b", "@bo:h")));
+  const group = (accountId: string) => (
+    <Page>
+      <NewGroup accountId={accountId} onNotInvited={vi.fn()} />
+    </Page>
+  );
+  const { rerender } = render(group("a"));
+  await settled();
+  type(screen.getByRole("textbox", { name: "People" }), WORDS);
+  await pauses();
+  rerender(group("b"));
+  await pauses();
+  expect([...keeper.disk.values()].map(({ text }) => text.nodeId)).toEqual(["matrix:@bo:h"]);
+  await signOut(true, gone);
+  expect(kept()).toHaveLength(left);
+});
+
+it.each([
+  ["goes with the archive", true],
+  ["stays after a plain sign-out, for that account alone,", false],
+])("%s also where it was kept beside another draft of its room", async (_, deleteArchive) => {
   const draft = {
     ...{ accountId: "a", accountUserId: "@ana:h", hueIndex: 0, roomId: "!r" },
     ...{ displayName: "Family", network: null, body: "As it was", updatedTs: 0 },
@@ -285,9 +309,12 @@ it("goes with the archive also where it was kept beside another draft of its roo
   expect(kept()).toEqual([["Message for Family", WORDS]]);
   expect([...keeper.disk.values()].map(({ text }) => text.nodeId)).toEqual(["matrix:@ana:h"]);
   expect(list()).toBeVisible();
-  await signOut(true);
-  expect(kept()).toEqual([]);
+  await signOut(deleteArchive);
+  expect(kept()).toHaveLength(deleteArchive ? 0 : 1);
   expect(list()).toBeNull();
+  act(() => accountsStore.getState().addAccount(account("a2", "@ana:h")));
+  if (deleteArchive) expect(list()).toBeNull();
+  else expect(list()).toBeVisible();
   vi.mocked(ipc.loadDraft).mockResolvedValue(null);
   vi.mocked(ipc.listPendingDrafts).mockResolvedValue([]);
 });

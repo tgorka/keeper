@@ -23,7 +23,7 @@ use keeper_matrix::auth::BeeperFlowRegistry;
 use keeper_notes::NotesError;
 use keeper_oidc::oauth::OAuthFlowRegistry;
 use keeper_recorder::durability::RecordingDurabilityReader;
-use keeper_recorder::PauseControl;
+use keeper_recorder::{PauseControl, QuietAlarm};
 
 use crate::recording_audio::SessionClock;
 
@@ -167,6 +167,8 @@ pub struct RecordingRun {
     pub(crate) durability: Option<Arc<RecordingDurabilityReader>>,
     /// How this session is paused, or `None` when its recorder cannot.
     pub(crate) pause: Option<PauseControl>,
+    /// How its recorder is told that the person knows of a silent microphone.
+    pub(crate) quiet: QuietAlarm,
     /// What of its recorder can still write its files, where that is a thread of this
     /// process; `None` for a sidecar.
     #[cfg_attr(mobile, allow(dead_code))]

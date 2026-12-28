@@ -37,6 +37,7 @@ import {
   SUMMARY_RETITLE_LABEL,
   SUMMARY_RETITLE_SAVE_TESTID,
   SUMMARY_RETITLE_UNTITLED_LABEL,
+  SUMMARY_SILENT_TESTID,
 } from "@/components/layout/recording-summary-card";
 import {
   META_CUSTOM_NAME_LABEL,
@@ -181,6 +182,28 @@ describe("RecordingSummaryCard", () => {
       />,
     );
     expect(screen.getByText(/Saved 1 segment · 1 MB/)).toBeInTheDocument();
+  });
+
+  it("says for how long nobody was heard, and nothing where somebody always was", () => {
+    const card = (seconds: number | null) => (
+      <RecordingSummaryCard
+        variant="completion"
+        sessionFolder={FOLDER}
+        screenSegmentCount={1}
+        totalBytes={1_000_000}
+        microphoneSilentSeconds={seconds}
+      />
+    );
+    const { rerender } = render(card(6_893));
+    expect(screen.getByTestId(SUMMARY_SILENT_TESTID)).toHaveTextContent(
+      "The microphone sent no sound for 115 minutes.",
+    );
+    rerender(card(33));
+    expect(screen.getByTestId(SUMMARY_SILENT_TESTID)).toHaveTextContent("for 33 seconds");
+    for (const heard of [null, 0]) {
+      rerender(card(heard));
+      expect(screen.queryByTestId(SUMMARY_SILENT_TESTID)).toBeNull();
+    }
   });
 
   it("renders the recovered variant: interruption copy, warning edge, and Dismiss", () => {

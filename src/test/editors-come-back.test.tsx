@@ -135,6 +135,67 @@ describe("over what somebody changed meanwhile", () => {
   });
 });
 
+describe("where somebody changes what stands under a field that is open", () => {
+  it("calls nothing unsaved of a room's topic nobody typed in, and saves no old one", async () => {
+    const save = vi.fn();
+    const topic = (value: string) => (
+      <Page>
+        <InlineEdit
+          room={{ accountId: "a", roomId: "!r" }}
+          label="Topic"
+          value={value}
+          empty="No topic"
+          save={save}
+        />
+      </Page>
+    );
+    const { rerender } = render(topic("Plans"));
+    await settled();
+    press("Change the topic");
+    rerender(topic("Plans for May"));
+    await pauses();
+    expect(screen.getByRole("textbox")).toHaveValue("Plans");
+    expect(kept()).toEqual([]);
+    press("Save");
+    expect(save).not.toHaveBeenCalled();
+    expect(screen.getByText("Plans for May")).toBeVisible();
+    // What is typed over the older one is kept still.
+    press("Change the topic");
+    type(screen.getByRole("textbox"), WORDS);
+    rerender(topic("Plans for June"));
+    await pauses();
+    expect(kept().map(([, text]) => text)).toEqual([WORDS]);
+  });
+
+  it("calls nothing unsaved of a sent message nobody typed in", async () => {
+    const editing = (editPrefill: string) => (
+      <Page>
+        <Composer
+          accountId="a"
+          roomId="!r"
+          draftLabel="Chat: Crew"
+          onSend={vi.fn()}
+          pending={{ mode: "edit", targetKey: "k" } as never}
+          editPrefill={editPrefill}
+        />
+      </Page>
+    );
+    const { rerender } = render(editing("As it was"));
+    await settled();
+    rerender(editing("As another device has it"));
+    await pauses();
+    expect(box("Message")).toHaveValue("As it was");
+    expect(kept()).toEqual([]);
+    type(box("Message"), WORDS);
+    await pauses();
+    expect(kept()).toEqual([["Edited message, Chat: Crew", WORDS]]);
+    // Taken back it reads as it did when the edit began, whatever the message says by now.
+    type(box("Message"), "As it was");
+    await pauses();
+    expect(kept()).toEqual([]);
+  });
+});
+
 describe("in the place it was typed for", () => {
   const [harbor, wharf] = ["harbor", "wharf"].map((domain) => ({ server: "s", domain }));
   const room = (initialTarget: { server: string; domain: string }) => (
@@ -200,6 +261,9 @@ describe("in the place it was typed for", () => {
     await pauses();
     expect(kept()).toEqual([["New room in harbor: opening message", WORDS]]);
     fireEvent.change(screen.getByRole("combobox", { name: "Domain" }), { target: { value: "1" } });
+    await pauses();
+    // Said of the drive it is for by now, though no word of it changed.
+    expect(kept()).toEqual([["New room in wharf: opening message", WORDS]]);
     type(box("Opening message"), `${WORDS}!`);
     await pauses();
     // It is the one text it was, and nothing of it waits anywhere else.

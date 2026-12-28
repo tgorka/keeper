@@ -296,6 +296,9 @@ export interface JourneyShell {
    * web, in a node's own window and on a phone and a tablet: no such button stands there, and Options lists the map's places.
    */
   placesList?(): Promise<ComponentType<PlacesListProps>>;
+  /** Puts what stands in the river out of reach, from the press that asks for that list until the answer is called. Given wherever the
+   * list is, and not imported: what the map loads first keeps its size. */
+  coverRiver?(view: Element | null): () => void;
   /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
   Line?: ComponentType;
   /**

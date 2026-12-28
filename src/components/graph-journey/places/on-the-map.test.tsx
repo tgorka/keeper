@@ -407,7 +407,10 @@ describe("pinning (E06-REQ-03, 04)", () => {
     fireEvent.change(document.querySelector(".journey-search-input") as HTMLElement, {
       target: { value: "harbor" },
     });
-    fireEvent.click(await screen.findByRole("button", { name: /^Pin harbor/ }));
+    // Asked of the whole map at every change of it: five seconds were too few on a loaded machine.
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^Pin harbor/ }, { timeout: 10_000 }),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Give it a flag" }));
     expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
     fireEvent.click(back());

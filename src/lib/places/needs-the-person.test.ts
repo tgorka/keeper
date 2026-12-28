@@ -4,7 +4,7 @@ import type { PlaceReading, PlaceVm } from "@/components/graph-journey/places/co
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { placesFixture } from "../../../dev/river-places-fixture";
 import { needOf } from "./needs-the-person";
-import { NOT_READ, type SyncRead } from "./sync-state";
+import { NOT_READ, type SyncRead, syncReading } from "./sync-state";
 
 const place = placesFixture(0)[0];
 const recordings = (reading: PlaceReading): PlaceVm => ({ ...place, reading });
@@ -59,6 +59,13 @@ describe("what needs the person", () => {
     ["begins", { tone: "live", text: "Starting" }, "recording", "Recording: starting", false],
     ["is being saved", { tone: "live", text: "Saving" }, "recording", "Recording: saving", false],
     [
+      "runs and hears nothing",
+      { tone: "warn", text: "Microphone silent", clock: { baseMs: 1, sinceMs: 1 } },
+      "silent",
+      "Microphone silent",
+      true,
+    ],
+    [
       "stands by itself",
       { tone: "warn", text: "Paused by itself", clock: { baseMs: 1, sinceMs: null } },
       "stands",
@@ -69,6 +76,8 @@ describe("what needs the person", () => {
     const need = needOf({ recordings: recordings(reading), sync: fine, incognito: false });
     expect(need).toMatchObject({ what, text });
     expect(need?.stop !== undefined).toBe(stops);
+    // Beside a loss there is no time either: the words are what counts.
+    if (what === "silent") expect(need?.clock).toBeUndefined();
     // Whoever hears it is not told the time.
     expect(need?.text).not.toMatch(/\d/);
   });
@@ -90,8 +99,30 @@ describe("what needs the person", () => {
         }),
       ),
     );
-    expect(needOf({ sync: conflicts, incognito: false })?.text).toMatch(/^Sync: 1 /);
+    expect(needOf({ sync: conflicts, incognito: false })).toBeNull();
     expect(needOf({ sync: read(null, { failed: "No answer." }), incognito: false })?.text).toBe(
+      "Sync: not checked",
+    );
+  });
+
+  it("says nothing of a file in two versions, which may lie there for weeks, and still what stands behind it", () => {
+    const copy = "notes/plan.sync-conflict-20261224-101112-ABCDEFG.md";
+    const drives = (more: Parameters<typeof driveFixture>[1], domain = {}) =>
+      read(
+        overviewFixture(
+          domainFixture("garden", { ...domain, drives: [driveFixture("main", more)] }),
+        ),
+      );
+    const need = (sync: SyncRead) => needOf({ sync, incognito: false })?.text ?? null;
+    const twice = drives({ conflicts: [copy] });
+    expect(syncReading(twice)).toMatchObject({ tone: "warn", text: "1 conflict" });
+    expect(need(twice)).toBeNull();
+    expect(needOf({ sync: twice, incognito: true })?.text).toBe("Incognito");
+    const problems = [
+      { path: "a.txt", escaped: null, problem: "failed" as const, sentence: "Not sent." },
+    ];
+    expect(need(drives({ conflicts: [copy], problems }))).toBe("Sync: 1 file not sent");
+    expect(need(drives({ conflicts: [copy] }, { error: "It could not be read." }))).toBe(
       "Sync: not checked",
     );
   });

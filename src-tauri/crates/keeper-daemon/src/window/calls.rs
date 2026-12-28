@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
@@ -56,6 +57,9 @@ use crate::ports;
 /// Where the window writes a pasted attachment for `attach_bytes_file`,
 /// under the data directory.
 pub const ATTACH_DIR: &str = "shell/attach";
+
+/// From here on a command is slow, and the log names it.
+const SLOW: Duration = Duration::from_millis(500);
 
 /// Every command `window.call` runs, by the window's command's name.
 pub const COMMANDS: &[&str] = &[
@@ -562,7 +566,19 @@ fn key(database: String, session_id: String) -> AgentSessionRef {
 /// are `INVALID_ARGUMENT`, and a command's own refusal is the answer's
 /// `error`.
 pub async fn call(host: &Arc<WindowHost>, input: WindowCall) -> Result<WindowCalled, OpError> {
+    let begun = Instant::now();
     let answer = run(host, &input.command, input.args).await?;
+    let took = begun.elapsed();
+    if took >= SLOW {
+        // The command's name is one of the table above. Its arguments are never written.
+        tracing::info!(
+            target: "keeper::daemon",
+            command = %input.command,
+            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            refused = answer.is_err(),
+            "a slow window command"
+        );
+    }
     Ok(match answer {
         Ok(output) => WindowCalled {
             output,

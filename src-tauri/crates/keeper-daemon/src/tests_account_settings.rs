@@ -54,7 +54,7 @@ use crate::daemon_hq::DaemonHq;
 use crate::headless::Headless;
 use crate::state::StateStore;
 use crate::test_support::{holding_opened, Discovers, TEST_SERVER};
-use crate::tests_replicas::private_dir;
+use crate::tests_replicas::{private_dir, Captured};
 use crate::tests_window::{attach, call, report};
 
 const DOMAIN: &str = "alpha";
@@ -2698,4 +2698,60 @@ async fn s2_round9_legacy_oidc_manual_binding_stale_preview_and_locked_attest_gu
     hq_m2.shutdown().await;
     hq_m1.shutdown().await;
     hq_legacy.shutdown().await;
+}
+
+/// A command of the window that took long is named in the log with its time, and with nothing of
+/// what it was given. A quick one is not.
+#[tokio::test]
+async fn a_slow_window_command_is_named_in_the_log() {
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let slow = || -> Vec<String> {
+        let text = captured.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = String::from_utf8_lossy(&text).into_owned();
+        let lines = text.lines().map(str::to_owned);
+        lines
+            .filter(|l| l.contains("slow window command"))
+            .collect()
+    };
+    let dir = private_dir();
+    let (headless, _hq, _opened) = start_keeperd_for_alpha(dir.path(), Hub::new(), &[]).await;
+    let channel = attach(&headless, report()).await;
+    let host = Arc::clone(headless.window_host());
+
+    let begun = std::time::Instant::now();
+    let quick = call(&channel, "agents_default_get", json!({})).await;
+    // On a machine too busy even for this one, the line is right.
+    if begun.elapsed() < Duration::from_millis(500) {
+        assert_eq!(slow(), [""; 0], "{quick:?}");
+    }
+    captured
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+
+    // It waits as long as somebody else holds what it needs.
+    let held = Arc::clone(&host.opt_in_gate).lock_owned().await;
+    let let_go = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+    });
+    let args = json!({"device": "sentinel", "drive": "sentinel", "transcribes": true});
+    let refused = call(&channel, "arrivals_say", args).await;
+    let_go.await.expect("let go");
+    let lines = slow();
+    let [line] = &lines[..] else {
+        panic!("one line: {lines:?}");
+    };
+    assert!(line.contains("command=arrivals_say"), "{line}");
+    let (_, took) = line.split_once("took_ms=").expect("a time");
+    let took: String = took.chars().take_while(char::is_ascii_digit).collect();
+    assert!(took.parse::<u64>().expect("a number") >= 500, "{line}");
+    let said = format!("refused={}", refused.is_err());
+    assert!(line.contains(&said) && !line.contains("sentinel"), "{line}");
 }

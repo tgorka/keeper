@@ -29,6 +29,8 @@ export function InlineEdit({
 }) {
   const id = useId();
   const [draft, setDraft] = useState<string | null>(null);
+  /** What stood there as the field was opened: somebody else may change it under it, and that is not typed. */
+  const [seed, setSeed] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const change = useRef<HTMLButtonElement>(null);
@@ -40,9 +42,12 @@ export function InlineEdit({
       account: room.accountId,
       name: value ? `${label} of a room, now “${value}”` : `${label} of a room`,
       text: editing ? draft : null,
-      base: value ?? "",
+      base: editing ? seed : (value ?? ""),
     },
-    setDraft,
+    (text) => {
+      setSeed(value ?? "");
+      setDraft(text);
+    },
   );
 
   // The focus goes back to the button the field came from.
@@ -76,7 +81,7 @@ export function InlineEdit({
   const acting = useRef(false);
   const submit = async () => {
     if (save === null || acting.current || (required && text === "")) return;
-    if (text === (value ?? "")) {
+    if (draft === seed || text === (value ?? "")) {
       close();
       return;
     }
@@ -118,7 +123,10 @@ export function InlineEdit({
               size="icon"
               className="shrink-0"
               aria-label={changeName}
-              onClick={() => setDraft(value ?? "")}
+              onClick={() => {
+                setSeed(value ?? "");
+                setDraft(value ?? "");
+              }}
             >
               <Pencil aria-hidden="true" />
             </Button>

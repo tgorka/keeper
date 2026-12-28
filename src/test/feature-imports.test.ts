@@ -69,6 +69,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the people of the open room (D-53): the slot in the details beside every window's conversation",
   "notes/note-editor":
     "the one editor: quick capture mounts it so there are not two (G2 §4.6); its title rule with it",
+  "recording/lid-question":
+    "what is asked before any start of a recording while a closed lid silences the microphone: every view with a Start asks the same",
   "graph/entry-node-button":
     "a drive entry's way into its graph node, mounted by every Files listing row",
   "graph-journey/places/contract":
@@ -284,7 +286,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(57);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(58);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

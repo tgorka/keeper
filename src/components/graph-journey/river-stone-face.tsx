@@ -46,7 +46,7 @@ import { cn } from "@/lib/utils";
 import { ASK_ABOUT } from "./ask-gate";
 import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
 import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";
-import { MAX_TEXT } from "./find-rules";
+import { MAX_TEXT } from "./find-words";
 import { Highlighted } from "./finder";
 import { overviewLines, type Rect, shortDate } from "./layout";
 import { type MaybeNotebook, notebookPart } from "./page-parts";

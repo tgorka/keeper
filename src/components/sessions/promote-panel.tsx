@@ -109,13 +109,14 @@ function VaultDestination({
   const folder = trail[trail.length - 1];
   const [listing, setListing] = useState<FilesListingVm | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [name, setName] = useState(destination.name);
+  const [offered] = useState(destination.name);
+  const [name, setName] = useState(offered);
   const kept = useKeptField(
     {
-      of: JSON.stringify(["promoted note", rootId, source, destination.folder, destination.name]),
-      name: `File name of a promoted note, instead of ${destination.name}`,
+      of: JSON.stringify(["promoted note", rootId, source, destination.folder, offered]),
+      name: `File name of a promoted note, instead of ${offered}`,
       text: name,
-      base: destination.name,
+      base: offered,
     },
     setName,
   );

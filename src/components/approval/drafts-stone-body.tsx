@@ -265,6 +265,15 @@ function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps)
     setField(null);
   };
 
+  // Typed back to what the draft says, or emptied: what was written of it meanwhile is over, for nobody would miss it.
+  const hadWords = useRef(false);
+  useLayoutEffect(() => {
+    if (hadWords.current && !hasWords && held.current !== null) {
+      settleDraft(held.current, version.current);
+    }
+    hadWords.current = hasWords;
+  }, [hasWords]);
+
   // Text that is not in the draft outlives a quit and a lock like any other.
   const words = wordsKey(draft);
   useUnkeptFile(hasWords, words, "message");

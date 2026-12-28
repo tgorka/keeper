@@ -34,7 +34,7 @@ import { CLAUSE, isCommandInput } from "./commands/detect";
 import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
-import { KINDS } from "./find-rules";
+import { KINDS } from "./find-words";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import { FACE_FILTER, SEARCH_ANSWER, usePressed } from "./pressed";
 import type { SearchQuestion } from "./search-question";
@@ -188,10 +188,11 @@ const CypherPanel = lazy(() =>
   }),
 );
 
-/** Tells once that what it stands beside is mounted, through a `Suspense`. */
-function Mounted({ then }: { then(): void }) {
+/** Tells once that what it stands beside is mounted, through a `Suspense`. Exported for its test. */
+export function Mounted({ then }: { then(): void }) {
   const told = useRef(then);
-  useEffect(() => told.current(), []);
+  // In the same drawing: a letter between that and the focus would be the map's.
+  useLayoutEffect(() => told.current(), []);
   return null;
 }
 

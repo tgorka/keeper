@@ -18,6 +18,7 @@
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
 import { logFailure } from "@/lib/failure";
+import { handsOver, typedOn } from "@/lib/hand-over";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import {
   type HqStatusVm,
@@ -108,7 +109,10 @@ function appTransport(): A2uiTransport {
 export function a2uiApp(): A2uiMirror {
   mirror ??= createA2uiMirror(appTransport(), {
     onPaint: boundedPaintLog(logA2uiPaint),
-    onTypedBegan: workBegan,
+    onTypedBegan: () => {
+      workBegan();
+      typedOn();
+    },
     onTypedLost: workLost,
   });
   return mirror;
@@ -129,11 +133,17 @@ export function startA2uiSurfaces(): void {
     (target) => panelsStore.getState().presentPanel(target),
     (target) => panelsStore.getState().closeTarget(target),
   );
-  // Flush pending debounced A2UI typing as keeper quits or locks (`close-report.ts`).
-  unregisterFlush = writesWhenAsked(
+  // Flush pending debounced A2UI typing as keeper quits or locks (`close-report.ts`), and after a pause as every other
+  // text: the mirror's own wait begins anew with each key, and there are ends that ask nobody (`hand-over.ts`).
+  const stopAsking = writesWhenAsked(
     () => app.flushTyped(),
     () => app.typedNotKept().map((surfaceId) => ({ key: `panel ${surfaceId}` })),
   );
+  const stopGiving = handsOver(() => void app.flushTyped().catch(logFailure("a2ui.handOver")));
+  unregisterFlush = () => {
+    stopAsking();
+    stopGiving();
+  };
   let lastAccountKey = accountOwnerKey(accountStore.getState().vm);
   unsubscribeAccount = accountStore.subscribe(({ vm }) => {
     const nextKey = accountOwnerKey(vm);

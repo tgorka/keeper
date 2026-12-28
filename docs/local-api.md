@@ -587,6 +587,8 @@ of the others is unknown, the answer is `3`.
   by an installation gives up nothing. Nor is counted what no window has any more: the words in a field that keeps
   nothing, once its form was closed, and a setting that is saved as the person leaves its field and whose saving then
   failed.
+- The answer is about closing keeper, and about nothing else. Signing out of a messenger account deletes the drafts in
+  its chats and the messages that have not gone out, and says so: `0` does not call them safe over that.
 - A transcription that begins by itself after a recording, on a Mac, is not in `transcription`: it is made again from
   the recording. Chat messages waiting to be sent are on the disk, and in none of these counts.
 - `waits` has one entry for each domain this device works in, without its name: file changes, changes in the drives'

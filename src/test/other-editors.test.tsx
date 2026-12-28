@@ -3,7 +3,7 @@
  * recording. They hand them over after a pause as the forms do, and what was sent, saved or given up is offered to nobody.
  */
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { type ReactNode, StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionView } from "@/components/agents/session-view";
 import { DraftsStoneBody } from "@/components/approval/drafts-stone-body";
@@ -93,13 +93,16 @@ const NODE = {
   ...{ sentence: null, createForEntry: null, createTitle: null, archivedNode: null },
   queueSentence: null,
 } as unknown as GraphNodeAnswerVm;
+/** The person leaves the map, and the stone on it. */
+const goes = () => act(() => primaryViewStore.setState({ view: "inbox" }));
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 
 interface Editor {
   place: string;
   draw(): ReactNode;
   field(): Promise<HTMLElement>;
-  out: Record<string, (field: HTMLElement) => unknown>;
+  /** Each way out, by what the person does, one thing after another. */
+  out: Record<string, ((field: HTMLElement) => unknown)[] | ((field: HTMLElement) => unknown)>;
   /** When keeper asks, the words go where they belong: there is nothing to keep beside it. */
   isSavedWhenAsked?: boolean;
 }
@@ -125,6 +128,7 @@ const EDITORS: Editor[] = [
     out: {
       "sending it": (field) => fireEvent.keyDown(field, { key: "Enter" }),
       "emptying it": (field) => type(field, ""),
+      "leaving blanks there": (field) => type(field, "  "),
     },
   },
   {
@@ -177,7 +181,10 @@ const EDITORS: Editor[] = [
       "Undo my changes": () => press("Undo my changes"),
       Discard: () => press("Discard"),
       Send: () => press("Send"),
-      "going from the stone": () => act(() => primaryViewStore.setState({ view: "inbox" })),
+      "going from the stone": goes,
+      "typing it back and Done": [(it) => type(it, "As it was"), () => press("Done")],
+      "typing it back and going": [(it) => type(it, "As it was"), goes],
+      "emptying it and going": [(it) => type(it, ""), goes],
     },
   },
 ];
@@ -237,7 +244,9 @@ describe.each(EXITS)("$place, after $exit", ({ draw, field, leave, isSavedWhenAs
     const offered = await at(
       moment,
       () => type(it, WORDS),
-      () => act(async () => void (await leave(it))),
+      async () => {
+        for (const step of [leave].flat()) await act(async () => void (await step(it)));
+      },
     );
     expect(kept()).toEqual([]);
     expect(offered).toEqual([]);
@@ -259,6 +268,26 @@ it("writes the person's own draft into the room's as keeper asks, and beside it 
   expect(await asked("quitting")).toBe(true);
   expect(ipc.saveDraft).toHaveBeenCalledTimes(1);
   expect(kept().map(([, text]) => text)).toEqual([`${WORDS}!`]);
+});
+
+it("has the words again that were kept beside the draft, also where React draws the card twice", async () => {
+  const { draw, field } = EDITORS.find(({ isSavedWhenAsked }) => isSavedWhenAsked) ?? EDITORS[0];
+  const first = render(<Page>{draw()}</Page>);
+  await settled();
+  vi.mocked(ipc.loadDraft).mockResolvedValue("Of another window");
+  type(await field(), WORDS);
+  await act(async () => void goes());
+  await pauses();
+  expect(kept().map(([, text]) => text)).toEqual([WORDS]);
+  first.unmount();
+  render(
+    <StrictMode>
+      <Page>{draw()}</Page>
+    </StrictMode>,
+  );
+  expect(await screen.findByRole("textbox", { name: "Edit draft for Crew" })).toHaveValue(WORDS);
+  await pauses(2_000);
+  expect(kept().map(([, text]) => text)).toEqual([WORDS]);
 });
 
 it("keeps an answer to an agent that was refused, also where it was just being written", async () => {
