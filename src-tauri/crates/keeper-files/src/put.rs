@@ -2666,7 +2666,7 @@ impl Files {
     pub(crate) fn told_places(&self) -> Result<Vec<Told>, FilesError> {
         let mut places = Vec::new();
         let now = self.now();
-        let is_linked = self.source.replica.state().link == LinkState::Connected;
+        let is_linked = || self.source.replica.state().link == LinkState::Connected;
         for pending in self.queue.load()? {
             let refused = pending.refused.is_some()
                 || pending.again.as_ref().is_some_and(|again| again.lasts(now));
@@ -2678,7 +2678,9 @@ impl Files {
                 None => (None, false),
             };
             let awaits_the_mark = noted.as_deref() == Some(MARK_UNSEEN);
-            let noted = noted.filter(|word| lasts && word.as_str() != MARK_UNSEEN);
+            // It failed, and may get through at the next asking: not the network, and no news yet.
+            let is_passing = noted.is_some() && !awaits_the_mark && !lasts;
+            let noted = noted.filter(|_| lasts && !awaits_the_mark);
             let is_kept_beside = pending.conflict_of.is_some() && pending.is_typed();
             let (problem, sentence) = match noted {
                 Some(word) if !refused && word == UNANSWERED => {
@@ -2688,8 +2690,10 @@ impl Files {
                     (WriteBackProblem::WaitingForNetwork, KEPT_BESIDE_SENTENCE)
                 }
                 // Its bytes are with the server, or it is asked again before anybody need know.
-                None if !refused && (pending.landed || pending.again.is_some()) => continue,
-                None if !refused && awaits_the_mark && is_linked => (
+                None if !refused && (pending.landed || pending.again.is_some() || is_passing) => {
+                    continue
+                }
+                None if !refused && awaits_the_mark && is_linked() => (
                     WriteBackProblem::WaitingForNetwork,
                     AWAITS_THE_MARK_SENTENCE,
                 ),

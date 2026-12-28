@@ -241,7 +241,7 @@ impl Device<'_> {
 
     fn reopen(&mut self) {
         let both = (&self.replica, &self.marks);
-        let store = Some(&self.store).filter(|_| self.has_store);
+        let store = self.has_store.then_some(&self.store);
         self.files = files((store, self.who), both, self.state.path(), &self.now);
     }
 

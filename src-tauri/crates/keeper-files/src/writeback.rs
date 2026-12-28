@@ -2011,7 +2011,12 @@ impl Files {
                     }
                     // Of two versions one waits because the other fails: that it waits is
                     // no news of how long, nor of what the person can do.
-                    Some(line) if line.problem == WriteBackProblem::AfterASave && !is_told => {
+                    // Nor is what the first of them waits for.
+                    Some(line)
+                        if line.problem == WriteBackProblem::AfterASave
+                            && problem != WriteBackProblem::WaitingForNetwork
+                            && !is_told =>
+                    {
                         told.sentence = format!("{sentence} {UNDER_ANOTHER_NAME_SENTENCE}");
                         lines.push(told);
                     }
