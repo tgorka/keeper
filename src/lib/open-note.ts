@@ -14,7 +14,7 @@ import { createNote, journalToday, makeNote, openJournalToday } from "@/hooks/us
 import { logFailure, sayFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
-import { filesDriveOf } from "@/lib/ipc/client";
+import { filesDriveOf, notesDeletePlan } from "@/lib/ipc/client";
 import type { DriveOfVm } from "@/lib/ipc/gen/DriveOfVm";
 import type { NoteRefVm } from "@/lib/ipc/gen/NoteRefVm";
 import { type BareNote, bareLeaf, isSameLeaf, type NamedFile } from "@/lib/leaf-key";
@@ -78,14 +78,34 @@ async function listed(note: NoteAt, drive: DriveOfVm | null) {
   }
 }
 
-/** The id of a note's entry, once its drive has it. */
-export async function entryOfNote(note: NoteAt): Promise<string | null> {
-  return (await listed(note, await driveOfVault(note.vaultId)))?.entryId ?? null;
+/**
+ * The id of the entry of a note in an editor, once its drive has it. The editor knows where the file lies by now: a
+ * title that is written renames it.
+ */
+export async function entryOfOpenNote({ vaultId, noteId }: NoteId): Promise<string | null> {
+  const path = readNoteDocument(vaultId, noteId).path ?? undefined;
+  return (await listed({ vaultId, noteId, path }, await driveOfVault(vaultId)))?.entryId ?? null;
 }
 
-/** The same of one in an editor, which knows where the file lies by now: a title that is written renames it. */
-export const entryOfOpenNote = ({ vaultId, noteId }: NoteId): Promise<string | null> =>
-  entryOfNote({ vaultId, noteId, path: readNoteDocument(vaultId, noteId).path ?? undefined });
+/**
+ * Whether `entryId` of `domain` is the file of this note. Where the note lies is asked by its id alone, of the plan of
+ * a deletion, which reads and nothing more: the list of Notes has only what its search lets through.
+ */
+export async function isFileOfNote(
+  { vaultId, noteId }: NoteId,
+  domain: string,
+  entryId: string,
+): Promise<boolean> {
+  const drive = await driveOfVault(vaultId);
+  if (drive?.domain !== domain) return false;
+  try {
+    const { path } = await notesDeletePlan(vaultId, noteId);
+    return (await listed({ vaultId, noteId, path }, drive))?.entryId === entryId;
+  } catch (raw: unknown) {
+    logFailure("notes.whereItLies")(raw);
+    return false;
+  }
+}
 
 /** Where the note is on the map: by its node, else as itself. */
 async function named(note: NoteAt): Promise<NamedFile> {

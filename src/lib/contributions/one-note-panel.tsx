@@ -10,12 +10,11 @@ import type { NoteResolution } from "@/components/notes/note-panel";
 import { Button } from "@/components/ui/button";
 import type { PanelTargetVm } from "@/lib/ipc/client";
 import { isNote } from "@/lib/notes/gone";
-import { entryOfNote } from "@/lib/open-note";
+import { isFileOfNote } from "@/lib/open-note";
 import { PANEL_RESOLVING_SENTENCE, type PanelKindBinding, PanelReason } from "@/lib/panel-kinds";
 import { riverGroundStore } from "@/lib/room/river-state";
 import { type EntryRef, type NoteRef, useRoom } from "@/lib/room/room";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
-import { useNotesListStore } from "@/lib/stores/notes-list";
 
 /** What a panel says of a note that is open over the map. */
 export const NOTE_ON_THE_MAP_SENTENCE = "This note is open on the River.";
@@ -29,32 +28,28 @@ function useOnTheMap(target: PanelTargetVm | null): EntryRef | NoteRef | null | 
   const [vaultId, noteId] = target?.kind === "note" ? [target.vaultId, target.noteId] : ["", ""];
   const stands = useStore(riverGroundStore, ({ mounted }) => mounted);
   const open = useStore(leafDraftsStore, ({ openLeaf }) => openLeaf);
+  const looks = stands && open !== null && vaultId !== "";
   // A file of a drive, opened as such: only its entry tells whether it is this note.
-  const file = stands && vaultId !== "" && open?.note === undefined ? open?.entryId : undefined;
-  const path = useNotesListStore(({ rows }) =>
-    file === undefined
-      ? undefined
-      : rows.find((row) => row.id === noteId && row.vaultId === vaultId)?.path,
-  );
-  const [entry, setEntry] = useState<{ of: string; id: string | null } | null>(null);
-  const asked = `${vaultId} ${noteId} ${path}`;
-  const looks = file !== undefined && path !== undefined;
+  const entryId = looks && open.note === undefined ? open.entryId : undefined;
+  const domain = open?.place.drive.domain ?? "";
+  const asked = `${vaultId} ${noteId} ${domain} ${entryId}`;
+  const [answer, setAnswer] = useState<{ of: string; isIt: boolean } | null>(null);
   useEffect(() => {
-    if (!looks) return;
+    if (entryId === undefined) return;
     let live = true;
-    void entryOfNote({ vaultId, noteId, path }).then((id) => {
-      if (live) setEntry({ of: asked, id });
+    void isFileOfNote({ vaultId, noteId }, domain, entryId).then((isIt) => {
+      if (live) setAnswer({ of: asked, isIt });
     });
     return () => {
       live = false;
     };
-  }, [looks, vaultId, noteId, path, asked]);
-  if (!stands || open === null || vaultId === "") return null;
+  }, [vaultId, noteId, domain, entryId, asked]);
+  if (!looks) return null;
   const note = { vaultId, noteId };
   if (isNote(open.note, note)) return note;
-  if (!looks) return null;
-  if (entry?.of !== asked) return undefined;
-  return entry.id === file ? { domain: open.place.drive.domain, entryId: file } : null;
+  if (entryId === undefined) return null;
+  if (answer?.of !== asked) return undefined;
+  return answer.isIt ? { domain, entryId } : null;
 }
 
 export const oneNote = (kind: PanelKindBinding<NoteResolution>): PanelKindBinding<OneNote> => ({

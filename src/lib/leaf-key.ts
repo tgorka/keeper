@@ -1,8 +1,9 @@
 /**
  * What is open in the map's file frame has one name (D-115, D-123): the node it is on the map, or where the map
  * has no node for it its entry in a drive, or the note it is in a vault, which no drive has yet when it was made
- * this moment. It keeps that name for as long as it is open. What becomes known of it later is written beside it ({@link KeptOpenLeaf.found}), for to the frame another name is another file: it
- * would be mounted anew, and the cursor, the undo and a stroke under the pen would be gone.
+ * this moment. It keeps that name for as long as it is open. What becomes known of it later is written beside it
+ * ({@link KeptOpenLeaf.found}), for to the frame another name is another file: it would be mounted anew, and the
+ * cursor, the undo and a stroke under the pen would be gone.
  *
  * Whoever compares two open files does it here ({@link isSameLeaf}): one may be known by its entry, and the
  * other by the node that came for it since.

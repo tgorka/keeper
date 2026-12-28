@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const ipc = vi.hoisted(() => ({ open: vi.fn(), list: vi.fn() }));
+const ipc = vi.hoisted(() => ({ open: vi.fn(), list: vi.fn(), plan: vi.fn() }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   filesDriveOf: vi.fn(async () => ({ domain: "harbor", drive: "main" })),
@@ -10,6 +10,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   graphNodeOfNote: vi.fn(async () => null),
   notesBufferReport: vi.fn(async () => {}),
   notesClose: vi.fn(async () => false),
+  notesDeletePlan: ipc.plan,
   notesDiff: vi.fn(async () => null),
   notesOpen: ipc.open,
   notesTagTree: vi.fn(async () => ({ nodes: [] })),
@@ -26,7 +27,7 @@ import {
   resetLeafDraftsForTest,
 } from "@/lib/stores/leaf-drafts";
 import { resetNotesEditorStoreForTest } from "@/lib/stores/notes-editor";
-import { notesListStore, resetNotesListStoreForTest } from "@/lib/stores/notes-list";
+import { resetNotesListStoreForTest } from "@/lib/stores/notes-list";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { withRangeRects } from "@/test/layout";
@@ -49,6 +50,10 @@ const BY_NODE: KeptOpenLeaf = {
   path: [],
   entryId: "e-1",
 };
+const ELSEWHERE: KeptOpenLeaf = {
+  ...BY_NODE,
+  place: { ...BY_NODE.place, drive: { ...DRIVE, domain: "depot" } },
+};
 const target = (noteId: string) => ({ kind: "note", vaultId: "v1", noteId }) as const;
 const inFrame = (leaf: KeptOpenLeaf | null) => leafDraftsStore.setState({ openLeaf: leaf });
 const editor = () => document.querySelector('[data-slot="note-editor-host"]');
@@ -59,16 +64,11 @@ beforeEach(() => {
   restoreRects = withRangeRects();
   onLeave.mockReset();
   resetPanelsStoreForTest();
+  // The list of Notes shows neither of the two: a search lets none through, or it is not read yet.
   resetNotesListStoreForTest();
   resetNotesVaultsStoreForTest();
   notesVaultsStore.getState().setVaults([VAULT as never]);
   notesVaultsStore.getState().setActiveVaultId("v1");
-  notesListStore.setState({
-    rows: [
-      { id: "n1", vaultId: "v1", path: "Plan.md" },
-      { id: "n2", vaultId: "v1", path: "Other.md" },
-    ] as never,
-  });
   riverGroundStore.getState().setMounted(true);
   ipc.open.mockReset().mockImplementation(async (_vault, id: string, tell) => {
     tell({
@@ -81,6 +81,9 @@ beforeEach(() => {
     });
     return `sub-${id}`;
   });
+  ipc.plan.mockReset().mockImplementation(async (_vault, id: string) => ({
+    path: id === "n1" ? "Plan.md" : "Other.md",
+  }));
   ipc.list.mockReset().mockResolvedValue({
     path: "notes",
     collection: null,
@@ -151,11 +154,28 @@ it.each<[string, KeptOpenLeaf]>([
   expect(ipc.open.mock.calls.map(([, id]) => id)).toEqual(["n2"]);
 });
 
+it.each<[string, KeptOpenLeaf, boolean, boolean]>([
+  ["has its file open by the node", BY_NODE, true, false],
+  ["has a file of another drive open", ELSEWHERE, true, true],
+  ["has a file open and nobody can say where the note lies", BY_NODE, false, true],
+])("of a panel that Notes comes back with, while the frame %s", async (_, leaf, isKnown, opens) => {
+  if (!isKnown) ipc.plan.mockRejectedValue(new Error("no such note"));
+  panelsStore.getState().setActiveTarget(target("n1"));
+  inFrame(leaf);
+  notesRoom();
+  if (opens) await waitFor(() => expect(editor()).not.toBeNull());
+  else {
+    expect(await screen.findByText(NOTE_ON_THE_MAP_SENTENCE)).toBeInTheDocument();
+    expect(ipc.open).not.toHaveBeenCalled();
+  }
+  expect(onLeave).not.toHaveBeenCalled();
+});
+
 it("changes nothing where no map stands under Notes", async () => {
   riverGroundStore.getState().setMounted(false);
   panelsStore.getState().setActiveTarget(target("n1"));
   inFrame(bareLeaf(NOTE, DRIVE));
   notesRoom();
   await waitFor(() => expect(editor()).not.toBeNull());
-  expect(ipc.list).not.toHaveBeenCalled();
+  expect(ipc.plan).not.toHaveBeenCalled();
 });
