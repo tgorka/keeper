@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { createPortal } from "react-dom";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { RIVER_DRIVES } from "../../../../dev/river-fixture";
@@ -497,6 +498,20 @@ describe("an act", () => {
     fireEvent.click(button);
     await waitFor(() => expect(screen.getByRole("alert")).not.toBe(said));
     expect(start).toHaveBeenCalledTimes(2);
+  });
+
+  it("that answers once the stone was left is heard all the same", async () => {
+    let come: (said: string) => void = () => {};
+    const slow = new Promise<string>((done) => {
+      come = done;
+    });
+    const told = vi.spyOn(toast, "message").mockReturnValue(1);
+    const { unmount } = stone(withActs({ id: "file", label: "File", run: () => slow }));
+    fireEvent.click(screen.getByRole("button", { name: "File" }));
+    unmount();
+    await act(async () => come("It had already gone when you cancelled."));
+    expect(told).toHaveBeenCalledWith("It had already gone when you cancelled.");
+    told.mockRestore();
   });
 
   it("that succeeds takes the last refusal away", async () => {

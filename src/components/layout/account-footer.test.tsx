@@ -465,6 +465,25 @@ describe("AccountFooter", () => {
     });
   });
 
+  it("offers no Cancel while it signs out, and closes when that failed", async () => {
+    accountsStore.getState().hydrateAll([alice]);
+    let fail: () => void = () => {};
+    signOutHandler.mockImplementation(
+      () =>
+        new Promise((_, no) => {
+          fail = () => no(new Error("no"));
+        }),
+    );
+    renderFooter();
+    const dialog = await openSignOutDialog(alice.userId);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Sign out, keep local archive" }));
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    fail();
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  });
+
   it("renders avatar-only rows, and the avatar is the menu", () => {
     accountsStore.getState().hydrateAll([alice]);
     renderFooter(true);

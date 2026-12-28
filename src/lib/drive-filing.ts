@@ -64,7 +64,9 @@ export type Filing =
   /** The folder holds `name` already: nothing moved. */
   | { kind: "taken"; name: string }
   /** Nothing moved, for the reason said. */
-  | { kind: "waits"; said: string };
+  | { kind: "waits"; said: string }
+  /** The person took it back in time: nothing moved. */
+  | { kind: "left" };
 
 /** The largest document read for what it says of itself. */
 const MOST_TEXT = 2 * 1024 * 1024;
@@ -146,7 +148,7 @@ export function nameRefusal(name: string): string | null {
 
 /**
  * File `item` in `place`, as `name` where another was given. The folder is asked first: where it holds
- * that name, nothing moves.
+ * that name, nothing moves. Nor does anything once `takenBack` says so, up to the move itself.
  */
 export async function fileItem(
   client: CoreClient,
@@ -154,6 +156,7 @@ export async function fileItem(
   item: InboxItem,
   place: Place,
   name: string = item.name,
+  takenBack: () => boolean = () => false,
 ): Promise<Filing> {
   const refusal = nameRefusal(name);
   if (refusal !== null) throw new Error(refusal);
@@ -171,6 +174,7 @@ export async function fileItem(
   );
   if (taken !== undefined) return { kind: "taken", name: taken.name };
   await bringText(client, item, item);
+  if (takenBack()) return { kind: "left" };
   const { proposed } = await moveEntry(client, item, item.entryId, own, called);
   if (proposed) {
     return { kind: "waits", said: "Sent for review: it is filed once that is approved." };
