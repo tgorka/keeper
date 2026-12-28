@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,9 +12,9 @@ use base64::Engine as _;
 use keeper_accounts_api::Role;
 use keeper_files::module::{answer, put};
 use keeper_files::readonly::Writes;
-use keeper_files::writeback::WriteBack;
+use keeper_files::writeback::{WriteBack, WriteBackProblem};
 use keeper_files::{Files, Layout, Relies, Target, PHONE_FETCH_BUDGET_BYTES};
-use keeper_files_api::rows::Lifecycle;
+use keeper_files_api::rows::{Lifecycle, Operation};
 use keeper_ports::{Replica, ReplicaError};
 use keeper_testkit::files::FilesReplica;
 use serde_json::{json, Value};
@@ -58,7 +58,6 @@ however_it_waits!(
     a_new_file_saved_twice_in_the_folder_arrives_whole,
     a_new_file_opens_once_it_is_sent,
     words_typed_over_a_waiting_text_of_the_folder_are_not_passed,
-    a_folder_written_again_and_again_makes_one_copy,
 );
 
 struct Device {
@@ -381,13 +380,9 @@ fn a_save_from_the_map_is_not_dropped_for_one_in_the_folder(how: Stands) {
         is_kept(&world, &folder),
         "{how:?}: the one in the folder is gone"
     );
-    // Neither stands over the other in silence: the file is what its folder has, and a copy beside
-    // it what was saved from the map.
-    assert_eq!(
-        on_the_server(&world, &[&map, &folder], &id),
-        folder,
-        "{how:?}"
-    );
+    // Neither stands over the other in silence: one of them is the file, and the other a copy beside it.
+    assert_eq!(live_with(&world, &map), 1, "{how:?}");
+    assert_eq!(live_with(&world, &folder), 1, "{how:?}");
     assert_eq!(live_files(&world), 2, "{how:?}: {:?}", world.live_copies());
 }
 
@@ -560,88 +555,278 @@ fn live_with(world: &World, text: &str) -> usize {
     entries.iter().filter(has).count()
 }
 
-/// A save from the map waits, and a program goes on writing the whole file in the drive's folder.
-fn written_again_and_again(how: &str, only_the_maps: impl Fn(&World, &Device, &str)) {
+/// What becomes of the map's save while the folder's file is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    EverythingAway,
+    ChangeStanding,
+    RefusedForGood,
+    PutOff,
+    /// The server took it, and nobody here heard.
+    UnknownAccepted,
+    /// It never got there, and nobody here can tell.
+    UnknownNotAccepted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Folder {
+    HeldTheFile,
+    NeverHeldIt,
+}
+
+/// A program writes the whole file in the drive's folder while a save of it from the map waits: every
+/// way that save can wait, over a folder that has the file and one that never had it. Each cell of the
+/// table is a test of its own.
+macro_rules! the_folder_over_a_waiting_save {
+    ($($cell:ident: $fate:ident, $folder:ident;)*) => {
+        mod the_folder_over_a_waiting_save {
+            use super::{written_in_the_folder, Fate, Folder};
+            $(#[test] fn $cell() { written_in_the_folder(Fate::$fate, Folder::$folder); })*
+        }
+    };
+}
+
+the_folder_over_a_waiting_save! {
+    held_everything_away: EverythingAway, HeldTheFile;
+    held_change_standing: ChangeStanding, HeldTheFile;
+    held_refused_for_good: RefusedForGood, HeldTheFile;
+    held_put_off: PutOff, HeldTheFile;
+    held_unknown_accepted: UnknownAccepted, HeldTheFile;
+    held_unknown_not_accepted: UnknownNotAccepted, HeldTheFile;
+    never_held_everything_away: EverythingAway, NeverHeldIt;
+    never_held_change_standing: ChangeStanding, NeverHeldIt;
+    never_held_refused_for_good: RefusedForGood, NeverHeldIt;
+    never_held_put_off: PutOff, NeverHeldIt;
+    never_held_unknown_accepted: UnknownAccepted, NeverHeldIt;
+    never_held_unknown_not_accepted: UnknownNotAccepted, NeverHeldIt;
+}
+
+impl Fate {
+    /// From now on this is what the save with the content `map` meets, until it is `over`.
+    fn befalls(self, world: &World, dev: &Device, map: String, over: Arc<AtomicBool>) {
+        match self {
+            Self::EverythingAway => return dev.stands(world, Stands::Away),
+            Self::ChangeStanding => return dev.stands(world, Stands::Unsent),
+            Self::RefusedForGood => {
+                let breaks = move |params: &Value| params.to_string().contains(&map);
+                return world.server.break_validator(breaks);
+            }
+            // The next command is done, and its answer lost.
+            Self::UnknownAccepted => dev.replica.slow_next(Duration::ZERO),
+            Self::PutOff | Self::UnknownNotAccepted => {}
+        }
+        let asked = AtomicUsize::new(0);
+        dev.replica.at_the_door(move |_, params| {
+            if over.load(Ordering::SeqCst) || !params.to_string().contains(&map) {
+                return None;
+            }
+            let is_first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+            let answers = |code: &str, message: &str, retryable| {
+                Some(ReplicaError::Remote {
+                    code: code.to_owned(),
+                    message: message.to_owned(),
+                    retryable,
+                })
+            };
+            match self {
+                Self::PutOff => answers("server.busy", "later", true),
+                Self::UnknownAccepted if is_first => None,
+                Self::UnknownNotAccepted if is_first => Some(ReplicaError::Unheard {
+                    code: "transport.timeout".to_owned(),
+                    message: "timed out".to_owned(),
+                    retryable: true,
+                }),
+                _ => answers("operation.forbidden", "outcome_unresolved", false),
+            }
+        });
+    }
+}
+
+/// How often `text` was put into a file of the drive.
+fn times_sent(world: &World, text: &str) -> usize {
+    let content = sha(text.as_bytes());
+    let events = world.server.events();
+    let ops = events.iter().flat_map(|(_, ops)| ops);
+    ops.filter(|op| {
+        matches!(op.operation, Operation::Create | Operation::Replace)
+            && op.after_content_id.as_deref() == Some(content.as_str())
+    })
+    .count()
+}
+
+fn written_in_the_folder(fate: Fate, folder: Folder) {
+    let cell = format!("{fate:?}, {folder:?}");
+    let world = World::new();
+    let id = world.file(&world.root, "a.md", OLD.as_bytes());
+    let dev = device(&world, true);
+    if folder == Folder::HeldTheFile {
+        dev.files
+            .materialize(&entry(&id), &mut |_| {})
+            .expect("here");
+        dev.files.pin(&entry(&id), &mut |_| {}).expect("pinned");
+    }
+    dev.pass();
+    assert_eq!(dev.opened(&id), OLD, "{cell}");
+    let had = world.store.store_bytes_received();
+
+    let map = format!("{OLD}from the map\n");
+    let over = Arc::new(AtomicBool::new(false));
+    fate.befalls(&world, &dev, sha(map.as_bytes()), Arc::clone(&over));
+    dev.saves(&id, &map, &dev.got(&id)).expect("kept");
+    let mut texts = vec![map.clone()];
+    let look = |when: &str| {
+        dev.pass();
+        let _ = dev.files.on_round();
+        let queue = dev.files.pending().expect("queue");
+        let copies = queue.iter().filter(|put| put.conflict_of.is_some());
+        assert!(
+            copies.count() <= 1,
+            "{cell}: more than one copy waits {when}"
+        );
+        let names = world.live_copies();
+        assert!(live_files(&world) <= 2, "{cell}: {names:?} {when}");
+    };
+    for n in 1..=5 {
+        let text = format!("the program's {n}\n");
+        fs::write(dev.path("a.md"), &text).expect("written");
+        look(&format!("after write {n}"));
+        texts.push(text);
+    }
+    for n in 1..=3 {
+        look(&format!("in pass {n} without a write"));
+    }
+
+    over.store(true, Ordering::SeqCst);
+    dev.back(&world);
+    for _ in 0..3 {
+        dev.pass();
+        dev.back(&world);
+    }
+    let last = texts.last().expect("a text").clone();
+    let names = world.live_copies();
+    assert_eq!(live_files(&world), 2, "{cell}: {names:?}");
+    assert_eq!(live_with(&world, &map), 1, "{cell}: the map's words");
+    assert_eq!(live_with(&world, &last), 1, "{cell}: the program's last");
+    let on_disk = fs::read_dir(dev.folder.path()).expect("the folder");
+    let mut on_disk = on_disk.filter_map(|item| fs::read_to_string(item.ok()?.path()).ok());
+    assert!(on_disk.any(|text| text == last), "{cell}: on the disk too");
+    for text in &texts {
+        assert!(times_sent(&world, text) <= 1, "{cell}: twice: {text}");
+    }
+    let sent = world.store.store_bytes_received() - had;
+    let whole: usize = texts.iter().map(String::len).sum();
+    assert!(sent <= whole as u64, "{cell}: {sent} bytes of {whole}");
+
+    // At rest: nothing more is asked or sent, however often it looks.
+    let (commands, received) = (world.server.commands(), world.store.store_bytes_received());
+    for _ in 0..3 {
+        look("at rest");
+        dev.replica.pull();
+        dev.knobs.advance(2 * 60 * 60 * 1_000);
+    }
+    assert_eq!(world.server.commands(), commands, "{cell}: at rest");
+    assert_eq!(world.store.store_bytes_received(), received, "{cell}");
+    assert!(dev.files.pending().expect("queue").is_empty(), "{cell}");
+
+    // The program goes on in a file its folder has: that is one more version, and no copy.
+    if folder == Folder::HeldTheFile {
+        fs::write(dev.path("a.md"), "the program's 6\n").expect("written");
+        dev.pass();
+        dev.back(&world);
+        look("after the sixth write");
+        assert_eq!(live_files(&world), 2, "{cell}: {:?}", world.live_copies());
+        assert_eq!(live_with(&world, "the program's 6\n"), 1, "{cell}");
+        assert!(
+            is_kept(&world, &map),
+            "{cell}: the map's words are a version"
+        );
+    }
+}
+
+/// The command line puts the drive's own file in its folder over what was saved from the map: that the
+/// file lies there does not mean that it has those words, or that its name is free.
+#[test]
+fn the_folders_own_file_named_by_hand_passes_nothing() {
     let world = World::new();
     let id = world.file(&world.root, "a.md", OLD.as_bytes());
     let dev = device(&world, true);
     dev.files
         .materialize(&entry(&id), &mut |_| {})
         .expect("here");
-    dev.files.pin(&entry(&id), &mut |_| {}).expect("pinned");
     dev.pass();
     dev.opened(&id);
-    let map = format!("{OLD}from the map\n");
-    only_the_maps(&world, &dev, &sha(map.as_bytes()));
-    dev.saves(&id, &map, &dev.got(&id)).expect("kept");
-    let write = |n: usize| {
-        let text = format!("the program's {n}\n");
-        fs::write(dev.path("a.md"), &text).expect("written");
-        dev.pass();
-        let _ = dev.files.on_round();
-        let copies = dev.files.pending().expect("queue");
-        let copies = copies
-            .iter()
-            .filter(|put| put.conflict_of.is_some())
-            .count();
-        assert!(copies <= 1, "{how}: {copies} copies wait after write {n}");
-        assert!(live_files(&world) <= 2, "{how}: {:?}", world.live_copies());
-        text
+    dev.stands(&world, Stands::Away);
+    let by_hand = |place: Value, name: &str| {
+        let mut input = place;
+        input["target"] = json!({"server": SERVER_URL, "domain": DOMAIN});
+        input["file"] = json!(dev.path(name));
+        put(&dev.files, &serde_json::from_value(input).expect("input"))
+            .map_err(|error| error.reason)
     };
-    for n in 1..=3 {
-        write(n);
+    let from_the_map = |place: Value, text: &str| {
+        let mut input = place;
+        input["target"] = json!({"server": SERVER_URL, "domain": DOMAIN});
+        input["written"] = json!(true);
+        input["content"] = json!(base64::engine::general_purpose::STANDARD.encode(text));
+        put(&dev.files, &serde_json::from_value(input).expect("input")).expect("kept");
+    };
+    for (place, name, refusal) in [
+        (json!({ "entry": id }), "a.md", "files.changed"),
+        (
+            json!({"drive": DRIVE, "path": "new.md"}),
+            "new.md",
+            "files.exists",
+        ),
+    ] {
+        let words = format!("typed for {name}\n");
+        from_the_map(place.clone(), &words);
+        fs::write(dev.path(name), "a program's\n").expect("in the folder");
+        let before = dev.files.pending().expect("queue");
+        assert_eq!(by_hand(place, name), Err(refusal.to_owned()), "{name}");
+        assert_eq!(dev.files.pending().expect("queue"), before, "{name}");
     }
-    dev.back(&world);
-    for _ in 0..2 {
-        dev.pass();
-        dev.back(&world);
-    }
-    assert_eq!(
-        live_with(&world, &map),
-        1,
-        "{how}: the map's words are in a file"
-    );
-    // The copy is with the server now, and the program goes on.
-    let last = write(4);
-    dev.back(&world);
-    dev.pass();
-    dev.back(&world);
-    assert_eq!(on_the_server(&world, &[&map, &last], &id), last, "{how}");
-    assert_eq!(live_with(&world, &map), 1, "{how}");
-    assert_eq!(live_files(&world), 2, "{how}: {:?}", world.live_copies());
-    let here = fs::read_to_string(dev.path("a.md")).expect("the folder");
-    assert_eq!(here, last, "{how}: the program's file stays as it wrote it");
 }
 
-/// With everything away, with only the change standing, and with the map's save alone refused for good.
-fn a_folder_written_again_and_again_makes_one_copy(how: Stands) {
-    written_again_and_again(&format!("{how:?}"), |world, dev, map| match how {
-        Stands::Refused => {
-            let map = map.to_owned();
-            world
-                .server
-                .break_validator(move |params| params.to_string().contains(&map));
-        }
-        _ => dev.stands(world, how),
-    });
-}
-
-/// The server puts the map's save off for a while, and takes everything else.
+/// Setting the refused save of one file aside fails: that is this file's trouble, named on the card, and
+/// the other files of the folder go on.
 #[test]
-fn a_folder_written_while_the_maps_save_is_put_off_makes_one_copy() {
-    written_again_and_again("put off", |_, dev, map| {
-        let (map, asked) = (map.to_owned(), AtomicUsize::new(0));
-        // Six times, over all three writes.
-        dev.replica.at_the_door(move |_, params| {
-            let is_the_maps = params.to_string().contains(&map);
-            let is_put_off = is_the_maps && asked.fetch_add(1, Ordering::SeqCst) < 6;
-            is_put_off.then(|| ReplicaError::Remote {
-                code: "server.busy".to_owned(),
-                message: "later".to_owned(),
-                retryable: true,
-            })
-        });
-    });
+fn trouble_with_one_waiting_save_does_not_end_the_pass() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.md", OLD.as_bytes());
+    let dev = device(&world, true);
+    dev.files
+        .materialize(&entry(&id), &mut |_| {})
+        .expect("here");
+    dev.pass();
+    dev.opened(&id);
+    dev.stands(&world, Stands::Refused);
+    dev.saves(&id, "typed\n", &dev.got(&id)).expect("kept");
+    let request = dev.files.pending().expect("queue")[0].request_id.clone();
+    let lock = format!("files-queue.json.{}.lock", &sha(request.as_bytes())[7..]);
+    fs::create_dir(dev.state.path().join(lock)).expect("no file can be there");
+    fs::write(dev.path("a.md"), "a program's\n").expect("written");
+    fs::write(dev.path("b.md"), "another file\n").expect("written");
+    // With no way to the store nothing of the queue is asked in the pass.
+    let away = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.state.path()),
+    )
+    .expect("files")
+    .with_probes(dev.knobs.probes());
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
+    let report = away.write_back(&mut wb).expect("the pass goes on");
+    let problems = &report.drive(DRIVE).expect("the drive").problems;
+    let of = |path: &str| problems.iter().find(|line| line.path == path);
+    let failed = of("a.md").expect("it is named").problem;
+    assert_eq!(failed, WriteBackProblem::Failed, "{problems:?}");
+    let queue = away.pending().expect("queue");
+    let another = sha(b"another file\n");
+    assert!(
+        queue.iter().any(|put| put.content_id == another),
+        "{queue:?}"
+    );
 }
 
 /// What waits cannot be read: the drive's version opens, and it says that there may be something newer.

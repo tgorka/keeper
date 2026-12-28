@@ -104,6 +104,8 @@ pub const FOREIGN_SENTENCE: &str =
     "This is not the folder keeper was given. Nothing in it is sent until you choose it again.";
 /// A folder moved to another drive above the bound.
 pub const MOVED_AS_NEW_SENTENCE: &str = "This folder moved to another drive as new files.";
+/// A file here that another save of it, made in keeper, goes before.
+pub const AFTER_A_SAVE_SENTENCE: &str = "This file was also saved in keeper itself, and that version is sent first. This one stays here on the disk. keeper sends it afterwards, and keeps both where they differ.";
 /// Any other failure of one path; the rest of the folder goes on.
 pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
 /// A file that was sent, and of which the server has not told the end.
@@ -150,6 +152,7 @@ pub enum WriteBackProblem {
     KeptLocally,
     HeldDeleted,
     MovedElsewhere,
+    AfterASave,
 }
 
 impl WriteBackProblem {
@@ -170,6 +173,7 @@ impl WriteBackProblem {
             Self::KeptLocally => KEPT_LOCALLY_SENTENCE,
             Self::HeldDeleted => HELD_DELETED_SENTENCE,
             Self::MovedElsewhere => MOVED_ELSEWHERE_SENTENCE,
+            Self::AfterASave => AFTER_A_SAVE_SENTENCE,
         }
     }
 }
@@ -3836,15 +3840,10 @@ impl Files {
             sample,
             entry,
         } = item;
-        if let Some(entry) = &entry {
-            let holds = content_of(&abs, &sample);
-            if !self.copy_what_waits(entry, (&abs, holds.as_deref()))? {
-                report.settling.push(rel);
-                return Ok(false);
-            }
-        }
         let planned = match &entry {
-            Some(entry) => self.base_of(entry).map(|(op, of)| (drive.clone(), op, of)),
+            Some(entry) => self
+                .over_what_waits(entry, (&drive, &rel), (&abs, &sample))
+                .map(|(op, of)| (drive.clone(), op, of)),
             None => self
                 .plan(&Target::Path {
                     drive: drive.clone(),
@@ -3895,7 +3894,7 @@ impl Files {
                 sentence: UPLOADING_SENTENCE.to_owned(),
             });
         };
-        let put = self.put_planned(
+        let put = self.put_from_folder(
             &abs,
             drive.clone(),
             op,
@@ -3906,6 +3905,12 @@ impl Files {
         );
         let put = match put {
             Ok(put) => put,
+            Err(FilesError::Changed { waiting: true, .. } | FilesError::Exists(_)) => {
+                report
+                    .problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::AfterASave));
+                return Ok(false);
+            }
             Err(error) => {
                 tracing::warn!(%error, "files: a put failed");
                 report
@@ -3996,12 +4001,37 @@ impl Files {
         ))
     }
 
+    /// [`Files::base_of`] of the changed file at `abs`, after a save that the
+    /// server refused for good and that is in its way was set aside
+    /// ([`Files::set_refused_aside`]).
+    fn over_what_waits(
+        &self,
+        entry: &Entry,
+        (drive, rel): (&str, &str),
+        (abs, sample): (&Path, &FileSample),
+    ) -> Result<(PendingOp, Option<String>), FilesError> {
+        let planned = self.base_of(entry, None)?;
+        let Some(content) = content_of(abs, sample) else {
+            return Ok(planned);
+        };
+        let typed = self.is_the_editors(&planned.0, drive, rel, abs, sample)?;
+        match self.set_refused_aside((drive, &planned.0), (abs, &content), typed)? {
+            Some(base) => self.base_of(entry, Some(base)),
+            None => Ok(planned),
+        }
+    }
+
     /// The operation that writes a changed file of `entry`, based on the
     /// revision its bytes came from: a waiting replace's base, the
     /// manifest's revision while it still holds the bytes this device had,
     /// or the fetched revision (a stale one comes back as a conflict copy);
-    /// with none known, a conflict copy beside it.
-    fn base_of(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
+    /// with none known, the one of a save that was set `aside` for it, else a
+    /// conflict copy beside it.
+    fn base_of(
+        &self,
+        entry: &Entry,
+        aside: Option<String>,
+    ) -> Result<(PendingOp, Option<String>), FilesError> {
         let replace = |expected_revision: String| PendingOp::Replace {
             entry_id: entry.id.clone(),
             expected_revision,
@@ -4022,6 +4052,9 @@ impl Files {
             if !row.revision.is_empty() {
                 return Ok((replace(row.revision), None));
             }
+        }
+        if let Some(base) = aside {
+            return Ok((replace(base), None));
         }
         let taken: Vec<String> = self
             .children(&entry.parent_id)?
