@@ -305,6 +305,7 @@ impl World {
             server: SERVER.to_owned(),
             source: self.source(),
             default: None,
+            is_default_away: false,
             file: self.index_file(),
             texts: Arc::clone(&self.bytes) as Arc<dyn Texts>,
             embedder,
