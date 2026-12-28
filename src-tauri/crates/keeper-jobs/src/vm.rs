@@ -3,7 +3,7 @@
 //! show the same thing (122.4-AC7). Every sentence is decided here; the view
 //! only lays it out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use keeper_jobs_api::model::{Job, JobClaim, JobState, RunsOn};
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,11 @@ pub struct JobVm {
     pub note: Option<String>,
     /// Whether this device's person may cancel the job now (C5-REQ-05).
     pub can_cancel: bool,
+    /// It failed, and the same job of the same thing succeeded since: nothing of
+    /// it is left to look at.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub made_good: bool,
     /// Structured workflow metadata when the job is a `workflow.run` or carries a
     /// `docs/jobs.md` workflow note (C5-REQ-10, C5-REQ-11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -655,6 +660,7 @@ pub fn job_vm(
     directory: &Directory,
     viewer_actor: &str,
     cancel_pending: bool,
+    made_good: bool,
 ) -> JobVm {
     let result = match (&job.result_blob, &job.result) {
         (Some(blob), _) => Some(ResultRefVm {
@@ -710,8 +716,69 @@ pub fn job_vm(
         cancel,
         note,
         can_cancel,
+        made_good,
         workflow,
     }
+}
+
+/// What of a job's parameters says how, why or where it runs, and not what of.
+/// `extractor` is none of them: a pass for one of them leaves out what only the
+/// others read.
+const ASIDE: [&str; 3] = ["reason", "runner", "concurrency"];
+
+/// What `job` is of: its kind and its input but for [`ASIDE`]. `None` where the
+/// input does not say: then no other job is known to be the same.
+fn subject(job: &Job) -> Option<(&str, Vec<u8>)> {
+    let mut input = job.input.clone()?;
+    if let Some(params) = input.get_mut("params").and_then(Value::as_object_mut) {
+        params.retain(|name, _| !ASIDE.contains(&name.as_str()));
+    }
+    let says = |name: &str| match input.get(name) {
+        Some(Value::Object(members)) => !members.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    };
+    if !says("params") && !says("refs") {
+        return None;
+    }
+    Some((&job.kind, keeper_jobs_api::canonical(&input).ok()?))
+}
+
+/// Whether `job` did all that was asked. A workflow that was cancelled where it
+/// ran, or did a part alone, ends as any other, and its result alone says so.
+fn did(job: &Job) -> bool {
+    let state = job.result.as_ref().and_then(|result| result.get("state"));
+    job.state == JobState::Succeeded
+        && state
+            .and_then(Value::as_str)
+            .is_none_or(|state| state == "completed")
+}
+
+/// The failed ones of `jobs` that were made good: the same job, asked for by
+/// anybody, has succeeded since.
+#[must_use]
+pub fn made_good<'j>(jobs: impl Iterator<Item = &'j Job> + Clone) -> BTreeSet<&'j str> {
+    let ended = |job: &Job| job.ended_at_ms.unwrap_or(job.updated_at_ms);
+    let mut failed: BTreeMap<(&str, Vec<u8>), Vec<&'j Job>> = BTreeMap::new();
+    let is_failed = |job: &&Job| matches!(job.state, JobState::Failed | JobState::Dead);
+    for job in jobs.clone().filter(is_failed) {
+        if let Some(subject) = subject(job) {
+            failed.entry(subject).or_default().push(job);
+        }
+    }
+    let kinds: BTreeSet<&str> = failed.keys().map(|(kind, _)| *kind).collect();
+    let mut good = BTreeSet::new();
+    // Most often none failed, and then no input is read.
+    for job in jobs.filter(|job| kinds.contains(job.kind.as_str()) && did(job)) {
+        let same = subject(job).and_then(|subject| failed.get(&subject));
+        let before = same.into_iter().flatten();
+        good.extend(
+            before
+                .filter(|one| ended(one) <= ended(job))
+                .map(|one| one.id.as_str()),
+        );
+    }
+    good
 }
 
 /// A queued command as the list shows it; `None` once the list shows its
@@ -750,7 +817,66 @@ pub fn pending_vm(entry: &Entry, shown: Option<&Job>) -> Option<PendingVm> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DomainJobsVm, JobsFreshness, JobsVm};
+    use serde_json::{json, Value};
+
+    use super::{made_good, DomainJobsVm, Job, JobsFreshness, JobsVm};
+    use crate::queue::tests::sample_job;
+
+    fn ended(id: &str, state: &str, at_ms: u64, params: Value) -> Job {
+        let mut job = sample_job(state, 1);
+        job.id = id.to_owned();
+        job.input = Some(json!({"refs": [], "params": params}));
+        job.ended_at_ms = Some(at_ms);
+        job
+    }
+
+    /// A failed job is made good by a later one of the same thing, whoever asked for it, why and
+    /// where it ran, and by no other: not of another folder, not of another kind, not by one for a
+    /// part of what is in it, not by one before it, and not by one that was cancelled or did a part.
+    #[test]
+    fn a_failed_job_is_made_good_by_the_same_one_alone() {
+        let of = |folder: &str, reason: &str| json!({"folder": folder, "reason": reason});
+        let aside = json!({"folder": "a", "runner": "one", "concurrency": 8});
+        let part = json!({"folder": "part", "extractor": "pdf"});
+        let mut other_kind = ended("kind-ok", "succeeded", 9, of("c", "hand"));
+        other_kind.kind = "test.other".to_owned();
+        let mut cancelled = ended("cancelled", "succeeded", 9, of("d", "hand"));
+        cancelled.result = Some(json!({"state": "cancelled"}));
+        let mut partial = ended("partial", "succeeded", 9, of("f", "hand"));
+        partial.result = Some(json!({"state": "partial"}));
+        let mut completed = ended("completed", "succeeded", 9, of("e", "hand"));
+        completed.result = Some(json!({"state": "completed"}));
+        let refs = |id: &str, state: &str, of: &str| {
+            let mut job = ended(id, state, 5, json!({"reason": id}));
+            job.input = Some(json!({"refs": [of], "params": {"reason": id}}));
+            job
+        };
+        let jobs = [
+            ended("a", "failed", 5, of("a", "hand")),
+            ended("a-dead", "dead", 6, of("a", "clock")),
+            ended("a-late", "failed", 8, of("a", "hand")),
+            ended("a-ok", "succeeded", 7, aside),
+            ended("b", "failed", 5, of("b", "hand")),
+            ended("c", "failed", 5, of("c", "hand")),
+            other_kind,
+            ended("d", "failed", 5, of("d", "hand")),
+            cancelled,
+            ended("f", "failed", 5, of("f", "hand")),
+            partial,
+            ended("e", "failed", 5, of("e", "hand")),
+            completed,
+            ended("part", "failed", 5, of("part", "hand")),
+            ended("part-ok", "succeeded", 9, part),
+            ended("unsaid", "failed", 1, json!({"reason": "hand"})),
+            ended("unsaid-ok", "succeeded", 9, json!({"reason": "hand"})),
+            refs("ref", "failed", "one"),
+            refs("ref-ok", "succeeded", "one"),
+            refs("ref-other", "failed", "two"),
+            ended("run", "claimed", 1, of("a", "hand")),
+        ];
+        let good: Vec<&str> = made_good(jobs.iter()).into_iter().collect();
+        assert_eq!(good, ["a", "a-dead", "e", "ref"]);
+    }
 
     fn domain(freshness: JobsFreshness, as_of_ms: Option<u64>) -> DomainJobsVm {
         DomainJobsVm {

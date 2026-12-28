@@ -48,6 +48,11 @@ note: string | null,
  */
 canCancel: boolean, 
 /**
+ * It failed, and the same job of the same thing succeeded since: nothing of
+ * it is left to look at.
+ */
+madeGood?: boolean, 
+/**
  * Structured workflow metadata when the job is a `workflow.run` or carries a
  * `docs/jobs.md` workflow note (C5-REQ-10, C5-REQ-11).
  */
