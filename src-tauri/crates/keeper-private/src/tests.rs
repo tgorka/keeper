@@ -5273,6 +5273,87 @@ fn a_private_file_of_the_root_is_in_no_list_of_paths_and_in_no_error() {
     }
 }
 
+/// A sentence names a private file by its whole path. Another file whose path only ends or begins like
+/// it is not it: what is wrong with that one is told.
+#[test]
+fn a_sentence_names_a_private_file_by_its_whole_path_alone() {
+    let world = World::new();
+    world.named("dshut", "a.md", "root", "Words. #private\n", true);
+    let door = &world.door;
+    let is_told = |sentence: &str| {
+        let answer = json!({"ok": false, "error": sentence});
+        let told = door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read").is_some()
+    };
+    for named in [
+        "not found: a.md",
+        "a.md is left out.",
+        "It is of A.MD.",
+        "(a.md)",
+        "a.md/ is no folder",
+        "a.md's text",
+        "storage: /home/ada/My Notes/a.md: no space",
+        "storage: \"/home/ada/a.md\"",
+        "~/Notes/a.md is open",
+        "\u{65e0}\u{6cd5}\u{6253}\u{5f00}a.md\u{6587}\u{4ef6}",
+        "data.md and a.md",
+        "- a.md",
+        "-a.md",
+    ] {
+        assert!(!is_told(named), "{named}");
+    }
+    assert!(!is_told("NOTES/a.md is gone"));
+    for other in [
+        "not found: data.md",
+        "not found: a.mdx",
+        "a.md.bak is there",
+        "work/a.md is there",
+        "My Work/a.md is there",
+        "2026-a.md is there",
+        "x.a.md is there",
+        "za_a.md, \u{107}a.md",
+        "pre-a.md",
+    ] {
+        assert!(is_told(other), "{other}");
+    }
+}
+
+/// A list of paths is of the drive whose name stands beside it: the open file of one drive is no
+/// private one of another, though both have the same path. Without a name it is of any.
+#[test]
+fn a_list_of_paths_is_of_the_drive_it_stands_beside() {
+    let world = World::new();
+    world.named("dshut", "diary.md", "root", "Words. #private\n", true);
+    let without = |answer: Value| {
+        let told = world.door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read")
+    };
+    let report = |drive: &str, arrived: &[&str]| {
+        json!({"drive": drive, "arrived": arrived, "left_out": arrived,
+            "failed": arrived.iter().map(|path| json!([path, "offline"])).collect::<Vec<_>>()})
+    };
+    let other = report("another", &["diary.md"]);
+    assert_eq!(without(other.clone()), Some(other.clone()));
+    assert_eq!(
+        without(json!({ "passes": [other.clone()] })),
+        Some(json!({ "passes": [other] }))
+    );
+    assert_eq!(
+        without(report("notes", &["diary.md"])),
+        Some(report("notes", &[]))
+    );
+    // Nobody says of which drive the paths in a list of another kind are.
+    let entries = json!({"drive": "another", "entries": ["diary.md"]});
+    assert_eq!(
+        without(entries),
+        Some(json!({"drive": "another", "entries": []}))
+    );
+    assert_eq!(
+        without(json!({"arrived": ["diary.md"]})),
+        Some(json!({"arrived": []}))
+    );
+}
+
 /// Why the saves here could not be sent is a sentence about any file: only its code is told.
 #[test]
 fn why_nothing_was_sent_is_told_by_its_code_and_hides_nothing_else() {

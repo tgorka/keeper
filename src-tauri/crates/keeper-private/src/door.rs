@@ -533,19 +533,6 @@ impl Door {
         self.look(server, source, |sight| sight.without(answer))
     }
 
-    /// Whether the entry `id` is private for certain, and not only unread or not here.
-    ///
-    /// # Errors
-    /// The rows could not be read: then nobody knows.
-    pub fn is_private(
-        &self,
-        server: &str,
-        source: &Source,
-        id: &str,
-    ) -> Result<bool, ReplicaError> {
-        self.look(server, source, |sight| sight.hidden.private.contains(id))
-    }
-
     /// What was just sent from here is mostly unread yet: read it for a moment, to tell of it.
     fn read_sent(&self, server: &str, source: &Source, answer: &Value) -> Result<(), ReplicaError> {
         let sent = sent_ids(answer);

@@ -109,6 +109,9 @@ fn has_the_mark(text: &str) -> bool {
         && judge(text) != Judged::Open
 }
 
+/// Where a value stands: under which key, and beside which drive's name.
+type In<'a> = (&'a str, Option<&'a str>);
+
 /// Looks at values with what is left out of one domain.
 pub(crate) struct Sight<'a> {
     pub(crate) hidden: &'a Hidden,
@@ -138,14 +141,16 @@ impl Sight<'_> {
 
     /// Whether `value`, a member of a list, is the path of what is left out or of something in
     /// it: such a list tells files by their paths alone. A pair, a path and what became of it,
-    /// goes whole.
-    fn is_path_out(&self, key: &str, value: &Value) -> bool {
+    /// goes whole. A list of paths beside the name of a drive is of that drive.
+    fn is_path_out(&self, (key, drive): In<'_>, value: &Value) -> bool {
+        let is_paths = PATHS.contains(&key);
+        let drive = drive.filter(|_| is_paths);
         let is_out = |value: &Value| {
             value.as_str().is_some_and(|text| {
                 text.len() <= LONGEST_PATH
-                    && (PATHS.contains(&key) || text.contains(['/', '.']))
+                    && (is_paths || text.contains(['/', '.']))
                     && !text.contains('\n')
-                    && self.hidden.at_path(None, text).is_some()
+                    && self.hidden.at_path(drive, text).is_some()
             })
         };
         match value {
@@ -305,7 +310,7 @@ impl Sight<'_> {
             .is_some_and(|cid| self.content_blocked(cid, before_name, before_size, holds_none));
         let before_val_blocked = fields
             .get("before_value")
-            .is_some_and(|val| !val.is_null() && self.tells_in("", val, holds_none));
+            .is_some_and(|val| !val.is_null() && self.tells_in(("", None), val, holds_none));
         if before_cid_blocked || before_val_blocked {
             if fields.contains_key("before_revision") {
                 fields.insert("before_revision".to_owned(), Value::Null);
@@ -321,23 +326,25 @@ impl Sight<'_> {
 
     /// Whether anything in `value` says something of what is left out.
     pub(crate) fn tells(&self, value: &Value) -> bool {
-        self.tells_in("", value, false)
+        self.tells_in(("", None), value, false)
     }
 
-    fn tells_in(&self, key: &str, value: &Value, inherited_holds_none: bool) -> bool {
+    fn tells_in(&self, at: In<'_>, value: &Value, inherited_holds_none: bool) -> bool {
         match value {
             Value::String(text) => self.text("", text),
             Value::Array(all) => all.iter().any(|value| {
-                (!WORDS.contains(&key) && self.is_path_out(key, value))
-                    || self.tells_in(key, value, inherited_holds_none)
+                (!WORDS.contains(&at.0) && self.is_path_out(at, value))
+                    || self.tells_in(at, value, inherited_holds_none)
             }),
             Value::Object(fields) => {
                 let holds_none = inherited_holds_none || self.entry_holds_none(fields);
+                let drive = fields.get("drive").and_then(Value::as_str);
                 self.object(fields, holds_none)
                     || fields.iter().any(|(key, value)| match value {
                         Value::String(_) => false,
                         value => {
-                            !PAGING.contains(&key.as_str()) && self.tells_in(key, value, holds_none)
+                            !PAGING.contains(&key.as_str())
+                                && self.tells_in((key, drive), value, holds_none)
                         }
                     })
             }
@@ -350,11 +357,11 @@ impl Sight<'_> {
     pub(crate) fn without(&self, value: Value) -> Option<Value> {
         let mut fields = match value {
             Value::Object(fields) if !self.from_elsewhere => fields,
-            value => return self.without_in("", value, false),
+            value => return self.without_in(("", None), value, false),
         };
         let sent = fields.remove(SENT).map(|reports| self.sent(reports));
         let failed = FAILED.map(|key| (key, fields.remove(key)));
-        let mut told = self.without_in("", Value::Object(fields), false)?;
+        let mut told = self.without_in(("", None), Value::Object(fields), false)?;
         if let Some(fields) = told.as_object_mut() {
             fields.extend(sent.map(|sent| (SENT.to_owned(), sent)));
             let failed = failed.into_iter().filter_map(|(key, why)| {
@@ -377,13 +384,13 @@ impl Sight<'_> {
         Some(told)
     }
 
-    fn without_in(&self, key: &str, value: Value, inherited_holds_none: bool) -> Option<Value> {
+    fn without_in(&self, at: In<'_>, value: Value, inherited_holds_none: bool) -> Option<Value> {
         match value {
             Value::String(text) if self.text("", &text) => None,
             Value::Array(all) => Some(Value::Array(
                 all.into_iter()
-                    .filter(|value| WORDS.contains(&key) || !self.is_path_out(key, value))
-                    .filter_map(|value| self.without_in(key, value, inherited_holds_none))
+                    .filter(|value| WORDS.contains(&at.0) || !self.is_path_out(at, value))
+                    .filter_map(|value| self.without_in(at, value, inherited_holds_none))
                     .collect(),
             )),
             Value::Object(mut fields) => {
@@ -457,6 +464,7 @@ impl Sight<'_> {
             .and_then(|image| image.get("id"))
             .and_then(Value::as_str)
             .is_some_and(|id| self.hidden.veiled.contains(id));
+        let drive = of("drive").map(str::to_owned);
         let mut kept = Map::new();
         // An event is there for its operations, and says how many it has.
         let mut operations = None;
@@ -476,13 +484,13 @@ impl Sight<'_> {
                 }
                 if key == "properties" {
                     let stripped = strip_generated_properties(value);
-                    let stripped = self.without_in(&key, stripped, inherited_holds_none)?;
+                    let stripped = self.without_in((&key, None), stripped, inherited_holds_none)?;
                     kept.insert(key, stripped);
                     continue;
                 }
             }
             let had = value.as_array().map(Vec::len);
-            let value = self.without_in(&key, value, inherited_holds_none)?;
+            let value = self.without_in((&key, drive.as_deref()), value, inherited_holds_none)?;
             if let (true, Some(had), Some(now)) = (
                 key == "ops" || key == "operations",
                 had,

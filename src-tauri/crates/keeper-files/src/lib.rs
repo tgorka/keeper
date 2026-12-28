@@ -459,8 +459,6 @@ pub struct Files {
     logs_hidden: bool,
     /// This is for whoever is not the person ([`Files::behind`]).
     lesser: bool,
-    /// The door this is behind, and the rows it judges by.
-    door: Option<(keeper_private::Door, Source)>,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -531,7 +529,6 @@ impl Files {
             facts: facts::shipped(),
             logs_hidden: false,
             lesser: false,
-            door: None,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -603,19 +600,9 @@ impl Files {
     /// that says anything of it.
     #[must_use]
     pub fn behind(mut self, door: &keeper_private::Door) -> Self {
-        let lesser = door.source(&self.at.server, &self.source);
-        let whole = std::mem::replace(&mut self.source, lesser);
-        self.door = Some((door.clone(), whole));
+        self.source = door.source(&self.at.server, &self.source);
         self.lesser = true;
         self
-    }
-
-    /// Whether the entry `id` is private for certain, for whom this is ([`Files::behind`]).
-    pub(crate) fn is_shut(&self, id: &str) -> Result<bool, FilesError> {
-        match &self.door {
-            Some((door, source)) => Ok(door.is_private(&self.at.server, source, id)?),
-            None => Ok(false),
-        }
     }
 
     /// How long a commit waits for its receipt to reach the replica before
