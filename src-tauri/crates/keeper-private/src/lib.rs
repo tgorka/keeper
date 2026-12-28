@@ -39,6 +39,9 @@ pub const CODE: &str = "private";
 /// All a caller hears of one note it asked for by its path or id.
 pub const SENTENCE: &str =
     "This is marked private, or could not be read to tell: keeper gives it to no program.";
+/// The code of an answer that could not be looked at to its end. Nobody said that it is private, and
+/// the same question may be answered later.
+pub const UNREAD: &str = "history_unread";
 
 /// Whether a person may let one note into one conversation. Off: nothing
 /// anywhere makes an [`Agreement`], and none would count.

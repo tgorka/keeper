@@ -459,6 +459,9 @@ async fn run(
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };
+    if let Some(deadline) = deadline {
+        door.ends_at(began + deadline);
+    }
     let shut = Arc::new(Shut {
         door,
         server: url.clone(),

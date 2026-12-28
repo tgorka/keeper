@@ -1736,6 +1736,9 @@ async fn dispatch(
         &door,
     )
     .map_err(|error| failure("start_refused", &error.to_string()))?;
+    if let Some(ms) = deadline_ms {
+        door.ends_at(Instant::now() + Duration::from_millis(ms));
+    }
     let shut = Arc::new(Shut {
         door,
         server: args.url.clone(),

@@ -21,8 +21,11 @@ type Row = Map<String, Value>;
 pub struct Tables {
     db: Mutex<Connection>,
     revision: AtomicUsize,
-    /// What [`Replica::remote_query`] answers, whatever is asked.
+    /// What [`Replica::remote_query`] answers, whatever is asked. A history that is asked for
+    /// where this holds no page of one has nothing newer than [`Tables::newest`].
     pub remote: Mutex<Vec<Row>>,
+    /// The number of the last event the server tells of; none, and it is what was asked after.
+    pub newest: Mutex<Option<u64>>,
     /// What [`Replica::granted`] answers, whatever is asked.
     pub granted: Mutex<Vec<String>>,
     state: watch::Sender<ReplicaState>,
@@ -62,6 +65,7 @@ impl Tables {
             db: Mutex::new(db),
             revision: AtomicUsize::new(1),
             remote: Mutex::default(),
+            newest: Mutex::default(),
             granted: Mutex::default(),
             state: watch::Sender::new(ReplicaState {
                 link: LinkState::Connected,
@@ -242,12 +246,27 @@ impl Replica for Tables {
     fn mutate_superseding(&self, _: Vec<RowOp>, _: Vec<String>) -> Result<String, ReplicaError> {
         no()
     }
-    fn remote_query(&self, _: &str, _: Value) -> Result<Vec<Row>, ReplicaError> {
-        Ok(self
-            .remote
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone())
+    fn remote_query(&self, name: &str, asked: Value) -> Result<Vec<Row>, ReplicaError> {
+        let remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_page = |row: &Row| row.contains_key("scanned_through");
+        if name == "graph.history" && asked.get("context_id").is_none() {
+            // As the server refuses it.
+            return Err(ReplicaError::Remote {
+                code: "operation.invalid_request".to_owned(),
+                message: "operation.invalid_request".to_owned(),
+                retryable: false,
+            });
+        }
+        if name.ends_with(".history") && !remote.iter().any(is_page) {
+            let mut page = Row::new();
+            page.insert("events".to_owned(), Value::Array(Vec::new()));
+            let newest = *self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+            let through =
+                newest.map_or_else(|| asked["after"].clone(), |seq| json!(seq.to_string()));
+            page.insert("scanned_through".to_owned(), through);
+            return Ok(vec![page]);
+        }
+        Ok(remote.clone())
     }
     fn remote_command(&self, _: &str, _: &str, _: Value) -> Result<CommandResult, ReplicaError> {
         no()

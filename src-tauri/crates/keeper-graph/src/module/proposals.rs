@@ -246,10 +246,12 @@ impl GraphFacade {
             blocking(&source, &lifecycle, move |client, _| {
                 match client.preview_reversal(&id) {
                     Ok(preview) => json!({"ok": true, "preview": preview}),
-                    Err(GraphClientError::Replica(keeper_ports::ReplicaError::Rejected {
-                        code,
-                        message,
-                    })) if code == keeper_private::CODE => fail(&code, &message),
+                    Err(GraphClientError::Replica(
+                        keeper_ports::ReplicaError::Rejected { code, message }
+                        | keeper_ports::ReplicaError::Remote { code, message, .. },
+                    )) if code == keeper_private::CODE || code == keeper_private::UNREAD => {
+                        fail(&code, &message)
+                    }
                     Err(e) => fail("refused", &e.to_string()),
                 }
             })
@@ -271,10 +273,12 @@ impl GraphFacade {
             blocking(&source, &lifecycle, move |client, lifecycle| {
                 let preview = match client.preview_reversal(&id) {
                     Ok(p) => p,
-                    Err(GraphClientError::Replica(keeper_ports::ReplicaError::Rejected {
-                        code,
-                        message,
-                    })) if code == keeper_private::CODE => return fail(&code, &message),
+                    Err(GraphClientError::Replica(
+                        keeper_ports::ReplicaError::Rejected { code, message }
+                        | keeper_ports::ReplicaError::Remote { code, message, .. },
+                    )) if code == keeper_private::CODE || code == keeper_private::UNREAD => {
+                        return fail(&code, &message)
+                    }
                     Err(e) => return fail("refused", &e.to_string()),
                 };
                 let ready = match preview.outcome {

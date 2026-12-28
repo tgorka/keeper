@@ -13,7 +13,7 @@ use std::time::Duration;
 use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_files::{Files, Layout};
 use keeper_ports::{LinkState, Source, Unit};
-use keeper_private::{Door, CODE, SENTENCE};
+use keeper_private::{Door, CODE, SENTENCE, UNREAD};
 use keeper_runtime::{LocalDispatcher, Relayed};
 use keeper_runtime_api::{
     Door as WireDoor, Effect, ErrorCode, OpError, OperationSpec, Private, ProposalForm, Reply,
@@ -387,6 +387,9 @@ fn planned_targets(verb_id: &str, row: &serde_json::Map<String, Value>) -> Vec<S
 fn preview_error(verb_id: &str, preview_op: &str, error: &keeper_ports::ReplicaError) -> OpError {
     match error {
         keeper_ports::ReplicaError::Rejected { code, .. } if code == CODE => refused(),
+        keeper_ports::ReplicaError::Remote { code, message, .. } if code == UNREAD => {
+            OpError::new(ErrorCode::Unavailable, UNREAD, message.clone())
+        }
         keeper_ports::ReplicaError::NotSyncing
         | keeper_ports::ReplicaError::Unheard { .. }
         | keeper_ports::ReplicaError::Closed
@@ -853,6 +856,16 @@ mod tests {
         );
         assert_eq!(graph_refused.code, ErrorCode::Refused);
         assert_eq!(graph_refused.reason, "refused");
+        for verb in ["graph.reverse", "files.reverse"] {
+            let unread = keeper_ports::ReplicaError::Remote {
+                code: UNREAD.to_owned(),
+                message: "not yet".to_owned(),
+                retryable: true,
+            };
+            let said = preview_error(verb, "a preview", &unread);
+            assert_eq!(said.code, ErrorCode::Unavailable);
+            assert_eq!(said.reason, UNREAD);
+        }
 
         let priv_err = preview_error(
             "files.reverse",

@@ -545,6 +545,11 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Replica(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => {
             ErrorCode::Unavailable
         }
+        FilesError::Replica(ReplicaError::Remote { code, .. })
+            if code == keeper_private::UNREAD =>
+        {
+            ErrorCode::Unavailable
+        }
         FilesError::Refused { .. }
         | FilesError::Local(_)
         | FilesError::Declined(_)

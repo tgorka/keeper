@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_graph_protocol::inverse::{Preview, PreviewOutcome};
@@ -90,6 +90,20 @@ const FETCH_MOST: u64 = 1024 * 1024;
 const FETCH_LOOKS: Duration = Duration::from_secs(2);
 /// How long the earlier texts of a file are read for one preview, where the caller set no end.
 const HISTORY_LOOKS: Duration = Duration::from_secs(20);
+/// How long a preview waits for the rows here to come as far as the server's.
+const CATCH_UP: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
+const CATCH_UP_LOOK: Duration = Duration::from_millis(50);
+/// Where the server tells what happened after a number, and where the rows here keep the last one.
+const HEADS: [(&str, &str); 2] = [
+    (
+        "files.history",
+        "SELECT seq AS seq FROM files_head WHERE id = ?1",
+    ),
+    (
+        "graph.history",
+        "SELECT graph_seq AS seq FROM kg_head WHERE id = ?1",
+    ),
+];
 /// How long nothing is asked for after the server gave nothing.
 const RESTS: Duration = Duration::from_secs(1);
 /// How long a text that was not on this device is not looked for again.
@@ -231,6 +245,8 @@ struct Inner {
     history_roles: Mutex<HashMap<HistoryCacheKey, CachedHistory>>,
     away: Mutex<HashMap<String, Instant>>,
     rests: Mutex<Option<Instant>>,
+    /// When whoever opened this door stops waiting ([`Door::ends_at`]).
+    ends: OnceLock<Instant>,
     /// Notes a person let into one conversation. Nothing fills it
     /// ([`crate::ONE_NOTE_FOR_ONE_CONVERSATION`]).
     agreed: Vec<Agreement>,
@@ -264,6 +280,7 @@ impl Door {
                 history_roles: Mutex::default(),
                 away: Mutex::default(),
                 rests: Mutex::default(),
+                ends: OnceLock::new(),
                 agreed: Vec::new(),
             }),
             lesser: Arc::default(),
@@ -275,6 +292,12 @@ impl Door {
     #[must_use]
     pub fn unread() -> Self {
         Self::new(None, Arc::new(NoTexts))
+    }
+
+    /// Nobody waits for this door after `at`: what takes long is given up then. For a program that
+    /// asks once and ends; the first word stands.
+    pub fn ends_at(&self, at: Instant) {
+        let _ = self.inner.ends.set(at);
     }
 
     /// `source` without what is left out of its domain on `server`.
@@ -1189,6 +1212,11 @@ impl Inner {
         self.bring_for(server, domain, unread, most, count, FETCH_LOOKS)
     }
 
+    /// Whether nobody waits any more for what is being worked out.
+    fn is_over(&self) -> bool {
+        cancel::is_over() || self.ends.get().is_some_and(|at| Instant::now() >= *at)
+    }
+
     /// Judge every one of `texts`, each brought from the server where it is not here, for as long
     /// as the caller waits. Whether all of them are judged: one the server no longer has never is.
     fn bring_all(&self, server: &str, domain: &str, texts: &[Unread]) -> bool {
@@ -1199,7 +1227,7 @@ impl Inner {
             if self.judged.has(&unread.content) {
                 continue;
             }
-            if missed > 1 || cancel::is_over() || started.elapsed() > HISTORY_LOOKS {
+            if missed > 1 || self.is_over() || started.elapsed() > HISTORY_LOOKS {
                 return false;
             }
             let bound = MOST.min(unread.max_bytes);
@@ -2227,6 +2255,79 @@ impl Lesser {
 
     /// What a reversal would do, whole or not at all: a preview with a part left out
     /// would say that there is one. Whatever cannot be read or proved open is refused.
+    /// Wait until the rows here are as new as the server's were when this was asked: a place or a
+    /// mark that has not come yet would let through what is private by now.
+    fn catch_up(&self) -> Result<(), ReplicaError> {
+        let started = Instant::now();
+        for (operation, sql) in HEADS {
+            let here = || -> Result<String, ReplicaError> {
+                let rows = self.inner.query(sql, &[json!(self.domain)])?;
+                let seq = rows.first().and_then(|row| row.get("seq")?.as_str());
+                Ok(seq.unwrap_or("0").to_owned())
+            };
+            let mut top = here()?;
+            let mut is_whole = false;
+            for _ in 0..HISTORY_PAGES {
+                let mut params = json!({"version": 1, "after": top, "limit": HISTORY_LIMIT});
+                if operation == keeper_graph_protocol::wire::HISTORY {
+                    // The graph's own questions say it, also where there is none.
+                    params["context_id"] = Value::Null;
+                }
+                let pages = match self.inner.remote_query(operation, params) {
+                    Ok(pages) => pages,
+                    // It gives none of them to this device, and none are here.
+                    Err(ReplicaError::Remote { code, .. }) if code == "forbidden" && top == "0" => {
+                        is_whole = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let scanned = pages
+                    .first()
+                    .and_then(|page| page.get("scanned_through")?.as_str())
+                    .filter(|seq| is_canonical_decimal(seq) && cmp_decimal(seq, &top).is_ge());
+                let Some(scanned) = scanned else {
+                    break;
+                };
+                if scanned == top {
+                    is_whole = true;
+                    break;
+                }
+                top = scanned.to_owned();
+            }
+            while is_whole && cmp_decimal(&here()?, &top).is_lt() {
+                if self.door.is_over() || started.elapsed() > CATCH_UP {
+                    is_whole = false;
+                    break;
+                }
+                self.inner.sync_now();
+                std::thread::sleep(CATCH_UP_LOOK);
+            }
+            cancel::check()?;
+            if !is_whole {
+                return Err(unread("this device is not as far as the server yet"));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a file's text `content`, held under names of `roles`, is: open, private, or not read.
+    fn is_open_text(
+        &self,
+        hidden: &Hidden,
+        content: &str,
+        roles: Roles,
+        size: Option<u64>,
+    ) -> Option<bool> {
+        if hidden.contents.contains(content) {
+            Some(false)
+        } else if roles.is_none() {
+            Some(!self.door.judged.is_all_private(content))
+        } else {
+            self.door.judged.open_for_roles(roles, content, size)
+        }
+    }
+
     fn filter_preview_reversal(
         &self,
         operation_id: &str,
@@ -2243,6 +2344,7 @@ impl Lesser {
         let Some(row) = rows.into_iter().next() else {
             return Err(private());
         };
+        self.catch_up()?;
         let mut hidden = self
             .door
             .current(&self.server, &self.domain, self.inner.as_ref())?;
@@ -2272,6 +2374,8 @@ impl Lesser {
             // older than the server's. So the file is asked for whole: every text it ever held, under
             // each name it held it by, has to be open.
             let mut checked_contents: Vec<(String, String, Roles, Option<u64>)> = Vec::new();
+            // The row here may still have it where it lay before.
+            let mut folders: Vec<String> = Vec::new();
             for op in ops {
                 let of = |key: &str| op.get(key).and_then(Value::as_str);
                 let entry_id = of("id").ok_or_else(private)?;
@@ -2287,13 +2391,10 @@ impl Lesser {
                     .into_iter()
                     .flatten()
                     .all(|content| hist.content_roles.contains_key(content));
-                // The row here may still have it where it lay before.
-                let is_in_open = hist.parent.as_ref().is_some_and(|parent| {
-                    hidden.meta.entry_meta.contains_key(parent) && !hidden.entries.contains(parent)
-                });
-                if !is_whole || !is_its_own || !is_in_open {
+                if !is_whole || !is_its_own {
                     return Err(private());
                 }
+                folders.push(hist.parent.clone().ok_or_else(private)?);
                 let mut now = Roles::NONE;
                 for name in [of("name"), meta.map(|m| m.name.as_str())]
                     .into_iter()
@@ -2308,18 +2409,21 @@ impl Lesser {
                 }
             }
 
+            // What was not read yet is left out, too, the file and its text, and may turn out to be
+            // open.
+            let unread_here: HashSet<&str> =
+                hidden.unread.iter().map(|u| u.entry.as_str()).collect();
             let mut to_warm: Vec<Unread> = Vec::new();
             let mut seen_warm: HashSet<String> = HashSet::new();
             for (eid, cid, roles, size) in &checked_contents {
-                if roles.is_none() || !seen_warm.insert(cid.clone()) {
-                    continue;
+                let is_known = roles.is_none() || self.door.judged.has(cid);
+                // What is known needs no further look.
+                let is_shut = hidden.entries.contains(eid) && !unread_here.contains(eid.as_str());
+                let is_open = self.is_open_text(&hidden, cid, *roles, *size);
+                if is_shut || (is_known && is_open == Some(false)) {
+                    return Err(private());
                 }
-                if self
-                    .door
-                    .judged
-                    .open_for_roles(*roles, cid, *size)
-                    .is_none()
-                {
+                if !is_known && seen_warm.insert(cid.clone()) {
                     to_warm.push(Unread {
                         entry: eid.clone(),
                         drive: None,
@@ -2330,34 +2434,36 @@ impl Lesser {
                     });
                 }
             }
+            let mut is_whole = true;
             if !to_warm.is_empty() {
                 let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
                 to_warm.retain(|unread| !labelled.contains(&unread.entry));
-                if !self.door.bring_all(&self.server, &self.domain, &to_warm) {
-                    // Nobody said that it is private: what it was could not be read, or not in time.
-                    cancel::check()?;
-                    return Err(ReplicaError::Remote {
-                        code: "history_unread".to_owned(),
-                        message: "not every earlier text of the file could be read yet".to_owned(),
-                        retryable: true,
-                    });
-                }
+                is_whole = self.door.bring_all(&self.server, &self.domain, &to_warm);
                 hidden = self
                     .door
                     .current(&self.server, &self.domain, self.inner.as_ref())?;
                 cancel::check()?;
             }
+            // Reading them takes its time: a mark may have come meanwhile.
+            let is_in_open = |folder: &String| {
+                hidden.meta.entry_meta.contains_key(folder) && !hidden.entries.contains(folder)
+            };
+            if !folders.iter().all(is_in_open) {
+                return Err(private());
+            }
+            let mut is_read = true;
             for (_, cid, roles, size) in &checked_contents {
-                if hidden.contents.contains(cid) {
-                    return Err(private());
+                match self.is_open_text(&hidden, cid, *roles, *size) {
+                    Some(true) => {}
+                    // Nobody said that it is private: it could not be read, or not in time.
+                    None if !is_whole => is_read = false,
+                    _ => return Err(private()),
                 }
-                if !roles.is_none() {
-                    if self.door.judged.open_for_roles(*roles, cid, *size) != Some(true) {
-                        return Err(private());
-                    }
-                } else if self.door.judged.is_all_private(cid) {
-                    return Err(private());
-                }
+            }
+            if !is_read {
+                return Err(unread(
+                    "not every earlier text of the file could be read yet",
+                ));
             }
         } else {
             // Read what is unread of the files it names, itself or by their nodes.
@@ -2778,15 +2884,29 @@ fn graph_preview_is_open(
     Ok(!once_marked(hidden, &named, replica)?)
 }
 
+/// The refusal of what could not be looked at to its end: nobody said that it is private.
+fn unread(message: &str) -> ReplicaError {
+    ReplicaError::Remote {
+        code: crate::UNREAD.to_owned(),
+        message: message.to_owned(),
+        retryable: true,
+    }
+}
+
 /// Every id in `value`: `own` are those in the properties a note's own text gave its node.
 fn ids_apart(value: &Value, named: &mut HashSet<String>, own: &mut HashSet<String>) {
     match value {
-        Value::Object(fields) => fields.iter().for_each(|(key, value)| {
-            if key == NOTES_OWN {
-                all_ids(value, own);
-            } else {
-                ids_apart(value, named, own);
+        Value::Object(fields) => fields.iter().for_each(|(key, value)| match value {
+            Value::Object(properties) if key == "properties" => {
+                for (key, value) in properties {
+                    if key == NOTES_OWN {
+                        all_ids(value, own);
+                    } else {
+                        all_ids(value, named);
+                    }
+                }
             }
+            _ => ids_apart(value, named, own),
         }),
         Value::Array(all) => all.iter().for_each(|value| ids_apart(value, named, own)),
         _ => all_ids(value, named),

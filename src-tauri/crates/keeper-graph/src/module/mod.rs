@@ -125,7 +125,8 @@ fn classify(code: &str) -> ErrorCode {
         | "sync_pending"
         | "offline"
         | "graph_unavailable"
-        | "purge_pending" => ErrorCode::Unavailable,
+        | "purge_pending"
+        | keeper_private::UNREAD => ErrorCode::Unavailable,
         "unauthorised" | "forbidden" | "refused" | "not_fenced" | "approval_required"
         | "private" => ErrorCode::Refused,
         "unknown_request" | "unknown_domain" | "not_found" => ErrorCode::NotFound,
@@ -881,5 +882,6 @@ mod classify_tests {
             .expect_err("private failure is an OpError");
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
+        assert_eq!(classify(keeper_private::UNREAD), ErrorCode::Unavailable);
     }
 }

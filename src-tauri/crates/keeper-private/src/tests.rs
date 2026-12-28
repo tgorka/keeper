@@ -4238,6 +4238,7 @@ fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
         restore_on_second_page: Mutex::new(None),
         malformed_limit_49: Mutex::new(false),
     });
+    come_to(&tables, 5);
     let source = Source {
         database: DOMAIN.to_owned(),
         replica,
@@ -4359,6 +4360,7 @@ fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
         restore_on_second_page: Mutex::new(None),
         malformed_limit_49: Mutex::new(false),
     });
+    come_to(&tables, 1);
     let trunc_source = Source {
         database: DOMAIN.to_owned(),
         replica: trunc_replica,
@@ -4719,6 +4721,7 @@ fn a_file_preview_asks_for_every_text_the_file_ever_held() {
     tables.put("files_entries", row);
     let ask = |events: Vec<Value>, status: &str, step: Value| {
         let seq = events.len() as u128;
+        come_to(&tables, seq);
         let replica = Arc::new(ScriptedHistoryReplica {
             tables: tables.clone(),
             events: Mutex::new(events),
@@ -4809,6 +4812,13 @@ fn a_file_preview_asks_for_every_text_the_file_ever_held() {
 }
 
 /// One drive with its history at the server, for the previews of its reversals.
+/// The rows here have come as far as the server's event `seq`.
+fn come_to(tables: &Tables, seq: u128) {
+    tables.run("DELETE FROM files_head");
+    let head = json!({"id": DOMAIN, "domain": DOMAIN, "seq": seq.to_string(), "drives": []});
+    tables.put("files_head", head);
+}
+
 struct Drive {
     tables: Arc<Tables>,
     shelf: Arc<Shelf>,
@@ -4850,8 +4860,18 @@ impl Drive {
         };
         (0..many).map(text).collect()
     }
-    /// What the server answers to a preview with the steps `plan`, when it has `steps` for a history.
+    /// What the server answers to a preview with the steps `plan`, when it has `steps` for a history
+    /// and the rows here are as new.
     fn preview(
+        &self,
+        steps: Vec<Value>,
+        plan: Value,
+    ) -> Result<Vec<serde_json::Map<String, Value>>, keeper_ports::ReplicaError> {
+        come_to(&self.tables, steps.len() as u128);
+        self.asked(steps, plan)
+    }
+    /// [`Drive::preview`], whatever number the rows here have come to.
+    fn asked(
         &self,
         steps: Vec<Value>,
         plan: Value,
@@ -5019,4 +5039,80 @@ fn an_id_in_a_notes_own_properties_shuts_its_node_only_when_it_is_left_out() {
     assert_eq!(ask(&session).expect("a session is no secret").len(), 1);
     assert!(ask(&id("nprops")).is_err());
     assert!(ask(&format!("{}-{}", id("device"), id("nprops"))).is_err());
+}
+
+/// Only a note's own properties are that: the same key anywhere else is no way to name a thing.
+#[test]
+fn the_name_of_a_notes_own_properties_excuses_nothing_elsewhere() {
+    let world = World::five();
+    let event = id("evels");
+    let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+        "detail": {"okf:extra": id("nobody")}, "expected": [], "plan": {"target_event_id": event,
+            "target_delta_digest": "d", "target_graph_seq": "1", "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update",
+                "after_value": {"id": id("nopen"), "title": "Standup"}}]}});
+    *world.tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+    let asked = json!({"version": 1, "context_id": null, "event_id": event});
+    let lesser = world.lesser();
+    assert!(lesser
+        .replica
+        .remote_query("graph.preview_reversal", asked)
+        .is_err());
+}
+
+/// A folder that was moved among what is private, or marked, says so in rows that may not have come
+/// yet. The number of the last event says whether they have.
+#[test]
+fn a_preview_waits_until_the_rows_here_are_as_new_as_the_servers() {
+    let drive = Drive::new();
+    let texts = drive.texts("file", 2);
+    drive.entry("file", "file.md", "root", texts.last());
+    let ask = || drive.asked(given("file", &texts), json!([back("file", &texts)]));
+    let is_behind = |what: &str| {
+        let error = ask().expect_err(what);
+        assert!(
+            matches!(&error, keeper_ports::ReplicaError::Remote { code, retryable: true, .. }
+                if code == "history_unread"),
+            "{what}: {error:?}"
+        );
+    };
+    is_behind("no event of the drive is here");
+    come_to(&drive.tables, 1);
+    is_behind("the last event of the drive is not here");
+    come_to(&drive.tables, 2);
+    assert_eq!(ask().expect("all of it is here").len(), 1);
+
+    *drive.tables.newest.lock().expect("newest") = Some(7);
+    is_behind("the last event of the graph is not here");
+    std::thread::scope(|all| {
+        all.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let head = json!({"id": DOMAIN, "graph": DOMAIN, "graph_seq": "7"});
+            drive.tables.put("kg_head", head);
+        });
+        assert_eq!(ask().expect("it came while it was waited for").len(), 1);
+    });
+}
+
+/// One text that cannot be read does not make another, which is private, a thing to ask for again.
+#[test]
+fn a_file_known_to_be_private_is_said_to_be_that_whatever_else_cannot_be_read() {
+    let drive = Drive::new();
+    let mut texts = drive.texts("file", 3);
+    let private = b"one #private\n".to_vec();
+    texts[1] = (content_id(&private), private.len());
+    let mut there = drive.shelf.there.lock().expect("there");
+    there.insert(texts[1].0.clone(), private);
+    there.remove(&texts[0].0);
+    drop(there);
+    drive.entry("file", "file.md", "root", texts.last());
+    for asked in ["the first time", "and again"] {
+        let error = drive
+            .preview(given("file", &texts), json!([back("file", &texts)]))
+            .expect_err(asked);
+        assert!(
+            matches!(&error, keeper_ports::ReplicaError::Rejected { code, .. } if code == crate::CODE),
+            "{asked}: {error:?}"
+        );
+    }
 }
