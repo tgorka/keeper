@@ -5,7 +5,12 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesNodeOfEntry: vi.fn(),
 }));
 
-import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
+import {
+  desktopJourneyShell,
+  detachedJourneyShell,
+  phoneJourneyShell,
+  tabletJourneyShell,
+} from "@/lib/contributions/journey-shell";
 import { filesNodeOfEntry } from "@/lib/ipc/client";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
 
@@ -30,5 +35,18 @@ describe("the node of a file that was made this moment", () => {
   it("is none once it was archived: that one is not on the map", async () => {
     vi.mocked(filesNodeOfEntry).mockResolvedValueOnce(mark("archived"));
     expect(await desktopJourneyShell.nodeOfEntry?.("alpha", "e-1")).toBeNull();
+  });
+});
+
+describe("the side menu in Options", () => {
+  it("is the app window's alone, and says how it stands now", () => {
+    const { sideMenu } = desktopJourneyShell;
+    expect(sideMenu?.shown()).toBe(false);
+    sideMenu?.toggle();
+    expect(sideMenu?.shown()).toBe(true);
+    sideMenu?.toggle();
+    expect(sideMenu?.shown()).toBe(false);
+    for (const shell of [detachedJourneyShell, phoneJourneyShell, tabletJourneyShell])
+      expect(shell.sideMenu).toBeUndefined();
   });
 });

@@ -9,6 +9,7 @@
  *
  * The fills are bound here and not in `nodes.tsx`: what that binds is loaded as the map opens.
  */
+import { keysInReach } from "@/lib/dialog-keys";
 import "./node-open.css";
 import { ArrowLeft, X } from "lucide-react";
 import { type ComponentType, type ReactNode, useEffect, useRef } from "react";
@@ -80,8 +81,7 @@ export function NodeOpen({ opened, onClose }: NodeOpenProps) {
         close.current();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return keysInReach(dialog, onKeyDown, false);
   }, []);
   return (
     <div className="journey-viewer-backdrop">

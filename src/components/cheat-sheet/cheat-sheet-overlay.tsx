@@ -7,7 +7,8 @@
  * hand-maintained list here — each toggle pair arrives already collapsed to one
  * unambiguous row (e.g. "Archive / Unarchive Chat" · `E`). The overlay fetches the
  * sections fresh on open (no TS store holds the reference), so adding/removing a
- * registry action changes this surface automatically (UX-DR15).
+ * registry action changes this surface automatically (UX-DR15). The one row beside them is the
+ * side menu's (`side-menu.ts`), whose chord is this window's own and no action of the registry's.
  *
  * This is a *reference*, not a runner: selecting a row does not dispatch. The search
  * box uses cmdk's own `shouldFilter` — a plain presentation filter over the static
@@ -32,6 +33,7 @@ import { logFailure } from "@/lib/failure";
 import type { MenuSectionVm } from "@/lib/ipc/client";
 import { cheatSheetSections } from "@/lib/ipc/client";
 import { shownActionShortcut, useRiverFlagsOwnNumberChords } from "@/lib/room/river-state";
+import { withSideMenu } from "@/lib/side-menu";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { useHiddenViews } from "@/lib/stores/home";
 
@@ -58,7 +60,7 @@ export function CheatSheetOverlay() {
     void cheatSheetSections()
       .then((next) => {
         if (!cancelled) {
-          setSections(next);
+          setSections(withSideMenu(next));
         }
       })
       // Read-only reference; a transient failure just shows no rows.

@@ -44,6 +44,11 @@ afterEach(() => {
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
 });
 
+const withoutRiver = (registry: ShellRegistryVm): ShellRegistryVm => ({
+  ...registry,
+  views: registry.views.filter((view) => view.id !== "journey"),
+});
+
 describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
   it("returns not-yet while the shell registry has not answered yet", () => {
     expect(
@@ -52,6 +57,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: false,
+        hadRiver: false,
       }),
     ).toBe("not-yet");
     expect(
@@ -60,24 +66,25 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: ["journey"],
         failed: true,
+        hadRiver: false,
       }),
     ).toBe("not-yet");
   });
 
-  it("returns not-here when the River view is absent from the registry", () => {
-    const registry = registryWithRiver();
-    const withoutRiver: ShellRegistryVm = {
-      ...registry,
-      views: registry.views.filter((view) => view.id !== "journey"),
+  it("returns not-yet for a River that is only missing from the registry, and not-here for one that was there", () => {
+    const missing = {
+      registry: withoutRiver(registryWithRiver()),
+      capabilities: DESKTOP_CAPABILITIES,
+      hiddenViews: [],
+      failed: false,
     };
-    expect(
-      deriveRiverState({
-        registry: withoutRiver,
-        capabilities: DESKTOP_CAPABILITIES,
-        hiddenViews: [],
-        failed: false,
-      }),
-    ).toBe("not-here");
+    expect(deriveRiverState({ ...missing, hadRiver: false })).toBe("not-yet");
+    expect(deriveRiverState({ ...missing, hadRiver: true })).toBe("not-here");
+    // Whoever hid it, or saw it fail, waits for nothing.
+    expect(deriveRiverState({ ...missing, hiddenViews: ["journey"], hadRiver: false })).toBe(
+      "not-here",
+    );
+    expect(deriveRiverState({ ...missing, failed: true, hadRiver: false })).toBe("not-here");
   });
 
   it("returns not-here when the River view is hidden by this device's home", () => {
@@ -87,6 +94,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: ["journey"],
         failed: false,
+        hadRiver: false,
       }),
     ).toBe("not-here");
   });
@@ -107,6 +115,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: false,
+        hadRiver: false,
       }),
     ).toBe("not-here");
   });
@@ -118,6 +127,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: true,
+        hadRiver: false,
       }),
     ).toBe("not-here");
   });
@@ -129,6 +139,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: false,
+        hadRiver: false,
       }),
     ).toBe("there");
   });
@@ -143,7 +154,10 @@ describe("useRiverState", () => {
     const { result } = renderHook(() => useRiverState());
     expect(result.current).toBe("not-yet");
 
-    act(() => shellRegistryStore.setState({ registry: fullRegistry, failed: false }));
+    // The first answer, from before the drives are bound, and the one after it.
+    act(() => shellRegistryStore.getState().applyRegistry(withoutRiver(fullRegistry)));
+    expect(result.current).toBe("not-yet");
+    act(() => shellRegistryStore.getState().applyRegistry(fullRegistry));
     expect(result.current).toBe("there");
 
     act(() => riverFailureStore.getState().setFailed(true));
@@ -158,15 +172,8 @@ describe("useRiverState", () => {
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: [] })));
     expect(result.current).toBe("there");
 
-    act(() =>
-      shellRegistryStore.setState({
-        registry: {
-          ...fullRegistry,
-          views: fullRegistry.views.filter((view) => view.id !== "journey"),
-        },
-        failed: false,
-      }),
-    );
+    // It was there and went: nobody waits for that one.
+    act(() => shellRegistryStore.getState().applyRegistry(withoutRiver(fullRegistry)));
     expect(result.current).toBe("not-here");
   });
 });

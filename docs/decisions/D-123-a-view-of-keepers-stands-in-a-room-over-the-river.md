@@ -44,8 +44,9 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   `useApprovalShortcut`, `useBridgesShortcut`, and `useRecordingShortcut`, and `river-view.tsx`'s capture listener owns `Alt+1..5`
   everywhere while `<Ground>` stands — on the map, inside rooms, on surrounding shell chrome (sidebar/banners), and on non-editing
   open files (stone and full screen, through `file.leave`), while blocking under dialogs, typing fields, map modals, or a covered
-  shell. Non-room views (`Keeperbook`, `Companion`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
-  states unmount `<Ground>` and keep `Alt+1..5` live as view chords (macOS always keeps `⌘1..5` for views and `Alt+1..5` for flags;
+  shell. Non-room views (`Keeperbook`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
+  states unmount `<Ground>` and keep `Alt+1..5` live as view chords (since Story 4.3 the companion's own view stands over the ground, and
+  the flags have those keys there too; macOS always keeps `⌘1..5` for views and `Alt+1..5` for flags;
   `Alt+7` for Companion and `⌘6`/`Alt+6` for Notes stay active everywhere). The command palette and cheat sheet withhold `Alt+1..5`
   shortcut badges only while River flags own them.
 - **Every way in lands over the River (E01-REQ-08, E01-REQ-09, E01-REQ-10).** Raising keeper with the OS global summon hotkey leaves the
@@ -83,9 +84,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   id-only `room.place(ids)`), kept strictly in memory (`windowPlaceStore`, never `localStorage`/`sessionStorage`, never logged), cleared on
   lock (`clearWindowPlace`), and checked on unlock (`planWindowPlaceRestore`, falling back to the map's start when a room or node is gone).
 - **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
-  healthy), `"not-yet"` (shell registry not yet answered), and `"not-here"` (absent, hidden by the home, capability-gated, or failed). In
-  `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>` and the side menu stays visible (the override hook Epic 4
-  reads). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
+  healthy), `"not-yet"` (the shell registry has not answered, or has no River so far), and `"not-here"` (hidden by the home,
+  capability-gated, failed, or there before and gone). Rust answers first from before the drives are bound, without a River, and the River
+  joins a moment later on every computer, also on one without an account or a drive: that it is missing says nothing yet. A start that
+  is on its way to the River shows `Opening the river map…` until it is there, and no Chats that would go again; after the menu's five seconds,
+  or once there will be none, Chats. Whatever leads elsewhere meanwhile leads there. A view leaves the screen with the registry only if the
+  registry had it: the conversation is in none, and stays through every reading. In
+  `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>`; the side menu then stands by itself (Story 4.3, below). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
   & about › Debug mode), **Update** (Settings › Updates & about), and — on desktop only — **Quit** (through `@tauri-apps/plugin-process`
   `exit(0)` and Rust's save checks) beside **Retry**; `FeedsBoundary` isolates failing feature feeds so neither the map nor a standing room
   goes down; and a scanned pairing QR (`keeper://agents/pair`) opens a standalone lazy modal (`HqPairOfferDialog`) at the app root over
@@ -243,6 +248,28 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   still stands somewhere: the foot of the menu says all of it, Sync has its row and flag, and Messages says `Offline` in the place of its quiet
   reading. Refused: Chats offline before a sync in trouble, as something that goes by itself. A chat session the server ended reads as offline
   too, until keeper starts again. The menu is as it was.
+- **The side menu is hidden until somebody asks for it (Story 4.3: E04-REQ-04, E04-REQ-07).** The owner asked for it on 2026-12-26. One pure rule,
+  `sideMenuShows`, says whether it stands: by the choice of this device (a cookie read before the first drawing), and without one wherever
+  nothing else leads out: no River, Keeperbook's own view, a view whose room failed. A River that is only on its way shows nothing for five
+  seconds, so that no menu flashes at a start, and then the menu, so that nobody waits locked in. It was two at first: of 56 starts measured on a
+  laptop in daily use 24 needed over a second after the window was connected, those after an installation 2.5 to 3 s, one 3.2 s. After two of
+  the five the window says which keys show the menu, for they do at any moment. "There" is the map's bar and not the
+  registry's word: a chunk that hangs has no `Places`. A map without a drive has no stone for the list, so the list stands on it as it does
+  where the map failed. `Alt Shift B`, Options and Settings are one state, said once; where the menu stands anyway the chord says that. The
+  menu goes with its element: what only its Companion entry did, following the companion, is the window's now, and the focus it had goes
+  back to where it came from. The fold and its groups are another cookie and untouched. Told once on each device, until the
+  menu comes back by any way. Its code goes with Story 4.4, on a word of the owner's own.
+- **The conversation in the whole window stands over the same ground, without a rail (Story 4.3: E04-REQ-05).** The owner had chosen the rail on
+  2026-12-25 and chose "bez paska" on 2026-12-28. Its own bar has `Places` and the line, by the elements of a room's bar (`BarEnd`). The map
+  used to be unmounted under it; now it lies covered, so the list opens over it as over any room in full screen and something reads what the line
+  says. It is not one of `ROOMS`: it has a bar of its own, no size to choose on a stone (that is D-122's), and it is no step of Back, for between
+  stone and window only its rectangle changes. It keeps its element when the map comes, fails or is hidden: T3 Code's view is laid over a
+  part of it, and somebody may be writing there. What stood open on the covered map keeps its boxes, and two slots would speak over each other; both
+  hid the view for good, and are held by tests. What a mount of the map used to set back is set back by hand: which of the two the
+  companion's flag leads to, the unfolded search, the links that stood open on the stone. A dialog left on the covered map asks before
+  anything opens: `Places`, the search and the flags' keys lead out to it. It hears no key itself while nobody can see it, by the one helper
+  every dialog there uses (`lib/dialog-keys.ts`). Refused: mounting the map only for the list (nothing would read for the line, and the list
+  would come late), and a `Room` around the conversation (two bars). `Alt K` and `Alt 1` to `Alt 5` mean there what they mean in any view.
 - **What programs propose is decided on a stone, in plain words (Story 4.5).** The place `changes` lists what waits, and opens one in the
   stone's lazy body, by the pattern of Drafts. **No approval is given from a place** holds here too: a row, the flag and the notice only
   lead. One table says each operation (`src/lib/changes/words.ts`); what it does not know is said as it was sent, and every operation is

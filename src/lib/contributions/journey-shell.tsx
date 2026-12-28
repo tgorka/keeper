@@ -21,6 +21,7 @@ import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
+import { MenuMeanwhile } from "@/components/layout/menu-meanwhile";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { closeThisWindow } from "@/lib/close-report";
 import {
@@ -66,6 +67,7 @@ import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { coverRiver } from "@/lib/places/under-list";
+import { sideMenuKeys, toggleSideMenu } from "@/lib/side-menu";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
@@ -75,6 +77,7 @@ import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { sideMenuStore } from "@/lib/stores/side-menu";
 import { awaitField } from "@/lib/typed-ahead";
 
 export { companionShell, setSubjectLoaderForTest };
@@ -318,6 +321,11 @@ export const desktopJourneyShell: JourneyShell = {
   placesList,
   coverRiver,
   Line,
+  sideMenu: {
+    shown: () => sideMenuStore.getState().shown,
+    toggle: toggleSideMenu,
+    chord: sideMenuKeys,
+  },
   say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
@@ -389,6 +397,7 @@ export const phoneJourneyShell: JourneyShell = {
   ),
   placesList: undefined,
   Line: undefined,
+  sideMenu: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -432,6 +441,7 @@ export const detachedJourneyShell: JourneyShell = {
   nodeOfEntry: undefined,
   placesList: undefined,
   Line: undefined,
+  sideMenu: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   notes: undefined,
@@ -490,6 +500,7 @@ export function DesktopJourneyView({
         {...props}
         shell={shell}
         recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
+        meanwhile={props.detached ? undefined : <MenuMeanwhile />}
       />
       {shell.accounts && <AheadOfPress load={shell.accounts} />}
       {!props.detached && (
