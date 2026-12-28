@@ -4375,7 +4375,7 @@ async fn only_a_successful_discovery_that_omits_a_domain_leaves_it() {
     // The server answers again, without crew: the running task applies it.
     *lock(&world.routes.discovery) = Some(Ok(found(&["makidrive"])));
     for _ in 0..1000 {
-        if !held_here(&hq, "crew") {
+        if left_shown(&hq, "crew") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
