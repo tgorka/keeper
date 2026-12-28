@@ -571,9 +571,10 @@ promises that nothing else is in the way: where a change waits and one of the ot
   that is not made yet. They are the counts the quit question goes by. What is typed into a field that keeps nothing
   (the name of a new group, a setting) is not counted.
 - `waits` has one entry for each domain this device works in, without its name: file changes, graph changes, jobs,
-  commits, and live files that owe their server something. One change can be in two of these counts. Domains that are
-  not in the socket's reach are in it too. A domain that should be open and is not has five `null`s. A domain the person
-  left has no entry: nothing is sent from its copy any more.
+  commits, and live files that owe their server something. A file change counts until the server has its bytes, also
+  while it pauses after a refusal or nobody said what became of it. One change can be in two of these counts. Domains
+  that are not in the socket's reach are in it too. A domain that should be open and is not has five `null`s. A domain
+  the person left has no entry: nothing is sent from its copy any more.
 - Behind the window's lock page nothing can be typed, so such a window holds nothing, but for a text the disk refused.
 - The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
 

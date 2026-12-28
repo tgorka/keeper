@@ -1999,6 +1999,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
 /// A queue that waits, or one that cannot be read, with nothing else in the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn safe_to_close_is_not_safe_over_a_queue_that_waits_or_cannot_be_read() {
+    use keeper_files::queue::{Again, Pending};
     let mut replica = std::path::PathBuf::new();
     let (dir, headless, _) = keeperd_holding_seeded(&[], |path| {
         with_an_agent(path);
@@ -2017,20 +2018,50 @@ async fn safe_to_close_is_not_safe_over_a_queue_that_waits_or_cannot_be_read() {
     let files = replica.with_extension("files");
     std::fs::create_dir_all(&files).unwrap();
     let queue = keeper_files::Layout::under(&files).queue_file;
-    let put = |landed: bool| {
-        json!([{"request_id":"put","drive":"private",
-            "op":{"op":"create","entry_id":"entry","parent_id":"root","name":"private"},
-            "content_id":"id","size":1,"mtime_ms":null,"body":null,"landed":landed}])
-        .to_string()
+    // Sent, and nobody said what became of it: there is no more of it on the disk.
+    let unanswered: Pending = serde_json::from_value(json!({
+        "request_id":"put","drive":"private",
+        "op":{"op":"create","entry_id":"entry","parent_id":"root","name":"private"},
+        "content_id":"id","size":1,"mtime_ms":null,"body":null}))
+    .unwrap();
+    let landed = Pending {
+        landed: true,
+        ..unanswered.clone()
     };
-    for (content, status) in [
-        (put(false), "blocked"),
-        (put(true), "safe"),
-        ("cut off in the mid".to_owned(), "unknown"),
+    let refused = Pending {
+        refused: Some("name taken".into()),
+        ..unanswered.clone()
+    };
+    // Refused without a decision: not asked again for the next hour.
+    let pauses = Pending {
+        again: Some(Again {
+            code: "sync.validator_error".into(),
+            times: 9,
+            since_ms: 0,
+            at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            unsent: true,
+        }),
+        ..unanswered.clone()
+    };
+    for (case, puts, status, files) in [
+        ("unanswered", vec![&unanswered], "blocked", 1),
+        ("refused", vec![&refused], "blocked", 1),
+        ("pauses", vec![&pauses], "blocked", 1),
+        ("the server has it", vec![&landed], "safe", 0),
+        (
+            "all of them",
+            vec![&landed, &pauses, &refused, &unanswered],
+            "blocked",
+            3,
+        ),
     ] {
-        std::fs::write(&queue, content).unwrap();
-        assert_eq!(check().await.unwrap()["status"], status);
+        std::fs::write(&queue, serde_json::to_vec(&puts).unwrap()).unwrap();
+        let answer = check().await.unwrap();
+        assert_eq!(answer["status"], status, "{case}");
+        assert_eq!(answer["waits"][0]["files"], files, "{case}");
     }
+    std::fs::write(&queue, "cut off in the mid").unwrap();
+    assert_eq!(check().await.unwrap()["status"], "unknown");
     wire.close().await;
     drop(headless.stop().await);
 }
