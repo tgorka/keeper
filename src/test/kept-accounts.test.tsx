@@ -284,7 +284,10 @@ it.each([
   expect(kept()).toHaveLength(left);
 });
 
-it("goes with the archive also where it was kept beside another draft of its room", async () => {
+it.each([
+  ["goes with the archive", true],
+  ["stays after a plain sign-out, for that account alone,", false],
+])("%s also where it was kept beside another draft of its room", async (_, deleteArchive) => {
   const draft = {
     ...{ accountId: "a", accountUserId: "@ana:h", hueIndex: 0, roomId: "!r" },
     ...{ displayName: "Family", network: null, body: "As it was", updatedTs: 0 },
@@ -306,9 +309,12 @@ it("goes with the archive also where it was kept beside another draft of its roo
   expect(kept()).toEqual([["Message for Family", WORDS]]);
   expect([...keeper.disk.values()].map(({ text }) => text.nodeId)).toEqual(["matrix:@ana:h"]);
   expect(list()).toBeVisible();
-  await signOut(true);
-  expect(kept()).toEqual([]);
+  await signOut(deleteArchive);
+  expect(kept()).toHaveLength(deleteArchive ? 0 : 1);
   expect(list()).toBeNull();
+  act(() => accountsStore.getState().addAccount(account("a2", "@ana:h")));
+  if (deleteArchive) expect(list()).toBeNull();
+  else expect(list()).toBeVisible();
   vi.mocked(ipc.loadDraft).mockResolvedValue(null);
   vi.mocked(ipc.listPendingDrafts).mockResolvedValue([]);
 });

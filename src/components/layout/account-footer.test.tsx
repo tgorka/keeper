@@ -391,8 +391,11 @@ describe("AccountFooter", () => {
         /never synced and decrypted before you sign out is not recoverable/i,
       ),
     ).toBeInTheDocument();
+    // What goes: `registry.rs`, `delete_account_drops_its_drafts` and `…_its_outbox_rows`. What stays: `kept-accounts.test.tsx`.
     expect(dialog).toHaveTextContent(
-      "What you typed and have not sent stays on this device too, and only this account sees it when you sign in again.",
+      "Drafts in its chats and messages that have not gone out yet are deleted from this device. " +
+        "Other text you typed and have not sent, such as an answer in a thread or an edited message, stays on it, " +
+        "and only this account sees it when you sign in again.",
     );
   });
 
