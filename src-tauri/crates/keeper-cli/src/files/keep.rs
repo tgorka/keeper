@@ -227,7 +227,12 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
                 }
                 Err(error) => files_failure(&error),
             };
-            answer(&pass);
+            // A file it kept may have become private since the last pass.
+            let told = door.without(url, &source, pass.clone());
+            match told {
+                Ok(told) => answer(&told.unwrap_or_else(|| json!({"ok": pass["ok"]}))),
+                Err(error) => answer(&failure("replica", &error.to_string())),
+            }
             if keep.once {
                 return if pass["ok"] != true {
                     super::exit_code(&pass)

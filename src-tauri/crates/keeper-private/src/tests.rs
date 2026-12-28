@@ -5264,14 +5264,74 @@ fn a_private_file_of_the_root_is_in_no_list_of_paths_and_in_no_error() {
     let open = json!({"pinned": {"arrived": ["readme"], "left_out": [], "tags": ["testament"]}});
     assert_eq!(told, Some(open));
     world.named("dshut", "shut.md", "root", "Words. #private\n", true);
-    let failed = |key: &str| json!({"round_error": {"ok": false, key: "shut.md is left out"}});
-    for key in ["detail", "error"] {
-        assert_eq!(without(failed(key)), None, "{key}");
+    let (entry, content) = (id("dshut"), content_id(b"Words. #private\n"));
+    for named in ["shut.md", &entry, &content] {
+        for key in ["detail", "error"] {
+            let failed = json!({"card": {"ok": false, key: format!("it is of ({named}).")}});
+            assert_eq!(without(failed), None, "{key}: {named}");
+        }
     }
 }
 
-/// What waited here to be sent may be private, and nobody can tell before its row has come back
-/// and its text was read.
+/// Why the saves here could not be sent is a sentence about any file: only its code is told.
+#[test]
+fn why_nothing_was_sent_is_told_by_its_code_and_hides_nothing_else() {
+    let world = World::new();
+    world.named("dshut", "shut.md", "root", "Words. #private\n", true);
+    let shut = id("dshut");
+    let answer = json!({
+        "entries": ["a.md"],
+        "flush_error": {"ok": false, "code": "storage",
+            "error": format!("storage: 8 conflict copies of {shut} were refused")},
+        "round_error": {"ok": false, "code": "left_out", "error": "shut.md is left out",
+            "detail": {"path": "shut.md"}},
+        // Only the top of an answer says what was sent.
+        "node": {"flushed": "yes", "flush_error": "none"},
+    });
+    let told = world.door.without(SERVER, &world.source, answer);
+    let expected = json!({
+        "entries": ["a.md"],
+        "flush_error": {"ok": false, "code": "storage"},
+        "round_error": {"ok": false, "code": "left_out"},
+        "node": {"flushed": "yes", "flush_error": "none"},
+    });
+    assert_eq!(told.expect("the rows are read"), Some(expected));
+    // The jobs say a sentence for each domain.
+    let jobs = json!({"flush_error": ["mine: offline", format!("mine: {shut} is refused")]});
+    let told = world.door.without(SERVER, &world.source, jobs);
+    let expected = json!({"flush_error": ["mine: offline"]});
+    assert_eq!(told.expect("the rows are read"), Some(expected));
+}
+
+/// A node that was private once is known by the graph's ledger: a device without it cannot tell.
+#[test]
+fn a_preview_of_the_graph_needs_the_graphs_ledger_here() {
+    let world = World::five();
+    let event = id("evown");
+    let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+        "detail": null, "expected": [], "plan": {"target_event_id": event,
+            "target_delta_digest": "d", "target_graph_seq": "1", "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update",
+                "after_value": {"id": id("nopen"), "title": "Standup", "properties": {}}}]}});
+    *world.tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+    let ask = || {
+        let asked = json!({"version": 1, "context_id": null, "event_id": event});
+        let lesser = world.lesser();
+        lesser.replica.remote_query("graph.preview_reversal", asked)
+    };
+    assert_eq!(ask().expect("all of it is here").len(), 1);
+    world
+        .tables
+        .ungranted
+        .lock()
+        .expect("ungranted")
+        .push("kg_events".to_owned());
+    let answer = ask();
+    assert!(is_unread(&answer), "{answer:?}");
+}
+
+/// What waited here to be sent may be private. Of a file whose row has not come back, or whose text
+/// cannot be read, only how it went is told.
 #[test]
 fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
     let world = World::new();
@@ -5288,11 +5348,17 @@ fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
         json!({"entry_id": id(entry), "content_id": content_id(text.as_bytes()),
             "outcome": "sent", "size": text.len()})
     };
+    let gone = content_id(b"Words nobody has.\n");
+    world.named("dgone", "gone.md", "root", "Words nobody has.\n", false);
+    world.shelf.there.lock().expect("there").remove(&gone);
     let open = sent("dopen", "Words.\n");
+    let read_now = sent("daway", "Words nobody read here.\n");
     let answer = json!({"flushed": [
         open,
         sent("dshut", "Words. #private\n"),
-        sent("daway", "Words nobody read here.\n"),
+        read_now,
+        sent("dgone", "Words nobody has.\n"),
+        sent("nobody", "Words nobody has either.\n"),
         sent("nobody", "Words. #private\n"),
         // A save that is lost is said, and not which one it was.
         {"entry_id": id("nobody"), "content_id": content_id(b"a"), "size": 1,
@@ -5300,6 +5366,7 @@ fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
     ], "drive": "notes"});
     let told = world.door.without(SERVER, &world.source, answer);
     let lost = json!({"outcome": "dropped", "dropped": "source_gone"});
-    let expected = json!({"flushed": [open, lost], "drive": "notes"});
+    let untold = json!({"outcome": "sent"});
+    let expected = json!({"flushed": [open, read_now, untold, untold, lost], "drive": "notes"});
     assert_eq!(told.expect("the rows are read"), Some(expected));
 }

@@ -25,6 +25,8 @@ pub struct Tables {
     pub remote: Mutex<Vec<Row>>,
     /// What [`Replica::granted`] answers, whatever is asked.
     pub granted: Mutex<Vec<String>>,
+    /// The tables none of whose units is held here.
+    pub ungranted: Mutex<Vec<String>>,
     /// The rows the next round brings: they are at the server, and not here.
     pub coming: Mutex<Vec<(String, Value)>>,
     /// The server answers no round.
@@ -67,6 +69,7 @@ impl Tables {
             revision: AtomicUsize::new(1),
             remote: Mutex::default(),
             granted: Mutex::default(),
+            ungranted: Mutex::default(),
             coming: Mutex::default(),
             is_unheard: AtomicBool::new(false),
             state: watch::Sender::new(ReplicaState {
@@ -229,7 +232,12 @@ impl Replica for Tables {
         Ok(Vec::new())
     }
     /// Every unit there is.
-    fn granted(&self, _: &str, _: &str) -> Result<Vec<String>, ReplicaError> {
+    fn granted(&self, table: &str, _: &str) -> Result<Vec<String>, ReplicaError> {
+        let ungranted = self.ungranted.lock();
+        let ungranted = ungranted.unwrap_or_else(PoisonError::into_inner);
+        if ungranted.iter().any(|held| held == table) {
+            return Ok(Vec::new());
+        }
         Ok(self
             .granted
             .lock()

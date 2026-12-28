@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use keeper_graph_protocol::is_ulid;
 use keeper_graph_protocol::private::{is_private, judge, Judged};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::hidden::{EntryMeta, Hidden, Roles};
@@ -43,9 +43,12 @@ const PATHS: [&str; 9] = [
     "removed",
 ];
 
-/// What became of the saves that waited on this device, a list of reports. A file of them whose row
-/// has not come here, or whose text nobody has read, is one nobody can tell of.
+/// What became of the saves that waited on this device, a list of reports at the top of an answer. A
+/// file of them whose row has not come here, or whose text nobody has read, is one nobody can tell of.
 const SENT: &str = "flushed";
+/// Why the saves could not be sent, or a round failed, at the top of an answer. Its sentence may be
+/// about any file, by its name, its id or a part of its path: the code says enough.
+const FAILED: [&str; 2] = ["flush_error", "round_error"];
 /// How a save ends that is lost: that is said also where it cannot be said which one it was.
 const LOST: [&str; 2] = ["dropped", "refused"];
 
@@ -69,6 +72,15 @@ pub(crate) fn ids(text: &str) -> Vec<&str> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|part| part.len() < text.len() && is_ulid(part));
     whole.into_iter().chain(parts).collect()
+}
+
+/// The entries of the reports in `answer` of what was sent ([`SENT`]).
+pub(crate) fn sent_entries(answer: &Value) -> HashSet<String> {
+    let reports = answer.get(SENT).and_then(Value::as_array);
+    let entries = reports.into_iter().flatten();
+    entries
+        .filter_map(|report| report.get("entry_id")?.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Every id anywhere in `value`.
@@ -116,7 +128,7 @@ impl Sight<'_> {
         }
         ids(text).into_iter().any(|id| self.is_out(id))
             || self.hidden.contents.contains(text)
-            || (SENTENCES.contains(&key) && self.hidden.path_in(text))
+            || (SENTENCES.contains(&key) && self.is_named_in(text))
             || (self.from_elsewhere && has_the_mark(text))
     }
 
@@ -136,6 +148,16 @@ impl Sight<'_> {
             Value::Array(pair) => pair.iter().any(is_out),
             value => is_out(value),
         }
+    }
+
+    /// Whether a sentence names something left out: by its path, its id or its text's.
+    fn is_named_in(&self, sentence: &str) -> bool {
+        self.hidden.path_in(sentence)
+            || sentence.split_whitespace().any(|word| {
+                let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                self.hidden.contents.contains(word)
+                    || ids(word).into_iter().any(|id| self.is_out(id))
+            })
     }
 
     /// Whether the fields of one object say something of what is left out,
@@ -322,13 +344,36 @@ impl Sight<'_> {
     /// `value` without the members of its lists that say something of what is
     /// left out; `None` when it is itself about that.
     pub(crate) fn without(&self, value: Value) -> Option<Value> {
-        self.without_in("", value, false)
+        let mut fields = match value {
+            Value::Object(fields) if !self.from_elsewhere => fields,
+            value => return self.without_in("", value, false),
+        };
+        let sent = fields.remove(SENT).map(|reports| self.sent(reports));
+        let failed = FAILED.map(|key| (key, fields.remove(key)));
+        let mut told = self.without_in("", Value::Object(fields), false)?;
+        if let Some(fields) = told.as_object_mut() {
+            fields.extend(sent.map(|sent| (SENT.to_owned(), sent)));
+            let failed = failed.into_iter().filter_map(|(key, why)| {
+                let why = match why? {
+                    Value::Object(why) => {
+                        let said = ["ok", "code"].map(|key| Some((key, why.get(key)?.clone())));
+                        json!(said.into_iter().flatten().collect::<BTreeMap<_, _>>())
+                    }
+                    // The jobs module says a sentence for each domain.
+                    Value::Array(mut all) => {
+                        all.retain(|one| one.as_str().is_some_and(|one| !self.is_named_in(one)));
+                        Value::Array(all)
+                    }
+                    _ => return None,
+                };
+                Some((key.to_owned(), why))
+            });
+            fields.extend(failed);
+        }
+        Some(told)
     }
 
     fn without_in(&self, key: &str, value: Value, inherited_holds_none: bool) -> Option<Value> {
-        if key == SENT && !self.from_elsewhere {
-            return Some(self.sent(value));
-        }
         match value {
             Value::String(text) if self.text("", &text) => None,
             Value::Array(all) => Some(Value::Array(
@@ -349,15 +394,15 @@ impl Sight<'_> {
         }
     }
 
-    /// The reports of [`SENT`] on files that are known here and open, and of the others that one was
-    /// lost.
+    /// The reports of [`SENT`] on files that are known here and open. Of one nobody can tell yet
+    /// only how it went, and of a private one nothing, but that it was lost.
     fn sent(&self, reports: Value) -> Value {
         let strict = Sight {
             also: self.also.clone(),
             from_elsewhere: true,
             ..*self
         };
-        let lost = |report: &Value| {
+        let how = |report: &Value| {
             let outcome = report.get("outcome")?.as_str()?;
             let why = report.get("dropped").and_then(Value::as_str);
             let mut told = Map::new();
@@ -365,16 +410,27 @@ impl Sight<'_> {
             if let Some(why) = why {
                 told.insert("dropped".to_owned(), Value::from(why));
             }
-            LOST.contains(&outcome).then_some(Value::Object(told))
+            let is_said = LOST.contains(&outcome) || !self.is_known_private(report);
+            is_said.then_some(Value::Object(told))
         };
         let Value::Array(reports) = reports else {
             return Value::Array(Vec::new());
         };
         let told = reports.into_iter().filter_map(|report| {
-            let lost = lost(&report);
-            strict.without(report).or(lost)
+            let how = how(&report);
+            strict.without(report).or(how)
         });
         Value::Array(told.collect())
+    }
+
+    /// Whether the file a report is of is private, and not only unread or not here yet.
+    fn is_known_private(&self, report: &Value) -> bool {
+        let of = |key: &str| report.get(key).and_then(Value::as_str);
+        let is_shut = |entry: &str| {
+            self.hidden.entries.contains(entry) && !self.hidden.waiting.contains(entry)
+        };
+        of("entry_id").is_some_and(is_shut)
+            || of("content_id").is_some_and(|content| self.judged.open(content) == Some(false))
     }
 
     fn fields(

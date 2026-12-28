@@ -1090,12 +1090,10 @@ fn releases_answer(
 fn through(
     args: &Args,
     source: &Source,
+    door: &keeper_private::Door,
     command: &Command,
     answer: impl FnOnce() -> Result<Value, Value>,
 ) -> Result<Value, Value> {
-    let token = token(args)?;
-    let sources = std::slice::from_ref(source);
-    let door = shut::door_over(&args.state, &args.url, sources, Some(&token));
     let refused = |error: OpError| failure(&error.reason, &error.detail);
     let unknown = |error: ReplicaError| failure("replica", &error.to_string());
     let place = match command {
@@ -1167,7 +1165,21 @@ fn run(args: &Args, command: &Command) -> Value {
             | Command::Releases { .. } => None,
             _ => Some(files.on_round().map_err(|e| files_failure(&e))),
         };
-        let mut answer = through(args, &source, command, || {
+        // The files as this verb holds them: what it just put is read where it lies.
+        let judged = FilesBinding {
+            server: args.url.clone(),
+            domain: args.database.clone(),
+            open: opener(
+                url.to_owned(),
+                source.clone(),
+                transfer.clone(),
+                Layout::under(&args.state),
+                args.state.clone(),
+                args.opening.cache_bytes,
+            ),
+        };
+        let door = shut::door(&args.state, vec![judged]);
+        let mut answer = through(args, &source, &door, command, || {
             let mut answer = answer(&files, command)?;
             if let Some(flush_error) = flush_error {
                 answer["flush_error"] = flush_error;

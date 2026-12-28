@@ -23,8 +23,8 @@ use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
 use crate::told::{
     all_ids, cmp_decimal, filter_evidence_snapshot, filter_files_history, is_canonical_decimal,
-    is_positive_decimal, prev_decimal, validate_event_ops, validate_history_event, EntryHistory,
-    HistoryQuery, HistoryReplay, Sight,
+    is_positive_decimal, prev_decimal, sent_entries, validate_event_ops, validate_history_event,
+    EntryHistory, HistoryQuery, HistoryReplay, Sight,
 };
 use crate::{let_in, Agreement};
 
@@ -529,7 +529,28 @@ impl Door {
         source: &Source,
         answer: Value,
     ) -> Result<Option<Value>, ReplicaError> {
+        self.read_sent(server, source, &answer)?;
         self.look(server, source, |sight| sight.without(answer))
+    }
+
+    /// What was just sent from here is mostly unread yet: read it for a moment, to tell of it.
+    fn read_sent(&self, server: &str, source: &Source, answer: &Value) -> Result<(), ReplicaError> {
+        let sent = sent_entries(answer);
+        if sent.is_empty() {
+            return Ok(());
+        }
+        let (domain, replica) = (source.database.as_str(), source.replica.as_ref());
+        let hidden = self.inner.current(server, domain, replica)?;
+        let unread = hidden.unread.iter();
+        let waits: Vec<Unread> = unread
+            .filter(|unread| sent.contains(&unread.entry))
+            .cloned()
+            .collect();
+        if !waits.is_empty() {
+            let inner = &self.inner;
+            inner.bring_for(server, domain, &waits, MOST, waits.len(), FETCH_LOOKS);
+        }
+        Ok(())
     }
 
     /// Whether nothing at all is left out of `source`: then what reads it whole
