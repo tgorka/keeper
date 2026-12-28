@@ -2045,9 +2045,14 @@ async fn a_renewal_outlasting_check_is_finished() {
         &SCOPES,
         "2027-02-21T00:00:00.000Z",
     );
-    std::fs::write(scene.bin.join("issue.sleep"), "1").expect("a pause");
-    let provider = provider_timed(&scene, |timing| timing.check = Duration::from_millis(300));
+    // It stands still until it is let go. Before it is begun keeper finds the
+    // server, which `check`'s 2 s are for too.
+    let hold = scene.bin.join("issue.hold");
+    std::fs::write(&hold, "").expect("a hold");
+    let provider = provider_timed(&scene, |timing| timing.check = Duration::from_secs(2));
     assert_eq!(provider.check().await, Err(CompanionError::Unreachable));
+    assert_eq!(scene.argv().last(), Some(&issue_argv(&scene)), "begun");
+    std::fs::remove_file(&hold).expect("let go");
     // Generous: it ends as soon as it is done, and a busy machine is slow to start programs.
     for _ in 0..1200 {
         let stored = scene.record().expect("kept")["sessionId"] == "session-slow";

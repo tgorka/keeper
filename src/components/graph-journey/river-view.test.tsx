@@ -36,21 +36,36 @@ import type {
 } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { openProposedTexts } from "@/lib/open-setting";
 import { conversationVm, neighboursOf } from "@/lib/places/conversation";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { keepQuiet } from "@/lib/quiet";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
 import { companionStore } from "@/lib/stores/companion";
 import { afterKeysReleased, followKeys } from "@/lib/stores/companion-inside";
+import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  askedTextsStore,
+  proposedTextsStoneStore,
+  resetProposedTextsStoneForTest,
+} from "@/lib/stores/proposed-texts";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { overviewFixture } from "@/test/drives-sync-fixture";
 import {
   findNodes,
+  HOME_DOMAIN,
+  HOME_IDS,
   RIVER_DOMAIN,
+  RIVER_DRIVES,
   RIVER_IDS,
   riverFrame,
   riverLeafText,
   riverViewNode,
+  TEAM_IDS,
 } from "../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import { ASK_NOT_OPENED, ASK_TIMED_OUT, ASKS_WITHIN_MS, askAbout } from "./ask-about";
@@ -119,6 +134,11 @@ function fakeClient(domains: DomainVm[] = [RIVER_DOMAIN]): Fake {
         return { domains };
       }
       if (operation === "graph.find") return findNodes(input as GraphFindInput);
+      if (operation === "link.resolve") {
+        const { link } = input as { link: string };
+        const [, domain, node] = /^keeper:\/\/d\/([^/]+)\/node\/(.+)$/.exec(link) ?? [];
+        return { kind: "node", server: RIVER_DOMAIN.server, domain, node };
+      }
       if (operation === "graph.view_node") {
         return riverViewNode(input as ViewNode);
       }
@@ -245,11 +265,392 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
   });
 
   it("says no drive is on this device, with Settings › Drives and a breadcrumb", async () => {
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    settingsUiStore.getState().clearReveal();
     fakeClient([]);
     render(<RiverView />);
     expect(await screen.findByText("No drive is on this device.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Settings › Drives" })).toBeInTheDocument();
+    const driveSettings = screen.getByRole("button", { name: "Settings › Drives" });
+    expect(driveSettings).toBeInTheDocument();
     expect(within(breadcrumb()).getByText("No drive")).toBeInTheDocument();
+
+    fireEvent.click(driveSettings);
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(settingsUiStore.getState().reveal).toEqual({ section: "sync", focusId: null });
+    settingsUiStore.getState().clearReveal();
+  });
+
+  it("opens waiting proposed texts right on their folder stone without Settings and closes on folder change (E02-REQ-06)", async () => {
+    resetProposedTextsStoneForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    settingsUiStore.getState().clearReveal();
+    fakeClient();
+    const onChangedSpy = vi.fn();
+    const FakeFolderTexts = ({
+      at,
+      onClose,
+      onChanged,
+    }: {
+      at: { server: string; domain: string; folder: string; title: string };
+      onClose: () => void;
+      onChanged: () => void;
+    }) => (
+      <div data-testid="fake-folder-texts">
+        <span>{`Review ${at.folder} (${at.domain})`}</span>
+        <button type="button" onClick={onClose}>
+          Back to folder
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onChangedSpy();
+            onChanged();
+          }}
+        >
+          Trigger change
+        </button>
+      </div>
+    );
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => FakeFolderTexts,
+    };
+    // Seed a waiting folder matching RIVER_IDS.root's exact (server, domain, id) AND a colliding bare id on another server.
+    proposedTextsStoneStore.getState().setFolders([
+      {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        id: RIVER_IDS.root,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.root}`,
+        title: "Root",
+        count: 4,
+        newest: "j1",
+        newestAtMs: 1_000,
+      },
+      {
+        server: "https://other-server.example",
+        domain: RIVER_DOMAIN.domain,
+        id: RIVER_IDS.root,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.root}`,
+        title: "Root",
+        count: 9,
+        newest: "j2",
+        newestAtMs: 1_000,
+      },
+    ]);
+
+    try {
+      render(<RiverView shell={shell} />);
+      const barButton = await screen.findByRole("button", { name: "4 texts wait for you" });
+      expect(barButton).toBeInTheDocument();
+      // Colliding entry from another server must NOT appear!
+      expect(screen.queryByRole("button", { name: /9 texts wait/ })).toBeNull();
+
+      fireEvent.click(barButton);
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `Review ${RIVER_IDS.root} (${RIVER_DOMAIN.domain})`,
+      );
+      // Sort and Filter controls stay hidden while inline review is open.
+      expect(screen.queryByLabelText("Sort files")).toBeNull();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(settingsUiStore.getState().reveal).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Trigger change" }));
+      expect(onChangedSpy).toHaveBeenCalledTimes(1);
+
+      // Closing returns focus directly to the waiting-texts bar button (not the stone rim).
+      fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
+      expect(screen.queryByTestId("fake-folder-texts")).toBeNull();
+      const restoredBar = await screen.findByRole("button", { name: "4 texts wait for you" });
+      await waitFor(() => expect(restoredBar).toHaveFocus());
+
+      // Reopen, clear waiting folders so none wait, and close: focus falls back to the stone button.
+      fireEvent.click(restoredBar);
+      expect(await screen.findByTestId("fake-folder-texts")).toBeInTheDocument();
+      act(() => proposedTextsStoneStore.getState().setFolders([]));
+      fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
+      await waitFor(() => expect(button(RIVER_IDS.root)).toHaveFocus());
+    } finally {
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("focuses Back to folder and closes on Escape when the lazy FolderTextsPanel chunk fails to load", async () => {
+    const fake = fakeClient();
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => {
+        throw new Error("chunk unavailable");
+      },
+    };
+    proposedTextsStoneStore.getState().setFolders([
+      {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        id: RIVER_IDS.notes,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.notes}`,
+        title: "Notes",
+        count: 2,
+        newest: "j1",
+        newestAtMs: 1_000,
+      },
+    ]);
+    try {
+      await opened(fake, shell);
+      // A folder with one above it, which an arrow on the map leads to.
+      await travel(RIVER_IDS.notes);
+      fireEvent.click(await screen.findByRole("button", { name: "2 texts wait for you" }));
+      expect(await screen.findByText("This could not be loaded.")).toBeInTheDocument();
+      const backBtn = screen.getByRole("button", { name: "Back to folder" });
+      await waitFor(() => expect(backBtn).toHaveFocus());
+      // An arrow here is not for the map, which would leave the folder by it.
+      const asked = fake.rivers.length;
+      fireEvent.keyDown(backBtn, { key: "ArrowLeft" });
+      await act(async () => {});
+      expect(fake.rivers).toHaveLength(asked);
+      expect(screen.getByText("This could not be loaded.")).toBeInTheDocument();
+      fireEvent.keyDown(backBtn, { key: "Escape" });
+      expect(screen.queryByText("This could not be loaded.")).toBeNull();
+      const restoredBar = await screen.findByRole("button", { name: "2 texts wait for you" });
+      await waitFor(() => expect(restoredBar).toHaveFocus());
+    } finally {
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("uncovers a hidden drive before opening inline proposed texts and cleans up on travel failure", async () => {
+    resetRequestedPlaceForTest();
+    const fake = fakeClient(RIVER_DRIVES);
+    const secondDrive = RIVER_DRIVES[1];
+    const FakeFolderTexts: NonNullable<
+      Awaited<ReturnType<NonNullable<JourneyShell["folderTexts"]>>>
+    > = ({ at, onClose }) => (
+      <div data-testid="fake-folder-texts">
+        <span>{`Review ${at.folder} (${at.domain})`}</span>
+        <button type="button" onClick={onClose}>
+          Back to folder
+        </button>
+      </div>
+    );
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => FakeFolderTexts,
+    };
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={shell} />);
+      await screen.findByRole("list", { name: "All drives entries" });
+
+      // Hide the second drive via its drive toggle pill.
+      const toggle = within(screen.getByRole("group", { name: "Drives" })).getByRole("button", {
+        name: secondDrive.domain,
+      });
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "false"));
+
+      // Request proposed texts on a folder in the hidden second drive: River uncovers it and opens inline review.
+      const targetId = TEAM_IDS.wiki;
+      openProposedTexts({
+        server: secondDrive.server,
+        domain: secondDrive.domain,
+        folder: targetId,
+        link: `keeper://d/${secondDrive.domain}/node/${targetId}`,
+        title: "Wiki",
+      });
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `Review ${targetId} (${secondDrive.domain})`,
+      );
+      expect(proposedTextsStoneStore.getState().openFolder).toMatchObject({
+        server: secondDrive.server,
+        domain: secondDrive.domain,
+        folder: targetId,
+      });
+
+      // The folder is found, but the way to it fails: it says so, and nothing opens or stays waiting.
+      fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
+      expect(screen.queryByTestId("fake-folder-texts")).toBeNull();
+      const askForSessions = () =>
+        openProposedTexts({
+          server: secondDrive.server,
+          domain: secondDrive.domain,
+          folder: TEAM_IDS.sessions,
+          link: `keeper://d/${secondDrive.domain}/node/${TEAM_IDS.sessions}`,
+          title: "Session records",
+        });
+      const drawn = fake.frame;
+      // `locateLink` asks for a frame of one; what the map draws is asked for whole.
+      fake.frame = (input) => {
+        if (input.budget !== 1) throw STORAGE_FAILED;
+        return drawn(input);
+      };
+      askForSessions();
+      expect(await screen.findByRole("alert")).toHaveTextContent(STORAGE_FAILED.message);
+      expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
+
+      fake.frame = drawn;
+      askForSessions();
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `Review ${TEAM_IDS.sessions} (${secondDrive.domain})`,
+      );
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("opens a folder's proposed texts while another drive cannot be read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    resetRequestedPlaceForTest();
+    const [first, second] = RIVER_DRIVES;
+    const fake = fakeClient([first, second]);
+    fake.frame = (input) => {
+      if (input.target.domain === second.domain) throw STORAGE_FAILED;
+      return riverFrame(input);
+    };
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => (props) => <p data-testid="fake-folder-texts">{props.at.folder}</p>,
+    };
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={shell} />);
+      // The map is drawn, and says so of the other drive: that is no failed journey.
+      expect(await screen.findByText(`keeper could not read ${second.domain} here.`)).toBeVisible();
+      openProposedTexts({
+        server: first.server,
+        domain: first.domain,
+        folder: RIVER_IDS.journal,
+        link: `keeper://d/${first.domain}/node/${RIVER_IDS.journal}`,
+        title: "Journal",
+      });
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(RIVER_IDS.journal);
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  /** The texts of a folder as one line, with what the panel is told. */
+  const texts: JourneyShell = {
+    ...desktopJourneyShell,
+    folderTexts: async () => (props) => (
+      <div data-testid="fake-folder-texts">
+        {`${props.at.folder}${props.several ? ` in ${props.at.domain}` : ""}`}
+        <button type="button" onClick={props.onChanged}>
+          Approve
+        </button>
+      </div>
+    ),
+  };
+  const lead = (drive: DomainVm, folder: string) =>
+    openProposedTexts({
+      ...drive,
+      folder,
+      link: `keeper://d/${drive.domain}/node/${folder}`,
+      title: folder,
+    });
+
+  it("opens the texts of a drive's own folder, which the map folds into its root", async () => {
+    resetRequestedPlaceForTest();
+    fakeClient([RIVER_DOMAIN, HOME_DOMAIN]);
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={texts} />);
+      await screen.findByRole("list", { name: "All drives entries" });
+      lead(HOME_DOMAIN, HOME_IDS.folder);
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `${HOME_IDS.folder} in ${HOME_DOMAIN.domain}`,
+      );
+      expect(crumbs()).toEqual(["All drives"]);
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("reads the folder it stands on again after a decision, not where it last failed to go", async () => {
+    resetRequestedPlaceForTest();
+    const fake = fakeClient();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      await opened(fake, texts);
+      fake.fail = STORAGE_FAILED;
+      fireEvent.click(button(RIVER_IDS.notes));
+      await screen.findByRole("alert");
+      fake.fail = null;
+      lead(RIVER_DOMAIN, RIVER_IDS.root);
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(RIVER_IDS.root);
+      const asked = fake.rivers.length;
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(fake.rivers.length).toBeGreaterThan(asked));
+      expect(last(fake.rivers)?.focus ?? RIVER_IDS.root).toBe(RIVER_IDS.root);
+      await waitFor(() => expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("river"));
+      expect(screen.getByTestId("fake-folder-texts")).toBeInTheDocument();
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("lets a journey go on that began while a decision was on its way", async () => {
+    resetRequestedPlaceForTest();
+    const fake = fakeClient();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      await opened(fake, texts);
+      lead(RIVER_DOMAIN, RIVER_IDS.root);
+      const approve = await screen.findByRole("button", { name: "Approve" });
+      const { promise, open } = gate();
+      fake.riverGate = promise;
+      fireEvent.click(button(RIVER_IDS.notes));
+      fireEvent.click(approve);
+      fake.riverGate = null;
+      open();
+      await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("has the texts in Settings where the map has not their drive", async () => {
+    resetRequestedPlaceForTest();
+    fakeClient();
+    homeStore.setState({ home: null, settled: true });
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={texts} />);
+      await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+      act(() => {
+        lead(HOME_DOMAIN, HOME_IDS.folder);
+      });
+      await waitFor(() => expect(primaryViewStore.getState().view).toBe("settings"));
+      expect(askedTextsStore.getState().folder).toBe(HOME_IDS.folder);
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+      settingsUiStore.getState().clearReveal();
+    }
+  });
+
+  it("gives the stone the focus when a lead finds nothing and nobody has it", async () => {
+    resetRequestedPlaceForTest();
+    fakeClient();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={texts} />);
+      await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+      (document.activeElement as HTMLElement | null)?.blur();
+      act(() => {
+        landOnRiverNodeNow(`keeper://d/${HOME_DOMAIN.domain}/node/${HOME_IDS.folder}`);
+      });
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+      await waitFor(() => expect(button(RIVER_IDS.root)).toHaveFocus());
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
   });
 
   it("shows a loading crumb while the drives are read, never 'No drive'", async () => {
@@ -1975,9 +2376,9 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     });
     await opened(fake, { ...shell, places: port });
 
-    // Open the drawn conversation stone via Options -> Conversation.
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    // Open the drawn conversation stone via Places -> Conversation.
+    fireEvent.click(document.querySelector(".journey-places") as HTMLElement);
+    fireEvent.click(await screen.findByRole("button", { name: /^Conversation/ }));
     const drawnFace = await screen.findByTestId("mock-drawn-face");
 
     const pressAltA = (el: HTMLElement) => {
@@ -2444,6 +2845,8 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
         nativeOpens.push({ cmd, args });
         return true;
       }
+      // The line beside Options reads how the drives sync.
+      if (cmd === "files_sync_overview") return overviewFixture();
       return undefined;
     });
 
@@ -2862,8 +3265,8 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     };
 
     await opened(fakeClient(), { ...shell, places: livePort });
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    fireEvent.click(document.querySelector(".journey-places") as HTMLElement);
+    fireEvent.click(await screen.findByRole("button", { name: /^Conversation/ }));
     await screen.findByTestId("vanish-drawn-face");
 
     // Open B's relation note in [A, B, C] ("Conversation mentions Winter light").

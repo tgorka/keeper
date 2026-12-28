@@ -5,9 +5,8 @@
  * in Rust.
  */
 import { createStore } from "zustand/vanilla";
-import { goToView, viewIsThere } from "@/lib/go-to-view";
+import { openSetting } from "@/lib/open-setting";
 import type { GoogleAddressKind } from "@/lib/sources/google-address";
-import { settingsUiStore } from "./settings-ui";
 
 export interface PendingConnectionDraft {
   readonly domain: string;
@@ -25,11 +24,9 @@ export const pendingConnectionStore = createStore<{ draft: PendingConnectionDraf
 
 /** Lead the person to Settings › Connections to create a Google connection with `draft` kept. */
 export function leadToNewGoogleConnection(draft: PendingConnectionDraft): boolean {
-  if (!viewIsThere("settings")) return false;
-  pendingConnectionStore.setState({ draft });
-  settingsUiStore.getState().revealSection("connections");
-  goToView("settings");
-  return true;
+  return openSetting("connections", undefined, () => {
+    pendingConnectionStore.setState({ draft });
+  });
 }
 
 export function clearPendingConnection(): void {

@@ -5,6 +5,8 @@ const logged = vi.hoisted(() => [] as { source: string; raw: unknown }[]);
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  hqStatusSubscribe: vi.fn(async () => "hq-status"),
+  hqStatusUnsubscribe: vi.fn(async () => {}),
   wireSettingsGet: vi.fn(async () => ({
     domains: [
       { server: "https://hq.example", domain: "tgdrive", listed: true, group: false, reason: null },

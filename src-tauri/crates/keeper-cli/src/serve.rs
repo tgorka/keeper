@@ -1070,7 +1070,12 @@ mod tests {
         assert_eq!(sent["at"]["domain"], "mine");
         assert!(queued("mine"));
         // Applied, not proposed: the wire proposal's bound does not apply.
-        let big = call("files.put", sized(1024 * 1024 + 4)).await.unwrap();
+        let mut large = sized(1024 * 1024 + 4);
+        // A waiting new file is not dropped for another of its name, whoever made it.
+        let taken = call("files.put", large.clone()).await.unwrap_err();
+        assert_eq!(taken.reason.as_deref(), Some("files.exists"), "{taken:?}");
+        large["path"] = json!("large.txt");
+        let big = call("files.put", large).await.unwrap();
         assert_eq!(big["outcome"], "queued", "{big}");
         let queue = std::fs::read_to_string(layout("mine").queue_file).unwrap();
         assert!(

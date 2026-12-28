@@ -972,4 +972,87 @@ describe("WorkflowsPlace integration: idempotent answer retry, remote refusal, a
     expect(keys[1]).toBe(keys[0]);
     expect(keys[2]).not.toBe(keys[0]);
   });
+
+  it("says that a run had gone when it was cancelled, and leaves what was opened since", async () => {
+    render(<WorkflowsPlace />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    let go: () => void = () => {};
+    callMock.mockImplementation(
+      async (op: string) =>
+        await new Promise((done) => {
+          if (op === "companion.workflow_start") go = () => done({});
+        }),
+    );
+    const face = () => place("workflows")?.face;
+    const open = () =>
+      act(
+        () =>
+          void face()
+            ?.acts.find((a) => a.id === "start")
+            ?.run(),
+      );
+    open();
+    act(() =>
+      face()
+        ?.choices?.find((c) => c.id === "workflow-start-target")
+        ?.choose("local"),
+    );
+    let said: unknown;
+    await act(async () => {
+      const sent = face()?.acts.find((a) => a.id === "submit-start");
+      void Promise.resolve(sent?.run()).then((sentence) => {
+        said = sentence;
+      });
+    });
+    act(() => face()?.cancel?.());
+    open();
+    await act(async () => go());
+    expect(said).toMatch(/had already been sent when you cancelled\.$/);
+    expect(face()?.acts.some((a) => a.id === "submit-start")).toBe(true);
+  });
+
+  it("says of a late failure whose it is, and keeps it out of the next question", async () => {
+    render(<WorkflowsPlace />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    let go: () => void = () => {};
+    callMock.mockImplementation(
+      async (op: string) =>
+        await new Promise((_, no) => {
+          if (op === "companion.workflow_start") go = () => no({ code: "x", message: "Lost." });
+        }),
+    );
+    const face = () => place("workflows")?.face;
+    const open = () =>
+      act(
+        () =>
+          void face()
+            ?.acts.find((a) => a.id === "start")
+            ?.run(),
+      );
+    open();
+    act(() =>
+      face()
+        ?.choices?.find((c) => c.id === "workflow-start-target")
+        ?.choose("local"),
+    );
+    let said: unknown;
+    await act(async () => {
+      const sent = face()?.acts.find((a) => a.id === "submit-start");
+      void Promise.resolve(sent?.run()).then((sentence) => {
+        said = sentence;
+      });
+    });
+    act(() => face()?.cancel?.());
+    open();
+    await act(async () => go());
+    expect(said).toMatch(/^“.+”: /);
+    expect(JSON.stringify(face())).not.toContain("Lost.");
+    expect(face()?.acts.some((a) => a.id === "submit-start")).toBe(true);
+  });
 });

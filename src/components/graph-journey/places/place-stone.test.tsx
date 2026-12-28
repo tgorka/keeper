@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { createPortal } from "react-dom";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { RIVER_DRIVES } from "../../../../dev/river-fixture";
@@ -124,6 +125,23 @@ describe("what a feature's stone says", () => {
     expect(screen.getByText("Read 4 seconds ago.")).not.toHaveAttribute("role");
   });
 
+  it("reads out what changes in the lead, on the stone and on the folder's strip", () => {
+    const face = (heard: string | null) => place("sync", { lead: "Sending.", heard });
+    const hears = (redraw: (next: PlaceVm) => void) => {
+      const regions = screen.getAllByRole("status");
+      redraw(face("The stop did not arrive."));
+      expect(regions.map((region) => region.textContent)).toContain("The stop did not arrive.");
+    };
+    const { redraw, unmount } = stone(face(null));
+    hears(redraw);
+    unmount();
+    const strip = (next: PlaceVm) => (
+      <PlaceStrip place={next} pin={null} onTarget={() => {}} driveOf={driveOf} />
+    );
+    const { rerender } = render(strip(face(null)));
+    hears((next) => rerender(strip(next)));
+  });
+
   it("marks what a row is in, and when, with the whole time", () => {
     vi.setSystemTime(new Date("2026-12-22T13:00:00"));
     stone(place("notifications", { rows: placesFixture()[3].face.rows }));
@@ -173,6 +191,38 @@ describe("what a feature's stone says", () => {
       "1:02:09",
       "0:00",
     ]);
+  });
+});
+
+describe("a choice that narrows the rows", () => {
+  it("stands with them, and not on the folder's strip, where they are not", () => {
+    const kinds = {
+      id: "kind",
+      label: "Kinds",
+      value: "all",
+      options: [
+        { id: "all", label: "All" },
+        { id: "talk", label: "Conversations" },
+      ],
+      choose: vi.fn(),
+    };
+    const face = (narrows: boolean) => ({
+      ...place("messages"),
+      face: { ...place("messages").face, choices: [{ ...kinds, narrows }] },
+    });
+    const strip = (narrows: boolean) => {
+      const { unmount } = render(
+        <PlaceStrip place={face(narrows)} pin={null} onTarget={() => {}} driveOf={driveOf} />,
+      );
+      const found = screen.queryByRole("radiogroup", { name: "Kinds" });
+      unmount();
+      return found;
+    };
+    expect(strip(false)).not.toBeNull();
+    expect(strip(true)).toBeNull();
+    stone(face(true));
+    fireEvent.click(screen.getByRole("radio", { name: "Conversations" }));
+    expect(kinds.choose).toHaveBeenCalledWith("talk");
   });
 });
 
@@ -497,6 +547,20 @@ describe("an act", () => {
     fireEvent.click(button);
     await waitFor(() => expect(screen.getByRole("alert")).not.toBe(said));
     expect(start).toHaveBeenCalledTimes(2);
+  });
+
+  it("that answers once the stone was left is heard all the same", async () => {
+    let come: (said: string) => void = () => {};
+    const slow = new Promise<string>((done) => {
+      come = done;
+    });
+    const told = vi.spyOn(toast, "message").mockReturnValue(1);
+    const { unmount } = stone(withActs({ id: "file", label: "File", run: () => slow }));
+    fireEvent.click(screen.getByRole("button", { name: "File" }));
+    unmount();
+    await act(async () => come("It had already gone when you cancelled."));
+    expect(told).toHaveBeenCalledWith("It had already gone when you cancelled.");
+    told.mockRestore();
   });
 
   it("that succeeds takes the last refusal away", async () => {
@@ -1353,6 +1417,50 @@ describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-0
     expect(cancel).toHaveBeenCalledTimes(2);
     fireEvent.keyDown(num, { key: "Escape" });
     expect(cancel).toHaveBeenCalledTimes(3);
+  });
+
+  it("takes the focus from nobody when the open view is only called something else", async () => {
+    const Card = () => <textarea aria-label="Draft" />;
+    const body = async () => Card;
+    const open = (crumb: string, bodyKey: string) =>
+      place("messages", { crumb, body, bodyKey, cancel: () => {}, rows: [], acts: [], empty: "" });
+    const { redraw } = stone(open("Looking for its room…", "draft:1"));
+    const field = await screen.findByRole("textbox", { name: "Draft" });
+    field.focus();
+    redraw(open("Team", "draft:1"));
+    expect(screen.getByRole("heading", { name: "Team" })).toBeInTheDocument();
+    expect(field).toHaveFocus();
+    // Another one under the same name is another view.
+    redraw(open("Team", "draft:2"));
+    expect(field).not.toHaveFocus();
+  });
+
+  it("says why something asked for from elsewhere was not done for as long as its face does", () => {
+    const refused = { text: "The last recording is still being saved.", at: 1 };
+    const { redraw } = stone(place("recordings", { refused }));
+    expect(screen.getByRole("alert")).toHaveTextContent(refused.text);
+    const alert = screen.getByRole("alert");
+    // The same one, on another face of the stone too: it was said.
+    redraw(place("recordings", { refused, note: "Read again." }));
+    redraw(place("recordings", { refused, crumb: "Find", cancel: () => {}, acts: [], rows: [] }));
+    expect(screen.getByRole("alert")).toBe(alert);
+    redraw(place("recordings", { refused: null }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Another one for the same reason is said anew.
+    redraw(place("recordings", { refused }));
+    const before = screen.getByRole("alert");
+    redraw(place("recordings", { refused: { ...refused, at: 2 } }));
+    expect(screen.getByRole("alert")).not.toBe(before);
+  });
+
+  it("gives the focus back to the act that opened a sub-view, as to a row", () => {
+    const find: PlaceAct = { id: "find", label: "Find", run: () => null };
+    const list = place("recordings", { acts: [find] });
+    const { redraw } = stone(
+      place("recordings", { acts: [], rows: [], crumb: "Find", cancel: () => {} }),
+    );
+    redraw({ ...list, face: { ...list.face, returnTo: { row: "find", top: 0, seq: 1 } } });
+    expect(screen.getByRole("button", { name: "Find" })).toHaveFocus();
   });
 
   it("restores focus, scroller scrollTop, and body scrollTop via returnTo when leaving a crumb sub-view", () => {

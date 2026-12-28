@@ -357,7 +357,7 @@ function Ask({
       onKeyDown={(event) => {
         if (event.key !== "Escape") return;
         event.stopPropagation();
-        onCancel();
+        if (!busy) onCancel();
       }}
     >
       {scopes.length === 1 && !gone ? (
@@ -457,6 +457,8 @@ function Ask({
           size="sm"
           variant="outline"
           data-cancel=""
+          // What is being saved is not taken back by it.
+          disabled={busy}
           aria-describedby={choosable ? undefined : `${id}-drives`}
           onClick={onCancel}
         >

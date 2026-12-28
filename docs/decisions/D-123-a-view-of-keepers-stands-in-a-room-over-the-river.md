@@ -107,9 +107,109 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   Settings room, `SettingsPane` adapts between `drill` (`< 768 px`) and `rail` (`>= 768 px`) in a single mounted `SettingsBody`, wires
   `room.within` only for in-room category drill-ins (so direct `revealSection` arrivals close on one `Escape`), and still opens directly
   without `<Ground>` whenever `riverState !== "there"` (Story 1.6 failure recovery untouched).
+- **Whatever leads to a setting lands on it, and proposed texts open on their folder's stone (all-in-river Epic 2, Story 2.2: E02-REQ-05,
+  E02-REQ-06).** One lightweight router (`src/lib/open-setting.ts`, free of static Settings UI and `signals.ts` imports) handles every notice,
+  banner, menu item, dialog, and refusal link across keeper:
+  - `openSetting(section, focusId?, onCommit?)` checks `viewIsThere("settings")` first (refusing with zero state mutation when hidden). On a
+    healthy desktop River (`currentRiverState() === "there"` and not reduced-capability), the 11 `"stone"` sections open the own Settings
+    stone (`own: true`, bypassing any organisation `settings/` folder) drilled straight into `categoryOf(section)` with `focusSection` and
+    `focusId`, scrolling the section into view and landing focus on the named control, heading, or first focusable control once hydrated
+    (`requestAnimationFrame`-guarded against `focusRiver` and StrictMode-safe). The 18 `"room"` sections — and every section when the River
+    is absent, failed, hidden, or reduced-capability — open the Settings view via `goToView("settings", onCommit)`. Both refusal gates
+    (`holdViewDoor` on dirty rooms and `file.leave` on dirty open files) run before mutating `settingsStoneStore`, `settingsUiStore`,
+    `pendingConnectionStore`, or `askedTextsStore`.
+  - `openProposedTexts({ folder, domain, server, link, title })` navigates directly to that folder's stone on the River and opens a lazy
+    inline `FolderTextsStone` review panel (`src/components/settings/folder-texts-stone.tsx`, wrapped in `.dark .room-river
+    .place-stone-surface` tokens, loaded via `JourneyShell.folderTexts` so `journey lazy JS` and the web extension carry zero Settings UI or
+    Tauri IPC) without opening Settings. Waiting folders are matched strictly by `(server, domain, id)` so `All drives` never collides,
+    coexist cleanly with `PlaceStrip`, close on **Back to folder**, **Escape**, or navigating off the folder, and immediately trigger
+    `refreshTexts()` and a refresh of the folder shown on Approve, Refuse, or Undo. A drive's own folder is folded into the root, so its
+    texts open there; the panel names its drive where the map holds several. When the River is unavailable, no folder link/domain is known,
+    the map does not know the folder, or it found it on another server's drive of the same name, `openProposedTexts` falls back to
+    Settings › Local socket (`askForTexts`) inside `goToView`'s `onCommit`. What comes late takes the focus from nobody who has begun to write.
+- **The choices of Home stand on the Settings stone too (all-in-river Epic 2, Story 2.4: E02-REQ-08).** The channel, the features shown and
+  the settings that could not be used are one component, `HomeChoices` (`src/components/home/home-choices.tsx`), drawn by `HomePane` and by
+  the stone's body for the category `home` (`HOME_CHOICES` in `src/lib/settings-surface.ts`). That category is the stone's own and not the
+  registry's: only a device in an organisation has it, so on any other the stone is as it was, and the Settings room keeps leaving these
+  choices to Home. A setting that could not be used leads to its folder, or, where the map has none, to this category instead of the Home
+  view. River is one of the features: hidden from here it closes the map under the person, so the stone says that and that Home shows it
+  again. The map itself never imports the component; the stone's lazy body does, and Home.
+- **A file named anywhere opens over a stone (all-in-river Epic 3, Story 3.1: E03-REQ-01, E03-REQ-02).** A row of a feature that names a
+  file with a node (a conflict, what a connection found, an item of the inbox, a page of the calendar) has the target `file`: it opens over
+  the stone of that feature, as its own press would. Whatever names an entry by drive, folder and id alone (a link, an agent's
+  `window.show`, such a row whose node was not known) comes through `src/lib/open-entry.ts`. It takes the node from the listing of the
+  folder (`graph_node_of_entry` answers on macOS alone) and asks the river for it with `open`: the map goes to the folder and the file
+  opens over it, one step of Back above it; a folder is gone to. The lookup takes its time, so it moves nobody who took another step,
+  asked for something else or left the view meanwhile (`stillHere`); an agent's show then waits with its sign, also for a person who
+  begins to write before the file is there, and a newer show stops one that is still on its way. A file that is open already is left as
+  it is, and one that is open in its place is asked whether it may go. So is the file an agent showed when the person goes back from it:
+  before the view changes, where the question can be seen, and the way back stays until the file lets them go. **A file with no active node, or with
+  one the map does not know yet (`onMissing`), opens as the entry it is** (step 2, `followEntry` in `river-view.tsx`): over its folder's
+  stone, which the listing names (`collection`), or where the map has not that one either over the stone they stand on. Nothing that acts
+  on a node is offered until the graph has made one; then the open file takes it as it stands ([D-115](D-115-an-open-file-has-one-frame-and-two-rooms.md)).
+  Files has the entry as before without a healthy desktop River, for a folder without a node, for a drive that is not on the map, for whoever is in Files
+  already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
+- **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on
+  this computer drafted and what the person did not send, and opens one in the stone's lazy body: `DraftedCard` of Approvals for
+  a program's, a card with the whole text for the person's own. **No approval is given from a place** still holds of a row, a
+  flag, an edge and a notice, which hold no word of a draft; the body is where its content can be read. What a press does
+  is one code with Approvals (`proposed-drafts.ts`, `own-drafts.ts`), and what is on its way is known to both, for the pane may
+  stand in a room over the stone. Under a room the body draws nothing, so one draft never has two cards. `openDraft` leads there
+  from the notice and the chat's line, by the rules of `openSetting`; `Open Approval Pane` goes on opening the view.
+- **Sync and Recordings lack nothing on their stones (all-in-river Epic 3, Story 3.3: E03-REQ-05, E03-REQ-06, E03-REQ-07).** What their views
+  do is drawn on the stone by the views' own components, as bodies (`PlaceFace.body`): a drive of Sync is `DomainSync`, over the one overview
+  the feeds read, and `Find` is `RecordingsBrowser`, with its questions before a removal and before a transcript is replaced. The filters
+  of recordings live in one store for the view and the stone, in memory alone and written nowhere. `Find` stands on every desktop whose index
+  holds something, Linux too, though the Recordings view is macOS's: the index is filled there from the same folders.
+  `New Recording` (`src/lib/open-recording.ts`) lands on the Recordings stone and starts exactly what it would have started in the
+  view, by the choices of the moment it was pressed. It starts nothing where the person stays or does not arrive, and goes to the Recording view
+  where that place does not stand, so none runs out of sight. A refusal is said once, where the person is by then, and stands on the stone
+  until the next attempt, the end of the session it speaks of, or the person's leaving. Screens, apps and cameras are chosen in the
+  Recording room alone.
+- **New notes and the journal open over the map (all-in-river Epic 3, Story 3.4: E03-REQ-08).** `New Note`, `Today's Journal` and what the
+  tray made or lists have one way in, `src/lib/open-note.ts`, by the rules of `openSetting`. A new note opens over the stone the person stands
+  on; any other opens as its file does where the map has that, else as a new one. The map asks the room and the open file and only then runs the
+  function that makes the note (`RequestRiverNodeOptions.bare`), so whoever stays has none made; the tray's is made in Rust before the window hears
+  of it. What shows it is loaded before it is made, and one that nobody came to see is let go again. Only Rust knows which note the day's journal
+  is, and makes it where it is not there: where a file of the vault's drive is open with something unsaved in it, it is looked up first, for that
+  file may be it, and then nobody is asked to leave it. The price: whoever then stays with another such file has the day's page made. Later: a small
+  command of Rust that only reads which note it is. The note is made by the code Notes uses (`makeNote`), but no panel holds it, or an empty one would stay in the vault. The frame draws
+  the one note editor (`JourneyShell.notes`), which waits for no entry, no node and no network. **A note has one editor:** while the frame has
+  it, its panel in Notes says so and leads there (`one-note-panel.tsx`, laid around the panel where it is bound), `openNoteForFile` leads
+  there too, and one that is open in Notes while the person is there is not opened over the map. A note that is gone, as an empty new one is
+  once it is closed, is told (`src/lib/notes/gone.ts`), and no step of Back or Forward leads to it. `Open Note`, `Search Notes`, `Switch Vault` and
+  `mod 6` go on opening Notes. Without a healthy desktop River and where no vault is active, Notes has all of it as before.
+- **Every place and room is in one list (all-in-river Epic 4, Story 4.1: E04-REQ-01).** `Places` beside the path opens it, loaded by the
+  press (`places-list.tsx`, given by the shell). What is in it is the menu's own rule: `allPlaces` takes the answer of `presentViews`, puts
+  a view and its stone in one row by one table (`STONE_OF`), and adds the places that are no view. Approvals and Bridges say what the
+  menu says of them, everything else its stone's reading. A row leads to the stone where there is one, else to the view, and the
+  palette's `Open …` do the same (`go-there.ts`). The menu's `River` alone has no row, for every such list stands in it. `Full screen`,
+  the second act of a thing that has both, holds this once (`fullOnceStore`): what the person chose for that view is not touched. The map's
+  own `FaceList` scrolls it, handed in by the map, with its fades, its rail and the line that says how many there are. The list covers the stone and never takes its place: unmounted, a draft open on it would
+  be closed. Over a view it uses the room's `makeWay`, as the search does, from the press on and not only once the list is
+  loaded: a view that came back between would take the keyboard. While it makes way a room owns no key and has no step inside itself: the inner step of a view may be the Cancel of a draft (New session).
+  **While the list stands every key, press and gesture is the list's or nobody's.** The stone under it is `inert`, as the room and the open file
+  are, and whatever of theirs listens on the window asks for that. The first Back and Escape are the list's, from anywhere. A native view on the stone gives way to
+  the list by `data-over-view`. It is no visit, so Back never leads to it. While it is open
+  it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
+- **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks one of four over what the feeds
+  read; a short drop of a link is none, by the rule of the notices, and a recording that failed has a notice. The shell gives the element to
+  the map's bar (`JourneyShell.Line`) and to a room's in full screen, both loaded once the map has drawn. Only the map's reads: it shows
+  itself as `THE_LINE`, by which the recordings feed asks whether one runs and the sync signal goes on, also under full screen.
+  `Stop` cannot be taken back, so it hears no press that was meant for what stood there before, by the same measure as a draft's `Send`
+  (`lib/presses.ts`). The River's colours are for its art and hold under `.journey-view` alone: a room's bar and the list that stands for a
+  failed map have keeper's own. The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
+- **One meaning for the search key (Story 4.1: E04-REQ-06).** `Alt K` / `⌘K` unfolds the River's search wherever keeper has the focus and
+  a healthy River stands under it (`openRiverSearch`); else, and under a dialog, it opens the palette as before. Full screen, of a room or
+  of a file, makes way too: `makesWay` uncovers the map and hides the room, in both sizes. Escape gives the focus back to the element
+  that had it. The bar finds the rows of the list under `Places` and runs the palette's commands behind `>`, by the palette's own code
+  (`JourneyCommandsShell.own`, so that the web page carries none of it). An answer to what is written over a view stands on the stone
+  while the bar is unfolded, and the view is asked to go only by Enter, by the way down to the answer or by a press on it: before, a pause
+  in the writing was enough, and its question came in the middle of a word. Refused: the same key for the palette over a room, for it had
+  two meanings a step apart.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
-  rooms in Back/Forward, Settings categories and short sections on the ordinary stone, and the pure `WindowPlace` contract ready for
-  D-118. Open: external `revealSection` routing (Story 2.2), D-118 device encryption stone component (Story 2.3), Home controls migration
-  (Story 2.4), Keeperbook/Companion migrations, the room's bar with a view's own search.
+  rooms in Back/Forward, Settings categories and short sections on the ordinary stone, unified `openSetting` and inline folder proposed-texts
+  routing, and the pure `WindowPlace` contract ready for D-118. Open: D-118 device encryption stone component (Story 2.3),
+  Keeperbook/Companion migrations, the room's bar with a view's own search.

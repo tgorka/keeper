@@ -19,6 +19,8 @@ import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
 import type { RecordingHitVm } from "@/lib/ipc/gen/RecordingHitVm";
 import type { RecordingsInDriveVm } from "@/lib/ipc/gen/RecordingsInDriveVm";
+import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
+import type { RecordingsSortedVm } from "@/lib/ipc/gen/RecordingsSortedVm";
 import { admitsCommand } from "@/lib/places/command-name";
 import { walked } from "@/lib/places/history";
 import { applied } from "@/lib/places/kept";
@@ -255,6 +257,45 @@ function recordingsInDrives(): RecordingsInDriveVm[] {
   ];
 }
 
+/**
+ * What kind each of them is, by its title: the talks are conversations, the ferry's a monologue and what
+ * another program heard is silent. `?kinds=none`: nobody has sorted anything.
+ */
+const kindOf = ({ title, outside }: DriveRecordingVm) =>
+  outside ? "silence" : title === "ferry-office" ? "monologue" : "conversation";
+const isSorted = () => new URLSearchParams(window.location.search).get("kinds") !== "none";
+const isOf = (only: RecordingsOf, one: DriveRecordingVm) =>
+  only === "spoken" ? kindOf(one) !== "silence" : kindOf(one) === only;
+
+const named = ({ folder, sessionId }: DriveRecordingVm) => ({ folder, sessionId });
+
+/** `recordings_in_drives` as Rust answers it, `only` those of a kind. */
+function recordingsOf(only: RecordingsOf | undefined): RecordingsInDriveVm[] {
+  return recordingsInDrives().map((drive) => {
+    if (!isSorted()) return drive;
+    if (only === undefined) return { ...drive, sorted: true };
+    const recordings = drive.recordings.filter((one) => isOf(only, one));
+    const leftOut = drive.recordings.filter((one) => !isOf(only, one)).map(named);
+    const { total: ofAll } = drive;
+    return { ...drive, recordings, total: recordings.length, sorted: true, leftOut, ofAll };
+  });
+}
+
+/** `recordings_sorted`: the folders that stay, or where silence is hidden those that go. */
+function sortedInto(only: RecordingsOf | null): RecordingsSortedVm {
+  const stay = only !== "spoken";
+  const drives = only === null || !isSorted() ? [] : recordingsInDrives();
+  return {
+    sorted: isSorted(),
+    stay,
+    drives: drives.map(({ profileId, recordings }) => ({
+      profileId: profileId ?? "",
+      recordings: recordings.filter((one) => only && isOf(only, one) === stay).map(named),
+    })),
+    unread: false,
+  };
+}
+
 /** The files of the recording whose folder is `folder`; those with a title have a transcript. */
 export function filesOfRecording(folder: string) {
   const one = recordingsInDrives()
@@ -336,7 +377,8 @@ export function placesMockHandlers(): Record<
       went();
       return next;
     },
-    recordings_in_drives: () => recordingsInDrives(),
+    recordings_in_drives: ({ only }) => recordingsOf(only as RecordingsOf | undefined),
+    recordings_sorted: ({ only }) => sortedInto((only ?? null) as RecordingsOf | null),
     // As long as Rust takes to see a processor work.
     device_facts: () => new Promise((answer) => setTimeout(() => answer(facts()), 500)),
     keeper_windows: () => windows(),

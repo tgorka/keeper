@@ -35,6 +35,7 @@ import {
   utf8ToBase64,
   withKeptExtension,
 } from "./drive-actions";
+import { actionErrorSentence, nameWaits } from "./drive-save";
 import {
   addAddressToInbox,
   finalizeUploadedPaths,
@@ -116,6 +117,20 @@ describe("drive-actions helpers", () => {
     expect(() => normalizeSingleName("bad\uFFFDname")).toThrow();
     expect(() => normalizeSingleName("a".repeat(256))).toThrow();
   });
+});
+
+it("names the file that waits, where a new one is to get its name", () => {
+  const taken = {
+    code: "CONFLICT",
+    reason: "files.exists",
+    message: "there: 01X",
+    retryable: false,
+  };
+  expect(actionErrorSentence(nameWaits(taken, "a.md"), "")).toBe(
+    "“a.md” waits on this device to be sent already. Give this one another name.",
+  );
+  const other = { ...taken, reason: "files.changed" };
+  expect(nameWaits(other, "a.md")).toBe(other);
 });
 
 describe("drive-actions operations", () => {
@@ -1441,9 +1456,9 @@ describe("path-based inbox imports and addresses (Story 4.1)", () => {
       "",
       { targetNodeId: "notes" },
     );
-    expect(added.inInbox).toBe(true);
-    expect(added.nodeId).toBe("n-made-0");
-    expect(added.title).toContain("docs.google.com");
+    expect(added?.inInbox).toBe(true);
+    expect(added?.nodeId).toBe("n-made-0");
+    expect(added?.title).toContain("docs.google.com");
     expect(drive.edits()).toEqual([
       {
         kind: "add_entry",
@@ -1458,7 +1473,7 @@ describe("path-based inbox imports and addresses (Story 4.1)", () => {
         target: {
           kind: "new",
           node_kind: "Resource",
-          title: added.title,
+          title: added?.title,
           address: "https://docs.google.com/document/d/1abc/edit",
         },
       },

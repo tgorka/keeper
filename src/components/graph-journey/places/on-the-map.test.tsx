@@ -8,6 +8,10 @@ import axe from "axe-core";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { openProposedTexts } from "@/lib/open-setting";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { resetProposedTextsStoneForTest } from "@/lib/stores/proposed-texts";
 import {
   back,
   crumbs,
@@ -25,18 +29,21 @@ import {
 } from "@/test/river-map-rig";
 import {
   growRiver,
+  HOME_DOMAIN,
   HOME_IDS,
   MODULE_IDS,
   RIVER_IDS,
   shapeRiver,
+  TEAM_DOMAIN,
 } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
-import { RIVER_MENU } from "../pressed";
+import { FACE_FILTER, RIVER_MENU, SEARCH_ANSWER } from "../pressed";
 import RiverView from "../river-view";
+import type { JourneyShell } from "../shell-port";
 import type { PlaceVm } from "./contract";
 
 // A menu comes with its press (`pressed.test.tsx`): here it is there at once.
-beforeAll(() => RIVER_MENU.load());
+beforeAll(() => Promise.all([RIVER_MENU, FACE_FILTER, SEARCH_ANSWER].map((part) => part.load())));
 
 afterEach(() => {
   resetCoreClientForTest();
@@ -625,6 +632,155 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     fireEvent.click(back());
     await screen.findByRole("list", { name: "All drives entries" });
     expect(within(river()).queryByRole("button", { name: says })).toBeNull();
+  });
+
+  it.each([
+    ["draws the waiting texts itself", { folderTexts: vi.fn() }, 0],
+    ["has no panel for them", {}, 1],
+  ])("tells of a folder's texts once: the map %s", async (_, shell, lines) => {
+    rig();
+    const says = "20 texts wait for you";
+    const other = "Two things tell of it";
+    const places = placesFixture(0).map((place) =>
+      place.id === "notifications"
+        ? {
+            ...place,
+            ties: [
+              { link: NOTES, verb: "Tells of", kind: "texts" as const, says, run: vi.fn() },
+              { link: NOTES, verb: "Tells of", says: other, run: vi.fn() },
+            ],
+          }
+        : place,
+    );
+    await opened({ places, doc: NO_PINS, shell });
+    await enter("Notes");
+    expect(within(river()).getByRole("button", { name: other })).toBeInTheDocument();
+    expect(within(river()).queryAllByRole("button", { name: says })).toHaveLength(lines);
+  });
+
+  it("leaves a place's stone for the texts of a drive's own folder, which is the root here", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      const folderTexts = async () => () => <p>The texts of the drive</p>;
+      await opened({ shell: { folderTexts } });
+      goTo("Messages");
+      await screen.findByRole("heading", { name: "Messages" });
+      act(() => {
+        openProposedTexts({
+          ...HOME_DOMAIN,
+          folder: HOME_IDS.folder,
+          link: nodeLink(HOME_DOMAIN.domain, HOME_IDS.folder),
+          title: "makidrive",
+        });
+      });
+      expect(await screen.findByText("The texts of the drive")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Messages" })).toBeNull();
+      expect(crumbs()).toEqual(["All drives"]);
+      // They were on that stone: Back leads to it.
+      expect(back()).toHaveAttribute("title", "Back to Messages");
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("opens the file of a row over the feature it is a row of, and goes to what is a folder (E03-REQ-01)", async () => {
+    rig();
+    const LeafViewer: JourneyShell["LeafViewer"] = ({ node }) => <p>{`The file ${node.id}`}</p>;
+    const row = (id: string, title: string) => ({
+      id,
+      title,
+      opens: true,
+      target: { to: "file" as const, link: nodeLink("tgdrive", id) },
+    });
+    const rows = [row("f-notes-0", "A conflict"), row(RIVER_IDS.notes, "What became a folder")];
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages" ? { ...place, face: { ...place.face, rows } } : place,
+    );
+    await opened({ places, shell: { LeafViewer } });
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open What became a folder/ }));
+    await screen.findByRole("list", { name: "Notes entries" });
+    fireEvent.click(back());
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open A conflict/ }));
+    expect(await screen.findByText("The file f-notes-0")).toBeInTheDocument();
+  });
+
+  it("says nothing itself of a node it does not know when somebody else has the file", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      await opened();
+      const onMissing = vi.fn();
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-nowhere"), { open: true, onMissing });
+      });
+      await waitFor(() => expect(onMissing).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("alert")).toBeNull();
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-nowhere"));
+      });
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+    } finally {
+      resetRequestedPlaceForTest();
+    }
+  });
+
+  it("brings a hidden drive back for a link into its own folder", async () => {
+    rig();
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages"
+        ? {
+            ...place,
+            face: {
+              ...place.face,
+              rows: [
+                {
+                  id: "home",
+                  title: "The drive of the house",
+                  opens: true,
+                  target: {
+                    to: "node" as const,
+                    link: nodeLink(HOME_DOMAIN.domain, HOME_IDS.folder),
+                  },
+                },
+              ],
+            },
+          }
+        : place,
+    );
+    await opened({ places });
+    const pill = () =>
+      within(screen.getByRole("group", { name: "Drives" })).getByRole("button", {
+        name: HOME_DOMAIN.domain,
+      });
+    fireEvent.click(pill());
+    await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "false"));
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open The drive of the house/ }));
+    await screen.findByRole("list", { name: "All drives entries" });
+    await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "true"));
+  });
+
+  it("names a file in the path when its folder is one stone of several drives", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      await opened();
+      act(() => {
+        landOnRiverNodeNow(nodeLink(TEAM_DOMAIN.domain, "tf-card"));
+      });
+      await waitFor(() => expect(crumbs()).toEqual(["All drives", "settings", "card.toml"]));
+    } finally {
+      resetRequestedPlaceForTest();
+    }
   });
 
   it("goes to the window that shows a stone or a row, from its menu (E06-REQ-19)", async () => {

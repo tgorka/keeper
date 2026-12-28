@@ -266,6 +266,11 @@
   padding: 9px 16px 12px;
 }
 
+/* The first unfolding waits a moment for the chips: their first line keeps its room. */
+.journey-search-where:empty {
+  min-height: 46px;
+}
+
 .journey-search-where .journey-chip-button,
 .journey-search-where .journey-chip-input,
 .journey-found-filters .journey-chip-button {
@@ -915,7 +920,8 @@
     grid-column: 1 / -1;
   }
 
-  .journey-topline[data-search="open"] > :is(.journey-breadcrumb, .journey-map-options) {
+  .journey-topline[data-search="open"]
+    > :is(.journey-breadcrumb, .journey-places, .journey-map-options) {
     opacity: 0;
     pointer-events: none;
   }

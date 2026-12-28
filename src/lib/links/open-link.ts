@@ -10,7 +10,7 @@
  * decides (INV-10).
  *
  * {@link openKeeperLink} is the way in for a link a person presses inside keeper: it resolves the
- * link itself, and shows a drive's file in Files. A `path` link the OS opened still changes no view.
+ * link itself, and opens a drive's file over its stone. A `path` link the OS opened still changes no view.
  */
 import { createStore } from "zustand/vanilla";
 import { coreClient } from "@/lib/core";
@@ -20,9 +20,9 @@ import { filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { setLinkOpener } from "@/lib/links/link-opener";
+import { asking, type EntryPlace, openInFiles, openOnItsStone, placeOnMap } from "@/lib/open-entry";
 import { openCompanionConversations } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
-import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
 import {
   hasViewDoor,
@@ -144,10 +144,7 @@ export function openLinkTarget(target: LinkTargetVm): boolean {
  * none holds it. Another domain's drive is never listed. A drive that cannot list the folder is
  * logged and passed over.
  */
-export async function findInDrives(
-  domain: string,
-  path: string,
-): Promise<Omit<FilesTarget, "seq"> | null> {
+export async function findInDrives(domain: string, path: string): Promise<EntryPlace | null> {
   const folder = path.slice(0, Math.max(path.lastIndexOf("/"), 0));
   for (const root of await filesReadonlyRoots()) {
     if (root.domain !== domain) {
@@ -157,7 +154,13 @@ export async function findInDrives(
       const listing = await filesReadonlyListAll(domain, root.drive, folder);
       const entry = listing.entries.find((candidate) => candidate.path === path);
       if (entry !== undefined) {
-        return { domain, drive: root.drive, folder: listing.path, entryId: entry.id };
+        return {
+          domain,
+          drive: root.drive,
+          folder: listing.path,
+          entryId: entry.id,
+          ...placeOnMap(entry, listing),
+        };
       }
     } catch (raw: unknown) {
       logFailure("link.listFolder")(raw);
@@ -167,30 +170,31 @@ export async function findInDrives(
 }
 
 /**
- * Open a `keeper://` link pressed inside keeper: resolve it as the person, show a `path` target in
- * Files with its entry selected and a file opened, and hand any other target to {@link openLinkTarget}. Answers
- * whether it opened; a refused link, a path no drive of its domain holds, or a person who went
- * elsewhere meanwhile changes no view.
+ * Open a `keeper://` link pressed inside keeper: resolve it as the person, open a `path` target over
+ * its stone on the river (or in Files, `open-entry.ts`), and hand any other target to
+ * {@link openLinkTarget}. Answers whether it opened; a refused link, a path no drive of its domain
+ * holds, or a person who went elsewhere meanwhile changes no view.
  */
 export async function openKeeperLink(link: string): Promise<boolean> {
-  const from = primaryViewStore.getState().view;
+  const still = asking();
   try {
     const target = await coreClient().call("link.resolve", { link });
     if (target.kind !== "path") {
       return openLinkTarget(target);
     }
-    if (target.domain === undefined || target.path === undefined || !presentView("files")) {
+    if (target.domain === undefined || target.path === undefined) {
       return false;
     }
     const place = await findInDrives(target.domain, target.path);
-    if (place === null || primaryViewStore.getState().view !== from) {
+    if (place === null || !still()) {
       return false;
     }
-    if (hasViewDoor() && primaryViewStore.getState().view !== "files") {
-      showEntryInFiles({ ...place, open: true });
-    } else {
-      leaveKeepingDrafts(() => showEntryInFiles({ ...place, open: true }));
-    }
+    const { node: _node, bare: _bare, ...inDrive } = place;
+    const inFiles = () => openInFiles({ ...inDrive, open: true });
+    const files = presentView("files") !== undefined;
+    if (openOnItsStone(place, files ? inFiles : undefined)) return true;
+    if (!files) return false;
+    inFiles();
     return true;
   } catch (raw: unknown) {
     logFailure("link.open")(raw);

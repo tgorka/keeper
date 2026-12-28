@@ -48,6 +48,8 @@ use sha2::{Digest as _, Sha256};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod a2ui_sync;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod arrivals_here;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod attach;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod bound;
@@ -633,6 +635,8 @@ mod tests;
 mod tests_account_settings;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_addresses;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_arrivals_here;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_calendar;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

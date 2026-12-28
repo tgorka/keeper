@@ -3,6 +3,7 @@
  * person`, with its `handles`. Nothing is kept of them but what a caller shows, and nothing of them
  * is written to a log: a failure is logged by its code alone.
  */
+import { askGraph } from "@/lib/ask-graph";
 import { type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import type { Person } from "./contract";
@@ -102,7 +103,7 @@ const byName = (a: Person, b: Person) => a.name.localeCompare(b.name) || (a.node
 /** The people of one drive, by name; `more` when it has more than are read. */
 export async function readPeople(at: DriveAt): Promise<{ people: Person[]; more: boolean }> {
   const { domain } = at;
-  const { ok, problem, rows, truncated } = await coreClient().call("graph.cypher", {
+  const { ok, problem, rows, truncated } = await askGraph(coreClient(), {
     target: { server: at.server, domain },
     query: PEOPLE_QUERY,
     limit: PEOPLE_MOST,

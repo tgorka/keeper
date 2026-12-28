@@ -90,6 +90,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/version-body": "one version of a file, whole and read only, in the viewer the file has",
   "viewers/html-view":
     "the one HTML allowlist and link rule: the river's leaf viewer reads a clicked link through it again before it acts",
+  "home/home-choices":
+    "what Home lets a person choose, drawn by Home and by the Settings stone of the map (D-123): one component, so that the two never say it otherwise",
   "keeperbook/river/page-mark":
     "a Keeperbook page's icon and its PAGE in a row of the map, beside every other file's (story 3.4)",
   "keeperbook/river/river-parts":

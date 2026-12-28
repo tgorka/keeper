@@ -572,6 +572,8 @@ fn unsent_changes_of_the_other_keeper_keep_their_file() {
         domain: None,
         membership: None,
         ambiguous_owner: false,
+        again: None,
+        typed: false,
     };
     let queue = Queue::new(app.join("files-queue.json"));
     queue

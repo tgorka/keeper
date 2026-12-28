@@ -26,11 +26,14 @@
  * list's are, so they can never fire while another surface has focus.
  */
 import { useEffect } from "react";
-import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
+import { showCapture } from "@/hooks/use-notes-actions";
 import { readChord } from "@/lib/chord";
 import { goToView } from "@/lib/go-to-view";
+import { newNote, todaysJournal } from "@/lib/open-note";
+import { viewIsUnderMap } from "@/lib/room/river-state";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
+import { primaryViewStore } from "@/lib/stores/primary-view";
 
 /** Whether the event landed in a field, where a chord must not be hijacked. */
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -72,14 +75,13 @@ export function useNotesShortcut(): void {
       // The ⌘⌥ verb cluster. `event.key` under Alt is layout-dependent on some
       // platforms (macOS gives `˜` for ⌥N), so the chord is matched on `code`,
       // which is the physical key and stable across layouts.
+      // In Notes while something of the map's stands over it, a note would be made where nobody sees it. The capture has a window of its own.
+      const unseen = viewIsUnderMap() && primaryViewStore.getState().view === "notes";
+      if (unseen && event.code !== "KeyK") return;
       switch (event.code) {
         case "KeyN": {
           event.preventDefault();
-          // New Note lands you in the editor, so the view has to come first —
-          // otherwise the note is created behind whatever is on screen.
-          if (goToView("notes")) {
-            void createNote();
-          }
+          void newNote();
           break;
         }
         case "KeyK": {
@@ -92,9 +94,7 @@ export function useNotesShortcut(): void {
         }
         case "KeyJ": {
           event.preventDefault();
-          if (goToView("notes")) {
-            void openJournalToday();
-          }
+          void todaysJournal();
           break;
         }
         case "KeyV": {

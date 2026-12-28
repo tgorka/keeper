@@ -50,7 +50,13 @@ export interface FileBarProps {
 /** A press in the bar leaves the caret where it is, in the text. */
 const keepCaret = (event: { preventDefault(): void }) => event.preventDefault();
 
-function BarControl({ control }: { control: FrameFileControl }) {
+function BarControl({
+  control,
+  onPress,
+}: {
+  control: FrameFileControl;
+  onPress?(id: string, pointer: number): void;
+}) {
   const { label, icon, text, hint, strong, disabled, pressed, opens, keys, run, runWithMeta } =
     control;
   const word = text ?? (icon === undefined ? label : undefined);
@@ -66,6 +72,7 @@ function BarControl({ control }: { control: FrameFileControl }) {
       aria-haspopup={opens}
       aria-keyshortcuts={keys}
       disabled={disabled}
+      onPointerDown={onPress && (({ pointerId }) => onPress(control.id, pointerId))}
       onMouseDown={keepCaret}
       onClick={(event) => {
         if (runWithMeta !== undefined) {
@@ -120,6 +127,8 @@ const FIRST_LINE = 460;
 const NOBODY: readonly FilePerson[] = [];
 /** What gives way before the title is cut: the badge, and then the controls that may go too. */
 const WAYS = 2;
+/** How long after the finger is up its click may still come. */
+const CLICK_COMES_MS = 300;
 
 const joined = (...parts: RiverMenuEntry[][]): RiverMenuEntry[] =>
   parts
@@ -206,7 +215,40 @@ export function FileBar(props: FileBarProps) {
       window.removeEventListener("pointercancel", again, true);
     };
   }, [still]);
-  const { bar, more } = fitControls(allControls, space, ways === WAYS);
+  // The text comes later than the bar, and with it its views and who else is in it. The frame's own
+  // controls stand behind all that, beside More: there nothing pushes them from under a finger. The one
+  // that is pressed stays in the bar until the press is over, though it has no room there any more.
+  const pressed = useRef<{ id: string; pointer: number } | null>(null);
+  const fitted = fitControls(allControls, space, ways === WAYS);
+  const stays = ({ id }: FileControl) => pressed.current?.id === id;
+  const bar = fitted.bar.filter(({ id }) => frameControls.every((one) => one.id !== id));
+  const frames = frameControls.filter((one) => fitted.bar.includes(one) || stays(one));
+  const more = fitted.more.filter((one) => !stays(one));
+  const endPress = useRef<(() => void) | null>(null);
+  useEffect(() => () => endPress.current?.(), []);
+  const press = (id: string, pointer: number) => {
+    endPress.current?.();
+    pressed.current = { id, pointer };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      clearTimeout(timer);
+      for (const name of ["pointerup", "pointercancel"]) removeEventListener(name, up, true);
+      removeEventListener("blur", over);
+      endPress.current = null;
+      pressed.current = null;
+    };
+    const over = () => {
+      stop();
+      again();
+    };
+    // The click comes after the finger is up, on a touch screen a little later.
+    const up = (event: Event) => {
+      if ((event as PointerEvent).pointerId === pointer) timer = setTimeout(over, CLICK_COMES_MS);
+    };
+    for (const name of ["pointerup", "pointercancel"]) addEventListener(name, up, true);
+    addEventListener("blur", over);
+    endPress.current = stop;
+  };
   /** The viewer hears its own keys; with the focus up here they are heard for it. */
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
@@ -325,6 +367,9 @@ export function FileBar(props: FileBarProps) {
             </span>
           </Who>
         )}
+        {frames.map((control) => (
+          <BarControl key={control.id} control={control} onPress={press} />
+        ))}
         <button
           ref={moreRef}
           type="button"

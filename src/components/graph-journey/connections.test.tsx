@@ -1,5 +1,6 @@
 import { fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { BUSY } from "@/lib/ask-graph";
 import { coreClient, resetCoreClientForTest } from "@/lib/core";
 import type { Cypher } from "@/lib/core/gen/operations";
 import { back, forward, rig, river, shellWith } from "@/test/river-map-rig";
@@ -265,6 +266,27 @@ it("distinguishes unreadable counts and failed details from no connections, and 
   refuse = false;
   fireEvent.click(within(alert).getByText("Retry"));
   await button(/^Incoming Links to\. 3/);
+});
+
+it("counts by itself once the graph has a moment for it", async () => {
+  let turned = 0;
+  rig({
+    linkedFiles: true,
+    domains: [RIVER_DOMAIN],
+    answer(op, arg) {
+      if (op !== "graph.cypher" || turned > 0) return undefined;
+      turned += 1;
+      const answer = runCypher(arg as Cypher, true);
+      return {
+        ...answer,
+        rows: [],
+        problem: { message: BUSY, start: 0, end: 0, unfinished: false },
+      };
+    },
+  });
+  await open();
+  expect(turned).toBe(1);
+  expect(count(RIVER_IDS.harborWalk)).toHaveAccessibleName(/^\d+ links? for/);
 });
 
 it("keeps the original list offset on return, with the pressed row in view", async () => {
