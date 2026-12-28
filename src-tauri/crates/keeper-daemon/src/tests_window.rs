@@ -1817,7 +1817,8 @@ async fn safe_to_close_cannot_tell_before_the_first_look_at_the_folders() {
     let wire = Client::connect(dir.path(), "close-test").await.unwrap();
     let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
     let drives = Arc::clone(headless.drives());
-    let tried = || !drives.followed().is_empty();
+    // Not that there are cards: that somebody looked, and could not.
+    let tried = || drives.has_failed("tgdrive");
     assert!(eventually(Duration::from_secs(5), tried).await);
     let answer = check().await.unwrap();
     assert_eq!(answer["status"], "unknown", "{answer}");

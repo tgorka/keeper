@@ -124,12 +124,12 @@ pub(crate) fn wake_write_back(domain: Option<&str>) {
 static WRITE_BACK_CARDS: LazyLock<Mutex<HashMap<String, Cards>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The domains whose last pass failed.
-static FAILED_LOOKS: LazyLock<Mutex<std::collections::HashSet<String>>> =
-    LazyLock::new(Mutex::default);
+/// The domains whose folders were looked through to the end, the last time too: their cards are
+/// as things are.
+static LOOKED: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Mutex::default);
 
-fn failed_looks() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
-    FAILED_LOOKS.lock().unwrap_or_else(PoisonError::into_inner)
+fn looked() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    LOOKED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write_back_cards() -> std::sync::MutexGuard<'static, HashMap<String, Cards>> {
@@ -146,11 +146,11 @@ pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> 
 }
 
 /// How many places in the folders of `domain`'s drives have a change that is not sent, as this
-/// process' own write-back found them; `None` before it came to the domain, and after a pass
-/// that failed: the cards are as the one before it found things.
+/// process' own write-back found them; `None` until it has looked through them once to the end,
+/// and after a pass that failed: the cards are as the one before it found things.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn unsent_in_folders(domain: &str) -> Option<u32> {
-    if failed_looks().contains(domain) {
+    if !looked().contains(domain) {
         return None;
     }
     let cards = write_back_cards().get(domain).cloned()?;
@@ -530,7 +530,11 @@ pub fn spawn_write_back_driver() -> bool {
                     domains.retain(|name, _| names.contains(name));
                     write_back_cards().retain(|name, _| names.contains(name));
                     for domain in names {
-                        write_back_domain(&signal, &hq, &domain, &mut domains);
+                        write_back_domain(&signal, &domain, &mut domains, |wb| {
+                            let files = crate::files_readonly_ipc::open(&hq, &domain, true)?;
+                            let ran = files.write_back(wb).map_err(|error| error.to_string());
+                            ran.map(|_| ())
+                        });
                     }
                 } else {
                     domains.clear();
@@ -582,15 +586,18 @@ fn next_write_back_wait(
 
 #[cfg_attr(not(desktop), allow(dead_code))]
 fn track_cards(domain: &str, wb: &WriteBack) {
+    // Empty cards of one that came, or came back: nobody has looked yet.
+    looked().remove(domain);
     write_back_cards().insert(domain.to_owned(), wb.cards());
 }
 
+/// `look` goes through the domain's folders once.
 #[cfg_attr(not(desktop), allow(dead_code))]
 fn write_back_domain(
     signal: &WriteBackSignal,
-    hq: &Arc<Hq>,
     domain: &str,
     domains: &mut HashMap<String, (WriteBack, Option<Instant>)>,
+    look: impl Fn(&mut WriteBack) -> Result<(), String>,
 ) {
     let (wb, last) = domains.entry(domain.to_owned()).or_insert_with(|| {
         let wb = WriteBack::new();
@@ -608,28 +615,21 @@ fn write_back_domain(
         return;
     }
     *last = Some(Instant::now());
-    let ran = crate::files_readonly_ipc::open(hq, domain, true)
-        .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
-    let mut failed = ran.is_err();
-    match ran {
-        Ok(_) if wb.wait(Duration::ZERO) => {
+    let ran = match look(wb) {
+        Ok(()) if wb.wait(Duration::ZERO) => {
             *last = Some(Instant::now());
-            if let Err(error) = crate::files_readonly_ipc::open(hq, domain, true)
-                .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()))
-            {
-                failed = true;
-                tracing::debug!(%error, "files: a write-back pass did not run");
-            }
+            look(wb)
         }
-        Ok(_) => {}
+        ran => ran,
+    };
+    match ran {
+        Ok(()) => {
+            looked().insert(domain.to_owned());
+        }
         Err(error) => {
             tracing::debug!(%error, "files: a write-back pass did not run");
+            looked().remove(domain);
         }
-    }
-    if failed {
-        failed_looks().insert(domain.to_owned());
-    } else {
-        failed_looks().remove(domain);
     }
 }
 
@@ -639,6 +639,26 @@ mod write_back_signal_tests {
     use std::time::{Duration, Instant};
 
     use super::{next_write_back_wait, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP};
+
+    /// The first look into a large folder takes its time, and until its end nobody knows what
+    /// is there; nor does anybody after one that failed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn safe_to_close_cannot_tell_while_the_first_look_goes_on() {
+        use super::{unsent_in_folders, write_back_domain};
+        let signal = WriteBackSignal::default();
+        for _ in 0..2 {
+            let mut domains = std::collections::HashMap::new();
+            write_back_domain(&signal, "alpha", &mut domains, |_| {
+                assert_eq!(unsent_in_folders("alpha"), None);
+                Ok(())
+            });
+            assert_eq!(unsent_in_folders("alpha"), Some(0));
+            signal.wake("alpha");
+            write_back_domain(&signal, "alpha", &mut domains, |_| Err("full".to_owned()));
+            assert_eq!(unsent_in_folders("alpha"), None);
+        }
+    }
 
     #[test]
     fn idle_worker_wakes_immediately_on_enqueue_and_stops_cleanly() {
