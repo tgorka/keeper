@@ -130,7 +130,7 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   reads `keeper.db` for them again: both modes read the same switches (story E02 S3). It also owns
   `<data dir>/a2ui/a2ui.db`, the one store of agent panels: an agent draws with no window open, and the window reads
   the panels when it attaches. Where that store does not open, as one of a newer keeper after a way back, everything
-  else runs, `a2ui.*` answers `UNAVAILABLE` (`a2ui_store_failed`) and the window says it once (D-125). With no replica to sync through, the panels stay on this device in daemon mode, and
+  else runs, `a2ui.*` answers `UNAVAILABLE` (to the window with the reason `a2ui_store_failed`) and the window says it once (D-125). With no replica to sync through, the panels stay on this device in daemon mode, and
   Settings says they sync again when keeper's background service opens your domains. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
   proposal list are operations of module `wire` (`wire.settings`, `wire.settings_set`, `wire.proposals`,
   `wire.proposal_decide`) that only keeper's own window may call: every door answers `NOT_FOUND`, the bytes of an

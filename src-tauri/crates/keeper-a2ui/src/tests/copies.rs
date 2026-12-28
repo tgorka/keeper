@@ -68,7 +68,11 @@ fn schema(path: &Path) -> i64 {
 
 #[test]
 fn a_step_leaves_a_copy_that_is_the_way_back() {
-    let clock = ManualClock::at(T0);
+    // A copy is made by the device's own clock, and `birds` is no old state by it.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock");
+    let clock = ManualClock::at(u64::try_from(now.as_millis()).expect("ms"));
     let dir = of_schema_7(&clock);
     let (db, copy) = (file(dir.path(), "a2ui.db"), file(dir.path(), "a2ui.db.v7"));
     #[cfg(unix)]

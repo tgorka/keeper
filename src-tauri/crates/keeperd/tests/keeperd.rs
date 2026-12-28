@@ -803,7 +803,7 @@ fn present_with_no_window_is_stored_and_starts_nothing() {
 
 /// D-125: a store of agents' panels this keeper cannot open, one of a newer keeper (as after
 /// the way back to an older version) or a file that is none, stops neither the start nor
-/// anything else. An agent is told that it is this store, and the file stays as it is.
+/// anything else. An agent is told that it is not available, and the file stays as it is.
 #[test]
 fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
     for newer in [true, false] {
@@ -847,10 +847,8 @@ fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
                                  "arguments": upsert("no_store_1"), "detail": "full"}}),
         );
         assert_eq!(refused["isError"], json!(true), "{refused}");
-        assert!(
-            refused.to_string().contains("a2ui_store_failed"),
-            "{refused}"
-        );
+        let told = refused["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(told.starts_with("UNAVAILABLE"), "{refused}");
         drop(mcp);
         drop(keeperd);
 
