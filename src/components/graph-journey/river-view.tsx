@@ -89,6 +89,7 @@ import {
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { RIVER_VIEW } from "@/lib/stores/primary-view";
 import {

@@ -124,7 +124,7 @@ const more = async () => {
   fireEvent.click(inBar("More"));
   const menu = await screen.findByRole("menu");
   const names = within(menu)
-    .getAllByRole(/^menuitem/)
+    .getAllByRole((role) => role.startsWith("menuitem"))
     .map((item) => item.textContent ?? "");
   fireEvent.keyDown(menu, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
