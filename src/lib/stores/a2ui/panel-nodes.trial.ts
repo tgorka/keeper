@@ -4,18 +4,41 @@
  * (`bun run trial:keeperbook panel-nodes`). With a control that knows `/import` the real import of keeper-hq runs in between,
  * and `/agent-visible` reads what a real agent receives over `/sync`.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
+import type { CacheReads } from "@/lib/keeperbook/session/page-files";
+
+const shell = vi.hoisted(() => ({
+  reads: null as CacheReads | null,
+  roots: [] as ReadOnlyRootVm[],
+}));
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  filesReadonlyRoots: async () => shell.roots,
+  filesReadonlyGet: async (domain: string, id: string, revision?: string) =>
+    shell.reads?.get(domain, id, revision),
+  filesReadonlyText: async (domain: string, id: string, contentId?: string) =>
+    (await shell.reads?.text(domain, id, contentId)) ?? { text: "" },
+}));
+
+import { rowActs } from "@/components/a2ui/saved/row-acts";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { askGraph } from "@/lib/ask-graph";
+import { resetCoreClientForTest } from "@/lib/core";
 import { endAll, missing, RealCore, until } from "@/lib/keeperbook/real/real-core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
 import { setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
 import { owedOf, oweNode, paid } from "@/lib/stores/a2ui/nodes-owed";
-import { forgetQueuedNodesForTest, nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
+import {
+  forgetQueuedNodesForTest,
+  knownNodeOf,
+  nodeChanged,
+  panelFollows,
+} from "@/lib/stores/a2ui/panel-nodes";
 import { pageName } from "@/lib/stores/a2ui/panel-page";
 import { folderOf, forgetFoldersForTest, saveState } from "@/lib/stores/a2ui/saved-files";
-import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
-import { bringBack, removeState, renameState, stateDrive } from "@/lib/stores/a2ui/state-acts";
+import { type DrivePlace, savePlaces } from "@/lib/stores/a2ui/saved-places";
+import { renameState, stateDrive } from "@/lib/stores/a2ui/state-acts";
 import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
 
 const { KEEPER_HQ_LIVE_CONTROL: CONTROL } = process.env;
@@ -50,6 +73,7 @@ async function begin(
   const core = await RealCore.open(actor);
   const { client, target } = core;
   setPrincipalForTest(actor, target.server);
+  shell.reads = core.reads;
   const place: DrivePlace = {
     ...target,
     drive: "main",
@@ -149,6 +173,9 @@ beforeEach(() => {
   forgetSaidForTest();
 });
 afterEach(() => {
+  shell.reads = null;
+  shell.roots = [];
+  resetCoreClientForTest();
   setPrincipalForTest(null);
 });
 afterAll(endAll);
@@ -179,8 +206,8 @@ describe.skipIf(missing !== null)(
       expect((await importNow()).operations).toBe(0);
     }, 90_000);
 
-    it("keeps its node through rename, delete and Undo, including Undo while the graph is unreachable", async () => {
-      const { core, client, place, folder, title, first, save, follow, states, titled, leading } =
+    it("keeps its node through rename, delete and Undo, including Undo while the graph refuses", async () => {
+      const { client, place, folder, title, first, save, follow, states, titled, leading } =
         await begin();
       const saved = await save(first);
       await follow([saved.id]);
@@ -199,21 +226,47 @@ describe.skipIf(missing !== null)(
       if (CONTROL) expect((await importNow()).operations).toBe(0);
       const [renamed] = await states();
       if (renamed === undefined) throw new Error("gone");
-      const gone = await removeState(driveOf(client, place), renamed);
-      if (gone.kind !== "done" || gone.event === null) throw new Error(gone.kind);
-      expect(await nodeChanged(client, place, id, "gone", { folder, entryId: renamed.id })).toBe(
-        true,
-      );
+
+      // Drive deletion and Undo through the real window `rowActs` path, with `graph.edit` genuinely refusing on Undo.
+      let refuseGraph = false;
+      const wrapped = {
+        ...client,
+        call: (op: string, input: unknown) => {
+          if (refuseGraph && op === "graph.edit") {
+            return Promise.resolve({ ok: false, kept: false, sentence: "The server refused it." });
+          }
+          return (client.call as (o: string, i: unknown) => Promise<unknown>)(op, input);
+        },
+      } as typeof client;
+      resetCoreClientForTest(wrapped);
+      let undoFn: (() => void | Promise<void>) | undefined;
+      const acts = rowActs({
+        gate: { busy: false, alone: async (run) => run() },
+        reload: async () => {},
+        say: ({ undo }) => {
+          if (undo !== undefined) undoFn = undo;
+        },
+        goTo: () => {},
+        hide: () => {},
+        renamed: () => {},
+      });
+      await acts.remove(renamed, null, true);
+      expect(undoFn).toBeDefined();
       await follow();
-      expect(await titled(next)).toEqual([]);
+      await until("node archived", async () => (await titled(next)).length === 0);
       if (CONTROL) expect((await importNow()).operations).toBe(0);
-      // Undo succeeds on the drive, then graph is unreachable during follow: owed stays until back online.
-      expect((await bringBack(driveOf(client, place), renamed, gone.event)).kind).toBe("done");
-      oweNode(renamed.id, []);
-      core.neverAsks("graph.apply");
-      await follow([renamed.id]);
-      core.neverAsks(null);
-      await follow();
+
+      // Real `Undo` (`rowActs` `back()`): reverses file on real server, owes with revive: true, and graph refuses.
+      refuseGraph = true;
+      await undoFn?.();
+      // Serialize behind `pageToo`'s background `panelFollows` while graph edits still refuse.
+      await panelFollows(wrapped, place, folder, [], files);
+      expect(owedOf(renamed.id)).toMatchObject({ entry: renamed.id, revive: true });
+      expect(await titled(next)).toEqual([]);
+
+      // Graph recovers: follow-up revives the exact same node with its edges and clears owed.
+      refuseGraph = false;
+      expect(await follow()).toEqual({ page: true, nodes: true });
       await until("the node is back", async () => (await titled(next)).length === 1);
       expect((await titled(next))[0]?.[0]).toBe(id);
       expect(await leading()).toEqual([title, next].sort());
@@ -222,24 +275,30 @@ describe.skipIf(missing !== null)(
     }, 120_000);
 
     it("finishes a node queued offline without polling for files.ls, and preserves owed entries across a change of person", async () => {
-      const { core, title, first, save, follow, titled, leading } = await begin("ann");
+      const { core, place, title, first, save, follow, states, titled, leading } =
+        await begin("ann");
       const state = await save(first);
-      // Offline when follow runs: add_entry queues locally (not yet in files.ls) and owed stays for Ann.
+      // Offline when follow runs: add_entry queues locally (remembered in memory while files.ls still shows node=null).
       core.offline();
       await follow([state.id]);
+      expect(knownNodeOf(place, state.id)).not.toBeNull();
+      expect((await states())[0]?.node).toBeNull();
       expect(owedOf(state.id)).toBeDefined();
-      // Ben signs in: cannot read or clear Ann's owed entry.
+      // Ben signs in: cannot read, clear, or follow up Ann's owed entry.
       setPrincipalForTest("ben", core.target.server);
       expect(owedOf(state.id)).toBeUndefined();
       paid(state.id);
-      // Ann signs back in and comes online: one follow() uses remembered created_node (no 40 s poll loop).
+      await follow();
+      // Ann signs back in and comes online: follow() uses remembered created_node without 40 s files.ls polling.
       setPrincipalForTest("ann", core.target.server);
       expect(owedOf(state.id)).toBeDefined();
       core.online();
       await core.connected();
+      await follow();
+      // Wait for the queued node and edges to be accepted into kg_nodes / kg_edges before asserting "all done".
+      await until("both are tied", async () => (await leading()).length === 2);
       expect(await follow()).toEqual({ page: true, nodes: true });
       expect(owedOf(state.id)).toBeUndefined();
-      await until("both are tied", async () => (await leading()).length === 2);
       expect(await titled(title)).toHaveLength(2);
       expect(await titled(first)).toHaveLength(1);
       if (CONTROL) expect((await importNow()).operations).toBe(0);
@@ -276,9 +335,10 @@ describe.skipIf(missing !== null)(
       expect(await ann.titled(ann.first)).toHaveLength(1);
       expect(await ann.titled(`${ann.panelId.slice(-9)} theirs`)).toEqual([]);
 
-      // Read-only user (`rea`): follow and nodeChanged refuse to write anything.
+      // Read-only user (`rea`), through the window's savePlaces / folderOf / panelFollows / nodeChanged paths.
       const rea = await RealCore.open("rea");
       setPrincipalForTest("rea", rea.target.server);
+      shell.reads = rea.reads;
       const reaPlace: DrivePlace = {
         ...rea.target,
         drive: "main",
@@ -289,11 +349,69 @@ describe.skipIf(missing !== null)(
         hasGraph: true,
       };
       const reaFiles = pageFiles(rea.client, rea.target, rea.reads);
+      // Window savePlaces excludes a non-writable root; folderOf hides nodeFollows even if an owed cookie lingers.
+      shell.roots = [
+        {
+          domain: rea.target.domain,
+          drive: "main",
+          label: "Main",
+          rootId: "root-main",
+          write: { writable: false, reason: "You read here." },
+          freshness: { asOfMs: null, state: "current", sentence: null },
+        } as ReadOnlyRootVm,
+      ];
+      const reaWindowClient = {
+        ...rea.client,
+        call: (op: string, input: unknown) => {
+          if (op === "app.domains") {
+            return Promise.resolve({ domains: [rea.target] });
+          }
+          if (op === "accounts.domains") {
+            return Promise.resolve({
+              state: "current",
+              readAtMs: 1,
+              left: [],
+              domains: [
+                {
+                  name: rea.target.domain,
+                  displayName: "Main",
+                  kind: "shared",
+                  graphRoot: "01JQGSH00T1EWR00T000000R00",
+                  savedPanelsOutside: true,
+                  members: [
+                    { actorId: "rea", name: "Rea", me: true },
+                    { actorId: "ann", name: "Ann", me: false },
+                  ],
+                },
+              ],
+            });
+          }
+          return (rea.client.call as (o: string, i: unknown) => Promise<unknown>)(op, input);
+        },
+      } as typeof rea.client;
+      expect(await savePlaces(reaWindowClient)).toEqual({ places: [], why: "not_writable" });
+      oweNode(mine.id, []);
+      const reaFolder = await folderOf(reaFiles, reaPlace, ann.panelId, ann.title);
+      expect(reaFolder?.states.every((one) => !one.nodeFollows)).toBe(true);
       expect(await panelFollows(rea.client, reaPlace, ann.folder, [mine.id], reaFiles)).toEqual({
         page: false,
         nodes: false,
       });
       expect(await nodeChanged(rea.client, reaPlace, ann.about, { title: "No" })).toBe(false);
+
+      // Even if filesReadonlyRoots reports an open domain as writable: true for reader `rea`, the real server refuses.
+      const reaOpenPlace: DrivePlace = { ...reaPlace, writable: true };
+      const triedFollow = await panelFollows(
+        rea.client,
+        reaOpenPlace,
+        ann.folder,
+        [benState.state.id],
+        reaFiles,
+      );
+      expect(triedFollow.nodes).toBe(false);
+      expect(await nodeChanged(rea.client, reaOpenPlace, ann.about, { title: "No" })).toBe(false);
+      expect(await ann.titled("No")).toEqual([]);
+      expect(await ann.titled(`${ann.panelId.slice(-9)} theirs`)).toEqual([]);
     }, 120_000);
 
     it("keeps a person's custom okf:type and removed okf:integrity on folder and page across later saves", async () => {
@@ -350,6 +468,9 @@ describe.skipIf(missing !== null)(
       if (!CONTROL) return;
       expect((await importNow()).operations).toBe(0);
       const seen = await agentVisible();
+      // Positive control: the agent sees the public seeded note entry and its graph node under `kg_graph`.
+      expect(seen.entries).toContain("inbox.md");
+      expect(seen.nodes).toContain("seed");
       expect(seen.entries).not.toContain(state.id);
       expect(seen.entries).not.toContain(pageEntry.id);
       expect(seen.nodes).not.toContain(first);
