@@ -11,6 +11,7 @@ import { PlacesList } from "@/components/graph-journey/places/places-list";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut";
 import { Ground } from "@/lib/contributions/ground";
+import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { publishedStore } from "@/lib/places/published";
 import { useRoom } from "@/lib/room/room";
 import { isRoomView } from "@/lib/room/rooms";
@@ -46,6 +47,8 @@ function Shell() {
   useCommandPaletteShortcut();
   const view = usePrimaryView();
   const title = view === "inbox" ? "Chats" : view.charAt(0).toUpperCase() + view.slice(1);
+  // As the shell has it: Keeperbook's own view and the companion's stand in the map's place.
+  if (view !== RIVER_VIEW && !isRoomView(view)) return <section aria-label={`The view ${view}`} />;
   return (
     <Ground
       view={isRoomView(view) ? { id: view, title } : null}
@@ -58,16 +61,19 @@ function Shell() {
 export async function inTheShell({
   places = placesFixture(0),
   more = {},
+  can = {},
 }: {
   places?: PlaceVm[];
   more?: Partial<JourneyShell>;
+  /** What this device can do beside notes. */
+  can?: Partial<CapabilitiesVm>;
 } = {}) {
   rig();
   const port = placesPort(places, docFixture(0));
   giveShell({ ...shellWith(port), placesList: async () => PlacesList, ...more });
   publishedStore.setState({ places });
   capabilitiesStore.setState({
-    capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true },
+    capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true, ...can },
     hydrated: true,
   });
   homeStore.getState().applyHome(homeVm());

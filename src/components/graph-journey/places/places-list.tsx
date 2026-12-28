@@ -12,10 +12,8 @@ import {
   type ComponentType,
   type KeyboardEvent,
   type MouseEvent,
-  useCallback,
   useEffect,
   useId,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,7 +25,7 @@ import { useAllPlaces } from "@/lib/places/all-places-here";
 import { goThere } from "@/lib/places/go-there";
 import { showAlso } from "@/lib/places/published";
 import type { RoomOnRiver } from "@/lib/room/ground";
-import { RIVER_VIEW } from "@/lib/stores/primary-view";
+import type { FaceList } from "../stone-face";
 import type { PlaceIcon, PlaceVm } from "./contract";
 
 /** What the map gives the list that stands on it. */
@@ -35,14 +33,14 @@ export interface ListOnMap {
   /** The rock it stands on. */
   rock: { left: number; top: number; width: number; height: number };
   Glyph: ComponentType<{ icon: PlaceIcon; className?: string }>;
+  /** What scrolls the map's own lists: with their fades, their rail and the line under them that says how many there are. */
+  List: typeof FaceList;
   /** The view that makes way for it, if one stands there. */
   room: RoomOnRiver | null;
   /** The feature whose stone it covers. */
   standing: string | null;
   /** Another one as soon as the person has gone on by any other way: then the list is over. */
   turn: string;
-  /** To the map itself, off whatever stands before it. */
-  onRiver(): void;
 }
 
 export interface PlacesListProps {
@@ -62,16 +60,21 @@ export const forgetLastPlaceForTest = (): void => {
 
 /** Letters typed further apart than this begin another word. */
 const TYPED_MS = 700;
+/** A row is as high as one of a folder's (`river-stone-face.tsx`). */
+const PITCH = { share: 0, least: 34, most: 34 };
+const PAGER = { next: "Next places", first: "Back to the first place" };
+const keyOf = ({ key }: ListedPlace) => key;
+const nothing = () => {};
 
 export function PlacesList({ places, map, onClose }: PlacesListProps) {
   const heading = useId();
   const all = useMemo(() => [...places.values()], [places]);
-  const listed = useAllPlaces(all);
-  // Without a map there is no way to it: `Retry` stands there.
-  const rows = map === undefined ? listed.filter(({ view }) => view !== RIVER_VIEW) : listed;
+  const rows = useAllPlaces(all);
   const list = useRef<HTMLUListElement>(null);
-  const [at, setAt] = useState(lastUsed);
-  const stop = rows.some(({ key }) => key === at) ? at : (rows[0]?.key ?? null);
+  /** The row to have the focus next, brought into view by whatever scrolls the list. */
+  const [wanted, want] = useState<string | undefined>(
+    () => (rows.find(({ key }) => key === lastUsed) ?? rows[0])?.key,
+  );
   // What had the focus when it was asked for, before it goes from under the list.
   const [opener] = useState(() => {
     const { activeElement, body } = document;
@@ -82,25 +85,12 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   const ids = all.map(({ id }) => id).join("\n");
   useEffect(() => showAlso(ids === "" ? [] : ids.split("\n")), [ids]);
 
-  const rowAt = useCallback(
-    (key: string | null) =>
-      list.current?.querySelector<HTMLElement>(`[data-listed="${CSS.escape(key ?? "")}"]`),
-    [],
-  );
-  // Its end fades while there are more rows that way.
-  const fade = useCallback(() => {
-    const el = list.current;
-    if (el === null) return;
-    el.toggleAttribute("data-above", el.scrollTop > 1);
-    el.toggleAttribute("data-below", el.scrollHeight - el.clientHeight - el.scrollTop > 1);
-  }, []);
-  useLayoutEffect(fade);
-  const first = useRef(stop);
+  const List = map?.List;
   useEffect(() => {
-    const row = rowAt(first.current);
-    row?.focus({ preventScroll: true });
-    row?.scrollIntoView?.({ block: "nearest" });
-  }, [rowAt]);
+    if (List !== undefined || wanted === undefined) return;
+    list.current?.querySelector<HTMLElement>(`[data-listed="${CSS.escape(wanted)}"]`)?.focus();
+    want(undefined);
+  }, [List, wanted]);
 
   // Any other way on the map leads off it too: it is no step, and nothing is left of it.
   const turn = useRef(map?.turn);
@@ -123,11 +113,10 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     } else if (document.querySelector("[data-file-box]") === null)
       document.getElementById("journey-places")?.focus({ preventScroll: true });
   };
-  const go = (row: ListedPlace, room: boolean) => {
+  const go = (row: ListedPlace, full: boolean) => {
     lastUsed = row.key;
     leave();
-    if (row.view === RIVER_VIEW && map !== undefined && map.room === null) map.onRiver();
-    else goThere(row, room);
+    goThere(row, full);
   };
 
   const typed = useRef({ word: "", atMs: 0 });
@@ -142,7 +131,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
       return;
     }
     const on = target instanceof HTMLElement ? target.dataset.listed : undefined;
-    const here = rows.findIndex((row) => row.key === (on ?? stop));
+    const here = rows.findIndex((row) => row.key === on);
     // Held down it is the press that opened the list, and no choice.
     if (event.repeat && (key === "Enter" || key === " ")) return event.preventDefault();
     if (key === "Enter" && event.shiftKey && on !== undefined) {
@@ -150,6 +139,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
       go(rows[here], true);
       return;
     }
+    // On the map the list has moved the focus itself by now, but from the head of it.
     let to = { ArrowDown: here + 1, ArrowUp: here - 1, Home: 0, End: rows.length - 1 }[key];
     if (to === undefined && key.length === 1 && key !== " ") {
       const now = performance.now();
@@ -163,12 +153,54 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     }
     if (to === undefined) return;
     event.preventDefault();
-    const row = rows[Math.min(Math.max(to, 0), rows.length - 1)];
-    setAt(row.key);
-    rowAt(row.key)?.focus();
+    want(rows[Math.min(Math.max(to, 0), rows.length - 1)].key);
   };
 
   const { Glyph } = map ?? {};
+  const renderRow = (row: ListedPlace) => {
+    const { key, title, icon, said, place, view } = row;
+    const Icon = "view" in icon ? iconFor(icon.view) : null;
+    const here = map?.room ? view === map.room.view : place !== null && place === map?.standing;
+    return (
+      <div className="places-row">
+        <button
+          type="button"
+          data-vrow=""
+          data-listed={key}
+          className="places-go"
+          aria-label={nameOf(row)}
+          aria-current={here ? "page" : undefined}
+          onClick={(event: MouseEvent) => go(row, event.shiftKey)}
+        >
+          {Icon !== null ? (
+            <Icon className="places-icon" aria-hidden />
+          ) : (
+            Glyph !== undefined &&
+            "place" in icon && <Glyph icon={icon.place} className="places-icon" />
+          )}
+          <span className="places-name">{title}</span>
+          {said !== null && (
+            <span className="places-said" data-tone={said.tone}>
+              {said.tone === "warn" && <TriangleAlert className="places-icon" aria-hidden />}
+              <span className="places-words">{said.text}</span>
+            </span>
+          )}
+          <ArrowRight className="places-icon places-arrow" aria-hidden />
+        </button>
+        {place !== null && view !== null && (
+          <button
+            type="button"
+            className="places-full"
+            aria-label={`Full screen: ${title}`}
+            title="Full screen (Shift+Enter)"
+            onClick={() => go(row, true)}
+          >
+            Full screen
+          </button>
+        )}
+      </div>
+    );
+  };
   const said = (
     <>
       <div className="places-head">
@@ -179,57 +211,34 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
           Back to {map?.room?.title ?? "river"}
         </button>
       </div>
-      <ul ref={list} aria-labelledby={heading} className="places-rows" onScroll={fade}>
-        {rows.map((row) => {
-          const { key, title, icon, said, place, view } = row;
-          const tab = key === stop ? 0 : -1;
-          const Icon = "view" in icon ? iconFor(icon.view) : null;
-          const here = map?.room
-            ? view === map.room.view
-            : place !== null && place === map?.standing;
-          return (
-            <li key={key} className="places-row">
-              <button
-                type="button"
-                data-listed={key}
-                className="places-go"
-                tabIndex={tab}
-                aria-label={nameOf(row)}
-                aria-current={here ? "page" : undefined}
-                onFocus={() => setAt(key)}
-                onClick={(event: MouseEvent) => go(row, event.shiftKey)}
-              >
-                {Icon !== null ? (
-                  <Icon className="places-icon" aria-hidden />
-                ) : (
-                  Glyph !== undefined &&
-                  "place" in icon && <Glyph icon={icon.place} className="places-icon" />
-                )}
-                <span className="places-name">{title}</span>
-                {said !== null && (
-                  <span className="places-said" data-tone={said.tone}>
-                    {said.tone === "warn" && <TriangleAlert className="places-icon" aria-hidden />}
-                    <span className="places-words">{said.text}</span>
-                  </span>
-                )}
-                <ArrowRight className="places-icon places-arrow" aria-hidden />
-              </button>
-              {place !== null && view !== null && (
-                <button
-                  type="button"
-                  className="places-room"
-                  tabIndex={tab}
-                  aria-label={`Open the room of ${title}`}
-                  title="Open the room (Shift+Enter)"
-                  onClick={() => go(row, true)}
-                >
-                  Open the room
-                </button>
-              )}
-            </li>
-          );
-        })}
-      </ul>
+      {List === undefined ? (
+        <ul ref={list} aria-labelledby={heading} className="places-rows">
+          {rows.map((row) => (
+            <li key={row.key}>{renderRow(row)}</li>
+          ))}
+        </ul>
+      ) : (
+        <List
+          reading
+          items={rows}
+          total={rows.length}
+          more={false}
+          failed={false}
+          label="Places"
+          idOf={keyOf}
+          pitch={PITCH}
+          startAt={0}
+          onTop={nothing}
+          onMore={nothing}
+          onRetry={nothing}
+          pager={PAGER}
+          reveal={wanted ?? null}
+          restore
+          onRevealed={() => want(undefined)}
+          measure={nothing}
+          renderRow={renderRow}
+        />
+      )}
     </>
   );
   return map === undefined ? (

@@ -47,13 +47,13 @@
   letter-spacing: -0.03em;
 }
 
-.places-list button {
+.places-list :is(.places-back, .places-go, .places-full) {
   color: var(--places-ink);
   cursor: pointer;
 }
 
 .places-back,
-.places-room {
+.places-full {
   flex: none;
   border: 1px solid color-mix(in srgb, var(--places-ink) 52%, transparent);
   border-radius: 7px;
@@ -62,50 +62,21 @@
   white-space: nowrap;
 }
 
+/* Where there is no map there is none of its lists (`FaceList`) either: this one scrolls by itself. */
 .places-rows {
   flex: 1 1 auto;
   min-height: 0;
-  /* Room for the ring of the row that has the focus. */
   padding: 3px;
   overflow: hidden auto;
   overscroll-behavior: contain;
-  /* The row that has the focus is clear of the fade. */
-  scroll-padding-block: 36px;
-}
-
-/* As far as into a row's words: one that ends between two rows says it as well. */
-.places-rows:is([data-above], [data-below]) {
-  mask-image: linear-gradient(
-    180deg,
-    transparent,
-    black var(--places-above, 0px),
-    black calc(100% - var(--places-below, 0px)),
-    transparent
-  );
-}
-
-.places-rows[data-above] {
-  --places-above: 30px;
-}
-
-.places-rows[data-below] {
-  --places-below: 30px;
-}
-
-/* Always in sight, as the rail of the map's own lists is: the last row in view says nothing of those under it. */
-.places-rows::-webkit-scrollbar {
-  width: 4px;
-}
-
-.places-rows::-webkit-scrollbar-thumb {
-  border-radius: 2px;
-  background: color-mix(in srgb, var(--places-ink) 62%, transparent);
 }
 
 .places-row {
   position: relative;
   display: flex;
   align-items: center;
+  width: 100%;
+  height: 100%;
   border-top: 1px solid var(--places-line);
 }
 
@@ -175,14 +146,14 @@
 }
 
 /* The second act of a thing that has a stone and a view: in sight where the person is, and always with a finger. */
-.places-room {
+.places-full {
   margin-inline: 6px 4px;
   padding-block: 3px;
   font-size: 13px;
 }
 
 @media (hover: hover) {
-  .places-row:not(:hover, :focus-within) > .places-room {
+  .places-row:not(:hover, :focus-within) > .places-full {
     display: none;
   }
 }
@@ -193,13 +164,14 @@
 }
 
 .places-back:hover,
-.places-room:hover {
+.places-full:hover {
   background: color-mix(in srgb, var(--places-ink) 12%, transparent);
 }
 
-.places-list button:focus-visible {
+.places-list :is(.places-back, .places-go, .places-full):focus-visible {
   outline: 2px solid var(--places-ring);
-  outline-offset: 0;
+  /* Inside: what scrolls the rows cuts at their edge. */
+  outline-offset: -2px;
 }
 
 .places-go:focus-visible {

@@ -5,11 +5,11 @@
  * decided a second time.
  *
  * A thing that is both, a view and a stone on the map, is one row under the name the menu has for it. It
- * leads to its stone, where most of it can be done, and its view is the row's second act.
+ * leads to its stone, where most of it can be done; its view, in full screen, is the row's second act.
  */
 import type { PlaceIcon, PlaceTone, PlaceVm } from "@/components/graph-journey/places/contract";
 import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
-import { COMPANION_VIEW } from "@/lib/stores/primary-view";
+import { COMPANION_VIEW, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { companionAt } from "@/lib/stores/shell-registry";
 
 /** The stone of a view that has one, by {@link PlaceVm.id}. A view that is not here is a room alone. */
@@ -60,7 +60,9 @@ export function allPlaces({ views, companion, places, marks = {} }: AllPlaces): 
   const menu: { id: string; title: string; icon: string | null }[] = [...views];
   if (companion) menu.splice(companionAt(views), 0, COMPANION);
   const stones = new Map(places.map((place) => [place.id, place]));
-  const rows = menu.map(({ id, title, icon }): ListedPlace => {
+  // `River` is the menu's alone: every list of these stands in the River, and its own way there is `Back to river`.
+  const things = menu.filter(({ id }) => id !== RIVER_VIEW);
+  const rows = things.map(({ id, title, icon }): ListedPlace => {
     const stone = stones.get(STONE_OF[id] ?? "");
     if (stone !== undefined) stones.delete(stone.id);
     return {

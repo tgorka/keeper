@@ -236,6 +236,7 @@ import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
+import { FaceList } from "./stone-face";
 import type { TalkHostProps, TalkState } from "./talk/talk-host";
 import { LaterTalk } from "./talk/talk-later";
 import type { TopicAsk, TopicState } from "./topics";
@@ -5352,10 +5353,10 @@ export default function RiverView({
                             map={{
                               rock,
                               Glyph: PlaceGlyph,
+                              List: FaceList,
                               room,
                               standing: onPlace,
                               turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
-                              onRiver: walk.toUnder,
                             }}
                             onClose={() => setListing(false)}
                           />

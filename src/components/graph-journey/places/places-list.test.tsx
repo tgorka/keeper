@@ -1,5 +1,5 @@
 /** The list of everything keeper has, on the real River in the shell's real ground (all-in-river E04-REQ-01). */
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { showingStore } from "@/lib/places/published";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -29,11 +29,17 @@ describe("Places beside the path", () => {
     expect(button()).toHaveAttribute("aria-expanded", "false");
     await openList();
     expect(button()).toHaveAttribute("aria-expanded", "true");
-    const names = within(list() as HTMLElement)
-      .getAllByRole("button")
-      .flatMap((one) => (one.dataset.listed === undefined ? [] : [one.dataset.listed]));
+    // A long list draws what is near the eye, as all of the map's: all of it is there for who walks it.
+    const names: string[] = [];
+    for (let on = null as string | null; ; press("ArrowDown")) {
+      const now = (document.activeElement as HTMLElement).dataset.listed as string;
+      if (now === on) break;
+      names.push(now);
+      on = now;
+    }
+    press("Home");
     expect(names.slice(0, 3)).toEqual(["view:home", "view:inbox", "view:archive"]);
-    expect(names).toContain("view:journey");
+    expect(names).not.toContain("view:journey");
     // Whatever stands on the map is in it, once.
     for (const { id } of placesFixture(0)) {
       const of = {
@@ -46,6 +52,9 @@ describe("Places beside the path", () => {
     }
     expect(names).toEqual(expect.arrayContaining(["place:pins", "place:searches"]));
     expect(document.activeElement).toBe(row("Home"));
+    // It says how many there are, in the line the map's own lists have.
+    const said = document.querySelector("[data-places-list] .journey-face-more")?.textContent;
+    expect(said).toMatch(new RegExp(`^1–\\d+ of ${names.length} $`));
   });
 
   it("goes by Escape, by its button and by Back to river, and the focus is where it was", async () => {
@@ -97,7 +106,9 @@ describe("Places beside the path", () => {
     expect(row("Home")).toHaveFocus();
     press("End");
     const last = document.activeElement as HTMLElement;
-    expect(last.closest("li")).toBe((list() as HTMLElement).lastElementChild);
+    const { setsize, posinset } = { setsize: "aria-setsize", posinset: "aria-posinset" };
+    const at = last.closest("li") as HTMLElement;
+    expect(at.getAttribute(posinset)).toBe(at.getAttribute(setsize));
     press("Home");
     // A letter of the map's own (light, Motion, the inspector) is a letter here.
     const light = document.querySelector<HTMLElement>(".journey-view")?.dataset.light;

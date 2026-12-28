@@ -164,7 +164,9 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   press (`places-list.tsx`, given by the shell). What is in it is the menu's own rule: `allPlaces` takes the answer of `presentViews`, puts
   a view and its stone in one row by one table (`STONE_OF`), and adds the places that are no view. Approvals and Bridges say what the
   menu says of them, everything else its stone's reading. A row leads to the stone where there is one, else to the view, and the
-  palette's `Open …` do the same (`go-there.ts`). The list covers the stone and never takes its place: unmounted, a draft open on it would
+  palette's `Open …` do the same (`go-there.ts`). The menu's `River` alone has no row, for every such list stands in it. `Full screen`,
+  the second act of a thing that has both, holds this once (`fullOnceStore`): what the person chose for that view is not touched. The map's
+  own `FaceList` scrolls it, handed in by the map, with its fades, its rail and the line that says how many there are. The list covers the stone and never takes its place: unmounted, a draft open on it would
   be closed. Over a view it uses the room's `makeWay`, as the search does. It is no visit, so Back never leads to it. While it is open
   it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
 - **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks one of four over what the feeds

@@ -72,7 +72,8 @@ for the stone a view has full screen from the start.
 
 **Everything is in one list.** `Places` beside the path opens it on the stone: the views of keeper in the order of the menu, then
 every other place on the map, each once and with what it has to say. A press leads to the stone of a thing that has one, else to its
-view; `Open the room` beside such a row, or **Shift Enter**, opens the view of a thing that has both. The arrows, `Home`, `End` and the first
+view; `Full screen` beside such a row, or **Shift Enter**, opens the view of a thing that has both in full screen, this once: the size you
+chose for it stays. `River` is no row in it: `Back to river` is that way. The arrows, `Home`, `End` and the first
 letters move in it, and the row you used last has the focus the next time. `Escape` or `Back to river` closes it and you are where you
 were: the stone under it stays as you left it, with what you wrote there. From a view it stands over that view, which makes way and
 comes back with its cursor; a row leads to another view in its place, after the same question about unsaved work as ever. The list is

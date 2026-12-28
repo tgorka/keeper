@@ -5,6 +5,7 @@ import { sidebarViews } from "@/components/layout/sidebar-pane";
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
+import { RIVER_VIEW } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import { placesFixture } from "../../../dev/river-places-fixture";
@@ -58,17 +59,18 @@ const here = (capabilities: CapabilitiesVm, hidden: string[], places: PlaceVm[] 
   );
   return allPlaces({ views, companion: false, places });
 };
+/** What the menu draws, but for the one row that is not in the list: `River`, in which every such list stands. */
+const inMenu = (capabilities: CapabilitiesVm) =>
+  sidebarViews(capabilities).filter(({ view }) => view !== RIVER_VIEW);
 const things = ({ view, place }: ListedPlace) => [view, place].filter(Boolean).join(" ");
 
 describe("all places", () => {
-  it.each(DEVICES)("are what the menu has on %s, in its order", (_, capabilities, hidden) => {
+  it.each(
+    DEVICES,
+  )("are what the menu has on %s, in its order, but for River", (_, capabilities, hidden) => {
     const rows = here(capabilities, hidden);
-    expect(rows.map(({ title }) => title)).toEqual(
-      sidebarViews(capabilities).map(({ label }) => label),
-    );
-    expect(rows.map(({ view }) => view)).toEqual(
-      sidebarViews(capabilities).map(({ view }) => view),
-    );
+    expect(rows.map(({ title }) => title)).toEqual(inMenu(capabilities).map(({ label }) => label));
+    expect(rows.map(({ view }) => view)).toEqual(inMenu(capabilities).map(({ view }) => view));
     expect(rows.length).toBeGreaterThan(3);
   });
 
@@ -107,7 +109,7 @@ describe("all places", () => {
     const settings = { id: "settings", title: "Settings", icon: "settings" };
     const titles = (all: typeof views) =>
       allPlaces({ views: all, companion: true, places: [] }).map(({ title }) => title);
-    expect(titles([...views, river, settings])).toEqual(["Home", "River", "Companion", "Settings"]);
+    expect(titles([...views, river, settings])).toEqual(["Home", "Companion", "Settings"]);
     expect(titles([...views, settings])).toEqual(["Home", "Companion", "Settings"]);
     expect(titles(views)).toEqual(["Home", "Companion"]);
     const [row] = allPlaces({

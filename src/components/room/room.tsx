@@ -22,6 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useStore } from "zustand";
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
 import { keepQuiet } from "@/lib/quiet";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
@@ -33,7 +34,7 @@ import {
   RoomContext,
   type RoomSize,
 } from "@/lib/room/room";
-import { chooseRoomSize, type RoomView, roomSizeStore } from "@/lib/room/rooms";
+import { chooseRoomSize, fullOnceStore, type RoomView, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 
@@ -107,6 +108,12 @@ export default function RoomOverRiver(props: RoomProps) {
   const [asked, setAsked] = useState<RoomSize>(() =>
     roomSizeStore.getState().full[view] ? "full" : "stone",
   );
+  const once = useStore(fullOnceStore, (s) => s.view === view);
+  useLayoutEffect(() => {
+    if (!once) return;
+    fullOnceStore.setState({ view: null });
+    setAsked("full");
+  }, [once]);
   const choose = useCallback((size: RoomSize) => {
     chooseRoomSize(latest.current.view, size === "full");
     setAsked(size);
