@@ -301,6 +301,73 @@ fn nor_where_the_version_before_is_back() {
     a_refused_put_is_kept(&["the version before"]);
 }
 
+/// The save the server did not decide about was saved over while nobody was reached, and the
+/// stop tore that one: the earlier one is the only whole one there is, and is kept beside
+/// whatever is sent next. The same for a new file.
+#[test]
+fn an_earlier_refused_save_is_kept_where_the_stop_took_the_one_over_it() {
+    for (new_file, left) in [
+        (false, "half, the next save"),
+        (false, "half, sent"),
+        (false, "missing"),
+        (true, "half, the next save"),
+        (true, "half, sent"),
+        (true, "missing"),
+    ] {
+        let what = format!("{left}, new {new_file}");
+        let mut here = Here::pinned(false);
+        here.file("b.md", b"b");
+        if !new_file {
+            here.file("a.md", WHOLE);
+        }
+        here.passes(2);
+        let first: &[u8] = b"the save the server does not decide about";
+        here.refused("a.md", first);
+        here.saved_offline("a.md", MINE);
+        here.cut(
+            "a.md",
+            if left == "missing" {
+                Left::Nothing
+            } else {
+                Left::Half
+            },
+        );
+        here.passes(4);
+        let last: &[u8] = match left {
+            "half, sent" => {
+                assert_eq!(here.choose(Some("a.md"), HeldChoice::Mine), 1, "{what}");
+                &MINE[..MINE.len() / 2]
+            }
+            _ => {
+                fs::write(here.path("a.md"), b"the next save").unwrap();
+                b"the next save"
+            }
+        };
+        here.passes(3);
+        let on_the_server = here.on_the_server();
+        assert_eq!(live_with(&here.world, last), 1, "{what}: {on_the_server:?}");
+        here.world.server.mend_validator();
+        for _ in 0..4 {
+            here.later(60 * MINUTE);
+            here.pass();
+        }
+        let on_the_server = here.on_the_server();
+        assert_eq!(
+            live_with(&here.world, first),
+            1,
+            "{what}: {on_the_server:?}"
+        );
+        assert_eq!(live_with(&here.world, last), 1, "{what}: {on_the_server:?}");
+        assert_eq!(on_the_server.len(), 3, "{what}: {on_the_server:?}");
+        assert_eq!(
+            (here.queue(), here.to_check()),
+            (Vec::new(), Vec::new()),
+            "{what}"
+        );
+        assert_eq!(here.read("a.md").as_deref(), Some(last), "{what}");
+    }
+}
+
 /// A new file the server did not decide about, saved again while nobody was reached, and
 /// both whole after the stop: nothing is to check, and there is one file on the drive.
 #[test]

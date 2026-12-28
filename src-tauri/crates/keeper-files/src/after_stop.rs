@@ -41,7 +41,7 @@ use crate::live_tree::LiveTree;
 use crate::local::held::{Hold, LastCopy};
 use crate::local::{Seen, DOMAIN_WIDE};
 use crate::put::{same_place, PutOutcome, PutReport};
-use crate::queue::{Pending, PendingOp};
+use crate::queue::{Pending, PendingBody, PendingOp};
 use crate::writeback::{
     content_of, fold_path, identity_of, join, parent_of, under, Cards, Disk, DiskFile,
     DriveWriteBack, PutItem, Scan, WriteBack, WriteBackProblem,
@@ -242,27 +242,44 @@ impl<'a> Spelled<'a> {
     }
 }
 
-/// The last waiting put of each place in a drive, by its entry: what the file there holds
-/// was saved with it, if it is whole.
-struct LastPuts<'a>(HashMap<&'a str, &'a Pending>);
+/// The waiting puts of each place in a drive, the earlier ones first: each was made over the
+/// one before it.
+struct LastPuts<'a>(Vec<Vec<&'a Pending>>);
 
 impl<'a> LastPuts<'a> {
     fn of(puts: &'a [Pending], drive: &str) -> Self {
-        let mut last: Vec<&Pending> = Vec::new();
+        let mut places: Vec<Vec<&Pending>> = Vec::new();
         for put in puts {
-            if put.drive == drive && !put.landed && put.conflict_of.is_none() {
-                last.retain(|earlier| !same_place(&earlier.op, &put.op));
-                last.push(put);
+            if put.drive != drive || put.landed || put.conflict_of.is_some() {
+                continue;
+            }
+            match (places.iter_mut()).find(|of| same_place(&of[0].op, &put.op)) {
+                Some(of) => of.push(put),
+                None => places.push(vec![put]),
             }
         }
-        Self(last.into_iter().map(|put| (put.entry_id(), put)).collect())
+        Self(places)
     }
 
-    /// The put of the file `id`, if it is not what lies `here`: then nothing but the put has
-    /// its bytes.
+    /// The last put of the file `id` whose bytes the store has, if neither it nor one made
+    /// over it is what lies `here`: then nothing but that put has them.
     fn last_copy(&self, id: &str, here: Option<&str>) -> Option<LastCopy> {
-        let put = self.0.get(id)?;
-        (here != Some(put.content_id.as_str())).then(|| put.as_copy())
+        let mut places = self.0.iter();
+        let of = places.find(|of| of.iter().any(|put| put.entry_id() == id))?;
+        Self::last_copy_of(of, here)
+    }
+
+    fn last_copy_of(of: &[&Pending], here: Option<&str>) -> Option<LastCopy> {
+        for put in of.iter().rev() {
+            if here == Some(put.content_id.as_str()) {
+                return None;
+            }
+            // One that waits with its file alone goes with it.
+            if !matches!(put.body, Some(PendingBody::Source(_))) {
+                return Some(put.as_copy());
+            }
+        }
+        None
     }
 }
 
@@ -1812,17 +1829,16 @@ impl Files {
             .map(|row| row.entry_id.as_str())
             .collect();
         let mut last_copies: Vec<LastCopy> = Vec::new();
-        for put in LastPuts::of(&puts, drive).0.into_values() {
-            if known.contains(put.entry_id()) || !matches!(put.op, PendingOp::Create { .. }) {
+        for of in &LastPuts::of(&puts, drive).0 {
+            let is_known = of.iter().any(|put| known.contains(put.entry_id()));
+            if is_known || !matches!(of[0].op, PendingOp::Create { .. }) {
                 continue;
             }
-            let (above, name) = put.place();
+            let (above, name) = of[0].place();
             let there = scan.tree.path_of(above)?.map(|dir| join(&dir, name));
             let there = there.and_then(|path| disk.file_at(&path));
             let here = there.and_then(|file| content_of(&file.abs, &file.sample));
-            if here.as_ref() != Some(&put.content_id) {
-                last_copies.push(put.as_copy());
-            }
+            last_copies.extend(LastPuts::last_copy_of(of, here.as_deref()));
         }
         let filled: HashSet<String> = (disk.files.iter())
             .flat_map(|file| {
