@@ -209,10 +209,9 @@ it("marks PlaceStone unseen when drilling into a crumb, resolving StoneBody, or 
     id: "sync",
     title: "Sync",
     icon: "sync",
-    cloth: "moss",
-    reading: { text: "Quiet", level: "calm" },
+    cloth: "green",
+    reading: { text: "Quiet", tone: "quiet" },
     face: {
-      level: "calm",
       lead: "",
       acts: [],
       rows: [],

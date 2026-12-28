@@ -371,13 +371,11 @@ describe("Tokens on the map", () => {
   });
 
   it("reports more only when another personal drive exists and keeps a real empty sentence on nodeFace", () => {
-    const emptyUsage = {
+    const emptyUsage: UsageAnswer = {
       ...USAGE,
-      today: { input: 0, output: 0, total: 0, said: "none" },
-      days: { input: 0, output: 0, total: 0, said: "none" },
+      today: { tokens: NONE, unrecorded: 0, missing: 0 },
+      days: { tokens: NONE, unrecorded: 0, missing: 0 },
       sums: [],
-      unrecorded: 0,
-      fromMs: null,
     };
     const one = tokensVm({
       read: {

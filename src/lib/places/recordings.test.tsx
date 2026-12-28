@@ -153,6 +153,7 @@ const deeds = () => ({
   quiet: vi.fn(async () => null),
   reveal: vi.fn(async () => null),
   find: vi.fn(() => null),
+  findOnStone: vi.fn(),
   back: vi.fn(),
   leave: vi.fn(),
   room: vi.fn(() => null),

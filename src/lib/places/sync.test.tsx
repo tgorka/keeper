@@ -300,7 +300,7 @@ describe("what this device keeps of each drive (E05-REQ-04)", () => {
     const open = vi.fn();
     const go = { open, back: vi.fn(), leave: vi.fn() };
     const vm = syncVm(read, [], () => null, {
-      open: { domain: "alpha", drive: "main" },
+      open: { domain: "alpha", drive: "main", file: null },
       go,
     });
     expect(vm?.face.crumb).toBe("alpha");
