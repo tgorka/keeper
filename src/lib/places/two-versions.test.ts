@@ -26,6 +26,7 @@ import {
   versionThere,
 } from "@/test/drives-sync-fixture";
 import { followedStore, SAID_MS } from "./followed";
+import { owedStore } from "./owed-deletes";
 import { listedDrives, NOT_READ, type SyncRead, type VersionThere } from "./sync-state";
 import {
   ANOTHER_VERSION,
@@ -97,7 +98,10 @@ const refused = () => followedStore.getState().refused?.text ?? null;
 
 const phone = platformStore.getState().disclosure;
 beforeEach(() => void land.mockClear());
-afterEach(() => platformStore.setState({ disclosure: phone }));
+afterEach(() => {
+  platformStore.setState({ disclosure: phone });
+  owedStore.setState({}, true);
+});
 
 describe("whose a copy is", () => {
   it.each([

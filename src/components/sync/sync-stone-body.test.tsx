@@ -33,7 +33,7 @@ import {
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { WriteBackProblemVm } from "@/lib/ipc/gen/WriteBackProblemVm";
 import { followedStore } from "@/lib/places/followed";
-import { owe } from "@/lib/places/owed-deletes";
+import { owe, owedStore } from "@/lib/places/owed-deletes";
 import { publishedStore, showPlaces } from "@/lib/places/published";
 import { CONFLICTS_LISTED, lookAgain, SYNC_EVERY_MS } from "@/lib/places/signals";
 import { CONFLICTS_SHOWN, SyncPlace, syncDrill } from "@/lib/places/sync";
@@ -50,7 +50,7 @@ import {
 } from "@/test/drives-sync-fixture";
 import { SYNC_CONFLICT_LEAD_LEFT } from "./conflict-copies";
 import { DRIVES_SYNC_REVEAL_LABEL } from "./drives-sync-panel";
-import { AS_READ_LAST } from "./sync-stone-body";
+import { AS_READ_LAST, SyncStoneBody } from "./sync-stone-body";
 
 const overview = vi.mocked(filesSyncOverview);
 const line = vi.mocked(graphSyncLine);
@@ -170,6 +170,7 @@ beforeEach(() => {
   showPlaces(["sync"]);
 });
 afterEach(() => {
+  owedStore.setState({}, true);
   vi.useRealTimers();
   showPlaces([]);
 });
@@ -338,6 +339,20 @@ describe("a drive on the Sync stone", () => {
     overview.mockResolvedValue(vm());
     await act(() => lookAgain(`makidrive/main/${plan}`));
     expect(within(drive).queryByText("The version that was on mac2")).toBeNull();
+  });
+
+  it("hears of a sent delete by itself, also where what else redraws the stone did not load", async () => {
+    const [plan, copy] = ["mole/plan.md", "mole/plan.sync-conflict-20261221-101510-mac2.md"];
+    const entries = [plan, copy].map((path) => versionThere(path).entry);
+    vi.mocked(filesReadonlyList).mockResolvedValue({ entries } as never);
+    const drives = [driveFixture("main", { conflicts: [copy] })];
+    overview.mockResolvedValue(overviewFixture(domainFixture("makidrive", { drives })));
+    render(<SyncStoneBody bodyKey="makidrive" onTarget={() => {}} />);
+    await screen.findByRole("button", { name: /^Delete… The version that was on mac2/ });
+    const entry = entries[1];
+    const sent = { server: "https://hq.example.org", domain: "makidrive", entry };
+    act(() => owe(sent, "deleted", () => {}));
+    expect(screen.getByText(/^Deleted, and goes from this list/)).toBeInTheDocument();
   });
 
   it("leads from a file in two versions where its row on the list leads", async () => {
