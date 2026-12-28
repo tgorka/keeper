@@ -1221,8 +1221,13 @@ describe("the Recordings feed", () => {
       expect(offered()).not.toContain("room");
     });
 
-    it("is not offered where only a drive's rows know of recordings: nothing is there to search", async () => {
+    it("is not offered where only a drive's rows know of recordings, on a Mac either: nothing is there to search", async () => {
       archive = [];
+      // It has the Recordings view, and its index is empty all the same.
+      capabilitiesStore.setState({
+        capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, recording: true },
+        hydrated: true,
+      });
       device.recordingsInDrives.mockResolvedValue([
         {
           domain: "tgdrive",
@@ -1247,6 +1252,7 @@ describe("the Recordings feed", () => {
       render(<Fills />);
       await pass(0);
       expect(place()?.face.rows.map(({ title }) => title)).toEqual(["Walk"]);
+      expect(offered()).toContain("room");
       expect(offered()).not.toContain("find");
     });
 
