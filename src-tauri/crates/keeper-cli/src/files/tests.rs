@@ -3239,6 +3239,9 @@ fn an_error_that_names_a_file_left_out_is_not_told() {
         &format!("sha256:{}", "0".repeat(64)),
         4,
     );
+    let drive = keeper_files_api::ids::drive_key(DOMAIN, "main");
+    let drive = keeper_ports::Unit::of(keeper_files::DRIVE_VARIABLE, &drive);
+    replica.subscribe(drive).expect("the drive's rows");
     replica.pull();
     let state = TempDir::new().expect("state");
     let args = test_args(state.path(), "https://hq.example", DOMAIN, PathBuf::new());
