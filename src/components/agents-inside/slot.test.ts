@@ -335,3 +335,23 @@ it("tells the shell one place at a time, and the newest last", async () => {
   answers.shift()?.();
   await vi.waitFor(() => expect(heard).toEqual([true, false]));
 });
+
+it("lets the keyboard into the client only after every place is said", async () => {
+  const heard: string[] = [];
+  const answers: (() => void)[] = [];
+  const say = inTurn((place) => {
+    heard.push(place.shown ? "shown" : "hidden");
+    return new Promise((done) => answers.push(done));
+  });
+  say.after(() => heard.push("at once"));
+  say({ ...HERE, shown: false });
+  say({ ...HERE, shown: true });
+  say.after(() => heard.push("dropped"));
+  say.after(() => heard.push("keyboard"));
+  // The shell forgets a keyboard asked for while it has the client hidden.
+  expect(heard).toEqual(["at once", "hidden"]);
+  answers.shift()?.();
+  await vi.waitFor(() => expect(heard).toEqual(["at once", "hidden", "shown"]));
+  answers.shift()?.();
+  await vi.waitFor(() => expect(heard).toEqual(["at once", "hidden", "shown", "keyboard"]));
+});

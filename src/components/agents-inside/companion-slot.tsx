@@ -7,12 +7,12 @@ import { Loader2, Unplug } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
-import { companionInsideFocus } from "@/lib/ipc/companion-inside";
 import { companionStore, lookAtCompanion, useCompanion } from "@/lib/stores/companion";
 import {
   bringBack,
   companionInsideStore,
   entered,
+  enterInside,
   inView,
   onceReleased,
   openCompanion,
@@ -23,8 +23,6 @@ import {
 import { toCompanionSettings } from "./settings-door";
 import { type Least, useCompanionSlot } from "./slot";
 import { type SlotAct, type SlotSays, slotSays, TOO_SMALL } from "./slot-says";
-
-const toClient = () => void companionInsideFocus().catch(logFailure("companion.inside.focus"));
 
 /** A press or a key that is meant for keeper: the focus is not taken away from it afterwards. */
 function useOwnFocus(): void {
@@ -131,7 +129,7 @@ export function CompanionSlot({ ref, brings = true, taken = false, least }: Comp
       holds: () => slot.current?.contains(document.activeElement) === true,
       enter() {
         if (shown) {
-          onceReleased(toClient);
+          onceReleased(enterInside);
           return true;
         }
         // Under the list, or with nothing to do, there is nothing to go to.
@@ -149,7 +147,7 @@ export function CompanionSlot({ ref, brings = true, taken = false, least }: Comp
     onceReleased(() => {
       if (!companionInsideStore.getState().enters) return;
       entered();
-      toClient();
+      enterInside();
     });
   }, [enters, shown, opening]);
 

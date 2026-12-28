@@ -24,6 +24,7 @@ import {
   type CompanionInsideVm,
   type CompanionTarget,
   companionInsideDetach,
+  companionInsideFocus,
   companionInsideOpen,
   companionInsidePlace,
   companionInsideState,
@@ -309,6 +310,8 @@ type SayPlace = (place: CompanionInsideRect) => Promise<void>;
 
 export interface TurnQueue {
   (place: CompanionInsideRect): void;
+  /** Do `run` once every place is said, now if none is on its way; what waited before it is dropped. */
+  after(run: () => void): void;
   /** Drop any pending item and detach in-flight continuation (test cleanup). */
   reset(): void;
 }
@@ -316,6 +319,7 @@ export interface TurnQueue {
 /** One answer at a time and the newest place last: a late "shown" would leave the view over the map. */
 export function inTurn(say: SayPlace): TurnQueue {
   let next: CompanionInsideRect | null = null;
+  let waits: (() => void) | null = null;
   let saying = false;
   let generation = 0;
   const run = async (mine: number) => {
@@ -329,15 +333,25 @@ export function inTurn(say: SayPlace): TurnQueue {
         if (mine === generation) logFailure("companion.inside.place")(raw);
       }
     }
-    if (mine === generation) saying = false;
+    if (mine !== generation) return;
+    saying = false;
+    const due = waits;
+    waits = null;
+    due?.();
   };
   const enqueue = ((place: CompanionInsideRect) => {
     next = place;
     if (!saying) void run(generation);
   }) as TurnQueue;
+  enqueue.after = (run) => {
+    waits = null;
+    if (saying) waits = run;
+    else run();
+  };
   enqueue.reset = () => {
     generation += 1;
     next = null;
+    waits = null;
     saying = false;
   };
   return enqueue;
@@ -347,6 +361,13 @@ const ZERO_PLACE: CompanionInsideRect = { x: 0, y: 0, width: 0, height: 0, shown
 
 /** The one serialized line to the shell, whichever slot or view switch speaks. */
 export const placeInside = inTurn(companionInsidePlace);
+
+/**
+ * The keyboard goes into the client, once the shell has heard where that stands: asked for while the shell
+ * still has it hidden, it is forgotten there, and the client comes to be seen without the keyboard.
+ */
+export const enterInside = (): void =>
+  placeInside.after(() => void companionInsideFocus().catch(logFailure("companion.inside.focus")));
 
 const hiddenListeners = new Set<() => void>();
 
