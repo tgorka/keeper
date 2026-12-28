@@ -411,8 +411,11 @@ pub enum Change {
     },
     /// Keep a panel's state, before the change of the same commit that removes
     /// or replaces it. The kept ones past a bound of `limits.json` go in the same
-    /// transaction, those of the lowest [`KeptWhy::weight`] first and of these the
-    /// oldest, and what the person saved after all others. The way back of a restore
+    /// transaction. What the person saved ([`KeptWhy::Saved`]) and all others have the
+    /// states of a panel and the panels each for themselves, and the bytes together.
+    /// The last to go is what this commit leaves of a panel that goes or that a person
+    /// replaces, then what the person saved, then typed text, a higher
+    /// [`KeptWhy::weight`] and the newer. The way back of a restore
     /// and what the person saves are there once this is committed: a backend that
     /// cannot keep one fails the commit. What is `a2uiKeptTtlMs` old
     /// goes as well. This and those below are this device's alone: a replicating

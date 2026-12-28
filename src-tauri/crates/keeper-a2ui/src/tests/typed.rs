@@ -188,41 +188,50 @@ fn whys_of(store: &Store) -> Vec<KeptWhy> {
     list.kept.iter().map(|one| one.why).collect()
 }
 
-/// What the person saved outlives every redraw of an agent, also where each of
-/// those carries typed text and the saved one has none.
+/// How many of `whys` are `why`.
+fn many(whys: &[KeptWhy], why: KeptWhy) -> u64 {
+    u64::try_from(whys.iter().filter(|one| **one == why).count()).expect("n")
+}
+
+/// The person dismisses `id`, or its agent, which has its token, deletes it.
+fn takes_away(store: &Store, id: &str, owner_token: Option<String>) {
+    let caller = if owner_token.is_some() {
+        Caller::Agent
+    } else {
+        Caller::Person
+    };
+    let surface_id = id.to_owned();
+    let gone = SurfaceInput {
+        surface_id,
+        owner_token,
+    };
+    store.surface_delete(caller, gone).expect("gone");
+}
+
+/// A redraw of an agent takes nothing the person saved, also where each of ten and
+/// more carries typed text and the saved one has none: they stand on two shelves.
 #[test]
 fn no_redraw_of_an_agent_pushes_out_what_the_person_saved() {
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
-    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "user_a"));
-    let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
-        .expect("open store");
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open store");
     let token = store
         .surface_upsert(Caller::Agent, form_upsert("booking"))
         .expect("drawn")
         .owner_token;
-    let saved = person_keeps(&store, "booking");
-    assert_eq!(saved.gave_way, 0);
+    assert_eq!(person_keeps(&store, "booking").gave_way, 0);
     type_note(&store, "booking", "half a note");
     for n in 0..LIMITS.kept_max_states + 2 {
         clock.advance(LIMITS.kept_replaced_every_ms);
         redraw(&store, "booking", &token, n);
     }
-    let list = store
-        .kept_list(&KeptListInput::default())
-        .expect("a list")
-        .kept;
-    assert_eq!(
-        u64::try_from(list.len()).expect("n"),
-        LIMITS.kept_max_states
-    );
-    let there = list.iter().find(|one| one.kept_id == saved.kept_id);
-    assert!(there.is_some_and(|one| !one.has_typed));
+    let whys = whys_of(&store);
+    assert_eq!(many(&whys, KeptWhy::Replaced), LIMITS.kept_max_states);
+    assert_eq!(many(&whys, KeptWhy::Saved), 1);
 }
 
 /// Ten redraws that carry typed text leave room for what the person does then with
-/// nothing typed: a save is kept, a restore here has its undo, and a dismissal
-/// leaves its state.
+/// nothing typed: a restore here has its undo, and a dismissal leaves its state.
 #[test]
 fn a_persons_act_leaves_its_state_beside_an_agents_typed_ones() {
     let dir = tempfile::tempdir().expect("dir");
@@ -248,30 +257,18 @@ fn a_persons_act_leaves_its_state_beside_an_agents_typed_ones() {
         })
         .expect("here");
     assert!(restored.undo.is_some());
-    store
-        .surface_delete(
-            Caller::Person,
-            SurfaceInput {
-                surface_id: "booking".to_owned(),
-                owner_token: None,
-            },
-        )
-        .expect("dismissed");
-    let mut whys = whys_of(&store);
-    let agents = whys.split_off(3);
-    assert_eq!(
-        whys,
-        [KeptWhy::Dismissed, KeptWhy::RestoredOver, KeptWhy::Saved]
-    );
-    assert_eq!(agents, [KeptWhy::Replaced; 7]);
+    assert_eq!(whys_of(&store)[0], KeptWhy::RestoredOver);
+    takes_away(&store, "booking", None);
+    let whys = whys_of(&store);
+    assert_eq!(whys[..2], [KeptWhy::Dismissed, KeptWhy::Saved]);
+    assert_eq!(many(&whys, KeptWhy::Replaced), LIMITS.kept_max_states - 1);
 }
 
-/// The eleventh state the person saves of a panel takes their oldest, and says so.
+/// The eleventh state the person saves of a panel takes their oldest, and tells.
 #[test]
 fn the_eleventh_saved_state_takes_the_oldest_and_tells() {
     let dir = tempfile::tempdir().expect("dir");
-    let clock = ManualClock::at(T0);
-    let store = Store::open_local(dir.path(), clock).expect("open store");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
     store
         .surface_upsert(Caller::Agent, form_upsert("booking"))
         .expect("drawn");
@@ -285,59 +282,104 @@ fn the_eleventh_saved_state_takes_the_oldest_and_tells() {
     assert!(list.kept.iter().all(|one| one.kept_id != first));
 }
 
-/// A dismissal has its way back, also where the person saved ten states of the
-/// panel: the oldest of those goes for it.
+/// Ten saved states take nothing from what goes: an agent's delete and the
+/// person's dismissal leave their states with what was typed, and all ten stay.
 #[test]
-fn a_dismissal_leaves_its_state_among_ten_saved_ones() {
+fn a_panel_that_goes_beside_ten_saved_states_leaves_its_draft() {
+    for (by_agent, why) in [(true, KeptWhy::Deleted), (false, KeptWhy::Dismissed)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert("booking"))
+            .expect("drawn")
+            .owner_token;
+        for _ in 0..LIMITS.kept_max_states {
+            person_keeps(&store, "booking");
+        }
+        type_note(&store, "booking", "half a note");
+        takes_away(&store, "booking", token.filter(|_| by_agent));
+        let list = store.kept_list(&KeptListInput::default()).expect("a list");
+        assert!(list.kept[0].why == why && list.kept[0].has_typed);
+        assert_eq!(many(&whys_of(&store), KeptWhy::Saved), 10);
+    }
+}
+
+/// So does a panel that an agent's new one pushes out of a full store.
+#[test]
+fn an_eviction_beside_ten_saved_states_leaves_its_draft() {
     let dir = tempfile::tempdir().expect("dir");
-    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
+    let clock = ManualClock::at(T0);
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open store");
     store
         .surface_upsert(Caller::Agent, form_upsert("booking"))
         .expect("drawn");
     for _ in 0..LIMITS.kept_max_states {
         person_keeps(&store, "booking");
     }
-    store
-        .surface_delete(
-            Caller::Person,
-            SurfaceInput {
-                surface_id: "booking".to_owned(),
-                owner_token: None,
-            },
-        )
-        .expect("dismissed");
-    let whys = whys_of(&store);
-    assert_eq!(whys[0], KeptWhy::Dismissed, "with its way back");
-    assert_eq!(whys[1..], [KeptWhy::Saved; 9]);
+    type_note(&store, "booking", "half a note");
+    clock.advance(LIMITS.surface_idle_ttl_ms);
+    for n in 0..LIMITS.max_surfaces {
+        store
+            .surface_upsert(Caller::Agent, upsert(&format!("other_{n}")))
+            .expect("drawn");
+    }
+    let list = store.kept_list(&KeptListInput::default()).expect("a list");
+    assert!(list.kept[0].why == KeptWhy::Evicted && list.kept[0].has_typed);
+    assert_eq!(many(&whys_of(&store), KeptWhy::Saved), 10);
 }
 
-/// What the person's other acts leave, with typed text on it, takes the place of
-/// its own like before it takes that of a saved state without any.
+/// Twenty panels with a saved state leave room for a restore here and a dismissal
+/// of another one, and none of them goes for it.
 #[test]
-fn restores_here_take_no_saved_state() {
+fn twenty_saved_panels_leave_room_for_a_restore_here_and_a_dismissal() {
     let dir = tempfile::tempdir().expect("dir");
     let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
+    for n in 0..LIMITS.kept_max_panels {
+        let id = format!("other_{n}");
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert(&id))
+            .expect("drawn")
+            .owner_token;
+        person_keeps(&store, &id);
+        // No more than `a2uiMaxSurfaces` at once.
+        takes_away(&store, &id, token);
+    }
     store
         .surface_upsert(Caller::Agent, form_upsert("booking"))
         .expect("drawn");
-    let saved = person_keeps(&store, "booking").kept_id;
-    for _ in 0..LIMITS.kept_max_states + 2 {
-        type_note(&store, "booking", "half a note");
-        store
-            .surface_restore(&SurfaceRestoreInput {
-                text: None,
-                kept_id: Some(saved.clone()),
-                here: Some("booking".to_owned()),
-            })
-            .expect("here");
-    }
-    let mut whys = whys_of(&store);
-    assert_eq!(whys.pop(), Some(KeptWhy::Saved));
-    assert_eq!(whys, [KeptWhy::RestoredOver; 9]);
+    let text = store
+        .state_export(
+            Caller::Person,
+            StateExportInput {
+                surface_id: "booking".to_owned(),
+                owner_token: None,
+                tags: None,
+                include_typed: None,
+            },
+        )
+        .expect("exported")
+        .text;
+    let restored = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: Some(text),
+            kept_id: None,
+            here: Some("booking".to_owned()),
+        })
+        .expect("here");
+    assert!(restored.undo.is_some());
+    takes_away(&store, "booking", None);
+    let whys = whys_of(&store);
+    assert_eq!(whys[0], KeptWhy::Dismissed);
+    assert_eq!(many(&whys, KeptWhy::Saved), LIMITS.kept_max_panels);
+    // The twenty-first panel the person saves takes one of those, and tells.
+    store
+        .surface_upsert(Caller::Agent, form_upsert("last"))
+        .expect("drawn");
+    assert_eq!(person_keeps(&store, "last").gave_way, 1);
 }
 
-/// Panels full of typed text, deleted by their agents, push out none of what the
-/// person saved of another, though that has none.
+/// Panels full of typed text, deleted by their agents, take nothing the person
+/// saved of another, though that has none.
 #[test]
 fn twenty_panels_of_typed_text_take_no_saved_state() {
     let dir = tempfile::tempdir().expect("dir");
@@ -346,27 +388,18 @@ fn twenty_panels_of_typed_text_take_no_saved_state() {
         .surface_upsert(Caller::Agent, form_upsert("booking"))
         .expect("drawn");
     person_keeps(&store, "booking");
-    for n in 0..LIMITS.kept_max_panels {
+    for n in 0..=LIMITS.kept_max_panels {
         let id = format!("other_{n}");
         let token = store
             .surface_upsert(Caller::Agent, form_upsert(&id))
             .expect("drawn")
             .owner_token;
         type_note(&store, &id, "a draft");
-        store
-            .surface_delete(
-                Caller::Agent,
-                SurfaceInput {
-                    surface_id: id,
-                    owner_token: token,
-                },
-            )
-            .expect("deleted");
+        takes_away(&store, &id, token);
     }
-    let saved = whys_of(&store)
-        .into_iter()
-        .filter(|why| *why == KeptWhy::Saved);
-    assert_eq!(saved.count(), 1);
+    let whys = whys_of(&store);
+    assert_eq!(many(&whys, KeptWhy::Saved), 1);
+    assert_eq!(many(&whys, KeptWhy::Deleted), LIMITS.kept_max_panels);
 }
 
 /// Half-typed form -> agent deletes -> restart/reopen -> typed text is in the

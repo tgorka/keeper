@@ -534,8 +534,8 @@ impl Store {
     /// `a2ui.state_keep`: put the present state of a live surface among the kept
     /// ones at the person's word, with every account's unsent typed text on it, as
     /// for a panel that goes. The surface stays as it is, and its agent hears
-    /// nothing of it. It gives way after every other state, so no call of an agent
-    /// and no act but another save pushes it out; `gave_way` tells of those.
+    /// nothing of it. It stands on the person's own shelf, where another save of
+    /// theirs takes the place of their oldest; `gave_way` tells how many went.
     ///
     /// # Errors
     /// `NOT_FOUND` for an unknown or dismissed surface; `RESOURCE_EXHAUSTED`
@@ -566,8 +566,10 @@ impl Store {
             };
             let before = self.saved_by_the_person(state.kept_at_ms)?;
             self.backend.commit(&[Change::KeepState(state)])?;
-            let after = self.saved_by_the_person(out.kept_at_ms)?;
-            let gone = before.difference(&after).count();
+            // It is kept: that what went cannot be counted now makes no failure of it.
+            let gone = self
+                .saved_by_the_person(out.kept_at_ms)
+                .map_or(0, |after| before.difference(&after).count());
             out.gave_way = u64::try_from(gone).unwrap_or(u64::MAX);
             Ok((out, live.row.revision))
         })

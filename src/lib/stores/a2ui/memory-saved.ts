@@ -69,11 +69,16 @@ export interface MemorySaved {
   keep(surfaceId: string, surface: SavableSurface, why: KeptWhy): string;
   /** What is kept, newest first. */
   kept(): readonly { id: string; surfaceId: string; why: KeptWhy }[];
+  /** The next state that is put by does not stay, as on a disk that is full. */
+  forgetNext(): void;
   /** A kept state of which only its values can still be read. */
   damage(id: string): void;
 }
 
-/** The bounds of `syncular/limits.json`: `a2uiKeptMaxStates` of a panel, `a2uiKeptMaxPanels`, `a2uiKeptMaxBytes`. */
+/**
+ * The bounds of `syncular/limits.json`: `a2uiKeptMaxStates` of a panel and `a2uiKeptMaxPanels`, each for what the
+ * person saved and for the rest by itself, and `a2uiKeptMaxBytes` of all together.
+ */
 const STATES_MAX = 10;
 const PANELS_MAX = 20;
 const BYTES_MAX = 32 * 1024 * 1024;
@@ -92,7 +97,6 @@ const WEIGHT: Record<KeptWhy, number> = {
   dismissed: 3,
   saved: 3,
 };
-const PERSONS_ACT = 3;
 
 const isBag = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -128,6 +132,7 @@ function differ(saved: unknown, now: unknown, path: readonly string[], out: Valu
 export function createMemorySaved(host: SavedHost): MemorySaved {
   let kept: Kept[] = [];
   let made = 0;
+  let forget = false;
   const next = () => {
     made += 1;
     return made.toString(16).padStart(32, "0");
@@ -149,42 +154,42 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
   };
   const keep = (surfaceId: string, surface: SavableSurface, why: KeptWhy): string => {
     const id = next();
+    if (forget) {
+      forget = false;
+      return id;
+    }
     kept = [{ id, surfaceId, why, saved: savedOf(surfaceId, surface), damaged: false }, ...kept];
-    letGo(surface.panelId, WEIGHT[why] === PERSONS_ACT ? id : null);
+    letGo(surface.panelId, WEIGHT[why] > 0 ? id : null);
     return id;
   };
-  /** As `keeper-a2ui`'s `trim`: what a bound takes, `made` being the state a person's act left right now. */
-  const letGo = (panelId: string, made: string | null) => {
-    const typed = ({ saved }: Kept) => Number(saved.typed != null);
-    const among = (one: Kept) => [Number(one.why === "saved"), typed(one), WEIGHT[one.why]];
-    const inPanel = (one: Kept) => [
-      Number(one.id === made),
+  /** As `keeper-a2ui`'s `trim`: what the bounds take, `leaving` being the last state of a panel that goes now. */
+  const letGo = (panelId: string, leaving: string | null) => {
+    const order = (one: Kept) => [
+      Number(one.id === leaving),
       Number(one.why === "saved"),
-      Number(WEIGHT[one.why] === PERSONS_ACT),
-      typed(one),
+      Number(one.saved.typed != null),
       WEIGHT[one.why],
     ];
     /** The last to go first; `kept` has the newest first, and a sort keeps that among equals. */
-    const ranked = (of: readonly Kept[], by: (one: Kept) => number[]) =>
+    const ranked = (of: readonly Kept[]) =>
       [...of].sort((a, b) => {
-        const [is, other] = [by(a), by(b)];
+        const [is, other] = [order(a), order(b)];
         const at = is.findIndex((value, index) => value !== other[index]);
         return at < 0 ? 0 : (other[at] ?? 0) - (is[at] ?? 0);
       });
-    const ofPanel = kept.filter(({ saved }) => saved.panel_id === panelId);
-    const gone = new Set(ranked(ofPanel, inPanel).slice(STATES_MAX));
-    const left = ranked(
-      kept.filter((one) => !gone.has(one)),
-      among,
-    );
-    const panels = [...new Set(left.map(({ saved }) => saved.panel_id))].slice(0, PANELS_MAX);
+    const gone = new Set<Kept>();
+    for (const saved of [true, false]) {
+      const shelf = ranked(kept.filter(({ why }) => (why === "saved") === saved));
+      const ofPanel = shelf.filter((one) => one.saved.panel_id === panelId);
+      for (const one of ofPanel.slice(STATES_MAX)) gone.add(one);
+      const left = shelf.filter((one) => !gone.has(one)).map((one) => one.saved.panel_id);
+      const panels = [...new Set(left)].slice(0, PANELS_MAX);
+      for (const one of shelf) if (!panels.includes(one.saved.panel_id)) gone.add(one);
+    }
     let bytes = 0;
-    for (const one of left) {
-      if (!panels.includes(one.saved.panel_id)) gone.add(one);
-      else {
-        bytes += JSON.stringify(one.saved).length;
-        if (bytes > BYTES_MAX) gone.add(one);
-      }
+    for (const one of ranked(kept.filter((one) => !gone.has(one)))) {
+      bytes += JSON.stringify(one.saved).length;
+      if (bytes > BYTES_MAX) gone.add(one);
     }
     kept = kept.filter((one) => !gone.has(one));
   };
@@ -309,7 +314,13 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       const panelId = present?.panelId ?? host.dismissed.get(surface_id);
       if (panelId === undefined) throw host.refuse("NOT_FOUND", "a2ui_unknown_surface");
       if (panelId !== saved.panel_id) throw host.refuse("INVALID_ARGUMENT", "a2ui_other_panel");
+      const before = kept;
       const undo = present === undefined ? null : keep(surface_id, present, "restored_over");
+      if (undo !== null && !kept.some(({ id }) => id === undo)) {
+        // Nothing takes the place of what was not kept.
+        kept = before;
+        throw host.refuse("INTERNAL", "storage");
+      }
       // What keeper kept by itself is live again; what the person put there stays.
       if (from !== null && from.why !== "saved") kept = kept.filter((one) => one !== from);
       const revision = host.draw(surface_id, saved, false);
@@ -364,6 +375,9 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
   return {
     handlers,
     keep,
+    forgetNext() {
+      forget = true;
+    },
     kept: () => kept.map(({ id, surfaceId, why }) => ({ id, surfaceId, why })),
     damage(id) {
       kept = kept.map((one) => (one.id === id ? { ...one, damaged: true } : one));

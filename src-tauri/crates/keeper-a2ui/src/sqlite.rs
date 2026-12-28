@@ -302,9 +302,11 @@ impl LocalSqliteBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let mut removed_any = false;
+        let mut just_kept = kept::JustKept::default();
         for change in changes {
-            removed_any |= apply(&tx, change, arrived, created_ms)?;
+            removed_any |= apply(&tx, change, arrived, created_ms, &mut just_kept)?;
         }
+        kept::trim(&tx, &just_kept)?;
         if let Some(guard) = guard {
             guard()?;
         }
@@ -800,7 +802,8 @@ fn folds_own(tx: &Transaction<'_>, surface_id: &str, covered: usize) -> Result<b
 }
 
 /// Apply `change`; `arrived` marks the blobs it stores as a replica's, and
-/// a delta it appends records `created_ms`. Returns `true` when the change
+/// a delta it appends records `created_ms`; `just_kept` gathers the states it keeps
+/// for [`kept::trim`]. Returns `true` when the change
 /// removed or replaced data whose old pages should be checkpointed out of the
 /// WAL.
 fn apply(
@@ -808,6 +811,7 @@ fn apply(
     change: &Change,
     arrived: bool,
     created_ms: Option<u64>,
+    just_kept: &mut kept::JustKept,
 ) -> Result<bool, PortError> {
     match change {
         Change::PutSurface(row) => {
@@ -945,7 +949,7 @@ fn apply(
             )
             .map_err(storage)?;
         }
-        Change::KeepState(state) => kept::keep(tx, state)?,
+        Change::KeepState(state) => kept::keep(tx, state, just_kept)?,
         Change::TakeKept { kept_id, owner } => kept::take(tx, kept_id, owner)?,
         Change::RemoveKept { kept_id, owner } => {
             let _ = kept::remove(tx, kept_id, owner)?;

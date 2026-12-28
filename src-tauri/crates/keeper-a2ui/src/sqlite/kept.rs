@@ -1062,13 +1062,27 @@ fn compact_sequences(tx: &Transaction<'_>) -> Result<i64, PortError> {
     i64::try_from(old_seqs.len()).map_err(storage)
 }
 
-/// Keep `state`, then let go what passes a bound.
+/// What one commit keeps: [`keep`] notes each state, and [`trim`] lets go for all of
+/// them at its end.
+#[derive(Default)]
+pub(super) struct JustKept {
+    panels: BTreeSet<PanelKey>,
+    /// The ids of those that are the last of their panel's state: it goes, or a
+    /// person replaces it. Not of one that is only changed.
+    leaving: BTreeSet<String>,
+    /// Of these the ones without which the commit is not to be done.
+    owed: Vec<String>,
+}
+
+/// Keep `state`; what passes a bound for it goes with [`trim`].
 ///
 /// # Errors
-/// [`PortError::Storage`]: it cannot be kept, and the commit fails with it. A
-/// state of a lower weight may be let go again at once, where others fill a
-/// bound.
-pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortError> {
+/// [`PortError::Storage`]: it cannot be kept, and the commit fails with it.
+pub(super) fn keep(
+    tx: &Transaction<'_>,
+    state: &KeptState,
+    just_kept: &mut JustKept,
+) -> Result<(), PortError> {
     let now = state.kept_at_ms;
     let seen = look(tx, now)?;
     let counted_from = if seen.counts(now) {
@@ -1309,19 +1323,14 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
     )
     .map_err(storage)?;
     let_go_of_old(tx, seen)?;
-    let made = (state.why.weight() == PERSONS_ACT.unsigned_abs()).then_some(seq);
-    trim(tx, &state.panel_id, made)?;
-    let there: bool = tx
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM kept WHERE seq = ?1)",
-            [seq],
-            |r| r.get(0),
-        )
-        .map_err(storage)?;
-    if !there && matches!(state.why, KeptWhy::RestoredOver | KeptWhy::Saved) {
-        return Err(PortError::Storage(
-            "a panel's last state did not stay among the kept ones".to_owned(),
-        ));
+    just_kept
+        .panels
+        .insert(PanelKey::Text(state.panel_id.as_bytes().to_vec()));
+    if state.why.weight() > 0 {
+        just_kept.leaving.insert(state.kept_id.clone());
+    }
+    if matches!(state.why, KeptWhy::RestoredOver | KeptWhy::Saved) {
+        just_kept.owed.push(state.kept_id.clone());
     }
     Ok(())
 }
@@ -1353,34 +1362,30 @@ impl PanelKey {
 struct TrimRow {
     seq: i64,
     panel: PanelKey,
-    /// Intact, and put here by the person (`KeptWhy::Saved`).
+    /// Left in this very commit ([`JustKept::leaving`]).
+    leaving: bool,
+    /// The person put it here (`KeptWhy::Saved`): it stands on their shelf.
     saved: bool,
     has_typed: bool,
+    /// `KeptWhy::weight`; `-1` for what cannot be read.
     rank: i8,
     bytes: u64,
 }
 
-/// What a panel or a state is held by, the highest last to go.
-type Priority = (bool, bool, i8, i64);
+/// What a state, and a panel by the highest of its states, is held by.
+type Priority = (bool, bool, bool, i8, i64);
 
 impl TrimRow {
-    /// Among all panels: what the person saved outranks everything, for they were
-    /// told that it is kept; then intact rows with typed text those without;
-    /// within each group a higher `KeptWhy::weight`, then a newer `seq`. Corrupt
-    /// rows (`rank = -1`, neither saved nor typed) go first.
+    /// The one order of all three bounds, the first of these the last to go:
+    /// 1. what is left right now, so that nothing goes without its last state;
+    /// 2. what the person saved, for they were told that it is kept;
+    /// 3. of the rest typed text before none, then the higher weight, then the newer;
+    /// 4. what cannot be read.
     fn priority(&self) -> Priority {
-        (self.saved, self.has_typed, self.rank, self.seq)
-    }
-
-    /// Among the states of one panel: as [`TrimRow::priority`], but what a person's
-    /// act left stands above what an agent's or another device's did, typed or not,
-    /// and `made`, the state a person's act leaves right now, above all: a
-    /// dismissal and a restore always have their way back.
-    fn priority_in_panel(&self, made: Option<i64>) -> (bool, bool, bool, bool, i8, i64) {
+        let readable = self.rank >= 0;
         (
-            made == Some(self.seq),
-            self.saved,
-            self.rank == PERSONS_ACT,
+            self.leaving,
+            self.saved && readable,
             self.has_typed,
             self.rank,
             self.seq,
@@ -1388,19 +1393,23 @@ impl TrimRow {
     }
 }
 
-/// `KeptWhy::weight` of what a person's act left.
-const PERSONS_ACT: i8 = 3;
-
-/// Let go what passes a bound now that a state of `panel_id` is kept: the panel's
-/// own past `a2uiKeptMaxStates`, the panels past `a2uiKeptMaxPanels` (one stands
-/// where its highest-priority state does), then whatever does not fit
-/// `a2uiKeptMaxBytes`. `made` is that state's `seq` where a person's act left it.
-/// What the person saved goes last under each bound; of the rest, panels without
-/// typed text go before panels with typed text, and whenever a kept state holding typed text is dropped under a bound,
+/// Let go what passes a bound now that a commit kept states. What the person saved
+/// and what keeper keeps by itself are two shelves, each with `a2uiKeptMaxStates` of
+/// a panel and `a2uiKeptMaxPanels` of its own, so neither pushes the other out there;
+/// `a2uiKeptMaxBytes` is common to both. The order is [`TrimRow::priority`] throughout.
+///
+/// Whenever a kept state holding typed text is dropped under a bound,
 /// `kept_typed_dropped` records it per owner. Computed in Rust over validated
 /// sizes and saturating `u128` sums so one damaged `bytes` or `weight` column
 /// never overflows SQLite or stops an unrelated save.
-fn trim(tx: &Transaction<'_>, panel_id: &str, made: Option<i64>) -> Result<(), PortError> {
+///
+/// # Errors
+/// [`PortError::Storage`]: what the commit is not to be done without did not stay,
+/// where one commit alone passes a bound.
+pub(super) fn trim(tx: &Transaction<'_>, just_kept: &JustKept) -> Result<(), PortError> {
+    if just_kept.panels.is_empty() {
+        return Ok(());
+    }
     let mut blob_bytes: BTreeMap<i64, u64> = BTreeMap::new();
     {
         let mut stmt = tx
@@ -1475,7 +1484,8 @@ fn trim(tx: &Transaction<'_>, panel_id: &str, made: Option<i64>) -> Result<(), P
                  c.raw_has_snapshot, \
                  c.raw_delta_count, \
                  c.raw_digest, \
-                 k.why \
+                 k.why, \
+                 k.kept_id \
                  FROM kept k LEFT JOIN kept_content c ON c.seq = k.seq",
             )
             .map_err(storage)?;
@@ -1558,12 +1568,11 @@ fn trim(tx: &Transaction<'_>, panel_id: &str, made: Option<i64>) -> Result<(), P
                 .saturating_add(length_at(7))
                 .saturating_add(blobs_len)
                 .saturating_add(typed_bytes.get(&seq).copied().unwrap_or(0));
-            let saved = rank == PERSONS_ACT
-                && readable(row, 14).as_deref() == Some(KeptWhy::Saved.as_str());
             rows.push(TrimRow {
                 seq,
                 panel,
-                saved,
+                leaving: readable(row, 15).is_some_and(|id| just_kept.leaving.contains(&id)),
+                saved: readable(row, 14).as_deref() == Some(KeptWhy::Saved.as_str()),
                 has_typed: content_intact && has_typed_seqs.contains(&seq),
                 rank,
                 bytes: actual,
@@ -1573,43 +1582,40 @@ fn trim(tx: &Transaction<'_>, panel_id: &str, made: Option<i64>) -> Result<(), P
 
     let mut dropped = BTreeSet::new();
 
-    // 1. At most `a2uiKeptMaxStates` for `panel_id`.
-    let target = PanelKey::Text(panel_id.as_bytes().to_vec());
-    let mut of_panel: Vec<&TrimRow> = rows.iter().filter(|row| row.panel == target).collect();
-    of_panel.sort_by_key(|row| std::cmp::Reverse(row.priority_in_panel(made)));
     let max_states = usize::try_from(LIMITS.kept_max_states).unwrap_or(usize::MAX);
-    dropped.extend(of_panel.into_iter().skip(max_states).map(|row| row.seq));
-
-    // 2. At most `a2uiKeptMaxPanels` panels; each panel stands at its highest
-    // [`Priority`].
-    let mut panel_top: BTreeMap<&PanelKey, Priority> = BTreeMap::new();
-    for row in &rows {
-        if dropped.contains(&row.seq) {
-            continue;
-        }
-        let key = row.priority();
-        panel_top
-            .entry(&row.panel)
-            .and_modify(|top| *top = (*top).max(key))
-            .or_insert(key);
-    }
     let max_panels = usize::try_from(LIMITS.kept_max_panels).unwrap_or(usize::MAX);
-    if panel_top.len() > max_panels {
-        let mut ranked_panels: Vec<(Priority, &PanelKey)> = panel_top
+    for shelf in [true, false] {
+        let on_shelf = || rows.iter().filter(move |row| row.saved == shelf);
+
+        // 1. At most `a2uiKeptMaxStates` of each panel that got one.
+        for panel in &just_kept.panels {
+            let mut of_panel: Vec<&TrimRow> =
+                on_shelf().filter(|row| row.panel == *panel).collect();
+            of_panel.sort_by_key(|row| std::cmp::Reverse(row.priority()));
+            dropped.extend(of_panel.into_iter().skip(max_states).map(|row| row.seq));
+        }
+
+        // 2. At most `a2uiKeptMaxPanels` panels; each stands at its highest state.
+        let mut panel_top: BTreeMap<&PanelKey, Priority> = BTreeMap::new();
+        for row in on_shelf().filter(|row| !dropped.contains(&row.seq)) {
+            let key = row.priority();
+            panel_top
+                .entry(&row.panel)
+                .and_modify(|top| *top = (*top).max(key))
+                .or_insert(key);
+        }
+        let mut ranked: Vec<(Priority, &PanelKey)> = panel_top
             .into_iter()
             .map(|(panel, top)| (top, panel))
             .collect();
-        ranked_panels.sort_by(|a, b| b.cmp(a));
-        let drop_panels: BTreeSet<&PanelKey> = ranked_panels
+        ranked.sort_by(|a, b| b.cmp(a));
+        let gone: BTreeSet<&PanelKey> = ranked
             .into_iter()
             .skip(max_panels)
             .map(|(_, panel)| panel)
             .collect();
-        for row in &rows {
-            if drop_panels.contains(&row.panel) {
-                dropped.insert(row.seq);
-            }
-        }
+        let of_gone = on_shelf().filter(|row| gone.contains(&row.panel));
+        dropped.extend(of_gone.map(|row| row.seq));
     }
 
     // 3. At most `a2uiKeptMaxBytes` together, summed safely in `u128`.
@@ -1639,6 +1645,20 @@ fn trim(tx: &Transaction<'_>, panel_id: &str, made: Option<i64>) -> Result<(), P
         }
         if removed > 0 {
             owe_a_wipe(tx, BY_A_BOUND)?;
+        }
+    }
+    for kept_id in &just_kept.owed {
+        let there: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM kept WHERE kept_id = ?1)",
+                [kept_id],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if !there {
+            return Err(PortError::Storage(
+                "a panel's last state did not stay among the kept ones".to_owned(),
+            ));
         }
     }
     Ok(())
@@ -2333,6 +2353,59 @@ mod tests {
             put(&backend, kind(KeptWhy::Replaced, state("a", n, 1, NOW)));
         }
         assert_eq!(ids(&backend)[0], "a-0");
+    }
+
+    /// 32 MB full of what the person saved leave room for what is left right now, and
+    /// one of theirs goes for it; a panel that was only changed takes none.
+    #[test]
+    fn a_full_shelf_of_saved_states_leaves_room_for_what_goes() {
+        let quarter = usize::try_from(LIMITS.kept_max_bytes / 4).expect("n");
+        let kind = |why, mut state: KeptState| {
+            state.why = why;
+            state
+        };
+        for why in [KeptWhy::Dismissed, KeptWhy::Deleted, KeptWhy::Evicted] {
+            let (_dir, backend) = open();
+            for n in 0..4 {
+                let saved = state(&format!("s{n}"), 0, quarter, NOW);
+                put(&backend, kind(KeptWhy::Saved, saved));
+            }
+            put(&backend, kind(KeptWhy::Replaced, state("p", 0, 60, NOW)));
+            assert_eq!(ids(&backend), ["s0-0", "s1-0", "s2-0", "s3-0"]);
+            put(&backend, kind(why, state("p", 1, 60, NOW)));
+            assert_eq!(ids(&backend), ["s1-0", "s2-0", "s3-0", "p-1"], "{why:?}");
+        }
+    }
+
+    /// Every state that one commit leaves stays, the weakest kind too, and what stood
+    /// there before goes for them: twenty panels of a person's acts, then two evicted
+    /// at once and one deleted.
+    #[test]
+    fn all_that_one_commit_leaves_stays() {
+        let (_dir, backend) = open();
+        let kind = |why, mut state: KeptState| {
+            state.why = why;
+            state
+        };
+        for n in 0..LIMITS.kept_max_panels {
+            let dismissed = state(&format!("d{n}"), 0, 1, NOW);
+            put(&backend, kind(KeptWhy::Dismissed, dismissed));
+        }
+        let changes = [
+            (KeptWhy::Deleted, "a"),
+            (KeptWhy::Evicted, "b"),
+            (KeptWhy::Evicted, "c"),
+        ];
+        let changes = changes.map(|(why, id)| Change::KeepState(kind(why, state(id, 0, 1, NOW))));
+        backend.commit(&changes).expect("kept");
+        let left = ids(&backend);
+        assert_eq!(left.len(), 20);
+        assert_eq!(left[17..], ["a-0", "b-0", "c-0"]);
+        assert!(!left.contains(&"d2-0".to_owned()) && left.contains(&"d3-0".to_owned()));
+        // The next one takes the deleted one, which is left no more.
+        put(&backend, kind(KeptWhy::Evicted, state("e", 0, 1, NOW)));
+        assert!(!ids(&backend).contains(&"a-0".to_owned()));
+        assert!(ids(&backend).contains(&"d3-0".to_owned()));
     }
 
     /// A word a later keeper writes hides one state and not the others.

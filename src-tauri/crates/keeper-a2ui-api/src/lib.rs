@@ -135,7 +135,8 @@ pub struct Limits {
     pub kept_file_max_bytes: u64,
     /// `a2uiKeptFileMaxTags`: the most tags such a file has.
     pub kept_file_max_tags: u64,
-    /// `a2uiKeptMaxPanels`: the most panels a device keeps last states of.
+    /// `a2uiKeptMaxPanels`: the most panels a device keeps last states of; what the
+    /// person saved is counted for itself, here and in the next.
     pub kept_max_panels: u64,
     /// `a2uiKeptMaxStates`: the most states it keeps of one panel.
     pub kept_max_states: u64,

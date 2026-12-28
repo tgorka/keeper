@@ -447,7 +447,7 @@ pub struct StateKeepOutput {
     /// When it was kept, in ms since the epoch.
     pub kept_at_ms: u64,
     /// How many states the person had saved before gave way to it under a bound
-    /// (`a2uiKept*`), the oldest first. Omitted for none.
+    /// (`a2uiKept*`), the oldest first. Omitted for none, and where it cannot be told.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gave_way: u64,
 }
