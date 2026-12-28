@@ -34,6 +34,17 @@ describe("using the media player in recording notes", () => {
     ).toBeInTheDocument();
   });
 
+  it("offers no Cancel while it writes, as nothing would be taken back", async () => {
+    adopt.mockResolvedValueOnce({ changed: 3, skipped: [] });
+    adopt.mockReturnValueOnce(new Promise(() => {}));
+    const onClose = vi.fn();
+    render(<AdoptMediaBlocksDialog vaultId="v1" open onClose={onClose} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Use the media player" }));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("offers nothing to do when no note qualifies", async () => {
     adopt.mockResolvedValue({ changed: 0, skipped: [] });
 

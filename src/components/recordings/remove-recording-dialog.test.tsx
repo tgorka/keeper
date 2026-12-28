@@ -95,6 +95,17 @@ describe("RemoveRecordingDialog", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("offers no Cancel while it removes, as nothing would be taken back", async () => {
+    preview.mockResolvedValue(PLAN);
+    remove.mockReturnValue(new Promise(() => {}));
+    const onClose = vi.fn();
+    render(<RemoveRecordingDialog sessionId="S1" onClose={onClose} onRemoved={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: REMOVE_RECORDING_CONFIRM }));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("removes on the one destructive press and hands the answer back", async () => {
     preview.mockResolvedValue(PLAN);
     remove.mockResolvedValue(REMOVED);

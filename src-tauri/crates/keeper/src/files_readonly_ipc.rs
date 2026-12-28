@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_files::graph::NodeMark;
 use keeper_files::readonly::{
     CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes, DEFAULT_READ_ONLY_PAGE_LIMIT,
 };
@@ -396,6 +397,29 @@ pub async fn files_readonly_list(
         // What write-back is doing in the drive's folder (119.2).
         listing.card.write_back = crate::files_ipc::write_back_card(&domain, &listing.card.drive);
         Ok::<_, String>(Relayed::Here(listing))
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+    .map_err(refusal)
+}
+
+/// The graph node bound to a file or folder entry, from the rows on this device, on
+/// every system; `None` while it has none, as a file that was made this moment.
+#[tauri::command]
+pub async fn files_node_of_entry(
+    domain: String,
+    entry_id: String,
+) -> Result<Relayed<Option<NodeMark>>, IpcError> {
+    relayed!(
+        "files_node_of_entry",
+        serde_json::json!({ "domain": domain, "entry_id": entry_id })
+    );
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        read_here(&hq, &domain)?
+            .node_of_entry(&entry_id)
+            .map(Relayed::Here)
+            .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| refusal(error.to_string()))?
