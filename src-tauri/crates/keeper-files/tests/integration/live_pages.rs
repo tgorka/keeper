@@ -5443,12 +5443,34 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
         0
     );
+    let rejoined_files = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("rejoin files")
+    .with_receipt_wait(Duration::from_millis(500));
+    assert_eq!(rejoined_files.pending().expect("pending").len(), 2);
+    rejoined_files.flush().expect("flush");
+    assert!(rejoined_files
+        .pending()
+        .expect("pending after flush")
+        .is_empty());
+    let entries = drive.world.server.entries();
+    assert_eq!(entries.iter().filter(|e| e.name == "stale.txt").count(), 1);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.name == "legacy-stale.txt")
+            .count(),
+        1
+    );
+    drop(rejoined_files);
+
     let token = drive
         .live
         .add_actor("ana", "tab-2", "person", "owner", "Ana");
-    for unit in keeper_files::units("alpha", "ana", "tab-2") {
-        drive.replica.subscribe(unit).expect("subscribe tab-2");
-    }
     let fresh_dir = TempDir::new().expect("fresh replica dir");
     let live_source = drive
         .live
@@ -5466,20 +5488,7 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         Some(transfer(&drive.world, drive.state.path())),
         &layout,
     )
-    .expect("rejoin")
-    .with_receipt_wait(Duration::from_millis(500));
-    assert_eq!(fresh.pending().expect("pending").len(), 2);
-    fresh.flush().expect("flush");
-    assert!(fresh.pending().expect("pending after flush").is_empty());
-    let entries = drive.world.server.entries();
-    assert_eq!(entries.iter().filter(|e| e.name == "stale.txt").count(), 1);
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|e| e.name == "legacy-stale.txt")
-            .count(),
-        1
-    );
+    .expect("rejoin live");
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
     let joined = text(&page);
