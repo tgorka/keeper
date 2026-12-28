@@ -561,6 +561,22 @@ describe("today's journal on the real map", () => {
     expect(ipc.open).not.toHaveBeenCalled();
   });
 
+  it("stays as it is with nothing unsaved in it too, and is asked for by nobody first", async () => {
+    await onTheMap();
+    await openFile(JOURNAL_NODE);
+    act(() => editor().dispatch({ selection: { anchor: 3 } }));
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(box()?.dataset.room).toBe("full"));
+    const was = editor();
+    await journal();
+    await waitFor(() => expect(ipc.journal).toHaveBeenCalledOnce());
+    await settle(200);
+    expect(editor()).toBe(was);
+    expect(editor().state.selection.main.anchor).toBe(3);
+    expect(box()?.dataset.room).toBe("full");
+    expect(ipc.open).not.toHaveBeenCalled();
+  });
+
   it("opens as the file it is, and Back leads to the one that was open", async () => {
     await onTheMap();
     await openFile("f-notes-1");
