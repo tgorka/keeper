@@ -138,8 +138,8 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
             >,
         > = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut files: Option<Files> = None;
-        // What is marked private is no file of the kept folder, and one that is
-        // marked later leaves it. Share keep's own layout and transfer so
+        // What is marked private is not fetched into the kept folder. One that is marked
+        // later stays in it for now, and is named no more. Share keep's own layout and transfer so
         // judged bytes stay in `<state>/cache` and no extra units are subscribed.
         let keep_binding = keeper_files::module::FilesBinding {
             server: url.to_owned(),

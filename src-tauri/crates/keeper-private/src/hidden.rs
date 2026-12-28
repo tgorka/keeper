@@ -547,6 +547,8 @@ fn joins(letter: char) -> bool {
 
 /// Whether a path of `drive` may begin right after `before`, the beginning of a sentence.
 fn begins_after(before: &str, drive: &str) -> bool {
+    // `_a.md_` is `a.md` set apart, and `za_a.md` another file.
+    let set_apart = |text: &str| !text.trim_end_matches('_').ends_with(joins);
     let mut back = before.chars().rev();
     match back.next() {
         // Of a drive's paths only the whole one is this file's, below its folder on a disk or its name.
@@ -557,13 +559,18 @@ fn begins_after(before: &str, drive: &str) -> bool {
                     || word
                         .trim_start_matches(|c| !begins(c))
                         .starts_with(['/', '~'])
+                    || word
+                        .split(['=', ':', '(', '[', '"', '\'', '`'])
+                        .skip(1)
+                        .any(|part| part.starts_with(['/', '~']))
             };
             before.split_whitespace().any(whole)
                 || before[..before.len() - 1]
                     .strip_suffix(drive)
-                    .is_some_and(|before| !before.ends_with(joins))
+                    .is_some_and(set_apart)
         }
         Some('-' | '.') => !back.next().is_some_and(joins),
+        Some('_') => set_apart(before),
         Some(letter) => !joins(letter),
         None => true,
     }
@@ -574,6 +581,7 @@ fn ends_before(after: &str) -> bool {
     let mut on = after.chars();
     match on.next() {
         Some('.') => !on.next().is_some_and(joins),
+        Some('_') => !after.trim_start_matches('_').starts_with(joins),
         Some(letter) => !joins(letter),
         None => true,
     }

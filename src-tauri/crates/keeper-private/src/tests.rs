@@ -5299,6 +5299,11 @@ fn a_sentence_names_a_private_file_by_its_whole_path_alone() {
         "data.md and a.md",
         "- a.md",
         "-a.md",
+        "Read _a.md_ and wrote it anew",
+        "__a.md__",
+        "_notes/a.md_",
+        "path=/home/ada/Drive/a.md",
+        "open(\"/home/ada/Drive/a.md\")",
     ] {
         assert!(!is_told(named), "{named}");
     }
@@ -5312,6 +5317,7 @@ fn a_sentence_names_a_private_file_by_its_whole_path_alone() {
         "2026-a.md is there",
         "x.a.md is there",
         "za_a.md, \u{107}a.md",
+        "a.md_old, _za_a.md_",
         "pre-a.md",
     ] {
         assert!(is_told(other), "{other}");
@@ -5342,6 +5348,19 @@ fn a_list_of_paths_is_of_the_drive_it_stands_beside() {
         without(report("notes", &["diary.md"])),
         Some(report("notes", &[]))
     );
+    // What was let go of, taken out or kept aside here may lie in the other drive by now, and be
+    // private there.
+    for key in [
+        "released",
+        "removed",
+        "kept_aside",
+        "local_edits",
+        "rehashed",
+    ] {
+        let gone = json!({"drive": "another", key: ["diary.md", "open.md"]});
+        let told = json!({"drive": "another", key: ["open.md"]});
+        assert_eq!(without(gone), Some(told), "{key}");
+    }
     // Nobody says of which drive the paths in a list of another kind are.
     let entries = json!({"drive": "another", "entries": ["diary.md"]});
     assert_eq!(

@@ -43,6 +43,10 @@ const PATHS: [&str; 9] = [
     "removed",
 ];
 
+/// Those of them that tell of files the drive beside them holds. The others may tell of one that has
+/// left it since, for another drive, so they are judged in every drive.
+const STANDING: [&str; 3] = ["arrived", "failed", "left_out"];
+
 /// What became of the saves that waited on this device, a list of reports at the top of an answer. A
 /// file of them whose row has not come here, or whose text nobody has read, is one nobody can tell of.
 const SENT: &str = "flushed";
@@ -141,10 +145,10 @@ impl Sight<'_> {
 
     /// Whether `value`, a member of a list, is the path of what is left out or of something in
     /// it: such a list tells files by their paths alone. A pair, a path and what became of it,
-    /// goes whole. A list of paths beside the name of a drive is of that drive.
+    /// goes whole. A list of [`STANDING`] beside the name of a drive is of that drive.
     fn is_path_out(&self, (key, drive): In<'_>, value: &Value) -> bool {
         let is_paths = PATHS.contains(&key);
-        let drive = drive.filter(|_| is_paths);
+        let drive = drive.filter(|_| STANDING.contains(&key));
         let is_out = |value: &Value| {
             value.as_str().is_some_and(|text| {
                 text.len() <= LONGEST_PATH
