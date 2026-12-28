@@ -2,9 +2,9 @@
 import { useLayoutEffect, useRef } from "react";
 import type { KeptDraft } from "@/lib/kept-drafts";
 import { followTexts, isUntouched, markPreAnswerEdit, onDisk } from "@/lib/kept-texts";
-import { type EditKind, notOnDisk } from "@/lib/not-on-disk";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { unansweredFields } from "@/lib/typed-fields";
+import { type EditKind, notOnDisk } from "@/lib/work-at-close";
 
 /** What somebody still has to send or to make; the rest is text of something that is there. */
 const UNSENT = new Set<EditKind>([

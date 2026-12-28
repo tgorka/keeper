@@ -19,7 +19,13 @@
  */
 import { logFailure } from "@/lib/failure";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
-import type { PanelTargetVm } from "@/lib/ipc/client";
+import {
+  type HqStatusVm,
+  hqStatusSubscribe,
+  hqStatusUnsubscribe,
+  type OrgAccountVm,
+  type PanelTargetVm,
+} from "@/lib/ipc/client";
 import { createCoreA2uiTransport } from "@/lib/stores/a2ui-core-transport";
 import {
   type A2uiMirror,
@@ -31,7 +37,9 @@ import {
 } from "@/lib/stores/a2ui-mirror";
 import { isHostedSlot } from "@/lib/stores/a2ui-slots";
 import { A2UI_PANEL_KIND, type A2uiTransport } from "@/lib/stores/a2ui-transport";
+import { accountStore } from "@/lib/stores/account";
 import { panelsStore } from "@/lib/stores/panels";
+import { workBegan, workLost, writesWhenAsked } from "@/lib/work-at-close";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 
 /** The window the paint log's bound counts over. */
@@ -63,6 +71,32 @@ export function boundedPaintLog(
 let transport: A2uiTransport | null = null;
 let mirror: A2uiMirror | null = null;
 let started = false;
+let unregisterFlush: (() => void) | null = null;
+let unsubscribeAccount: (() => void) | null = null;
+let unsubscribeHqStatus: (() => void) | null = null;
+let removeUnloadListeners: (() => void) | null = null;
+
+function accountOwnerKey(vm: OrgAccountVm): string {
+  if (!vm.configured || vm.state === "none" || vm.state === "signedOut" || vm.state === "blocked") {
+    return "";
+  }
+  return `${vm.id ?? ""}\0${vm.issuerHost ?? ""}\0${vm.identity?.login ?? ""}`;
+}
+
+/**
+ * Authoritative pairing/device owner key from {@link HqStatusVm}: detects pairing, device removal,
+ * server changes, re-pairing (`device.clientId`), and sign-in transitions even when the optional
+ * organization account does not change.
+ */
+function hqOwnerKey(vm: HqStatusVm): string {
+  const phase = vm.phase ?? "";
+  const server = vm.server ?? "";
+  const clientId = vm.device?.clientId ?? "";
+  const signInState = vm.signIn?.state ?? "";
+  // Whose this device is, as its own disk says: absent or failed until that was read.
+  const holder = JSON.stringify(vm.holder ?? null);
+  return `${phase}\0${server}\0${clientId}\0${signInState}\0${holder}`;
+}
 
 /** The document's transport: the Core API's, unless a test installed another. */
 function appTransport(): A2uiTransport {
@@ -72,7 +106,11 @@ function appTransport(): A2uiTransport {
 
 /** The document's one A2UI mirror, created on first use; it subscribes only once started. */
 export function a2uiApp(): A2uiMirror {
-  mirror ??= createA2uiMirror(appTransport(), { onPaint: boundedPaintLog(logA2uiPaint) });
+  mirror ??= createA2uiMirror(appTransport(), {
+    onPaint: boundedPaintLog(logA2uiPaint),
+    onTypedBegan: workBegan,
+    onTypedLost: workLost,
+  });
   return mirror;
 }
 
@@ -91,6 +129,81 @@ export function startA2uiSurfaces(): void {
     (target) => panelsStore.getState().presentPanel(target),
     (target) => panelsStore.getState().closeTarget(target),
   );
+  // Flush pending debounced A2UI typing as keeper quits or locks (`close-report.ts`).
+  unregisterFlush = writesWhenAsked(
+    () => app.flushTyped(),
+    () => app.typedNotKept().map((surfaceId) => ({ key: `panel ${surfaceId}` })),
+  );
+  let lastAccountKey = accountOwnerKey(accountStore.getState().vm);
+  unsubscribeAccount = accountStore.subscribe(({ vm }) => {
+    const nextKey = accountOwnerKey(vm);
+    if (nextKey !== lastAccountKey) {
+      lastAccountKey = nextKey;
+      app.invalidateAccount();
+    }
+  });
+  let lastHqKey: string | null = null;
+  let mirrorStarted = false;
+  let hqCancelled = false;
+  let hqSubscriptionId: string | null = null;
+  unsubscribeHqStatus = () => {
+    hqCancelled = true;
+    const sid = hqSubscriptionId;
+    hqSubscriptionId = null;
+    if (sid !== null) {
+      Promise.resolve(hqStatusUnsubscribe(sid)).catch(logFailure("a2ui.hq_status"));
+    }
+  };
+  try {
+    Promise.resolve(
+      hqStatusSubscribe((status) => {
+        if (hqCancelled || status === undefined || status === null) {
+          return;
+        }
+        const nextKey = hqOwnerKey(status);
+        if (lastHqKey === null) {
+          lastHqKey = nextKey;
+          // If the mirror has already started (or holds panels / pending reads) before the first
+          // pairing snapshot arrives, revalidate instead of silently baselining a stale owner
+          // (R905); subsequent identical snapshots stay no-ops.
+          if (mirrorStarted || Object.keys(app.store.getState().surfaces).length > 0) {
+            app.invalidateAccount();
+          }
+          return;
+        }
+        if (nextKey !== lastHqKey) {
+          lastHqKey = nextKey;
+          app.invalidateAccount();
+        }
+      }),
+    ).then(
+      (sid) => {
+        if (typeof sid !== "string") {
+          return;
+        }
+        if (hqCancelled) {
+          Promise.resolve(hqStatusUnsubscribe(sid)).catch(logFailure("a2ui.hq_status"));
+        } else {
+          hqSubscriptionId = sid;
+        }
+      },
+      () => undefined,
+    );
+  } catch {
+    // Ignore when running outside the shell IPC runtime (e.g., unit tests).
+  }
+  if (typeof window !== "undefined") {
+    const onHide = () => {
+      void app.flushTyped();
+    };
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onHide);
+    removeUnloadListeners = () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onHide);
+    };
+  }
+  mirrorStarted = true;
   app.start();
 }
 
@@ -155,15 +268,38 @@ export function watchA2uiOpenings(
 }
 
 /**
- * The person's Dismiss (A2UI/AD-9): `a2ui.surface_delete` as the person, a dismissal the agent
- * polls. Answered, or `NOT_FOUND` `a2ui_unknown_surface` (already gone): no panel holds the
- * surface after, and a surface the store no longer holds leaves the mirror too (an entry whose
- * `deleteSurface` was lost, as when a lagging stream reopened), so the opener's baseline forgets it
- * and a re-created one opens again. Any other failure keeps the panel and is logged. Resolves
- * `true` when the panels were closed.
+ * The person's Dismiss (A2UI/AD-9): flushes any pending unsent `/draft` typing durably via
+ * `a2ui.typed_keep` first (Story 1.4, AD-18) so the 30-day `Dismissed` kept state captures the
+ * person's latest edits, then calls `a2ui.surface_delete` as the person. If flushing pending typing
+ * cannot be confirmed (e.g. store locked or storage failure), deletion is deferred and the panel
+ * and in-memory `/draft` stay intact. Answered, or `NOT_FOUND` `a2ui_unknown_surface` (already
+ * gone): no panel holds the surface after, and a surface the store no longer holds leaves the
+ * mirror too (an entry whose `deleteSurface` was lost, as when a lagging stream reopened), so the
+ * opener's baseline forgets it and a re-created one opens again. Any other failure keeps the panel
+ * and is logged. Resolves `true` when the panels were closed.
  */
 export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
   const target: PanelTargetVm = { kind: A2UI_PANEL_KIND, surfaceId };
+  if (mirror?.hasPendingTyped(surfaceId)) {
+    let flushed = await mirror.flushTyped(surfaceId);
+    if (!flushed && mirror.typedOwnerUnknown()) {
+      // They may be known by now, and this window not have heard of it. Rust keeps nothing with a turn from
+      // before until that person's text was asked for, and puts by what the save would go over.
+      await appTransport()
+        .call("a2ui.typed_get", { surface_id: surfaceId })
+        .catch(() => {
+          logFailure("a2ui.dismiss")(new Error("a2ui.typed_get failed before dismiss"));
+        });
+      flushed = await mirror.flushTyped(surfaceId);
+    }
+    // Where it is not known who is signed in nothing can be kept, maybe for as long as keeper runs. The
+    // person says that the panel may go, and it goes with what they typed, as it did before it was kept.
+    if (!flushed && !mirror.typedOwnerUnknown()) {
+      // AD-18: never log typed text; keep the panel mounted and `/draft` intact on unconfirmed flush.
+      logFailure("a2ui.dismiss")(new Error("a2ui.typed_keep did not confirm before dismiss"));
+      return false;
+    }
+  }
   try {
     await appTransport().call("a2ui.surface_delete", { surface_id: surfaceId });
   } catch (error) {
@@ -185,6 +321,14 @@ export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
 
 /** Test-only: forget the document's mirror and opener; the next use builds them over `next`. */
 export function resetA2uiAppForTest(next?: A2uiTransport): void {
+  unregisterFlush?.();
+  unregisterFlush = null;
+  unsubscribeAccount?.();
+  unsubscribeAccount = null;
+  unsubscribeHqStatus?.();
+  unsubscribeHqStatus = null;
+  removeUnloadListeners?.();
+  removeUnloadListeners = null;
   mirror?.dispose();
   mirror = null;
   transport = next ?? null;

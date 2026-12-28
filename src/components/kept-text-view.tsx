@@ -22,7 +22,11 @@ const labels = {
   note: "Recording note",
   node: "Graph node",
   file: "File",
+  message: "Message",
 };
+
+/** Where what was typed is no file's and no note's: it was to be sent. */
+const UNSENT = new Set([TYPED, "session", "message", "drafted"]);
 
 /**
  * Pure recovery UI for unsaved text and failed-save alerts, shared by both the main
@@ -85,8 +89,8 @@ function Recovery({
   ofNobody: boolean;
 }) {
   const [confirm, setConfirm] = useState<KeptDraft | KeptTextVm | null>(null);
-  const hasFiles = offers.some(({ domain }) => domain !== TYPED);
-  const hasTyped = offers.some(({ domain }) => domain === TYPED);
+  const hasFiles = offers.some(({ domain }) => !UNSENT.has(domain));
+  const hasTyped = offers.some(({ domain }) => UNSENT.has(domain));
   // Of a text of an account keeper knows whose it is, whoever is signed in to the agents server.
   const isOfUnknown = ofNobody && offers.some(({ nodeId }) => !hasAccount(nodeId));
   return (

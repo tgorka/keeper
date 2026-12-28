@@ -54,6 +54,7 @@ import {
 } from "@/lib/stores/proposed-texts";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { overviewFixture } from "@/test/drives-sync-fixture";
 import {
   findNodes,
   HOME_DOMAIN,
@@ -2375,9 +2376,9 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     });
     await opened(fake, { ...shell, places: port });
 
-    // Open the drawn conversation stone via Options -> Conversation.
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    // Open the drawn conversation stone via Places -> Conversation.
+    fireEvent.click(document.querySelector(".journey-places") as HTMLElement);
+    fireEvent.click(await screen.findByRole("button", { name: /^Conversation/ }));
     const drawnFace = await screen.findByTestId("mock-drawn-face");
 
     const pressAltA = (el: HTMLElement) => {
@@ -2844,6 +2845,8 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
         nativeOpens.push({ cmd, args });
         return true;
       }
+      // The line beside Options reads how the drives sync.
+      if (cmd === "files_sync_overview") return overviewFixture();
       return undefined;
     });
 
@@ -3262,8 +3265,8 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     };
 
     await opened(fakeClient(), { ...shell, places: livePort });
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    fireEvent.click(document.querySelector(".journey-places") as HTMLElement);
+    fireEvent.click(await screen.findByRole("button", { name: /^Conversation/ }));
     await screen.findByTestId("vanish-drawn-face");
 
     // Open B's relation note in [A, B, C] ("Conversation mentions Winter light").

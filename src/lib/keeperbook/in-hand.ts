@@ -1,6 +1,6 @@
 /** What an open page has in hand and not on the page yet: a stroke under the pen, words, a picture that is being made ready. */
 
-import { type Holds, saysWhatItHolds } from "@/lib/not-on-disk";
+import { type Holds, saysWhatItHolds } from "@/lib/work-at-close";
 
 /** Puts it on the page, begun in the task it is called in; settles with whether all of it came there. */
 export type Finish = () => Promise<boolean>;

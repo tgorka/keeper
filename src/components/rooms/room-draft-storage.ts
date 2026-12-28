@@ -7,7 +7,7 @@
  * was in flight.
  */
 
-import { justStored, type NotOnDisk } from "@/lib/not-on-disk";
+import { justStored, type NotOnDisk } from "@/lib/work-at-close";
 
 const ROOM_DRAFT_PREFIX = "keeper:room-draft:";
 

@@ -45,7 +45,6 @@ import {
 } from "@/lib/ipc/client";
 import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { HeldWords } from "@/lib/kept-texts";
-import { saysWhatItHolds } from "@/lib/not-on-disk";
 import { runAgentCommand } from "@/lib/stores/agent-commands";
 import { agentSessionsStore, useAgentSessionsStore } from "@/lib/stores/agent-sessions";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -54,6 +53,7 @@ import {
   createConversationStores,
 } from "@/lib/stores/conversation-stores";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { saysWhatItHolds } from "@/lib/work-at-close";
 
 /**
  * Whether a native file drop at `at` (the page's own points, as wry hands over on macOS and Linux)

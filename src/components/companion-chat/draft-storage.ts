@@ -7,7 +7,7 @@
  * same `commandId` and T3 applies it at most once.
  */
 
-import { justStored, type NotOnDisk } from "@/lib/not-on-disk";
+import { justStored, type NotOnDisk } from "@/lib/work-at-close";
 
 const DRAFT_PREFIX = "keeper:companion-chat-draft:";
 const PENDING_PREFIX = "keeper:companion-chat-pending:";

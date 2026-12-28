@@ -27,20 +27,19 @@ import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { nextDrafts, settleDraft, waitingDrafts } from "@/lib/ipc/messenger/drafts";
-import { keepsTextsOf } from "@/lib/kept-store-texts";
+import { isOffered, ofAccounts } from "@/lib/kept-accounts";
+import { HeldWords, keptTextsStore, letGo } from "@/lib/kept-texts";
+import { followPresses, meantForAnother } from "@/lib/presses";
 import { accountsStore } from "@/lib/stores/accounts";
 import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
+
+export { meantForAnother, RIPE_MS } from "@/lib/presses";
 
 /** Between two waits, so that a list that changes all the time is not all this window does. */
 export const BETWEEN_MS = 250;
 /** After a read that failed, ever more rarely. */
 const AGAIN_MS = [2_000, 5_000, 15_000, 30_000];
-/**
- * For so long after a row came, went or grew nothing is done with any: another stands under the
- * pointer now, and a press meant for the one before falls on it.
- */
-export const RIPE_MS = 500;
 /**
  * keeper lets a hold on a draft go after 30 seconds. A window that slept so long since it asked for one
  * may not hold it any more, and does nothing with the draft.
@@ -62,7 +61,7 @@ export interface ProposedDraftsState {
   failed: string | null;
   /** The person's accounts in the room of an address, by the address; none until it was looked up. */
   rooms: Readonly<Record<string, readonly AddressedRoomVm[]>>;
-  /** What the person changed a draft's text to, by its id: kept while this window is open. */
+  /** What the person changed a draft's text to, by its id; Rust keeps it too ({@link editDrafted}). */
   edits: Readonly<Record<string, string>>;
   /** The drafts this window is sending now. */
   sending: readonly string[];
@@ -84,27 +83,11 @@ const NOTHING: ProposedDraftsState = {
 
 export const proposedDraftsStore = createStore<ProposedDraftsState>()(() => NOTHING);
 
-const keepEdits = keepsTextsOf(() => proposedDraftsStore.setState({ edits: {} }));
-proposedDraftsStore.subscribe(({ edits, drafts, rooms }, before) => {
-  if (edits === before.edits) return;
-  keepEdits.now(
-    (drafts ?? []).flatMap(({ id, room, text: base }) => {
-      const text = edits[id];
-      if (text === undefined || text === base) return [];
-      const name = `Draft of a program for ${rooms[room]?.[0]?.name ?? room}`;
-      const accounts = rooms[room]?.map(({ accountId }) => accountId);
-      return [{ of: `drafted ${id}`, name, text, base, accounts }];
-    }),
-  );
-});
-
 /** The revision of the list shown, and the newest one heard of: an older answer changes nothing. */
 let shown = 0;
 let newest = 0;
 /** When a row last came, went or grew. */
 let movedAtMs = 0;
-/** When what can press a button and is held now went down, by its key or pointer. */
-const presses = new Map<string, number>();
 /** The drafts something is being done with: one thing at a time, however often it is pressed. */
 const acting = new Set<string>();
 
@@ -114,18 +97,41 @@ const answered = new Map<string, number>();
 
 /** Show `drafts`, and forget what was held of those that are gone. */
 function show(drafts: readonly MessagesDraftVm[]): void {
-  const { drafts: before, edits } = proposedDraftsStore.getState();
+  const { drafts: before } = proposedDraftsStore.getState();
   // Where a draft stands is said in its card: a line comes or goes with it.
   const rows = (list: readonly MessagesDraftVm[]) =>
     list.map(({ id, state }) => `${id} ${state}`).join(" ");
   if (rows(before ?? []) !== rows(drafts)) movedAtMs = Date.now();
-  const stands = new Set(drafts.map(({ id }) => id));
-  // Done with in another window, or too old: what the person wrote in it nobody sent or gave up.
-  for (const id of Object.keys(edits)) if (!stands.has(id)) keepEdits.leave(`drafted ${id}`);
-  proposedDraftsStore.setState({
-    drafts,
-    edits: Object.fromEntries(Object.entries(edits).filter(([id]) => stands.has(id))),
-  });
+  proposedDraftsStore.setState({ drafts });
+  letGoOfGone();
+}
+
+/**
+ * Forget the edits of the drafts that are gone. One that went by itself leaves what the person had begun
+ * to make of it, which is still theirs: it waits with their other unsaved texts. Of one that something
+ * is being done with nobody knows yet: the list may say that it went before the send or the discard of
+ * this window has its answer ({@link actEnds}).
+ */
+function letGoOfGone(): void {
+  const { drafts, edits } = proposedDraftsStore.getState();
+  const stands = new Set(drafts?.map(({ id }) => id));
+  const isGone = (id: string) => !stands.has(id) && !acting.has(id);
+  for (const [id, { words }] of heldEdits) {
+    if (!isGone(id)) continue;
+    heldEdits.delete(id);
+    words.loosen();
+  }
+  if (Object.keys(edits).some(isGone)) {
+    proposedDraftsStore.setState({
+      edits: Object.fromEntries(Object.entries(edits).filter(([id]) => !isGone(id))),
+    });
+  }
+}
+
+/** Nothing is being done with draft `id` any more. */
+function actEnds(id: string): void {
+  acting.delete(id);
+  letGoOfGone();
 }
 
 /** Say why the list may be old, or that it is not: the line that says it moves the rows. */
@@ -236,108 +242,37 @@ function follow(): () => void {
   const leaveAccounts = accountsStore.subscribe((now, before) => {
     if (now.accounts !== before.accounts) lookAgain();
   });
-  // A room that was renamed, joined or left shows in the inbox first. How many are in it does not:
-  // that is looked at every time the list is, and at the press of Send.
-  let known = inboxFacts();
-  let looking: ReturnType<typeof setTimeout> | undefined;
-  const leaveRooms = roomsStore.subscribe((now, before) => {
-    if (now.rooms === before.rooms || looking !== undefined) return;
-    looking = setTimeout(() => {
-      looking = undefined;
-      const facts = inboxFacts();
-      if (facts === known) return;
-      known = facts;
-      lookAgain();
-    }, LOOK_MS);
-  });
+  const leaveRooms = followRooms(lookAgain);
   const leavePresses = followPresses();
   return () => {
     on = false;
     leaveAccounts();
     leaveRooms();
     leavePresses();
-    clearTimeout(looking);
     wake();
   };
 }
 
 /**
- * Know when a press began, wherever on the page: its click comes only when the button or the key is let
- * go, and the rows may have moved since. Only what presses a button counts: Enter, Space and a pointer.
- * A release is not always heard of, so each has more than one end.
+ * `changed` hears when a room was renamed, joined or left: that shows in the inbox first. How many are
+ * in it does not: that is looked at every time the list is, and at the press of Send.
  */
-function followPresses(): () => void {
-  const over = new Set<ReturnType<typeof setTimeout>>();
-  const down = (name: string) => presses.set(name, Date.now());
-  const up = (name: string) => {
-    const atMs = presses.get(name);
-    if (atMs === undefined) return;
-    // Its click may come a moment after, by touch above all.
-    const timer = setTimeout(() => {
-      over.delete(timer);
-      if (presses.get(name) === atMs) presses.delete(name);
-    }, RIPE_MS);
-    over.add(timer);
-  };
-  const forget = (what: "key" | "pointer") => {
-    for (const name of [...presses.keys()]) if (name.startsWith(what)) presses.delete(name);
-  };
-  const forgetAll = () => presses.clear();
-  const pointerOf = (event: Event) => `pointer ${(event as PointerEvent).pointerId}`;
-  const keyOf = (event: Event): string | null => {
-    const { key } = event as KeyboardEvent;
-    return key === "Enter" || key === " " ? `key ${key}` : null;
-  };
-  const heard: [EventTarget, string, (event: Event) => void][] = [
-    [document, "pointerdown", (event) => down(pointerOf(event))],
-    [document, "pointerup", (event) => up(pointerOf(event))],
-    [document, "pointercancel", (event) => up(pointerOf(event))],
-    [
-      document,
-      "pointermove",
-      // It was let go outside the window.
-      (event) => {
-        if ((event as PointerEvent).buttons === 0) presses.delete(pointerOf(event));
-      },
-    ],
-    // What is dragged, or asked a menu of the system, is let go there.
-    [document, "dragstart", () => forget("pointer")],
-    [document, "contextmenu", forgetAll],
-    [
-      document,
-      "keydown",
-      (event) => {
-        const name = keyOf(event);
-        if (name === null) return;
-        if (!(event as KeyboardEvent).repeat) down(name);
-        // Held since before anybody looked.
-        else if (!presses.has(name)) presses.set(name, 0);
-      },
-    ],
-    [
-      document,
-      "keyup",
-      (event) => {
-        const name = keyOf(event);
-        if (name !== null) up(name);
-        // A Mac says nothing of a key that was let go while ⌘ was held.
-        else if ((event as KeyboardEvent).key === "Meta") forget("key");
-      },
-    ],
-    [
-      document,
-      "visibilitychange",
-      () => {
-        if (document.visibilityState === "hidden") forgetAll();
-      },
-    ],
-    [window, "blur", forgetAll],
-  ];
-  for (const [target, name, hear] of heard) target.addEventListener(name, hear, true);
+export function followRooms(changed: () => void): () => void {
+  let known = inboxFacts();
+  let looking: ReturnType<typeof setTimeout> | undefined;
+  const leave = roomsStore.subscribe((now, before) => {
+    if (now.rooms === before.rooms || looking !== undefined) return;
+    looking = setTimeout(() => {
+      looking = undefined;
+      const facts = inboxFacts();
+      if (facts === known) return;
+      known = facts;
+      changed();
+    }, LOOK_MS);
+  });
   return () => {
-    for (const [target, name, hear] of heard) target.removeEventListener(name, hear, true);
-    for (const timer of over) clearTimeout(timer);
-    forgetAll();
+    leave();
+    clearTimeout(looking);
   };
 }
 
@@ -389,26 +324,106 @@ export const standingOf = (
   sending: readonly string[],
 ): MessagesDraftState => (sending.includes(draft.id) ? "sending" : draft.state);
 
+/** What the edits are kept as, among the texts nobody saved. */
+const EDITS = "drafted";
+/** What the edit of draft `id` is counted as while it is not on the disk. */
+export const editKey = (id: string): string => `drafted ${id}`;
+/** The words of each edit as Rust keeps them: they outlive a quit, a lock and a stop of keeper. */
+const heldEdits = new Map<string, { words: HeldWords; version: number }>();
+
+/** The words of the edit of draft `id` went with it, or are not wanted. */
+function settleEdit(id: string): void {
+  const edit = heldEdits.get(id);
+  if (edit === undefined) return;
+  heldEdits.delete(id);
+  edit.words.saved(edit.version);
+}
+
 /** Change the text of a draft, here alone; `null` takes the program's back. */
 export function editDrafted(id: string, text: string | null): void {
-  const { [id]: _, ...others } = proposedDraftsStore.getState().edits;
+  const { edits, drafts, rooms } = proposedDraftsStore.getState();
+  const { [id]: _, ...others } = edits;
   proposedDraftsStore.setState({ edits: text === null ? others : { ...others, [id]: text } });
+  const draft = drafts?.find((one) => one.id === id);
+  if (draft === undefined || text === null || text.trim() === "" || text === draft.text) {
+    settleEdit(id);
+    return;
+  }
+  const found = rooms[draft.room] ?? [];
+  const name = found[0]?.name;
+  const edit = heldEdits.get(id) ?? {
+    words: new HeldWords(
+      EDITS,
+      id,
+      () => `Message for ${name ?? "a room"}, from a program`,
+      id,
+      editKey(id),
+    ),
+    version: 0,
+  };
+  edit.version += 1;
+  heldEdits.set(id, edit);
+  // They are the words of whoever is in that room, and go with those accounts.
+  if (found.length > 0) edit.words.nodeId = ofAccounts(found.map(({ accountId }) => accountId));
+  edit.words.rescue(text, edit.version, true, draft.text);
 }
+
+/**
+ * What the person had made of `draft` when keeper was closed: it stands in the draft again, as they
+ * changed it. No other window has a card of a draft, so nobody is asked whose the text is now.
+ */
+export function useKeptEdit(draft: MessagesDraftVm): void {
+  const kept = useStore(keptTextsStore, ({ offers, ofNobody }) =>
+    ofNobody
+      ? undefined
+      : offers.find(
+          (one) =>
+            one.domain === EDITS &&
+            one.entryId === draft.id &&
+            isOffered(one.nodeId, accountsStore.getState().accounts),
+        ),
+  );
+  const { id, text } = draft;
+  useEffect(() => {
+    if (kept === undefined || kept.baseText !== text) return;
+    if (proposedDraftsStore.getState().edits[id] !== undefined) return;
+    editDrafted(id, kept.text);
+    letGo(kept);
+    // Another text stands on the card than the one that was drawn.
+    rowsMoved();
+  }, [kept, id, text]);
+}
+
+// Somebody else may be here from now on. Rust has the words of the edits, as those of whoever typed them.
+keptTextsStore.subscribe((now, before) => {
+  if (now.editors === before.editors) return;
+  heldEdits.clear();
+  proposedDraftsStore.setState({ edits: {} });
+});
+
+// An account signed out: what was written for it stands before nobody else. It waits until the account is
+// here again, or went with its archive.
+accountsStore.subscribe(({ accounts }, before) => {
+  if (accounts === before.accounts) return;
+  const { edits } = proposedDraftsStore.getState();
+  const left = [...heldEdits].filter(([, { words }]) => !isOffered(words.nodeId, accounts));
+  if (left.length === 0) return;
+  for (const [id, { words }] of left) {
+    heldEdits.delete(id);
+    words.loosen();
+  }
+  const ids = new Set(left.map(([id]) => id));
+  proposedDraftsStore.setState({
+    edits: Object.fromEntries(Object.entries(edits).filter(([id]) => !ids.has(id))),
+  });
+});
 
 /** `id` left the list, by the answer whose list is `revision`. */
 function gone(id: string, revision: number): void {
   newest = Math.max(newest, revision);
-  editDrafted(id, null);
+  settleEdit(id);
   show((proposedDraftsStore.getState().drafts ?? []).filter((draft) => draft.id !== id));
 }
-
-/**
- * Whether a press now was meant for what stood there before rows moved at `atMs`: it comes right after,
- * or something is held since before. A click without any press, a screen reader's, counts after that
- * moment as any other.
- */
-export const meantForAnother = (atMs: number): boolean =>
-  Date.now() - atMs < RIPE_MS || [...presses.values()].some((beganMs) => beganMs <= atMs);
 
 /** Whether a press now was meant for what stood there before the drafts last moved. */
 export const rowsJustMoved = (): boolean => meantForAnother(movedAtMs);
@@ -493,7 +508,7 @@ export async function sendDrafted(id: string, read: AddressedRoomVm): Promise<bo
     );
     return true;
   } finally {
-    acting.delete(id);
+    actEnds(id);
     const { sending: now } = proposedDraftsStore.getState();
     proposedDraftsStore.setState({ sending: now.filter((one) => one !== id) });
     rowsMoved();
@@ -528,7 +543,7 @@ export async function discardDrafted(id: string): Promise<boolean> {
     sayFailure("drafted.discard", NOT_CLEARED)(raw);
     return false;
   } finally {
-    acting.delete(id);
+    actEnds(id);
   }
 }
 
@@ -543,6 +558,7 @@ export function resetDraftedForTest(
   [shown, newest, movedAtMs, looks] = [0, 0, moved, 0];
   acting.clear();
   answered.clear();
+  heldEdits.clear();
   proposedDraftsStore.setState({ ...NOTHING, ...held });
 }
 

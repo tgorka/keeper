@@ -25,9 +25,9 @@ import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
 import type { TextEndVm } from "@/lib/ipc/gen/TextEndVm";
 import { followEnds, isEnded } from "@/lib/kept-accounts";
 import { hasKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
-import { type NotOnDisk, saysWhatItHolds } from "@/lib/not-on-disk";
 import { type KeptLeafDraft, leafDraftKey, leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { PassageComment } from "@/lib/viewers/comment-types";
+import { type NotOnDisk, saysWhatItHolds } from "@/lib/work-at-close";
 
 export type Turn = number;
 

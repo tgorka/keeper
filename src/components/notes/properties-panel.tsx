@@ -96,6 +96,7 @@ import { Switch } from "@/components/ui/switch";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { SAVED_ON_LEAVING, savedWhen } from "@/lib/field-marks";
+import { goToView } from "@/lib/go-to-view";
 import {
   type NoteFieldsReq,
   type NoteNodeVm,
@@ -115,7 +116,6 @@ import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { recordingMetaStore } from "@/lib/stores/recording-meta";
 import { truncateGraphemes } from "@/lib/truncate";
 import { cn } from "@/lib/utils";
@@ -2046,14 +2046,18 @@ function RecordAnotherLikeThis({ targets }: { targets: RecordingNoteTargetVm[] |
               // "like THIS session", so a field this session left empty must
               // come across empty rather than keep a leftover from the last
               // thing the user typed into the pane.
-              recordingMetaStore.getState().setFields({
-                title: meta.title,
-                participants: meta.participants,
-                note: meta.note,
-                tags: meta.tags,
-                custom: meta.custom.map((row) => ({ name: row.name, value: row.value })),
-              });
-              primaryViewStore.getState().setView("recording");
+              // Only as the pane opens: whoever stays where they are keeps the
+              // form they had. Not through `open-recording.ts`: quick capture
+              // draws this panel too, and may not read the shell registry (A-15).
+              goToView("recording", () =>
+                recordingMetaStore.getState().setFields({
+                  title: meta.title,
+                  participants: meta.participants,
+                  note: meta.note,
+                  tags: meta.tags,
+                  custom: meta.custom.map((row) => ({ name: row.name, value: row.value })),
+                }),
+              );
             })
             .catch((raw: unknown) => {
               logFailure("properties.recordAnother")(raw);

@@ -26,10 +26,12 @@ it("reports on-screen edits from every component that keeps typed text", () => {
 
 /**
  * Whoever may answer that something is not kept says to `countNow` what that is. A new one is named here once a test of it counts:
- * those of `editors-answer.test.tsx`, `counted-now.test.tsx` and `keeperbook/session/kept-work.test.ts`.
+ * those of `editors-answer.test.tsx`, `other-editors.test.tsx`, `counted-now.test.tsx`, `keeperbook/session/kept-work.test.ts` and
+ * `a2ui-app.test.ts`.
  */
 it("knows everybody who writes when keeper asks, and where their words are counted", () => {
   expect(those((source) => /(?<!function )\bwritesWhenAsked\(/.test(source))).toEqual([
+    "components/approval/drafts-stone-body.tsx",
     "components/chat/composer.tsx",
     "components/companion-chat/companion-chat.tsx",
     "components/recording/recording-note-stub.tsx",
@@ -39,6 +41,7 @@ it("knows everybody who writes when keeper asks, and where their words are count
     "lib/kept-between.ts",
     "lib/kept-store-texts.ts",
     "lib/places/workflows-form.ts",
+    "lib/stores/a2ui-app.ts",
     "lib/stores/outbox.ts",
     "lib/typed-fields.ts",
   ]);

@@ -341,6 +341,7 @@ S4 = [
 "notes_vault::content_rev" = "Pure: a text's revision hash, no vault state."
 "notes_vault::asset_url" = "Pure: a `keeper-note://` URL from its arguments, no vault state."
 "fn:a2ui_store::open:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:a2ui_store::open_in:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:a2ui_store::sync_link:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:account_ipc::clear_embedded_preview_state_holding_gates:hq" = "embedded only: clears the window's embedded Hq preview subscription and local opt-in state; daemon mode clears keeperd via `with_daemon_server_forget` / daemon RPC"
 "fn:account_ipc::clear_embedded_preview_state_holding_gates:account" = "embedded only: whether the account's own sync holds the records here; asked only where the window holds the Hq, for daemon mode clears keeperd instead"

@@ -5,7 +5,7 @@
 import type { PlaceChoice, PlaceField } from "@/components/graph-journey/places/contract";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { KEPT } from "@/lib/field-marks";
-import { justStored } from "@/lib/not-on-disk";
+import { justStored } from "@/lib/work-at-close";
 
 /** Maximum inline input size in UTF-8 bytes (16 KiB, `keeper-hq/docs/jobs.md`). */
 export const WORKFLOW_INPUT_MAX_BYTES = 16_384;

@@ -91,7 +91,6 @@ import {
 import { subscribeThread } from "@/lib/ipc/messenger/threads";
 import { threadText, wasSent } from "@/lib/kept-between";
 import { keptTextsStore } from "@/lib/kept-texts";
-import { saysWhatItHolds } from "@/lib/not-on-disk";
 import { useRoom } from "@/lib/room/room";
 import { useAccountStatus } from "@/lib/stores/account-status";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -118,6 +117,7 @@ import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import type { OpenThread } from "@/lib/stores/timeline";
 import { cn } from "@/lib/utils";
 import { onWindowDrop } from "@/lib/window-drops";
+import { saysWhatItHolds } from "@/lib/work-at-close";
 
 /** What the person reads when they left a room before all its files were sent (D-53). */
 export const FILES_NOT_SENT =

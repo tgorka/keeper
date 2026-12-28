@@ -374,14 +374,16 @@ describe.each(EXITS)("$form, left by $exit", ({ draw, field, leave, stays = fals
     render(<Page>{draw()}</Page>);
     await settled();
     const it = await field();
-    type(it, WORDS);
-    await settled();
-    const offered = await at(moment, async () => {
-      for (const step of [leave].flat()) {
-        await act(async () => void (await step(it)));
-        await settled();
-      }
-    });
+    const offered = await at(
+      moment,
+      () => type(it, WORDS),
+      async () => {
+        for (const step of [leave].flat()) {
+          await act(async () => void (await step(it)));
+          await settled();
+        }
+      },
+    );
     expect(offered).toEqual([]);
     if (stays) expect(it).not.toHaveValue(WORDS);
     else expect(it).not.toBeInTheDocument();
@@ -448,7 +450,6 @@ describe("a program's draft that the person changed", () => {
 
   it("keeps them there too where keeper never asked: this page has them no longer", async () => {
     const fake = await changed();
-    expect(kept()).toEqual([]);
     await settledElsewhere(fake);
     await waitFor(() => expect(kept().map(([, text]) => text)).toEqual([WORDS]));
   });

@@ -12,6 +12,8 @@ pub enum Code {
     ResourceExhausted,
     /// What the caller knew of the surface is no longer so.
     Conflict,
+    /// Not now: what it takes is not known yet. The same call may succeed later.
+    Unavailable,
     /// The store's storage or codec failed; nothing changed.
     Internal,
 }
@@ -25,6 +27,7 @@ impl Code {
             Self::InvalidArgument => reason::INVALID_ARGUMENT,
             Self::ResourceExhausted => reason::RESOURCE_EXHAUSTED,
             Self::Conflict => reason::CONFLICT,
+            Self::Unavailable => reason::UNAVAILABLE,
             Self::Internal => "INTERNAL",
         }
     }
@@ -35,6 +38,7 @@ impl Code {
             Some(reason::NOT_FOUND) => Self::NotFound,
             Some(reason::RESOURCE_EXHAUSTED) => Self::ResourceExhausted,
             Some(reason::CONFLICT) => Self::Conflict,
+            Some(reason::UNAVAILABLE) => Self::Unavailable,
             _ => Self::InvalidArgument,
         }
     }
@@ -100,10 +104,19 @@ impl A2uiError {
 
 impl From<PortError> for A2uiError {
     /// A port's failure: logged without payloads, answered `INTERNAL`, except
-    /// [`PortError::UnknownKept`], which is a `NOT_FOUND` refusal.
+    /// [`PortError::UnknownKept`] (`NOT_FOUND`) and
+    /// [`PortError::OtherOwnerTyped`] (`CONFLICT`).
     fn from(error: PortError) -> Self {
         match error {
             PortError::UnknownKept => Self::refuse(reason::UNKNOWN_KEPT, "no such kept state"),
+            PortError::OtherOwnerTyped => Self::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "this kept state holds unsent typed text for another account",
+            ),
+            PortError::OwnerChanged => Self::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "the signed-in account or panel changed; read typed text again before writing",
+            ),
             other => {
                 tracing::warn!(error = %other, "a2ui store port failed");
                 Self::internal(other.to_string())

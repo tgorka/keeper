@@ -5,6 +5,7 @@ import type { ShellRegistryVm } from "@/lib/ipc/client";
 import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { forgetRecordingsFilter } from "@/lib/stores/recordings-filter";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 
@@ -14,6 +15,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 // home is settled with none, as on a device in no organisation.
 beforeEach(() => {
   resetLeafDraftsForTest();
+  forgetRecordingsFilter();
   riverFailureStore.getState().setFailed(false);
   riverGroundStore.getState().setMounted(false);
   homeStore.setState({ home: null, settled: true });

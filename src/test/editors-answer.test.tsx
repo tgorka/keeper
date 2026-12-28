@@ -64,6 +64,8 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   windowReportEdits: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
   listPendingDrafts: vi.fn(async () => []),
+  // The draft of the room, as it is on the disk.
+  loadDraft: vi.fn(async () => "Half a message"),
   saveDraft: vi.fn(async () => {}),
   mirrorDraft: vi.fn(async () => {}),
   transcriptRead: vi.fn(),
@@ -114,6 +116,8 @@ interface Editor {
   name: string;
   /** As it is kept, where that is not what was typed. */
   text?: string;
+  /** Its first word is written as it is typed, as that of a file is. */
+  isAtOnce?: boolean;
   /** The person saves it, sends it or gives it up. */
   end(field: HTMLElement): void;
 }
@@ -170,7 +174,8 @@ const EDITORS: (Editor & { typed: string })[] = [
     },
     before: "The build is green.",
     typed: WORDS,
-    name: "Draft of a program for matrix:roomid/marta:example.org",
+    name: "Message for a room, from a program",
+    isAtOnce: true,
     end: () => {
       restForTest();
       press("Undo my changes");
@@ -447,7 +452,16 @@ beforeEach(() => {
 });
 afterEach(ends);
 
-describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text = typed, end }) => {
+describe.each(EDITORS)("$place", ({
+  draw,
+  field,
+  before = "",
+  typed,
+  name,
+  text = typed,
+  end,
+  isAtOnce = false,
+}) => {
   const open = async () => {
     render(<Page>{draw()}</Page>);
     await settled();
@@ -463,7 +477,7 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     type(it, typed);
     await settled();
     // At the key nothing is written.
-    expect(kept()).toEqual([]);
+    if (!isAtOnce) expect(kept()).toEqual([]);
     expect(await asked(kind)).toBe(true);
     expect(kept()).toEqual([[name, text]]);
     expect(it).toHaveValue(typed);
@@ -489,8 +503,8 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
 
   it("is not called kept where the disk takes nothing, and stays where it is", async () => {
     const it = await open();
-    type(it, typed);
     keeper.isFull = true;
+    type(it, typed);
     expect(await asked("quitting")).toBe(false);
     expect(kept()).toEqual([]);
     expect(it).toHaveValue(typed);
@@ -501,6 +515,7 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
 
   it("is on this device soon after the person pauses, though nobody asks, and once for each pause", async () => {
     const it = await open();
+    if (isAtOnce) return;
     await pauses();
     vi.mocked(ipc.windowReportEdits).mockClear();
     type(it, typed.slice(0, -1));
@@ -528,8 +543,11 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     MOMENTS,
   )("leaves nothing here once it was saved, sent or given up, %s", async (moment) => {
     const it = await open();
-    type(it, typed);
-    const offered = await at(moment, () => end(it));
+    const offered = await at(
+      moment,
+      () => type(it, typed),
+      () => end(it),
+    );
     expect(kept()).toEqual([]);
     expect(offered).toEqual([]);
   });
