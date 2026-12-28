@@ -378,7 +378,12 @@ export function RecordingDestinationControls({
     // Clear synchronously, before the round trip: the verdict on screen judged
     // the previous decision, and this one supersedes it either way.
     setDestinationRefusal(null);
-    const refused = await applyRecordingSettings({ ...live, ...patch });
+    const refused = await applyRecordingSettings({
+      ...live,
+      // From here on it is a choice, whatever stood here for one.
+      destinationStandsIn: undefined,
+      ...patch,
+    });
     setDestinationRefusal(refused);
   };
 
