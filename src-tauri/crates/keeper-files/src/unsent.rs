@@ -1,0 +1,140 @@
+//! What this device has of a file and the server has not got yet, for whoever
+//! opens the file here meanwhile: the newest bytes that wait in the queue, and
+//! not the ones the drive still names. Made from the older ones, the next save
+//! would take the place of the one that waits.
+//!
+//! It is asked in one place below everybody who opens a file as it is now
+//! ([`Files::get_at`] without a revision, [`Files::cached_body`] without a
+//! content). [`Files::get`] is no such place: it hands out what the drive has,
+//! which is what a revision, a citation and an index speak of. Nor is anybody
+//! told of it but the person ([`Files::behind`]): these bytes were judged by
+//! nobody.
+
+use std::path::{Path, PathBuf};
+
+use keeper_files_api::rows::{Entry, Lifecycle};
+use keeper_ports::transfer::DownloadReference;
+use serde::Serialize;
+
+use crate::queue::{Pending, PendingBody, PendingOp};
+use crate::{Fetched, Files, FilesError, Target};
+
+/// The bytes of a file that wait on this device to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unsent {
+    /// Their digest, by which a save made from them names them
+    /// ([`crate::Relies::Bytes`]).
+    pub content_id: String,
+    /// How many there are.
+    pub size: u64,
+}
+
+/// How the bytes are looked at before they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Read whole, and their digest compared.
+    Whole,
+    /// Only whether the file is as it was when it was queued: for a reader
+    /// that asks for one range of a film after another.
+    Quick,
+}
+
+/// The newest of `waiting` that puts bytes into the file `entry_id`. A conflict
+/// copy is a file of its own, and what landed is the server's by now.
+pub(crate) fn newest<'a>(waiting: &'a [Pending], entry_id: &str) -> Option<&'a Pending> {
+    waiting.iter().rev().find(|put| {
+        matches!(put.op, PendingOp::Replace { .. })
+            && put.entry_id() == entry_id
+            && put.conflict_of.is_none()
+            && !put.landed
+    })
+}
+
+impl Files {
+    /// The newest bytes of `entry` that wait here and where they lie. `None`
+    /// where nothing waits, where the drive names them already, where their
+    /// file is gone or holds others by now, and for whoever is not the person.
+    pub(crate) fn unsent(
+        &self,
+        entry: &Entry,
+        look: Look,
+    ) -> Result<Option<(Unsent, PathBuf)>, FilesError> {
+        if self.lesser || entry.lifecycle != Lifecycle::Live {
+            return Ok(None);
+        }
+        let waiting = self.queue.load()?;
+        let Some(put) = newest(&waiting, &entry.id)
+            .filter(|put| entry.content_id.as_deref() != Some(put.content_id.as_str()))
+        else {
+            return Ok(None);
+        };
+        let unsent = Unsent {
+            content_id: put.content_id.clone(),
+            size: put.size,
+        };
+        Ok(self.lies_at(put, look)?.map(|file| (unsent, file)))
+    }
+
+    /// Where the bytes of `put` lie on this device: in the file they are to be
+    /// sent from, or once the store has them in the cache or the drive's folder.
+    fn lies_at(&self, put: &Pending, look: Look) -> Result<Option<PathBuf>, FilesError> {
+        let cached = self.cache.path(&put.content_id)?;
+        if let Some(PendingBody::Source(file)) = &put.body {
+            return Ok(holds(file, put, look, *file == cached).then(|| file.clone()));
+        }
+        if holds(&cached, put, look, true) {
+            return Ok(Some(cached));
+        }
+        let here = self.here_of(&put.drive, &put.op).map(|(_, file)| file);
+        Ok(here.filter(|file| holds(file, put, look, false)))
+    }
+
+    /// [`Files::get`] of what waits of the file `target` names; `None` where
+    /// nothing does. Whether the caller may read the file the server is asked as
+    /// ever, by the content it has.
+    pub(crate) fn get_unsent(&self, target: &Target) -> Result<Option<Fetched>, FilesError> {
+        self.guard_left()?;
+        // What cannot be opened is refused by whoever opens it.
+        let Ok(entry) = self.file_at(target) else {
+            return Ok(None);
+        };
+        let Some((unsent, file)) = self.unsent(&entry, Look::Whole)? else {
+            return Ok(None);
+        };
+        let listed = self.listed(&entry)?;
+        self.lets_read(&entry, &listed.path)?;
+        self.local.note_use(&entry.id, self.now())?;
+        Ok(Some(Fetched {
+            entry: listed,
+            file,
+            fetched: false,
+            bytes_fetched: 0,
+            grants: 0,
+            unsent: Some(unsent),
+        }))
+    }
+
+    /// Whether this caller may read the file `entry`, which stands at `path`, now.
+    pub(crate) fn lets_read(&self, entry: &Entry, path: &str) -> Result<(), FilesError> {
+        let Some(content_id) = entry.content_id.as_deref() else {
+            return Err(FilesError::Row(format!("file {} has no content", entry.id)));
+        };
+        let reference = DownloadReference::Entry {
+            entry_id: &entry.id,
+        };
+        self.may_hand_out(content_id, reference, path)
+    }
+}
+
+/// Whether `file` holds the bytes of `put`. One that is `named` by them is
+/// written once and whole, and only its use changes its time.
+fn holds(file: &Path, put: &Pending, look: Look, named: bool) -> bool {
+    let is_whole = std::fs::metadata(file)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == put.size);
+    let as_queued =
+        || named || (put.mtime_ms.is_some() && crate::put::mtime_ms(file) == put.mtime_ms);
+    is_whole
+        && ((look == Look::Quick && as_queued())
+            || crate::cache::digest_file(file)
+                .is_ok_and(|(hex, _)| format!("sha256:{hex}") == put.content_id))
+}

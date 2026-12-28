@@ -28,6 +28,19 @@ export interface SaveFileResult {
   nodeId?: string | null;
   /** What the graph did not take of a save the drive did. */
   notice?: string;
+  /** The content that waits on this device to be sent: what the next save is made from. */
+  unsent?: string;
+}
+
+/** A save the server refused for now. Its bytes stay on this device and are sent again. */
+export class SaveRefused extends Error {
+  constructor(
+    message: string,
+    readonly unsent: string | null,
+  ) {
+    super(message);
+    this.name = "SaveRefused";
+  }
 }
 
 /** The document a save is of: its node, and the text the drive held before it. */
@@ -161,22 +174,38 @@ export async function describeAnew(
   return refused === null ? null : `The map could not take its new details: ${refused}`;
 }
 
-/** Save UTF-8 text into an existing drive file entry, then its details onto its node. */
+/**
+ * Save UTF-8 text into an existing drive file entry, then its details onto its node. `madeFrom` is
+ * the content that waited on this device when the text was read: the save follows it, and is refused
+ * (`files.changed`) where something else was saved there meanwhile.
+ */
 export async function saveFileText(
   client: CoreClient,
   domain: DomainVm,
   entryId: string,
   text: string,
   document?: SavedDocument,
+  madeFrom: string | null = null,
 ): Promise<SaveFileResult> {
   const target = { server: domain.server, domain: domain.domain };
-  const answer: unknown = await client.call("files.put", {
+  const put = {
     target,
     entry: entryId,
     content: utf8ToBase64(text),
     // Typed in keeper's own editor: a note keeps the mark that its text is the person's (D-59).
     written: true,
-  });
+  };
+  const answer: unknown = await (madeFrom === null
+    ? client.call("files.put", put)
+    : client.call("files.put", { ...put, expected_content: madeFrom }).catch((error: unknown) => {
+        // keeper's service from before this window knows no such word.
+        const older =
+          isCoreError(error) &&
+          error.code === "INVALID_ARGUMENT" &&
+          /expected_content|does not take/.test(error.message);
+        if (older) return client.call("files.put", put);
+        throw error;
+      }));
   const outcome =
     isRecord(answer) && typeof answer.outcome === "string" ? answer.outcome : "accepted";
   if (outcome === "refused" || outcome === "dropped") {
@@ -184,7 +213,9 @@ export async function saveFileText(
       stringField(answer, "refused") ??
       stringField(answer, "dropped") ??
       "keeper could not save this file.";
-    throw new Error(detail);
+    throw outcome === "refused"
+      ? new SaveRefused(detail, stringField(answer, "content_id"))
+      : new Error(detail);
   }
   if (outcome === "conflict_copy") {
     const conflictName =
@@ -232,7 +263,13 @@ export async function saveFileText(
     document === undefined || outcome === "proposed"
       ? null
       : await describeAnew(client, domain, document, text);
-  return notice === null
-    ? { outcome, sentence, entryId: savedEntryId }
-    : { outcome, sentence, entryId: savedEntryId, notice };
+  const waits = outcome === "queued" || outcome === "sent";
+  const unsent = waits ? stringField(answer, "content_id") : null;
+  return {
+    outcome,
+    sentence,
+    entryId: savedEntryId,
+    ...(notice === null ? {} : { notice }),
+    ...(unsent === null ? {} : { unsent }),
+  };
 }

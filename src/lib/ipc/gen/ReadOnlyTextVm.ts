@@ -8,4 +8,9 @@ export type ReadOnlyTextVm = { text: string,
 /**
  * Always `false`: a body over the cap is refused, never cut.
  */
-truncated: boolean, };
+truncated: boolean, 
+/**
+ * The content of the text, where the person saved it on this device and the drive has not got
+ * it yet: what the next save is made from (`files.put`, `expected_content`).
+ */
+unsent?: string, };

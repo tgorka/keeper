@@ -24,6 +24,7 @@ use super::{not_had, op_error, read_text, target, NoText, AWAY};
 use crate::facts::{Untrusted, DRIVE_FILE};
 use crate::graph::{absent_table, GRAPH_VARIABLE};
 use crate::tree::Listed;
+use crate::unsent::Look;
 use crate::{Files, FilesError, Target, DRIVE_VARIABLE};
 
 /// The most bytes a drive's `_drive.toml` is read of.
@@ -31,6 +32,11 @@ const DRIVE_FILE_BYTES: u64 = 64 * 1024;
 /// How the map marks a node of outside content.
 const INTEGRITY: &str = "okf:integrity";
 const UNTRUSTED: &str = "untrusted";
+
+/// Said beside a text the person has written on in meanwhile.
+const NEWER_WAITS: &str =
+    "This device has a newer text of this file, which is not sent yet: this one is the drive's. \
+     `files.get` has the newer one.";
 
 fn not_your_own() -> OpError {
     OpError::new(
@@ -158,7 +164,12 @@ pub fn text(files: &Files, input: &TextInput, access: TextAccess) -> Result<Valu
             if end < whole {
                 answer["next"] = json!(format!("{}:{end}", file.entry.revision));
             }
-            (FileTextState::Text, None)
+            // The page is of the revision it names, whatever was saved here since.
+            let newer = files
+                .unsent(&found, Look::Quick)
+                .map_err(|e| op_error(&e))?
+                .map(|_| NEWER_WAITS.to_owned());
+            (FileTextState::Text, newer)
         }
         Err(NoText::NotText) => (
             FileTextState::NotText,

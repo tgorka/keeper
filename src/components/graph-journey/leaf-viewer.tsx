@@ -102,7 +102,7 @@ import {
   type RiverMenuState,
   wantsNativeContextMenu,
 } from "./context-menu";
-import { actionErrorSentence, describeAnew, saveFileText } from "./drive-save";
+import { actionErrorSentence, describeAnew, SaveRefused, saveFileText } from "./drive-save";
 import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import type { HostFrame, HostStand } from "./open-file/frame-store";
@@ -135,6 +135,10 @@ export const TYPED_MEANWHILE =
 /** Over unsaved text when the open file changed on disk or by an agent (story 1.5, C1-REQ-18). */
 export const CHANGED_ON_DISK =
   "This file changed while you have unsaved edits. Your edits are still here.";
+
+/** Over what this device has of a file and the drive has not got yet. */
+export const NOT_SENT_YET =
+  "Not sent yet: this is what was last saved on this device. The drive gets it once its server can be reached and takes it.";
 
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
@@ -321,8 +325,16 @@ type Shown =
       text: string;
       /** The drive its media blocks are resolved in; `null` while that has no folder on this device. */
       driveId: string | null;
+      unsent?: string;
     }
-  | { kind: "pdf"; entryId: string; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
+  | {
+      kind: "pdf";
+      entryId: string;
+      file: ViewerFile;
+      entry: ViewerEntry;
+      bytes: Uint8Array;
+      unsent?: string;
+    }
   | { kind: "refused"; entryId: string; file: ViewerFile; entry: ViewerEntry; sentence: string }
   | {
       kind: "asset";
@@ -330,6 +342,8 @@ type Shown =
       file: ViewerFile;
       entry: ViewerEntry;
       Component: ViewerComponent;
+      /** The content of what is shown, while it waits on this device to be sent. */
+      unsent?: string;
     };
 
 function retryableOf(error: unknown): boolean {
@@ -448,12 +462,15 @@ async function read(
     return { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
   }
 
+  // A page of Keeperbook tells by itself what of it is not sent.
+  const unsent = entry.viewer === "keeperbook-page" ? undefined : meta?.unsent;
   if (entry.viewer === "document" && entry.format === "pdf") {
     try {
       const buffer = await filesReadonlyBytes(domain.domain, entryId);
       if (buffer instanceof ArrayBuffer && buffer.byteLength > 0) {
         await ensurePdfCanvasViewer();
-        return { kind: "pdf", entryId, file, entry, bytes: new Uint8Array(buffer) };
+        const bytes = new Uint8Array(buffer);
+        return { kind: "pdf", entryId, file, entry, bytes, unsent };
       }
     } catch (error: unknown) {
       // For PDFs over the 50 MiB binary IPC cap (`too_large`), fall back to `DocumentViewer`
@@ -464,17 +481,19 @@ async function read(
       // If binary IPC is unavailable (e.g., stubbed unit test) or PDF exceeds cap, fall back.
     }
     const { resolveViewerComponent } = await import("@/lib/viewers");
-    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
+    const Component = resolveViewerComponent(entry);
+    return { kind: "asset", entryId, file, entry, Component, unsent };
   }
 
   if (entry.viewer !== "text" && entry.viewer !== "unknown") {
     const { resolveViewerComponent } = await import("@/lib/viewers");
-    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
+    const Component = resolveViewerComponent(entry);
+    return { kind: "asset", entryId, file, entry, Component, unsent };
   }
 
   try {
     // What was brought just now, or mended, is read as it is now.
-    const { text } = await (early === null || meta?.fetched
+    const { text, unsent } = await (early === null || meta?.fetched
       ? readText()
       : early.catch((error: unknown) => {
           if (notHere(error)) return readText();
@@ -489,7 +508,8 @@ async function read(
     // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
     const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
     const driveId = meta?.drive_id ?? null;
-    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text, driveId };
+    const opened = { entryId, openedId: entryId, file, entry: resolvedEntry };
+    return { kind: "text", ...opened, text, driveId, unsent };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
@@ -1092,8 +1112,11 @@ export function LeafViewer({
           throw err;
         }
       }
-      const { text: nextText } = await filesReadonlyText(domain.domain, entryId);
+      const { text: nextText, unsent } = await filesReadonlyText(domain.domain, entryId);
       if (loadGenRef.current !== gen) return;
+      setShown((prev) =>
+        prev.kind === "text" && prev.unsent !== unsent ? { ...prev, unsent } : prev,
+      );
       if (nextText === savedTextRef.current) return;
 
       if (entryId !== current.entryId) {
@@ -1162,13 +1185,17 @@ export function LeafViewer({
   // know live files load zero live chunks and offer nothing at all.
   const textEntryId = shown.kind === "text" ? shown.entryId : null;
   const shownEntryId = "entryId" in shown ? shown.entryId : null;
+  /** The content of what is open here, while it waits on this device to be sent. */
+  const unsent = ("unsent" in shown && shown.unsent) || null;
+  const isUnsent = unsent !== null;
   useEffect(() => {
     // Not in a window of its own: the core has one session of a file for all of keeper's windows, and
     // the first of them to leave would close it under the other. A page of Keeperbook joins again by
     // itself; a text there is edited and saved by itself, as it always was.
     // Nor where nothing may change: it is read there, and read again as the map is told of it.
-    setNotLive(standalone);
-    if (textEntryId === null || standalone || !mayChange) {
+    // Nor over what the drive has not got: the live text would be the one from before it.
+    setNotLive(standalone || isUnsent);
+    if (textEntryId === null || standalone || !mayChange || isUnsent) {
       setLiveState(null);
       return;
     }
@@ -1324,7 +1351,7 @@ export function LeafViewer({
           });
       }
     };
-  }, [client, domain.server, domain.domain, textEntryId, standalone, mayChange]);
+  }, [client, domain.server, domain.domain, textEntryId, standalone, mayChange, isUnsent]);
 
   const liveActive = liveState?.active === true;
   // Readers watch live read-only; editors whose role was removed (roleLost) MAY keep editing
@@ -1575,15 +1602,15 @@ export function LeafViewer({
         return false;
       }
       const gen = loadGenRef.current;
+      let changed = false;
       savingRef.current = true;
       setSaving(true);
       setSaveError(null);
       setSaveMessage(null);
       try {
-        const res = await saveFileText(client, domain, shown.entryId, nextText, {
-          nodeId: nodeId(),
-          before: savedText,
-        });
+        const document = { nodeId: nodeId(), before: savedText };
+        const { entryId } = shown;
+        const res = await saveFileText(client, domain, entryId, nextText, document, unsent);
         // Said of the text that was saved, whoever is here and whatever is open by now.
         if (!res.conflictCopy) held.saved(nextText);
         if (res.recreated && res.entryId !== shown.entryId) {
@@ -1609,6 +1636,7 @@ export function LeafViewer({
           setSaveError(res.sentence);
           return false;
         }
+        setShown((prev) => (prev.kind === "text" ? { ...prev, unsent: res.unsent } : prev));
         setSaves((n) => n + 1);
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
         baseTextRef.current = nextText;
@@ -1628,14 +1656,33 @@ export function LeafViewer({
       } catch (error: unknown) {
         if (loadGenRef.current !== gen) return false;
         logLeafFailure(error);
+        if (error instanceof SaveRefused && error.unsent !== null) {
+          const { unsent } = error;
+          setShown((prev) => (prev.kind === "text" ? { ...prev, unsent } : prev));
+        }
         setSaveError(actionErrorSentence(error, "keeper could not save this file."));
+        // Another window saved it meanwhile: its text is read, and stands beside this one.
+        changed = isCoreError(error) && error.reason === "files.changed";
         return false;
       } finally {
         savingRef.current = false;
         setSaving(false);
+        if (changed) void refreshInPlace();
       }
     },
-    [client, domain, shown, savable, savedText, edited, saved, nodeId, standalone],
+    [
+      client,
+      domain,
+      shown,
+      savable,
+      savedText,
+      edited,
+      saved,
+      nodeId,
+      standalone,
+      unsent,
+      refreshInPlace,
+    ],
   );
 
   const runNav = useCallback(
@@ -2203,13 +2250,13 @@ export function LeafViewer({
           />
         </div>
       )}
-      {(saveMessage !== null || saveError !== null) && (
+      {(saveMessage !== null || saveError !== null || isUnsent) && (
         <div
           className={saveError !== null ? "journey-viewer-banner-error" : "journey-viewer-banner"}
           role={saveError !== null ? "alert" : "status"}
           inert={modalLocked}
         >
-          <span>{saveError ?? saveMessage}</span>
+          <span>{saveError ?? saveMessage ?? NOT_SENT_YET}</span>
           {diskConflict !== null && (
             <button
               type="button"

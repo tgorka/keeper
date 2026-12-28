@@ -208,7 +208,8 @@ function putResult(answer: unknown): PutResult {
 export interface CacheReads {
   /** What the drive calls these bytes; the browser's own SHA-256 where this is left out. */
   digest?(bytes: Uint8Array<ArrayBuffer>): Promise<string>;
-  get(domain: string, entryId: string): Promise<unknown>;
+  /** Brings the newest version this device has, or the drive's own at `revision`. */
+  get(domain: string, entryId: string, revision?: string): Promise<unknown>;
   /** The newest version this device has, or the one with content `contentId`. */
   text(domain: string, entryId: string, contentId?: string): Promise<{ text: string }>;
   /** What the cache holds; rejects for what is not in it, and fetches nothing. */
@@ -216,7 +217,7 @@ export interface CacheReads {
 }
 
 const SHELL_READS: CacheReads = {
-  get: (domain, entryId) => filesReadonlyGet(domain, entryId),
+  get: (domain, entryId, revision) => filesReadonlyGet(domain, entryId, revision),
   text: (domain, entryId, contentId) => filesReadonlyText(domain, entryId, contentId),
   bytes: (domain, entryId) => filesReadonlyBytes(domain, entryId),
 };
@@ -224,6 +225,10 @@ const SHELL_READS: CacheReads = {
 export interface PageFiles {
   /** The entry as this device knows it, its body brought here. */
   stat(entryId: string): Promise<FileEntry>;
+  /**
+   * The text of the version the last {@link stat} told of. What waits on this device to be sent is not in it: the
+   * page's own journal does it again, and would take it for arrived.
+   */
   text(entryId: string): Promise<string>;
   /** What the drive calls these bytes, reckoned here. */
   digest(bytes: Uint8Array<ArrayBuffer>): Promise<string>;
@@ -295,16 +300,23 @@ export function pageFiles(
     if (outcome === "refused" || outcome === "dropped") putResult(answer);
   };
   const call = client.call as Ask;
+  /** The content the drive has of files this device has a newer one of, by entry. */
+  const sent = new Map<string, string>();
 
   const files: PageFiles = {
     async stat(entryId) {
-      const answer = await told(client.call("files.get", { target, entry: entryId }));
-      const entry = entryOf(answer.entry);
+      const answer: unknown = await told(client.call("files.get", { target, entry: entryId }));
+      const entry = isBag(answer) ? entryOf(answer.entry) : null;
       if (entry === null) throw new FileRefusal("other", "the drive told nothing of this page");
+      sent.delete(entryId);
+      if (isBag(answer) && isBag(answer.unsent) && entry.contentId !== null) {
+        await told(reads.get(target.domain, entryId, entry.revision));
+        sent.set(entryId, entry.contentId);
+      }
       return entry;
     },
     async text(entryId) {
-      return (await told(reads.text(target.domain, entryId))).text;
+      return (await told(reads.text(target.domain, entryId, sent.get(entryId)))).text;
     },
     async digest(bytes) {
       if (reads.digest !== undefined) return reads.digest(bytes);

@@ -151,6 +151,11 @@ pub enum Relies<'a> {
     Nothing,
     /// The file is still at this revision, and nothing newer of it waits here.
     On(&'a str),
+    /// The newest bytes this device has of the file have this content: those
+    /// that wait to be sent, or the drive's ([`crate::unsent`]). The change
+    /// follows the put it was made from and takes its place. Another device's
+    /// change makes it a conflict copy like any put.
+    Bytes(&'a str),
     /// The name is free.
     Free,
 }
@@ -371,11 +376,16 @@ impl Files {
                 }
                 Ok(())
             }
-            (Relies::On(_), PendingOp::Create { entry_id, .. }) => Err(FilesError::Changed {
-                entry_id: entry_id.clone(),
-                revision: None,
-                waiting: false,
-            }),
+            (Relies::Bytes(content_id), PendingOp::Replace { entry_id, .. }) => {
+                self.made_over(entry_id, content_id, waiting).map(|_| ())
+            }
+            (Relies::On(_) | Relies::Bytes(_), PendingOp::Create { entry_id, .. }) => {
+                Err(FilesError::Changed {
+                    entry_id: entry_id.clone(),
+                    revision: None,
+                    waiting: false,
+                })
+            }
             (Relies::Free, PendingOp::Replace { entry_id, .. }) => {
                 Err(FilesError::Exists(entry_id.clone()))
             }
@@ -394,6 +404,42 @@ impl Files {
                     None => Ok(()),
                 }
             }
+        }
+    }
+
+    /// The revision a change of `entry_id` replaces that was made from the bytes
+    /// `content_id`: the one of the waiting put that has them, for the drive has
+    /// not taken it yet, or the file's own.
+    fn made_over(
+        &self,
+        entry_id: &str,
+        content_id: &str,
+        waiting: &[Pending],
+    ) -> Result<String, FilesError> {
+        let entry = self
+            .entry(entry_id)?
+            .filter(|entry| entry.lifecycle == Lifecycle::Live);
+        let before = crate::unsent::newest(waiting, entry_id);
+        let there = match (before.map(|put| (&put.content_id, &put.op)), &entry) {
+            (
+                Some((
+                    now,
+                    PendingOp::Replace {
+                        expected_revision, ..
+                    },
+                )),
+                _,
+            ) => Some((now, expected_revision)),
+            (_, Some(entry)) => entry.content_id.as_ref().map(|now| (now, &entry.revision)),
+            _ => None,
+        };
+        match there.filter(|(now, _)| *now == content_id) {
+            Some((_, over)) => Ok(over.clone()),
+            None => Err(FilesError::Changed {
+                entry_id: entry_id.to_owned(),
+                revision: entry.map(|entry| entry.revision),
+                waiting: before.is_some(),
+            }),
         }
     }
 
@@ -628,7 +674,7 @@ impl Files {
             (report.bytes_sent, report.parts_sent, report.parts_skipped) = sent;
             return Ok(report);
         }
-        let pending = Pending {
+        let mut pending = Pending {
             request_id: ulid::Ulid::new().to_string(),
             drive,
             op,
@@ -647,15 +693,30 @@ impl Files {
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
-        // than racing it into a conflict copy of the person's own bytes.
+        // than racing it into a conflict copy of the person's own bytes. One
+        // whose bytes it does not have goes first, as it would have gone with
+        // the server there: nothing else has them.
+        let from = std::path::absolute(file).ok();
         let _queue_guard = self.lock_queue();
         // Again, in the step that writes it, serialized under the queue file lock.
         let coalesced_locks = self.queue.mutate(|waiting| {
             self.still_relied_with(&pending.op, relies, waiting)?;
+            if let (
+                Relies::Bytes(content_id),
+                PendingOp::Replace {
+                    entry_id,
+                    expected_revision,
+                    ..
+                },
+            ) = (relies, &mut pending.op)
+            {
+                *expected_revision = self.made_over(entry_id, content_id, waiting)?;
+            }
             let mut coalesced = Vec::new();
             waiting.retain(|earlier| {
                 if !matches!(earlier.body, Some(PendingBody::Source(_)))
                     || !same_place(&earlier.op, &pending.op)
+                    || !takes_in(&pending, from.as_deref(), earlier, relies)
                 {
                     return true;
                 }
@@ -688,6 +749,11 @@ impl Files {
         let here = self.here_of(&pending.drive, &pending.op);
         let record =
             crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
+        // What was made from bytes that waited has them too: whatever comes, it is kept.
+        let relies = match relies {
+            Relies::Bytes(_) => Relies::Nothing,
+            other => other,
+        };
         let mut report = self.commit(pending, may_go, relies)?;
         report.bytes_sent += sent.0;
         report.parts_sent += sent.1;
@@ -2252,6 +2318,21 @@ pub(crate) fn place(op: &PendingOp) -> (&str, &str) {
             parent_id, name, ..
         } => (parent_id, name),
     }
+}
+
+/// Whether `later`, sent `from` a file and relying on what its caller read, has
+/// all of what the unsent put `earlier` of the same place was to send: it was made
+/// from those very bytes, or its file is the very one, saved once more. A new file
+/// is opened by nobody before the drive has it, and one name takes one put.
+fn takes_in(later: &Pending, from: Option<&Path>, earlier: &Pending, relies: Relies<'_>) -> bool {
+    let source = match &earlier.body {
+        Some(PendingBody::Source(file)) => Some(file.as_path()),
+        _ => None,
+    };
+    relies == Relies::Bytes(&earlier.content_id)
+        || later.content_id == earlier.content_id
+        || (from.is_some() && from == source)
+        || matches!(later.op, PendingOp::Create { .. })
 }
 
 /// Whether two puts write the same place: one entry, or one name (under

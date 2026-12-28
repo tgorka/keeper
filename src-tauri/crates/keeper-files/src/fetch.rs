@@ -31,6 +31,8 @@ pub struct Fetched {
     pub bytes_fetched: u64,
     /// Download URLs asked for by this call.
     pub grants: u32,
+    /// The body is not what `entry` names but newer: it waits here to be sent.
+    pub unsent: Option<crate::unsent::Unsent>,
 }
 
 impl Files {
@@ -133,6 +135,7 @@ impl Files {
                 fetched: false,
                 bytes_fetched: 0,
                 grants: 0,
+                unsent: None,
             });
         }
         if self.labelled_entries()?.contains(&entry.id) {
@@ -175,6 +178,7 @@ impl Files {
                         fetched: false,
                         bytes_fetched: 0,
                         grants: 1,
+                        unsent: None,
                     });
                 }
                 Err(held) => {
@@ -208,6 +212,7 @@ impl Files {
                     fetched: false,
                     bytes_fetched: 0,
                     grants: 1,
+                    unsent: None,
                 });
             }
             Err(error) => return Err(labelled_or(error, &listed.path)),
@@ -223,6 +228,7 @@ impl Files {
             fetched: true,
             bytes_fetched: downloaded.bytes_fetched,
             grants: downloaded.grants,
+            unsent: None,
         })
     }
 

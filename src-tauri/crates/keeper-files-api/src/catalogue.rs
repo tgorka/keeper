@@ -300,6 +300,13 @@ pub struct PutInput {
     /// replace that very revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<String>,
+    /// The content whose bytes these were made from, with `entry`: what
+    /// `files.get` named as `unsent`, or what the put before answered. The put
+    /// follows the one that waits here with those bytes and takes its place. It
+    /// is refused (`files.changed`) when the newest bytes this device has of the
+    /// file are others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_content: Option<String>,
     /// Only make a new file, with `drive` and `path`: refused
     /// (`files.exists`) when that name is taken there, on the drive or by a
     /// put that waits here. Names are compared as the drive compares them.
@@ -406,8 +413,21 @@ answer!(
         fetched: bool,
         bytes_fetched: Value,
         grants: Value,
+        /// `file` is newer than `entry` says: it was saved on this device and
+        /// waits to be sent. The drive has the content and the size of `entry`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsent: Option<UnsentAnswer>,
     }
 );
+
+/// The bytes of a file that wait on this device to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnsentAnswer {
+    /// What a put made from them gives as `expected_content`.
+    pub content_id: String,
+    pub size: u64,
+}
 
 /// How the text of a file stands: only with `text` there is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -435,7 +455,8 @@ pub struct TextAnswer {
     /// The version the page is of.
     pub revision: String,
     pub state: FileTextState,
-    /// Why there is no text.
+    /// Why there is no text, or that this device has a newer one which the
+    /// drive has not got yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub text: Option<String>,
@@ -1094,9 +1115,10 @@ pub enum CommittedOrProposedAnswer {
     Proposed(ProposedAnswer),
 }
 
-/// Why a proposal takes neither `expected_revision` nor `create`.
+/// Why a proposal takes none of `expected_revision`, `expected_content` and `create`.
 pub const PROPOSAL_RELIES_ON_NOTHING: &str =
-    "expected_revision and create are for a change made at once, not for a proposal";
+    "expected_revision, expected_content and create are for a change made at once, not for a \
+     proposal";
 
 fn decoded<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, OpError> {
     serde_json::from_value(input.clone()).map_err(|e| OpError::invalid_argument("", e.to_string()))
@@ -1115,7 +1137,7 @@ fn encoded(proposal: &ProposeInput) -> Result<Value, OpError> {
 pub fn put_to_proposal(input: &Value) -> Result<Value, OpError> {
     let put: PutInput = decoded(input)?;
     // Never dropped in silence: whoever set it relies on it.
-    if put.expected_revision.is_some() || put.create {
+    if put.expected_revision.is_some() || put.expected_content.is_some() || put.create {
         return Err(OpError::invalid_argument("", PROPOSAL_RELIES_ON_NOTHING));
     }
     encoded(&ProposeInput {

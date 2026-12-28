@@ -131,7 +131,7 @@ impl Device {
             "written": true,
             "content": base64::engine::general_purpose::STANDARD.encode(text),
         });
-        if let Some(shown) = made_from.get("shows") {
+        if let Some(shown) = made_from.get("unsent") {
             input["expected_content"] = shown["content_id"].clone();
         }
         put(&self.files, &serde_json::from_value(input).expect("input"))
