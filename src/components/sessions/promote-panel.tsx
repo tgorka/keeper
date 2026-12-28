@@ -1,11 +1,11 @@
-import { type RefObject, useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useKeptField } from "@/hooks/use-kept-field";
+import { GivenUp, useKeptField } from "@/hooks/use-kept-field";
 import { logFailure } from "@/lib/failure";
 import type {
   ArtifactOfferVm,
@@ -91,7 +91,6 @@ function VaultDestination({
   source,
   destination,
   busy,
-  isGivenUp,
   onPromote,
   onCancel,
 }: {
@@ -100,10 +99,8 @@ function VaultDestination({
   source: string;
   destination: DestinationVm;
   busy: boolean;
-  /** Set as the button that opened this closes it again. */
-  isGivenUp: RefObject<boolean>;
-  /** Whether it is there now. */
-  onPromote: (folder: string, name: string) => Promise<boolean>;
+  /** Its name is over as soon as the note is there ({@link GivenUp}). */
+  onPromote: (folder: string, name: string) => void;
   onCancel: () => void;
 }) {
   const id = useId();
@@ -121,13 +118,6 @@ function VaultDestination({
       base: destination.name,
     },
     setName,
-  );
-  useEffect(
-    () => () => {
-      if (isGivenUp.current) kept.settle();
-      isGivenUp.current = false;
-    },
-    [isGivenUp, kept.settle],
   );
   useEffect(() => {
     box.current?.focus();
@@ -192,7 +182,7 @@ function VaultDestination({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            void onPromote(folder, name).then((isThere) => isThere && kept.settle());
+            onPromote(folder, name);
           }}
           className="space-y-2"
         >
@@ -486,22 +476,21 @@ function KnowledgeCard({
     focusAfterPromotion.current = false;
     (copyButton.current ?? heading.current)?.focus();
   }, [busy]);
-  async function promote(folder: string, name: string): Promise<boolean> {
-    if (!note.consented || body === null) return false;
+  async function promote(folder: string, name: string) {
+    if (!note.consented || body === null) return;
     setBusy(true);
     setError(null);
     try {
       await track(sessionsPromoteTo(rootId, sessionId, path, folder, name, body.revision));
+      isGivenUp.current = true;
       setPicking(false);
       copy.close();
       focusAfterPromotion.current = true;
       await onChange(path, { consent: null, copy: null });
-      return true;
     } catch (raw) {
       logFailure("promote.note")(raw);
       setError(syncErrorMessage(raw, "Could not promote the note."));
       await onChanged();
-      return false;
     } finally {
       setBusy(false);
     }
@@ -625,18 +614,19 @@ function KnowledgeCard({
             </Button>
           )}
           {picking && note.consented && !destination.fixed && (
-            <VaultDestination
-              rootId={rootId}
-              source={JSON.stringify([sessionId, path])}
-              destination={destination}
-              busy={busy}
-              isGivenUp={isGivenUp}
-              onPromote={promote}
-              onCancel={() => {
-                setPicking(false);
-                trigger.current?.focus();
-              }}
-            />
+            <GivenUp value={isGivenUp}>
+              <VaultDestination
+                rootId={rootId}
+                source={JSON.stringify([sessionId, path])}
+                destination={destination}
+                busy={busy}
+                onPromote={(folder, name) => void promote(folder, name)}
+                onCancel={() => {
+                  setPicking(false);
+                  trigger.current?.focus();
+                }}
+              />
+            </GivenUp>
           )}
         </div>
       )}
@@ -744,19 +734,18 @@ function ArtifactOffer({
   const [error, setError] = useState<string | null>(null);
   const isGivenUp = useRef(false);
   const destination = offer.destination;
-  async function promote(folder: string, name: string): Promise<boolean> {
+  async function promote(folder: string, name: string) {
     setBusy(true);
     setError(null);
     try {
       await track(sessionsPromoteTo(rootId, sessionId, offer.path, folder, name, null));
+      isGivenUp.current = true;
       onToggle(false);
       focusAction(offer.path);
       await onChanged();
-      return true;
     } catch (raw) {
       logFailure("promote.artifact")(raw);
       setError(syncErrorMessage(raw, "Could not promote the artifact."));
-      return false;
     } finally {
       setBusy(false);
     }
@@ -793,18 +782,19 @@ function ArtifactOffer({
           </Button>
         ))}
       {open && destination && !destination.fixed && (
-        <VaultDestination
-          rootId={rootId}
-          source={JSON.stringify([sessionId, offer.path])}
-          destination={destination}
-          busy={busy}
-          onCancel={() => {
-            onToggle(false);
-            focusAction(offer.path);
-          }}
-          isGivenUp={isGivenUp}
-          onPromote={promote}
-        />
+        <GivenUp value={isGivenUp}>
+          <VaultDestination
+            rootId={rootId}
+            source={JSON.stringify([sessionId, offer.path])}
+            destination={destination}
+            busy={busy}
+            onCancel={() => {
+              onToggle(false);
+              focusAction(offer.path);
+            }}
+            onPromote={(folder, name) => void promote(folder, name)}
+          />
+        </GivenUp>
       )}
       {error && (
         <p role="alert" className="text-destructive text-sm">

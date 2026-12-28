@@ -19,6 +19,7 @@ import { resetCoreClientForTest } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import * as ipc from "@/lib/ipc/client";
 import { leaveKeepingDrafts, overtaken } from "@/lib/kept-drafts";
+import { keptTextsStore } from "@/lib/kept-texts";
 import { installMockShell, stagePromoteFixture } from "../../dev/mock-shell";
 import { TRANSCRIPT_FIXTURE } from "../../dev/transcription-fixture";
 import { begins, core, ends, kept, Page, pauses, settled, type } from "./answer-rig";
@@ -215,6 +216,32 @@ describe("in the place it was typed for", () => {
       rerender(<Page />);
     }
   });
+});
+
+it("does not call a promoted note's name unsaved while keeper reads the list after it", async () => {
+  Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+  installMockShell();
+  stagePromoteFixture(ROOT, "01J8SESSIONAAAAAAAAAAAAAAA");
+  render(
+    <Page>
+      <PromotePanel rootId={ROOT} sessionId="01J8SESSIONAAAAAAAAAAAAAAA" />
+    </Page>,
+  );
+  const [first] = await screen.findAllByRole("button", { name: "Promote artifact to notes…" });
+  fireEvent.click(first);
+  type(await screen.findByLabelText("Note filename"), "typed.md");
+  await pauses();
+  expect(kept()).toHaveLength(1);
+  const offered: string[] = [];
+  const stop = keptTextsStore.subscribe(({ offers }) => {
+    offered.push(...offers.map(({ text }) => text));
+  });
+  press("Promote to this folder");
+  await waitFor(() => expect(screen.queryByLabelText("Note filename")).toBeNull());
+  await pauses(2_000);
+  stop();
+  expect(kept()).toEqual([]);
+  expect(offered).toEqual([]);
 });
 
 describe("a save that ends after its editor went", () => {
