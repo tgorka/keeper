@@ -199,14 +199,33 @@ pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
         .filter(|name| is_database_name(name))
         .filter(|name| {
             is_safe_replica_path(data_dir, server, name, actor)
-                && matches!(
-                    std::fs::symlink_metadata(replica(data_dir, server, name, actor)),
-                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
-                )
+                && holds_copy(&replica(data_dir, server, name, actor)).unwrap_or(false)
         })
         .collect();
     names.sort();
     names
+}
+
+/// Whether a copy is held at `replica`: its file, or the `-wal` that outlived it
+/// with commits in it, which may be all that is left of what was not sent. The
+/// sync client opens no new copy over that one either.
+fn holds_copy(replica: &Path) -> std::io::Result<bool> {
+    let entry = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "replica file is a symbolic link",
+        )),
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    if let Some(meta) = entry(replica)? {
+        return Ok(meta.is_file());
+    }
+    let mut wal = replica.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = entry(Path::new(&wal))?;
+    Ok(wal.is_some_and(|meta| meta.is_file() && meta.len() > 0))
 }
 
 /// Fail closed (`Err(InvalidData)`) if `hq/`, `hq/servers/`, or `server_dir`
@@ -315,17 +334,7 @@ pub fn held_strict(
         if !db_meta.is_dir() {
             continue;
         }
-        let has_replica = match std::fs::symlink_metadata(replica(data_dir, server, &name, actor)) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "replica file is a symbolic link",
-                ));
-            }
-            Ok(meta) => meta.is_file(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        };
+        let has_replica = holds_copy(&replica(data_dir, server, &name, actor))?;
         let has_waiting =
             match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
                 Ok(meta) if meta.file_type().is_symlink() => {
@@ -502,16 +511,7 @@ pub fn held_or_unreadable(
         if !db_meta.is_dir() {
             continue;
         }
-        let replica_state = match std::fs::symlink_metadata(replica(data_dir, server, &name, actor))
-        {
-            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "replica file is a symbolic link",
-            )),
-            Ok(meta) => Ok(meta.is_file()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        };
+        let replica_state = holds_copy(&replica(data_dir, server, &name, actor));
         let waiting_state =
             match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
                 Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(

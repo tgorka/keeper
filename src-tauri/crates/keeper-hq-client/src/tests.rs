@@ -789,6 +789,45 @@ async fn a_copy_that_does_not_open_stays_when_its_drive_is_left() {
     hq.shutdown().await;
 }
 
+/// Of the copy only its `-wal` is left. It is held all the same: a start tries it, and an answer
+/// without its drive deletes nothing beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_which_only_the_wal_is_left_does_not_open_and_stays() {
+    let (world, server, opener, _) = with_a_damaged_alpha(|_| {});
+    let dir = world.data_dir();
+    let path = databases::replica(&dir, &server, "alpha", "ana");
+    std::fs::remove_file(&path).expect("gone");
+    std::fs::write(format!("{}-wal", path.display()), "commits").expect("the -wal");
+    let queue = databases::files_state(&dir, &server, "alpha", "ana").join("files-queue.json");
+    std::fs::create_dir_all(queue.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&queue, "[]").expect("waits");
+    let before = copy_of(&world, &server, "alpha");
+    let both = ["alpha", "beta"];
+    assert_eq!(databases::held(&dir, &server, "ana"), both);
+    let strict = databases::held_strict(&dir, &server, "ana").expect("reads");
+    assert_eq!(strict, both);
+    let found_here = databases::held_or_unreadable(&dir, &server, "ana").expect("reads");
+    assert_eq!(found_here.held, both);
+
+    *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until_asked_again("left", || {
+        linked(&hq, "beta") && hq.domains().borrow().is_left_unopened("alpha")
+    })
+    .await;
+    let asked = world.routes.discovered.load(Ordering::SeqCst);
+    until_asked_again("more answers", || {
+        world.routes.discovered.load(Ordering::SeqCst) >= asked + 3
+    })
+    .await;
+    assert_eq!(copy_of(&world, &server, "alpha"), before);
+    assert!(queue.is_file() && !path.exists());
+    assert!(lock(&opener.files.0).is_empty(), "no copy was deleted");
+    hq.shutdown().await;
+}
+
 /// Somebody else pairs this device, and then the first person again: that a drive was left with a
 /// copy that does not open is remembered, though a change of person empties `domains.json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
