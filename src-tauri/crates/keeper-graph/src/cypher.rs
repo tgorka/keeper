@@ -108,6 +108,7 @@ pub fn cypher(
     index: Option<&dyn SearchIndex>,
 ) -> Result<GraphCypherVm, OpError> {
     let begun = call.begun;
+    let entered = Instant::now();
     let params = params(&input.params)?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.unwrap_or_default();
@@ -128,7 +129,12 @@ pub fn cypher(
     // Read before the rows: rows that change meanwhile are read again.
     let revision = source.replica.state().rows;
     let mut vm = nothing(source, revision);
-    let drawn = drawn(source, revision).map_err(river_error)?;
+    let drawn = drawn(source, revision);
+    let ready = Instant::now();
+    let drawn = drawn.map_err(|error| {
+        asked::tell_if_slow(source, input, [begun, entered, ready]);
+        river_error(error)
+    })?;
     let procedures = Searches {
         index,
         server: &input.target.server,
@@ -158,6 +164,7 @@ pub fn cypher(
         vm.note = Some(STILL_BUILT.to_owned());
     }
     vm.elapsed_ms = elapsed(begun);
+    asked::tell_if_slow(source, input, [begun, entered, ready]);
     Ok(vm)
 }
 
@@ -567,7 +574,10 @@ fn drawn(source: &Source, revision: u64) -> Result<Arc<Drawn>, RiverError> {
     if let Some(drawn) = kept(source, revision) {
         return Ok(drawn);
     }
-    let drawn = Arc::new(Drawn::read(source)?);
+    let begun = Instant::now();
+    let read = Drawn::read(source);
+    asked::tell_if_slowly_read(&source.database, begun.elapsed(), read.is_ok());
+    let drawn = Arc::new(read?);
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     kept.retain(|kept| !kept.of(source));
     kept.push(Kept {
