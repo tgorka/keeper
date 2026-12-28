@@ -372,8 +372,8 @@ mod drives {
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
-        // Story S2: `settings_preview` / `try_embedded_opt_in_bind` is the sole
-        // owner of `settings_owner` subscriptions; arrivals never subscribes.
+        // `settings_owner` is asked for by the account's own sync, the preview and the
+        // switch; reading never subscribes.
         let principal = crate::account_ipc::current_preview_principal_readonly(platform, dir)
             .map_err(|()| NOT_BOUND.to_owned())?;
         let list = crate::account_ipc::arrivals_list(dir, &principal, Some(&service))?;
@@ -1405,6 +1405,13 @@ mod tests {
         crate::wire::clear_preview_state(dir.path()).expect("signed out");
         assert_eq!(device(&ana).as_deref(), Some("01JDESK"), "it waited");
         crate::account_move::forget(dir.path(), "acme");
+        assert_eq!(device(&SignedIn(who("bob"))), None);
+        assert_eq!(
+            device(&ana).as_deref(),
+            Some("01JDESK"),
+            "and over somebody else's sign-in"
+        );
+        crate::wire::keep_arrivals_here(dir.path(), &ArrivalsHere::default()).expect("emptied");
         assert_eq!(device(&ana), None);
     }
 
