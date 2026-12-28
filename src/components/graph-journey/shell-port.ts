@@ -92,6 +92,8 @@ export interface NoteInFrameProps extends NoteId {
   /** What keeper has to tell whoever had it made. */
   notices?: readonly string[];
   frame: FileFrame;
+  /** What it is called now, once whoever writes its first line has paused: the path and Back say it too. */
+  onTitle(title: string): void;
   /** The note is there no more: nobody wrote in it, or it was deleted. */
   onGone(): void;
 }

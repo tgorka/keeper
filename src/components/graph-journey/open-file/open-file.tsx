@@ -536,10 +536,20 @@ function Frame(props: OpenFileProps) {
   /** Deleted: its step goes from the walk once the file is closed. */
   const gone = useRef<JourneyActionOutcome | null>(null);
   const onGone = useCallback(() => pass(closed), [pass, closed]);
+  const onTitle = useCallback((title: string) => {
+    const { file, leaf } = latest.current;
+    if (leaf.node.title !== title) file.learn({ ...leaf, node: { ...leaf.node, title } });
+  }, []);
   const Note = shell.notes?.Editor;
   const theNote = leaf.note !== undefined && Note !== undefined && (
     <NoteSheet label={leaf.node.title}>
-      <Note {...leaf.note} notices={leaf.notices} frame={store.host.viewer} onGone={onGone} />
+      <Note
+        {...leaf.note}
+        notices={leaf.notices}
+        frame={store.host.viewer}
+        onTitle={onTitle}
+        onGone={onGone}
+      />
     </NoteSheet>
   );
   const viewer = (hooks: WorkspaceHooks) => (

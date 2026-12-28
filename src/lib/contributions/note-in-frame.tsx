@@ -14,18 +14,25 @@ import { openLinkedNote } from "@/lib/open-note";
 import { useNoteDocument } from "@/lib/stores/notes-editor";
 
 const NOTHING_TO_SAY: readonly string[] = [];
+/** The bar follows each letter of the first line; the map is drawn anew for it once they pause. */
+const TITLE_PAUSE_MS = 600;
 
 export default function NoteInFrame({
   vaultId,
   noteId,
   notices = NOTHING_TO_SAY,
   frame,
+  onTitle,
   onGone,
 }: NoteInFrameProps) {
   const title = useNoteDocument(vaultId, noteId, ({ node, base, text }) =>
     noteTitle(node, base, text),
   );
   useEffect(() => frame.say({ title: { text: title } }), [frame, title]);
+  useEffect(() => {
+    const paused = setTimeout(() => onTitle(title), TITLE_PAUSE_MS);
+    return () => clearTimeout(paused);
+  }, [title, onTitle]);
   useEffect(
     () =>
       onNoteGone((gone) => {

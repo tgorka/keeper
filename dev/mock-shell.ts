@@ -132,6 +132,7 @@ import type {
   NoteFieldsReq,
   NoteIntentVm,
   NoteNodeVm,
+  NoteRefVm,
   OldAgentRoomsVm,
   OrgAccountVm,
   PaginationStatusBatch,
@@ -1623,8 +1624,6 @@ const ANSWERS: Record<string, unknown> = {
   notes_service_file_names_get: ["index.md", "agents.md", "claude.md", "log.md"],
   notes_embedding_model_get: null,
   notes_note_marks: { rev: "mock", ranges: [] },
-  // `true` means Rust removed an untouched new note; the mock never creates one.
-  notes_close: false,
   notes_tag_tree: { nodes: TAGS },
   notes_templates: [],
   notes_capture_impact: [],
@@ -9188,6 +9187,14 @@ function mockLocal(entry: MockReadOnlyEntry): ReadOnlyListingVm["entries"][numbe
     arriving: false,
   };
 }
+/** The notes this window had made: `New Note` and `Today's Journal`. */
+const MADE_NOTES = new Map<string, { path: string; title: string; text: string }>();
+function madeNote(id: string, path: string, title: string, text: string) {
+  const note = MADE_NOTES.get(id) ?? { path, title, text };
+  MADE_NOTES.set(id, note);
+  return { id, path: note.path, title: note.title };
+}
+
 function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
   return (MOCK_READ_ONLY_TREE[path] ?? []).map((entry) => ({
     ...entry,
@@ -13016,17 +13023,38 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   // The open note's body channel. Without it every note opens empty, and the
   // editor — its widgets, its Properties disclosure — cannot be looked at here.
+  notes_create: (payload): NoteCreateVm => {
+    const id = `made-${MADE_NOTES.size + 1}`;
+    const note = madeNote(id, `untitled-${MADE_NOTES.size + 1}.md`, "Untitled", "");
+    return { note: { ...note, vaultId: String(payload.vaultId) }, notices: [] };
+  },
+  // Twice in a day is one note, as Rust has it.
+  notes_journal_today: (payload): NoteRefVm => {
+    const day = new Date().toISOString().slice(0, 10);
+    const note = madeNote(`journal-${day}`, `journal/${day}.md`, day, `# ${day}\n\n## Today\n\n`);
+    return { ...note, vaultId: String(payload.vaultId) };
+  },
+  // `true`: nobody wrote in a new note, and it went as its editor closed.
+  notes_close: (payload): boolean => {
+    const id = String(payload.subscriptionId ?? "").replace("sub-mock-note-", "");
+    const made = MADE_NOTES.get(id);
+    const release = payload.release as { text: string | null; discard: boolean } | null;
+    if (made === undefined || release === null) return false;
+    if (release.text !== null) made.text = release.text;
+    return release.discard && made.text === "" && MADE_NOTES.delete(id);
+  },
   notes_open: (payload) => {
     const id = String(payload.noteId);
+    const made = MADE_NOTES.get(id);
     const row = NOTES.find(([each]) => each === id);
-    const text = row === undefined ? "" : String(row[2]);
+    const text = made?.text ?? (row === undefined ? "" : String(row[2]));
     const tags = row === undefined ? [] : [...row[3]];
     const tagBlock =
       tags.length > 0 ? `---\ntags:\n${tags.map((tag) => `  - ${tag}\n`).join("")}---\n` : "";
     (payload.channel as MockChannel<unknown>).onmessage?.({
       kind: "reset",
       rev: "rev-mock",
-      path: `${row?.[1] ?? "Untitled"}.md`,
+      path: made?.path ?? `${row?.[1] ?? "Untitled"}.md`,
       frontmatter: MEDIA_BLOCK_FRONTMATTER[id] ?? tagBlock,
       text,
       cursor: null,
@@ -13061,9 +13089,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   notes_save: (payload) => {
     const id = String(payload.subscriptionId ?? "").replace("sub-mock-note-", "");
     const row = NOTES.find(([each]) => each === id);
+    const made = MADE_NOTES.get(id);
+    if (made !== undefined) made.text = String(payload.text ?? made.text);
     return {
       rev: `rev-mock-${Date.now()}`,
-      path: `${row?.[1] ?? "Untitled"}.md`,
+      path: made?.path ?? `${row?.[1] ?? "Untitled"}.md`,
       frontmatter:
         typeof payload.frontmatter === "string"
           ? payload.frontmatter

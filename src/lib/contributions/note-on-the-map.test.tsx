@@ -61,7 +61,7 @@ import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary
 import { homeVm } from "@/test/home-vm";
 import { withRangeRects } from "@/test/layout";
 import { settleNoteEditorBoot } from "@/test/note-editor-boot";
-import { back, forward, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
+import { back, crumbs, forward, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
 import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import type { RiverTransport } from "../../../dev/river-transport";
 import NoteInFrame from "./note-in-frame";
@@ -320,6 +320,19 @@ describe("a note in the frame", () => {
     });
     expect(bodies.size).toBe(0);
     await waitFor(() => expect(forward()).toBeDisabled());
+  });
+
+  it("is called in the path and by Back what its first line says, and keeps its editor", async () => {
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    const was = editor();
+    write("# Harbor walk\n");
+    await waitFor(() => expect(crumbs().pop()).toContain("Harbor walk"));
+    expect(editor()).toBe(was);
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull());
+    await waitFor(() => expect(forward()).toHaveAccessibleName("Forward to Harbor walk"));
   });
 
   it("is a step of Back and Forward, with its text, in both rooms of the frame", async () => {
