@@ -5405,10 +5405,16 @@ export async function pickedTake(paths: string[]): Promise<string[]> {
 
 /**
  * The copies of picked files that earlier runs left on an iPhone and no drive is seen to have; Rust
- * words what there is to say, and deletes none of those.
+ * words what there is to say, and deletes none of those by itself. `again` looks through the drives
+ * anew, behind the answer: until that is done it says `looking`.
  */
-export async function pickedLeft(): Promise<PickedLeftVm> {
-  return await invoke<PickedLeftVm>("picked_left");
+export async function pickedLeft(again: boolean): Promise<PickedLeftVm> {
+  return await invoke<PickedLeftVm>("picked_left", { again });
+}
+
+/** Delete the copies `ids`, as the person confirmed a question of {@link pickedLeft}; what is left. */
+export async function pickedDelete(ids: string[], known: boolean): Promise<PickedLeftVm> {
+  return await invoke<PickedLeftVm>("picked_delete", { ids, known });
 }
 
 /**
