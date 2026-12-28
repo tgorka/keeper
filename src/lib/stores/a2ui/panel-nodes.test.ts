@@ -905,4 +905,94 @@ describe("what follows a saved panel (D-125)", () => {
     expect(cypherCalls).toBe(1);
     expect(owedOf(second)).toBeDefined();
   });
+
+  it("keeps remembered queued node on mid-flight sign-out and never wipes a concurrent Undo owed entry", async () => {
+    // 1) Sign-out while graph.told(remembered) is awaiting does not evict Ann's remembered node id.
+    const a = begin();
+    const entry = a.drive.write("harbor", `${FOLDER}/2026-06-18-0603-Held.panel.json`, text());
+    oweNode(entry, []);
+    await a.follow([entry]);
+    const { knownNodeOf } = await import("@/lib/stores/a2ui/panel-nodes");
+    const remembered = knownNodeOf(a.place, entry);
+    expect(remembered).not.toBeNull();
+    let releaseView!: () => void;
+    const viewGate = new Promise<void>((resolve) => {
+      releaseView = resolve;
+    });
+    let holdOnce = true;
+    const origA = a.graph.client.call.bind(a.graph.client);
+    const slowA = {
+      ...a.graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.view_node" && holdOnce) {
+          holdOnce = false;
+          await viewGate;
+        }
+        return origA(op as never, input as never);
+      },
+    } as typeof a.graph.client;
+    const pending = panelFollows(
+      slowA,
+      a.place,
+      FOLDER,
+      [entry],
+      pageFiles(
+        slowA,
+        { server: MEMORY_SERVER, domain: "harbor" },
+        {
+          get: a.drive.shell.filesReadonlyGet,
+          text: a.drive.shell.filesReadonlyText,
+          bytes: async () => new ArrayBuffer(0),
+        },
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    setPrincipalForTest(null);
+    releaseView();
+    await pending;
+    expect(knownNodeOf(a.place, entry)).toBe(remembered);
+
+    // 2) A save follow-up (revive: false) that finishes after a concurrent Undo wrote revive: true leaves the Undo entry owed.
+    setPrincipalForTest("ann");
+    const b = begin();
+    const target = b.graph.add({ id: node(1) }).id;
+    const bEntry = b.drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0604-Race.panel.json`,
+      text({}, 2),
+    );
+    oweNode(bEntry, [target]);
+    let undoWritten = false;
+    const origB = b.graph.client.call.bind(b.graph.client);
+    const racedB = {
+      ...b.graph.client,
+      call: async (op: string, input: unknown) => {
+        const res = await origB(op as never, input as never);
+        if (op === "graph.edit" && !undoWritten) {
+          const edit = (input as { edit?: { kind?: string } })?.edit;
+          if (edit?.kind === "connect") {
+            undoWritten = true;
+            oweNode(bEntry, [], { revive: true });
+          }
+        }
+        return res;
+      },
+    } as typeof b.graph.client;
+    await panelFollows(
+      racedB,
+      b.place,
+      FOLDER,
+      [bEntry],
+      pageFiles(
+        racedB,
+        { server: MEMORY_SERVER, domain: "harbor" },
+        {
+          get: b.drive.shell.filesReadonlyGet,
+          text: b.drive.shell.filesReadonlyText,
+          bytes: async () => new ArrayBuffer(0),
+        },
+      ),
+    );
+    expect(owedOf(bEntry)).toMatchObject({ entry: bEntry, revive: true });
+  });
 });

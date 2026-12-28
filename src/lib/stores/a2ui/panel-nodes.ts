@@ -225,6 +225,7 @@ async function nodeFor(
     const remembered = knownNodeOf(place, entry.id);
     if (remembered !== null) {
       const seen = await graph.told(remembered);
+      if (!graph.still()) return null;
       if (seen === null) {
         queuedNodes.delete(queuedKey(place, entry.id));
       } else if (seen.lifecycle === "merged") {
@@ -404,9 +405,11 @@ async function writePage(
       return "written";
     }
     if (old !== null && !(await isKeepers(old))) {
+      if (!owner.still()) return "pending";
       proposedPages.delete(propKey);
       return "person";
     }
+    if (!owner.still()) return "pending";
     const states: PageState[] = [];
     for (const entry of saved) {
       if (!owner.still()) return "pending";
@@ -549,7 +552,10 @@ async function followOnce(
             }
           }
         }
-        if (owner.still() && page) paid(entry.id, owner.principal);
+        const latest = owedOf(entry.id, owner.principal);
+        if (owner.still() && page && latest !== undefined && (revive || !latest.revive)) {
+          paid(entry.id, owner.principal);
+        }
       }
       return { page, nodes };
     }
@@ -587,7 +593,15 @@ async function followOnce(
         continue;
       }
       // Owed until the page (including one left alone as the person's own), its node and every edge stand whole.
-      if (owner.still() && page && pageNode !== null) paid(entry.id, owner.principal);
+      // Re-read owed before clearing so a concurrent Undo (revive: true) is never wiped by an earlier save follow-up.
+      const latest = owedOf(entry.id, owner.principal);
+      const stillSameOwed =
+        latest !== undefined &&
+        (revive || !latest.revive) &&
+        latest.about.every((id) => about.includes(id));
+      if (owner.still() && page && pageNode !== null && stillSameOwed) {
+        paid(entry.id, owner.principal);
+      }
     }
     return { page, nodes };
   } catch (error: unknown) {
