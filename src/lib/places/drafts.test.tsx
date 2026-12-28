@@ -141,9 +141,16 @@ function River({ stands = true, approvals = false }: { stands?: boolean; approva
   );
 }
 
-async function show(drafts: MessagesDraftVm[], mine: ApprovalDraftVm[]) {
+/** Longer than this window rests between two lists: the list says first what became of a step. */
+const LIST_FIRST = { settlesAfterMs: 400 };
+
+async function show(
+  drafts: MessagesDraftVm[],
+  mine: ApprovalDraftVm[],
+  order: Parameters<typeof draftsFake>[1] = {},
+) {
   kept = mine;
-  programs = draftsFake(drafts);
+  programs = draftsFake(drafts, order);
   resetCoreClientForTest({
     call: (operation: string, input: unknown) => programs.operations[operation](input),
   } as unknown as CoreClient);
@@ -996,7 +1003,10 @@ describe("a program's draft that was changed", () => {
     write("mine for the team");
   };
 
-  it("keeps the person's words through a quit, asks about them, and has them again", async () => {
+  it.each([
+    ["the send is answered first", {}],
+    ["the list says first that it went", LIST_FIRST],
+  ])("keeps the person's words through a quit, asks about them, and has them again: %s", async (_, order) => {
     const draft = draftFixture("d1", { room: TEAM, text: "a program's" });
     await show([draft], []);
     await open(programRow("d1"));
@@ -1010,16 +1020,38 @@ describe("a program's draft that was changed", () => {
     cleanup();
     resetDraftedForTest();
     resetKeptTextsForTest();
-    act(() => setOffers({ turn: 7, texts: [text] }));
-    await show([draft], []);
+    await show([draft], [], order);
     await open(programRow("d1"));
+    restForTest();
+    act(() => setOffers({ turn: 7, texts: [text] }));
     await waitFor(() => expect(document.body).toHaveTextContent("mine for the team"));
     expect(keptTextsStore.getState().offers).toEqual([]);
+    // Another text came under the pointer: a press on its way to the first one sends nothing.
+    press("Send");
+    await settle();
+    expect(sent()).toEqual([]);
     calmly("Send");
     await waitFor(() => expect(sent()).toEqual([["a", "!team:h", "mine for the team", TEAM]]));
-    await waitFor(() => expect(place()?.face.rows).toEqual([]));
-    // Sent, they wait nowhere any more.
+    await waitFor(() => expect(programs.steps).toEqual(["d1 sending", "d1 sent"]));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 500)));
+    // Sent, they wait nowhere any more: neither to be told, nor among the unsaved texts.
     expect(texts()).toEqual([]);
+    expect(keptTextsStore.getState().offers).toEqual([]);
+  });
+
+  it.each([
+    ["the discard is answered first", {}],
+    ["the list says first that it went", LIST_FIRST],
+  ])("leaves no words of a draft the person threw away: %s", async (_, order) => {
+    act(() => setOffers({ turn: 7, texts: [] }));
+    await show([draftFixture("d1", { room: TEAM })], [], order);
+    await open(programRow("d1"));
+    edit();
+    calmly("Discard");
+    await waitFor(() => expect(programs.steps).toEqual(["d1 discarded"]));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 500)));
+    expect(texts()).toEqual([]);
+    expect(keptTextsStore.getState().offers).toEqual([]);
   });
 
   it("has the same in Approvals, whose card it is", async () => {

@@ -62,9 +62,10 @@ export const UNKNOWN_DRAFT = refusal(
 
 /**
  * `messages.*` over `list`, by Rust's rules (`keeper-messages/src/lib.rs`): what was done with each
- * draft, a program that leaves one more, and a beginning nobody ended.
+ * draft, a program that leaves one more, and a beginning nobody ended. A step wakes whoever waits for the
+ * next list, and nothing orders the two answers: with `settlesAfterMs` its own comes so much later.
  */
-export function draftsFake(list: MessagesDraftVm[]) {
+export function draftsFake(list: MessagesDraftVm[], { settlesAfterMs = 0 } = {}) {
   let drafts = list;
   let revision = 1;
   let waiting: (() => void)[] = [];
@@ -129,7 +130,11 @@ export function draftsFake(list: MessagesDraftVm[]) {
       }
       return answer();
     },
-    "messages.settle": async (input) => settle(input as MessagesSettleInput),
+    "messages.settle": async (input) => {
+      const settled = settle(input as MessagesSettleInput);
+      if (settlesAfterMs > 0) await new Promise((resolve) => setTimeout(resolve, settlesAfterMs));
+      return settled;
+    },
   };
   const leave = (draft: MessagesDraftVm) => change([...drafts, draft]);
   return { operations, steps, leave, lapse };

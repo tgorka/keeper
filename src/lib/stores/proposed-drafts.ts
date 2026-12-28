@@ -100,23 +100,41 @@ const answered = new Map<string, number>();
 
 /** Show `drafts`, and forget what was held of those that are gone. */
 function show(drafts: readonly MessagesDraftVm[]): void {
-  const { drafts: before, edits } = proposedDraftsStore.getState();
+  const { drafts: before } = proposedDraftsStore.getState();
   // Where a draft stands is said in its card: a line comes or goes with it.
   const rows = (list: readonly MessagesDraftVm[]) =>
     list.map(({ id, state }) => `${id} ${state}`).join(" ");
   if (rows(before ?? []) !== rows(drafts)) movedAtMs = Date.now();
-  const stands = new Set(drafts.map(({ id }) => id));
-  // It went by itself, and what the person had begun to make of it is still theirs: it waits with their
-  // other unsaved texts.
+  proposedDraftsStore.setState({ drafts });
+  letGoOfGone();
+}
+
+/**
+ * Forget the edits of the drafts that are gone. One that went by itself leaves what the person had begun
+ * to make of it, which is still theirs: it waits with their other unsaved texts. Of one that something
+ * is being done with nobody knows yet: the list may say that it went before the send or the discard of
+ * this window has its answer ({@link actEnds}).
+ */
+function letGoOfGone(): void {
+  const { drafts, edits } = proposedDraftsStore.getState();
+  const stands = new Set(drafts?.map(({ id }) => id));
+  const isGone = (id: string) => !stands.has(id) && !acting.has(id);
   for (const [id, { words }] of heldEdits) {
-    if (stands.has(id)) continue;
+    if (!isGone(id)) continue;
     heldEdits.delete(id);
     words.loosen();
   }
-  proposedDraftsStore.setState({
-    drafts,
-    edits: Object.fromEntries(Object.entries(edits).filter(([id]) => stands.has(id))),
-  });
+  if (Object.keys(edits).some(isGone)) {
+    proposedDraftsStore.setState({
+      edits: Object.fromEntries(Object.entries(edits).filter(([id]) => !isGone(id))),
+    });
+  }
+}
+
+/** Nothing is being done with draft `id` any more. */
+function actEnds(id: string): void {
+  acting.delete(id);
+  letGoOfGone();
 }
 
 /** Say why the list may be old, or that it is not: the line that says it moves the rows. */
@@ -436,6 +454,8 @@ export function useKeptEdit(draft: MessagesDraftVm): void {
     if (proposedDraftsStore.getState().edits[id] !== undefined) return;
     editDrafted(id, kept.text);
     letGo(kept);
+    // Another text stands on the card than the one that was drawn.
+    rowsMoved();
   }, [kept, id, text]);
 }
 
@@ -544,7 +564,7 @@ export async function sendDrafted(id: string, read: AddressedRoomVm): Promise<bo
     );
     return true;
   } finally {
-    acting.delete(id);
+    actEnds(id);
     const { sending: now } = proposedDraftsStore.getState();
     proposedDraftsStore.setState({ sending: now.filter((one) => one !== id) });
     rowsMoved();
@@ -579,7 +599,7 @@ export async function discardDrafted(id: string): Promise<boolean> {
     sayFailure("drafted.discard", NOT_CLEARED)(raw);
     return false;
   } finally {
-    acting.delete(id);
+    actEnds(id);
   }
 }
 
