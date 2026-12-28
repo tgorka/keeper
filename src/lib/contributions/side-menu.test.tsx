@@ -43,11 +43,9 @@ import { drawnStore } from "@/lib/places/published";
 import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { chooseRoomSize } from "@/lib/room/rooms";
 import { FIRST_TIME_MS } from "@/lib/side-menu";
-import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
 import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
-import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
@@ -103,8 +101,6 @@ afterEach(() => {
   resetSidebarFoldForTest();
   accountsStore.setState({ accounts: [], filterAccountId: null });
   accountDialogsStore.getState().close();
-  accountStore.setState({ vm: NO_ACCOUNT, mirrorStatus: "pending", awaitingSubscription: true });
-  hqHolderStore.setState({ holder: undefined, status: "pending" });
 });
 
 const goTo = (view: string) => act(() => primaryViewStore.getState().setView(view as PrimaryView));
@@ -369,18 +365,15 @@ describe("where nothing else leads out the menu stands, whatever was chosen", ()
     expect(sideMenu()).toBeNull();
   });
 
-  it("at once where no drive can come, and where the River was there and went", async () => {
+  it("at once where the River was there and went", async () => {
+    // It joins as from Rust, which is where the page has it from; the setup only lays it down.
     const bound = beforeTheDrives();
-    accountStore.getState().setSubscribedVm({ ...NO_ACCOUNT, revision: 1 });
-    hqHolderStore.getState().setHolder({ kind: "nobody" });
-    drawShell({ view: "inbox" });
-    expect(sideMenu()).toBeInTheDocument();
-    act(() => shellRegistryStore.getState().applyRegistry(bound));
-    goTo(RIVER_VIEW);
+    shellRegistryStore.getState().applyRegistry(bound);
+    drawShell();
     await mapStands();
-    expect(sideMenu()).toBeNull();
-    act(() => hqHolderStore.getState().setHolder(undefined));
     goTo("inbox");
+    await settle();
+    expect(sideMenu()).toBeNull();
     act(() => void beforeTheDrives());
     expect(sideMenu()).toBeInTheDocument();
   });

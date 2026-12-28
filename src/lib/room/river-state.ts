@@ -3,9 +3,10 @@
  *
  * - `"not-yet"`: the shell registry has not answered yet, or has no River so far. The shell is drawn
  *   from the first answer, which comes before this device's drives are bound, and the River joins it
- *   with them (`shell-registry-follow.ts`): only its absence says nothing.
+ *   with them (`shell-registry-follow.ts`), also on a device that has no drive and no account: only
+ *   its absence says nothing.
  * - `"not-here"`: the River is hidden by this device's home, gated off by capabilities, failed to
- *   load/render, was there and went, or no drive can come that it would be the map of.
+ *   load/render, or was there and went.
  * - `"there"`: the River is present and healthy; desktop views in `ROOMS` stand in rooms over it.
  *
  * When the state is `"not-yet"` or `"not-here"`, views open directly without `<Ground>`. Whether the side
@@ -15,14 +16,12 @@ import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { linuxChords } from "@/lib/chord";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
-import { type AccountState, accountStore, useAccountStore } from "@/lib/stores/account";
 import {
   type CapabilitiesState,
   capabilitiesStore,
   useCapabilitiesStore,
 } from "@/lib/stores/capabilities";
 import { hiddenViews, useHiddenViews } from "@/lib/stores/hidden-views";
-import { type HqHolderState, hqHolderStore } from "@/lib/stores/hq-holder";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { RIVER_VIEW } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -34,18 +33,9 @@ export interface RiverStateInput {
   capabilities: CapabilitiesState;
   hiddenViews: readonly string[];
   failed: boolean;
-  /** One that is not in the registry may still join it. */
-  mayCome: boolean;
+  /** It was in the registry before: missing from it now, it went, and is not one that is still to join. */
+  hadRiver: boolean;
 }
-
-/**
- * No drive can come to this device: it has no keeper account and holds nobody's drives. Both are asked of what Rust has told this page
- * by itself; `false` until it has.
- */
-const noDriveComes = (
-  { vm, mirrorStatus }: Pick<AccountState, "vm" | "mirrorStatus">,
-  { holder }: Pick<HqHolderState, "holder">,
-): boolean => mirrorStatus === "ready" && !vm.configured && holder?.kind === "nobody";
 
 export interface RiverFailureState {
   /** Whether the River map failed to load or threw on this visit. */
@@ -112,7 +102,7 @@ export function deriveRiverState({
   capabilities,
   hiddenViews,
   failed,
-  mayCome,
+  hadRiver,
 }: RiverStateInput): RiverState {
   if (registry === null) {
     return "not-yet";
@@ -120,7 +110,7 @@ export function deriveRiverState({
   if (failed || hiddenViews.includes(RIVER_VIEW)) {
     return "not-here";
   }
-  if (mayCome && !registry.views.some(({ id }) => id === RIVER_VIEW)) {
+  if (!hadRiver && !registry.views.some(({ id }) => id === RIVER_VIEW)) {
     return "not-yet";
   }
   const present = presentViews(registry, capabilities, hiddenViews);
@@ -134,15 +124,7 @@ export function useRiverState(): RiverState {
   const hiddenViews = useHiddenViews();
   const failed = useStore(riverFailureStore, (s) => s.failed);
   const hadRiver = useShellRegistry((s) => s.hadRiver);
-  const holder = useStore(hqHolderStore, (s) => s.holder);
-  const none = useAccountStore((account) => noDriveComes(account, { holder }));
-  return deriveRiverState({
-    registry,
-    capabilities,
-    hiddenViews,
-    failed,
-    mayCome: !hadRiver && !none,
-  });
+  return deriveRiverState({ registry, capabilities, hiddenViews, failed, hadRiver });
 }
 
 /** Synchronous River state for non-React callers (shortcuts, global summon, home fallback). */
@@ -150,7 +132,7 @@ export function currentRiverState(): RiverState {
   const { registry, hadRiver } = shellRegistryStore.getState();
   return deriveRiverState({
     registry,
-    mayCome: !hadRiver && !noDriveComes(accountStore.getState(), hqHolderStore.getState()),
+    hadRiver,
     capabilities: capabilitiesStore.getState(),
     hiddenViews: hiddenViews(),
     failed: riverFailureStore.getState().failed,
