@@ -195,7 +195,7 @@ describe("RecordingSummaryCard", () => {
     );
     const { rerender } = render(card(6_893));
     expect(screen.getByTestId(SUMMARY_SILENT_TESTID)).toHaveTextContent(
-      "The microphone sent no sound for 115 minutes: your voice is missing there.",
+      "The microphone sent no sound for 115 minutes.",
     );
     rerender(card(33));
     expect(screen.getByTestId(SUMMARY_SILENT_TESTID)).toHaveTextContent("for 33 seconds");

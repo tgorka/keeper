@@ -462,7 +462,11 @@ impl Ear {
                 if let Ok(bytes) = buffer.map_readable() {
                     if !bytes.is_empty() {
                         let is_sound = bytes.iter().any(|byte| *byte != 0);
-                        ear.lock().hear(is_sound, epoch.elapsed());
+                        // One that does not say how long it is counts as short as they come.
+                        let length = buffer
+                            .duration()
+                            .map_or(Duration::from_millis(10), Duration::from);
+                        ear.lock().hear(is_sound, epoch.elapsed(), length);
                     }
                 }
             }

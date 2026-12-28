@@ -5,7 +5,7 @@
  * a hotkey) is not held up by it; there the alarm comes as the recording begins. On the map the
  * choices before Start say it (`recordings-create.ts`).
  */
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -33,6 +33,7 @@ import {
   useMicDeviceId,
 } from "@/lib/stores/recording-mic";
 import {
+  RECORDING_SOURCE_POLL_MS,
   recordingSources,
   useRecordingSources,
   useSelectedRecordingTarget,
@@ -42,11 +43,13 @@ export const LID_WITHOUT_LABEL = "Record without microphone";
 /** A start waits no longer than this for the list of microphones. */
 const LIST_WAIT_MS = 2_000;
 
+type Microphones = Parameters<typeof microphoneThatIsOff>[1];
+
 /**
  * The microphones, for a recording of sound alone. The view lists its sources only with the grant
  * for the screen, and a microphone needs none. `null` where nobody says in time.
  */
-async function listMicrophones() {
+async function listMicrophones(): Promise<Microphones> {
   const listed = recordingAudioSetup().then(
     ({ sources }) => ({ microphones: sources }),
     () => null,
@@ -65,30 +68,51 @@ export function useLidQuestion(begin: (microphone: boolean) => void): {
 } {
   // The microphone that is off, by name, while the person is asked about it.
   const [off, setOff] = useState<string | null>(null);
+  // The microphones where the view lists none ({@link listMicrophones}).
+  const [listed, setListed] = useState<Microphones>(null);
   const isAsking = useRef(false);
+  const isHere = useRef(true);
+  useEffect(() => {
+    isHere.current = true;
+    return () => {
+      isHere.current = false;
+    };
+  }, []);
   // Without the microphone there would be nothing to record, and no such session begins.
   const isAudio = useSelectedRecordingTarget().kind === "audioOnly";
   const isComputer = useSystemAudioEnabled();
   const isOnlySound = isAudio && !isComputer;
   // The question stands while the person opens the lid, as it tells them to.
-  const taken = microphoneTaken(useMicDeviceId(), useRecordingSources());
+  const sources = useRecordingSources();
+  const taken = microphoneTaken(useMicDeviceId(), sources ?? listed);
   const isReady = taken !== undefined && taken.isOff !== true;
+  const isUnlisted = off !== null && sources === null;
+  useEffect(() => {
+    if (!isUnlisted) return;
+    const timer = setInterval(() => {
+      void listMicrophones().then((now) => {
+        if (now !== null) setListed(now);
+      });
+    }, RECORDING_SOURCE_POLL_MS);
+    return () => clearInterval(timer);
+  }, [isUnlisted]);
 
-  const startWith = (sources: Parameters<typeof microphoneThatIsOff>[1]) => {
-    const name = microphoneThatIsOff(micDeviceId(), sources);
-    if (name === null) begin(true);
+  const startWith = (now: Microphones) => {
+    // Read as it is now: the person may have chosen since they pressed. A view that is gone
+    // cannot ask, and the alarm says it then.
+    const name = micEnabled() && isHere.current ? microphoneThatIsOff(micDeviceId(), now) : null;
+    if (name === null) begin(micEnabled());
     else setOff(name);
   };
   const start = () => {
-    if (!micEnabled()) {
-      begin(false);
-    } else if (!isAudio || recordingSources() !== null) {
+    if (!micEnabled() || !isAudio || recordingSources() !== null) {
       startWith(recordingSources());
     } else if (!isAsking.current) {
       isAsking.current = true;
-      void listMicrophones().then((sources) => {
+      void listMicrophones().then((now) => {
         isAsking.current = false;
-        startWith(sources);
+        setListed(now);
+        startWith(now);
       });
     }
   };

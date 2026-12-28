@@ -27,10 +27,8 @@ pub const LONGEST: Duration = Duration::from_secs(120);
 pub const AGAIN: Duration = Duration::from_secs(120);
 /// How much sound makes the microphone count as heard. A click is no voice: it ends no
 /// alarm, and takes back no word of the person's. Single words add up, and zeros take away a
-/// quarter of the time they last.
+/// tenth of the time they last.
 pub const HEARD: Duration = Duration::from_millis(500);
-/// Two buffers of sound this near to each other are one sound.
-pub const TOGETHER: Duration = Duration::from_millis(250);
 /// Zeros that nobody was told of count as lost from this length on. Shorter ones are a pause
 /// in somebody's speech.
 pub const COUNTS: Duration = Duration::from_secs(20);
@@ -64,7 +62,8 @@ pub struct Hearing {
 }
 
 impl Hearing {
-    pub fn hear(&mut self, is_sound: bool, at: Duration) {
+    /// One buffer that came at `at` and is so long.
+    pub fn hear(&mut self, is_sound: bool, at: Duration, length: Duration) {
         if !is_sound {
             self.zeros_since.get_or_insert(at);
             return;
@@ -74,19 +73,12 @@ impl Hearing {
                 self.silence = Some((since, at));
             }
         }
-        let gap = self.run.map(|(_, last)| at.saturating_sub(last));
-        self.amount = match gap {
-            Some(gap) if gap <= TOGETHER => HEARD.min(self.amount + gap),
-            Some(gap) => self.amount.saturating_sub(gap / 4),
-            None => Duration::ZERO,
-        };
-        let from = match self.run {
-            Some((from, last)) if at.saturating_sub(last) <= HEARD && !self.amount.is_zero() => {
-                from
-            }
-            _ => at,
-        };
-        self.run = Some((from, at));
+        let (from, last) = self.run.unwrap_or((at, at));
+        let gap = at.saturating_sub(last);
+        self.amount = self.amount.saturating_sub(gap.saturating_sub(length) / 10);
+        let is_new = gap > HEARD || self.amount.is_zero();
+        self.amount = HEARD.min(self.amount + length);
+        self.run = Some((if is_new { at } else { from }, at));
         if self.amount >= HEARD {
             self.heard = self.run;
         }
@@ -241,7 +233,17 @@ impl SilenceAlarm {
         }
         self.unsaid = voice.zeros_since;
         let began = voice.zeros_since?;
-        let patience = patience(id, voice.was_heard()).max(self.learned);
+        // A click begins the wait anew, because a quiet room through a poor microphone looks
+        // the same. But not for ever: what was learned is for one that is heard.
+        let is_unheard = voice
+            .heard
+            .is_some_and(|(_, last)| now.saturating_sub(last) >= LONGEST);
+        let learned = if is_unheard {
+            Duration::ZERO
+        } else {
+            self.learned
+        };
+        let patience = patience(id, voice.was_heard()).max(learned);
         if now.saturating_sub(began) < patience {
             return None;
         }
@@ -387,6 +389,7 @@ mod tests {
     use super::*;
 
     const DEVICE: &str = "alsa_input.usb-Mic";
+    const CLICK: Duration = Duration::from_millis(10);
 
     const fn at(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
@@ -416,7 +419,7 @@ mod tests {
             for second in seconds {
                 for tenth in 0..10 {
                     let at = at(second) + Duration::from_millis(100 * tenth);
-                    self.voice.hear(is_sound, at);
+                    self.voice.hear(is_sound, at, Duration::from_millis(100));
                 }
                 let now = second + 1;
                 let one = self
@@ -458,10 +461,10 @@ mod tests {
     fn a_click_is_no_voice() {
         // As it opens it is not having been heard, and later it ends nothing.
         let mut bench = Bench::new(DEVICE);
-        bench.voice.hear(true, at(0));
+        bench.voice.hear(true, at(0), CLICK);
         assert_eq!(bench.silent(1..10), [4]);
         assert!(bench.alarm.quiet().is_some());
-        bench.voice.hear(true, at(10));
+        bench.voice.hear(true, at(10), CLICK);
         assert_eq!(bench.send(false, 11..900), []);
     }
 
@@ -545,20 +548,36 @@ mod tests {
 
     #[test]
     fn single_words_add_up_and_clicks_do_not() {
-        let ends = |sound: u64| {
+        // When sound of `word` hundredths of a second, each `every` of them, ends an alarm.
+        let ends = |word: u64, every: u64| {
             let mut bench = Bench::new(DEVICE);
             assert_eq!(bench.silent(0..10), [3]);
-            (10..40).find(|second| {
-                for tenth in 0..10 {
-                    let at = at(*second) + Duration::from_millis(100 * tenth);
-                    bench.voice.hear(tenth < sound, at);
+            (10..130).find(|second| {
+                for tick in 0..100 {
+                    let now = at(*second) + Duration::from_millis(10 * tick);
+                    let is_sound = ((second - 10) * 100 + tick) % every < word;
+                    bench.voice.hear(is_sound, now, CLICK);
                 }
                 let said = bench.alarm.look(at(second + 1), DEVICE, &bench.voice, None);
                 matches!(said, Some(Said::Ended { .. }))
             })
         };
-        assert!(ends(4).is_some_and(|second| second < 13));
-        assert_eq!(ends(1), None);
+        assert!(ends(40, 100).is_some_and(|second| second < 13));
+        assert!(ends(40, 200).is_some_and(|second| second < 15));
+        assert!(ends(50, 300).is_some_and(|second| second < 15));
+        assert_eq!(ends(1, 25), None);
+    }
+
+    #[test]
+    fn a_click_does_not_hold_up_an_alarm_for_ever() {
+        let mut bench = Bench::new(DEVICE);
+        assert_eq!(bench.silent(0..100), [3]);
+        assert!(bench.alarm.quiet().is_some());
+        bench.send(true, 100..101);
+        // Two minutes were learned. It is dead now, and clicks each hundred seconds.
+        assert_eq!(bench.silent(101..200), [] as [u64; 0]);
+        bench.voice.hear(true, at(200), CLICK);
+        assert_eq!(bench.silent(201..300)[0], 221);
     }
 
     #[test]
@@ -590,7 +609,7 @@ mod tests {
             [(3, Said::Raised(Loss::Everything))]
         );
         // The meeting begins: only the voice is missing. Nobody is called for that.
-        bench.computer.hear(true, at(8));
+        bench.computer.hear(true, at(8), CLICK);
         let voice = |is_known| Said::Changed {
             loss: Loss::Voice,
             is_known,
@@ -599,7 +618,7 @@ mod tests {
         assert_eq!(bench.alarm.quiet(), Some(voice(true)));
 
         let mut bench = Bench::new(DEVICE);
-        bench.computer.hear(true, at(2));
+        bench.computer.hear(true, at(2), CLICK);
         assert_eq!(
             bench.send(false, 0..300),
             [

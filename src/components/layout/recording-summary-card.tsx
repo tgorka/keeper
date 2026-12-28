@@ -624,7 +624,8 @@ export function RecordingSummaryCard({
               className="flex items-start gap-1.5 text-held text-xs"
             >
               <MicOff aria-hidden="true" className="mt-px size-3.5 shrink-0" />
-              {`The microphone sent no sound for ${lasted(silent)}: your voice is missing there.`}
+              {/* No more than is known: behind a noise gate, a person who listens is silent too. */}
+              {`The microphone sent no sound for ${lasted(silent)}.`}
             </p>
           )}
           <p

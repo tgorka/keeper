@@ -17,26 +17,31 @@ final class MicSilenceTests: XCTestCase {
     ) -> [Double] {
         stride(from: from, to: to, by: 0.5).filter {
             let said = alarm.hear(
-                isSilent: true, now: $0, mayWarn: true, isCancelled: isCancelled,
+                isSilent: true, now: $0, length: 0.5, mayWarn: true, isCancelled: isCancelled,
                 isLidClosed: { isLidClosed })
             if case .raised = said { return true }
             return false
         }
     }
 
-    /// Half a second of sound, with a buffer each tenth: what its last one says.
+    /// More than half a second of sound, with a buffer each eighth: what one of them says.
     private func sound(_ alarm: inout MicSilence, at now: Double) -> MicSilence.Said? {
-        let said = (0...5).compactMap { tenth in
+        let said = (0...5).compactMap { eighth in
             alarm.hear(
-                isSilent: false, now: now + Double(tenth) / 8, mayWarn: true, isCancelled: false)
+                isSilent: false, now: now + Double(eighth) / 8, length: 0.125, mayWarn: true,
+                isCancelled: false)
         }
         XCTAssertLessThanOrEqual(said.count, 1)
         return said.first
     }
 
+    private func click(_ alarm: inout MicSilence, at now: Double) -> MicSilence.Said? {
+        alarm.hear(isSilent: false, now: now, length: 0.01, mayWarn: true, isCancelled: false)
+    }
+
     private func opened(isBluetooth: Bool = false) -> MicSilence {
         var alarm = MicSilence()
-        alarm.opened(isBluetooth: isBluetooth)
+        alarm.opened(isBluetooth: isBluetooth, now: 0)
         return alarm
     }
 
@@ -53,7 +58,7 @@ final class MicSilenceTests: XCTestCase {
         XCTAssertEqual(raised(&alarm, from: 0, to: 5.5), [])
         XCTAssertNil(sound(&alarm, at: 5.5), "nothing was said, so nothing is over")
 
-        alarm.opened(isBluetooth: true)
+        alarm.opened(isBluetooth: true, now: 10)
         XCTAssertEqual(raised(&alarm, from: 10, to: 20), [16])
     }
 
@@ -65,7 +70,7 @@ final class MicSilenceTests: XCTestCase {
 
     func testAClickAsItOpensIsNotHavingBeenHeard() {
         var alarm = opened()
-        XCTAssertNil(alarm.hear(isSilent: false, now: 0, mayWarn: true, isCancelled: false))
+        XCTAssertNil(click(&alarm, at: 0))
         XCTAssertEqual(raised(&alarm, from: 0.5, to: 10), [3.5])
     }
 
@@ -80,10 +85,12 @@ final class MicSilenceTests: XCTestCase {
         var alarm = opened()
         for now in [0, 5] {
             XCTAssertNil(
-                alarm.hear(isSilent: true, now: Double(now), mayWarn: false, isCancelled: false))
+                alarm.hear(
+                    isSilent: true, now: Double(now), length: 0.5, mayWarn: false,
+                    isCancelled: false))
         }
         XCTAssertEqual(
-            alarm.hear(isSilent: true, now: 5.5, mayWarn: true, isCancelled: false),
+            alarm.hear(isSilent: true, now: 5.5, length: 0.5, mayWarn: true, isCancelled: false),
             .raised(.everything))
     }
 
@@ -108,7 +115,8 @@ final class MicSilenceTests: XCTestCase {
         var looks = 0
         for tick in 0..<1_000 {
             _ = alarm.hear(
-                isSilent: true, now: Double(tick) / 100, mayWarn: true, isCancelled: false,
+                isSilent: true, now: Double(tick) / 100, length: 0.01, mayWarn: true,
+                isCancelled: false,
                 isLidClosed: {
                     looks += 1
                     return false
@@ -131,7 +139,7 @@ final class MicSilenceTests: XCTestCase {
         var alarm = opened()
         XCTAssertEqual(raised(&alarm, from: 0, to: 10), [3])
         XCTAssertNotNil(alarm.quiet())
-        XCTAssertNil(alarm.hear(isSilent: false, now: 60, mayWarn: true, isCancelled: false))
+        XCTAssertNil(click(&alarm, at: 60))
         XCTAssertEqual(raised(&alarm, from: 60.5, to: 900), [])
         XCTAssertEqual(alarm.began, 0)
     }
@@ -159,7 +167,7 @@ final class MicSilenceTests: XCTestCase {
         // One that goes on for longer than any before it is news.
         XCTAssertEqual(raised(&alarm, from: 601, to: 800, isCancelled: true).count, 1)
         // Another microphone has shown nothing of itself.
-        alarm.opened(isBluetooth: false)
+        alarm.opened(isBluetooth: false, now: 800)
         XCTAssertNotNil(sound(&alarm, at: 800))
         XCTAssertEqual(raised(&alarm, from: 801, to: 820), [809])
     }
@@ -189,17 +197,35 @@ final class MicSilenceTests: XCTestCase {
         XCTAssertEqual(raised(&alarm, from: 2_400, to: 2_420), [2_408])
     }
 
-    func testSingleWordsAddUp() {
-        var alarm = opened()
-        XCTAssertEqual(raised(&alarm, from: 0, to: 10), [3])
-        var ended: Double?
-        for tenth in 0..<100 where ended == nil {
-            let now = 10 + Double(tenth) / 10
-            let said = alarm.hear(
-                isSilent: tenth % 10 >= 4, now: now, mayWarn: true, isCancelled: false)
-            if case .ended = said { ended = now }
+    func testSingleWordsAddUpAndClicksDoNot() {
+        /// When sound of `word` hundredths of a second, each `every` of them, ends an alarm.
+        func ends(word: Int, every: Int) -> Double? {
+            var alarm = opened()
+            XCTAssertEqual(raised(&alarm, from: 0, to: 10), [3])
+            for tick in 0..<12_000 {
+                let now = 10 + Double(tick) / 100
+                let said = alarm.hear(
+                    isSilent: tick % every >= word, now: now, length: 0.01, mayWarn: true,
+                    isCancelled: false)
+                if case .ended = said { return now }
+            }
+            return nil
         }
-        XCTAssertLessThan(try XCTUnwrap(ended), 13, "four tenths of each second are a voice")
+        XCTAssertLessThan(ends(word: 40, every: 100) ?? .infinity, 13)
+        XCTAssertLessThan(ends(word: 40, every: 200) ?? .infinity, 15)
+        XCTAssertLessThan(ends(word: 50, every: 300) ?? .infinity, 15)
+        XCTAssertNil(ends(word: 1, every: 25))
+    }
+
+    func testAClickDoesNotHoldUpAnAlarmForEver() {
+        var alarm = opened()
+        XCTAssertEqual(raised(&alarm, from: 0, to: 100), [3])
+        XCTAssertNotNil(alarm.quiet())
+        XCTAssertNotNil(sound(&alarm, at: 100))
+        // Two minutes were learned. It is dead now, and clicks each hundred seconds.
+        XCTAssertEqual(raised(&alarm, from: 101, to: 200), [])
+        XCTAssertNil(click(&alarm, at: 200))
+        XCTAssertEqual(raised(&alarm, from: 200.5, to: 300).first, 221)
     }
 
     func testTheSilentTimeCountsFromItsFirstZeroAndWhatNobodyWasToldOf() {
@@ -208,15 +234,22 @@ final class MicSilenceTests: XCTestCase {
         XCTAssertEqual(alarm.silentSoFar(now: 150), 150)
         XCTAssertNotNil(alarm.quiet())
         XCTAssertNotNil(sound(&alarm, at: 150))
+        XCTAssertNil(sound(&alarm, at: 999))
         XCTAssertEqual(alarm.silentSoFar(now: 1_000), 150)
         // It is waited for now, and stops before anybody is told.
         XCTAssertEqual(raised(&alarm, from: 1_000, to: 1_090.5), [])
         XCTAssertEqual(alarm.silentSoFar(now: 1_090), 240)
         XCTAssertNil(sound(&alarm, at: 1_090))
+        XCTAssertNil(sound(&alarm, at: 1_999))
         XCTAssertEqual(alarm.silentSoFar(now: 2_000), 240)
         // A pause in somebody's speech is no loss.
         XCTAssertEqual(raised(&alarm, from: 2_000, to: 2_019), [])
         XCTAssertEqual(alarm.silentSoFar(now: 2_019), 240)
+        // Another microphone takes over from one that was silent and of which nothing was said.
+        XCTAssertNil(sound(&alarm, at: 2_019))
+        XCTAssertEqual(raised(&alarm, from: 2_020, to: 2_050), [])
+        alarm.opened(isBluetooth: false, now: 2_050)
+        XCTAssertEqual(alarm.silentSoFar(now: 3_000), 270)
     }
 
     func testNobodyCanKnowOfASilenceThatWasNotSaid() {
@@ -229,7 +262,7 @@ final class MicSilenceTests: XCTestCase {
         // The fallback sends zeros too: the person's voice has been missing since the first.
         var alarm = opened()
         XCTAssertEqual(raised(&alarm, from: 0, to: 10), [3])
-        alarm.opened(isBluetooth: true)
+        alarm.opened(isBluetooth: true, now: 10)
         XCTAssertEqual(raised(&alarm, from: 10, to: 130), [123])
         XCTAssertEqual(sound(&alarm, at: 130), .ended(seconds: 130))
     }
@@ -241,7 +274,7 @@ final class MicSilenceTests: XCTestCase {
         _ alarm: inout MicSilence, at now: Double, computer: Double?
     ) -> MicSilence.Said? {
         alarm.hear(
-            isSilent: true, now: now, mayWarn: true, isCancelled: false,
+            isSilent: true, now: now, length: 0.5, mayWarn: true, isCancelled: false,
             lastComputerSound: computer)
     }
 

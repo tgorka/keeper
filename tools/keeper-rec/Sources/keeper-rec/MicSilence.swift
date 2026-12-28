@@ -33,10 +33,8 @@ struct MicSilence {
     static let again: Double = 120
     /// How much sound makes the microphone count as heard. A click is no voice: it
     /// ends no alarm, and takes back no word of the person's. Single words add up
-    /// (`amount`), and zeros take away a quarter of the time they last.
+    /// (`amount`), and zeros take away a tenth of the time they last.
     static let heard: Double = 0.5
-    /// Two buffers of sound this near to each other are one sound.
-    static let together: Double = 0.25
     /// Zeros that nobody was told of count as lost from this length on
     /// (`silentSoFar`). Shorter ones are a pause in somebody's speech.
     static let counts: Double = 20
@@ -92,6 +90,8 @@ struct MicSilence {
     private var soundSince: Double?
     private var lastSound: Double?
     private var amount: Double = 0
+    /// When the microphone was last heard, by more than a click.
+    private var lastHeard: Double?
     /// The seconds of zeros that are over and counted.
     private var lost: Double = 0
     /// Whether the microphone in use has been heard yet, and what it is.
@@ -111,12 +111,14 @@ struct MicSilence {
     /// When the silence that is said now began.
     var began: Double? { standing?.began }
 
-    /// Another microphone feeds the session from here on.
-    mutating func opened(isBluetooth: Bool) {
+    /// Another microphone feeds the session from `now` on.
+    mutating func opened(isBluetooth: Bool, now: Double) {
+        if standing == nil { lost += unsaid(now: now) }
         since = nil
         soundSince = nil
         lastSound = nil
         amount = 0
+        lastHeard = nil
         wasHeard = false
         learned = 0
         hasEnded = false
@@ -126,15 +128,15 @@ struct MicSilence {
         self.isBluetooth = isBluetooth
     }
 
-    /// One buffer at `now`. Nothing is said before the host knows that the session
+    /// One buffer that came at `now` and is `length` seconds long. Nothing is said before the host knows that the session
     /// runs (`mayWarn`): it takes no warning earlier. `lastComputerSound` is when
     /// the computer last gave a sound, and `isLidClosed` whether that has switched
     /// this microphone off, asked only while zeros come and nothing was said yet.
     mutating func hear(
-        isSilent: Bool, now: Double, mayWarn: Bool, isCancelled: Bool,
+        isSilent: Bool, now: Double, length: Double, mayWarn: Bool, isCancelled: Bool,
         lastComputerSound: Double? = nil, isLidClosed: () -> Bool = { false }
     ) -> Said? {
-        guard isSilent else { return hearSound(now: now) }
+        guard isSilent else { return hearSound(now: now, length: length) }
         let from = since ?? now
         since = from
         if standing != nil {
@@ -145,12 +147,16 @@ struct MicSilence {
             lookedAtLid = now
             isOff = isLidClosed()
         }
+        // A click begins the wait anew, because a quiet room through a poor microphone
+        // looks the same. But not for ever: what was learned is for one that is heard.
+        let isUnheard = now - (lastHeard ?? now) >= Self.longest
         let patience = Self.patience(
             wasHeard: wasHeard, isBluetooth: isBluetooth, isOff: isOff, isCancelled: isCancelled,
-            learned: learned)
+            learned: isUnheard ? 0 : learned)
         guard mayWarn, lasted >= patience else { return nil }
         let loss = Self.loss(since: from, lastComputerSound: lastComputerSound)
         standing = Standing(began: from, lastSaid: now, loss: loss, teaches: !isOff)
+        amount = 0
         return .raised(loss)
     }
 
@@ -171,15 +177,16 @@ struct MicSilence {
         return nil
     }
 
-    private mutating func hearSound(now: Double) -> Said? {
+    private mutating func hearSound(now: Double, length: Double) -> Said? {
         if standing == nil { lost += unsaid(now: now) }
         since = nil
         let gap = lastSound.map { now - $0 } ?? .infinity
-        amount =
-            gap <= Self.together ? min(Self.heard, amount + gap) : max(0, amount - gap / 4)
+        amount = max(0, amount - max(0, gap - length) / 10)
         if gap > Self.heard || amount == 0 { soundSince = now }
+        amount = min(Self.heard, amount + length)
         lastSound = now
         guard amount >= Self.heard else { return nil }
+        lastHeard = now
         wasHeard = true
         isOff = false
         guard let told = standing else { return nil }

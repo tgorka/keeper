@@ -207,9 +207,12 @@ pub fn fold_recording_event(
         if let Some((kind, message, quiet)) = changed {
             alarm(&mut snapshot, kind, message, quiet);
         }
-        if let Some(message) = ended {
-            snapshot.warning = Some(message);
+        if ended.is_some() {
             snapshot.alarm = None;
+            // Good news takes the place of no warning that still holds.
+            if snapshot.warning.is_none() {
+                snapshot.warning = ended;
+            }
         }
         // Where nothing is recorded, nothing is lost.
         if waits || snapshot.state.is_terminal() {
@@ -692,12 +695,44 @@ pub(crate) mod tests {
         }));
         let snapshot = status_lock(&status).clone();
         assert_eq!(snapshot.alarm, None);
-        assert_eq!(snapshot.warning.as_deref(), Some("“Mic” sends sound again"));
+        assert!(snapshot
+            .warning
+            .is_some_and(|said| said.starts_with("microphone stopped")));
         assert_eq!(platform.calls().len(), 5, "good news interrupts nobody");
+    }
 
-        // It is lost again: what said that it is heard goes.
-        assert!(fold(silent("micSilent")));
-        assert_eq!(status_lock(&status).warning, None);
+    /// That the sound is back is said where nothing else is, until it is lost again. The
+    /// guard over the disk writes into the snapshot alone, and says its warning once.
+    #[test]
+    fn good_news_takes_the_place_of_no_warning_that_holds() {
+        let platform = CapturingPlatform::new();
+        let (mut machine, status) = live_fold_harness(&platform);
+        let mut fold = |event| fold_recording_event(&mut machine, &status, &platform, event);
+        let back = || RecordingEvent::WarningEnded {
+            code: "micSilent".to_owned(),
+            message: "“Mic” sends sound again".to_owned(),
+        };
+        let warning = || status_lock(&status).warning.clone();
+        for _ in 0..2 {
+            assert!(fold(silent("micSilent")));
+            assert_eq!(warning(), None);
+            assert!(fold(back()));
+            assert_eq!(warning().as_deref(), Some("“Mic” sends sound again"));
+        }
+        status_lock(&status).warning = Some("Low disk space".to_owned());
+        for event in [silent("micSilent"), back(), silent("micSilent"), back()] {
+            assert!(fold(event));
+            assert_eq!(warning().as_deref(), Some("Low disk space"));
+        }
+        let computer = "The computer's sound cannot be recorded";
+        assert!(fold(RecordingEvent::Warning {
+            code: "computerLost".to_owned(),
+            message: computer.to_owned(),
+        }));
+        for event in [silent("micSilent"), back(), silent("micSilent")] {
+            assert!(fold(event));
+            assert_eq!(warning().as_deref(), Some(computer));
+        }
     }
 
     /// No alarm outlives what it is about.

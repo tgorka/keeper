@@ -121,7 +121,7 @@ pub enum RecordingEvent {
     WarningEnded {
         /// The code of the warning that is over.
         code: String,
-        /// What stands in its place, until there is another alarm.
+        /// What stands in its place where no other warning does, until there is another alarm.
         message: String,
     },
     /// For how many seconds of the session so far the microphone sent nothing, those that
@@ -273,7 +273,12 @@ impl RecordingSession {
                 return Err(self.illegal(&event));
             }
             let (warning, until) = match &event {
-                E::WarningEnded { message, .. } => (Some(message.clone()), Until::Alarm),
+                // Good news takes the place of no warning that still holds.
+                E::WarningEnded { message, .. }
+                    if self.warning.is_none() || self.warning_until == Until::Alarm =>
+                {
+                    (Some(message.clone()), Until::Alarm)
+                }
                 E::Warning { code, message } if alarm_of(code).is_none() => {
                     let until = match self.state {
                         S::Paused => Until::GoesOn,
@@ -3922,29 +3927,28 @@ mod tests {
         };
         let mut session = RecordingSession::new();
         assert!(session.apply(end()).is_err(), "there is no session yet");
+        // An alarm is no warning that stands: it takes away what said that the last one was
+        // over, and leaves any other, as its end does.
+        let alarm = || RecordingEvent::Warning {
+            code: MIC_SILENT_CODE.to_owned(),
+            message: "it sends no sound".to_owned(),
+        };
         for event in [
             RecordingEvent::PreflightStarted,
             RecordingEvent::CaptureStarted,
-            warning("silent"),
+            alarm(),
             end(),
         ] {
             session.apply(event).expect("legal");
         }
         assert_eq!(session.state(), SessionState::Recording);
         assert_eq!(session.warning(), Some("it sends sound again"));
-
-        // An alarm is no warning that stands: it takes away what said that the last one was
-        // over, and leaves any other.
-        let alarm = || RecordingEvent::Warning {
-            code: MIC_SILENT_CODE.to_owned(),
-            message: "it sends no sound".to_owned(),
-        };
         session.apply(alarm()).expect("legal");
         assert_eq!(session.warning(), None);
-        for event in [warning("the disk is nearly full"), alarm()] {
+        for event in [warning("the disk is nearly full"), alarm(), end(), alarm()] {
             session.apply(event).expect("legal");
+            assert_eq!(session.warning(), Some("the disk is nearly full"));
         }
-        assert_eq!(session.warning(), Some("the disk is nearly full"));
     }
 
     #[test]

@@ -1323,7 +1323,8 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
         activeMicDeviceId = uid
         activeMicDeviceName = device?.localizedName
         activeMicIsLaptopsOwn = device?.isLaptopsOwn ?? false
-        micSilence.opened(isBluetooth: device?.isBluetooth ?? false)
+        micSilence.opened(
+            isBluetooth: device?.isBluetooth ?? false, now: ProcessInfo.processInfo.systemUptime)
     }
 
     /// The mic as a log line names it: `“MacBook Air Microphone” (BuiltIn…)`.
@@ -1374,7 +1375,7 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
         guard !stopping, sessionStarted else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if micLost {
-            mindMicSilence(isSilent: true, now: now)
+            mindMicSilence(isSilent: true, now: now, length: 0)
             return
         }
         guard MicHealth.isStalled(lastSampleUptime: lastMicSampleUptime, now: now) else { return }
@@ -1389,14 +1390,16 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
     /// virtual device) or a muted input cannot hide.
     private func trackMicSilence(_ sampleBuffer: CMSampleBuffer, now: Double) {
         guard let silent = isDigitalSilence(sampleBuffer) else { return }
-        mindMicSilence(isSilent: silent, now: now)
+        let length = CMSampleBufferGetDuration(sampleBuffer).seconds
+        // One that does not say how long it is counts as short as they come.
+        mindMicSilence(isSilent: silent, now: now, length: length > 0 ? length : 0.01)
     }
 
-    private func mindMicSilence(isSilent: Bool, now: Double) {
+    private func mindMicSilence(isSilent: Bool, now: Double, length: Double) {
         let isMicOff = { [activeMicIsLaptopsOwn] in activeMicIsLaptopsOwn && Lid.isClosed }
         let said = micSilence.hear(
-            isSilent: isSilent, now: now, mayWarn: sessionStarted && isAnnounced,
-            isCancelled: echoCancellationActive, lastComputerSound: lastComputerSoundUptime,
+            isSilent: isSilent, now: now, length: length,
+            mayWarn: sessionStarted && isAnnounced, isCancelled: echoCancellationActive, lastComputerSound: lastComputerSoundUptime,
             isLidClosed: isMicOff)
         if said != nil { tellSilentSoFar() }
         switch said {
