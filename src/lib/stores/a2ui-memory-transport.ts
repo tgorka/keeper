@@ -565,8 +565,16 @@ export function createMemoryA2uiTransport(
     },
     setOwner(ownerKey) {
       if (ownerUnknown) {
+        // As the store does it: the turns given out are the first known owner's from now on.
+        const given = [...surfaces].map(
+          ([id, { epoch }]) => [id, epoch, issuedTurns.get(turnKey(id, epoch))] as const,
+        );
         ownerUnknown = false;
         currentOwner = ownerKey;
+        issuedTurns.clear();
+        for (const [id, epoch, turn] of given) {
+          if (turn !== undefined) issuedTurns.set(turnKey(id, epoch), turn);
+        }
         return;
       }
       if (ownerKey !== currentOwner) {
