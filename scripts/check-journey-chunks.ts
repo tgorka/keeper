@@ -123,6 +123,18 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "Approvals' own card of one draft on the Drafts stone, loaded only when one is opened (all-in-river E03-REQ-04)",
   },
+  {
+    name: "Sync stone body",
+    module: /\/src\/components\/sync\/sync-stone-body\.tsx$/,
+    reason:
+      "the Sync view's own account of a drive, loaded only when one opens on the Sync stone (all-in-river E03-REQ-05)",
+  },
+  {
+    name: "Recordings stone body",
+    module: /\/src\/components\/recordings\/recordings-stone-body\.tsx$/,
+    reason:
+      "the Recordings view's own list with its search, loaded only by Find on the Recordings stone (all-in-river E03-REQ-06)",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */

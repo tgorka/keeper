@@ -34,10 +34,10 @@ import {
 } from "@/lib/stores/drafts-stone";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { type ProposedDraftsState, rowsMoved, useDrafted } from "@/lib/stores/proposed-drafts";
+import { stoneScroll } from "./drill";
 import { DRAFTS_SIGN } from "./later";
 import { publishPlace } from "./published";
 import { requestedPlaceStore } from "./requested-place";
-import { stoneScroll } from "./stone-scroll";
 
 const ID = DRAFTS_SIGN.id;
 

@@ -30,9 +30,9 @@ import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
+import { stoneScroll } from "./drill";
 import { type DriveFolder, findSettingsFolder, useDriveFolders } from "./drive-folders";
 import { publishPlace } from "./published";
-import { stoneScroll } from "./stone-scroll";
 
 const ID = "settings";
 

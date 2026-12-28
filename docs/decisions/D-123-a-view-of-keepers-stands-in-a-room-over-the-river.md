@@ -153,6 +153,16 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   is one code with Approvals (`proposed-drafts.ts`, `own-drafts.ts`), and what is on its way is known to both, for the pane may
   stand in a room over the stone. Under a room the body draws nothing, so one draft never has two cards. `openDraft` leads there
   from the notice and the chat's line, by the rules of `openSetting`; `Open Approval Pane` goes on opening the view.
+- **Sync and Recordings lack nothing on their stones (all-in-river Epic 3, Story 3.3: E03-REQ-05, E03-REQ-06, E03-REQ-07).** What their views
+  do is drawn on the stone by the views' own components, as bodies (`PlaceFace.body`): a drive of Sync is `DomainSync`, over the one overview
+  the feeds read, and `Find` is `RecordingsBrowser`, with its questions before a removal and before a transcript is replaced. The filters
+  of recordings live in one store for the view and the stone, in memory alone and written nowhere. `Find` stands on every desktop whose index
+  holds something, Linux too, though the Recordings view is macOS's: the index is filled there from the same folders.
+  `New Recording` (`src/lib/open-recording.ts`) lands on the Recordings stone and starts exactly what it would have started in the
+  view, by the choices of the moment it was pressed. It starts nothing where the person stays or does not arrive, and goes to the Recording view
+  where that place does not stand, so none runs out of sight. A refusal is said once, where the person is by then, and stands on the stone
+  until the next attempt, the end of the session it speaks of, or the person's leaving. Screens, apps and cameras are chosen in the
+  Recording room alone.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

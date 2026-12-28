@@ -20,7 +20,12 @@ import type { DriveAsked, DriveFolder } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
 import { giveCreate, type NodeCreate } from "./published";
 import { sentence, trail } from "./recordings";
-import { type RecordingsHere, readRecordingSetup, recordingsHere } from "./recordings-here";
+import {
+  asksForOne,
+  type RecordingsHere,
+  readRecordingSetup,
+  recordingsHere,
+} from "./recordings-here";
 import { useSeen } from "./views-here";
 
 const ID = "recordings";
@@ -335,6 +340,7 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
       },
       close: () => put(null),
       async start() {
+        asksForOne();
         turn.current += 1;
         const mine = turn.current;
         const [choice, { setup }] = [asked.current, stone.current];

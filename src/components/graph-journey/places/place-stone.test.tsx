@@ -1435,6 +1435,34 @@ describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-0
     expect(field).not.toHaveFocus();
   });
 
+  it("says why something asked for from elsewhere was not done for as long as its face does", () => {
+    const refused = { text: "The last recording is still being saved.", at: 1 };
+    const { redraw } = stone(place("recordings", { refused }));
+    expect(screen.getByRole("alert")).toHaveTextContent(refused.text);
+    const alert = screen.getByRole("alert");
+    // The same one, on another face of the stone too: it was said.
+    redraw(place("recordings", { refused, note: "Read again." }));
+    redraw(place("recordings", { refused, crumb: "Find", cancel: () => {}, acts: [], rows: [] }));
+    expect(screen.getByRole("alert")).toBe(alert);
+    redraw(place("recordings", { refused: null }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Another one for the same reason is said anew.
+    redraw(place("recordings", { refused }));
+    const before = screen.getByRole("alert");
+    redraw(place("recordings", { refused: { ...refused, at: 2 } }));
+    expect(screen.getByRole("alert")).not.toBe(before);
+  });
+
+  it("gives the focus back to the act that opened a sub-view, as to a row", () => {
+    const find: PlaceAct = { id: "find", label: "Find", run: () => null };
+    const list = place("recordings", { acts: [find] });
+    const { redraw } = stone(
+      place("recordings", { acts: [], rows: [], crumb: "Find", cancel: () => {} }),
+    );
+    redraw({ ...list, face: { ...list.face, returnTo: { row: "find", top: 0, seq: 1 } } });
+    expect(screen.getByRole("button", { name: "Find" })).toHaveFocus();
+  });
+
   it("restores focus, scroller scrollTop, and body scrollTop via returnTo when leaving a crumb sub-view", () => {
     const cancel = vi.fn();
     const rows: PlaceRow[] = [

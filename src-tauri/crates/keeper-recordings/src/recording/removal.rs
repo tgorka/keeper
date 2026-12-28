@@ -32,7 +32,7 @@ pub enum RemovalRefusal {
     Unknown,
     #[error("This recording is in a recordings folder keeper does not follow right now, so keeper will not delete it.")]
     RootNotFollowed,
-    #[error("This recording's folder is not on this Mac, so there is nothing here to remove.")]
+    #[error("This recording's folder is not on this device, so there is nothing here to remove.")]
     Missing,
     #[error("This recording's folder is not inside a recordings folder keeper follows, so keeper will not delete it.")]
     OutsideRoots,
