@@ -172,7 +172,7 @@ describe("the list", () => {
     expect(place()?.reading).toMatchObject({ tone: "warn", text: "3 to decide" });
     expect(rows()).toEqual([
       "Rename folder “Quay” to “North quay”",
-      "Archive page “Old plan”, and one more change",
+      "Archive file “Old plan”, and one more change",
       "Archive rule for agents “Rules of Quay”",
     ]);
     expect(place()?.face.rows.map(({ detail }) => detail)).toEqual([

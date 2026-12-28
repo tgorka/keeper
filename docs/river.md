@@ -160,6 +160,15 @@ Press one and it opens whole on the stone, where you change it, send it or throw
 warnings as in Approvals; `Open in Approvals` under it has more room for a long one. Words of yours that are not finished
 go into the draft when you leave it. The notice of such a draft and the line in its chat lead here.
 
+**What programs want to change waits on a stone, `Changes`.** It is there while a program or an agent on this computer proposes a
+change to your drives. A row says in one sentence what would change, who proposed it and for which drive. Press one and it opens
+whole: what it does, what is there now and what would be, and `Approve` and `Reject`. A change of the rules for agents, of the
+vocabulary or of a claim you verified says that first. Where keeper has no words for a part of it, that part stands as the
+program sent it, and `The whole record` under it has every detail. The buttons answer once the card has stood still for half a
+second, so that a press meant for something else approves nothing. After your answer the next change stands there. The notice
+leads here; the texts a model proposed are listed too and are decided on their folder. Settings › Local socket has the same list
+as records.
+
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
 A page opens on the writing stone with its pens on the rock beside it, and its paper keeps the light of keeper, not the map's.
@@ -178,6 +187,7 @@ together on the right bank.
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Drafts | a stone of its own, while something waits; not where Approvals is hidden | how many programs' drafts wait to be sent, else how many of your own are not sent | programs' drafts first, then yours; one opens whole and is changed, sent or thrown away there |
+| Changes | a stone of its own, while a change waits | how many wait for your answer | what programs on this computer propose, each in a sentence; one opens whole and is approved or rejected there; the texts a model proposed, each leading to its folder |
 | Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar, with its saved file, changed files, pull requests, named notes, people and sessions beside it ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
@@ -876,7 +886,10 @@ palette's `Open …` then lead to its stone, all by `src/lib/places/go-there.ts`
 Rules the tests hold: `src/lib/places` imports only types from the map (keeper's first chunk holds no module of it); a
 feed measures only while `showingStore` has its id; nothing polls while the window is hidden; and no approval is given from
 a row, a flag or an edge, only the way to where its content can be read. The body of the Drafts stone is such a place: one
-draft stands there whole, above its Send (`src/components/approval/drafts-stone-body.tsx`).
+draft stands there whole, above its Send (`src/components/approval/drafts-stone-body.tsx`). So is the body of the Changes stone
+(`src/components/settings/changes-stone-body.tsx`): its sentences are one table (`src/lib/changes/words.ts`), and a kind of
+change or a member that Rust learns to send fails `words.test.ts` until it has its words there. What cannot be taken back takes
+its press through `useStandsStill` (`src/lib/standing-still.ts`): it measures the card itself, so nobody has to name what may move it.
 
 A drive is named by `driveName` (`src/lib/places/drive-name.ts`), never by its own name: a person knows it by its domain, and
 its own name is `main` in every domain of the owner's.

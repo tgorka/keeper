@@ -153,6 +153,41 @@ describe("the table of sentences", () => {
   });
 });
 
+describe("a property that holds many things", () => {
+  const sorted = (sort: string, more: object = {}) => ({
+    keeper: { view: { sort, rows: 40 } },
+    ...more,
+  });
+  const says = (next: unknown, now?: unknown) => {
+    const old = now === undefined ? {} : { old: { set_properties: { "okf:extra": now } } };
+    const set = { set_properties: { "okf:extra": next } };
+    return text(
+      operationLines(
+        { module: "graph" },
+        op("update_node", [name("recordings", "Collection")], set, old),
+      )[0].says,
+    );
+  };
+  it("is said in words where the one thing that differs is known", () => {
+    expect(says(sorted("date"), sorted("title"))).toBe("Folder “recordings”: sort by date");
+    expect(says(sorted("okf:type"), sorted("title"))).toBe(
+      "Folder “recordings”: sort by “okf:type”",
+    );
+  });
+  it.each([
+    ["something else goes with it", sorted("date"), sorted("title", { note: "by hand" })],
+    ["something else comes with it", sorted("date", { send_to: "a" }), sorted("title")],
+    [
+      "the other thing is called like a method",
+      sorted("date", { constructor: 1 }),
+      sorted("title"),
+    ],
+    ["what is there now is not known", sorted("date"), undefined],
+  ])("and else as it is: %s", (_what, next, now) => {
+    expect(says(next, now)).toBe("Set “okf:extra” of folder “recordings”");
+  });
+});
+
 describe("the sentences", () => {
   const notes = name("Notes", "Collection");
   const tides = name("Tides", "Collection");
@@ -161,20 +196,20 @@ describe("the sentences", () => {
       op("update_node", [name("Quay", "Collection")], { title: "North quay" }),
       "Rename folder “Quay” to “North quay”",
     ],
-    [op("archive_node", [name("Old plan", "Resource")]), "Archive page “Old plan”"],
+    [op("archive_node", [name("Old plan", "Resource")]), "Archive file “Old plan”"],
     [
       op("unarchive_node", [name("Old plan", "Resource")]),
-      "Bring page “Old plan” back from the archive",
+      "Bring file “Old plan” back from the archive",
     ],
     [op("add_tag", [tides], { tag: "sea" }), "Tag folder “Tides” with “sea”"],
     [op("remove_tag", [tides], { tag: "sea" }), "Take the tag “sea” off folder “Tides”"],
     [
       op("update_node", [tides], { set_properties: { "keeper:priority": 5 } }),
-      "folder “Tides”: priority 05",
+      "Folder “Tides”: priority 05",
     ],
     [
       op("update_node", [tides], { remove_properties: ["keeper:tag"] }),
-      "folder “Tides”: no longer list what carries its tag",
+      "Folder “Tides”: no longer list what carries its tag",
     ],
     [
       op("archive_edge", [name("contains edge")], {}, { edges: [edge("contains", notes, tides)] }),

@@ -243,6 +243,21 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   still stands somewhere: the foot of the menu says all of it, Sync has its row and flag, and Messages says `Offline` in the place of its quiet
   reading. Refused: Chats offline before a sync in trouble, as something that goes by itself. A chat session the server ended reads as offline
   too, until keeper starts again. The menu is as it was.
+- **What programs propose is decided on a stone, in plain words (Story 4.5).** The place `changes` lists what waits, and opens one in the
+  stone's lazy body, by the pattern of Drafts. **No approval is given from a place** holds here too: a row, the flag and the notice only
+  lead. One table says each operation (`src/lib/changes/words.ts`); what it does not know is said as it was sent, and every operation is
+  listed. Rust writes one of every kind to `catalogue/wire-operations.json`, and the table is tested against that, so that a kind that comes
+  new fails until it has its words. **The kind of what a change touches comes from Rust** (`WireNameVm.kind`), not from `gated`: that says
+  only that a change sent under `Apply as mine` was kept, and under `Ask me` new text for a rule came with no mark at all. Where the kind is not
+  known, the card says so. So come the two things an edge joins, what is there now, and every member of a file's operation. What a card
+  shows is read as of one moment and compared with the revisions the change relies on; where they differ it says that it changed since, and
+  cannot be approved. That is a question only while it is open: a decided change is told as decided. Refused: asking the graph for the
+  kinds from the window, for that answer is of another moment than the card. These fields go to keeper's window alone; the socket's
+  ledger (`wire.proposals`) says what it said.
+  **An answer counts only on a card that has stood still in sight for half a second** (`standing-still.ts`), in Settings as well, for on a
+  loaded laptop a stone changed under the pointer. The card is measured and not the causes, so nothing that moves it can be forgotten, and what
+  changes in it without moving it holds nobody up. A click is asked when it was made; a key that went down before the card stood is no answer.
+  One answer goes at a time, with the revision that stood there. No surface of an agent's reaches any of it (`a2ui-walls.test.ts`).
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

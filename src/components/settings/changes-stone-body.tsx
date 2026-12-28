@@ -25,7 +25,12 @@ import type { WireProposalVm } from "@/lib/ipc/client";
 import type { WireProposalStatus } from "@/lib/ipc/gen/WireProposalStatus";
 import { doorSays } from "@/lib/places/changes";
 import { proposalsSignal, useSignal } from "@/lib/places/signals";
-import { changesDrill, lastDecidedStore, useLastDecided } from "@/lib/stores/changes-stone";
+import {
+  CHANGES_PLACE_ID,
+  changesDrill,
+  lastDecidedStore,
+  useLastDecided,
+} from "@/lib/stores/changes-stone";
 import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import {
   type Decision,
@@ -95,8 +100,14 @@ function ChangeCard({ proposal }: { proposal: WireProposalVm }) {
   const said = useMemo(() => changeSaid(proposal), [proposal]);
   const { status } = proposal;
   const isOpen = status === "open";
-  // It came by a press or by an answer: a screen reader begins with it, and Escape leads from here.
-  useLayoutEffect(() => card.current?.focus({ preventScroll: true }), []);
+  // It came by a press or by an answer: a screen reader begins with it, and Escape leads from here. Whoever writes somewhere else
+  // by now keeps the cursor.
+  useLayoutEffect(() => {
+    const { activeElement } = document;
+    const isFree = activeElement === null || activeElement === document.body;
+    const isHere = activeElement?.closest(`[data-place-stone="${CHANGES_PLACE_ID}"]`) != null;
+    if (isFree || isHere) card.current?.focus({ preventScroll: true });
+  }, []);
   const isDecided = useProposedChanges((state) => state.decided[keyOf(proposal)] !== undefined);
   // Decided somewhere else while it stood here: what was said of the one before is over.
   useEffect(() => {

@@ -124,7 +124,7 @@ export function named(name: WireNameVm | undefined): Words {
 
 const NOUNS: Readonly<Record<string, string>> = {
   Collection: "folder",
-  Resource: "page",
+  Resource: "file",
   Concept: "concept",
   Guidance: "rule for agents",
   Vocabulary: "word of the vocabulary",
@@ -180,11 +180,41 @@ const TIE_NOT_KNOWN: Words = ["a tie between two things that keeper cannot name 
 /** The one edge of the operation; an older `keeperd` does not say which two things it joins. */
 const edgeOf = (op: Op): WireEdgeVm | undefined => op.vm.edges?.[0];
 
-/** `“Tides”: ` before what is said of a property. */
-const of = (name: Words): Words => [...name, ": "];
+/** `Folder “Tides”: ` before what is said of a property. */
+const of = ([first, ...rest]: Words): Words => [
+  typeof first === "string" ? first.charAt(0).toUpperCase() + first.slice(1) : first,
+  ...rest,
+  ": ",
+];
+
+/** The names of what differs between two values, however deep it lies: `keeper.view.sort`. */
+function differs(one: unknown, other: unknown, at = ""): string[] {
+  if (!isRecord(one) || !isRecord(other)) {
+    return JSON.stringify(one) === JSON.stringify(other) ? [] : [at];
+  }
+  return [...new Set([...Object.keys(one), ...Object.keys(other)])].flatMap((key) =>
+    differs(
+      owns(one, key) ? one[key] : undefined,
+      owns(other, key) ? other[key] : undefined,
+      at === "" ? key : `${at}.${key}`,
+    ),
+  );
+}
+
+const SORT = "keeper.view.sort";
+/** How a stone sorts what it lists, as its own menu calls it. */
+const SORTS: Readonly<Record<string, string>> = {
+  updated: "last update",
+  date: "date",
+  title: "title",
+  order: "order",
+};
+const within = (value: unknown, path: string): unknown =>
+  path.split(".").reduce<unknown>((at, key) => (isRecord(at) ? at[key] : undefined), value);
 
 interface PropertyWords {
-  says(name: Words, value: unknown): Words | null;
+  /** `had`: what is there now; `undefined` where that is not known, and then nothing may be claimed of what stays. */
+  says(name: Words, value: unknown, had: unknown): Words | null;
   /** Said when it is taken away. */
   gone(name: Words): Words;
 }
@@ -205,6 +235,18 @@ export const PROPERTIES: Readonly<Record<string, PropertyWords>> = {
     says: (name, value) =>
       typeof value === "string" ? [...of(name), "list what is tagged ", q(value)] : null,
     gone: (name) => [...of(name), "no longer list what carries its tag"],
+  },
+  // It holds whatever a file's head says and keeper has no name for. It is replaced whole, so it is said in words only where the
+  // one thing that differs is known.
+  "okf:extra": {
+    says: (name, value, had) => {
+      if (had === undefined) return null;
+      const [only, ...others] = differs(had ?? {}, value);
+      const sort = within(value, SORT);
+      if (only !== SORT || others.length > 0 || typeof sort !== "string") return null;
+      return [...of(name), "sort by ", owns(SORTS, sort) ? SORTS[sort] : q(sort)];
+    },
+    gone: (name) => ["Remove ", q("okf:extra"), " from ", ...name],
   },
   "keeper:module": {
     says: (name, value) =>
@@ -227,7 +269,9 @@ function propertyLines(op: Op, field: "set_properties" | "properties", name: Wor
         : isRecord(had)
           ? side(had[key])
           : { is: "unknown" };
-    const said = owns(PROPERTIES, key) ? PROPERTIES[key].says(name, next) : null;
+    // `null` where it is known that nothing is there.
+    const has = field === "properties" ? null : isRecord(had) ? (had[key] ?? null) : undefined;
+    const said = owns(PROPERTIES, key) ? PROPERTIES[key].says(name, next, has) : null;
     return { says: said ?? ["Set ", q(key), " of ", ...name], now, next: side(next) };
   });
 }
