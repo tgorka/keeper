@@ -227,9 +227,7 @@ export function UploadPanel({
         <RunningUpload
           plan={state.plan}
           progress={state.progress}
-          onStop={() => {
-            void filesUploadCancel(state.id).catch(logFailure("files.uploadCancel"));
-          }}
+          onStop={() => filesUploadCancel(state.id)}
         />
       )}
       {state.phase === "done" && (
@@ -320,9 +318,11 @@ function RunningUpload({
 }: {
   plan: UploadPlanVm;
   progress: UploadProgressVm | null;
-  onStop: () => void;
+  /** Ask it to stop; it fails when that did not arrive. */
+  onStop: () => Promise<void>;
 }) {
   const [stopping, setStopping] = useState(false);
+  const [lost, setLost] = useState(false);
   const percent =
     progress === null || progress.total === 0
       ? 0
@@ -343,12 +343,22 @@ function RunningUpload({
           disabled={stopping}
           onClick={() => {
             setStopping(true);
-            onStop();
+            setLost(false);
+            onStop().catch((raw: unknown) => {
+              logFailure("files.uploadCancel")(raw);
+              setStopping(false);
+              setLost(true);
+            });
           }}
         >
           {UPLOAD_STOP_LABEL}
         </Button>
       </div>
+      {lost && (
+        <p role="alert" className="text-destructive">
+          The stop did not arrive, so it goes on. Press it again.
+        </p>
+      )}
     </>
   );
 }

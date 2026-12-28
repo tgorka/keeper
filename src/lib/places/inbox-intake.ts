@@ -76,6 +76,8 @@ export type IntakeAsk =
       runId: string;
       /** The person asked it to stop: the file under way still goes. */
       stopping: boolean;
+      /** What they asked did not arrive: said for as long as there is something to stop. */
+      stopLost?: boolean;
     }
   | { kind: "result"; summary: string; failed: readonly { name: string; why: string }[] }
   | {
@@ -230,7 +232,12 @@ export function intakeFace(
           ? ask.progress.sentence
           : `${ask.progress.sentence} (${pct}%)`;
     return {
-      lead: ask.stopping ? `Stopping after this file. ${lead}` : lead,
+      // In the lead, which the stone and the strip both show, and gone with what there is to stop.
+      lead: ask.stopping
+        ? `Stopping after this file. ${lead}`
+        : ask.stopLost
+          ? `${STOP_LOST} ${lead}`
+          : lead,
       acts: [
         {
           id: "stop-upload",
@@ -678,7 +685,15 @@ export function useInboxIntake(
           runId,
           (progress) => {
             if (activeRunId.current === runId) {
-              put({ kind: "running", plan, progress, runId, stopping: stopping() });
+              const was = askRef.current;
+              put({
+                kind: "running",
+                plan,
+                progress,
+                runId,
+                stopping: stopping(),
+                stopLost: was?.kind === "running" && was.stopLost,
+              });
             }
           },
         );
@@ -841,7 +856,9 @@ export function useInboxIntake(
             logFailure("places.inbox.addAddress")(raw);
             const why = syncErrorMessage(raw, "keeper could not add this address to the inbox.");
             if (!takenBack()) return why;
-            return sent ? `It had already been sent when you cancelled. ${why}` : null;
+            if (!sent) return null;
+            const what = cur.title.trim() || cur.address.trim();
+            return `“${what}” had already been sent when you cancelled. ${why}`;
           }
         }
         return null;
@@ -926,7 +943,7 @@ export function useInboxIntake(
       async stop() {
         const id = activeRunId.current;
         const cur = askRef.current;
-        if (cur?.kind === "running") put({ ...cur, stopping: true });
+        if (cur?.kind === "running") put({ ...cur, stopping: true, stopLost: false });
         if (id === null) return null;
         try {
           await filesUploadCancel(id);
@@ -935,8 +952,8 @@ export function useInboxIntake(
           logFailure("places.inbox.uploadCancel")(raw);
           const now = askRef.current;
           if (now?.kind !== "running" || now.runId !== id) return null;
-          put({ ...now, stopping: false });
-          return STOP_LOST;
+          put({ ...now, stopping: false, stopLost: true });
+          return null;
         }
       },
       cancel() {
