@@ -263,8 +263,11 @@ impl Platform for CountingPaired {
     }
 }
 
+/// An `Hq` paired as `actor` holding `domain`, its replica opened by `opener`. `bound`: the
+/// pairing came from the account's sign-in; `subject_hash`: of the person the server said
+/// that was. And how many times it wrote the keychain.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn holding_opened_with_pairing_actor(
+pub async fn holding_opened_with_pairing_actor(
     at: (&str, &str),
     data_dir: &Path,
     domain: &str,
@@ -529,6 +532,8 @@ pub struct Discovers {
     /// The kind of that domain, and the group's domains it opens beside it.
     kind: std::sync::Mutex<&'static str>,
     groups: Vec<String>,
+    /// The organisation's domain, open to all of its people, that it opens beside it.
+    general: Option<String>,
     removed: std::sync::atomic::AtomicBool,
     left: std::sync::atomic::AtomicBool,
     silent: std::sync::atomic::AtomicBool,
@@ -564,6 +569,7 @@ impl Discovers {
             opens: [actor, client, domain].map(str::to_owned),
             kind: std::sync::Mutex::new("personal"),
             groups: Vec::new(),
+            general: None,
             removed: std::sync::atomic::AtomicBool::new(false),
             left: std::sync::atomic::AtomicBool::new(false),
             silent: std::sync::atomic::AtomicBool::new(false),
@@ -593,6 +599,16 @@ impl Discovers {
         let mut all = Self::of(domain);
         if let Some(discovers) = Arc::get_mut(&mut all) {
             discovers.groups.push(group.to_owned());
+        }
+        all
+    }
+
+    /// [`Self::of`], and the organisation's domain beside it.
+    #[must_use]
+    pub fn of_an_organisation(domain: &str, general: &str) -> Arc<Self> {
+        let mut all = Self::of(domain);
+        if let Some(discovers) = Arc::get_mut(&mut all) {
+            discovers.general = Some(general.to_owned());
         }
         all
     }
@@ -699,12 +715,14 @@ mod discovers {
             own.as_object_mut().expect("an entry").extend(more);
             let mut entries = vec![own];
             entries.extend(self.groups.iter().map(|group| entry(group, "group")));
+            entries.extend(self.general.iter().map(|of_all| entry(of_all, "general")));
             let entries: Vec<_> = entries
                 .into_iter()
                 .map(|entry| serde_json::from_value(entry).expect("an entry"))
                 .collect();
             let mut databases = vec![domain];
             databases.extend(self.groups.iter().cloned());
+            databases.extend(self.general.iter().cloned());
             let removed = self.removed.load(std::sync::atomic::Ordering::SeqCst);
             if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
                 return unreachable();

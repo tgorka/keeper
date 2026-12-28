@@ -331,6 +331,7 @@ S4 = [
 ]
 
 [stays]
+"account_ipc::ThenResync::drop" = "Starts the sync a change already asked for while its caller held the gate: the one `account_sync` starts, whose reaches are listed under S4, and nothing when no change is owed."
 "files_ipc::held_differ" = "Embedded mode alone: what `spawn_round_driver` calls, which answers before it takes it in daemon mode (keeperd names the held drives there, `keeperds::on_change`)."
 "hq_ipc::end" = "Ends one of the window's own subscriptions; with no Hq here `HQ.get()` is `None` and the relayed stream is ended by `relay`."
 "hq_ipc::reconcile" = "Follows `agents.server_url` on the window's Hq, which daemon mode never builds (`None`: returns); keeperd follows the setting itself (`shell_mode::mirror_server_url`)."
@@ -340,8 +341,10 @@ S4 = [
 "fn:a2ui_store::open:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:a2ui_store::sync_link:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:account_ipc::clear_embedded_preview_state_holding_gates:hq" = "embedded only: clears the window's embedded Hq preview subscription and local opt-in state; daemon mode clears keeperd via `with_daemon_server_forget` / daemon RPC"
+"fn:account_ipc::clear_embedded_preview_state_holding_gates:account" = "embedded only: whether the account's own sync holds the records here; asked only where the window holds the Hq, for daemon mode clears keeperd instead"
 "fn:account_ipc::clear_embedded_preview_state_holding_runtime_gate:hq" = "embedded only: clears the window's embedded Hq preview subscription under the runtime gate; daemon mode delegates to keeperd"
-"fn:account_ipc::embedded_unsubscribe_if_open:hq" = "embedded only: unsubscribes `settings_owner` on the window's embedded Hq; daemon mode unsubscribes inside keeperd"
+"fn:account_ipc::clear_embedded_preview_state_holding_runtime_gate:account" = "embedded only: whether the account's own sync holds the records here; asked only where the window holds the Hq, for daemon mode clears keeperd instead"
+"fn:account_ipc::keep_arrivals_word:account" = "embedded side of `transcription_arrivals_set`: whether the account's own sync holds the records here; asked only where the window holds the Hq, for daemon mode relays the word to keeperd"
 "fn:account_ipc::rename_to:account" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::rename_to:drives" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::rename_to:hq" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
@@ -349,8 +352,13 @@ S4 = [
 "fn:account_ipc::rename_to:zones" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:hq" = "embedded side of `account_settings_preview_opt_in`; daemon mode relays to keeperd before calling it"
 "fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:refuses" = "embedded side of `account_settings_preview_opt_in`; daemon mode relays to keeperd before calling it"
+"fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:account" = "embedded side of `account_settings_preview_opt_in`: whether the account's own sync holds the records here; asked only where the window holds the Hq, for daemon mode relays to keeperd before calling it"
+"fn:account_ipc::with_embedded_pairing:account" = "embedded side of `hq_pair_redeem` and `hq_pair_offer_accept`; daemon mode refuses both before calling it"
+"fn:account_ipc::with_embedded_pairing:hq" = "embedded side of `hq_pair_redeem` and `hq_pair_offer_accept`; daemon mode refuses both before calling it"
 "fn:account_ipc::with_embedded_server_forget:account" = "embedded side of `hq_server_forget`; daemon mode uses `with_daemon_server_forget` (listed under S4)"
 "fn:account_ipc::with_embedded_server_forget:hq" = "embedded side of `hq_server_forget`; daemon mode uses `with_daemon_server_forget` (listed under S4)"
+"fn:hq_ipc::EmbeddedConsentPolicy::new:account" = "the rule of the window's own replicas, made by `ensure` with the embedded Hq; daemon mode builds neither"
+"fn:hq_ipc::EmbeddedConsentPolicy::new:refuses" = "the rule of the window's own replicas, made by `ensure` with the embedded Hq; daemon mode builds neither"
 "fn:files_drives::FilesHistory::new:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_drives::drive_folder:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_drives::opener:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"

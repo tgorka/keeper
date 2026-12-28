@@ -39,13 +39,15 @@
 //!
 //! The turn ending (the word going back to `armed`, or to nothing when the
 //! switch is off), a barge-in (`listening` again), and keeper coming to the
-//! front ([`resumed`], from `lib.rs`'s `RunEvent::Resumed`). A failure's
+//! front ([`resumed`], from `lifecycle::came_back`). A failure's
 //! sentence stays until then: the turn leaves `Failed` only on the next
 //! trigger, and a reason nobody read is a reason nobody can act on.
 
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use keeper_core::vm::VoiceStateVm;
+use keeper_recordings::voice::away::Screen;
 use keeper_recordings::voice::banner::{first_word, sentence, should_post, waiting, Banner};
 use keeper_recordings::voice::events::VoiceEventKind;
 use keeper_recordings::voice::island::{word, Word};
@@ -158,7 +160,7 @@ pub fn observe(snapshot: &VoiceStateVm) {
     });
 }
 
-/// Keeper is back in front (`RunEvent::Resumed`): whatever the lock screen
+/// Keeper is back in front (`lifecycle::came_back`): whatever the lock screen
 /// said, the pane says now.
 pub fn resumed() {
     on_main(|_| clear());
@@ -184,6 +186,23 @@ fn on_main(job: impl FnOnce(MainThreadMarker) + Send + 'static) {
     if let Err(error) = result {
         tracing::warn!(%error, "voice banner: could not reach the main thread");
     }
+}
+
+/// Where keeper is, by the system's word; `None` when the main thread does not answer.
+pub async fn screen() -> Option<Screen> {
+    let (say, said) = tokio::sync::oneshot::channel();
+    on_main(move |main| {
+        let state = UIApplication::sharedApplication(main).applicationState();
+        let _ = say.send(if state == UIApplicationState::Active {
+            Screen::Front
+        } else if state == UIApplicationState::Background {
+            Screen::Away
+        } else {
+            Screen::Between
+        });
+    });
+    let said = tokio::time::timeout(Duration::from_secs(5), said).await;
+    said.ok()?.ok()
 }
 
 /// Whether keeper is the app in front. `Inactive` — the lock screen coming

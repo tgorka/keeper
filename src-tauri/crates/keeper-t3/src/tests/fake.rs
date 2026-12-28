@@ -572,7 +572,8 @@ pub(crate) fn me() -> u32 {
 }
 
 /// The fake command line: it records each argv (one line, arguments parted
-/// by `\x1f`) and prints `<name>.out`, exiting with `<name>.exit`.
+/// by `\x1f`) and prints `<name>.out`, exiting with `<name>.exit`. While
+/// `<name>.hold` is there it stands still, a minute at the most.
 const CLI: &str = r#"#!/bin/sh
 dir="$(dirname "$0")"
 for arg in "$@"; do printf '%s\037' "$arg" >> "$dir/argv.log"; done
@@ -588,6 +589,8 @@ case "$1 $2 $3" in
   *) name=other ;;
 esac
 [ -f "$dir/$name.sleep" ] && sleep "$(cat "$dir/$name.sleep")"
+left=1200
+while [ -f "$dir/$name.hold" ] && [ "$left" -gt 0 ]; do sleep 0.05; left=$((left - 1)); done
 [ -f "$dir/$name.out" ] && cat "$dir/$name.out"
 code=0
 [ -f "$dir/$name.exit" ] && code="$(cat "$dir/$name.exit")"

@@ -1053,6 +1053,122 @@ async fn drive_hq_seed_watch<F, Fut>(
     }
 }
 
+/// The preview's part of a change of the replicas: `settings_owner` is held or let go as
+/// whoever is signed in said of it and as this device's list of drives needs, whether or
+/// not there is an account. `done`: for which replica that was decided last. `false` while
+/// this device is locked. Beside no opt-in, opt-out or sign-out; and never under
+/// `RUNTIME.gate`, for a sync that finds that one taken returns, and only another sync runs
+/// it again.
+async fn preview_follows_change(
+    platform: &Arc<dyn Platform>,
+    data_dir: &Path,
+    hq: &Arc<keeper_hq_client::Hq>,
+    done: &Mutex<Option<(String, String, String)>>,
+) -> bool {
+    let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
+    let dir_check = data_dir.to_path_buf();
+    let hq_check = Arc::clone(hq);
+    let platform_check = Arc::clone(platform);
+    let state = tokio::task::spawn_blocking(move || {
+        if !crate::ipc::state::may_work_now(&dir_check) {
+            return None;
+        }
+        Some(embedded_opted_in(
+            platform_check.as_ref(),
+            &dir_check,
+            &hq_check,
+        ))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(opted_in) = state else {
+        // Protected store is locked: touch nothing.
+        return false;
+    };
+    if !opted_in {
+        // Unopted or opted-out devices in Story S2 hold
+        // `settings_owner` (completed OR pending!) for the
+        // account's own sync alone.
+        let key = hq
+            .domains()
+            .borrow()
+            .domains
+            .iter()
+            .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+            .and_then(|entry| {
+                hq.domain_link(&entry.name)
+                    .or_else(|| hq.domain_here(&entry.name))
+                    .map(|link| (entry.name.clone(), link.source.actor, link.source.client))
+            });
+        if let Some(cur_key) = key {
+            let already_done = lock(done).as_ref() == Some(&cur_key);
+            let hq_unsub = Arc::clone(hq);
+            let platform_unsub = Arc::clone(platform);
+            let dir_unsub = data_dir.to_path_buf();
+            let ok = tokio::task::spawn_blocking(move || {
+                with_embedded_subscribe_lock(|| {
+                    // A phone transcribes nothing by itself.
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let nothing_arrives = matches!(
+                        embedded_arrivals(platform_unsub.as_ref(), &dir_unsub, &hq_unsub,),
+                        Ok(keeper_daemon::arrivals_here::Settled::Nothing)
+                    );
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    let nothing_arrives = true;
+                    if already_done && nothing_arrives {
+                        if settings_sync_here(&hq_unsub) {
+                            return true;
+                        }
+                        let still_granted = hq_unsub
+                            .domains()
+                            .borrow()
+                            .domains
+                            .iter()
+                            .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+                            .and_then(|entry| {
+                                hq_unsub
+                                    .domain_link(&entry.name)
+                                    .or_else(|| hq_unsub.domain_here(&entry.name))
+                            })
+                            .is_some_and(|link| {
+                                link.source
+                                    .replica
+                                    .granted(keeper_settings::records::VALUES, "settings_owner")
+                                    .is_ok_and(|owners| {
+                                        owners.iter().any(|owner| owner == &link.source.actor)
+                                    })
+                            });
+                        if !still_granted {
+                            return true;
+                        }
+                    }
+                    embedded_hold_or_release(
+                        platform_unsub.as_ref(),
+                        &dir_unsub,
+                        &hq_unsub,
+                        !already_done,
+                    )
+                    .unwrap_or(false)
+                })
+            })
+            .await
+            .unwrap_or(false);
+            *lock(done) = if ok { Some(cur_key) } else { None };
+        }
+    } else {
+        *lock(done) = None;
+        // Reliability fix (Round 9): `HQ` is published before `hq.start()`
+        // finishes loading `pairing.json`, so boot may skip starting the
+        // follower while `pairing_ownership()` is still `Unpaired`. Once
+        // pairing loads and `hq.changes()` fires with `opted_in == true`,
+        // ensure the idempotent embedded opt-in follower is running.
+        let toml = descriptor_path(data_dir);
+        ensure_embedded_opt_in_follower(Arc::clone(platform), data_dir.to_path_buf(), toml);
+    }
+    true
+}
+
 /// React to `Hq::changes()` so a new device seeds as soon as both its personal
 /// records and the organisation's general domain `config_values` arrive — even
 /// hours after sign-in, without waiting for the daily tick or a restart.
@@ -1071,11 +1187,9 @@ fn watch_hq(app: &AppHandle) {
         };
         let platform = Arc::clone(&app.state::<AppState>().platform);
         if let Ok(data_dir) = platform.data_dir() {
-            // Serialize boot opt-in/opt-out reconciliation against concurrent
-            // `account_settings_preview_opt_in` transitions. Unopted (`None`),
-            // explicitly opted-out (`"0"`), and unreadable states NEVER keep a
-            // stray `settings_owner` subscription in Story S2.
-            let _sync_gate = RUNTIME.gate.lock().await;
+            // Never beside an opt-in, an opt-out or a sign-out, which hold this gate
+            // too. Not under `RUNTIME.gate`: a sync that finds that one taken returns,
+            // and only another sync runs it again.
             let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
             let dir_boot = data_dir.clone();
             let hq_boot = Arc::clone(&hq);
@@ -1084,13 +1198,7 @@ fn watch_hq(app: &AppHandle) {
                 if !crate::ipc::state::may_work_now(&dir_boot) {
                     return false;
                 }
-                let is_opted_in =
-                    current_preview_principal_readonly(platform_boot.as_ref(), &dir_boot)
-                        .ok()
-                        .is_some_and(|principal| {
-                            embedded_effective_opt_in(&dir_boot, &principal, Some(&hq_boot))
-                                .unwrap_or(false)
-                        });
+                let is_opted_in = embedded_opted_in(platform_boot.as_ref(), &dir_boot, &hq_boot);
                 if !is_opted_in {
                     with_embedded_subscribe_lock(|| {
                         let _ = embedded_hold_or_release(
@@ -1120,129 +1228,14 @@ fn watch_hq(app: &AppHandle) {
             let last_attempt = Arc::clone(&last_attempt);
             let unsubscribed_when_off = Arc::clone(&unsubscribed_when_off);
             async move {
-                // Reconcile unopted/opted-out `settings_owner` registrations
-                // regardless of whether an OIDC account is currently signed in.
                 let platform = Arc::clone(&app.state::<AppState>().platform);
                 let Ok(data_dir) = platform.data_dir() else {
                     return;
                 };
-                // Serialize watcher checks against embedded preview
-                // opt-in/opt-out transitions under `RUNTIME.gate`.
-                let sync_gate = RUNTIME.gate.lock().await;
-                let dir_check = data_dir.clone();
-                let hq_check = Arc::clone(&hq);
-                let platform_check = Arc::clone(&platform);
-                let state = tokio::task::spawn_blocking(move || {
-                    if !crate::ipc::state::may_work_now(&dir_check) {
-                        return None;
-                    }
-                    let opted_in =
-                        current_preview_principal_readonly(platform_check.as_ref(), &dir_check)
-                            .ok()
-                            .is_some_and(|principal| {
-                                embedded_effective_opt_in(&dir_check, &principal, Some(&hq_check))
-                                    .unwrap_or(false)
-                            });
-                    Some(opted_in)
-                })
-                .await
-                .ok()
-                .flatten();
-                let Some(opted_in) = state else {
-                    // Protected store is locked: touch nothing.
-                    return;
-                };
-                if !opted_in {
-                    // Unopted or opted-out devices in Story S2 never hold
-                    // `settings_owner` (completed OR pending!) and never
-                    // trigger legacy seeding.
-                    let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
-                    let key = hq
-                        .domains()
-                        .borrow()
-                        .domains
-                        .iter()
-                        .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
-                        .and_then(|entry| {
-                            hq.domain_link(&entry.name)
-                                .or_else(|| hq.domain_here(&entry.name))
-                                .map(|link| {
-                                    (entry.name.clone(), link.source.actor, link.source.client)
-                                })
-                        });
-                    if let Some(cur_key) = key {
-                        let already_done = lock(&unsubscribed_when_off).as_ref() == Some(&cur_key);
-                        let hq_unsub = Arc::clone(&hq);
-                        let platform_unsub = Arc::clone(&platform);
-                        let dir_unsub = data_dir.clone();
-                        let ok = tokio::task::spawn_blocking(move || {
-                            with_embedded_subscribe_lock(|| {
-                                // A phone transcribes nothing by itself.
-                                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                                let nothing_arrives = matches!(
-                                    embedded_arrivals(
-                                        platform_unsub.as_ref(),
-                                        &dir_unsub,
-                                        &hq_unsub,
-                                    ),
-                                    Ok(keeper_daemon::arrivals_here::Settled::Nothing)
-                                );
-                                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                                let nothing_arrives = true;
-                                if already_done && nothing_arrives {
-                                    let still_granted = hq_unsub
-                                        .domains()
-                                        .borrow()
-                                        .domains
-                                        .iter()
-                                        .find(|entry| {
-                                            entry.kind == keeper_accounts_api::DomainKind::Personal
-                                        })
-                                        .and_then(|entry| {
-                                            hq_unsub
-                                                .domain_link(&entry.name)
-                                                .or_else(|| hq_unsub.domain_here(&entry.name))
-                                        })
-                                        .is_some_and(|link| {
-                                            link.source
-                                                .replica
-                                                .granted(
-                                                    keeper_settings::records::VALUES,
-                                                    "settings_owner",
-                                                )
-                                                .is_ok_and(|owners| {
-                                                    owners
-                                                        .iter()
-                                                        .any(|owner| owner == &link.source.actor)
-                                                })
-                                        });
-                                    if !still_granted {
-                                        return true;
-                                    }
-                                }
-                                embedded_hold_or_release(
-                                    platform_unsub.as_ref(),
-                                    &dir_unsub,
-                                    &hq_unsub,
-                                    !already_done,
-                                )
-                                .unwrap_or(false)
-                            })
-                        })
-                        .await
-                        .unwrap_or(false);
-                        *lock(&unsubscribed_when_off) = if ok { Some(cur_key) } else { None };
-                    }
+                if !preview_follows_change(&platform, &data_dir, &hq, &unsubscribed_when_off).await
+                {
                     return;
                 }
-                *lock(&unsubscribed_when_off) = None;
-                // Reliability fix (Round 9): `HQ` is published before `hq.start()`
-                // finishes loading `pairing.json`, so boot may skip starting the
-                // follower while `pairing_ownership()` is still `Unpaired`. Once
-                // pairing loads and `hq.changes()` fires with `opted_in == true`,
-                // ensure the idempotent embedded opt-in follower is running.
-                let toml = descriptor_path(&data_dir);
-                ensure_embedded_opt_in_follower(Arc::clone(&platform), data_dir.clone(), toml);
                 let Some((data_dir, account_id)) = signed_in_account(&app) else {
                     return;
                 };
@@ -1251,17 +1244,16 @@ fn watch_hq(app: &AppHandle) {
                 })
                 .await
                 .unwrap_or(false);
-                drop(sync_gate);
                 if !ready {
                     return;
                 }
-                {
-                    let mut guard = lock(&last_attempt);
-                    if guard.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
-                        return;
-                    }
-                    *guard = Some(Instant::now());
+                // At most one in two seconds, and none lost: the change that brings the
+                // records may be the last one for long.
+                let last = *lock(&last_attempt);
+                if let Some(at) = last {
+                    tokio::time::sleep(Duration::from_secs(2).saturating_sub(at.elapsed())).await;
                 }
+                *lock(&last_attempt) = Some(Instant::now());
                 // Mark dirty so a sync already holding the gate loops once
                 // more when it finishes instead of dropping this wakeup.
                 RUNTIME.dirty.store(true, Ordering::SeqCst);
@@ -1586,15 +1578,9 @@ async fn converge(
                         forget_daemon_consent_of_another(&new_subject);
                     }
                     if someone_else || stale_preview_subject {
-                        // A consent that could not be read may be this person's own: the
-                        // drives of their list, which says whose it is, stay then.
-                        let leaving = if someone_else {
-                            Leaving::Forgotten
-                        } else {
-                            Leaving::SignedOut
-                        };
                         let cleared =
-                            clear_preview_state_for_account_change(&data_dir, leaving).await;
+                            clear_preview_state_for_account_change(&data_dir, Leaving::SignedOut)
+                                .await;
                         if let Err(error) = cleared {
                             tracing::warn!(
                                 ?error,
@@ -1775,12 +1761,10 @@ async fn converge(
     let moved = crate::account_move::has_moved(&data_dir, &d.id);
     if moved {
         let records = {
-            let (platform, data_dir, id) = (Arc::clone(&platform), data_dir.clone(), d.id.clone());
-            on_blocking_pool(move || {
-                crate::account_move::offer_records(platform.as_ref(), &data_dir, &id)
-            })
-            .await
-            .unwrap_or_default()
+            let (data_dir, id) = (data_dir.clone(), d.id.clone());
+            on_blocking_pool(move || crate::account_move::offer_records(&data_dir, &id))
+                .await
+                .unwrap_or_default()
         };
         let mine = {
             let (platform, data_dir, id) = (Arc::clone(&platform), data_dir.clone(), d.id.clone());
@@ -1868,11 +1852,13 @@ async fn converge(
     // hydrated copy up to date beside it, in the background.
     crate::transcribe_ipc::spawn_models_fetch(Arc::clone(&platform));
     let needs_server = !has_server(&data_dir);
+    let another = crate::hq_ipc::service().is_some_and(|hq| paired_for_another(&hq));
     update(|inner| {
         apply_clone(inner, &clone, &d, &identity, &device);
         inner.last_synced_ms = Some(synced);
         inner.needs_server = needs_server;
-        inner.waits_for_settings = !moved;
+        // Nothing of theirs comes by a pairing that is another person's.
+        inner.waits_for_settings = !moved || another;
         if registered.is_none() {
             inner.this_device = Some(device.clone());
             inner.wanted_device = None;
@@ -2278,6 +2264,11 @@ async fn sync(
         }
     }
     let Ok(_gate) = RUNTIME.gate.try_lock() else {
+        // Whoever holds it runs the sync once more when they let go. One that is only due
+        // comes again by itself.
+        if force {
+            RUNTIME.dirty.store(true, Ordering::SeqCst);
+        }
         return current_vm();
     };
     loop {
@@ -2342,6 +2333,16 @@ fn resync_if_dirty() {
         if let Some(app) = RUNTIME.app.get() {
             spawn_sync(app, false);
         }
+    }
+}
+
+/// [`resync_if_dirty`] when it goes. Made before the gate is taken by something other than
+/// a sync, it goes after it.
+struct ThenResync;
+
+impl Drop for ThenResync {
+    fn drop(&mut self) {
+        resync_if_dirty();
     }
 }
 
@@ -2650,7 +2651,7 @@ pub async fn account_setup_confirm(
         // Clear Story S2 preview consent, binding, and fingerprint BEFORE
         // signing out the previous OIDC session so a failed cleanup never
         // leaves the previous session deleted while consent survives (P1 #4).
-        clear_preview_state_for_account_change(&data_dir, Leaving::Forgotten).await?;
+        clear_preview_state_for_account_change(&data_dir, Leaving::SignedOut).await?;
         RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
         bump_preview_consent_generation();
         if let Ok(http) = http() {
@@ -2665,7 +2666,7 @@ pub async fn account_setup_confirm(
         // First account setup on this install: unconditionally clear any
         // prior accountless or orphan Story S2 preview consent, binding, or
         // fingerprint BEFORE writing `account.toml` (P0 #2).
-        clear_preview_state_for_account_change(&data_dir, Leaving::Forgotten).await?;
+        clear_preview_state_for_account_change(&data_dir, Leaving::SignedOut).await?;
         RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
         bump_preview_consent_generation();
     }
@@ -3178,7 +3179,6 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     let http = http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
     let end_session = oidc::sign_out(state.platform.as_ref(), http, &d).await;
     crate::account_move::clear_seeded(&data_dir, &d.id);
-    crate::account_move::clear_bound_id(&data_dir, &d.id);
     layers::install_account_layers(None);
     keeper_hq_client::drive_settings::clear(&data_dir);
     let vm = update(|inner| {
@@ -3463,6 +3463,44 @@ pub(crate) fn embedded_effective_opt_in(
     )
 }
 
+/// [`embedded_effective_opt_in`] of whoever is signed in here now. Who that is, is asked of
+/// the secret store: not where nobody agreed to the preview.
+fn embedded_opted_in(platform: &dyn Platform, data_dir: &Path, hq: &keeper_hq_client::Hq) -> bool {
+    matches!(crate::account_move::preview_opt_in_decision(data_dir), Ok(Some(said)) if said == "1")
+        && current_preview_principal_readonly(platform, data_dir)
+            .ok()
+            .is_some_and(|principal| {
+                embedded_effective_opt_in(data_dir, &principal, Some(hq)).unwrap_or(false)
+            })
+}
+
+/// Whether the server says this device's pairing is another person's than the one signed in
+/// here: nothing of theirs is read for whoever is.
+pub(crate) fn paired_for_another(hq: &keeper_hq_client::Hq) -> bool {
+    let keeper_hq_client::PairingOwnership::VerifiedOidc { subject_hash } = hq.pairing_ownership()
+    else {
+        return false;
+    };
+    lock(&RUNTIME.inner)
+        .identity
+        .as_ref()
+        .is_some_and(|who| preview_subject_hash(&who.iss, &who.sub) != subject_hash)
+}
+
+/// Whether the account's settings are kept in step here by [`sync`], as they were before
+/// there was a preview: this process holds the replicas itself, and an account is set up (or
+/// its file does not read just now). `settings_owner` is the sync's then. Neither what the
+/// person said of the preview nor the list of drives releases it, and it stays over a
+/// sign-out until they are back. It goes with the account, and when the server says that
+/// whoever signs in next is not who this device is paired for.
+pub(crate) fn settings_sync_here(hq: &keeper_hq_client::Hq) -> bool {
+    let account = {
+        let inner = lock(&RUNTIME.inner);
+        inner.descriptor.is_some() || !inner.faults.is_empty()
+    };
+    account && !crate::hq_ipc::in_daemon_mode() && !paired_for_another(hq)
+}
+
 /// Strictly read-only, fail-closed OIDC principal lookup from an explicit
 /// `account.toml` path (bounded, symlink-refusing via
 /// `descriptor::load_readonly_nofollow`) and the strictly non-mutating
@@ -3520,9 +3558,10 @@ pub(crate) async fn rollback_new_session_on_failed_switch(
 static EMBEDDED_OPT_IN_GATE: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// Synchronous mutex serializing embedded `settings_owner` subscribe decisions
-/// (`account_move::seed_work_ready`, embedded `transcribe_arrivals`) against
-/// embedded opt-out (`persist "0"` + `unsubscribe`), eliminating B3 races.
+/// Synchronous mutex serializing the preview's and the drives' decisions to hold or let go
+/// of `settings_owner` against embedded opt-out (`persist "0"` + `unsubscribe`),
+/// eliminating B3 races. The account's own sync does without: where it works
+/// ([`settings_sync_here`]) only forgetting the account lets the unit go.
 static EMBEDDED_SUBSCRIBE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn with_embedded_subscribe_lock<T>(f: impl FnOnce() -> T) -> T {
@@ -3641,10 +3680,15 @@ async fn forget_daemon_preview_state(leaving: Leaving) -> Result<(), IpcError> {
 /// How a person leaves this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leaving {
-    /// They may come back: the drives this device transcribes for them wait on its list.
+    /// They sign out, set up their account anew, or somebody else signs in: the drives this
+    /// device transcribes for them are theirs alone, and wait for them on its list.
     SignedOut,
-    /// Their account goes, or somebody else's takes its place: nothing of theirs stays.
+    /// Their account goes from this device: nothing of theirs stays.
     Forgotten,
+    /// The pairing may go, or another take its place, or that may fail and leave all as it
+    /// was. What the replicas may keep is for their own rule to say; the drives wait on the
+    /// list, as above.
+    Pairing,
 }
 
 /// In daemon mode, has `keeperd` drop the consent kept here unless it is `subject`'s, who
@@ -3682,7 +3726,9 @@ async fn clear_embedded_preview_state_holding_gates(
             {
                 // An older keeper's records are looked at before they go, and stay while
                 // they are on their way; nobody stays signed in because they could not be.
-                if let (Leaving::SignedOut, Some(hq)) = (leaving, crate::hq_ipc::service()) {
+                if let Some(hq) =
+                    crate::hq_ipc::service().filter(|_| leaving != Leaving::Forgotten)
+                {
                     release = embedded_look(&dir, &hq).unwrap_or_else(|error| {
                         tracing::warn!(%error, "which drives were transcribed here is not known at the sign-out");
                         true
@@ -3697,8 +3743,6 @@ async fn clear_embedded_preview_state_holding_gates(
                 }
                 crate::wire::clear_preview_state(&dir).map_err(refusal)?;
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let _ = leaving;
             registry::apply_settings_atomic(
                 &dir,
                 &[
@@ -3710,8 +3754,15 @@ async fn clear_embedded_preview_state_holding_gates(
             )
             .map_err(to_ipc_error)?;
             bump_preview_consent_generation();
-            if let Some(hq) = crate::hq_ipc::service().filter(|_| release) {
-                embedded_unsubscribe_settings_owner(&hq)?;
+            if let Some(hq) = crate::hq_ipc::service() {
+                let goes = match leaving {
+                    Leaving::Forgotten => true,
+                    Leaving::SignedOut => release && !settings_sync_here(&hq),
+                    Leaving::Pairing => false,
+                };
+                if goes {
+                    embedded_unsubscribe_settings_owner(&hq)?;
+                }
             }
             Ok::<(), IpcError>(())
         })
@@ -3746,18 +3797,17 @@ pub(crate) async fn clear_embedded_preview_state(data_dir: &Path) -> Result<(), 
     clear_embedded_preview_state_holding_runtime_gate(data_dir, Leaving::Forgotten).await
 }
 
-/// Clears Story S2 preview state in embedded/mobile mode AND executes `action`
-/// (e.g. `hq.forget()`) while keeping `RUNTIME.gate` and `EMBEDDED_OPT_IN_GATE`
+/// Clears Story S2 preview state in embedded/mobile mode AND executes `action`, which
+/// pairs this device anew, while keeping `RUNTIME.gate` and `EMBEDDED_OPT_IN_GATE`
 /// held, bumping `RUNTIME.account_gen` so any concurrent opt-in queued behind
-/// `RUNTIME.gate` is invalidated instead of restoring consent after forget
-/// (P0 #4).
-pub(crate) async fn with_embedded_server_forget<T, F>(
-    data_dir: &Path,
-    action: F,
-) -> Result<T, IpcError>
+/// `RUNTIME.gate` is invalidated instead of restoring consent after it
+/// (P0 #4). The drives this device transcribes stay on its list: the code may not be
+/// taken, and one that is may be the same person's.
+pub(crate) async fn with_embedded_pairing<T, F>(data_dir: &Path, action: F) -> Result<T, IpcError>
 where
     F: std::future::Future<Output = Result<T, IpcError>>,
 {
+    let _then = ThenResync;
     let _sync_gate = RUNTIME.gate.lock().await;
     if !crate::ipc::state::may_work_now(data_dir) {
         return Err(refusal(crate::ipc::state::locked_sentence()));
@@ -3765,13 +3815,41 @@ where
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _ = crate::wire::state_opened(Duration::from_secs(2)).await;
     let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
-    clear_embedded_preview_state_holding_gates(data_dir, Leaving::Forgotten).await?;
+    clear_embedded_preview_state_holding_gates(data_dir, Leaving::Pairing).await?;
     RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
     bump_preview_consent_generation();
     let result = action.await;
     RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
     bump_preview_consent_generation();
     result
+}
+
+/// [`with_embedded_pairing`] of `action`, which forgets the agents server. Once it is
+/// forgotten the list of drives is empty too.
+pub(crate) async fn with_embedded_server_forget<T, F>(
+    data_dir: &Path,
+    action: F,
+) -> Result<T, IpcError>
+where
+    F: std::future::Future<Output = Result<T, IpcError>>,
+{
+    with_embedded_pairing(data_dir, async {
+        let forgotten = action.await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let dir = data_dir.to_path_buf();
+            let emptied = tokio::task::spawn_blocking(move || {
+                let nothing = keeper_daemon::arrivals_here::ArrivalsHere::default();
+                crate::wire::keep_arrivals_here(&dir, &nothing)
+            })
+            .await;
+            if let Err(error) = emptied.unwrap_or_else(|error| Err(error.to_string())) {
+                tracing::warn!(%error, "the drives this device transcribed stay on its list, for their own person alone");
+            }
+        }
+        Ok(forgotten)
+    })
+    .await
 }
 
 /// Serializes daemon-mode `hq_server_forget` under `RUNTIME.gate` and bumps
@@ -3782,6 +3860,7 @@ pub(crate) async fn with_daemon_server_forget<T, F>(action: F) -> Result<T, IpcE
 where
     F: std::future::Future<Output = Result<T, IpcError>>,
 {
+    let _then = ThenResync;
     let _sync_gate = RUNTIME.gate.lock().await;
     RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
     bump_preview_consent_generation();
@@ -3807,14 +3886,6 @@ async fn clear_preview_state_for_account_change(
 
 pub(crate) fn stop_embedded_opt_in_follower_for_forget() {
     stop_embedded_opt_in_follower();
-}
-
-pub(crate) fn embedded_unsubscribe_if_open() {
-    if let Some(hq) = crate::hq_ipc::service() {
-        with_embedded_subscribe_lock(|| {
-            let _ = embedded_unsubscribe_settings_owner(&hq);
-        });
-    }
 }
 
 /// Cancellation handle `(generation, quit_tx)` for the single deduplicated
@@ -4074,6 +4145,17 @@ fn embedded_look(data_dir: &Path, hq: &keeper_hq_client::Hq) -> Result<bool, Str
     Ok(settled != keeper_daemon::arrivals_here::Settled::NotYet)
 }
 
+/// [`embedded_look`] before the account's sync binds this device; `false` while it could not
+/// be taken. Runs off the async workers, and never beside the switch or a sign-out.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn looked_before_binding(data_dir: &Path, hq: &keeper_hq_client::Hq) -> bool {
+    let _gate = EMBEDDED_OPT_IN_GATE.blocking_lock();
+    embedded_look(data_dir, hq).unwrap_or_else(|error| {
+        tracing::warn!(%error, "this device waits to be bound: which drives it transcribed before is not known");
+        false
+    })
+}
+
 /// This device as its record among the person's names it.
 fn embedded_this_device(
     data_dir: &Path,
@@ -4122,8 +4204,9 @@ fn embedded_fulfil_arrivals(
     }
 }
 
-/// Without the preview, `settings_owner` is here for what arrives alone: held where some
-/// drive on this device's list needs the person's records, released everywhere else. A
+/// Without the preview, `settings_owner` is here for the account's own sync
+/// ([`settings_sync_here`]) and for what arrives: held where some drive on this device's
+/// list needs the person's records, released where neither needs it. A
 /// drive that waited for them gets its record. `nudge` has the rows pulled at once when
 /// they had to be asked for. `false` where nothing could be decided yet: what an older
 /// keeper left is neither used nor released.
@@ -4158,6 +4241,9 @@ fn embedded_hold_or_release(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (platform, data_dir, nudge);
+    if settings_sync_here(hq) {
+        return Ok(true);
+    }
     embedded_unsubscribe_settings_owner(hq).map(|()| true)
 }
 
@@ -4668,6 +4754,7 @@ pub async fn account_settings_preview_opt_in(
     }
     let account_toml = descriptor_path(&data_dir);
     let (gen_at_entry, identity_at_entry) = capture_account_opt_in_epoch();
+    let _then = ThenResync;
     let ctx = acquire_checked_opt_in_context_at(
         Arc::clone(&platform),
         account_toml.clone(),
@@ -5012,6 +5099,7 @@ pub async fn account_settings_preview(
     // transitions (fixed lock order: `RUNTIME.gate` -> `EMBEDDED_OPT_IN_GATE`)
     // and capture consistent epoch counters so stale snapshots are discarded
     // (Round 9, P0 #2).
+    let _then = ThenResync;
     let _sync_gate = RUNTIME.gate.lock().await;
     if !crate::ipc::state::may_work_now(&data_dir) {
         return Err(refusal(crate::ipc::state::locked_sentence()));
@@ -5461,8 +5549,8 @@ pub async fn account_settings_preview(
             // A phone transcribes nothing by itself.
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let (decided, (here, waits)) = (true, (BTreeMap::new(), None::<&str>));
-            // Without the preview the person's records are here for these drives alone,
-            // and only of these is anything said by them.
+            // Nobody agreed to a preview: of the person's records, here for these drives or
+            // for the account's own sync, only what they say of these drives is told.
             let personal = hq
                 .as_deref()
                 .filter(|_| effective_opted_in || (waits.is_none() && !here.is_empty()))
@@ -5561,6 +5649,10 @@ pub async fn account_settings_preview(
     .await
     .map_err(|error| refusal(format!("account settings preview failed: {error}")))?
 }
+
+#[cfg(test)]
+#[path = "account_sync_tests.rs"]
+mod sync_tests;
 
 #[cfg(test)]
 mod tests {

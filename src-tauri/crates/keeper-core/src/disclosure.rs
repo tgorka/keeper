@@ -18,7 +18,7 @@ use crate::vm::PlatformDisclosureVm;
 
 /// The iOS armed-listening limits sentence (AD-169, AD-193), shared with
 /// `keeper_recordings::voice::platform::VoicePlatform::IOS.limits`.
-pub const IOS_VOICE_LIMITS: &str = "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.";
+pub const IOS_VOICE_LIMITS: &str = "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked, for 15 minutes; then it stops until you open keeper again. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.";
 
 /// What armed listening is on Android, beside the switch and in About — one
 /// sentence for every Android device (AD-169), shared with
@@ -76,7 +76,7 @@ pub const IPHONE_LINES: [&str; 8] = [
     "Notes live in that drive folder too: list, search, read and edit them here, and saves sync while keeper is in front.",
     "The sessions board is here too: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac, with tasks, the self-hosted bridge runner, screen recording and the global summon hotkey.",
     "Updates arrive by reinstalling keeper from your Mac — Check for updates in About says when a new version is out — and its signature renews every 7 days.",
-    "Listening for the wake phrase starts in keeper, and then keeps working with another app in front and with the screen locked; the answer is spoken there too, and saying \"stop\" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.",
+    "Listening for the wake phrase starts in keeper, and then keeps working for 15 minutes with another app in front or the screen locked; the answer is spoken there too, and saying \"stop\" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.",
     IOS_VOICE_LIMITS,
 ];
 
