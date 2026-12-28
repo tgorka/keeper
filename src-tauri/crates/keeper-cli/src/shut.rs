@@ -563,6 +563,7 @@ mod tests {
     fn admit_gates_unsynced_files_reverse_through_preview_reversal() {
         use keeper_runtime_api::{CliHint, Kind, Schema};
         let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        *tables.granted.lock().expect("granted") = vec!["mine".to_owned()];
         let event_id = "01J00000000000000000EVFPRV";
         let unheard_entry = "01J00000000000000000NHEARD";
         *tables.remote.lock().expect("remote") = vec![json!({
@@ -637,6 +638,7 @@ mod tests {
     fn admit_refuses_reversing_mutation_of_holding_folder_and_collection() {
         use keeper_runtime_api::{CliHint, Kind, Schema};
         let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        *tables.granted.lock().expect("granted") = vec!["mine".to_owned()];
         let root = "01J0000000000000000000R00T";
         let folder = "01J00000000000000000F01DER";
         let priv_file = "01J00000000000000000PR1VMD";

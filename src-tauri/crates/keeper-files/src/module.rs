@@ -1100,7 +1100,7 @@ pub fn call(
         answer["flush_error"] = flush_error;
     }
     match round {
-        Ok(round) => answer["round"] = json!(round),
+        Ok(round) => answer["round"] = round.told(),
         Err(error) => answer["round_error"] = failure_answer(&error),
     }
     Ok(answer)

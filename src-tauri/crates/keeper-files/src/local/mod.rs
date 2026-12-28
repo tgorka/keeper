@@ -273,6 +273,27 @@ pub struct RoundReport {
     pub scheduled: Vec<DriveRelease>,
 }
 
+impl RoundReport {
+    /// What it did, in numbers. Its lists name files of every pin and drive by their paths alone,
+    /// and whoever called a verb asked for none of them.
+    #[must_use]
+    pub fn told(&self) -> serde_json::Value {
+        let pins = |of: fn(&Pinned) -> usize| self.pins.iter().map(of).sum::<usize>();
+        let releases = |of: fn(&DriveRelease) -> usize| {
+            let all = self.edge.iter().chain(&self.scheduled);
+            all.map(of).sum::<usize>()
+        };
+        serde_json::json!({
+            "pins": self.pins.len(),
+            "arrived": pins(|pin| pin.arrived.len()),
+            "failed": pins(|pin| pin.failed.len()),
+            "left_out": pins(|pin| pin.left_out.len()),
+            "released": releases(|drive| drive.released.len()),
+            "refused": pins(|pin| pin.refused.len()) + releases(|drive| drive.refused.len()),
+        })
+    }
+}
+
 /// A drive's card (UX-DR-E119-6): its folder, mode and what it holds here.
 #[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]

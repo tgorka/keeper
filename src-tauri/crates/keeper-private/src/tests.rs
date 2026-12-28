@@ -42,6 +42,17 @@ fn id(name: &str) -> String {
     format!("01J{}{name}", "0".repeat(23 - name.len()))
 }
 
+/// The rows of a device that holds the domain.
+fn held() -> Arc<Tables> {
+    let tables = Tables::new();
+    tables
+        .granted
+        .lock()
+        .expect("granted")
+        .push(DOMAIN.to_owned());
+    Arc::new(tables)
+}
+
 struct World {
     tables: Arc<Tables>,
     shelf: Arc<Shelf>,
@@ -51,7 +62,7 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let (tables, shelf) = (Arc::new(Tables::new()), Arc::new(Shelf::default()));
+        let (tables, shelf) = (held(), Arc::new(Shelf::default()));
         let world = Self {
             door: Door::new(None, shelf.clone()),
             source: Source {
@@ -1366,6 +1377,10 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
         self.tables.sync_now();
     }
 
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, keeper_ports::ReplicaError> {
+        self.tables.caught_up(gives_up)
+    }
+
     fn state(&self) -> keeper_ports::ReplicaState {
         self.tables.state()
     }
@@ -1523,6 +1538,26 @@ fn op_move_file(
     })
 }
 
+/// Decision-15 contract-faithful file `delete` op helper for history tests.
+fn op_delete_file(eid: &str, before_rev: u128, cid: &str) -> Value {
+    json!({
+        "id": "01OP0000000000000000000000/0",
+        "domain": DOMAIN,
+        "event_id": "01OP0000000000000000000000",
+        "ordinal": 0,
+        "page_key": "mine/2025-11",
+        "entity_type": "entry",
+        "entity_id": eid,
+        "operation": "delete",
+        "before_revision": before_rev.to_string(),
+        "after_revision": (before_rev + 1).to_string(),
+        "before_value": {"lifecycle": "live"},
+        "after_value": {"lifecycle": "deleted"},
+        "before_content_id": cid,
+        "after_content_id": cid,
+    })
+}
+
 /// Decision-15 contract-faithful file `replace` op helper for history tests.
 #[allow(clippy::too_many_arguments)]
 fn op_replace_file(
@@ -1562,7 +1597,7 @@ fn op_replace_file(
 
 #[test]
 fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh() {
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let door = Door::new(None, shelf.clone());
 
@@ -1865,7 +1900,7 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
 #[test]
 fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_pages() {
     let run_case = |restore_mid_refresh: bool, malformed_initial: bool, extra_moves: u128| {
-        let tables = Arc::new(Tables::new());
+        let tables = held();
         let shelf = Arc::new(Shelf::default());
         let door = Door::new(None, shelf.clone());
 
@@ -2026,7 +2061,7 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
 
 #[test]
 fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops() {
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let door = Door::new(None, shelf.clone());
 
@@ -2941,7 +2976,7 @@ fn warm_here_judges_local_files_in_batches_without_fetching_and_honors_stop() {
 
     let home = tempfile::tempdir().expect("home");
     let db = home.path().join("private.db");
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let door = Door::new(Some(&db), shelf.clone());
     let source = Source {
@@ -3087,7 +3122,7 @@ fn foreground_hidden_does_not_double_scan_or_thrash_after_hitting_looks_budget()
         }
     }
 
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3173,7 +3208,7 @@ fn concurrent_warming_during_foreground_read_here_does_not_leave_open_file_hidde
 
     let text = "Open note published concurrently.\n".to_owned();
     let cid = content_id(text.as_bytes());
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3219,7 +3254,7 @@ fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failur
     use std::sync::atomic::AtomicBool;
 
     let home = tempfile::tempdir().expect("home");
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3276,7 +3311,7 @@ fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failur
     std::fs::create_dir(&blocked_dir).expect("dir");
     let local_text = "Readable open note\n";
     let local_cid = content_id(local_text.as_bytes());
-    let tables2 = Arc::new(Tables::new());
+    let tables2 = held();
     tables2.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3602,7 +3637,7 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         }
     }
 
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -4115,7 +4150,7 @@ fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
 
 #[test]
 fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let door = Door::new(None, shelf.clone());
 
@@ -4238,7 +4273,6 @@ fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
         restore_on_second_page: Mutex::new(None),
         malformed_limit_49: Mutex::new(false),
     });
-    come_to(&tables, 5);
     let source = Source {
         database: DOMAIN.to_owned(),
         replica,
@@ -4360,7 +4394,6 @@ fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
         restore_on_second_page: Mutex::new(None),
         malformed_limit_49: Mutex::new(false),
     });
-    come_to(&tables, 1);
     let trunc_source = Source {
         database: DOMAIN.to_owned(),
         replica: trunc_replica,
@@ -4701,7 +4734,7 @@ fn a_graph_preview_passes_only_when_all_it_names_and_quotes_is_open() {
 /// The rows here may be older than the server's, and what a file was once is in no row at all.
 #[test]
 fn a_file_preview_asks_for_every_text_the_file_ever_held() {
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let (root, file) = (id("root"), id("wasopn"));
     let (open, private) = (b"hello\n".as_slice(), b"secret #private\n".as_slice());
@@ -4721,7 +4754,6 @@ fn a_file_preview_asks_for_every_text_the_file_ever_held() {
     tables.put("files_entries", row);
     let ask = |events: Vec<Value>, status: &str, step: Value| {
         let seq = events.len() as u128;
-        come_to(&tables, seq);
         let replica = Arc::new(ScriptedHistoryReplica {
             tables: tables.clone(),
             events: Mutex::new(events),
@@ -4812,13 +4844,6 @@ fn a_file_preview_asks_for_every_text_the_file_ever_held() {
 }
 
 /// One drive with its history at the server, for the previews of its reversals.
-/// The rows here have come as far as the server's event `seq`.
-fn come_to(tables: &Tables, seq: u128) {
-    tables.run("DELETE FROM files_head");
-    let head = json!({"id": DOMAIN, "domain": DOMAIN, "seq": seq.to_string(), "drives": []});
-    tables.put("files_head", head);
-}
-
 struct Drive {
     tables: Arc<Tables>,
     shelf: Arc<Shelf>,
@@ -4827,7 +4852,7 @@ struct Drive {
 
 impl Drive {
     fn new() -> Self {
-        let (tables, shelf) = (Arc::new(Tables::new()), Arc::new(Shelf::default()));
+        let (tables, shelf) = (held(), Arc::new(Shelf::default()));
         let door = Door::new(None, shelf.clone());
         let drive = Self {
             tables,
@@ -4860,18 +4885,8 @@ impl Drive {
         };
         (0..many).map(text).collect()
     }
-    /// What the server answers to a preview with the steps `plan`, when it has `steps` for a history
-    /// and the rows here are as new.
+    /// What the server answers to a preview with the steps `plan`, when it has `steps` for a history.
     fn preview(
-        &self,
-        steps: Vec<Value>,
-        plan: Value,
-    ) -> Result<Vec<serde_json::Map<String, Value>>, keeper_ports::ReplicaError> {
-        come_to(&self.tables, steps.len() as u128);
-        self.asked(steps, plan)
-    }
-    /// [`Drive::preview`], whatever number the rows here have come to.
-    fn asked(
         &self,
         steps: Vec<Value>,
         plan: Value,
@@ -5060,38 +5075,122 @@ fn the_name_of_a_notes_own_properties_excuses_nothing_elsewhere() {
         .is_err());
 }
 
-/// A folder that was moved among what is private, or marked, says so in rows that may not have come
-/// yet. The number of the last event says whether they have.
+/// The rows that make the folder `name` a private one.
+fn shut(name: &str) -> [(String, Value); 4] {
+    let (node, tag) = (id(&format!("n{name}")), id("tmark"));
+    [
+        (
+            "kg_nodes",
+            json!({"id": node, "kind": "Collection", "title": "Shut",
+                "properties": {}, "lifecycle": "active"}),
+        ),
+        (
+            "kg_file_refs",
+            json!({"entry_id": id(name), "graph": DOMAIN,
+                "node_id": node, "node_kind": "Collection"}),
+        ),
+        (
+            "kg_tags",
+            json!({"id": tag, "graph": DOMAIN, "text": "private"}),
+        ),
+        (
+            "kg_node_tags",
+            json!({"id": "nt", "graph": DOMAIN, "node_id": node, "tag_id": tag}),
+        ),
+    ]
+    .map(|(table, row)| (table.to_owned(), row))
+}
+
+fn is_unread(answer: &Result<Vec<Map<String, Value>>, keeper_ports::ReplicaError>) -> bool {
+    matches!(answer, Err(keeper_ports::ReplicaError::Remote { code, retryable: true, .. })
+        if code == crate::UNREAD)
+}
+
+/// A folder that was marked, or moved among what is private, says so in rows that may not have come
+/// yet: a preview waits for a whole round with the server.
 #[test]
 fn a_preview_waits_until_the_rows_here_are_as_new_as_the_servers() {
-    let drive = Drive::new();
-    let texts = drive.texts("file", 2);
-    drive.entry("file", "file.md", "root", texts.last());
-    let ask = || drive.asked(given("file", &texts), json!([back("file", &texts)]));
-    let is_behind = |what: &str| {
-        let error = ask().expect_err(what);
-        assert!(
-            matches!(&error, keeper_ports::ReplicaError::Remote { code, retryable: true, .. }
-                if code == "history_unread"),
-            "{what}: {error:?}"
-        );
+    let texts_in = |drive: &Drive| {
+        let texts = drive.texts("file", 2);
+        drive.entry("folder", "Folder", "root", None);
+        drive.entry("file", "file.md", "folder", texts.last());
+        let mut steps = given("file", &texts);
+        steps[0]["after_value"]["parent_id"] = json!(id("folder"));
+        (steps, json!([back("file", &texts)]))
     };
-    is_behind("no event of the drive is here");
-    come_to(&drive.tables, 1);
-    is_behind("the last event of the drive is not here");
-    come_to(&drive.tables, 2);
+    let drive = Drive::new();
+    let (steps, plan) = texts_in(&drive);
+    let ask = || drive.preview(steps.clone(), plan.clone());
     assert_eq!(ask().expect("all of it is here").len(), 1);
 
-    *drive.tables.newest.lock().expect("newest") = Some(7);
-    is_behind("the last event of the graph is not here");
+    drive.tables.is_unheard.store(true, Ordering::SeqCst);
+    let answer = ask();
+    assert!(
+        is_unread(&answer),
+        "the server answers no round: {answer:?}"
+    );
     std::thread::scope(|all| {
         all.spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(60));
-            let head = json!({"id": DOMAIN, "graph": DOMAIN, "graph_seq": "7"});
-            drive.tables.put("kg_head", head);
+            drive.tables.is_unheard.store(false, Ordering::SeqCst);
         });
         assert_eq!(ask().expect("it came while it was waited for").len(), 1);
     });
+
+    // The mark is at the server, and the row here is as it was.
+    *drive.tables.coming.lock().expect("coming") = shut("folder").to_vec();
+    let error = ask().expect_err("the round brings the mark");
+    assert!(
+        matches!(&error, keeper_ports::ReplicaError::Rejected { code, .. } if code == crate::CODE),
+        "{error:?}"
+    );
+
+    // A device that was not given the rows cannot tell.
+    let drive = Drive::new();
+    let (steps, plan) = texts_in(&drive);
+    drive.tables.granted.lock().expect("granted").clear();
+    let answer = drive.preview(steps, plan);
+    assert!(is_unread(&answer), "{answer:?}");
+}
+
+/// A deleted file is as good as any: its text is read when a preview needs it.
+#[test]
+fn a_deletion_of_a_file_nobody_read_here_can_be_undone() {
+    for (said, is_open) in [("Words.\n", true), ("Words #private\n", false)] {
+        let drive = Drive::new();
+        let mut texts = drive.texts("gone", 1);
+        let last = said.as_bytes().to_vec();
+        texts.push((content_id(&last), last.len()));
+        let mut there = drive.shelf.there.lock().expect("there");
+        there.insert(texts[1].0.clone(), last);
+        drop(there);
+        let (content, size) = &texts[1];
+        drive.tables.put(
+            "files_entries",
+            json!({"id": id("gone"), "parent_id": id("root"), "name": "gone.md", "kind": "file",
+                "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "deleted",
+                "content_id": content, "size": size}),
+        );
+        let mut steps = given("gone", &texts);
+        steps.push(op_delete_file(&id("gone"), 2, content));
+        let plan = json!([{"op": "restore", "id": id("gone"), "expected_revision": "3"}]);
+        for asked in ["the first time", "and again"] {
+            let answer = drive.preview(steps.clone(), plan.clone());
+            assert_eq!(answer.is_ok(), is_open, "{said:?} {asked}: {answer:?}");
+            assert!(!is_unread(&answer), "{said:?} {asked}: {answer:?}");
+        }
+    }
+}
+
+/// The text an open file has now is like its earlier ones: not to be had is not private.
+#[test]
+fn a_present_text_that_cannot_be_read_is_said_to_be_that_and_not_private() {
+    let drive = Drive::new();
+    let texts = drive.texts("file", 2);
+    drive.shelf.there.lock().expect("there").remove(&texts[1].0);
+    drive.entry("file", "file.md", "root", texts.last());
+    let answer = drive.preview(given("file", &texts), json!([back("file", &texts)]));
+    assert!(is_unread(&answer), "{answer:?}");
 }
 
 /// One text that cannot be read does not make another, which is private, a thing to ask for again.
@@ -5115,4 +5214,30 @@ fn a_file_known_to_be_private_is_said_to_be_that_whatever_else_cannot_be_read() 
             "{asked}: {error:?}"
         );
     }
+}
+
+/// A list of paths names a file as well as a field does.
+#[test]
+fn a_private_files_path_is_in_no_list_of_an_answer() {
+    let world = World::new();
+    world.folder("docs", "root", "Docs");
+    world.named("dopen", "open.md", "docs", "Words.\n", true);
+    world.named("dshut", "shut.md", "docs", "Words. #private\n", true);
+    let without = |answer: Value| {
+        let told = world.door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read")
+    };
+    let told = without(json!({"pinned": {
+        "arrived": ["Docs/open.md", "Docs/shut.md", "docs/SHUT.md"],
+        "failed": [["Docs/shut.md", "offline"], ["Docs/open.md", "offline"]],
+        "links": ["https://example.org/Docs/shut.md"],
+        "tags": ["Docs/shut.md"],
+    }}));
+    let open = json!({"pinned": {
+        "arrived": ["Docs/open.md"],
+        "failed": [["Docs/open.md", "offline"]],
+        "links": ["https://example.org/Docs/shut.md"],
+        "tags": ["Docs/shut.md"],
+    }});
+    assert_eq!(told, Some(open));
 }

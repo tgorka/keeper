@@ -1528,3 +1528,31 @@ fn an_entry_s_text_is_fetched_once_and_never_when_too_large() {
         assert_eq!(world.store.store_gets(), 1);
     }
 }
+
+/// A round brings what was pinned long ago. A verb tells of it in numbers: whoever called it asked
+/// about none of those files.
+#[cfg(feature = "module")]
+#[test]
+fn a_verb_tells_of_its_round_in_numbers() {
+    let world = World::new();
+    let dev = device(&world, "ana", "ana.1");
+    let folder = TempDir::new().expect("tempdir");
+    dev.files
+        .set_folder("notes", folder.path())
+        .expect("a folder for the drive");
+    let docs = Target::Entry(world.docs.clone());
+    dev.files.pin(&docs, &mut |_| {}).expect("pinned");
+    let text = b"nobody asked about this one";
+    let cid = world.store.seed(text);
+    let size = u64::try_from(text.len()).expect("size fits u64");
+    world
+        .server
+        .create_file("owner", &world.docs, "unasked.md", &cid, size);
+    dev.replica.sync_now();
+    let answer =
+        keeper_files::module::call(&dev.files, |_| Ok(serde_json::json!({}))).expect("it answers");
+    let round = answer["round"].as_object().expect("a round");
+    assert!(round.values().all(serde_json::Value::is_number), "{answer}");
+    assert_eq!(answer["round"]["arrived"], 1, "{answer}");
+    assert!(!answer.to_string().contains("unasked"), "{answer}");
+}

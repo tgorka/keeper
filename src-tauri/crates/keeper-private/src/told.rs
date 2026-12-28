@@ -19,6 +19,12 @@ const PAGING: [&str; 5] = ["after", "before", "cursor", "next", "previous"];
 /// Sentences keeper or an agent wrote, which name a file by its path in words.
 const SENTENCES: [&str; 5] = ["detail", "error_sentence", "note", "sentence", "summary"];
 
+/// Lists of words: a tag may be called as a folder is.
+const WORDS: [&str; 2] = ["tag", "tags"];
+
+/// The longest text looked at for being a path.
+const LONGEST_PATH: usize = 4096;
+
 /// The longest text looked at for an id inside of it: a locator, a link.
 const LOCATOR: usize = 512;
 
@@ -85,6 +91,24 @@ impl Sight<'_> {
             || self.hidden.contents.contains(text)
             || (SENTENCES.contains(&key) && self.hidden.path_in(text))
             || (self.from_elsewhere && has_the_mark(text))
+    }
+
+    /// Whether `value`, a member of a list, is the path of what is left out or of something in
+    /// it: such a list tells files by their paths alone. A pair, a path and what became of it,
+    /// goes whole.
+    fn is_path_out(&self, value: &Value) -> bool {
+        let is_out = |value: &Value| {
+            value.as_str().is_some_and(|text| {
+                text.len() <= LONGEST_PATH
+                    && text.contains(['/', '.'])
+                    && !text.contains('\n')
+                    && self.hidden.at_path(None, text).is_some()
+            })
+        };
+        match value {
+            Value::Array(pair) => pair.iter().any(is_out),
+            value => is_out(value),
+        }
     }
 
     /// Whether the fields of one object say something of what is left out,
@@ -228,7 +252,7 @@ impl Sight<'_> {
             .is_some_and(|cid| self.content_blocked(cid, before_name, before_size, holds_none));
         let before_val_blocked = fields
             .get("before_value")
-            .is_some_and(|val| !val.is_null() && self.tells_in(val, holds_none));
+            .is_some_and(|val| !val.is_null() && self.tells_in("", val, holds_none));
         if before_cid_blocked || before_val_blocked {
             if fields.contains_key("before_revision") {
                 fields.insert("before_revision".to_owned(), Value::Null);
@@ -244,22 +268,23 @@ impl Sight<'_> {
 
     /// Whether anything in `value` says something of what is left out.
     pub(crate) fn tells(&self, value: &Value) -> bool {
-        self.tells_in(value, false)
+        self.tells_in("", value, false)
     }
 
-    fn tells_in(&self, value: &Value, inherited_holds_none: bool) -> bool {
+    fn tells_in(&self, key: &str, value: &Value, inherited_holds_none: bool) -> bool {
         match value {
             Value::String(text) => self.text("", text),
-            Value::Array(all) => all
-                .iter()
-                .any(|value| self.tells_in(value, inherited_holds_none)),
+            Value::Array(all) => all.iter().any(|value| {
+                (!WORDS.contains(&key) && self.is_path_out(value))
+                    || self.tells_in(key, value, inherited_holds_none)
+            }),
             Value::Object(fields) => {
                 let holds_none = inherited_holds_none || self.entry_holds_none(fields);
                 self.object(fields, holds_none)
                     || fields.iter().any(|(key, value)| match value {
                         Value::String(_) => false,
                         value => {
-                            !PAGING.contains(&key.as_str()) && self.tells_in(value, holds_none)
+                            !PAGING.contains(&key.as_str()) && self.tells_in(key, value, holds_none)
                         }
                     })
             }
@@ -270,15 +295,16 @@ impl Sight<'_> {
     /// `value` without the members of its lists that say something of what is
     /// left out; `None` when it is itself about that.
     pub(crate) fn without(&self, value: Value) -> Option<Value> {
-        self.without_in(value, false)
+        self.without_in("", value, false)
     }
 
-    fn without_in(&self, value: Value, inherited_holds_none: bool) -> Option<Value> {
+    fn without_in(&self, key: &str, value: Value, inherited_holds_none: bool) -> Option<Value> {
         match value {
             Value::String(text) if self.text("", &text) => None,
             Value::Array(all) => Some(Value::Array(
                 all.into_iter()
-                    .filter_map(|value| self.without_in(value, inherited_holds_none))
+                    .filter(|value| WORDS.contains(&key) || !self.is_path_out(value))
+                    .filter_map(|value| self.without_in(key, value, inherited_holds_none))
                     .collect(),
             )),
             Value::Object(mut fields) => {
@@ -334,12 +360,13 @@ impl Sight<'_> {
                 }
                 if key == "properties" {
                     let stripped = strip_generated_properties(value);
-                    kept.insert(key, self.without_in(stripped, inherited_holds_none)?);
+                    let stripped = self.without_in(&key, stripped, inherited_holds_none)?;
+                    kept.insert(key, stripped);
                     continue;
                 }
             }
             let had = value.as_array().map(Vec::len);
-            let value = self.without_in(value, inherited_holds_none)?;
+            let value = self.without_in(&key, value, inherited_holds_none)?;
             if let (true, Some(had), Some(now)) = (
                 key == "ops" || key == "operations",
                 had,

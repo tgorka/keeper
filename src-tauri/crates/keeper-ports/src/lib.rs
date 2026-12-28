@@ -676,6 +676,14 @@ pub trait Replica: Send + Sync {
     ) -> Result<CommandResult, ReplicaError>;
     /// Run a round now rather than at the next heartbeat.
     fn sync_now(&self);
+    /// Run whole rounds that begin after this call, until the server answered
+    /// one and had nothing more to send: `true` says that the file holds what
+    /// the server had for this replica's units when this was called. `false`
+    /// when `gives_up`, asked every now and then, said so first, when this
+    /// replica reaches no server, and from one that does not tell.
+    fn caught_up(&self, _gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        Ok(false)
+    }
     /// Lock-free atomic source-change generation (`even` = idle, `odd` = SQLite
     /// write or apply commit in progress). Advances before and after every
     /// local, pull, and realtime SQLite commit without touching watch channels

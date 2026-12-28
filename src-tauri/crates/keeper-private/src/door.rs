@@ -92,17 +92,11 @@ const FETCH_LOOKS: Duration = Duration::from_secs(2);
 const HISTORY_LOOKS: Duration = Duration::from_secs(20);
 /// How long a preview waits for the rows here to come as far as the server's.
 const CATCH_UP: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
-const CATCH_UP_LOOK: Duration = Duration::from_millis(50);
-/// Where the server tells what happened after a number, and where the rows here keep the last one.
-const HEADS: [(&str, &str); 2] = [
-    (
-        "files.history",
-        "SELECT seq AS seq FROM files_head WHERE id = ?1",
-    ),
-    (
-        "graph.history",
-        "SELECT graph_seq AS seq FROM kg_head WHERE id = ?1",
-    ),
+/// The rows a preview is judged by: which files there are and where they lie, and the marks the
+/// graph gives them.
+const JUDGED_BY: [(&str, &str); 2] = [
+    ("files_head", "files_domain"),
+    ("kg_nodes", keeper_graph_protocol::scope::GRAPH_VARIABLE),
 ];
 /// How long nothing is asked for after the server gave nothing.
 const RESTS: Duration = Duration::from_secs(1);
@@ -2253,59 +2247,21 @@ impl Lesser {
         Ok((!history.incomplete).then_some(history))
     }
 
-    /// What a reversal would do, whole or not at all: a preview with a part left out
-    /// would say that there is one. Whatever cannot be read or proved open is refused.
     /// Wait until the rows here are as new as the server's were when this was asked: a place or a
     /// mark that has not come yet would let through what is private by now.
     fn catch_up(&self) -> Result<(), ReplicaError> {
         let started = Instant::now();
-        for (operation, sql) in HEADS {
-            let here = || -> Result<String, ReplicaError> {
-                let rows = self.inner.query(sql, &[json!(self.domain)])?;
-                let seq = rows.first().and_then(|row| row.get("seq")?.as_str());
-                Ok(seq.unwrap_or("0").to_owned())
-            };
-            let mut top = here()?;
-            let mut is_whole = false;
-            for _ in 0..HISTORY_PAGES {
-                let mut params = json!({"version": 1, "after": top, "limit": HISTORY_LIMIT});
-                if operation == keeper_graph_protocol::wire::HISTORY {
-                    // The graph's own questions say it, also where there is none.
-                    params["context_id"] = Value::Null;
-                }
-                let pages = match self.inner.remote_query(operation, params) {
-                    Ok(pages) => pages,
-                    // It gives none of them to this device, and none are here.
-                    Err(ReplicaError::Remote { code, .. }) if code == "forbidden" && top == "0" => {
-                        is_whole = true;
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                };
-                let scanned = pages
-                    .first()
-                    .and_then(|page| page.get("scanned_through")?.as_str())
-                    .filter(|seq| is_canonical_decimal(seq) && cmp_decimal(seq, &top).is_ge());
-                let Some(scanned) = scanned else {
-                    break;
-                };
-                if scanned == top {
-                    is_whole = true;
-                    break;
-                }
-                top = scanned.to_owned();
-            }
-            while is_whole && cmp_decimal(&here()?, &top).is_lt() {
-                if self.door.is_over() || started.elapsed() > CATCH_UP {
-                    is_whole = false;
-                    break;
-                }
-                self.inner.sync_now();
-                std::thread::sleep(CATCH_UP_LOOK);
-            }
-            cancel::check()?;
-            if !is_whole {
-                return Err(unread("this device is not as far as the server yet"));
+        let is_late = || self.door.is_over() || started.elapsed() > CATCH_UP;
+        let is_caught_up = self.inner.caught_up(&is_late)?;
+        cancel::check()?;
+        if !is_caught_up {
+            return Err(unread("this device is not as far as the server yet"));
+        }
+        for (table, variable) in JUDGED_BY {
+            if !self.inner.granted(table, variable)?.contains(&self.domain) {
+                return Err(unread(
+                    "this device does not hold what tells private files apart",
+                ));
             }
         }
         Ok(())
@@ -2319,7 +2275,9 @@ impl Lesser {
         roles: Roles,
         size: Option<u64>,
     ) -> Option<bool> {
-        if hidden.contents.contains(content) {
+        // A text nobody read is left out like a private one, and may turn out to be open.
+        let is_known = roles.is_none() || self.door.judged.has(content);
+        if is_known && hidden.contents.contains(content) {
             Some(false)
         } else if roles.is_none() {
             Some(!self.door.judged.is_all_private(content))
@@ -2328,6 +2286,8 @@ impl Lesser {
         }
     }
 
+    /// What a reversal would do, whole or not at all: a preview with a part left out
+    /// would say that there is one. Whatever cannot be read or proved open is refused.
     fn filter_preview_reversal(
         &self,
         operation_id: &str,
@@ -2411,14 +2371,12 @@ impl Lesser {
 
             // What was not read yet is left out, too, the file and its text, and may turn out to be
             // open.
-            let unread_here: HashSet<&str> =
-                hidden.unread.iter().map(|u| u.entry.as_str()).collect();
             let mut to_warm: Vec<Unread> = Vec::new();
             let mut seen_warm: HashSet<String> = HashSet::new();
             for (eid, cid, roles, size) in &checked_contents {
                 let is_known = roles.is_none() || self.door.judged.has(cid);
                 // What is known needs no further look.
-                let is_shut = hidden.entries.contains(eid) && !unread_here.contains(eid.as_str());
+                let is_shut = hidden.entries.contains(eid) && !hidden.waiting.contains(eid);
                 let is_open = self.is_open_text(&hidden, cid, *roles, *size);
                 if is_shut || (is_known && is_open == Some(false)) {
                     return Err(private());
@@ -2702,6 +2660,10 @@ impl Replica for Lesser {
 
     fn sync_now(&self) {
         self.inner.sync_now();
+    }
+
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        self.inner.caught_up(gives_up)
     }
 
     fn source_write_gen(&self) -> u64 {
