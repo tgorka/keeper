@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { workBegan } from "@/lib/draft-writes";
+import { KEPT } from "@/lib/field-marks";
 import { newElementId } from "@/lib/keeperbook/format";
 import { TEXT_SIZES } from "@/lib/keeperbook/page-style";
 import { ELEMENT_ATTRIBUTE, type PageView } from "@/lib/keeperbook/tools";
@@ -374,6 +375,7 @@ export function TextEditor(props: TextEditorProps) {
     <>
       {/* biome-ignore lint/a11y/useSemanticElements: only an editable element keeps links, bold and wrapped lines */}
       <div
+        {...KEPT}
         ref={ref}
         {...{ [ELEMENT_ATTRIBUTE]: element.id }}
         contentEditable

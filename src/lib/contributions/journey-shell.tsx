@@ -13,6 +13,7 @@ import {
   type ReactNode,
   Suspense,
   useEffect,
+  useMemo,
 } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
@@ -187,6 +188,15 @@ function Line() {
       <LateLine />
     </Suspense>
   ) : null;
+}
+
+/** Loads what a menu waits for before it is asked for: once the map has drawn, and the window has nothing to do. The press asks again for what did not come. */
+function AheadOfPress({ load }: { load(): Promise<unknown> }) {
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  useEffect(() => {
+    if (drawn) return whenIdle(() => void load().catch(logFailure("journey.aheadOfPress")));
+  }, [drawn, load]);
+  return null;
 }
 
 /** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
@@ -445,7 +455,13 @@ export const detachedJourneyShell: JourneyShell = {
  * one shows the same flags for what is on the map, and none of a feature's: their feeds read what the
  * window gate keeps to the app window (JP/AD-3).
  */
-export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
+export function DesktopJourneyView({
+  accounts,
+  ...props
+}: Omit<JourneyViewProps, "shell"> & {
+  /** The person's accounts for Options, from the window whose dialogs ask about them: no other loads them. */
+  accounts?: JourneyShell["accounts"];
+}) {
   useEffect(() => {
     let live = true;
     void uiOpenFilesInWindowGet()
@@ -458,13 +474,14 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
     };
   }, []);
   const phone = onPhone();
+  const appShell = useMemo(() => ({ ...desktopJourneyShell, accounts }), [accounts]);
   const shell = props.detached
     ? detachedJourneyShell
     : phone
       ? platformStore.getState().tablet
         ? tabletJourneyShell
         : phoneJourneyShell
-      : desktopJourneyShell;
+      : appShell;
   const Feeds = phone ? phonePlaceFeeds() : placeFeeds();
   const defaultRecovery = phone ? baseJourneyRecovery : desktopJourneyRecovery;
   return (
@@ -474,6 +491,7 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
         shell={shell}
         recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
       />
+      {shell.accounts && <AheadOfPress load={shell.accounts} />}
       {!props.detached && (
         <FeedsBoundary>
           <Suspense fallback={null}>

@@ -1,4 +1,5 @@
 import { lazy, type MouseEvent, Suspense, useCallback, useEffect, useState } from "react";
+import { AccountDialogs } from "@/components/account/account-dialogs";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatsRoom } from "@/components/layout/chats-room";
 import { PanelStrip } from "@/components/layout/panel-strip";
@@ -508,6 +509,7 @@ export function AppShell() {
         </div>
       </div>
 
+      <AccountDialogs />
       {verificationMounted && (
         <Suspense fallback={null}>
           <LazyDeviceVerificationDialog />
@@ -530,12 +532,12 @@ export function AppShell() {
       )}
       {newChatMounted && (
         <Suspense fallback={null}>
-          <LazyNewChatDialog />
+          <LazyNewChatDialog key={editors} />
         </Suspense>
       )}
       {transcriptMounted && (
         <Suspense fallback={null}>
-          <LazyTranscribeAFileHost />
+          <LazyTranscribeAFileHost key={editors} />
         </Suspense>
       )}
       {commandPaletteMounted && (

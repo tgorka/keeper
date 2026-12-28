@@ -9,6 +9,7 @@ import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
 import { conversationRoom } from "@/lib/ipc/messenger/window";
+import { nameAccount, readEndsAgain } from "@/lib/kept-accounts";
 import type { RoomRef } from "@/lib/people/contract";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { attachmentsStore } from "@/lib/stores/attachments";
@@ -58,6 +59,8 @@ export function readRoomAgain(): void {
  * not answered yet, and so is what waits here for its threads, in whichever room.
  */
 export function accountEnded(accountId: string): void {
+  // The main window noted whether what was typed for it goes as well.
+  readEndsAgain();
   outboxStore.getState().clearAccount(accountId);
   if (following?.accountId === accountId) following.ended();
 }
@@ -77,6 +80,7 @@ export function followRoom({ accountId, roomId }: RoomRef): Followed {
     const asking = lives;
     try {
       const one = await conversationRoom(accountId, roomId);
+      if (one !== null) nameAccount(accountId, one.accountUserId);
       // Gone, and with it whose it was: its account may have signed out.
       if (!stopped && asking === lives) oneRoomStore.setState({ one, here: one !== null });
     } catch (raw: unknown) {

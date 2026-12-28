@@ -44,6 +44,7 @@ import { Label } from "@/components/ui/label";
 import { Lamp, type LampState } from "@/components/ui/lamp";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Separator } from "@/components/ui/separator";
+import { KEPT } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 
@@ -282,11 +283,18 @@ const KeeperAlert = createComponentImplementation(AlertApi, ({ props }) => {
 // Input and action
 // ---------------------------------------------------------------------------
 
+/** Whether the panels' store saves what is typed here: it has what is bound below `/draft` (`a2ui-mirror.ts`), and nothing else. */
+function isSavedBelowDraft(value: unknown): boolean {
+  const path = typeof value === "object" && value !== null && "@path" in value && value["@path"];
+  return typeof path === "string" && path.startsWith("/draft/");
+}
+
 const KeeperTextField = createComponentImplementation(
   TextFieldApi,
-  ({ props, accessibilityRef, validationErrorsRef }) => {
+  ({ props, context, accessibilityRef, validationErrorsRef }) => {
     const inputId = useId();
     const readOnly = useContext(A2uiReadOnlyContext);
+    const isSaved = isSavedBelowDraft(context.componentModel.properties.value);
     const errors = errorsOf(props.validationErrors);
     const helperText = asText(props.helperText);
     if (readOnly) {
@@ -296,6 +304,7 @@ const KeeperTextField = createComponentImplementation(
       <div className="flex flex-col gap-1.5">
         <Label htmlFor={inputId}>{asText(props.label)}</Label>
         <Input
+          {...(isSaved && KEPT)}
           ref={accessibilityRef}
           id={inputId}
           type="text"

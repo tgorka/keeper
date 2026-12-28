@@ -2,6 +2,7 @@ import { type FormEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
 
 /**
@@ -67,6 +68,7 @@ export function RenamePanel({
   return (
     <form noValidate onSubmit={submit} className="flex flex-col gap-2 px-2 pb-2">
       <Input
+        {...savedWhen(draft === null)}
         data-first-focus=""
         aria-label="Name"
         aria-invalid={problem !== null}

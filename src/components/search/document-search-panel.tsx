@@ -22,6 +22,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { HighlightedBody } from "@/components/search/search-result-list";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { useNotesSearch } from "@/hooks/use-notes-search";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { goToView } from "@/lib/go-to-view";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
@@ -161,6 +162,7 @@ export function DocumentSearchPanel({
     <div className="flex min-h-0 flex-col gap-3">
       <InputGroup>
         <InputGroupInput
+          {...NOTHING_TO_KEEP}
           autoFocus
           placeholder="Search notes"
           value={query}

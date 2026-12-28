@@ -3,7 +3,8 @@
  * `tag::normalise` folds them, property keys as `value::property_key` admits them.
  */
 import { describe, expect, it } from "vitest";
-import { characters, filterKey, normaliseTag, parsePropertyFilter } from "./find-rules";
+import { filterKey, normaliseTag, parsePropertyFilter } from "./find-rules";
+import { characters } from "./find-words";
 
 describe("normaliseTag", () => {
   it("folds as the protocol's normalise does", () => {

@@ -149,7 +149,7 @@ export function SessionView({
   };
   const bindDraft = useKeptDraft(() =>
     (sending.current > 0 && draftVersion.current <= sendingVersion.current) ||
-    written.current === ""
+    written.current.trim() === ""
       ? null
       : {
           key: draftKey,
@@ -834,7 +834,7 @@ export function SessionView({
                 onDraftChange={(body) => {
                   if (body === written.current) return;
                   written.current = body;
-                  if (body !== "") {
+                  if (body.trim() !== "") {
                     const holder = ensureDraftWords();
                     draftVersion.current += 1;
                     void holder.turn;

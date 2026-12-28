@@ -39,6 +39,8 @@ const COMPONENTS = resolve(dirname(fileURLToPath(import.meta.url)), "../componen
  * entry says why. Adding one is a review decision.
  */
 const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
+  "account/account-dialogs":
+    "the questions about an account, which the shell mounts once for whoever asks: the menu and Options of the map (all-in-river story 4.2)",
   "layout/pane-header": "the header every pane and panel composes its row into (AD-104)",
   "layout/fold-strip": "the folded strip every surface column and panel shares",
   "layout/surface-column": "the foldable, resizable column every surface is built from",
@@ -288,7 +290,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(59);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(60);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

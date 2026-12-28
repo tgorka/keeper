@@ -4,16 +4,20 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { IconHint } from "@/components/ui/tooltip";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { plain } from "@/lib/people/people";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export function InlineEdit({
+  room,
   label,
   value,
   empty,
   required = false,
   save,
 }: {
+  /** The room it is of. */
+  room: { accountId: string; roomId: string };
   label: string;
   value: string | null;
   /** What stands there while there is no value. */
@@ -25,11 +29,26 @@ export function InlineEdit({
 }) {
   const id = useId();
   const [draft, setDraft] = useState<string | null>(null);
+  /** What stood there as the field was opened: somebody else may change it under it, and that is not typed. */
+  const [seed, setSeed] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const change = useRef<HTMLButtonElement>(null);
   const editing = draft !== null && save !== null;
   const text = draft?.trim() ?? "";
+  const kept = useKeptField(
+    {
+      of: JSON.stringify([room.accountId, room.roomId, label]),
+      account: room.accountId,
+      name: value ? `${label} of a room, now “${value}”` : `${label} of a room`,
+      text: editing ? draft : null,
+      base: editing ? seed : (value ?? ""),
+    },
+    (text) => {
+      setSeed(value ?? "");
+      setDraft(text);
+    },
+  );
 
   // The focus goes back to the button the field came from.
   const was = useRef(false);
@@ -62,7 +81,7 @@ export function InlineEdit({
   const acting = useRef(false);
   const submit = async () => {
     if (save === null || acting.current || (required && text === "")) return;
-    if (text === (value ?? "")) {
+    if (draft === seed || text === (value ?? "")) {
       close();
       return;
     }
@@ -71,6 +90,7 @@ export function InlineEdit({
     setError(null);
     try {
       await save(text);
+      kept.settle();
       close();
     } catch (raw) {
       setError(plain(syncErrorMessage(raw, `The ${label.toLowerCase()} was not changed.`)));
@@ -103,7 +123,10 @@ export function InlineEdit({
               size="icon"
               className="shrink-0"
               aria-label={changeName}
-              onClick={() => setDraft(value ?? "")}
+              onClick={() => {
+                setSeed(value ?? "");
+                setDraft(value ?? "");
+              }}
             >
               <Pencil aria-hidden="true" />
             </Button>
@@ -125,6 +148,7 @@ export function InlineEdit({
         {label}, for everyone in the room
       </label>
       <Input
+        {...kept.field}
         id={`${id}-field`}
         autoFocus
         value={draft}

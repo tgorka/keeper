@@ -12,8 +12,10 @@ import {
 import { followEdits, keptDrafts } from "@/lib/close-edits";
 import type { FailedDraftVm } from "@/lib/ipc/gen/FailedDraftVm";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
+import { hasAccount, isOffered } from "@/lib/kept-accounts";
 import { discardDraft, type KeptDraft } from "@/lib/kept-drafts";
-import { keptTextsStore, letGo, typedAt, UNKNOWN } from "@/lib/kept-texts";
+import { keptTextsStore, letGo, TYPED, typedAt, UNKNOWN } from "@/lib/kept-texts";
+import { useAccountsStore } from "@/lib/stores/accounts";
 
 const labels = {
   session: "Agent session",
@@ -22,6 +24,9 @@ const labels = {
   file: "File",
   message: "Message",
 };
+
+/** Where what was typed is no file's and no note's: it was to be sent. */
+const UNSENT = new Set([TYPED, "session", "message", "drafted"]);
 
 /**
  * Pure recovery UI for unsaved text and failed-save alerts, shared by both the main
@@ -36,13 +41,17 @@ export function KeptTextView({ hidden = false }: { hidden?: boolean }) {
   const ofNobody = useStore(keptTextsStore, (state) => state.ofNobody);
   const failedDrafts = useStore(keptTextsStore, (state) => state.failedDrafts);
   const activeTurn = turn ?? UNKNOWN;
-  const drafts = allDrafts.filter((draft) => draft.turn === activeTurn);
-  if (hidden || (failedDrafts.length === 0 && drafts.length + offers.length === 0)) return null;
+  // What was typed for an account is that account's: it waits here until they are signed in again.
+  const accounts = useAccountsStore((state) => state.accounts);
+  const isShown = ({ nodeId }: { nodeId: string }) => isOffered(nodeId, accounts);
+  const drafts = allDrafts.filter((draft) => draft.turn === activeTurn && isShown(draft.words));
+  const shown = offers.filter(isShown);
+  if (hidden || (failedDrafts.length === 0 && drafts.length + shown.length === 0)) return null;
   return (
     <>
       {failedDrafts.length > 0 && <FailedDraftsAlert failedDrafts={failedDrafts} />}
-      {drafts.length + offers.length > 0 && (
-        <Recovery key={activeTurn} drafts={drafts} offers={offers} ofNobody={ofNobody} />
+      {drafts.length + shown.length > 0 && (
+        <Recovery key={activeTurn} drafts={drafts} offers={shown} ofNobody={ofNobody} />
       )}
     </>
   );
@@ -80,6 +89,10 @@ function Recovery({
   ofNobody: boolean;
 }) {
   const [confirm, setConfirm] = useState<KeptDraft | KeptTextVm | null>(null);
+  const hasFiles = offers.some(({ domain }) => !UNSENT.has(domain));
+  const hasTyped = offers.some(({ domain }) => UNSENT.has(domain));
+  // Of a text of an account keeper knows whose it is, whoever is signed in to the agents server.
+  const isOfUnknown = ofNobody && offers.some(({ nodeId }) => !hasAccount(nodeId));
   return (
     <Dialog onOpenChange={() => setConfirm(null)}>
       <DialogTrigger asChild>
@@ -93,11 +106,12 @@ function Recovery({
           <DialogDescription>
             {drafts.length > 0 &&
               "These unsaved drafts are kept on this computer until you return to them or discard them. "}
-            {offers.length > 0 &&
+            {hasFiles &&
               "The texts of files and notes are kept on this computer: open a file to go on with its text. "}
-            {offers.length > 0 &&
-              ofNobody &&
-              "They were typed here before anybody was signed in, so keeper does not know whose they are."}
+            {hasTyped &&
+              "What was typed and never sent or saved is kept here to copy from: keeper sends and saves none of it by itself. "}
+            {isOfUnknown &&
+              "Nobody is signed in to the agents server, so keeper cannot tell who typed what is here."}
           </DialogDescription>
         </DialogHeader>
         {[
