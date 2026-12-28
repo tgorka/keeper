@@ -125,7 +125,11 @@ impl World {
     }
 
     fn node_of(&self, name: &str, kind: &str) {
-        self.node(name, kind, json!({}));
+        self.node_with(name, kind, json!({}));
+    }
+
+    fn node_with(&self, name: &str, kind: &str, more: Value) {
+        self.node(name, kind, more);
         self.tables.put(
             "kg_file_refs",
             json!({"entry_id": id(name), "graph": DOMAIN, "node_id": id(&format!("n{name}")),
@@ -162,6 +166,11 @@ impl World {
 
     /// The five notes every table is looked through with.
     fn five() -> Self {
+        Self::five_with(&json!({}))
+    }
+
+    /// The same, each with a node of these `properties`.
+    fn five_with(properties: &Value) -> Self {
         let world = Self::new();
         world.folder("folder", "root", "folder");
         for (name, text, here) in [
@@ -172,7 +181,7 @@ impl World {
             ("open", OPEN, true),
         ] {
             world.file(name, "folder", text, here);
-            world.node_of(name, "Resource");
+            world.node_with(name, "Resource", json!({"properties": properties}));
             world.tag(name, "work");
             world.tag(name, &format!("only{name}"));
         }
@@ -389,6 +398,24 @@ fn a_mark_on_a_folder_or_a_collection_covers_what_lies_in_it() {
         &json!({"drive": "notes", "path": "a.md", "to": "folder/a.md"}),
         true
     ));
+}
+
+/// That a text is the person's own writing (`keeper:written`) is one thing, and that nobody else is
+/// to read it another: a note that loses the first, or never had it, is as closed as before.
+#[test]
+fn a_private_note_is_closed_whether_or_not_it_is_marked_as_the_persons_own_writing() {
+    for properties in [
+        json!({}),
+        json!({"keeper:written": false}),
+        json!({"keeper:written": true}),
+    ] {
+        let world = World::five_with(&properties);
+        for table in ["files_entries", "kg_nodes", "kg_edges", "kg_file_refs"] {
+            quiet(&format!("{table}, {properties}"), &world.all(table));
+        }
+        assert!(world.sees("open"), "{properties}");
+        assert!(world.ids("kg_nodes").contains(&id("nopen")));
+    }
 }
 
 #[test]
