@@ -10,8 +10,10 @@ import "./accounts-in-options.css";
 import { Check, ChevronRight, type LucideIcon, Plus } from "lucide-react";
 import {
   createContext,
+  isValidElement,
   type KeyboardEvent,
   type MouseEvent,
+  type ReactElement,
   type ReactNode,
   useContext,
   useEffect,
@@ -39,6 +41,8 @@ import {
   signOutAct,
   verifyAct,
 } from "@/lib/account-acts";
+import { accountHueVar } from "@/lib/account-hue";
+import { homeserverLabel } from "@/lib/account-initials";
 import type { AccountVm } from "@/lib/ipc/client";
 import { followPresses, meantForAnother } from "@/lib/presses";
 import { useAccountStore } from "@/lib/stores/account";
@@ -119,7 +123,18 @@ function AccountInOptions({ account }: { account: AccountVm }) {
         .filter((word) => word !== null)
         .join(", ");
   return (
-    <Unfolding label={userId} said={said} gone={!here}>
+    <Unfolding
+      label={userId}
+      mark={
+        <span
+          className="accounts-hue"
+          style={{ backgroundColor: accountHueVar(account.hueIndex) }}
+        />
+      }
+      said={said}
+      under={homeserverLabel(account.homeserverUrl)}
+      gone={!here}
+    >
       {chats && <Press act={filterAct(account, filtered)} />}
       <Press act={settingsAct(false)} />
       {unverified && <Press act={verifyAct(account)} />}
@@ -135,15 +150,18 @@ function Item({
   label,
   mark: Mark,
   said,
+  under,
   end,
   className,
   onPress,
   ...aria
 }: {
   label: string;
-  mark?: LucideIcon;
+  mark?: LucideIcon | ReactElement;
   /** Words at its right, which are part of what it is called. */
   said?: string;
+  /** The line under it, in the place of `said`: one stands there always, so that no row grows or shrinks. */
+  under?: string;
   end?: ReactNode;
   className?: string;
   disabled?: boolean;
@@ -167,11 +185,14 @@ function Item({
         if (aria.role === "menuitem" || !aria["aria-disabled"]) onPress();
       }}
     >
-      <span className="journey-context-icon" aria-hidden>
-        {Mark !== undefined && <Mark className="size-3.5" />}
+      <span className="journey-context-icon accounts-mark" aria-hidden>
+        {isValidElement(Mark) ? Mark : Mark !== undefined && <Mark className="size-3.5" />}
       </span>
-      <span className="journey-context-label">{label}</span>
-      {said !== undefined && said !== "" && <span className="accounts-said">{said}</span>}
+      <span className="journey-context-label">
+        {label}
+        {under !== undefined && <span className="accounts-under">{said || under}</span>}
+      </span>
+      {under === undefined && said !== undefined && <span className="accounts-said">{said}</span>}
       {aria.role !== "menuitem" && aria["aria-checked"] && (
         <Check className="journey-context-check size-3.5" aria-hidden />
       )}
@@ -189,7 +210,7 @@ function Press({ act: { label, mark, on, danger, run } }: { act: AccountPress })
       label={label}
       mark={mark}
       // The menu is dark in either theme, and so is its red.
-      className={danger ? "dark text-destructive" : undefined}
+      className={danger ? "dark accounts-danger" : undefined}
       onPress={() => leave(run)}
     />
   ) : (
@@ -237,12 +258,14 @@ function Unfolding({
   label,
   mark,
   said,
+  under: beneath,
   gone = false,
   children,
 }: {
   label: string;
-  mark?: LucideIcon;
+  mark?: LucideIcon | ReactElement;
   said?: string;
+  under?: string;
   gone?: boolean;
   children: ReactNode;
 }) {
@@ -277,6 +300,7 @@ function Unfolding({
         label={label}
         mark={mark}
         said={said}
+        under={beneath}
         end={<ChevronRight className="accounts-fold size-3.5" aria-hidden />}
         onPress={() => setOpen(!open)}
       />

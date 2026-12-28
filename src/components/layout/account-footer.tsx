@@ -50,6 +50,7 @@ import {
   VERIFY_NEEDED_WORD,
 } from "@/lib/account-acts";
 import { accountHueVar } from "@/lib/account-hue";
+import { homeserverLabel } from "@/lib/account-initials";
 import type { AccountVm, ConnectionStatus } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountStatus } from "@/lib/stores/account-status";
@@ -62,16 +63,6 @@ interface AccountFooterProps {
 }
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
-/** The homeserver host for a resolved homeserver URL, or the raw string when it
- * cannot be parsed as a URL. */
-function homeserverLabel(homeserverUrl: string): string {
-  try {
-    return new URL(homeserverUrl).host;
-  } catch {
-    return homeserverUrl;
-  }
-}
-
 /**
  * The sync glyph, a passive projection of the account's connection status: no
  * batch yet (`undefined`) → a syncing spinner; `offline` → a gray offline
