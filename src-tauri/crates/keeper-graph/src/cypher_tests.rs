@@ -820,6 +820,150 @@ async fn agents_never_take_the_person_s_place() {
     }
 }
 
+/// What is logged on this thread while the guard lives.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn begin() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writes = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writes.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines so far, taken.
+    fn lines(&self) -> Vec<String> {
+        let bytes = std::mem::take(&mut *self.0.lock().expect("the log"));
+        let text = String::from_utf8(bytes).expect("text");
+        text.lines().map(str::to_owned).collect()
+    }
+}
+
+/// A query that took long says in the log where its time went, also when it got no answer, and one
+/// that got no turn says so. None says what was asked for, and a quick one says nothing.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_slow_query_says_where_its_time_went() {
+    let w = World::of(harbour());
+    let (log, _guard) = Log::begin();
+    let query = "MATCH (n {title: $title}) WHERE n.name <> 'Żółć' RETURN n";
+    let input = json!({"target": target(), "query": query, "params": r#"{"title": "Tides"}"#});
+    let input: Cypher = serde_json::from_value(input).expect("an input");
+    let ask = |source: &Source, begun: Option<Instant>, input: &Cypher| {
+        let begun = begun.expect("a time");
+        let off = Arc::default();
+        cypher(source, &Call { begun, off }, input, None)
+    };
+    let here = w.source();
+    let long_ago = || Instant::now().checked_sub(Duration::from_millis(700));
+    let quick = Instant::now().checked_add(Duration::from_secs(60));
+    // The graph is read first, however long that takes here.
+    ask(&here, quick, &input).expect("an answer");
+    log.lines();
+
+    ask(&here, quick, &input).expect("an answer");
+    assert_eq!(log.lines(), [""; 0], "however busy this machine is");
+
+    ask(&here, long_ago(), &input).expect("an answer");
+    let slow = log.lines();
+    let [line] = &slow[..] else {
+        panic!("one line: {slow:?}");
+    };
+    let said = |name: &str| -> u64 {
+        let (_, rest) = line.split_once(&format!("{name}=")).expect(name);
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().expect(name)
+    };
+    assert!(said("waited_ms") >= 700, "{line}");
+    assert!(
+        said("graph_ms") < 60_000 && said("ran_ms") < 60_000,
+        "{line}"
+    );
+    let named = format!("domain={DB} query=c8b3e2cb check=false");
+    assert!(
+        line.contains("a slow query") && line.contains(&named),
+        "{line}"
+    );
+
+    // What a person has typed so far has not even that name.
+    let mut typed = input.clone();
+    typed.check = true;
+    ask(&here, long_ago(), &typed).expect("an answer");
+    let checked = log.lines();
+    assert!(
+        checked[0].contains("check=true") && !checked[0].contains("query="),
+        "{checked:?}"
+    );
+
+    // Rows that are not there are no answer, and took their time all the same.
+    let dir = tempdir().expect("dir");
+    let nowhere = Source {
+        replica: open(dir.path()),
+        ..w.source()
+    };
+    ask(&nowhere, long_ago(), &input).expect_err("no rows");
+    let unanswered = log.lines();
+    let last = unanswered.last().expect("a line");
+    assert!(
+        last.contains("a slow query") && last.contains(&named),
+        "{last}"
+    );
+
+    let mut agents = Vec::new();
+    while let Some(place) = RUNS.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    let refused = asked(w.source(), input.clone(), None, false).await;
+    refused.expect("an answer");
+    let turned_away = log.lines();
+    assert_eq!(turned_away.len(), 1, "{turned_away:?}");
+    assert!(turned_away[0].contains("a query got no turn") && turned_away[0].contains(&named));
+
+    for line in [slow, checked, unanswered, turned_away].concat() {
+        for hidden in ["Tides", "Żółć", "MATCH", "title"] {
+            assert!(!line.contains(hidden), "{line}");
+        }
+    }
+}
+
+/// A graph that is slow to read has a line of its own: a query of another domain that waited
+/// behind it counts that time as well.
+#[test]
+fn a_graph_slowly_read_says_its_own_time() {
+    let w = World::of(harbour());
+    let slow = Recording::new(Arc::clone(&w.replica), LinkState::Connected);
+    *slow.held_up.lock().expect("lock") = Some(Duration::from_millis(600));
+    let source = Source {
+        replica: Arc::new(slow),
+        ..w.source()
+    };
+    let (log, _guard) = Log::begin();
+    let input = json!({"target": target(), "query": "RETURN 1 AS x"});
+    let input = serde_json::from_value(input).expect("an input");
+    let (begun, off) = (Instant::now(), Arc::default());
+    cypher(&source, &Call { begun, off }, &input, None).expect("an answer");
+    let lines = log.lines();
+    let said = format!("a graph slowly read into memory domain={DB} took_ms=");
+    assert!(lines.len() == 2 && lines[0].contains(&said), "{lines:?}");
+    assert!(
+        lines[0].contains("read=true") && lines[1].contains("a slow query"),
+        "{lines:?}"
+    );
+}
+
 /// A call nobody waits for ends its query, so its place is free again: a
 /// person who types and types is never kept out by the queries before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
