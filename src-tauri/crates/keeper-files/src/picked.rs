@@ -360,19 +360,20 @@ impl Picked {
         let mut gone = || -> Result<bool, FilesError> {
             copy.second = None;
             let mut same = copy.same_in(domains)?;
+            let asks = !copy.needed && !asked.is_empty() && !same.is_empty();
             let had = !copy.needed && held(asked, &mut same, &mut copy.denied)?;
             // What a server said no to is no second copy.
             copy.second = same.first().map(Same::place);
             copy.looked = true;
             // The server took its time, and a put may have begun to wait for this very copy.
-            if !copy.needed {
+            if asks {
                 copy.needed = again()?.names(&copy.path);
             }
             if !had || copy.needed {
                 return Ok(false);
             }
             self.remove(&copy)
-                .map_err(|error| FilesError::storage("picked copy", &error))?;
+                .map_err(|not| FilesError::storage("picked copy", &not.error))?;
             Ok(true)
         };
         match gone() {
@@ -433,15 +434,7 @@ impl Picked {
                 Ok(Some(why)) => said.push(why),
                 Err(error) => {
                     tracing::warn!(%error, "files: a picked copy could not be deleted");
-                    said.push(if copy.folder {
-                        format!(
-                            "“{}” could not be deleted whole, and a part of it may be gone.",
-                            copy.name()
-                        )
-                    } else {
-                        format!("“{}” could not be deleted.", copy.name())
-                    });
-                    copy.look_again();
+                    said.push(format!("“{}” could not be deleted.", copy.name()));
                 }
             }
             stay.push(copy);
@@ -495,20 +488,30 @@ impl Picked {
                 copy.name()
             )));
         }
-        self.remove(copy)
-            .map_err(|error| FilesError::storage("picked copy", &error))?;
-        Ok(None)
+        match self.remove(copy) {
+            Ok(()) => Ok(None),
+            Err(NotDeleted { begun: true, error }) if copy.folder => {
+                tracing::warn!(%error, "files: a picked folder could not be deleted whole");
+                copy.look_again();
+                Ok(Some(format!(
+                    "“{}” could not be deleted whole, and a part of it may be gone.",
+                    copy.name()
+                )))
+            }
+            Err(NotDeleted { error, .. }) => Err(FilesError::storage("picked copy", &error)),
+        }
     }
 
     /// Delete `copy` and nothing else that may have taken its name: one of the system's is moved out
     /// of the chooser's reach, looked at again, and only then deleted.
-    fn remove(&self, copy: &Left) -> std::io::Result<()> {
+    fn remove(&self, copy: &Left) -> Result<(), NotDeleted> {
+        let begun = |error| NotDeleted { begun: true, error };
         let (path, delete) = (&copy.path, if copy.folder { delete_folder } else { delete });
         let Some(name) = path.file_name() else {
             return Ok(());
         };
         if self.owns(path) {
-            return delete(path);
+            return delete(path).map_err(begun);
         }
         let at = self.moved(path, name)?;
         // Nothing is replaced: where the name is taken again, it stays here, and is among what is left
@@ -524,11 +527,29 @@ impl Picked {
         if !moved.is_some_and(|(stamp, folder)| {
             folder == copy.folder && stamp.is_of(&copy.stamp, folder)
         }) {
-            return back();
+            return Ok(back()?);
         }
-        delete(&at).inspect_err(|_| {
+        delete(&at).map_err(|error| {
             let _ = back();
+            begun(error)
         })
+    }
+}
+
+/// Why a copy is still there after [`Picked::remove`].
+#[derive(Debug)]
+struct NotDeleted {
+    /// Its deleting had begun: of a folder a part may be gone.
+    begun: bool,
+    error: std::io::Error,
+}
+
+impl From<std::io::Error> for NotDeleted {
+    fn from(error: std::io::Error) -> Self {
+        Self {
+            begun: false,
+            error,
+        }
     }
 }
 
@@ -1244,6 +1265,19 @@ mod tests {
 
         let new = phone.picked.settle(phone.picked.left(), &[], &[]);
         let ids = [new[0].id()];
+        // Where it cannot even be taken out of there, nothing of it is gone, and nothing else is said.
+        #[cfg(unix)]
+        let new = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let own = phone.dir.path().join("data/picked");
+            let shut = |mode| fs::set_permissions(&own, fs::Permissions::from_mode(mode));
+            shut(0o555).expect("read-only");
+            let (left, said) = phone.picked.delete_asked(new, &ids, false, &[], &[]);
+            shut(0o755).expect("restore");
+            assert_eq!(said.as_deref(), Some("“Talk.key” could not be deleted."));
+            assert!(inbox.join("Talk.key/index").exists());
+            left
+        };
         let (left, said) = phone.picked.delete_asked(new, &ids, false, &[], &[]);
         assert_eq!((left.len(), said), (0, None));
         assert!(!inbox.join("Talk.key").exists() && phone.names().is_empty());

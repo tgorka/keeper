@@ -600,6 +600,8 @@ export function useInboxIntake(
     setAsk(next);
   }, []);
   const activeRunId = useRef<string | null>(null);
+  // Of the run under way, also while its question is away with an inbox that cannot be read.
+  const stopRef = useRef<"asked" | "lost" | null>(null);
   // Which answer is at work. A Cancel ends it: what it still waits for changes nothing any more.
   const turn = useRef(0);
   const end = useRef<() => void>(() => {});
@@ -674,8 +676,9 @@ export function useInboxIntake(
     ): Promise<string | null> => {
       const runId = makeRunId();
       activeRunId.current = runId;
+      stopRef.current = null;
       put({ kind: "running", plan, progress: null, runId, stopping: false });
-      const stopping = () => askRef.current?.kind === "running" && askRef.current.stopping;
+      const stopping = () => activeRunId.current === runId && stopRef.current === "asked";
       try {
         const into = target.inbox.lists.new;
         const run = await filesUploadRun(
@@ -687,14 +690,13 @@ export function useInboxIntake(
           runId,
           (progress) => {
             if (activeRunId.current === runId) {
-              const was = askRef.current;
               put({
                 kind: "running",
                 plan,
                 progress,
                 runId,
                 stopping: stopping(),
-                stopLost: was?.kind === "running" && was.stopLost,
+                stopLost: stopRef.current === "lost",
               });
             }
           },
@@ -947,11 +949,13 @@ export function useInboxIntake(
         const cur = askRef.current;
         if (cur?.kind === "running") put({ ...cur, stopping: true, stopLost: false });
         if (id === null) return null;
+        stopRef.current = "asked";
         try {
           await filesUploadCancel(id);
           return null;
         } catch (raw: unknown) {
           logFailure("places.inbox.uploadCancel")(raw);
+          if (activeRunId.current === id) stopRef.current = "lost";
           const now = askRef.current;
           if (now?.kind !== "running" || now.runId !== id) return null;
           put({ ...now, stopping: false, stopLost: true });

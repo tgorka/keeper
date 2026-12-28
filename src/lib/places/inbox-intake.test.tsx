@@ -493,9 +493,10 @@ describe("taking an upload into the inbox back", () => {
     );
   async function shown(at: NodeAt[]) {
     mocks.openDialog.mockResolvedValue(["/tmp/a.txt"]);
-    render(<InboxPlace at={at} />);
+    const { rerender } = render(<InboxPlace at={at} />);
     await waitFor(() => expect(face()?.acts[0]?.id).toBe("add-files"));
     await press("add-files");
+    return (next: NodeAt[]) => rerender(<InboxPlace at={next} />);
   }
 
   it.each([
@@ -561,7 +562,7 @@ describe("taking an upload into the inbox back", () => {
       step = args.find((arg) => typeof arg === "function") as typeof step;
       return later<typeof RUN>().promise;
     });
-    await shown([ALPHA]);
+    const stand = await shown([ALPHA]);
     expect(face()?.heard).toBeNull();
     let said: unknown;
     await act(async () => {
@@ -576,6 +577,13 @@ describe("taking an upload into the inbox back", () => {
     expect(face()?.acts[0].off).toBeNull();
     // It stays said while the upload goes on, until it is pressed again.
     act(() => step({ sentence: "Sending a.txt.", done: 5, total: 10 }));
+    expect(face()?.lead).toMatch(/^The stop did not arrive.*Sending a\.txt\./);
+    // Also when the inbox was away for a moment, and its question with it.
+    await act(async () => stand([]));
+    expect(face()?.lead ?? "").not.toMatch(/Sending/);
+    await act(async () => stand([ALPHA]));
+    await waitFor(() => expect(face()?.acts.some((one) => one.id === "add-files")).toBe(true));
+    act(() => step({ sentence: "Sending a.txt.", done: 6, total: 10 }));
     expect(face()?.lead).toMatch(/^The stop did not arrive.*Sending a\.txt\./);
     await press("stop-upload");
     expect(face()?.lead).toMatch(/^Stopping after this file\. Sending a\.txt\./);
