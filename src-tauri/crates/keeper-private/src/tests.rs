@@ -2342,6 +2342,32 @@ fn a_mark_that_goes_while_a_text_is_waited_for_opens_no_earlier_name() {
     }
 }
 
+/// Files whose texts are gone are asked about first and again at every call. They leave time for the older
+/// text of an open file on the same page, also where its caller does not wait long.
+#[test]
+fn files_nobody_can_read_leave_time_for_the_older_text_of_an_open_one() {
+    let world = World::new();
+    let mut page = many_changed(&world, 6, &[]);
+    world.named("h", "h.md", "docs", "H new\n", true);
+    let (old, new) = (content_id(b"H old\n"), content_id(b"H new\n"));
+    let mut there = world.shelf.there.lock().expect("there");
+    there.clear();
+    there.insert(old.clone(), b"H old\n".to_vec());
+    drop(there);
+    let made = op_create_file(&id("h"), &id("docs"), "h.md", &old, 6);
+    let changed = op_replace_file(&id("h"), 1, 2, &old, 6, &new, 6);
+    let events = page["events"].as_array_mut().expect("events");
+    events.push(history_ev(13, &id("ev13"), json!([made])));
+    events.push(history_ev(14, &id("ev14"), json!([changed])));
+    page["scanned_through"] = json!("14");
+    let slow = |_: &str| std::thread::sleep(Duration::from_millis(400));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), slow)));
+    let until = Instant::now() + Duration::from_secs(3);
+    let ask = || told_of(&door, &world, "files.history", &page);
+    let told = crate::with_deadline(until, Arc::new(AtomicBool::new(false)), ask);
+    assert_eq!(told, [13, 14]);
+}
+
 /// The page of these changes, each an event of its own.
 fn page_of(ops: Vec<Value>) -> Row {
     let numbered = ops.into_iter().zip(1_u128..);
@@ -2383,6 +2409,46 @@ fn a_private_file_whose_row_goes_meanwhile_stays_out() {
         let told = told_of(&door, &world, operation, &page);
         assert!(world.shelf.fetched.load(Ordering::SeqCst) > 0);
         assert!(!told.contains(&3), "{operation}: {told:?}");
+    }
+}
+
+/// So it is with a file nobody had read when the answer was begun, whose text is found to be private in it:
+/// no change and no proposal names it, though an earlier text was open.
+#[test]
+fn an_unread_file_whose_row_goes_meanwhile_stays_out() {
+    let (before, now) = ("Plans\n", "Dear diary #private\n");
+    let of = |text: &str| content_id(text.as_bytes());
+    for operation in crate::door::NAME_FILES {
+        let world = World::new();
+        world.folder("docs", "root", "Docs");
+        world.named("s", "papers.md", "docs", now, false);
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(of(before), before.as_bytes().to_vec());
+        drop(here);
+        let made = op_create_file(&id("s"), &id("docs"), "divorce.md", &of(before), 6);
+        let changed = op_replace_file(&id("s"), 1, 2, &of(before), 6, &of(now), now.len());
+        let moved = json!({"op": "move", "id": id("s"), "parent_id": id("docs"),
+            "name": "divorce.md", "expected_revision": "2"});
+        let page = if operation.starts_with("files.proposal") {
+            let page = json!({"proposals": [{"id": id("r"), "proposal_id": id("p"),
+                "change": {"operations": [moved]}}], "next": null});
+            page.as_object().cloned().expect("page")
+        } else {
+            page_of(vec![made, changed])
+        };
+        let (tables, eid) = (world.tables.clone(), id("s"));
+        let go = move |_: &str| {
+            tables.run(&format!("DELETE FROM files_entries WHERE id = '{eid}'"));
+        };
+        let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), go)));
+        *world.tables.remote.lock().expect("remote") = vec![page];
+        let asked = json!({"version": 1, "after": "0", "limit": 100, "filter": {}});
+        let lesser = door.source(SERVER, &world.source);
+        let rows = lesser.replica.remote_query(operation, asked);
+        let told = json!(rows.expect("an answer")).to_string();
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 1, "{operation}");
+        let is_told = told.contains("divorce") || told.contains(&id("s"));
+        assert!(!is_told, "{operation}: {told}");
     }
 }
 

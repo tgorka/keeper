@@ -92,7 +92,7 @@ const FETCH_LOOKS: Duration = Duration::from_secs(2);
 const HISTORY_LOOKS: Duration = Duration::from_secs(20);
 /// What the server answers of files one by one, so that one that is left out for being unread is missed.
 /// The text a proposal would write is not among what is read: nothing here has a way to it.
-const NAME_FILES: [&str; 4] = [
+pub(crate) const NAME_FILES: [&str; 4] = [
     "files.history",
     "files.unreviewed",
     "files.proposals",
@@ -2873,8 +2873,15 @@ impl Replica for Lesser {
         let mut hidden = hidden;
         // What is private now stays out of this answer, also where its row goes while texts are read.
         let private: Vec<String> = ids.intersection(&hidden.private).cloned().collect();
+        let first = Arc::clone(&hidden);
         if NAME_FILES.contains(&operation_id) {
+            // The history has a second step, for the older texts of the files it tells: half is left for it.
+            let until = budget.until;
+            if operation_id == "files.history" {
+                budget.until -= until.saturating_duration_since(Instant::now()) / 2;
+            }
             hidden = self.read_named(hidden, &ids, &mut budget)?;
+            budget.until = until;
         }
         if operation_id == "files.unreviewed" {
             let mut older = Vec::new();
@@ -2885,6 +2892,23 @@ impl Replica for Lesser {
         }
         let mut also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
         also.extend(private);
+        // Nor is one told that was left out for its text, unless that is known to be open by now and its
+        // row is still here to say what it is.
+        also.extend(
+            ids.intersection(&first.entries)
+                .filter(|id| {
+                    let was = first.meta.entry_meta.get(*id).filter(|was| was.file);
+                    let is_shut = was.is_some_and(|was| {
+                        let open = |content: &String| {
+                            self.door.judged.open_for(&was.name, content, was.size) == Some(true)
+                        };
+                        crate::hidden::can_hold_a_tag(&was.name)
+                            && !was.content.as_ref().is_some_and(open)
+                    });
+                    is_shut || !hidden.meta.known.contains(*id)
+                })
+                .cloned(),
+        );
         cancel::check()?;
         if operation_id == "context.evidence_snapshot" {
             return Ok(rows
