@@ -38,14 +38,16 @@ import {
 } from "@/lib/stores/a2ui-transport";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 
-export { A2UI_TYPED_DEBOUNCE_MS } from "@/lib/stores/a2ui/typed";
 export {
   draftContainerKindsOf,
-  draftToTyped,
   isNumericDraftRoot,
-  isSecretA2uiComponent,
   mixedDraftContainersOf,
   prepareSurfaceDraft,
+} from "@/lib/stores/a2ui/draft-shape";
+export { A2UI_TYPED_DEBOUNCE_MS } from "@/lib/stores/a2ui/typed";
+export {
+  draftToTyped,
+  isSecretA2uiComponent,
   secretDraftPathsOf,
   typedToDraft,
 } from "@/lib/stores/a2ui/typed-draft";
@@ -432,6 +434,9 @@ export function createA2uiMirror(
     });
   };
 
+  const pendingOf = (surfaceId: string) =>
+    store.getState().surfaces[surfaceId]?.pendingActionId ?? null;
+
   const notify = (surfaceId: string, messages: readonly A2uiMessage[], meta: A2uiListenMeta) => {
     for (const listener of [...(listeners.get(surfaceId) ?? [])]) {
       try {
@@ -643,7 +648,9 @@ export function createA2uiMirror(
     } else {
       const said = { turn: turnOf(batch), defined: definesSurface(batch), opening };
       typed.drawn(batch.surfaceId, result.entry, said);
-      setEntry(batch.surfaceId, { ...result.entry, revision });
+      // Another person ends a click that waited, so what the entry says of one is read after that.
+      const pendingActionId = pendingOf(batch.surfaceId);
+      setEntry(batch.surfaceId, { ...result.entry, revision, pendingActionId });
     }
     if (result.catalogUnknown && result.entry !== null && !result.entry.catalogKnown) {
       recordError(batch.surfaceId, "CATALOG_UNKNOWN", unknownCatalog(result.entry.catalogId));
@@ -911,7 +918,11 @@ export function createA2uiMirror(
       // Behind any definitions a failed resync kept for this one.
       buffers.set(surfaceId, [...(buffers.get(surfaceId) ?? []), batch]);
       if (!entry.resyncing) {
-        setEntry(surfaceId, { ...entry, resyncing: true });
+        setEntry(surfaceId, {
+          ...entry,
+          pendingActionId: pendingOf(surfaceId),
+          resyncing: true,
+        });
         resync(surfaceId);
       }
       return;

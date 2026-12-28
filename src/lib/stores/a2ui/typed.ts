@@ -3,8 +3,8 @@
  *
  * **One request at a time.** A panel has at most one request about typed text under way, a read
  * (`a2ui.typed_get`) or a save (`a2ui.typed_keep`). What comes meanwhile is a wish, not a queue:
- * `look`, `click`, `keep`. When the request is over {@link createTypedText}'s `next` carries out what
- * is still wished, on the text as it is then. So two answers never have to be put in order.
+ * `look`, `click`, `keep`. When the request is over, `next` carries out what is still wished, on the
+ * text as it is then. So no two answers ever have to be put in order.
  *
  * **Three layers, by pointer.** `base` is what Rust said; `typed` is what the person changed since, in
  * the turn the panel has; `aside` is on the screen alone, for it was sent or is secret. The draft on
@@ -13,12 +13,12 @@
  * **A panel begins anew** where it may be another person's, another document or locked: what is shown
  * goes, the request under way is forgotten, and the text is read before anything is shown. `typed`
  * stays, unseen, until Rust says whose the panel is: the same turn brings it back, another one ends it.
- * That is decided in `begin`, for one panel, and in `anew` and `doubt`, for all of them: a turn belongs
- * to one panel and says nothing of who it is, so what one panel hears counts for every other.
+ * `begin` does that for one panel, `anew` and `doubt` for all of them: a turn belongs to one panel and
+ * says nothing of who it is, so what one panel hears counts for every other.
  *
- * Of a forgotten answer nothing is shown. It may still say that keeper is locked, or a turn nobody has
- * seen, and then everything is read once more. A forgotten save may still reach the disk, so until it is
- * over nothing else is written, and then the text is written again.
+ * Of a forgotten answer nothing is shown. It may still say that keeper is locked, or name a turn nobody
+ * has seen, and then everything is read once more. A forgotten save may still reach the disk, so until
+ * it is over nothing else is written, and then the text is written again.
  */
 import {
   A2UI_LOCKED_REASON,
@@ -28,10 +28,13 @@ import {
   isA2uiCallError,
 } from "@/lib/ipc/a2ui-call-error";
 import {
-  covers,
+  type Components,
   type DraftShape,
   draftBindings,
   draftContainerKindsOf,
+} from "@/lib/stores/a2ui/draft-shape";
+import {
+  covers,
   isEmptyLeaf,
   isSecretLeaf,
   type Leaves,
@@ -44,31 +47,27 @@ import {
   typedLeaves,
 } from "@/lib/stores/a2ui/typed-draft";
 import { sameJson } from "@/lib/stores/a2ui-pointer";
-import type { A2uiTransport } from "@/lib/stores/a2ui-transport";
+import type { A2uiCalls, A2uiTransport } from "@/lib/stores/a2ui-transport";
 
 /** Debounce interval after the last key before `a2ui.typed_keep` (A2UI/AD-18). */
 export const A2UI_TYPED_DEBOUNCE_MS = 2_000;
 
-type Components = readonly Record<string, unknown>[];
+type Entry = { components: Components; catalogKnown: boolean };
+type DraftListener = (draft: unknown) => void;
 
-function refusedAs(error: unknown, code: string, reason?: string): boolean {
-  return (
+function refusal(code: string, reason?: string) {
+  return (error: unknown): boolean =>
     isA2uiCallError(error) &&
     error.code === code &&
-    (reason === undefined || error.reason === reason)
-  );
+    (reason === undefined || error.reason === reason);
 }
-
 /** Nobody is known: keeper is locked, or its store does not answer. */
-const isShut = (error: unknown) => refusedAs(error, "UNAVAILABLE");
-export const isLocked = (error: unknown) => refusedAs(error, "UNAVAILABLE", A2UI_LOCKED_REASON);
-const isOwnerUnknown = (error: unknown) =>
-  refusedAs(error, "UNAVAILABLE", A2UI_TYPED_OWNER_UNKNOWN_REASON);
+const isShut = refusal("UNAVAILABLE");
+export const isLocked = refusal("UNAVAILABLE", A2UI_LOCKED_REASON);
+const isOwnerUnknown = refusal("UNAVAILABLE", A2UI_TYPED_OWNER_UNKNOWN_REASON);
 /** The turn is another person's or another document's by now. */
-export const isTurnOver = (error: unknown) =>
-  refusedAs(error, "CONFLICT", A2UI_TYPED_OWNER_CHANGED_REASON);
-export const isNoSurface = (error: unknown) =>
-  refusedAs(error, "NOT_FOUND", A2UI_UNKNOWN_SURFACE_REASON);
+export const isTurnOver = refusal("CONFLICT", A2UI_TYPED_OWNER_CHANGED_REASON);
+export const isNoSurface = refusal("NOT_FOUND", A2UI_UNKNOWN_SURFACE_REASON);
 
 export interface TypedTextOptions {
   call: A2uiTransport["call"];
@@ -91,47 +90,6 @@ export interface TypedClick {
   drop: (error?: unknown) => void;
 }
 
-export interface TypedText {
-  /** A batch drew the panel; called before the page shows it. `turn` as the batch said, or not. */
-  drawn(
-    surfaceId: string,
-    entry: { components: Components; catalogKnown: boolean },
-    said: { turn: number | undefined; defined: boolean; opening: boolean },
-  ): void;
-  /** A batch came that waits for the panel's state: only whose the panel is counts of it. */
-  waits(surfaceId: string, turn: number | undefined): void;
-  /** That wait is over, however it ended. `entry` where the panel was defined anew by it. */
-  waited(surfaceId: string, entry?: { components: Components; catalogKnown: boolean }): void;
-  gone(surfaceId: string): void;
-  /** It may be another person: every panel begins anew, but for `surfaceId`. */
-  anew(surfaceId?: string): void;
-  /** The last turn known of the panel. */
-  turnOf(surfaceId: string): number | undefined;
-  remember(surfaceId: string, value: unknown, generation?: number): void;
-  /** The draft on the screen, `undefined` where it is empty. */
-  draft(surfaceId: string): unknown;
-  /** How often the draft was changed from here: what the page typed over an older one is not typed. */
-  generation(surfaceId: string): number;
-  onDraft(surfaceId: string, listener: (draft: unknown) => void): () => void;
-  /** `"free"`: none of the text is in it. `"refused"`: whose the text is, is not known. */
-  click(surfaceId: string, click: TypedClick): "free" | "waits" | "refused";
-  pending(surfaceId: string): boolean;
-  /** Saves now, of one panel or of all; whether Rust has everything, and nothing was lost meanwhile. */
-  flush(surfaceId?: string): Promise<boolean>;
-  /** Whether the last refusal was that this device does not know who is signed in. */
-  ownerUnknown(): boolean;
-  dispose(): void;
-}
-
-interface Request {
-  save: boolean;
-  /** Asked for by the click that waits, and by nothing else. */
-  forClick: boolean;
-  /** {@link Panel.tells} and `doubts` as they were when it was sent. */
-  tells: number;
-  doubts: number;
-}
-
 interface Waiting extends TypedClick {
   turn: number;
   components: Components;
@@ -140,59 +98,68 @@ interface Waiting extends TypedClick {
   sent: boolean;
 }
 
-interface Panel {
-  readonly id: string;
-  /** The turn `typed` belongs to: the last one a batch or an answer named. */
+interface Request {
+  save: boolean;
   turn: number | undefined;
+  /** `tells` of the panel and `doubts` as they were when it was sent. */
+  tells: number;
+  doubts: number;
+}
+
+const newPanel = (id: string) => ({
+  id,
+  /** The turn `typed` belongs to: the last one a batch or an answer named. */
+  turn: undefined as number | undefined,
   /** The turns it had before: an answer that names one is only late. */
-  readonly past: Set<number>;
+  past: new Set<number | undefined>(),
   /**
    * `hidden`: whose it is, is not known. `told`: a batch named the turn. `read`: Rust answered the text
    * of that turn, and only then a text is saved or sent.
    */
-  stage: "hidden" | "told" | "read";
+  stage: "hidden" as "hidden" | "told" | "read",
   /** How many batches named a turn. */
-  tells: number;
+  tells: 0,
 
-  components: Components;
+  components: [] as Components,
   /** Whether a field stands under `/draft`. */
-  bound: boolean;
-  shape: DraftShape;
+  bound: false,
+  shape: new Map() as DraftShape,
   /** The secret fields of the present definition, and of every one the panel had. */
-  secret: ReadonlySet<string>;
-  readonly secrets: Set<string>;
+  secret: new Set() as ReadonlySet<string>,
+  secrets: new Set<string>(),
 
-  base: Leaves;
+  base: new Map() as Leaves,
   /** `undefined`: it has to go from the disk and is not shown. `edit` counts what the person did. */
-  readonly typed: Map<string, { value: unknown; edit: number }>;
-  readonly aside: Leaves;
+  typed: new Map<string, { value: unknown; edit: number }>(),
+  aside: new Map() as Leaves,
   /** Typed while nobody was known: it is nobody's, and never saved. */
-  stray: Leaves;
+  stray: new Map() as Leaves,
   /** What was stray and went: a page that does not count generations may hand it over once more. */
-  echo: Leaves;
-  edits: number;
+  echo: new Map() as Leaves,
+  edits: 0,
   /** `typed` up to this edit is from before the panel was hidden, and not shown until it is read. */
-  hiddenAt: number;
+  hiddenAt: 0,
 
-  under: Request | null;
+  under: null as Request | null,
   /** Forgotten saves of this turn that are not over. */
-  loose: Set<Request>;
+  loose: new Set<Request>(),
   /** A save may have reached the disk or not: only a confirmed one ends that. */
-  unsure: boolean;
-  look: boolean;
-  keep: boolean;
-  click: Waiting | null;
-  timer: ReturnType<typeof setTimeout> | null;
+  unsure: false,
+  look: false,
+  keep: false,
+  click: null as Waiting | null,
+  timer: null as ReturnType<typeof setTimeout> | null,
   /** The edit the last attempt gave up at. */
-  tried: number;
+  tried: -1,
   /** Text went, and the read that follows is not over: who flushes now is told of it. */
-  lost: boolean;
-}
+  lost: false,
+});
+type Panel = ReturnType<typeof newPanel>;
 
-export function createTypedText(options: TypedTextOptions): TypedText {
+export function createTypedText(options: TypedTextOptions) {
   const panels = new Map<string, Panel>();
   const generations = new Map<string, number>();
-  const listeners = new Map<string, Set<(draft: unknown) => void>>();
+  const listeners = new Map<string, Set<DraftListener>>();
   /** Failed saves and lost texts, by panel and together: whoever flushes compares. */
   const troubles = new Map<string | undefined, number>();
   /** How often it was doubted who is there: a read sent before the last doubt settles nothing. */
@@ -202,7 +169,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
   /** Those who wait until something is over. */
   let waiting: (() => void)[] = [];
 
-  const isHere = (panel: Panel) => !disposed && panels.get(panel.id) === panel;
+  const isHere = (panel: Panel) => panels.get(panel.id) === panel;
 
   const wake = () => {
     const woken = waiting;
@@ -212,37 +179,23 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     }
   };
 
-  const trouble = (panel: Panel) => {
-    for (const key of [panel.id, undefined]) {
-      troubles.set(key, (troubles.get(key) ?? 0) + 1);
-    }
-  };
-
-  const ask = <K extends "a2ui.typed_get" | "a2ui.typed_keep">(
-    operation: K,
-    input: Parameters<typeof options.call<K>>[1],
-  ): ReturnType<typeof options.call<K>> => {
-    try {
-      return options.call(operation, input);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-  };
-
   // ---- the text ----
 
+  const filled = (leaves: Leaves): Leaves =>
+    new Map([...leaves].filter(([, value]) => !isEmptyLeaf(value)));
+
+  /** Without the fields that are secret, or ever were. */
+  const open = (panel: Panel, leaves: Leaves): Leaves =>
+    new Map([...leaves].filter(([pointer]) => !isSecretLeaf(pointer, panel.secrets)));
+
   /** `base` with what was typed since `after` over it. */
-  const over = (panel: Panel, after: number): Leaves => {
-    const leaves: Leaves = new Map();
+  const typedOver = (panel: Panel, after: number): Leaves => {
     const typed = [...panel.typed];
-    for (const [pointer, value] of panel.base) {
-      const changed = typed.some(([at, { value: now }]) =>
-        isEmptyLeaf(now) ? covers(at, pointer) : overlaps(at, pointer),
+    const isChanged = (pointer: string) =>
+      typed.some(([at, { value }]) =>
+        isEmptyLeaf(value) ? covers(at, pointer) : overlaps(at, pointer),
       );
-      if (!changed) {
-        leaves.set(pointer, value);
-      }
-    }
+    const leaves = new Map([...panel.base].filter(([pointer]) => !isChanged(pointer)));
     for (const [pointer, { value, edit }] of typed) {
       if (value !== undefined && edit > after) {
         leaves.set(pointer, value);
@@ -253,18 +206,11 @@ export function createTypedText(options: TypedTextOptions): TypedText {
 
   const screen = (panel: Panel): Leaves =>
     panel.stage === "hidden"
-      ? new Map(panel.stray)
-      : new Map([...over(panel, panel.hiddenAt), ...panel.aside]);
-
-  const filled = (leaves: Leaves): Leaves =>
-    new Map([...leaves].filter(([, value]) => !isEmptyLeaf(value)));
-
-  /** Without the fields that are secret, or ever were. */
-  const open = (panel: Panel, leaves: Leaves): Leaves =>
-    new Map([...leaves].filter(([pointer]) => !isSecretLeaf(pointer, panel.secrets)));
+      ? panel.stray
+      : new Map([...typedOver(panel, panel.hiddenAt), ...panel.aside]);
 
   /** What the disk has to hold. */
-  const wanted = (panel: Panel): Leaves => filled(over(panel, -1));
+  const wanted = (panel: Panel): Leaves => filled(typedOver(panel, -1));
 
   /** Whether there is text of the panel's own turn that Rust did not confirm. */
   const held = (panel: Panel): boolean =>
@@ -289,10 +235,8 @@ export function createTypedText(options: TypedTextOptions): TypedText {
   };
 
   const stopTimer = (panel: Panel) => {
-    if (panel.timer !== null) {
-      clearTimeout(panel.timer);
-      panel.timer = null;
-    }
+    clearTimeout(panel.timer ?? undefined);
+    panel.timer = null;
   };
 
   const saveLater = (panel: Panel) => {
@@ -305,25 +249,40 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     }, A2UI_TYPED_DEBOUNCE_MS);
   };
 
+  const trouble = (panel: Panel) => {
+    for (const key of [panel.id, undefined]) {
+      troubles.set(key, (troubles.get(key) ?? 0) + 1);
+    }
+  };
+
   const lose = (panel: Panel) => {
     panel.lost = true;
     trouble(panel);
     options.onLost?.();
   };
 
+  const dropClick = (panel: Panel, error?: unknown): boolean => {
+    const { click } = panel;
+    if (click?.sent !== false) {
+      return false;
+    }
+    panel.click = null;
+    click.drop(error);
+    return true;
+  };
+
   // ---- whose it is ----
 
   /** What was typed while nobody was known belongs to nobody who comes. */
   const endStray = (panel: Panel) => {
-    if (panel.stray.size === 0) {
-      return;
+    if (panel.stray.size > 0) {
+      if (filled(panel.stray).size > 0) {
+        lose(panel);
+      }
+      panel.echo = panel.stray;
+      panel.stray = new Map();
+      redraw(panel);
     }
-    if (filled(panel.stray).size > 0) {
-      lose(panel);
-    }
-    panel.echo = panel.stray;
-    panel.stray = new Map();
-    redraw(panel);
   };
 
   /** Nothing of the panel's text stays on the screen. */
@@ -332,7 +291,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     if (panel.stage === "hidden") {
       return;
     }
-    const shown = screen(panel).size > 0;
+    const wasShown = screen(panel).size > 0;
     if (!held(panel)) {
       panel.typed.clear();
     }
@@ -341,7 +300,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     panel.hiddenAt = panel.edits;
     panel.stage = "hidden";
     stopTimer(panel);
-    if (shown) {
+    if (wasShown) {
       redraw(panel);
     }
   };
@@ -364,10 +323,8 @@ export function createTypedText(options: TypedTextOptions): TypedText {
   /** News from outside: it may be another person. Every panel begins anew. */
   const anew = (but?: Panel) => {
     doubts += 1;
-    for (const panel of [...panels.values()]) {
-      if (panel !== but) {
-        begin(panel);
-      }
+    for (const panel of [...panels.values()].filter((panel) => panel !== but)) {
+      begin(panel);
     }
   };
 
@@ -378,10 +335,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
    */
   const doubt = (but?: Panel) => {
     doubts += 1;
-    for (const panel of [...panels.values()]) {
-      if (panel === but) {
-        continue;
-      }
+    for (const panel of [...panels.values()].filter((panel) => panel !== but)) {
       if (panel.under?.save === false || panel.stage === "hidden") {
         hide(panel);
       } else {
@@ -396,18 +350,20 @@ export function createTypedText(options: TypedTextOptions): TypedText {
       lose(panel);
     }
     hide(panel);
+    forget(panel);
     panel.typed.clear();
     panel.unsure = false;
     panel.loose = new Set();
-    if (panel.turn !== undefined) {
-      panel.past.add(panel.turn);
-    }
+    panel.past.add(panel.turn);
     panel.turn = turn;
-    const { click } = panel;
-    panel.click = null;
-    if (click?.sent === false) {
-      click.drop();
-    }
+    dropClick(panel);
+  };
+
+  /** Rust refused the turn: whose the panel is now has to be asked. */
+  const endTurn = (panel: Panel) => {
+    change(panel, undefined);
+    doubt(panel);
+    panel.look = panel.bound;
   };
 
   // ---- one request at a time ----
@@ -416,26 +372,20 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     if (panel.under !== null || !isHere(panel)) {
       return;
     }
-    const forClick = panel.click?.sent === false && panel.stage === "read";
-    if (panel.look || forClick) {
+    if (panel.look || (panel.click?.sent === false && panel.stage === "read")) {
       read(panel, !panel.look);
       return;
     }
     panel.lost = false;
-    if (panel.keep && !unsaved(panel)) {
-      panel.keep = false;
-    }
-    if (!panel.keep) {
-      return;
-    }
-    if (panel.stage === "read") {
-      if (panel.loose.size === 0) {
-        save(panel);
+    panel.keep &&= unsaved(panel);
+    if (panel.keep && panel.stage !== "read") {
+      if (held(panel)) {
+        read(panel, false);
+      } else {
+        giveUp(panel);
       }
-    } else if (held(panel)) {
-      read(panel, false);
-    } else {
-      giveUp(panel);
+    } else if (panel.keep && panel.loose.size === 0) {
+      save(panel);
     }
   }
 
@@ -444,57 +394,87 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     panel.tried = panel.edits;
   };
 
-  const send = (panel: Panel, save: boolean, forClick = false): Request => {
-    const request = { save, forClick, tells: panel.tells, doubts };
+  /** Sends the panel's one request; `over` hears its end where it was not forgotten meanwhile. */
+  const send = <K extends "a2ui.typed_get" | "a2ui.typed_keep">(
+    panel: Panel,
+    operation: K,
+    input: A2uiCalls[K]["input"],
+    over: (error: unknown, answer: A2uiCalls[K]["output"] | null, request: Request) => void,
+  ) => {
+    const save = operation === "a2ui.typed_keep";
+    const request: Request = { save, turn: panel.turn, tells: panel.tells, doubts };
     panel.under = request;
-    return request;
+    const ended = (error: unknown, answer: A2uiCalls[K]["output"] | null) => {
+      if (!isHere(panel)) {
+        return;
+      }
+      if (panel.under === request) {
+        panel.under = null;
+        over(error, answer, request);
+      } else {
+        late(panel, request, error, answer?.turn);
+      }
+      next(panel);
+      wake();
+    };
+    let call: Promise<A2uiCalls[K]["output"]>;
+    try {
+      call = options.call(operation, input);
+    } catch (error) {
+      call = Promise.reject(error);
+    }
+    call.then(
+      (answer) => ended(null, answer),
+      (error: unknown) => ended(error, null),
+    );
+  };
+
+  /** A forgotten request is over: what it says of a person counts, and nothing else. */
+  const late = (panel: Panel, request: Request, error: unknown, turn: number | undefined) => {
+    const isNews = turn !== undefined && turn !== panel.turn && !panel.past.has(turn);
+    const wasLoose = panel.loose.delete(request);
+    if (isNews || isShut(error) || (isTurnOver(error) && request.turn === panel.turn)) {
+      doubt();
+    }
+    if (wasLoose && panel.stage === "read" && panel.timer === null && !panel.keep) {
+      saveLater(panel);
+    }
   };
 
   function read(panel: Panel, forClick: boolean): void {
     panel.look = false;
-    const request = send(panel, false, forClick);
-    ask("a2ui.typed_get", { surface_id: panel.id }).then(
-      (answer) => {
-        if (!isHere(panel)) {
-          return;
-        }
-        if (panel.under === request) {
-          panel.under = null;
-          answered(panel, request, answer);
-          next(panel);
-        } else if (answer.turn !== panel.turn && !panel.past.has(answer.turn)) {
-          doubt();
-        }
-        wake();
-      },
-      (error: unknown) => {
-        if (!isHere(panel)) {
-          return;
-        }
-        if (panel.under === request) {
-          panel.under = null;
-          unread(panel, request, error);
-          next(panel);
-        } else if (isShut(error)) {
-          doubt();
-        }
-        wake();
-      },
-    );
+    send(panel, "a2ui.typed_get", { surface_id: panel.id }, (error, answer, request) => {
+      if (answer !== null) {
+        show(panel, answer.typed, answer.turn, request.doubts !== doubts);
+        return;
+      }
+      const shut = isShut(error);
+      ownerUnknown = isOwnerUnknown(error);
+      // Under a lock only the click that asked is dropped: another one waits until the person is back.
+      const isDropped = (forClick || !shut) && dropClick(panel, error);
+      if (!isDropped && !isLocked(error) && !ownerUnknown && !isNoSurface(error)) {
+        options.report("a2ui.typed_get_failed", new Error("a2ui.typed_get failed"));
+      }
+      // Where a batch named a turn since, or somebody doubted, the question is still open.
+      panel.look = shut ? request.tells !== panel.tells : request.doubts !== doubts;
+      if (shut) {
+        hide(panel);
+        doubt(panel);
+      }
+      if (!panel.look) {
+        giveUp(panel);
+      }
+    });
   }
 
-  const answered = (
-    panel: Panel,
-    request: Request,
-    { typed, turn }: { typed: unknown; turn: number },
-  ) => {
-    panel.look = request.doubts !== doubts;
+  const show = (panel: Panel, typed: unknown, turn: number, isDoubted: boolean) => {
     if (panel.turn !== undefined && panel.turn !== turn) {
       change(panel, turn);
       doubt(panel);
     }
     panel.turn = turn;
-    if (panel.look) {
+    panel.look = isDoubted;
+    if (isDoubted) {
       return;
     }
     endStray(panel);
@@ -503,7 +483,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     panel.stage = "read";
     panel.hiddenAt = -1;
     panel.echo = new Map();
-    if (!panel.bound && !unsaved(panel)) {
+    if (!panel.bound && !held(panel)) {
       // Read for whose it is, and not for a text: there is no field to show it in.
       panel.base = new Map();
       panel.typed.clear();
@@ -512,7 +492,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     if (!sameLeaves(before, screen(panel))) {
       redraw(panel);
     }
-    if (unsaved(panel) && panel.timer === null && !panel.keep) {
+    if (held(panel) && panel.timer === null && !panel.keep) {
       saveLater(panel);
     }
     const { click } = panel;
@@ -521,120 +501,60 @@ export function createTypedText(options: TypedTextOptions): TypedText {
         click.sent = true;
         click.send(turn, (error) => clicked(panel, click, error));
       } else {
-        panel.click = null;
-        click.drop();
+        dropClick(panel);
       }
-    }
-  };
-
-  const unread = (panel: Panel, request: Request, error: unknown) => {
-    const shut = isShut(error);
-    ownerUnknown = isOwnerUnknown(error);
-    // The click that asked, or any where it is no lock: under one it waits until the person is back.
-    const { click } = panel;
-    const dropped = click?.sent === false && (request.forClick || !shut);
-    if (dropped) {
-      panel.click = null;
-      click.drop(error);
-    }
-    if (shut) {
-      hide(panel);
-      doubt(panel);
-    }
-    // A batch named a turn since, or somebody doubted: the question is still open.
-    panel.look = shut ? request.tells !== panel.tells : request.doubts !== doubts;
-    if (!panel.look) {
-      giveUp(panel);
-    }
-    if (!dropped && !isLocked(error) && !ownerUnknown && !isNoSurface(error)) {
-      options.report("a2ui.typed_get_failed", new Error("a2ui.typed_get failed"));
     }
   };
 
   function save(panel: Panel): void {
     const { edits, unsure, turn } = panel;
     const text = wanted(panel);
-    const request = send(panel, true);
     panel.keep = false;
     panel.unsure = true;
     stopTimer(panel);
-    const isOver = (error: unknown, failed: boolean) => {
-      if (!isHere(panel)) {
+    const typed = Object.fromEntries(text);
+    const input = { surface_id: panel.id, typed, turn: turn as number };
+    send(panel, "a2ui.typed_keep", input, (error, answer) => {
+      ownerUnknown = isOwnerUnknown(error);
+      if (answer !== null) {
+        // A field may have become secret since it was sent.
+        panel.base = open(panel, text);
+        panel.unsure = false;
+        for (const [pointer, { edit }] of panel.typed) {
+          if (edit <= edits) {
+            panel.typed.delete(pointer);
+          }
+        }
+        panel.keep = held(panel);
         return;
       }
-      if (panel.under !== request) {
-        const again = panel.loose.delete(request);
-        if (failed && (isShut(error) || (isTurnOver(error) && turn === panel.turn))) {
-          doubt();
-        }
-        if (again && panel.stage === "read" && panel.timer === null && !panel.keep) {
-          saveLater(panel);
-        }
-      } else {
-        panel.under = null;
-        if (failed) {
-          notSaved(panel, error, edits, unsure);
-        } else {
-          ownerUnknown = false;
-          // A field may have become secret since it was sent.
-          panel.base = open(panel, text);
-          panel.unsure = false;
-          for (const [pointer, { edit }] of panel.typed) {
-            if (edit <= edits) {
-              panel.typed.delete(pointer);
-            }
-          }
-          panel.keep = unsaved(panel);
-        }
+      trouble(panel);
+      if (panel.edits === edits) {
+        giveUp(panel);
       }
-      next(panel);
-      wake();
-    };
-    ask("a2ui.typed_keep", {
-      surface_id: panel.id,
-      typed: Object.fromEntries(text),
-      turn: turn as number,
-    }).then(
-      () => isOver(null, false),
-      (error: unknown) => isOver(error, true),
-    );
+      if (isLocked(error) || ownerUnknown) {
+        // Refused before anything was written. The text stays where the person sees it.
+        panel.unsure = unsure;
+      } else if (isTurnOver(error)) {
+        endTurn(panel);
+      } else if (isNoSurface(error)) {
+        lose(panel);
+        panel.typed.clear();
+        panel.base = new Map();
+        panel.unsure = false;
+      } else {
+        options.report("a2ui.typed_keep_failed", new Error("a2ui.typed_keep failed"));
+      }
+    });
   }
-
-  const notSaved = (panel: Panel, error: unknown, edits: number, unsure: boolean) => {
-    trouble(panel);
-    ownerUnknown = isOwnerUnknown(error);
-    if (panel.edits === edits) {
-      giveUp(panel);
-    }
-    if (isLocked(error) || ownerUnknown) {
-      // Refused before anything was written. The text stays where the person sees it.
-      panel.unsure = unsure;
-    } else if (isTurnOver(error)) {
-      change(panel, undefined);
-      doubt(panel);
-      panel.look = panel.bound;
-    } else if (isNoSurface(error)) {
-      lose(panel);
-      panel.typed.clear();
-      panel.base = new Map();
-      panel.unsure = false;
-    } else {
-      options.report("a2ui.typed_keep_failed", new Error("a2ui.typed_keep failed"));
-    }
-  };
 
   /** What came of a click that was sent. */
   const clicked = (panel: Panel, click: Waiting, error: unknown) => {
     if (!isHere(panel) || click.turn !== panel.turn) {
       return;
     }
-    if (panel.click === click) {
-      panel.click = null;
-    }
     if (isTurnOver(error)) {
-      change(panel, undefined);
-      doubt(panel);
-      panel.look = panel.bound;
+      endTurn(panel);
     } else if (isShut(error)) {
       doubt();
     } else if (error === undefined && click.leaves.size > 0) {
@@ -645,7 +565,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
           panel.aside.set(pointer, value);
         }
       }
-      if (unsaved(panel)) {
+      if (held(panel)) {
         options.onBegan?.();
         panel.keep = panel.stage === "read";
       }
@@ -656,30 +576,23 @@ export function createTypedText(options: TypedTextOptions): TypedText {
 
   // ---- what the mirror tells ----
 
-  const define = (
-    panel: Panel,
-    { components, catalogKnown }: { components: Components; catalogKnown: boolean },
-  ) => {
-    const secret = secretDraftPathsOf(components);
+  const define = (panel: Panel, { components, catalogKnown }: Entry) => {
+    const former = panel.secret;
+    panel.secret = secretDraftPathsOf(components);
     // A field that became secret, or is none any more, begins empty.
-    const turned = new Set([
-      ...[...secret].filter((path) => !panel.secret.has(path)),
-      ...[...panel.secret].filter((path) => !secret.has(path)),
-    ]);
-    if (turned.size > 0) {
-      const layers = [panel.base, panel.typed, panel.aside, panel.stray, panel.echo];
-      for (const layer of [...layers, panel.click?.leaves ?? new Map()]) {
-        for (const pointer of [...layer.keys()]) {
-          if (isSecretLeaf(pointer, turned)) {
-            layer.delete(pointer);
-          }
-        }
+    const turned = new Set([...former, ...panel.secret]);
+    for (const path of turned) {
+      panel.secrets.add(path);
+      if (former.has(path) && panel.secret.has(path)) {
+        turned.delete(path);
       }
     }
-    for (const path of secret) {
-      panel.secrets.add(path);
+    const { base, typed, aside, stray, echo, click } = panel;
+    for (const layer of [base, typed, aside, stray, echo, click?.leaves ?? new Map()]) {
+      for (const pointer of [...layer.keys()].filter((at) => isSecretLeaf(at, turned))) {
+        layer.delete(pointer);
+      }
     }
-    panel.secret = secret;
     panel.components = components;
     panel.bound = catalogKnown && draftBindings(components).length > 0;
     panel.shape = draftContainerKindsOf(components);
@@ -707,122 +620,97 @@ export function createTypedText(options: TypedTextOptions): TypedText {
     }
   };
 
-  const opened = (surfaceId: string): Panel => {
-    const panel: Panel = {
-      id: surfaceId,
-      turn: undefined,
-      past: new Set(),
-      stage: "hidden",
-      tells: 0,
-      components: [],
-      bound: false,
-      shape: new Map(),
-      secret: new Set(),
-      secrets: new Set(),
-      base: new Map(),
-      typed: new Map(),
-      aside: new Map(),
-      stray: new Map(),
-      echo: new Map(),
-      edits: 0,
-      hiddenAt: 0,
-      under: null,
-      loose: new Set(),
-      unsure: false,
-      look: false,
-      keep: false,
-      click: null,
-      timer: null,
-      tried: -1,
-      lost: false,
-    };
-    panels.set(surfaceId, panel);
-    return panel;
+  /** After a batch: a panel that is read already is read again only where it was drawn anew. */
+  const lookAfter = (panel: Panel, isDrawnAnew: boolean) => {
+    const wasKnown = panel.stage === "hidden" && panel.turn !== undefined;
+    panel.look ||=
+      panel.stage === "read"
+        ? panel.bound && isDrawnAnew
+        : panel.under === null && (panel.bound || held(panel) || wasKnown);
+    next(panel);
   };
 
   /** Whether a flush has something to do for the panel, or to wait for. */
   const isOpen = (panel: Panel) => unsaved(panel) && panel.tried !== panel.edits;
 
   return {
-    drawn(surfaceId, entry, { turn, defined, opening }) {
+    /** A batch drew the panel; called before the page shows it. `turn` as the batch said, or not. */
+    drawn(
+      surfaceId: string,
+      entry: Entry,
+      said: { turn: number | undefined; defined: boolean; opening: boolean },
+    ) {
       const former = panels.get(surfaceId);
-      const panel = former ?? opened(surfaceId);
-      if (defined || former === undefined) {
+      const panel = former ?? newPanel(surfaceId);
+      panels.set(surfaceId, panel);
+      if (said.defined || former === undefined) {
         define(panel, entry);
       }
-      const knew = panel.turn !== undefined;
-      tell(panel, turn, opening);
-      if (turn === undefined) {
+      tell(panel, said.turn, said.opening);
+      if (said.turn === undefined) {
         // A panel without a field asks too: it may be the only one that hears of a lock.
-        panel.look = panel.bound || knew;
-      } else if (panel.stage === "read") {
-        panel.look ||= panel.bound && (defined || opening);
-      } else {
-        panel.look ||= panel.under === null && (panel.bound || held(panel));
-      }
-      if (!panel.bound && panel.under?.save === false) {
+        panel.look = panel.bound || panel.turn !== undefined;
+      } else if (!panel.bound && panel.under?.save === false) {
         forget(panel);
       }
-      next(panel);
+      lookAfter(panel, said.defined || said.opening);
     },
-    waits(surfaceId, turn) {
+    /** A batch came that waits for the panel's state: only whose the panel is counts of it. */
+    waits(surfaceId: string, turn: number | undefined) {
       const panel = panels.get(surfaceId);
       if (panel !== undefined) {
         tell(panel, turn, true);
         next(panel);
       }
     },
-    waited(surfaceId, entry) {
+    /** That wait is over, however it ended. `entry` where the panel was defined anew by it. */
+    waited(surfaceId: string, entry?: Entry) {
       const panel = panels.get(surfaceId);
-      if (panel === undefined) {
-        return;
+      if (panel !== undefined) {
+        if (entry !== undefined) {
+          define(panel, entry);
+        }
+        lookAfter(panel, entry !== undefined);
       }
-      if (entry !== undefined) {
-        define(panel, entry);
-      }
-      const known = panel.stage === "hidden" && panel.turn !== undefined;
-      panel.look ||=
-        panel.stage === "read"
-          ? panel.bound && entry !== undefined
-          : panel.under === null && (panel.bound || held(panel) || known);
-      next(panel);
     },
-    gone(surfaceId) {
+    gone(surfaceId: string) {
       const panel = panels.get(surfaceId);
-      if (panel === undefined) {
-        return;
+      if (panel !== undefined) {
+        if (unsaved(panel)) {
+          lose(panel);
+        }
+        stopTimer(panel);
+        panels.delete(surfaceId);
+        wake();
       }
-      if (unsaved(panel)) {
-        lose(panel);
-      }
-      stopTimer(panel);
-      panels.delete(surfaceId);
-      wake();
     },
-    anew(surfaceId) {
+    /** It may be another person: every panel begins anew, but for `surfaceId`. */
+    anew(surfaceId?: string) {
       anew(surfaceId === undefined ? undefined : panels.get(surfaceId));
     },
-    turnOf: (surfaceId) => panels.get(surfaceId)?.turn,
-    remember(surfaceId, value, generation) {
+    /** The last turn known of the panel. */
+    turnOf: (surfaceId: string) => panels.get(surfaceId)?.turn,
+    /** The page's draft, typed over the one of `generation`: over an older one nothing was typed. */
+    remember(surfaceId: string, value: unknown, generation?: number) {
       const panel = panels.get(surfaceId);
       if (panel === undefined || (generation ?? Infinity) < (generations.get(surfaceId) ?? 0)) {
         return;
       }
       const before = screen(panel);
       const after = leavesOf(value);
-      const edited = [...after].filter(
-        ([pointer, now]) =>
-          !(before.has(pointer) && Object.is(before.get(pointer), now)) &&
-          !(generation === undefined && panel.echo.has(pointer) && panel.echo.get(pointer) === now),
-      );
-      const removed = [...filled(before).keys()].filter((pointer) => !after.has(pointer));
-      if (edited.length + removed.length > 0) {
-        panel.edits += 1;
+      const changes: Leaves = new Map();
+      for (const [pointer, now] of after) {
+        const isEcho = generation === undefined && panel.echo.get(pointer) === now;
+        if (!isEcho && !(before.has(pointer) && before.get(pointer) === now)) {
+          changes.set(pointer, now ?? null);
+        }
       }
-      const changes: [string, unknown][] = [
-        ...edited.map(([pointer, now]): [string, unknown] => [pointer, now ?? null]),
-        ...removed.map((pointer): [string, unknown] => [pointer, undefined]),
-      ];
+      for (const pointer of filled(before).keys()) {
+        if (!after.has(pointer)) {
+          changes.set(pointer, undefined);
+        }
+      }
+      panel.edits += changes.size > 0 ? 1 : 0;
       for (const [pointer, now] of changes) {
         if (panel.stage === "hidden") {
           panel.stray.set(pointer, now);
@@ -834,10 +722,9 @@ export function createTypedText(options: TypedTextOptions): TypedText {
         } else if (now !== undefined) {
           panel.aside.set(pointer, now);
         }
-        for (const sent of [...(panel.click?.leaves.keys() ?? [])]) {
-          if (overlaps(sent, pointer)) {
-            panel.click?.leaves.delete(sent);
-          }
+        const sent = panel.click?.leaves ?? new Map();
+        for (const at of [...sent.keys()].filter((at) => overlaps(at, pointer))) {
+          sent.delete(at);
         }
       }
       if (unsaved(panel)) {
@@ -846,49 +733,43 @@ export function createTypedText(options: TypedTextOptions): TypedText {
         stopTimer(panel);
       }
     },
-    draft(surfaceId) {
+    /** The draft on the screen, `undefined` where it is empty. */
+    draft(surfaceId: string): unknown {
       const panel = panels.get(surfaceId);
-      return panel === undefined ? undefined : draftOf(panel);
+      return panel && draftOf(panel);
     },
-    generation: (surfaceId) => generations.get(surfaceId) ?? 0,
-    onDraft(surfaceId, listener) {
-      const set = listeners.get(surfaceId) ?? new Set();
+    /** How often the draft was changed from here. */
+    generation: (surfaceId: string) => generations.get(surfaceId) ?? 0,
+    onDraft(surfaceId: string, listener: DraftListener) {
+      const set = listeners.get(surfaceId) ?? new Set<DraftListener>();
       listeners.set(surfaceId, set.add(listener));
       return () => {
         set.delete(listener);
-        if (set.size === 0 && listeners.get(surfaceId) === set) {
-          listeners.delete(surfaceId);
-        }
       };
     },
-    click(surfaceId, click) {
+    /** `"free"`: none of the text is in it. `"refused"`: whose the text is, is not known. */
+    click(surfaceId: string, click: TypedClick): "free" | "waits" | "refused" {
       const panel = panels.get(surfaceId);
-      if (panel === undefined) {
+      const shown = panel && open(panel, filled(screen(panel)));
+      const sent = panel && shown && sentLeaves(panel.components, click, shown);
+      if (!panel || !shown || !sent) {
         return "free";
       }
-      const shown = open(panel, filled(screen(panel)));
-      const sent = sentLeaves(panel.components, click, shown);
-      if (sent === null) {
-        return "free";
-      }
-      if (panel.stage !== "read" || panel.turn === undefined) {
+      const { turn, components, stage } = panel;
+      if (stage !== "read" || turn === undefined) {
         return "refused";
       }
-      panel.click = {
-        ...click,
-        turn: panel.turn,
-        components: panel.components,
-        leaves: new Map([...shown].filter(([pointer]) => sent.has(pointer))),
-        sent: false,
-      };
+      const leaves = new Map([...shown].filter(([pointer]) => sent.has(pointer)));
+      panel.click = { ...click, turn, components, leaves, sent: false };
       next(panel);
       return "waits";
     },
-    pending(surfaceId) {
+    pending(surfaceId: string): boolean {
       const panel = panels.get(surfaceId);
       return panel !== undefined && (panel.lost || unsaved(panel));
     },
-    async flush(surfaceId) {
+    /** Saves now, one panel or all; whether Rust has everything, and nothing was lost meanwhile. */
+    async flush(surfaceId?: string): Promise<boolean> {
       const those = () =>
         [...panels.values()].filter(({ id }) => surfaceId === undefined || id === surfaceId);
       const before = troubles.get(surfaceId);
@@ -910,6 +791,7 @@ export function createTypedText(options: TypedTextOptions): TypedText {
       }
       return losing.length === 0 && troubles.get(surfaceId) === before && !those().some(unsaved);
     },
+    /** Whether the last refusal was that this device does not know who is signed in. */
     ownerUnknown: () => ownerUnknown,
     dispose() {
       disposed = true;
