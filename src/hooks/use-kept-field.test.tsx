@@ -12,6 +12,7 @@ import {
 } from "@/hooks/use-kept-field";
 import { resetDraftWritesForTest, writeAllNow } from "@/lib/draft-writes";
 import { anyWords, followTyping, handOver } from "@/lib/hand-over";
+import { nameAccount } from "@/lib/kept-accounts";
 import { accountLeft, resetKeptBetweenForTest, wasSent } from "@/lib/kept-between";
 import { leaveKeepingDrafts, overtaken, rescueAllKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
 import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
@@ -173,6 +174,18 @@ it("goes along where the person chooses in the form what it belongs to, and come
   rerender(<p>elsewhere</p>);
   rerender(drawn("wharf", ""));
   expect(putBack).toHaveBeenCalledExactlyOnceWith("typed on");
+});
+
+it("is told anew for another account, though it is the same text of the same thing", () => {
+  nameAccount("01A", "@ana:h");
+  nameAccount("01B", "@bo:h");
+  const { rerender } = render(<Field text="typed" account="01A" />);
+  handOver();
+  const [{ id, version, nodeId }] = untold()[0].texts;
+  expect(nodeId).toBe("matrix:@ana:h");
+  rerender(<Field text="typed" account="01B" />);
+  handOver();
+  expect(untold()[0].texts).toMatchObject([{ id, version: version + 1, nodeId: "matrix:@bo:h" }]);
 });
 
 describe("where somebody changed meanwhile what it was typed over", () => {

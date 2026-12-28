@@ -74,7 +74,8 @@ function hold(one: One): Held | null {
   if (text === null || !isTyped(one)) return null;
   const words = one.held?.words ?? new HeldWords(TYPED, of, () => one.name);
   const owner = account === undefined ? words.nodeId : ofAccounts([account]);
-  if (one.held?.text !== text || words.nodeId !== owner) {
+  // Told anew also where the words are the same, but of something else or somebody else by now.
+  if (one.held?.text !== text || words.entryId !== of || words.nodeId !== owner) {
     one.held = { words, version: (one.held?.version ?? 0) + 1, text };
   }
   words.entryId = of;
@@ -125,7 +126,7 @@ export function useKeptField(typed: TypedText, putBack?: (text: string) => void)
       bind();
     } else if (one.wasTyped && one.held !== null) settleOne(one);
     one.wasTyped = isWritten;
-  }, [one, isWritten, text, account, bind]);
+  }, [one, isWritten, text, of, account, bind]);
   useEffect(() => (isWritten ? hasWords() : undefined), [isWritten]);
 
   const claimant = useRef({});

@@ -766,12 +766,14 @@ export function Composer({
   /** The message that is edited, or was last: the words of another one are other words. */
   const edited = useRef(editTargetKey);
   if (editTargetKey !== null) edited.current = editTargetKey;
+  /** What the message said as its edit began: it may be changed elsewhere meanwhile, and that is not typed here. */
+  const [editSeed, setEditSeed] = useState("");
   const keptEdit = useKeptField({
     of: JSON.stringify(["edited message", accountId, roomId, edited.current]),
     name: `Edited message, ${chat}`,
     account: accountId,
     text: editTargetKey === null ? null : draft,
-    base: editPrefill ?? "",
+    base: editSeed,
   });
   const thread = useConversationTimeline((s) => s.thread);
   useKeptField({
@@ -792,6 +794,7 @@ export function Composer({
       prefilledFor.current = editTargetKey;
       preEditDraft.current = draftRef.current;
       setDraft(editPrefill ?? "");
+      setEditSeed(editPrefill ?? "");
       setError(null);
       // Entering edit establishes the composer text (the edit body); a late draft
       // restore must not overwrite it, even if the prefill body is empty. (Story 7.1)

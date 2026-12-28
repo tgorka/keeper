@@ -79,13 +79,16 @@ const NODE = {
   ...{ sentence: null, createForEntry: null, createTitle: null, archivedNode: null },
   queueSentence: null,
 } as unknown as GraphNodeAnswerVm;
+/** The person leaves the map, and the stone on it. */
+const goes = () => act(() => primaryViewStore.setState({ view: "inbox" }));
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 
 interface Editor {
   place: string;
   draw(): ReactNode;
   field(): Promise<HTMLElement>;
-  out: Record<string, (field: HTMLElement) => unknown>;
+  /** Each way out, by what the person does, one thing after another. */
+  out: Record<string, ((field: HTMLElement) => unknown)[] | ((field: HTMLElement) => unknown)>;
   /** When keeper asks, the words go where they belong: there is nothing to keep beside it. */
   isSavedWhenAsked?: boolean;
 }
@@ -111,6 +114,7 @@ const EDITORS: Editor[] = [
     out: {
       "sending it": (field) => fireEvent.keyDown(field, { key: "Enter" }),
       "emptying it": (field) => type(field, ""),
+      "leaving blanks there": (field) => type(field, "  "),
     },
   },
   {
@@ -163,7 +167,10 @@ const EDITORS: Editor[] = [
       "Undo my changes": () => press("Undo my changes"),
       Discard: () => press("Discard"),
       Send: () => press("Send"),
-      "going from the stone": () => act(() => primaryViewStore.setState({ view: "inbox" })),
+      "going from the stone": goes,
+      "typing it back and Done": [(it) => type(it, "As it was"), () => press("Done")],
+      "typing it back and going": [(it) => type(it, "As it was"), goes],
+      "emptying it and going": [(it) => type(it, ""), goes],
     },
   },
 ];
@@ -205,7 +212,9 @@ describe.each(EXITS)("$place, after $exit", ({ draw, field, leave, isSavedWhenAs
     const offered = await at(
       moment,
       () => type(it, WORDS),
-      () => act(async () => void (await leave(it))),
+      async () => {
+        for (const step of [leave].flat()) await act(async () => void (await step(it)));
+      },
     );
     expect(kept()).toEqual([]);
     expect(offered).toEqual([]);

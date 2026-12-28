@@ -374,6 +374,14 @@ describe("AccountFooter", () => {
     return await screen.findByRole("alertdialog");
   }
 
+  it("says that what was typed and not sent goes with the archive", async () => {
+    accountsStore.getState().hydrateAll([alice]);
+    renderFooter();
+    const dialog = await openSignOutDialog(alice.userId);
+    fireEvent.click(within(dialog).getByRole("button", { name: /delete this Account's archive/ }));
+    expect(dialog).toHaveTextContent("What you typed and have not sent goes with it.");
+  });
+
   it("the default dialog states the unsynced-content caveat", async () => {
     accountsStore.getState().hydrateAll([alice]);
     renderFooter();

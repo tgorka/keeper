@@ -93,9 +93,9 @@ const edited = () =>
 const message = () => screen.getByRole("textbox", { name: "Message" });
 const list = () => screen.queryByRole("button", { name: /^Unsaved text/ });
 
-const signOut = async (deleteArchive: boolean) => {
+const signOut = async (deleteArchive: boolean, accountId = "a") => {
   const { result } = renderHook(useSignOut);
-  await act(async () => await result.current("a", { deleteArchive }));
+  await act(async () => await result.current(accountId, { deleteArchive }));
   await settled();
 };
 /** Another window's note that Ana's account signed out with its archive, as it stands on the device. */
@@ -261,6 +261,27 @@ it("does not stand in a program's draft for whoever signs in next", async () => 
   expect(screen.queryByText(WORDS)).toBeNull();
   expect(list()).toBeNull();
   expect(kept()).toHaveLength(1);
+});
+
+it.each([
+  ["a", 1],
+  ["b", 0],
+])("belongs to the account the person chose in the form last: account %s takes it along or not", async (gone, left) => {
+  act(() => accountsStore.getState().addAccount(account("b", "@bo:h")));
+  const group = (accountId: string) => (
+    <Page>
+      <NewGroup accountId={accountId} onNotInvited={vi.fn()} />
+    </Page>
+  );
+  const { rerender } = render(group("a"));
+  await settled();
+  type(screen.getByRole("textbox", { name: "People" }), WORDS);
+  await pauses();
+  rerender(group("b"));
+  await pauses();
+  expect([...keeper.disk.values()].map(({ text }) => text.nodeId)).toEqual(["matrix:@bo:h"]);
+  await signOut(true, gone);
+  expect(kept()).toHaveLength(left);
 });
 
 it("goes with the archive also where it was kept beside another draft of its room", async () => {

@@ -272,8 +272,9 @@ function SignOutDialog({
             {armed ? (
               <>
                 This permanently deletes {userId}'s entire local archive from this Mac — its
-                messages and search history cannot be recovered. Your other accounts are unaffected.
-                Type <span className="font-medium text-foreground">{userId}</span> to confirm.
+                messages and search history cannot be recovered. What you typed and have not sent
+                goes with it. Your other accounts are unaffected. Type{" "}
+                <span className="font-medium text-foreground">{userId}</span> to confirm.
               </>
             ) : (
               <>
