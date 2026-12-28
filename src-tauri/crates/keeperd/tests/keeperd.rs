@@ -801,6 +801,81 @@ fn present_with_no_window_is_stored_and_starts_nothing() {
     );
 }
 
+/// D-125: a store of agents' panels this keeper cannot open, one of a newer keeper (as after
+/// the way back to an older version) or a file that is none, stops neither the start nor
+/// anything else. An agent is told that it is this store, and the file stays as it is.
+#[test]
+fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
+    for newer in [true, false] {
+        let home = Home::new();
+        home.keeper_db(&[
+            ("daemon.mode", "daemon"),
+            ("wire.enabled", "1"),
+            ("wire.surfaces", "on"),
+        ]);
+        let folder = home.data().join("a2ui");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("a2ui.db");
+        if newer {
+            let conn = rusqlite::Connection::open(&file).unwrap();
+            conn.execute_batch("CREATE TABLE of_later(x); INSERT INTO of_later VALUES (7);")
+                .unwrap();
+            conn.pragma_update(None, "user_version", 99).unwrap();
+        } else {
+            std::fs::write(
+                &file,
+                b"no database at all, and long enough to be read as one".repeat(40),
+            )
+            .unwrap();
+        }
+        let keeperd = Keeperd::start(&home);
+        assert!(keeperd.said("the surfaces store did not open"));
+        let (code, health, said) = home.cli(&["app", "health"]);
+        assert_eq!(code, Some(0), "{health} {said}");
+
+        let mut mcp = Mcp::spawn(home.home.path());
+        mcp.request(
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "keeperd-test", "version": "0"}}),
+        );
+        mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let refused = mcp.request(
+            "tools/call",
+            json!({"name": "call_operation",
+                   "arguments": {"operation": "a2ui.surface_upsert",
+                                 "arguments": upsert("no_store_1"), "detail": "full"}}),
+        );
+        assert_eq!(refused["isError"], json!(true), "{refused}");
+        assert!(
+            refused.to_string().contains("a2ui_store_failed"),
+            "{refused}"
+        );
+        drop(mcp);
+        drop(keeperd);
+
+        if newer {
+            let conn = rusqlite::Connection::open(&file).unwrap();
+            let held: i64 = conn
+                .query_row("SELECT x FROM of_later", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(held, 7);
+        } else {
+            assert!(std::fs::read(&file)
+                .unwrap()
+                .starts_with(b"no database at all"));
+        }
+        let beside = std::fs::read_dir(&folder).unwrap().flatten();
+        let names: Vec<_> = beside.map(|entry| entry.file_name()).collect();
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.to_string_lossy().contains(".db.v")),
+            "{names:?}"
+        );
+    }
+}
+
 /// E02-REQ-14: `open_window` with no window attached and no `keeper` beside
 /// keeperd to start: `UNAVAILABLE` `window_unstarted`, and nothing runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

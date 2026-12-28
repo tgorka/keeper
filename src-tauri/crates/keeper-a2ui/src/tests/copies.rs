@@ -1,0 +1,219 @@
+//! The copy left beside `a2ui.db` before its schema is stepped (D-125), against real
+//! files: the way back with it, what lies in the log yet, no step without one, and how
+//! long it stays.
+
+use std::path::{Path, PathBuf};
+
+use keeper_a2ui_api::op::{
+    KeptListInput, KeptRemoveInput, StateGetInput, SurfaceInput, SurfaceUpsertInput,
+};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use super::{object, open, upsert, ManualClock, T0};
+use crate::{Caller, Store};
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn file(dir: &Path, name: &str) -> PathBuf {
+    dir.join("a2ui").join(name)
+}
+
+fn draw(store: &Store, id: &str, title: &str) {
+    let input = SurfaceUpsertInput {
+        state: Some(object(json!({"title": title}))),
+        ..upsert(id)
+    };
+    store.surface_upsert(Caller::Agent, input).expect("drawn");
+}
+
+fn title(store: &Store, id: &str) -> Value {
+    let input = StateGetInput {
+        surface_id: id.to_owned(),
+        owner_token: None,
+        path: Some("/state/title".to_owned()),
+    };
+    store.state_get(Caller::Person, input).expect("live").value
+}
+
+fn kept(store: &Store) -> Vec<String> {
+    let list = store.kept_list(&KeptListInput::default()).expect("a list");
+    list.kept.into_iter().map(|kept| kept.kept_id).collect()
+}
+
+/// A data directory a keeper of schema 7 left: `orders` stands there, and `birds` was
+/// dismissed and kept.
+fn of_schema_7(clock: &std::sync::Arc<ManualClock>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), clock);
+    draw(&store, "orders", "Three orders");
+    draw(&store, "birds", "Two egrets");
+    let birds = SurfaceInput {
+        surface_id: "birds".to_owned(),
+        owner_token: None,
+    };
+    store
+        .surface_delete(Caller::Person, birds)
+        .expect("dismissed");
+    drop(store);
+    crate::sqlite::back_to(7, dir.path());
+    dir
+}
+
+fn schema(path: &Path) -> i64 {
+    Connection::open(path)
+        .and_then(|conn| conn.query_row("PRAGMA user_version", [], |r| r.get(0)))
+        .expect("a schema version")
+}
+
+#[test]
+fn a_step_leaves_a_copy_that_is_the_way_back() {
+    let clock = ManualClock::at(T0);
+    let dir = of_schema_7(&clock);
+    let (db, copy) = (file(dir.path(), "a2ui.db"), file(dir.path(), "a2ui.db.v7"));
+    let store = open(dir.path(), &clock);
+    assert_eq!(schema(&copy), 7);
+    assert!(schema(&db) > 7);
+    assert!(!file(dir.path(), "a2ui.db.v7.part").exists());
+    draw(&store, "orders-2", "Drawn after the step");
+    drop(store);
+
+    // The way back: no keeper runs, and the copy takes the file's place.
+    for name in ["a2ui.db", "a2ui.db-wal", "a2ui.db-shm"] {
+        let _ = std::fs::remove_file(file(dir.path(), name));
+    }
+    std::fs::rename(&copy, &db).expect("put back");
+    assert_eq!(schema(&db), 7);
+    // A later keeper takes it from there again, with another copy.
+    let store = open(dir.path(), &clock);
+    assert_eq!(title(&store, "orders"), json!("Three orders"));
+    assert_eq!(kept(&store).len(), 1);
+    assert_eq!(schema(&copy), 7);
+}
+
+#[test]
+fn a_new_store_and_one_that_needs_no_step_leave_none() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    for _ in 0..2 {
+        drop(open(dir.path(), &clock));
+    }
+    let names: Vec<String> = std::fs::read_dir(dir.path().join("a2ui"))
+        .expect("the folder")
+        .map(|entry| {
+            let name = entry.expect("an entry").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    assert!(
+        names.iter().all(|name| !name.contains(".db.v")),
+        "{names:?}"
+    );
+}
+
+/// A keeper that was killed leaves its last changes in the log alone.
+#[test]
+fn what_lies_in_the_log_yet_is_in_the_copy() {
+    let clock = ManualClock::at(T0);
+    let dir = of_schema_7(&clock);
+    let killed = tempfile::tempdir().expect("dir");
+    std::fs::create_dir(killed.path().join("a2ui")).expect("the folder");
+    let conn = Connection::open(file(dir.path(), "a2ui.db")).expect("conn");
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; \
+         UPDATE surface SET title = 'Renamed last';",
+    )
+    .expect("a change");
+    for name in ["a2ui.db", "a2ui.db-wal"] {
+        std::fs::copy(file(dir.path(), name), file(killed.path(), name)).expect("as it lay");
+    }
+    let bare = std::fs::read(file(killed.path(), "a2ui.db")).expect("the file");
+    let last = b"Renamed last";
+    assert!(
+        !bare.windows(last.len()).any(|at| at == last),
+        "it is in the log alone"
+    );
+
+    drop(open(killed.path(), &clock));
+    let copy = Connection::open(file(killed.path(), "a2ui.db.v7")).expect("the copy");
+    let title: String = copy
+        .query_row("SELECT title FROM surface", [], |r| r.get(0))
+        .expect("a title");
+    assert_eq!(title, "Renamed last");
+}
+
+#[test]
+fn without_a_copy_nothing_is_stepped() {
+    let clock = ManualClock::at(T0);
+    let dir = of_schema_7(&clock);
+    // Nothing can be written under the name of the part.
+    let part = file(dir.path(), "a2ui.db.v7.part");
+    std::fs::create_dir(&part).expect("in the way");
+    let refused = Store::open_local(dir.path(), clock.clone()).expect_err("no step");
+    assert!(
+        refused.to_string().contains("stays at schema version 7"),
+        "{refused}"
+    );
+    assert_eq!(schema(&file(dir.path(), "a2ui.db")), 7);
+    assert!(!file(dir.path(), "a2ui.db.v7").exists());
+
+    std::fs::remove_dir(&part).expect("out of the way");
+    let store = open(dir.path(), &clock);
+    assert_eq!(title(&store, "orders"), json!("Three orders"));
+}
+
+#[test]
+fn a_copy_stays_fourteen_days_from_the_first_opening_and_while_none_opens() {
+    let clock = ManualClock::at(T0);
+    let dir = of_schema_7(&clock);
+    let (db, copy) = (file(dir.path(), "a2ui.db"), file(dir.path(), "a2ui.db.v7"));
+    drop(open(dir.path(), &clock));
+
+    // The store is of a still newer keeper for a while: the copy is all there is to read.
+    let as_schema = |version: i64| {
+        let conn = Connection::open(&db).expect("conn");
+        conn.pragma_update(None, "user_version", version)
+            .expect("a version");
+    };
+    let known = schema(&db);
+    as_schema(99);
+    for _ in 0..40 {
+        clock.advance(DAY);
+        assert!(Store::open_local(dir.path(), clock.clone()).is_err());
+    }
+    assert!(copy.exists(), "nothing opened, so nothing went");
+    as_schema(known);
+
+    clock.set(T0);
+    let store = open(dir.path(), &clock);
+    // One wrong clock is no fourteen days.
+    clock.set(T0 + 400 * DAY);
+    kept(&store);
+    assert!(copy.exists());
+    clock.set(T0);
+    for day in 1..14 {
+        clock.set(T0 + day * DAY);
+        kept(&store);
+        assert!(copy.exists(), "day {day}");
+    }
+    clock.set(T0 + 14 * DAY);
+    kept(&store);
+    assert!(!copy.exists());
+}
+
+/// What the person removes may lie in the copy too.
+#[test]
+fn a_copy_goes_with_what_the_person_removes() {
+    let clock = ManualClock::at(T0);
+    let dir = of_schema_7(&clock);
+    let copy = file(dir.path(), "a2ui.db.v7");
+    let store = open(dir.path(), &clock);
+    draw(&store, "orders-2", "What an agent draws removes nothing");
+    assert!(copy.exists());
+    let input = KeptRemoveInput {
+        kept_id: Some(kept(&store)[0].clone()),
+        ..KeptRemoveInput::default()
+    };
+    store.kept_remove(&input).expect("removed");
+    assert!(!copy.exists());
+}
