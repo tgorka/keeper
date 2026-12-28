@@ -396,6 +396,9 @@ pub struct VouchedFileVm {
     /// The content of a file's body that waits on this device to be sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsent: Option<String>,
+    /// Something newer of it waits here and cannot be shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newer_waits: bool,
 }
 
 /// The chat's file query over one drive, as keeperd's replica answers it.

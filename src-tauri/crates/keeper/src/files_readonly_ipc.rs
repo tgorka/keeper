@@ -594,6 +594,10 @@ pub struct ReadOnlyTextVm {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub unsent: Option<String>,
+    /// Something newer was saved on this device and cannot be shown: the text is the drive's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub newer_waits: Option<bool>,
 }
 
 /// Why a cached body is not handed over as text.
@@ -673,6 +677,7 @@ pub(crate) fn keeperds_cached_file(
                 file: vouched.file,
                 media_type: vouched.media_type,
                 unsent: vouched.unsent,
+                newer_waits: vouched.newer_waits,
             })
             .map_err(|error| FilesError::Storage(error.to_string())),
         // keeperd's `files_cached_file` names the kind: gone for good, or
@@ -737,7 +742,7 @@ pub async fn files_readonly_text(
         let read = tauri::async_runtime::spawn_blocking(move || {
             let cached = keeperds_cached_file(&domain, &entry_id, content_id.as_deref())
                 .map_err(|error| refusal_of(&error))?;
-            read_text(&cached.file, TEXT_MAX_BYTES).map(|text| (text, cached.unsent))
+            read_text(&cached.file, TEXT_MAX_BYTES).map(|text| (text, cached))
         })
         .await
         .unwrap_or(Err(TextRefusal::Unreadable));
@@ -751,22 +756,23 @@ pub async fn files_readonly_text(
         let cached = files
             .cached_body(&domain, &entry_id, content_id.as_deref())
             .map_err(|error| refusal_of(&error))?;
-        read_text(&cached.file, TEXT_MAX_BYTES).map(|text| (text, cached.unsent))
+        read_text(&cached.file, TEXT_MAX_BYTES).map(|text| (text, cached))
     })
     .await
     .unwrap_or(Err(TextRefusal::Unreadable));
     text_answer(read)
 }
 
-/// `files_readonly_text`'s answer to what was read: the text, and its content while it waits.
+/// `files_readonly_text`'s answer to what was read: the text, and the body it is from.
 fn text_answer(
-    read: Result<(String, Option<String>), TextRefusal>,
+    read: Result<(String, CachedFile), TextRefusal>,
 ) -> Result<ReadOnlyTextVm, CoreError> {
     match read {
-        Ok((text, unsent)) => Ok(ReadOnlyTextVm {
+        Ok((text, body)) => Ok(ReadOnlyTextVm {
             text,
             truncated: false,
-            unsent,
+            unsent: body.unsent,
+            newer_waits: body.newer_waits.then_some(true),
         }),
         Err(refusal) => {
             tracing::info!(

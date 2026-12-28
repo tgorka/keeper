@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ts_rs::TS;
 
+use crate::unsent::{Look, Waits};
 use crate::{Files, FilesError};
 
 /// A domain's `files_writes` setting as `keeper-files` needs it.
@@ -793,6 +794,8 @@ pub struct CachedFile {
     pub media_type: Option<String>,
     /// The content, when it is newer than the drive's: it waits here to be sent.
     pub unsent: Option<String>,
+    /// Newer bytes than these wait here, and they are not to be had.
+    pub newer_waits: bool,
 }
 
 impl Files {
@@ -858,15 +861,19 @@ impl Files {
         }
 
         // Without a transfer it is refused below, as any body is.
-        if content_id.is_none() && self.transfer.is_some() {
-            if let Some((unsent, file)) = self.unsent(&entry, crate::unsent::Look::Quick)? {
-                self.lets_read(&entry, &self.listed(&entry)?.path)?;
-                return Ok(CachedFile {
-                    file,
-                    media_type: entry.media_type,
-                    unsent: Some(unsent.content_id),
-                });
-            }
+        let waits = match content_id {
+            None if self.transfer.is_some() => self.unsent(&entry, Look::Quick)?,
+            _ => Waits::Nothing,
+        };
+        let newer_waits = matches!(waits, Waits::NotHere);
+        if let Waits::Here(unsent, file) = waits {
+            self.lets_read(&entry, &self.listed(&entry)?.path)?;
+            return Ok(CachedFile {
+                file,
+                media_type: entry.media_type,
+                unsent: Some(unsent.content_id),
+                newer_waits,
+            });
         }
 
         let (Some(own), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
@@ -905,6 +912,7 @@ impl Files {
             file: path,
             media_type: entry.media_type,
             unsent: None,
+            newer_waits,
         })
     }
 }

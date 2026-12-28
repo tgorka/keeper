@@ -33,6 +33,8 @@ pub struct Fetched {
     pub grants: u32,
     /// The body is not what `entry` names but newer: it waits here to be sent.
     pub unsent: Option<crate::unsent::Unsent>,
+    /// Newer bytes than these wait here, and they are not to be had.
+    pub newer_waits: bool,
 }
 
 impl Files {
@@ -136,6 +138,7 @@ impl Files {
                 bytes_fetched: 0,
                 grants: 0,
                 unsent: None,
+                newer_waits: false,
             });
         }
         if self.labelled_entries()?.contains(&entry.id) {
@@ -179,6 +182,7 @@ impl Files {
                         bytes_fetched: 0,
                         grants: 1,
                         unsent: None,
+                        newer_waits: false,
                     });
                 }
                 Err(held) => {
@@ -213,6 +217,7 @@ impl Files {
                     bytes_fetched: 0,
                     grants: 1,
                     unsent: None,
+                    newer_waits: false,
                 });
             }
             Err(error) => return Err(labelled_or(error, &listed.path)),
@@ -229,6 +234,7 @@ impl Files {
             bytes_fetched: downloaded.bytes_fetched,
             grants: downloaded.grants,
             unsent: None,
+            newer_waits: false,
         })
     }
 

@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use keeper_files_api::rows::{Entry, Lifecycle};
-use keeper_ports::transfer::DownloadReference;
+use keeper_ports::transfer::{DownloadReference, Progress};
 use serde::Serialize;
 
 use crate::queue::{Pending, PendingBody, PendingOp};
@@ -29,6 +29,16 @@ pub struct Unsent {
     pub size: u64,
 }
 
+/// What waits here of a file.
+pub(crate) enum Waits {
+    Nothing,
+    /// Bytes newer than the drive's, and where they lie.
+    Here(Unsent, PathBuf),
+    /// Newer ones as well, and they are not to be had: only the store has them
+    /// yet, or their file is gone or holds others by now.
+    NotHere,
+}
+
 /// How the bytes are looked at before they are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Look {
@@ -41,6 +51,10 @@ pub(crate) enum Look {
 
 /// The newest of `waiting` that puts bytes into the file `entry_id`. A conflict
 /// copy is a file of its own, and what landed is the server's by now.
+///
+/// A new file is left out, and has to stay so: it has no entry on the drive for
+/// anybody to open it by, and Keeperbook takes a picture that it can read by its
+/// entry for one that was sent. Its pictures are always made and never replaced.
 pub(crate) fn newest<'a>(waiting: &'a [Pending], entry_id: &str) -> Option<&'a Pending> {
     waiting.iter().rev().find(|put| {
         matches!(put.op, PendingOp::Replace { .. })
@@ -51,28 +65,33 @@ pub(crate) fn newest<'a>(waiting: &'a [Pending], entry_id: &str) -> Option<&'a P
 }
 
 impl Files {
-    /// The newest bytes of `entry` that wait here and where they lie. `None`
-    /// where nothing waits, where the drive names them already, where their
-    /// file is gone or holds others by now, and for whoever is not the person.
-    pub(crate) fn unsent(
-        &self,
-        entry: &Entry,
-        look: Look,
-    ) -> Result<Option<(Unsent, PathBuf)>, FilesError> {
+    /// What waits here of `entry`: nothing where the drive names it already, and
+    /// for whoever is not the person.
+    pub(crate) fn unsent(&self, entry: &Entry, look: Look) -> Result<Waits, FilesError> {
         if self.lesser || entry.lifecycle != Lifecycle::Live {
-            return Ok(None);
+            return Ok(Waits::Nothing);
         }
         let waiting = self.queue.load()?;
         let Some(put) = newest(&waiting, &entry.id)
             .filter(|put| entry.content_id.as_deref() != Some(put.content_id.as_str()))
         else {
-            return Ok(None);
+            return Ok(Waits::Nothing);
         };
         let unsent = Unsent {
             content_id: put.content_id.clone(),
             size: put.size,
         };
-        Ok(self.bytes_of_put(put, look)?.map(|file| (unsent, file)))
+        Ok(match self.bytes_of_put(put, look)? {
+            Some(file) => Waits::Here(unsent, file),
+            None => Waits::NotHere,
+        })
+    }
+
+    /// Whether nothing is left of what `put` was to send: its file is gone or
+    /// holds others by now, and the next flush lets go of it.
+    pub(crate) fn is_lost(&self, put: &Pending) -> Result<bool, FilesError> {
+        Ok(matches!(put.body, Some(PendingBody::Source(_)))
+            && self.bytes_of_put(put, Look::Quick)?.is_none())
     }
 
     /// Where the bytes of `put` lie on this device: in the file they are to be
@@ -89,29 +108,40 @@ impl Files {
         Ok(here.filter(|file| holds(file, put, look, false)))
     }
 
-    /// [`Files::get`] of what waits of the file `target` names; `None` where
-    /// nothing does. Whether the caller may read the file the server is asked as
-    /// ever, by the content it has.
-    pub(crate) fn get_unsent(&self, target: &Target) -> Result<Option<Fetched>, FilesError> {
+    /// The file `target` names as this device has it: what waits of it, else
+    /// [`Files::get`], which says where something newer waits that cannot be
+    /// shown. Whether the caller may read the file the server is asked as ever,
+    /// by the content it has.
+    pub(crate) fn get_newest(
+        &self,
+        target: &Target,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Fetched, FilesError> {
         self.guard_left()?;
-        // What cannot be opened is refused by whoever opens it.
+        // What cannot be opened is refused by `get`.
         let Ok(entry) = self.file_at(target) else {
-            return Ok(None);
+            return self.get(target, progress);
         };
-        let Some((unsent, file)) = self.unsent(&entry, Look::Whole)? else {
-            return Ok(None);
+        let (unsent, file) = match self.unsent(&entry, Look::Whole)? {
+            Waits::Here(unsent, file) => (unsent, file),
+            other => {
+                let mut fetched = self.get(target, progress)?;
+                fetched.newer_waits = matches!(other, Waits::NotHere);
+                return Ok(fetched);
+            }
         };
         let listed = self.listed(&entry)?;
         self.lets_read(&entry, &listed.path)?;
         self.local.note_use(&entry.id, self.now())?;
-        Ok(Some(Fetched {
+        Ok(Fetched {
             entry: listed,
             file,
             fetched: false,
             bytes_fetched: 0,
             grants: 0,
             unsent: Some(unsent),
-        }))
+            newer_waits: false,
+        })
     }
 
     /// Whether this caller may read the file `entry`, which stands at `path`, now.

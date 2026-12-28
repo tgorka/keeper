@@ -580,17 +580,15 @@ impl Files {
         revision: Option<&str>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(Fetched, Option<FileVersion>), FilesError> {
-        let entry = self.file_ever(target)?;
-        if revision.is_none() {
-            if let Some(unsent) = self.get_unsent(target)? {
-                return Ok((unsent, None));
-            }
-        }
-        let Some(revision) = revision.filter(|asked| *asked != entry.revision) else {
-            return self.get(target, progress).map(|fetched| (fetched, None));
+        let Some(asked) = revision else {
+            return Ok((self.get_newest(target, progress)?, None));
         };
+        let entry = self.file_ever(target)?;
+        if asked == entry.revision {
+            return self.get(target, progress).map(|fetched| (fetched, None));
+        }
         let past = self.named_past(&entry.id)?;
-        let stood = past.at(revision).ok_or_else(|| no_version(revision))?;
+        let stood = past.at(asked).ok_or_else(|| no_version(asked))?;
         let version = self.names().shown(stood);
         let fetched = self.get_version(&entry, &version, progress)?;
         Ok((fetched, Some(version)))

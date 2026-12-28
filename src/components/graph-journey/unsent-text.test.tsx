@@ -11,7 +11,13 @@ import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
 import { resetKeptTextsForTest } from "@/lib/kept-texts";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { leafEntryId, RIVER_DOMAIN, riverViewNode } from "../../../dev/river-fixture";
-import { CHANGED_ON_DISK, LeafViewer, NOT_SENT_YET } from "./leaf-viewer";
+import {
+  CHANGED_ON_DISK,
+  LeafViewer,
+  NEWER_NOT_SHOWN,
+  NOT_OVER_WAITING,
+  NOT_SENT_YET,
+} from "./leaf-viewer";
 
 vi.mock("@/lib/ipc/client", async (real) => ({
   ...(await real<typeof import("@/lib/ipc/client")>()),
@@ -148,6 +154,47 @@ describe("a text that waits to be sent", () => {
     await save(1);
     await screen.findByText(CHANGED_ON_DISK);
     await shows("and more\nmine\n");
+  });
+
+  // The window was open before the other one saved: it names nothing, and is refused all the same.
+  it("is never passed in silence by a window that was open before", async () => {
+    holds("theirs\n");
+    const message = "it changed";
+    answers = [
+      () => {
+        holds("the other window's\n", "sha256:other");
+        throw { code: "CONFLICT", reason: "files.changed", message, retryable: false };
+      },
+      waits("sha256:both"),
+    ];
+    open();
+    await shows("theirs\n");
+    type("mine\n");
+    await save(1);
+    expect(puts[0].madeFrom).toBeUndefined();
+    await screen.findByText(CHANGED_ON_DISK);
+    fireEvent.click(screen.getByRole("button", { name: "Show both texts" }));
+    expect(await screen.findByText(/the other window's/)).toBeInTheDocument();
+  });
+
+  it("is said to be there where it cannot be shown, and stays", async () => {
+    holds("theirs\n");
+    const text = { text: "theirs\n", truncated: false, newer_waits: true };
+    vi.mocked(filesReadonlyText).mockResolvedValue(text);
+    const message = "it changed";
+    answers = [
+      () => {
+        throw { code: "CONFLICT", reason: "files.changed", message, retryable: false };
+      },
+    ];
+    open();
+    await shows("theirs\n");
+    expect(await screen.findByText(NEWER_NOT_SHOWN)).toBeInTheDocument();
+    expect(asked).not.toContain("files.live_join");
+    type("mine\n");
+    await save(1);
+    expect(await screen.findByText(NOT_OVER_WAITING)).toBeInTheDocument();
+    await shows("mine\ntheirs\n");
   });
 
   it("goes to a service that knows no such word as every save did", async () => {

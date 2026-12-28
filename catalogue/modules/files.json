@@ -2194,6 +2194,10 @@
             "type": "array"
           },
           "grants": true,
+          "newer_waits": {
+            "description": "Something newer waits on this device to be sent and cannot be shown:\n`file` is the drive's.",
+            "type": "boolean"
+          },
           "out": {
             "type": [
               "string",

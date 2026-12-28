@@ -156,7 +156,8 @@ pub struct PutReport {
 /// What a change relies on. It is refused rather than made over anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relies<'a> {
-    /// Whatever is there now.
+    /// Whatever is there now; but words a person typed that still wait here
+    /// ([`Files::put_relying`]) are not passed.
     Nothing,
     /// The file is still at this revision, and nothing newer of it waits here.
     On(&'a str),
@@ -651,6 +652,7 @@ impl Files {
             held: false,
             revision: None,
         };
+        let typed = written;
         // Bytes from elsewhere that never went up may be what these were made
         // from: this put takes their place in the queue, and their word.
         let written = written
@@ -735,6 +737,10 @@ impl Files {
         // whose bytes it does not have goes first, as it would have gone with
         // the server there: nothing else has them.
         let from = std::path::absolute(file).ok();
+        // What the folder has was judged by write-back ([`Files::base_of`]).
+        let in_folder = self
+            .here_of(&pending.drive, &pending.op)
+            .is_some_and(|(_, there)| from.as_ref() == Some(&there));
         let _queue_guard = self.lock_queue();
         // Again, in the step that writes it, serialized under the queue file lock.
         let coalesced = self.queue.mutate(|waiting| {
@@ -749,6 +755,22 @@ impl Files {
             ) = (relies, &mut pending.op)
             {
                 *expected_revision = self.made_over(entry_id, content_id, waiting)?;
+            }
+            // Words a person typed are not passed in silence, and none pass others so: whoever
+            // did not say what these bytes were made from is asked to look at what waits.
+            if relies == Relies::Nothing && !in_folder {
+                let id = pending.entry_id();
+                if let Some(earlier) = crate::unsent::newest(waiting, id) {
+                    let passes = (typed || earlier.written)
+                        && !takes_in(&pending, from.as_deref(), earlier, relies);
+                    if passes && !self.is_lost(earlier)? {
+                        return Err(FilesError::Changed {
+                            entry_id: id.to_owned(),
+                            revision: self.revision_of(id)?,
+                            waiting: true,
+                        });
+                    }
+                }
             }
             let mut coalesced = Vec::new();
             waiting.retain(|earlier| {

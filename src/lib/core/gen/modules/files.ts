@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/files.json` these types were generated from. */
-export const MODULE_DIGEST = "39869c930e1ab39c531b4ab2a4c6999248ae5d02fe6b21b6d1ed809722241f57";
+export const MODULE_DIGEST = "64a12040f275f7c1fa143a18181544ad60c4510e537714b288f60f828b5879d1";
 
 /**
  * `files.acknowledge`' answer.
@@ -717,6 +717,11 @@ export type GetAnswer = {
   flush_error?: unknown;
   flushed: Array<unknown>;
   grants: unknown;
+  /**
+   * Something newer waits on this device to be sent and cannot be shown:
+   * `file` is the drive's.
+   */
+  newer_waits?: boolean;
   out?: string | null;
   round?: unknown;
   round_error?: unknown;

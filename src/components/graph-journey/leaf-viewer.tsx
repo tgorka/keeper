@@ -140,6 +140,13 @@ export const CHANGED_ON_DISK =
 export const NOT_SENT_YET =
   "Not sent yet: this is what was last saved on this device. The drive gets it once its server can be reached and takes it.";
 
+/** Over the drive's text, where what was saved here after it cannot be shown. */
+export const NEWER_NOT_SHOWN =
+  "A newer version of this file was saved on this device and waits to be sent. keeper cannot show it here: this is the drive's version.";
+/** A save over words that wait here and that this text was not made from. */
+export const NOT_OVER_WAITING =
+  "Not saved: this file was saved elsewhere on this device meanwhile, and that waits to be sent. Your text is still here.";
+
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
   markdown: "md",
@@ -326,6 +333,8 @@ type Shown =
       /** The drive its media blocks are resolved in; `null` while that has no folder on this device. */
       driveId: string | null;
       unsent?: string;
+      /** Something newer was saved here and cannot be shown. */
+      newerWaits?: boolean;
     }
   | {
       kind: "pdf";
@@ -493,7 +502,11 @@ async function read(
 
   try {
     // What was brought just now, or mended, is read as it is now.
-    const { text, unsent } = await (early === null || meta?.fetched
+    const {
+      text,
+      unsent,
+      newer_waits: newerWaits,
+    } = await (early === null || meta?.fetched
       ? readText()
       : early.catch((error: unknown) => {
           if (notHere(error)) return readText();
@@ -509,7 +522,7 @@ async function read(
     const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
     const driveId = meta?.drive_id ?? null;
     const opened = { entryId, openedId: entryId, file, entry: resolvedEntry };
-    return { kind: "text", ...opened, text, driveId, unsent };
+    return { kind: "text", ...opened, text, driveId, unsent, newerWaits };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
@@ -1112,10 +1125,13 @@ export function LeafViewer({
           throw err;
         }
       }
-      const { text: nextText, unsent } = await filesReadonlyText(domain.domain, entryId);
+      const now = await filesReadonlyText(domain.domain, entryId);
+      const { text: nextText, unsent, newer_waits: newerWaits } = now;
       if (loadGenRef.current !== gen) return;
       setShown((prev) =>
-        prev.kind === "text" && prev.unsent !== unsent ? { ...prev, unsent } : prev,
+        prev.kind === "text" && (prev.unsent !== unsent || prev.newerWaits !== newerWaits)
+          ? { ...prev, unsent, newerWaits }
+          : prev,
       );
       if (nextText === savedTextRef.current) return;
 
@@ -1187,7 +1203,8 @@ export function LeafViewer({
   const shownEntryId = "entryId" in shown ? shown.entryId : null;
   /** The content of what is open here, while it waits on this device to be sent. */
   const unsent = ("unsent" in shown && shown.unsent) || null;
-  const isUnsent = unsent !== null;
+  const newerWaits = shown.kind === "text" && shown.newerWaits === true;
+  const isUnsent = unsent !== null || newerWaits;
   useEffect(() => {
     // Not in a window of its own: the core has one session of a file for all of keeper's windows, and
     // the first of them to leave would close it under the other. A page of Keeperbook joins again by
@@ -1660,9 +1677,10 @@ export function LeafViewer({
           const { unsent } = error;
           setShown((prev) => (prev.kind === "text" ? { ...prev, unsent } : prev));
         }
-        setSaveError(actionErrorSentence(error, "keeper could not save this file."));
         // Another window saved it meanwhile: its text is read, and stands beside this one.
         changed = isCoreError(error) && error.reason === "files.changed";
+        const failed = "keeper could not save this file.";
+        setSaveError(changed ? NOT_OVER_WAITING : actionErrorSentence(error, failed));
         return false;
       } finally {
         savingRef.current = false;
@@ -2256,7 +2274,7 @@ export function LeafViewer({
           role={saveError !== null ? "alert" : "status"}
           inert={modalLocked}
         >
-          <span>{saveError ?? saveMessage ?? NOT_SENT_YET}</span>
+          <span>{saveError ?? saveMessage ?? (newerWaits ? NEWER_NOT_SHOWN : NOT_SENT_YET)}</span>
           {diskConflict !== null && (
             <button
               type="button"
