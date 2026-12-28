@@ -15,11 +15,17 @@ import { homeVm } from "@/test/home-vm";
 import {
   COMPANION_PLACE_ID,
   currentPlaceViewActionId,
+  type LocatedRiverNode,
+  landOnRiverNodeNow,
+  landOnRiverNow,
   openCompanionConversations,
   openOnRiver,
+  requestedNodeStore,
   requestedPlaceStore,
+  requestRiverNode,
   requestRiverPlace,
   resetRequestedPlaceForTest,
+  useRequestedNode,
   useRequestedPlace,
   withPlaceViewAction,
 } from "./requested-place";
@@ -223,12 +229,162 @@ describe("useRequestedPlace", () => {
     expect(goPlace).not.toHaveBeenCalled();
   });
 
+  it("forwards { own: true } and runs onArrive only when goPlace commits without being superseded", async () => {
+    const settings = { id: "settings", title: "Settings" } as PlaceVm;
+    const places = new Map<string, PlaceVm>([
+      ["settings", settings],
+      [COMPANION_PLACE_ID, companion],
+    ]);
+
+    // 1. Committed arrival runs onArrive and passes { own: true }.
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const onArrive = vi.fn();
+    const goPlace = vi.fn(async () => true);
+    requestRiverPlace("settings", { own: true, onArrive });
+    const hook = renderHook(() => useRequestedPlace(places, goPlace, false));
+    expect(goPlace).toHaveBeenCalledWith("settings", { own: true });
+    await act(async () => {});
+    expect(onArrive).toHaveBeenCalledTimes(1);
+
+    // 2. Refused goPlace (went === false) does NOT run onArrive.
+    const refusedArrive = vi.fn();
+    goPlace.mockResolvedValueOnce(false);
+    act(() => requestRiverPlace("settings", { own: true, onArrive: refusedArrive }));
+    await act(async () => {});
+    expect(refusedArrive).not.toHaveBeenCalled();
+
+    // 3. Superseded request does NOT run the old onArrive even when the old promise resolves true.
+    let resolveFirst = (_: boolean) => {};
+    goPlace.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => (resolveFirst = resolve)),
+    );
+    const firstArrive = vi.fn();
+    const secondArrive = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: firstArrive }));
+    act(() => requestRiverPlace(COMPANION_PLACE_ID, { onArrive: secondArrive }));
+    await act(async () => resolveFirst(true));
+    expect(firstArrive).not.toHaveBeenCalled();
+    expect(secondArrive).toHaveBeenCalledTimes(1);
+    hook.unmount();
+  });
+
+  it("landOnRiverNow returns false without parking a pending listener when journey is absent", () => {
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
+    try {
+      expect(landOnRiverNow("settings", { own: true })).toBe(false);
+      expect(requestedPlaceStore.getState().placeId).toBeNull();
+      shellRegistryStore.getState().applyRegistry(full);
+      expect(primaryViewStore.getState().view).toBe("inbox");
+      expect(requestedPlaceStore.getState().placeId).toBeNull();
+    } finally {
+      shellRegistryStore.getState().applyRegistry(full);
+    }
+  });
+});
+
+describe("useRequestedNode", () => {
+  it("opens a requested node link and fires onArrive only on committed arrival", async () => {
+    const onArrive = vi.fn();
+    const located = {
+      server: "https://hq.example",
+      domain: "alpha",
+      node: "m-study",
+      title: "study",
+    };
+    const goNode = vi.fn<() => Promise<LocatedRiverNode | null>>(async () => located);
+    const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+
+    expect(landOnRiverNodeNow("keeper://d/alpha/node/m-study", { onArrive })).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study");
+    await act(async () => {});
+    expect(onArrive).toHaveBeenCalledWith(located);
+
+    // Refused arrival (null) does not call onArrive.
+    const refused = vi.fn();
+    goNode.mockResolvedValueOnce(null);
+    act(() => requestRiverNode("keeper://d/alpha/node/other", { onArrive: refused }));
+    await act(async () => {});
+    expect(refused).not.toHaveBeenCalled();
+    expect(requestedNodeStore.getState().link).toBeNull();
+    unmount();
+  });
+
+  it("cancels in-flight place and node onArrive callbacks when leaving the River before resolution, and cross-cancels superseding requests", async () => {
+    const places = new Map<string, PlaceVm>([
+      ["settings", { id: "settings", title: "Settings" } as PlaceVm],
+    ]);
+    let resolvePlace = (_: boolean) => {};
+    const goPlace = vi.fn(() => new Promise<boolean>((resolve) => (resolvePlace = resolve)));
+    let resolveNode = (_: LocatedRiverNode | null) => {};
+    const goNode = vi.fn(
+      () => new Promise<LocatedRiverNode | null>((resolve) => (resolveNode = resolve)),
+    );
+
+    const placeHook = renderHook(() => useRequestedPlace(places, goPlace, false));
+    const nodeHook = renderHook(() => useRequestedNode(goNode, false));
+
+    // 1. Leave River while goPlace is pending: seq bumps once and onArrive never fires even if returning to River.
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const placeArrive = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: placeArrive }));
+    const seqAfterStart = requestedPlaceStore.getState().seq;
+    act(() => primaryViewStore.setState({ view: "files" as PrimaryView }));
+    expect(requestedPlaceStore.getState().seq).toBe(seqAfterStart + 1);
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await act(async () => resolvePlace(true));
+    expect(placeArrive).not.toHaveBeenCalled();
+
+    // 2. Leave River while goNode is pending: seq bumps once and onArrive never fires.
+    const nodeArrive = vi.fn();
+    act(() => requestRiverNode("keeper://d/alpha/node/m-study", { onArrive: nodeArrive }));
+    const nodeSeqAfterStart = requestedNodeStore.getState().seq;
+    act(() => primaryViewStore.setState({ view: "files" as PrimaryView }));
+    expect(requestedNodeStore.getState().seq).toBe(nodeSeqAfterStart + 1);
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await act(async () =>
+      resolveNode({
+        server: "https://hq.example",
+        domain: "alpha",
+        node: "m-study",
+        title: "study",
+      }),
+    );
+    expect(nodeArrive).not.toHaveBeenCalled();
+
+    // 3. Cross-cancellation: requestRiverNode cancels an in-flight requestRiverPlace, and vice versa.
+    const supersededPlace = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: supersededPlace }));
+    const nextNodeArrive = vi.fn();
+    act(() => requestRiverNode("keeper://d/alpha/node/m-study", { onArrive: nextNodeArrive }));
+    await act(async () => resolvePlace(true));
+    expect(supersededPlace).not.toHaveBeenCalled();
+
+    const supersedingPlace = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: supersedingPlace }));
+    await act(async () =>
+      resolveNode({
+        server: "https://hq.example",
+        domain: "alpha",
+        node: "m-study",
+        title: "study",
+      }),
+    );
+    expect(nextNodeArrive).not.toHaveBeenCalled();
+    await act(async () => resolvePlace(true));
+    expect(supersedingPlace).toHaveBeenCalledTimes(1);
+
+    placeHook.unmount();
+    nodeHook.unmount();
+  });
+
   it("carries actionId through openOnRiver/useRequestedPlace and tags synchronous full-screen view switches", () => {
     const goPlace = vi.fn(async () => true);
     const places = new Map([
       ["conversation", { id: "conversation", title: "Conversation" } as PlaceVm],
     ]);
-    expect(openOnRiver("conversation", 42)).toBe(true);
+    expect(openOnRiver("conversation", { actionId: 42 })).toBe(true);
     expect(requestedPlaceStore.getState().actionId).toBe(42);
     renderHook(() => useRequestedPlace(places, goPlace, false));
     expect(goPlace).toHaveBeenCalledWith("conversation", { actionId: 42 });

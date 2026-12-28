@@ -355,7 +355,7 @@ function Standing({
         toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const out = () => {
         go();
-        if (toMap) queueMicrotask(() => focusOpener(trigger));
+        if (toMap && !hasCommit) queueMicrotask(() => focusOpener(trigger));
       };
       pass(out, { toMap, plain: toMap && !hasCommit });
     });
