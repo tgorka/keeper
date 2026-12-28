@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use keeper_graph_protocol::is_ulid;
 use keeper_graph_protocol::private::{is_private, judge, Judged};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::hidden::{EntryMeta, Hidden, Roles};
@@ -17,7 +17,50 @@ use crate::judged::Judgements;
 const PAGING: [&str; 5] = ["after", "before", "cursor", "next", "previous"];
 
 /// Sentences keeper or an agent wrote, which name a file by its path in words.
-const SENTENCES: [&str; 5] = ["detail", "error_sentence", "note", "sentence", "summary"];
+const SENTENCES: [&str; 6] = [
+    "detail",
+    "error",
+    "error_sentence",
+    "note",
+    "sentence",
+    "summary",
+];
+
+/// Lists of words: a tag may be called as a folder is.
+const WORDS: [&str; 2] = ["tag", "tags"];
+
+/// Lists of paths, where a file in a drive's root stands by its name alone. In any other list only
+/// what looks like a path is taken for one.
+const PATHS: [&str; 9] = [
+    "arrived",
+    "conflict_copies",
+    "failed",
+    "kept_aside",
+    "left_out",
+    "local_edits",
+    "rehashed",
+    "released",
+    "removed",
+];
+
+/// Those of them that a walk through the drive beside them fills. The others may tell of a file that has
+/// left it since, for another drive, so they are judged in every drive.
+const STANDING: [&str; 3] = ["arrived", "failed", "left_out"];
+
+/// What became of the saves that waited on this device, a list of reports at the top of an answer. A
+/// file of them whose row has not come here, or whose text nobody has read, is one nobody can tell of.
+const SENT: &str = "flushed";
+/// Why the saves could not be sent, or a round failed, at the top of an answer. Its sentence may be
+/// about any file, by its name, its id or a part of its path: the code says enough.
+const FAILED: [&str; 2] = ["flush_error", "round_error"];
+/// How a save ends that is lost: that is said also where it cannot be said which one it was.
+const LOST: [&str; 2] = ["dropped", "refused"];
+/// How one is on its way: of a file nobody can tell yet nothing is said before it has come back,
+/// for what is silent then would be known to be private.
+const UNDER_WAY: [&str; 2] = ["queued", "sent"];
+
+/// The longest text looked at for being a path.
+const LONGEST_PATH: usize = 4096;
 
 /// The longest text looked at for an id inside of it: a locator, a link.
 const LOCATOR: usize = 512;
@@ -36,6 +79,16 @@ pub(crate) fn ids(text: &str) -> Vec<&str> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|part| part.len() < text.len() && is_ulid(part));
     whole.into_iter().chain(parts).collect()
+}
+
+/// Every id in the reports in `answer` of what was sent ([`SENT`]): the file, and the one it is a
+/// conflict copy of or was made anew for.
+pub(crate) fn sent_ids(answer: &Value) -> HashSet<String> {
+    let mut found = HashSet::new();
+    if let Some(reports) = answer.get(SENT) {
+        all_ids(reports, &mut found);
+    }
+    found
 }
 
 /// Every id anywhere in `value`.
@@ -60,6 +113,9 @@ fn has_the_mark(text: &str) -> bool {
         && judge(text) != Judged::Open
 }
 
+/// Where a value stands: under which key, and beside which drive's name.
+type In<'a> = (&'a str, Option<&'a str>);
+
 /// Looks at values with what is left out of one domain.
 pub(crate) struct Sight<'a> {
     pub(crate) hidden: &'a Hidden,
@@ -83,8 +139,38 @@ impl Sight<'_> {
         }
         ids(text).into_iter().any(|id| self.is_out(id))
             || self.hidden.contents.contains(text)
-            || (SENTENCES.contains(&key) && self.hidden.path_in(text))
+            || (SENTENCES.contains(&key) && self.is_named_in(text))
             || (self.from_elsewhere && has_the_mark(text))
+    }
+
+    /// Whether `value`, a member of a list, is the path of what is left out or of something in
+    /// it: such a list tells files by their paths alone. A pair, a path and what became of it,
+    /// goes whole. A list of [`STANDING`] beside the name of a drive is of that drive.
+    fn is_path_out(&self, (key, drive): In<'_>, value: &Value) -> bool {
+        let is_paths = PATHS.contains(&key);
+        let drive = drive.filter(|_| STANDING.contains(&key));
+        let is_out = |value: &Value| {
+            value.as_str().is_some_and(|text| {
+                text.len() <= LONGEST_PATH
+                    && (is_paths || text.contains(['/', '.']))
+                    && !text.contains('\n')
+                    && self.hidden.at_path(drive, text).is_some()
+            })
+        };
+        match value {
+            Value::Array(pair) => pair.iter().any(is_out),
+            value => is_out(value),
+        }
+    }
+
+    /// Whether a sentence names something left out: by its path, its id or its text's.
+    fn is_named_in(&self, sentence: &str) -> bool {
+        self.hidden.path_in(sentence)
+            || sentence.split_whitespace().any(|word| {
+                let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                self.hidden.contents.contains(word)
+                    || ids(word).into_iter().any(|id| self.is_out(id))
+            })
     }
 
     /// Whether the fields of one object say something of what is left out,
@@ -169,16 +255,25 @@ impl Sight<'_> {
     }
 
     /// Whether the object is of a version nobody has judged, of a file that can
-    /// hold a tag.
+    /// hold a tag. A change that says what the file was called before or after
+    /// it is judged by that name as well as by today's.
     fn unread_version(&self, fields: &Map<String, Value>, inherited_holds_none: bool) -> bool {
         let of = |key: &str| fields.get(key).and_then(Value::as_str);
         let name = of("name").or_else(|| self.entry_name(fields));
         let size = fields.get("size").and_then(Value::as_u64);
         let holds_none = inherited_holds_none || self.entry_holds_none(fields);
-        ["content_id", "before_content_id", "after_content_id"]
-            .into_iter()
-            .filter_map(of)
-            .any(|content| self.content_blocked(content, name, size, holds_none))
+        let named = |side: &str| fields.get(side)?.get("name")?.as_str();
+        [
+            ("content_id", None),
+            ("before_content_id", named("before_value")),
+            ("after_content_id", named("after_value")),
+        ]
+        .into_iter()
+        .filter_map(|(key, called)| Some((of(key)?, called)))
+        .any(|(content, called)| {
+            let blocked = |name| self.content_blocked(content, name, size, holds_none);
+            blocked(name) || (called.is_some() && blocked(called))
+        })
     }
 
     /// On a `replace` file-history op whose new `after_content_id` is open,
@@ -228,7 +323,7 @@ impl Sight<'_> {
             .is_some_and(|cid| self.content_blocked(cid, before_name, before_size, holds_none));
         let before_val_blocked = fields
             .get("before_value")
-            .is_some_and(|val| !val.is_null() && self.tells_in(val, holds_none));
+            .is_some_and(|val| !val.is_null() && self.tells_in(("", None), val, holds_none));
         if before_cid_blocked || before_val_blocked {
             if fields.contains_key("before_revision") {
                 fields.insert("before_revision".to_owned(), Value::Null);
@@ -244,22 +339,25 @@ impl Sight<'_> {
 
     /// Whether anything in `value` says something of what is left out.
     pub(crate) fn tells(&self, value: &Value) -> bool {
-        self.tells_in(value, false)
+        self.tells_in(("", None), value, false)
     }
 
-    fn tells_in(&self, value: &Value, inherited_holds_none: bool) -> bool {
+    fn tells_in(&self, at: In<'_>, value: &Value, inherited_holds_none: bool) -> bool {
         match value {
             Value::String(text) => self.text("", text),
-            Value::Array(all) => all
-                .iter()
-                .any(|value| self.tells_in(value, inherited_holds_none)),
+            Value::Array(all) => all.iter().any(|value| {
+                (!WORDS.contains(&at.0) && self.is_path_out(at, value))
+                    || self.tells_in(at, value, inherited_holds_none)
+            }),
             Value::Object(fields) => {
                 let holds_none = inherited_holds_none || self.entry_holds_none(fields);
+                let drive = fields.get("drive").and_then(Value::as_str);
                 self.object(fields, holds_none)
                     || fields.iter().any(|(key, value)| match value {
                         Value::String(_) => false,
                         value => {
-                            !PAGING.contains(&key.as_str()) && self.tells_in(value, holds_none)
+                            !PAGING.contains(&key.as_str())
+                                && self.tells_in((key, drive), value, holds_none)
                         }
                     })
             }
@@ -270,15 +368,42 @@ impl Sight<'_> {
     /// `value` without the members of its lists that say something of what is
     /// left out; `None` when it is itself about that.
     pub(crate) fn without(&self, value: Value) -> Option<Value> {
-        self.without_in(value, false)
+        let mut fields = match value {
+            Value::Object(fields) if !self.from_elsewhere => fields,
+            value => return self.without_in(("", None), value, false),
+        };
+        let sent = fields.remove(SENT).map(|reports| self.sent(reports));
+        let failed = FAILED.map(|key| (key, fields.remove(key)));
+        let mut told = self.without_in(("", None), Value::Object(fields), false)?;
+        if let Some(fields) = told.as_object_mut() {
+            fields.extend(sent.map(|sent| (SENT.to_owned(), sent)));
+            let failed = failed.into_iter().filter_map(|(key, why)| {
+                let why = match why? {
+                    Value::Object(why) => {
+                        let said = ["ok", "code"].map(|key| Some((key, why.get(key)?.clone())));
+                        json!(said.into_iter().flatten().collect::<BTreeMap<_, _>>())
+                    }
+                    // The jobs module says a sentence for each domain.
+                    Value::Array(mut all) => {
+                        all.retain(|one| one.as_str().is_some_and(|one| !self.is_named_in(one)));
+                        Value::Array(all)
+                    }
+                    _ => return None,
+                };
+                Some((key.to_owned(), why))
+            });
+            fields.extend(failed);
+        }
+        Some(told)
     }
 
-    fn without_in(&self, value: Value, inherited_holds_none: bool) -> Option<Value> {
+    fn without_in(&self, at: In<'_>, value: Value, inherited_holds_none: bool) -> Option<Value> {
         match value {
             Value::String(text) if self.text("", &text) => None,
             Value::Array(all) => Some(Value::Array(
                 all.into_iter()
-                    .filter_map(|value| self.without_in(value, inherited_holds_none))
+                    .filter(|value| WORDS.contains(&at.0) || !self.is_path_out(at, value))
+                    .filter_map(|value| self.without_in(at, value, inherited_holds_none))
                     .collect(),
             )),
             Value::Object(mut fields) => {
@@ -291,6 +416,43 @@ impl Sight<'_> {
             }
             other => Some(other),
         }
+    }
+
+    /// The reports of [`SENT`] on files that are known here and open. Of one nobody can tell yet
+    /// only how it went, and of a private one nothing, but that it was lost.
+    fn sent(&self, reports: Value) -> Value {
+        let strict = Sight {
+            also: self.also.clone(),
+            from_elsewhere: true,
+            ..*self
+        };
+        let how = |report: &Value| {
+            let outcome = report.get("outcome")?.as_str()?;
+            let why = report.get("dropped").and_then(Value::as_str);
+            let mut told = Map::new();
+            told.insert("outcome".to_owned(), Value::from(outcome));
+            if let Some(why) = why {
+                told.insert("dropped".to_owned(), Value::from(why));
+            }
+            let is_said = LOST.contains(&outcome)
+                || !(UNDER_WAY.contains(&outcome) || self.is_known_private(report));
+            is_said.then_some(Value::Object(told))
+        };
+        let Value::Array(reports) = reports else {
+            return Value::Array(Vec::new());
+        };
+        let told = reports.into_iter().filter_map(|report| {
+            let how = how(&report);
+            strict.without(report).or(how)
+        });
+        Value::Array(told.collect())
+    }
+
+    /// Whether the file a report is of is private, and not only unread or not here yet.
+    fn is_known_private(&self, report: &Value) -> bool {
+        let of = |key: &str| report.get(key).and_then(Value::as_str);
+        of("entry_id").is_some_and(|entry| self.hidden.private.contains(entry))
+            || of("content_id").is_some_and(|content| self.judged.open(content) == Some(false))
     }
 
     fn fields(
@@ -315,6 +477,7 @@ impl Sight<'_> {
             .and_then(|image| image.get("id"))
             .and_then(Value::as_str)
             .is_some_and(|id| self.hidden.veiled.contains(id));
+        let drive = of("drive").map(str::to_owned);
         let mut kept = Map::new();
         // An event is there for its operations, and says how many it has.
         let mut operations = None;
@@ -334,12 +497,13 @@ impl Sight<'_> {
                 }
                 if key == "properties" {
                     let stripped = strip_generated_properties(value);
-                    kept.insert(key, self.without_in(stripped, inherited_holds_none)?);
+                    let stripped = self.without_in((&key, None), stripped, inherited_holds_none)?;
+                    kept.insert(key, stripped);
                     continue;
                 }
             }
             let had = value.as_array().map(Vec::len);
-            let value = self.without_in(value, inherited_holds_none)?;
+            let value = self.without_in((&key, drive.as_deref()), value, inherited_holds_none)?;
             if let (true, Some(had), Some(now)) = (
                 key == "ops" || key == "operations",
                 had,
@@ -368,6 +532,8 @@ pub(crate) struct EntryHistory {
     /// Every revision of this entry -> active `content_id` at that revision
     /// (covering moves and mode changes whose ops omit `content_id`).
     pub(crate) rev_content: HashMap<String, String>,
+    /// The folder it lies in at the end of the history.
+    pub(crate) parent: Option<String>,
     /// True if full history could not be read completely (fail closed).
     pub(crate) incomplete: bool,
 }
@@ -1471,6 +1637,11 @@ pub(crate) struct HistoryReplay {
     history: EntryHistory,
 }
 
+/// The folder an image of an entry names.
+fn parent_of(image: &Map<String, Value>) -> Option<String> {
+    image.get("parent_id")?.as_str().map(str::to_owned)
+}
+
 impl HistoryReplay {
     fn record_content(
         content_roles: &mut HashMap<String, (Roles, Option<u64>)>,
@@ -1574,6 +1745,7 @@ impl HistoryReplay {
                     return None;
                 };
                 self.current_name = Some(name.to_owned());
+                self.history.parent = parent_of(av);
                 self.current_drive_key = Some(drive_key.to_owned());
                 self.current_deleted = false;
                 Some("1".to_owned())
@@ -1695,6 +1867,7 @@ impl HistoryReplay {
                     return None;
                 }
                 self.current_name = Some(aname.to_owned());
+                self.history.parent = parent_of(av);
                 if let Some(cid) = self.current_content.as_deref() {
                     Self::record_content(
                         &mut self.history.content_roles,

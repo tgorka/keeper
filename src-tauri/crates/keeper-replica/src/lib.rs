@@ -492,6 +492,14 @@ pub(crate) fn verdict(outcome: &SyncOutcome) -> RoundVerdict {
     }
 }
 
+/// Whether a round brought all the server had for this replica's units: it ended with nothing more
+/// to come. A client too old for the server's rows, or shut off meanwhile (`is_open`), ends its
+/// round early, and another consent (`is_consent_new`) asks for other rows.
+fn is_whole(outcome: &SyncOutcome, is_open: bool, is_consent_new: bool) -> bool {
+    let is_done = matches!(outcome, SyncOutcome::Ok(report) if report.schema_floor.is_none());
+    is_done && is_open && !is_consent_new
+}
+
 /// The server's refusal of a blob upload, read where the upload failed: at
 /// the transport, whose error carries the HTTP status whether or not the
 /// server's body named its code. A `413` on the upload grant or the `PUT`
@@ -1168,6 +1176,9 @@ fn refusal_of(
 
 type Reply<T> = SyncSender<Result<T, ReplicaError>>;
 
+/// How often whoever waits for a round is asked whether it still does.
+const CATCH_UP_LOOK: Duration = Duration::from_millis(20);
+
 enum Command {
     /// Commit, then set the refusals of the earlier commits aside by it.
     Mutate(Vec<Mutation>, Vec<String>, Reply<String>),
@@ -1189,6 +1200,8 @@ enum Command {
     CachedBlob(String, Reply<Vec<u8>>),
     CacheBytes(Reply<u64>),
     SyncNow,
+    /// Run a round, and tell whether the server answered it whole.
+    CatchUp(Reply<bool>),
     /// A socket frame arrived.
     Wake,
     Stop,
@@ -1244,6 +1257,8 @@ struct Owner {
     schedule: Schedule,
     /// A local write or an asked-for round waits to be pushed.
     dirty: bool,
+    /// Who waits for the next round to begin and end.
+    round_waiters: Vec<Reply<bool>>,
     directory: u64,
     rows: u64,
     claims: u64,
@@ -1428,6 +1443,7 @@ impl Owner {
             linked,
             schedule: Schedule::default(),
             dirty: true,
+            round_waiters: Vec::new(),
             directory: 0,
             rows: 0,
             claims: 0,
@@ -1795,6 +1811,16 @@ impl Owner {
                 let _ = reply.send(bytes);
             }
             Command::SyncNow => self.dirty = true,
+            Command::CatchUp(reply) => {
+                // To one too old for the server's rows no round brings them.
+                let is_too_old = self.client.status_snapshot().schema_floor.is_some();
+                if self.online() && !is_too_old {
+                    self.dirty = true;
+                    self.round_waiters.push(reply);
+                } else {
+                    let _ = reply.send(Err(ReplicaError::NotSyncing));
+                }
+            }
             Command::Wake => {}
             Command::Stop => return false,
             #[cfg(feature = "owner-fault")]
@@ -2197,13 +2223,24 @@ impl Owner {
         }
     }
 
+    /// One round, and what it came to for whoever waits for it.
     fn round(&mut self) {
+        // Whoever asks while it runs waits for the next one.
+        let waiters = std::mem::take(&mut self.round_waiters);
+        let is_whole = self.run_round();
+        for reply in waiters {
+            let _ = reply.send(Ok(is_whole));
+        }
+    }
+
+    /// Whether the server answered it and had nothing more to send.
+    fn run_round(&mut self) -> bool {
         if self.pull_only && self.client.status_snapshot().outbox > 0 {
             // Never reached through this owner (its writes are refused):
             // its network closes for good rather than send a commit.
             tracing::error!(database = %self.database, "a pull-only replica holds a commit to send; its network closes");
             self.schedule.refused = true;
-            return;
+            return false;
         }
         // Reconcile persisted (explicit + window-held) units against the live
         // consent policy BEFORE any network pull runs; fail closed on error
@@ -2231,7 +2268,7 @@ impl Owner {
             self.schedule
                 .round_done(&RoundVerdict::Unreachable(error.to_string()), now);
             self.dirty = true;
-            return;
+            return false;
         }
         self.dirty = false;
         self.transport.refused_uploads.clear();
@@ -2263,12 +2300,13 @@ impl Owner {
                 &outcome,
                 SyncOutcome::Failed { error_code, .. } if error_code == CONSENT_CHANGED
             ) {
-                return;
+                return false;
             }
         }
         if self.connected() {
             self.rounds_on_socket = self.rounds_on_socket.saturating_add(1);
         }
+        let is_whole = is_whole(&outcome, self.client.transport_enabled(), consent_aborted);
         let verdict = verdict(&outcome);
         self.schedule.round_done(&verdict, Instant::now());
         for (blob, refusal) in std::mem::take(&mut self.transport.refused_uploads) {
@@ -2309,6 +2347,7 @@ impl Owner {
         self.prune_refusals();
         // A commit the server took no longer pins its blobs.
         self.enforce_cache();
+        is_whole
     }
 
     /// Set the refusals of `commits` aside by `replacement`: those standing
@@ -3383,6 +3422,33 @@ impl Replica for SyncularReplica {
 
     fn sync_now(&self) {
         let _ = self.commands.send(Command::SyncNow);
+    }
+
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        loop {
+            let (reply, answer) = mpsc::sync_channel(1);
+            self.commands
+                .send(Command::CatchUp(reply))
+                .map_err(|_| ReplicaError::Closed)?;
+            let told = loop {
+                if gives_up() {
+                    return Ok(false);
+                }
+                match answer.recv_timeout(CATCH_UP_LOOK) {
+                    Ok(told) => break told,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err(ReplicaError::Closed),
+                }
+            };
+            match told {
+                Ok(true) => return Ok(true),
+                // It failed, or had more to bring than one round does: the next one goes on, after
+                // a moment, as not every failure makes the replica wait by itself.
+                Ok(false) => std::thread::sleep(CATCH_UP_LOOK),
+                Err(ReplicaError::NotSyncing) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn source_write_gen(&self) -> u64 {
@@ -4886,6 +4952,171 @@ pub(crate) mod tests {
         );
         // Reads still answer from the file.
         assert!(replica.query("SELECT id FROM messages", &[]).is_ok());
+    }
+
+    /// Answers rounds over HTTP and nothing else, each after `hold`; `is_newer`: as to a client too
+    /// old for its rows. The number of rounds that were asked for.
+    fn rounds_server(is_newer: bool, hold: Duration) -> (u16, Arc<AtomicUsize>) {
+        use syncular_client::ssp2::decode::WIRE_VERSION;
+        use syncular_client::ssp2::encode_message;
+        use syncular_client::ssp2::model::{Frame, Message, MsgKind};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let begun = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&begun);
+        let answer = move |mut stream: std::net::TcpStream, count: Arc<AtomicUsize>| {
+            let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
+            let mut read = |got: &mut Vec<u8>, stream: &mut std::net::TcpStream| {
+                let more = stream.read(&mut buf).unwrap_or(0);
+                got.extend_from_slice(&buf[..more]);
+                more > 0
+            };
+            let body = loop {
+                if let Some(at) = got.windows(4).position(|four| four == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                if !read(&mut got, &mut stream) {
+                    return;
+                }
+            };
+            let head = String::from_utf8_lossy(&got[..body]).to_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                .unwrap_or(0usize);
+            while got.len() < body + length {
+                if !read(&mut got, &mut stream) {
+                    return;
+                }
+            }
+            let mut say = |status: &str, body: &[u8]| {
+                let kind = "application/vnd.syncular.sync.v2";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            };
+            if !got.starts_with(b"POST") {
+                return say("503 No socket here", b"");
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(hold);
+            let units = test_wire::decode_sync_request_progress_ids(&got[body..]);
+            let units = units.unwrap_or_default();
+            let told = if is_newer {
+                encode_message(&Message {
+                    wire_version: WIRE_VERSION,
+                    msg_kind: MsgKind::Response,
+                    frames: vec![Frame::RespHeader {
+                        required_schema_version: Some(9999),
+                        latest_schema_version: Some(9999),
+                        log_epoch: "epoch-1".to_owned(),
+                        reset_required: false,
+                    }],
+                })
+            } else if units.is_empty() {
+                test_wire::encode_empty_live_response("epoch-1", 1).expect("nothing new")
+            } else {
+                test_wire::encode_bootstrap_live_response("epoch-1", &units, 1).expect("the first")
+            };
+            say("200 OK", &told);
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let count = Arc::clone(&count);
+                std::thread::spawn(move || answer(stream, count));
+            }
+        });
+        (port, begun)
+    }
+
+    #[test]
+    fn a_round_is_whole_only_where_nothing_more_was_to_come() {
+        use syncular_client::api::SchemaFloor;
+        let done = SyncReport::default();
+        let too_old = SyncReport {
+            schema_floor: Some(SchemaFloor {
+                required_schema_version: Some(9999),
+                latest_schema_version: Some(9999),
+            }),
+            ..SyncReport::default()
+        };
+        let ended = SyncOutcome::Ok(done.clone());
+        assert!(is_whole(&ended, true, false));
+        assert!(!is_whole(&ended, false, false), "shut off meanwhile");
+        assert!(!is_whole(&ended, true, true), "another consent");
+        for outcome in [
+            SyncOutcome::Ok(too_old),
+            SyncOutcome::BudgetExhausted(done),
+            failed("sync.idle_timeout", None),
+        ] {
+            assert!(!is_whole(&outcome, true, false), "{outcome:?}");
+        }
+    }
+
+    /// A round that began before the question may have missed what came since: the answer waits for
+    /// one that began after it.
+    #[test]
+    fn a_whole_round_is_one_that_began_after_the_question() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, begun) = rounds_server(false, Duration::from_millis(300));
+        let replica = SyncularReplica::open(linked(dir.path(), port)).expect("opens");
+        for asked in ["while the first one runs", "again", "and again"] {
+            let started = Instant::now();
+            let is_late = || started.elapsed() > Duration::from_secs(20);
+            let before = begun.load(Ordering::SeqCst);
+            assert!(replica.caught_up(&is_late).expect(asked), "{asked}");
+            assert!(begun.load(Ordering::SeqCst) > before, "{asked}");
+            // The next question comes in the middle of a round.
+            replica.sync_now();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    /// To a client too old for the server's rows no round brings them, however often it asks.
+    #[test]
+    fn a_client_too_old_for_the_servers_rows_does_not_wait_for_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, begun) = rounds_server(true, Duration::ZERO);
+        let replica = SyncularReplica::open(linked(dir.path(), port)).expect("opens");
+        let started = Instant::now();
+        let is_late = || started.elapsed() > Duration::from_secs(20);
+        assert!(!replica.caught_up(&is_late).expect("it says so"));
+        assert!(!is_late(), "it hears at once that there will be none");
+        assert!(begun.load(Ordering::SeqCst) < 5, "and asks no more");
+    }
+
+    /// Whoever waits for a whole round hears at once that there will be none, and waits as long as it
+    /// wants to where the server does not answer.
+    #[test]
+    fn a_wait_for_a_whole_round_ends_where_there_will_be_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ever = || false;
+        let alone = SyncularReplica::open(local(dir.path().join("alone.sqlite"))).expect("opens");
+        assert!(!alone.caught_up(&ever).expect("it has no server"));
+
+        let (port, _) = server("401 Unauthorized");
+        let refused = dir.path().join("refused");
+        std::fs::create_dir(&refused).expect("a folder");
+        let refused = SyncularReplica::open(linked(&refused, port)).expect("opens");
+        for asked in ["before or while it is refused", "after that"] {
+            assert!(!refused.caught_up(&ever).expect(asked), "{asked}");
+        }
+
+        let (port, connections) = server("503 Service Unavailable");
+        let replica = SyncularReplica::open(linked(dir.path(), port)).expect("opens");
+        let started = Instant::now();
+        let is_late = || started.elapsed() > Duration::from_millis(500);
+        assert!(!replica.caught_up(&is_late).expect("it gave up"));
+        assert!(is_late(), "it waited for as long as it was let");
+        assert!(connections.load(Ordering::SeqCst) > 0, "it asked");
+        replica.close();
+        replica.join();
+        assert!(!matches!(replica.caught_up(&ever), Ok(true)));
     }
 
     #[test]
