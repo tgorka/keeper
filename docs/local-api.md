@@ -912,6 +912,11 @@ it asks for the text itself ([D-98](decisions.md)):
 - The file is named by `drive` and `path`, or by `entry` alone, as `files.ls` lists it. `chars` is 1 to 32,000 characters
   of a page (4,000 when left out). `next` is the `after` of the next page, and null on the last.
 - The pages are of one version. Did the file change in between, the next one is refused with `CONFLICT`: read it from the start again.
+- The text is the drive's, at the `revision` it names. What was saved on this device and is not sent yet is another text: `note` says that there
+  is one, and only to the person's own command line, which `files.get` answers with it (`unsent` names its content). A put made from it gives that
+  content as `expected_content`: it follows the one that waits, and is refused (`files.changed`) where this device has a newer one by then. Where
+  the newer bytes are not to be had, `files.get` says so with `not_shown`: `waits`, `lost` or `unknown`. A put that says nothing of what it was made from is refused as well
+  while words the person typed in keeper wait there, and a new file while one of its name does (`files.exists`).
 - `state` is `text`, or it says why there is none, with a sentence in `note`: `not_text`, `too_large` (over 2 MiB) or `unreadable`
   (not here, and the server is not reached; or left out by its label). `text` is null then, and `""` only for a file that is empty.
 - Only a drive that is your own answers by default, one in which nobody else is. In a group's it is `REFUSED` (`not_your_own`),

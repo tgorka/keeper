@@ -150,6 +150,24 @@ itself (D-73). keeper's own recordings are none of this: *Transcribe after recor
 - **One Mac for a drive.** The switch in Settings › Transcription says that this Mac does it for
   that drive. It is off until a person turns it on, and the last Mac it was turned on at has it:
   the others name that Mac. Turning it off there leaves the drive with none.
+- **Nothing starts or stops without you.** The Mac also keeps a list of its own of the drives it was
+  turned on for (`transcription.arrivals_here` in `wire/state.db`), and transcribes only what is on
+  both: a Mac that is set up anew and takes over its old place in your account does nothing until you
+  turn the switch on there. A keeper from before the list writes down at its first start what the Mac
+  did until then, and goes on with it.
+- **The switch takes your account and nothing more.** The preview of your account's settings, which
+  has no screen yet, is a separate question: agreeing to it turns nothing on, and taking that back
+  turns nothing off. Beside `keeperd`, keeper asks your account for its records only once you turn a
+  switch on, uses them for this alone, and lets them go when no drive needs them. Without `keeperd`
+  they are on the Mac anyway, for the settings that go with your account; that turns no switch on
+  either. If another Mac turns out to have the drive, the switch goes back and names it; turn it on
+  again to take over.
+- **While you are signed out it waits.** The switch says so, and how many recordings wait; after you
+  sign in it goes on by itself. The list is yours alone: somebody else's sign-in, your account set up
+  anew or a new pairing leaves it as it is. Only when that other person turns a switch on here does
+  it become theirs. *Forget account* and *Forget server* empty it.
+- **The preview has a row for each drive:** whether this Mac does it now, which device your account
+  names, and what will change.
 - **Your own drives only.** Which Mac it is, is kept with your settings, which only your own
   devices read. Two people could not agree on one Mac that way, so a drive you share with others
   has no switch.

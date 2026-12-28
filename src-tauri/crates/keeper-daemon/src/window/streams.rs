@@ -1034,9 +1034,7 @@ where
         tokio::spawn(async move {
             let progress = sink.clone();
             let ran = tokio::task::spawn_blocking(move || {
-                if ticket.cancelled() {
-                    return Err("the upload was stopped".to_owned());
-                }
+                // One that was stopped already runs too: it sends nothing, and says so as a run does.
                 let mut step = |step: Value| {
                     progress.send(&UploadItem::Progress { step });
                 };
@@ -1196,6 +1194,45 @@ mod tests {
             assert!(uploads.wait(Duration::from_secs(5)).await, "{how}");
             assert_eq!(done(&files), 0, "{how}: no file");
         }
+    }
+
+    /// The window asks for an upload and for its stop in two calls: a stop
+    /// that comes first is kept for that run alone, and for one run.
+    #[tokio::test]
+    async fn a_stop_that_comes_before_its_upload_stops_it() {
+        let subscriptions = Subscriptions::new(bounds());
+        let uploads = Uploads::default();
+        uploads.cancel("run");
+        for (run, sent) in [("other", 1), ("run", 0), ("run", 1)] {
+            let files = counter();
+            super::start_upload(
+                &subscriptions,
+                &uploads,
+                run,
+                job(std::sync::Arc::clone(&files), 1),
+            )
+            .unwrap();
+            assert!(uploads.wait(Duration::from_secs(5)).await, "{run}");
+            assert_eq!(done(&files), sent, "{run}");
+        }
+        // Its job runs all the same: only that can answer as a run which was stopped.
+        uploads.cancel("told");
+        let told = counter();
+        let ran = std::sync::Arc::clone(&told);
+        super::start_upload(&subscriptions, &uploads, "told", move |ticket, _| {
+            if ticket.cancelled() {
+                ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(json!({ "cancelled": true }))
+        })
+        .unwrap();
+        assert!(uploads.wait(Duration::from_secs(5)).await);
+        assert_eq!(done(&told), 1);
+        // Those that never find a run do not pile up.
+        for late in 0..1_000 {
+            uploads.cancel(&format!("late-{late}"));
+        }
+        assert_eq!(uploads.lock().early.len(), super::super::EARLY_STOPS);
     }
 
     /// The re-check: keeperd's stop asks every registered run to stop, also

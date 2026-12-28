@@ -135,6 +135,9 @@ tauri-plugin-notification = { workspace = true }
 # Percent-decoding raw-body IPC headers (filename/caption) for the pasted-image
 # send path (Story 3.7). Already in the tree via url/matrix-sdk.
 percent-encoding = { workspace = true }
+# A pasted file's bytes on Android, where Tauri hands over JSON alone
+# (`ipc/binary_body.rs`). Already in the tree; only the edge is new.
+base64 = { workspace = true }
 # The account's setup links and callback URLs (Epic 82): `keeper://setup`
 # routing and the descriptor's source URL are `url::Url`s from keeper-core
 # and the deep-link plugin. Already in the tree; only the edge is new.
@@ -404,8 +407,9 @@ dispatch2 = { workspace = true }
 # Android encrypted secret file (`src/secret_file/`): XChaCha20-Poly1305 AEAD
 # keyed by the Android Keystore plugin.
 # Unix-wide safe filesystem flags (`O_NOFOLLOW | O_DIRECTORY` in `kept_texts.rs` and `authors.rs`).
+# `time`: the clock that goes on while a phone sleeps (`voice_ipc.rs`).
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["time"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The start of `reqwest`'s certificate verifier, which asks Android over JNI

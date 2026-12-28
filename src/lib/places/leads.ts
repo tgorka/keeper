@@ -5,14 +5,16 @@
  */
 import type { PlaceTarget } from "@/components/graph-journey/places/contract";
 import { goToView } from "@/lib/go-to-view";
+import { openEntry } from "@/lib/open-entry";
 import { openProposedTexts, openSetting } from "@/lib/open-setting";
 import type { SettingsSectionId } from "@/lib/settings-categories";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
-import { showEntryInFiles } from "@/lib/stores/files-target";
 import type { PrimaryView } from "@/lib/stores/primary-view";
 
 export type Lead =
   | { to: "node"; link: string }
+  /** The file itself, over the stone it is pressed on. */
+  | { to: "file"; link: string }
   | { to: "place"; id: string }
   | { to: "session"; database: string; sessionId: string }
   | { to: "section"; section: SettingsSectionId }
@@ -29,7 +31,7 @@ export type Lead =
   | { to: "view"; view: PrimaryView };
 
 /** Open what the map does not draw. A view this device hides is said, and the person stays. */
-function open(lead: Exclude<Lead, { to: "node" } | { to: "place" }>): void {
+function open(lead: Exclude<Lead, { to: "node" | "file" | "place" }>): void {
   switch (lead.to) {
     case "session":
       goToView("agents", () => {
@@ -45,7 +47,7 @@ function open(lead: Exclude<Lead, { to: "node" } | { to: "place" }>): void {
       return;
     case "files": {
       const { domain, drive, folder, entryId } = lead;
-      showEntryInFiles({ domain, drive, folder, entryId });
+      void openEntry({ domain, drive, folder, entryId });
       return;
     }
     case "view":
@@ -54,7 +56,7 @@ function open(lead: Exclude<Lead, { to: "node" } | { to: "place" }>): void {
 }
 
 export function leadTo(lead: Lead): PlaceTarget {
-  if (lead.to === "node") return { to: "node", link: lead.link };
+  if (lead.to === "node" || lead.to === "file") return { to: lead.to, link: lead.link };
   if (lead.to === "place") return { to: "place", id: lead.id };
   return { to: "elsewhere", run: () => open(lead) };
 }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ts_rs::TS;
 
+use crate::unsent::{Look, Waits};
 use crate::{Files, FilesError};
 
 /// A domain's `files_writes` setting as `keeper-files` needs it.
@@ -791,6 +792,11 @@ pub struct CachedFile {
     pub file: std::path::PathBuf,
     /// Media type recorded for the entry, if present.
     pub media_type: Option<String>,
+    /// The content, when it is newer than the drive's: it waits here to be sent.
+    pub unsent: Option<String>,
+    /// Something newer than these was saved here, and it cannot be shown
+    /// ([`crate::unsent::NotShown::word`]).
+    pub not_shown: Option<String>,
 }
 
 impl Files {
@@ -806,6 +812,9 @@ impl Files {
     /// refuses the body; only a server that cannot be reached leaves the
     /// cache to answer. A root opened with no transfer cannot ask, so it
     /// serves nothing: it never answers for the server by omission.
+    ///
+    /// What the file holds now are the bytes that wait here to be sent, where
+    /// any do ([`crate::unsent`]): the same grant lets them out.
     ///
     /// # Errors
     ///
@@ -852,6 +861,22 @@ impl Files {
             return Err(FilesError::NotAFile(entry.id));
         }
 
+        // Without a transfer it is refused below, as any body is.
+        let waits = match content_id {
+            None if self.transfer.is_some() => self.unsent(&entry, Look::Quick)?,
+            _ => Waits::Nothing,
+        };
+        let not_shown = waits.not_shown().map(|why| why.word().to_owned());
+        if let Waits::Here(unsent, file) = waits {
+            self.lets_read(&entry, &self.listed(&entry)?.path)?;
+            return Ok(CachedFile {
+                file,
+                media_type: entry.media_type,
+                unsent: Some(unsent.content_id),
+                not_shown,
+            });
+        }
+
         let (Some(own), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
@@ -887,6 +912,8 @@ impl Files {
         Ok(CachedFile {
             file: path,
             media_type: entry.media_type,
+            unsent: None,
+            not_shown,
         })
     }
 }

@@ -480,14 +480,15 @@ export function withSubject(text: string, subject: ChatSubject | null | undefine
   return formatted === null ? text : `${formatted}${text}`;
 }
 
-const SAID = /^About "([^"\r\n]+)" \(([^()\s\r\n]+)\):(?:\r\n\r\n|\n\n|$)/;
+/** A title holds no `"` and a link no `)`: where the line ends is certain, whatever follows it. */
+const SAID = /^About "([^"\r\n]+)" \(([^()\s\r\n]+)\):[ \t]*(?:\r\n|\n|\r){0,2}/;
 
 /**
  * A sent message taken apart again, so a conversation shows its subject as a line of its own.
- * Matches only line 1 at byte 0, requiring a canonical node link, a clean single-line title
+ * Matches only line 1 at byte 0, requiring a canonical node link and a clean single-line title
  * (`1..=120` Unicode scalars and `<= 480` UTF-8 bytes, without invisible controls or nested
- * Keeper URIs), and either an exact LF (`\n\n`) or CRLF (`\r\n\r\n`) blank separator or immediate
- * end of text right after the colon.
+ * Keeper URIs). What follows the colon is the message, on the same line or below: T3 Code cuts the
+ * blank line off a draft that ends with it, and the person writes on right behind the colon.
  */
 export function readSubject(text: string): { subject: ChatSubject | null; text: string } {
   const found = SAID.exec(text);

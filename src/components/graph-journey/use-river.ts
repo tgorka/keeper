@@ -142,6 +142,8 @@ export interface RiverState {
   bankKey: string;
   /** Cached child stones for the current focus/revision/priority keyed by their bank index. */
   bankCache: ReadonlyMap<number, GraphRiverStoneVm>;
+  /** The frame on screen came of a step, and not of reading again what was there. */
+  stepped: boolean;
 }
 
 /** The watch's last event, numbered: `seq` 0 before any. */
@@ -210,6 +212,7 @@ const INITIAL: RiverState = {
   bankOffset: 0,
   bankKey: "",
   bankCache: new Map(),
+  stepped: false,
 };
 
 /** What a frame's bank is read under: anything of it changed is another bank. */
@@ -257,6 +260,21 @@ export function useRiver(start?: RiverFocus, queries = true): River {
   const bankFetching = useRef(new Set<number>());
   /** A step back that is looking its stone up, and has not asked for its frame yet. */
   const recalling = useRef(0);
+  /** Whether that one is still what they wait for: whatever was asked since has overtaken it. */
+  const searching = useCallback(
+    () => recalling.current !== 0 && recalling.current === seq.current,
+    [],
+  );
+  /**
+   * The stone on screen changed and was not read again, since a step was on its way: it is read once that
+   * step does not come. One that failed says so with a Retry, and the next change reads the stone then.
+   */
+  const owed = useRef(false);
+  /** The frame the person sees: one that came is on its way until it is drawn. */
+  const drawn = useRef<AtlasFrame | null>(null);
+  useEffect(() => {
+    drawn.current = state.frame;
+  }, [state.frame]);
   /** Reads that failed over a map on screen; with none there, the wait or Retry goes on with it. */
   const failures = useRef(0);
   /** The most stones the bank draws at once. */
@@ -313,10 +331,13 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         if (mine !== seq.current) return null;
         pending.current = null;
         const nextFresh = new Set<string>();
+        owed.current = false;
         for (const drive of atlas.drives) {
           const key = driveKey(drive);
+          const changed = (driveGen.current.get(key) ?? 0) !== readGen.get(key);
+          if (changed) owed.current = true;
           if (
-            (driveGen.current.get(key) ?? 0) === readGen.get(key) &&
+            !changed &&
             !settled.hidden.includes(key) &&
             !atlas.absent.has(key) &&
             !frame.failed.includes(drive.domain) &&
@@ -334,7 +355,10 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         }
         const ownBank = frame.banks.find((b) => b.owner === frame.focus);
         // What is asked next in the same breath, before React has drawn this, goes on from here.
-        latest.current = { ...latest.current, frame, shown: settled, asked: settled };
+        const { stepped: before, frame: last } = latest.current;
+        // One that was read again before it was drawn is still the step's.
+        const stepped = stepId !== null || (before && drawn.current !== last);
+        latest.current = { ...latest.current, frame, shown: settled, asked: settled, stepped };
         setState((s) => {
           const cache = mergeBankFromFrame(s.bankKey, s.bankCache, frame, nextBankKey);
           // Watch re-reads (`!step`) on the same focus/drives/priority preserve the person's
@@ -364,6 +388,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
             bankOffset: nextOffset,
             bankKey: nextBankKey,
             bankCache: cache,
+            stepped,
           };
         });
         if (stepId !== null) {
@@ -468,7 +493,8 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       do {
         trailing = false;
         const now = latest.current;
-        if (stopped || now.status !== "ready") break;
+        // A step back that still looks its stone up has asked for nothing: read now, it would be overtaken.
+        if (stopped || now.status !== "ready" || searching()) break;
         await load(atlas, pending.current?.request ?? now.shown, false);
       } while (trailing && !stopped);
       reading = false;
@@ -500,7 +526,10 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         held.set(key, [drive, held.has(key) ? { ...event, more: true } : event]);
         return;
       }
-      if (superseded) atlas.forget(drive);
+      if (superseded) {
+        atlas.forget(drive);
+        owed.current = true;
+      }
       // The panels re-read on every tick, whatever the map does with it (journey E02 S3).
       pushTick(event);
       if (now.status !== "ready") return;
@@ -573,6 +602,8 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         invalidateDrive(drive);
       }
       setWatchEpoch((n) => n + 1);
+      owed.current = true;
+      if (searching()) return;
       // A step on its way is read again, never dropped for the frame on screen.
       void load(atlas, pending.current?.request ?? latest.current.shown, false);
     }, wait);
@@ -602,6 +633,13 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       frames.clear();
     };
   }, []);
+
+  /** No step comes any more: what changed meanwhile on the stone they stay at is read. */
+  const readOwed = useCallback(() => {
+    const { atlas, shown } = latest.current;
+    if (!owed.current || atlas === null || pending.current !== null || searching()) return;
+    void load(atlas, shown, false);
+  }, [load, searching]);
 
   const step = useCallback(
     (next: (shown: RiverRequest) => RiverRequest) => {
@@ -806,20 +844,27 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         const gone = focus !== null && (await atlas.hasLost(focus));
         if (recalling.current === mine) recalling.current = 0;
         if (mine !== seq.current) return "failed";
-        if (gone) return "gone";
-        return (await load(atlas, { ...request, selected: null }, true, bankOffset)) ?? "failed";
+        const became = gone
+          ? "gone"
+          : await load(atlas, { ...request, selected: null }, true, bankOffset);
+        if (became === "gone") readOwed();
+        return became ?? "failed";
       },
-      [load],
+      [load, readOwed],
     ),
-    settled: useCallback(() => pending.current === null && recalling.current === 0, []),
+    settled: useCallback(
+      () => pending.current === null && !searching() && drawn.current === latest.current.frame,
+      [searching],
+    ),
     failures: useCallback(() => failures.current, []),
     stay: useCallback(() => {
-      if (pending.current === null && recalling.current === 0) return;
+      if (pending.current === null && !searching()) return;
       seq.current += 1;
       pending.current = null;
       recalling.current = 0;
       setState((s) => (s.asked === s.shown ? s : { ...s, asked: s.shown, going: null }));
-    }, []),
+      readOwed();
+    }, [readOwed, searching]),
     setBankShown: useCallback((count) => {
       bankShown.current = count;
     }, []),
@@ -834,13 +879,17 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         now.atlas.forget();
         // The stone they go to is read anew by that; read here, the one they left would overtake it.
         // Nor is a drive stale by this: its frame on the way would land so, and nobody would read it again.
-        if (here && (pending.current !== null || recalling.current !== 0)) return;
+        // Where they do not come to it after all, the one they are on is read.
+        if (here && (pending.current !== null || searching())) {
+          owed.current = true;
+          return;
+        }
         for (const drive of now.atlas.drives) invalidateDrive(drive);
         // A watch that failed or was refused (the graph not here yet) is open again after Retry.
         setWatchEpoch((n) => n + 1);
         void load(now.atlas, here ? now.shown : now.asked, true);
       },
-      [load, loadDomains, invalidateDrive],
+      [load, loadDomains, invalidateDrive, searching],
     ),
   };
 }

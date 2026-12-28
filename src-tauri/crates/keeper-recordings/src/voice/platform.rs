@@ -104,7 +104,7 @@ impl VoicePlatform {
             "download that language under Settings > General > Keyboard > Dictation Languages",
         voice_download: "download a voice for it under Settings > Accessibility > Spoken Content > Voices",
         full_duplex: true,
-        limits: "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.",
+        limits: "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked, for 15 minutes; then it stops until you open keeper again. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.",
     };
 
     /// macOS: the Mac. The microphone grant lives in System Settings >
@@ -219,5 +219,18 @@ mod tests {
             ANDROID_LIMITS,
             keeper_core::disclosure::ANDROID_VOICE_LIMITS
         );
+    }
+
+    #[test]
+    fn an_iphones_sentences_name_the_time_it_listens_without_keeper() {
+        let time = format!(
+            "{} minutes",
+            super::super::away::LISTENS_AWAY.as_secs() / 60
+        );
+        for sentence in [VoicePlatform::IOS.limits, super::super::away::AWAY_TOO_LONG] {
+            assert!(sentence.contains(&time), "{sentence}");
+        }
+        let lines = keeper_core::disclosure::IPHONE_LINES;
+        assert_eq!(lines.iter().filter(|line| line.contains(&time)).count(), 2);
     }
 }
