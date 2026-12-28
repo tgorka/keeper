@@ -1,9 +1,16 @@
 /** One text of a form: which value has it, and when it is over. What an editor makes of it: `src/test/editors-answer.test.tsx`. */
 import { act, cleanup, render } from "@testing-library/react";
-import { StrictMode, useRef } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { KeepsText, type KeptField, type TypedText, useKeptField } from "@/hooks/use-kept-field";
-import { resetDraftWritesForTest } from "@/lib/draft-writes";
+import { StrictMode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  GivenUp,
+  KeepsText,
+  type KeptField,
+  type TypedText,
+  useKeptField,
+} from "@/hooks/use-kept-field";
+import { resetDraftWritesForTest, writeAllNow } from "@/lib/draft-writes";
+import { accountLeft, wasSent } from "@/lib/kept-between";
 import { leaveKeepingDrafts, rescueAllKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
 import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 
@@ -107,36 +114,81 @@ it("comes back into its form after a link led away, also where React draws it tw
   expect(untold()[0].texts).toMatchObject([{ id, text: "typed on" }]);
 });
 
-it("is told by nobody where its words go on elsewhere in the page", () => {
-  const { rerender } = render(<Field text="typed" goesOn />);
-  rescueAllKeptDrafts();
-  act(() => leaveKeepingDrafts(() => rerender(<p>elsewhere</p>)));
-  expect(told()).toEqual([[ANA, [], 1]]);
-  // But not where another person is here by now: nobody goes on with it for them.
-  rerender(<Field text="Ana's" goesOn />);
-  act(() => setOffers({ turn: BO, texts: [], resetEditors: true }));
-  rerender(<p>elsewhere</p>);
-  expect(told().find(([turn]) => turn === ANA)).toEqual([ANA, ["Ana's"], 1]);
-  expect(offers()).toEqual([]);
+describe("an editor that comes back", () => {
+  const drawn = (text: string) => (
+    <StrictMode>
+      <Field text={text} comesBack account="01A" />
+    </StrictMode>
+  );
+  const elsewhere = <p>elsewhere</p>;
+
+  it("goes on with the one text it had, on the disk and in this page", async () => {
+    const { rerender } = render(drawn("typed"));
+    rescueAllKeptDrafts();
+    const [{ id }] = untold()[0].texts;
+    rerender(drawn("typed on"));
+    act(() => leaveKeepingDrafts(() => rerender(elsewhere)));
+    // Its copy stays while nobody shows it, offered to nobody, and what is newer is asked for as well.
+    expect(told()).toEqual([[ANA, ["typed"], 0]]);
+    await writeAllNow("lock");
+    expect(untold()[0].texts).toMatchObject([{ id, text: "typed on" }]);
+    expect(offers()).toEqual([]);
+    rerender(drawn(""));
+    rerender(drawn("typed on"));
+    rerender(drawn("typed on, and sent"));
+    rescueAllKeptDrafts();
+    expect(untold()[0].texts).toMatchObject([{ id, text: "typed on, and sent" }]);
+    rerender(drawn(""));
+    expect(told()).toEqual([[ANA, [], 1]]);
+  });
+
+  it("is over where it was sent after the editor had gone", async () => {
+    const { rerender } = render(drawn("typed"));
+    rerender(elsewhere);
+    await writeAllNow("lock");
+    expect(told()).toEqual([[ANA, ["typed"], 0]]);
+    act(() => wasSent("form"));
+    expect(told()).toEqual([[ANA, [], 1]]);
+  });
+
+  it("does not come back for the next person, nor after its account signed out", async () => {
+    const { rerender } = render(drawn("Ana's"));
+    rerender(elsewhere);
+    act(() => setOffers({ turn: BO, texts: [], resetEditors: true }));
+    expect(offers()).toEqual([]);
+    rerender(drawn(""));
+    rerender(drawn("Bo's"));
+    rescueAllKeptDrafts();
+    expect(told()).toEqual([
+      [ANA, ["Ana's"], 0],
+      [BO, ["Bo's"], 0],
+    ]);
+    act(() => accountLeft("01A"));
+    rerender(elsewhere);
+    expect(offers()).toEqual(["Bo's"]);
+  });
 });
 
-it("stays whole where a form has several, and ends with a form that says so", () => {
-  let over = { current: false };
-  function Form({ texts }: { texts: Record<string, string | null> }) {
-    const isOver = useRef(false);
-    over = isOver;
-    return Object.entries(texts).map(([of, text]) => (
-      <KeepsText key={of} of={of} name={of} text={text} isOver={isOver} />
-    ));
-  }
-  const { rerender } = render(<Form texts={{ a: "one", b: "two" }} />);
+it("stays whole where a form has several, and ends with a form that was given up", () => {
+  const isGivenUp = { current: false };
+  const drawn = (texts: Record<string, string | null>) => (
+    <GivenUp value={isGivenUp}>
+      {Object.entries(texts).map(([of, text]) => (
+        <KeepsText key={of} of={of} name={of} text={text} />
+      ))}
+    </GivenUp>
+  );
+  const { rerender } = render(drawn({ a: "one", b: "two" }));
   rescueAllKeptDrafts();
   expect(told()).toEqual([[ANA, ["one", "two"], 0]]);
-  rerender(<Form texts={{ a: null, b: "two" }} />);
+  rerender(drawn({ a: null, b: "two" }));
   expect(told()).toEqual([[ANA, ["two"], 1]]);
-  over.current = true;
+  isGivenUp.current = true;
   rerender(<p>gone</p>);
   expect(told()).toEqual([[ANA, [], 2]]);
+  // A form that is opened again was not given up yet.
+  render(drawn({ a: "" }));
+  expect(isGivenUp.current).toBe(false);
 });
 
 it("is of whoever typed it, though they are known only later", () => {

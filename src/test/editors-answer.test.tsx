@@ -13,7 +13,6 @@ import { NewGroup } from "@/components/chat/room-people/new-group";
 import { RulesDialog } from "@/components/graph-journey/rules-dialog";
 import { TopicDialog } from "@/components/graph-journey/topic-dialog";
 import type { TopicAsk } from "@/components/graph-journey/topics";
-import { KeptTextView } from "@/components/kept-text-view";
 import {
   RecordingSummaryCard,
   SUMMARY_RETITLE_EDIT_TESTID,
@@ -22,23 +21,31 @@ import { RecordingMetaCard } from "@/components/recording/recording-meta-card";
 import { CreateRoomForm } from "@/components/rooms/create-room-form";
 import { PromotePanel } from "@/components/sessions/promote-panel";
 import { TranscriptViewer } from "@/components/transcription/transcript-viewer";
-import { useCloseReport } from "@/hooks/use-close-report";
-import { useEditorsKey } from "@/hooks/use-turn";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
-import { resetDraftWritesForTest } from "@/lib/draft-writes";
 import * as ipc from "@/lib/ipc/client";
-import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
-import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { keptTextsStore, resetKeptTextsForTest } from "@/lib/kept-texts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { attachmentsStore } from "@/lib/stores/attachments";
-import { keepUnsent, outboxStore } from "@/lib/stores/outbox";
-import { resetDraftedForTest, restForTest } from "@/lib/stores/proposed-drafts";
+import { keepUnsent } from "@/lib/stores/outbox";
+import { restForTest } from "@/lib/stores/proposed-drafts";
 import { recordingMetaStore } from "@/lib/stores/recording-meta";
 import { draftFixture, draftsFake } from "../../dev/messenger/drafts";
 import { installMockShell, stagePromoteFixture } from "../../dev/mock-shell";
 import { TRANSCRIPT_FIXTURE } from "../../dev/transcription-fixture";
+import {
+  ANA,
+  asked,
+  BO,
+  begins,
+  core,
+  ends,
+  keeper,
+  kept,
+  Page,
+  settled,
+  type,
+} from "./answer-rig";
 
 const READ = vi.hoisted(() => () => structuredClone(read.transcript));
 const read = vi.hoisted(() => ({ transcript: null as unknown }));
@@ -71,55 +78,8 @@ vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { error: vi.fn(), info: vi.fn(), dismiss: vi.fn() }),
 }));
 
-const [ANA, BO] = [3, 4];
-/** keeper's own half: whose turn it is, what its disk has, and whether it takes any more. */
-const keeper = {
-  turn: ANA,
-  disk: new Map<string, { turn: number; text: KeptTextVm }>(),
-  isFull: false,
-  say: (_: EditsWordVm) => {},
-};
-const offered = () =>
-  [...keeper.disk.values()].flatMap(({ turn, text }) => (turn === keeper.turn ? [text] : []));
-const opened = () => ({
-  page: 7,
-  turn: keeper.turn,
-  texts: offered(),
-  ofNobody: false,
-  strangers: false,
-  unread: null,
-});
-
-/** A window of keeper's: what a person writes in goes down with their turn. */
-function Page({ children }: { children?: ReactNode }) {
-  useCloseReport();
-  return (
-    <>
-      <div key={useEditorsKey()}>{children}</div>
-      <KeptTextView />
-    </>
-  );
-}
-const type = (field: HTMLElement, value: string) => fireEvent.input(field, { target: { value } });
-const settled = () => act(async () => void (await new Promise((done) => setTimeout(done))));
-
-/** Ask the page as keeper quits or locks: whether it says that all is kept. */
-async function asked(kind: "quitting" | "locking") {
-  vi.mocked(ipc.windowEditsTold).mockClear();
-  await act(async () => keeper.say({ kind, page: 7, token: 1 }));
-  await waitFor(() => expect(ipc.windowEditsTold).toHaveBeenCalled());
-  return vi.mocked(ipc.windowEditsTold).mock.lastCall?.[2];
-}
-const kept = () => offered().map(({ name, text }) => [name, text]);
-
 const DRIVE = { server: "s", domain: "harbor", mark: null } as unknown as DomainVm;
 const PLACE = { drive: DRIVE, id: "n1" };
-/** Answers of the Core API by operation; one that is not here stays unanswered. */
-const core = (answers: Record<string, unknown>) =>
-  ({
-    call: (operation: string) =>
-      operation in answers ? Promise.resolve(answers[operation]) : new Promise(() => {}),
-  }) as unknown as CoreClient;
 const RULES = {
   written: { text: "Write in English." },
   most: 4000,
@@ -315,7 +275,13 @@ const EDITORS: (Editor & { typed: string })[] = [
   {
     place: "a room's topic",
     draw: () => (
-      <InlineEdit of="a !r" label="Topic" value="Plans" empty="No topic" save={vi.fn()} />
+      <InlineEdit
+        room={{ accountId: "a", roomId: "!r" }}
+        label="Topic"
+        value="Plans"
+        empty="No topic"
+        save={vi.fn()}
+      />
     ),
     field: () => {
       fireEvent.click(screen.getByRole("button", { name: "Change the topic" }));
@@ -453,10 +419,7 @@ const EDITORS: (Editor & { typed: string })[] = [
 ];
 
 beforeEach(() => {
-  vi.stubGlobal("__TAURI_INTERNALS__", {});
-  vi.spyOn(console, "debug").mockImplementation(() => {});
-  resetDraftWritesForTest();
-  resetKeptTextsForTest();
+  begins();
   resetCoreClientForTest(
     core({
       "rooms.list": { actors: [], selfActorId: "me", rooms: [] },
@@ -464,36 +427,10 @@ beforeEach(() => {
     }),
   );
   read.transcript = TRANSCRIPT_FIXTURE;
-  Object.assign(keeper, { turn: ANA, disk: new Map(), isFull: false });
   vi.mocked(ipc.listPendingDrafts).mockResolvedValue([]);
   vi.mocked(ipc.transcriptRead).mockResolvedValue(structuredClone(TRANSCRIPT_FIXTURE));
-  vi.mocked(ipc.windowEditsOpen).mockImplementation(async (hears) => {
-    keeper.say = hears;
-    return opened();
-  });
-  vi.mocked(ipc.windowEditsLook).mockImplementation(async () => opened());
-  vi.mocked(ipc.windowReportEdits).mockImplementation(async ({ turn, texts, ended }) => {
-    if (keeper.isFull) {
-      const failed = texts.map(({ id, name }) => ({ id, name, reason: "the disk is full" }));
-      return { confirmedIds: [], failed, removalError: null };
-    }
-    for (const text of texts) keeper.disk.set(text.id, { turn, text });
-    for (const { id } of ended) keeper.disk.delete(id);
-    return { confirmedIds: texts.map(({ id }) => id), failed: [], removalError: null };
-  });
 });
-afterEach(async () => {
-  cleanup();
-  agentSessionsStore.setState({ newDraft: null });
-  recordingMetaStore.getState().consume();
-  outboxStore.getState().clear();
-  attachmentsStore.getState().clear();
-  resetDraftedForTest();
-  resetCoreClientForTest();
-  await settled();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
+afterEach(ends);
 
 describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text = typed, end }) => {
   const open = async () => {
@@ -605,7 +542,7 @@ it("hears of a field that nobody registered though it is typed in only while the
     </Page>,
   );
   await settled();
-  act(() => keepUnsent("a", "!r", "t", WORDS, []));
+  act(() => recordingMetaStore.getState().setFields({ title: WORDS }));
   vi.mocked(ipc.windowReportEdits).mockImplementationOnce(async ({ texts }) => {
     type(screen.getByRole("textbox", { name: "Stray" }), "late");
     return { confirmedIds: texts.map(({ id }) => id), failed: [], removalError: null };
@@ -613,12 +550,14 @@ it("hears of a field that nobody registered though it is typed in only while the
   expect(await asked("locking")).toBe(false);
 });
 
-it("keeps what was written in a thread and closed", async () => {
-  render(<Page />);
+it("keeps what was written in a thread and closed, by the name of its chat", async () => {
+  const { rerender } = render(<Page>{composer({ keepsDraft: false })}</Page>);
   await settled();
-  act(() => keepUnsent("a", "!r", "t", WORDS, []));
+  type(screen.getByRole("textbox", { name: "Message" }), WORDS);
+  rerender(<Page />);
+  expect(kept()).toEqual([]);
   expect(await asked("quitting")).toBe(true);
-  expect(kept()).toEqual([["Answer in a thread", WORDS]]);
+  expect(kept()).toEqual([["Answer in a thread, Chat: Crew", WORDS]]);
 });
 
 describe("files that are not sent", () => {
@@ -647,7 +586,7 @@ describe("files that are not sent", () => {
       return { confirmedIds: texts.map(({ id }) => id), failed: [], removalError: null };
     });
     type(screen.getByRole("textbox", { name: "Message" }), "with a photo");
-    act(() => keepUnsent("a", "!r", "t", WORDS, []));
+    act(() => recordingMetaStore.getState().setFields({ title: WORDS }));
     expect(await asked("locking")).toBe(false);
   });
 });

@@ -19,7 +19,8 @@ import { writesWhenAsked } from "@/lib/draft-writes";
 import { sayFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
-import { keepsTextsOf } from "@/lib/kept-store-texts";
+import { accountLeft } from "@/lib/kept-between";
+import { keptTextsStore } from "@/lib/kept-texts";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { replyPreviewOf } from "@/lib/stores/composer";
 import { type ConversationStores, useConversationStores } from "@/lib/stores/conversation-stores";
@@ -138,7 +139,7 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
     for (const key of [...waiting.keys()].filter(its)) {
       waiting.delete(key);
     }
-    waits();
+    accountLeft(accountId);
     set((state) => {
       const rooms = new Map([...state.rooms].filter(([key]) => !its(key)));
       return rooms.size === state.rooms.size ? state : { rooms };
@@ -147,7 +148,6 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
   clear: () => {
     holders.clear();
     waiting.clear();
-    waits();
     signedOut.clear();
     set({ rooms: new Map<string, readonly HeldSendVm[]>(), silent: new Set<string>() });
   },
@@ -172,32 +172,23 @@ const signedOut = new Set<string>();
 interface GivenBack {
   line: string;
   rest?: (stores: RestoreStores) => void;
-  /** Rust knows nothing of the line: it was written in a thread, and never sent. */
-  isHere?: boolean;
+  /** Whether it was typed here and never sent, and no Undo gave it back. */
+  isTyped?: boolean;
   /** How many files wait with it. */
   files?: number;
 }
 
-const keepLines = keepsTextsOf(() => {
+// The files are in this page alone; what was written waits in `kept-between.ts` as well.
+writesWhenAsked(() => [...waiting.values()].flat().every(({ files = 0 }) => files === 0));
+keptTextsStore.subscribe((now, before) => {
+  if (now.editors === before.editors) return;
+  // Somebody else works here: what was typed before them is kept for whoever typed it, and waits for nobody.
   for (const [key, given] of waiting) {
-    const others = given.filter(({ isHere }) => isHere !== true);
+    const others = given.filter(({ isTyped }) => isTyped !== true);
     if (others.length === 0) waiting.delete(key);
     else waiting.set(key, others);
   }
 });
-/** What waits changed: the lines are kept, and files are in this page alone. */
-function waits() {
-  keepLines(
-    [...waiting].flatMap(([key, given]) => {
-      const lines = given.flatMap(({ line, isHere }) =>
-        isHere === true && line !== "" ? [line] : [],
-      );
-      if (lines.length === 0) return [];
-      return [{ of: `waits ${key}`, name: "Answer in a thread", text: lines.join("\n") }];
-    }),
-  );
-}
-writesWhenAsked(() => [...waiting.values()].flat().every(({ files = 0 }) => files === 0));
 
 /** Each open thread's word whether something stands there that is not sent. */
 const threads = new Set<() => boolean>();
@@ -407,9 +398,8 @@ export function keepUnsent(
   }
   const key = placeKey(accountId, roomId, thread);
   const rest = (shown: RestoreStores) => shown.attachments.getState().addMany(files);
-  const given = { line: text, rest, isHere: true, files: files.length };
+  const given = { line: text, rest, isTyped: true, files: files.length };
   waiting.set(key, [...(waiting.get(key) ?? []), given]);
-  waits();
 }
 
 /**
@@ -441,7 +431,6 @@ export function useHeldRestores(
       }
       waiting.delete(key);
       putBack(accountId, roomId, restores, stores);
-      waits();
     };
     drain();
     drains.add(drain);

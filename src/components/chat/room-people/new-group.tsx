@@ -47,11 +47,11 @@ export function NewGroup({
   const [people, setPeople] = useState("");
   const [error, setError] = useState<string | null>(null);
   const keptName = useKeptField(
-    { of: "new group name", name: "New group: its name", text: name },
+    { of: "new group name", name: "New group: its name", text: name, account: accountId },
     setName,
   );
   const keptPeople = useKeptField(
-    { of: "new group people", name: "New group: its people", text: people },
+    { of: "new group people", name: "New group: its people", text: people, account: accountId },
     setPeople,
   );
   const ready = name.trim() !== "" && typed(people).length > 0 && accountId !== "";

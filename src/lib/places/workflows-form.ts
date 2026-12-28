@@ -244,14 +244,9 @@ export const EMPTY_START_DRAFT: WorkflowStartDraft = {
   schemaValues: {},
 };
 
-// A draft the browser's store did not take is in this page alone.
-writesWhenAsked(() => {
-  try {
-    return [...memoryDrafts].every(([key, value]) => window.localStorage.getItem(key) === value);
-  } catch {
-    return memoryDrafts.size === 0;
-  }
-});
+/** The drafts the browser's store did not take: they are in this page alone. */
+const unwritten = new Set<string>();
+writesWhenAsked(() => unwritten.size === 0);
 
 function storageGet(key: string): string | null {
   try {
@@ -266,9 +261,11 @@ function storageGet(key: string): string | null {
 
 function storageSet(key: string, value: string): void {
   memoryDrafts.set(key, value);
+  unwritten.add(key);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.setItem(key, value);
+      unwritten.delete(key);
     }
   } catch {
     // Best-effort persistence.
@@ -277,6 +274,7 @@ function storageSet(key: string, value: string): void {
 
 function storageRemove(key: string): void {
   memoryDrafts.delete(key);
+  unwritten.delete(key);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.removeItem(key);

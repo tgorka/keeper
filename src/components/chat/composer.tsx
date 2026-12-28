@@ -95,6 +95,7 @@ import {
   loadRemoteDraft,
   mirrorDraft,
 } from "@/lib/ipc/client";
+import { threadText } from "@/lib/kept-between";
 import { asShownPhoto } from "@/lib/shown-photo";
 import { attachmentId, isTrayEmpty, type PendingAttachment } from "@/lib/stores/attachments";
 import type { PendingContext } from "@/lib/stores/composer";
@@ -102,6 +103,7 @@ import {
   useConversationAttachments,
   useConversationComposer,
   useConversationStores,
+  useConversationTimeline,
 } from "@/lib/stores/conversation-stores";
 import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
@@ -768,22 +770,28 @@ export function Composer({
   const editTargetKey = pending?.mode === "edit" ? pending.targetKey : null;
   // Neither of these is the room's draft: the new words of a sent message, and an answer in a thread.
   const chat = draftLabel ?? "a chat";
+  /** The message that is edited, or was last: the words of another one are other words. */
+  const edited = useRef(editTargetKey);
+  if (editTargetKey !== null) edited.current = editTargetKey;
   useKeptField({
-    of: JSON.stringify(["edited message", accountId, roomId]),
+    of: JSON.stringify(["edited message", accountId, roomId, edited.current]),
     name: `Edited message, ${chat}`,
+    account: accountId,
     text: editTargetKey === null ? null : draft,
     base: editPrefill ?? "",
   });
+  const thread = useConversationTimeline((s) => s.thread);
   useKeptField({
-    of: JSON.stringify(["thread", accountId, roomId]),
+    of: threadText(accountId, roomId, thread),
     name: `Answer in a thread, ${chat}`,
+    account: accountId,
     text:
       transport !== "matrix" || keepsDraft
         ? null
         : editTargetKey === null
           ? draft
           : preEditDraft.current,
-    goesOn: true,
+    comesBack: true,
   });
   const prefilledFor = useRef<string | null>(null);
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -90,12 +90,15 @@ function VaultDestination({
   rootId,
   destination,
   busy,
+  isGivenUp,
   onPromote,
   onCancel,
 }: {
   rootId: string;
   destination: DestinationVm;
   busy: boolean;
+  /** Set as the button that opened this closes it again. */
+  isGivenUp: RefObject<boolean>;
   /** Whether it is there now. */
   onPromote: (folder: string, name: string) => Promise<boolean>;
   onCancel: () => void;
@@ -115,6 +118,13 @@ function VaultDestination({
       base: destination.name,
     },
     setName,
+  );
+  useEffect(
+    () => () => {
+      if (isGivenUp.current) kept.settle();
+      isGivenUp.current = false;
+    },
+    [isGivenUp, kept.settle],
   );
   useEffect(() => {
     box.current?.focus();
@@ -457,6 +467,7 @@ function KnowledgeCard({
   const candidate = useNoteRead(rootId, sessionId, path, false, readCandidate);
   const copy = useNoteRead(rootId, sessionId, path, true, readCopy);
   const [picking, setPicking] = useState(false);
+  const isGivenUp = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const body = candidate.read;
@@ -602,7 +613,10 @@ function KnowledgeCard({
               variant="outline"
               disabled={busy || !note.consented}
               aria-expanded={picking}
-              onClick={() => setPicking(!picking)}
+              onClick={() => {
+                isGivenUp.current = picking;
+                setPicking(!picking);
+              }}
             >
               Promote to notes…
             </Button>
@@ -612,6 +626,7 @@ function KnowledgeCard({
               rootId={rootId}
               destination={destination}
               busy={busy}
+              isGivenUp={isGivenUp}
               onPromote={promote}
               onCancel={() => {
                 setPicking(false);
@@ -723,6 +738,7 @@ function ArtifactOffer({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isGivenUp = useRef(false);
   const destination = offer.destination;
   async function promote(folder: string, name: string): Promise<boolean> {
     setBusy(true);
@@ -764,7 +780,10 @@ function ArtifactOffer({
             size="sm"
             aria-expanded={open}
             data-promote-action={offer.path}
-            onClick={() => onToggle(!open)}
+            onClick={() => {
+              isGivenUp.current = open;
+              onToggle(!open);
+            }}
           >
             Promote artifact to notes…
           </Button>
@@ -778,6 +797,7 @@ function ArtifactOffer({
             onToggle(false);
             focusAction(offer.path);
           }}
+          isGivenUp={isGivenUp}
           onPromote={promote}
         />
       )}

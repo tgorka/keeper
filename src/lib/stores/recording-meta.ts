@@ -105,7 +105,7 @@ const keepNext = keepsTextsOf(() => recordingMetaStore.setState({ fields: EMPTY,
 recordingMetaStore.subscribe(({ fields }, before) => {
   if (fields === before.fields) return;
   const text = metaText(fields);
-  keepNext(
+  keepNext.now(
     text === "" ? [] : [{ of: "next recording", name: "Details of the next recording", text }],
   );
 });

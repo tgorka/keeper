@@ -655,6 +655,7 @@ export function RecordingSummaryCard({
               size="sm"
               variant="ghost"
               onClick={() => {
+                kept.settle();
                 // The folder the session is at NOW: a dismissal keyed on the
                 // path a rename invalidated loads no manifest and latches
                 // nothing, so the card returns on the next scan.

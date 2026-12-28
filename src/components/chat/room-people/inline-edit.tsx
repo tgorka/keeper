@@ -9,15 +9,15 @@ import { plain } from "@/lib/people/people";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export function InlineEdit({
-  of,
+  room,
   label,
   value,
   empty,
   required = false,
   save,
 }: {
-  /** Whose it is, as no other field of this name. */
-  of: string;
+  /** The room it is of. */
+  room: { accountId: string; roomId: string };
   label: string;
   value: string | null;
   /** What stands there while there is no value. */
@@ -36,7 +36,8 @@ export function InlineEdit({
   const text = draft?.trim() ?? "";
   const kept = useKeptField(
     {
-      of: JSON.stringify([of, label]),
+      of: JSON.stringify([room.accountId, room.roomId, label]),
+      account: room.accountId,
       name: value ? `${label} of a room, now “${value}”` : `${label} of a room`,
       text: editing ? draft : null,
       base: value ?? "",

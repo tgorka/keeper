@@ -188,7 +188,7 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
           </div>
         )}
         <InlineEdit
-          of={`${accountId} ${roomId}`}
+          room={{ accountId, roomId }}
           label="Name"
           value={room.name}
           empty="No name"
@@ -197,7 +197,7 @@ function OpenRoom({ accountId, roomId }: RoomPeopleProps) {
         />
         {(room.canSetTopic || room.topic) && (
           <InlineEdit
-            of={`${accountId} ${roomId}`}
+            room={{ accountId, roomId }}
             label="Topic"
             value={room.topic}
             empty="No topic"

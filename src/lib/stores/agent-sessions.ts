@@ -194,7 +194,7 @@ export const agentSessionsStore = createStore<AgentSessionsState>()((set) => ({
 const keepNew = keepsTextsOf(() => agentSessionsStore.setState({ newDraft: null }));
 agentSessionsStore.subscribe(({ newDraft }, before) => {
   if (newDraft === before.newDraft) return;
-  keepNew(
+  keepNew.now(
     newDraft === null
       ? []
       : [{ of: "new session", name: "New agent session", text: newDraft.body }],

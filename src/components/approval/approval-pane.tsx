@@ -395,6 +395,7 @@ function ApprovalRow({
   const kept = useKeptField({
     of: JSON.stringify(["approval", draft.accountId, draft.roomId]),
     name: `Draft for ${draft.displayName} (${draft.accountUserId})`,
+    account: draft.accountId,
     text: editing ? editValue : null,
     base: seed,
   });
@@ -407,7 +408,12 @@ function ApprovalRow({
   const reducedMotion = useReducedMotion();
   const swipe = useSwipeActions({
     enabled: phone,
-    trailing: { onCommit: onDiscard },
+    trailing: {
+      onCommit: () => {
+        kept.settle();
+        onDiscard();
+      },
+    },
   });
   const onRowTap = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (!phone || editing) {

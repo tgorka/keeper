@@ -2,13 +2,23 @@
  * What is typed into a form before it is sent or saved: it is on this device once keeper quits or locks, and is then among the
  * unsaved texts of whoever typed it (`kept-drafts.ts`, `kept-texts.ts`). While the person types nothing is written.
  */
-import { type RefObject, useCallback, useEffect, useRef } from "react";
+import {
+  createContext,
+  type RefObject,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { KEPT } from "@/lib/field-marks";
+import { ofAccounts } from "@/lib/kept-accounts";
+import { comesBack, goesOn, type Held } from "@/lib/kept-between";
 import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
-import { HeldWords, turnNow } from "@/lib/kept-texts";
+import { HeldWords, TYPED } from "@/lib/kept-texts";
 
 export interface TypedText {
-  /** What it belongs to, as no other text does: the same for as long as the editor is there. */
+  /** What it belongs to, as no other text does. */
   of: string;
   /** What the person reads above it in the list of unsaved texts. */
   name: string;
@@ -16,8 +26,10 @@ export interface TypedText {
   text: string | null;
   /** What stands there where nothing was typed. */
   base?: string;
-  /** Its words wait elsewhere in this page when the editor goes. */
-  goesOn?: boolean;
+  /** The Matrix account it is for, by keeper's id. */
+  account?: string;
+  /** Its editor comes back, and with it these words (`kept-between.ts`). */
+  comesBack?: boolean;
 }
 
 export interface KeptField {
@@ -27,15 +39,16 @@ export interface KeptField {
   settle(): void;
 }
 
-interface Held {
-  words: HeldWords;
-  version: number;
-  text: string;
-}
+/**
+ * Whether the person gave up what stands in the form: whoever closes it at their word says so just before it goes, and every text of
+ * the form is over with it. Without that a form that goes leaves what was kept of it among the unsaved texts.
+ */
+export const GivenUp = createContext<RefObject<boolean> | null>(null);
 
 /** `putBack` takes what was typed here before a link led away. */
 export function useKeptField(typed: TypedText, putBack?: (text: string) => void): KeptField {
-  const { of, name, text, base = "", goesOn = false } = typed;
+  const { of, name, text, base = "", account } = typed;
+  const isGivenUp = useContext(GivenUp);
   const latest = useRef({ ...typed, putBack });
   latest.current = { ...typed, putBack };
   const held = useRef<Held | null>(null);
@@ -48,18 +61,24 @@ export function useKeptField(typed: TypedText, putBack?: (text: string) => void)
 
   /** The value that has the words from now on, and their version. */
   const hold = useCallback((words: string): Held => {
+    const { of, account } = latest.current;
     const last = held.current;
-    if (last?.text === words) return last;
-    held.current = {
-      words: last?.words ?? new HeldWords("typed", latest.current.of, () => latest.current.name),
-      version: (last?.version ?? 0) + 1,
-      text: words,
-    };
-    return held.current;
+    const next =
+      last?.text === words
+        ? last
+        : {
+            words: last?.words ?? new HeldWords(TYPED, of, () => latest.current.name),
+            version: (last?.version ?? 0) + 1,
+            text: words,
+          };
+    if (account !== undefined) next.words.nodeId = ofAccounts([account]);
+    held.current = next;
+    return next;
   }, []);
+  const comes = typed.comesBack === true;
   const bind = useKeptDraft(
     () => (isTyped ? { key: of, name, base, ...hold(text) } : null),
-    goesOn ? "never" : false,
+    comes ? "never" : false,
   );
 
   const settle = useCallback(() => {
@@ -71,6 +90,12 @@ export function useKeptField(typed: TypedText, putBack?: (text: string) => void)
   }, []);
 
   const wasTyped = useRef(false);
+  /** What stands here and is typed, for the moment in which the editor goes. */
+  const typedNow = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    typedNow.current = isTyped ? text : null;
+  });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another account's words are held anew
   useEffect(() => {
     if (isTyped) {
       // Its words are of whoever works here now, whatever is known of them by then.
@@ -78,42 +103,38 @@ export function useKeptField(typed: TypedText, putBack?: (text: string) => void)
       void hold(latest.current.text ?? "").words.turn;
     } else if (wasTyped.current && held.current !== null) settle();
     wasTyped.current = isTyped;
-  }, [isTyped, bind, hold, settle]);
+  }, [isTyped, account, bind, hold, settle]);
 
   const claimant = useRef({});
   useEffect(() => {
+    if (isGivenUp !== null) isGivenUp.current = false;
     const { putBack } = latest.current;
-    const kept = putBack === undefined ? null : takeDraft(of, claimant.current);
-    if (kept !== null) {
-      held.current = { words: kept.words, version: kept.version, text: kept.text };
-      putBack?.(kept.text);
+    if (comes) {
+      held.current = comesBack(of);
+    } else if (putBack !== undefined) {
+      const kept = takeDraft(of, claimant.current);
+      if (kept !== null) {
+        held.current = { words: kept.words, version: kept.version, text: kept.text };
+        putBack(kept.text);
+      }
     }
     return () => {
-      const last = held.current;
+      const last = comes && typedNow.current !== null ? hold(typedNow.current) : held.current;
       if (last === null || isHeldInDrafts(last.words)) return;
       held.current = null;
+      if (isGivenUp?.current === true) return settleDraft(last.words, last.version);
+      const { account } = latest.current;
+      if (comes && account !== undefined) return goesOn(of, last, account);
       gone.current = last;
-      const { goesOn } = latest.current;
-      if (goesOn && last.words.turn === turnNow()) settleDraft(last.words, last.version);
-      else last.words.loosen();
+      last.words.loosen();
     };
-  }, [of]);
+  }, [of, comes, hold, isGivenUp]);
 
   return { field: KEPT, settle };
 }
 
-/** {@link useKeptField} for one of several texts of a form. `isOver` is set before the form goes with all of them settled. */
-export function KeepsText({
-  isOver,
-  putBack,
-  ...typed
-}: TypedText & { isOver: RefObject<boolean>; putBack?: (text: string) => void }) {
-  const { settle } = useKeptField(typed, putBack);
-  useEffect(
-    () => () => {
-      if (isOver.current) settle();
-    },
-    [isOver, settle],
-  );
+/** {@link useKeptField} for one of several texts of a form, where the field is somebody else's. */
+export function KeepsText({ putBack, ...typed }: TypedText & { putBack?: (text: string) => void }) {
+  useKeptField(typed, putBack);
   return null;
 }

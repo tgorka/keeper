@@ -15,6 +15,7 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import { keptDraftsChanged } from "./close-edits";
+import { followEnds, isEnded } from "./kept-accounts";
 import { HeldWords, markPreAnswerEdit, type Turn, turnNow } from "./kept-texts";
 
 /** Unsaved text and what it belongs to: a key no other thing a person edits has. */
@@ -355,6 +356,10 @@ export function discardDraft(draft: KeptDraft): void {
     keptDraftsChanged(kept.values());
   }
 }
+
+followEnds(() => {
+  for (const draft of [...kept.values()]) if (isEnded(draft.words.nodeId)) discardDraft(draft);
+});
 
 /**
  * The device's account or its domains changed: what was kept of any is forgotten, also of those that

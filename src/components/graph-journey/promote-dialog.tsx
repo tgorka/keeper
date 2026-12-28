@@ -5,7 +5,8 @@
  * map dialogs (`BundleDialog`, `LeaveOutDialog`, `RulesDialog`).
  */
 import { ArrowUpRight, Loader2, X } from "lucide-react";
-import { type ComponentType, useEffect, useId, useRef, useState } from "react";
+import { type ComponentType, useCallback, useEffect, useId, useRef, useState } from "react";
+import { GivenUp } from "@/hooks/use-kept-field";
 import { logFailure } from "@/lib/failure";
 import { sentenceOf } from "./core-sentence";
 import type { JourneyActionDialogProps, JourneyActionRequest } from "./journey-action-dialog";
@@ -35,6 +36,12 @@ function Opened({
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
+  const isGivenUp = useRef(false);
+  const close = useCallback(() => {
+    isGivenUp.current = true;
+    onClose();
+  }, [onClose]);
+
   // Focus moves into the dialog on open and returns to where it was on close, matching sibling dialogs.
   useEffect(() => {
     const before = document.activeElement;
@@ -51,11 +58,11 @@ function Opened({
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      close();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
+  }, [close]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` retries loading the lazy chunk.
   useEffect(() => {
@@ -96,14 +103,16 @@ function Opened({
             type="button"
             className="journey-action-close"
             aria-label="Close"
-            onClick={onClose}
+            onClick={close}
           >
             <X className="size-4" aria-hidden />
           </button>
         </header>
         <div className="journey-action-body journey-promote-body">
           {Panel !== null ? (
-            <Panel rootId={request.rootId} sessionId={request.sessionId} />
+            <GivenUp value={isGivenUp}>
+              <Panel rootId={request.rootId} sessionId={request.sessionId} />
+            </GivenUp>
           ) : error !== null ? (
             <div className="space-y-2">
               <p className="journey-action-error" role="alert">
@@ -125,7 +134,7 @@ function Opened({
           )}
         </div>
         <footer className="journey-action-foot">
-          <button type="button" className="journey-action-btn" onClick={onClose}>
+          <button type="button" className="journey-action-btn" onClick={close}>
             Close
           </button>
         </footer>

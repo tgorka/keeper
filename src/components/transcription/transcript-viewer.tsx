@@ -50,10 +50,9 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { TextFileViewer } from "@/components/viewers/text-file-viewer";
 import { TextEditorSurface } from "@/components/viewers/text-viewer";
-import { useKeptField } from "@/hooks/use-kept-field";
+import { GivenUp, type KeptField, useKeptField } from "@/hooks/use-kept-field";
 import { readChord } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
-import type { FieldMark } from "@/lib/field-marks";
 import {
   dictionaryAcceptSuggestion,
   listenTranscriptWritten,
@@ -402,11 +401,15 @@ export function TranscriptViewer({
   const nameField = useRef<HTMLInputElement | null>(null);
   const [geometry, setGeometry] = useState({ margin: 0, inset: 0 });
   const generation = useRef(0);
+  const isPanelGivenUp = useRef(false);
   const edited =
     editing === null ? undefined : vm?.transcript.utterances.find(({ id }) => id === editing);
+  /** The line that is edited, or was last: the words of another one are other words. */
+  const line = useRef(editing);
+  if (editing !== null) line.current = editing;
   // Here and not in the line's own editor, which goes as the line is scrolled away.
   const keptLine = useKeptField({
-    of: JSON.stringify(["transcript", path]),
+    of: JSON.stringify(["transcript", path, line.current]),
     name: `Transcript line: ${edited === undefined ? path : lineName(path, edited)}`,
     text: editing === null ? null : draft,
     base: said,
@@ -1076,13 +1079,12 @@ export function TranscriptViewer({
                     onReassign={(speakerId) =>
                       void act(() => transcriptReassignUtterance(path, utterance.id, speakerId))
                     }
-                    onPanel={(kind) =>
-                      setPanel((open) =>
-                        open?.id === utterance.id && open.kind === kind
-                          ? null
-                          : { id: utterance.id, kind },
-                      )
-                    }
+                    onPanel={(kind) => {
+                      const isOpen = panel?.id === utterance.id && panel.kind === kind;
+                      // Closed by the item that opened it. Another line's panel only takes its place.
+                      isPanelGivenUp.current = isOpen;
+                      setPanel(isOpen ? null : { id: utterance.id, kind });
+                    }}
                     focusEdit={() => editField.current?.focus()}
                   />
                 );
@@ -1105,7 +1107,7 @@ export function TranscriptViewer({
                     fieldRef={editField}
                     utterance={lines[index]}
                     draft={draft}
-                    mark={keptLine.field}
+                    kept={keptLine}
                     busy={busy}
                     onDraft={setDraft}
                     onSave={() => void save(line.id)}
@@ -1132,18 +1134,20 @@ export function TranscriptViewer({
                     onCancel={() => setPanel(null)}
                   />
                 ) : (
-                  <InsertPanel
-                    path={path}
-                    utterance={utterance}
-                    speakers={offered}
-                    busy={busy}
-                    onInsert={(speakerId, text) =>
-                      changeLines(() =>
-                        transcriptInsertUtterance(path, utterance.id, speakerId, text),
-                      )
-                    }
-                    onCancel={() => setPanel(null)}
-                  />
+                  <GivenUp value={isPanelGivenUp}>
+                    <InsertPanel
+                      path={path}
+                      utterance={utterance}
+                      speakers={offered}
+                      busy={busy}
+                      onInsert={(speakerId, text) =>
+                        changeLines(() =>
+                          transcriptInsertUtterance(path, utterance.id, speakerId, text),
+                        )
+                      }
+                      onCancel={() => setPanel(null)}
+                    />
+                  </GivenUp>
                 );
               }}
             />
@@ -1272,7 +1276,7 @@ const lineName = (path: string, { start }: Utterance) =>
 function EditLine({
   utterance,
   draft,
-  mark,
+  kept,
   busy,
   onDraft,
   onSave,
@@ -1281,7 +1285,7 @@ function EditLine({
 }: {
   utterance: Utterance;
   draft: string;
-  mark: FieldMark;
+  kept: KeptField;
   busy: boolean;
   onDraft: (draft: string) => void;
   onSave: () => void;
@@ -1292,7 +1296,7 @@ function EditLine({
     <div className="mt-1 space-y-2">
       <textarea
         {...NO_TEXT_SUBSTITUTION}
-        {...mark}
+        {...kept.field}
         ref={fieldRef}
         aria-label={`Edit ${utterance.id}`}
         className="min-h-20 w-full rounded-md border bg-background p-2 text-title font-normal leading-relaxed"

@@ -23,7 +23,6 @@ const HOLDS_WORDS = [
   "components/agents/session-view.tsx",
   "components/approval/approval-pane.tsx",
   "components/chat/composer.tsx",
-  "components/chat/conversation-body.tsx",
   "components/chat/room-people/inline-edit.tsx",
   "components/chat/room-people/new-group.tsx",
   "components/graph-journey/leaf-viewer.tsx",

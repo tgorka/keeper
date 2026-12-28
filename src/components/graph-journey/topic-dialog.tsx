@@ -18,7 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useKeptField } from "@/hooks/use-kept-field";
+import { GivenUp, useKeptField } from "@/hooks/use-kept-field";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { driveKey } from "./atlas";
@@ -93,7 +93,11 @@ function Asked({
   const [read, setRead] = useState<{ offer: Offer; topics: Topic[] } | null>(null);
   const offer = offers[at];
   const done = useRef(false);
-  const close = useCallback(() => onState(null), [onState]);
+  const isGivenUp = useRef(false);
+  const close = useCallback(() => {
+    isGivenUp.current = true;
+    onState(null);
+  }, [onState]);
 
   useEffect(() => {
     let here = true;
@@ -161,7 +165,11 @@ function Asked({
   };
   const topics = read?.offer === offer ? read.topics : null;
   const Form = act === "new" ? NewTopic : MovePage;
-  return <Form client={client} offer={offer} topics={topics} frame={frame} run={run} />;
+  return (
+    <GivenUp value={isGivenUp}>
+      <Form client={client} offer={offer} topics={topics} frame={frame} run={run} />
+    </GivenUp>
+  );
 }
 
 interface FrameProps {

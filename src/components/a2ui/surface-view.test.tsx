@@ -16,9 +16,11 @@ import A2uiSurfaceView, {
   A2UI_CATALOG_UNKNOWN_SENTENCE,
   A2UI_SURFACE_GONE_SENTENCE,
 } from "@/components/a2ui/surface-view";
+import { writeAllNow } from "@/lib/draft-writes";
 import { PANEL_REASON_TESTID } from "@/lib/panel-kinds";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { type A2uiMirror, createA2uiMirror } from "@/lib/stores/a2ui-mirror";
+import { followTypedFields } from "@/lib/typed-fields";
 
 /** A value `asText` throws on, so a test can make one component fail in render (C1). */
 const THROW_IN_RENDER = "__a2ui_test_throw__";
@@ -192,6 +194,41 @@ describe("a rendered A2UI surface over the mirror", () => {
     });
     await waitFor(() => expect(defer).toBeEnabled());
     expect(submit).toBeEnabled();
+  });
+
+  it("counts what is typed as not kept until it went with an action, and then only what is typed on", async () => {
+    const stop = followTypedFields();
+    const { fake, mirror } = startTriage({ holdActions: true });
+    await act(async () => {
+      render(view(mirror));
+    });
+    const note = (await screen.findByLabelText("Triage note")) as HTMLInputElement;
+    const write = (value: string) =>
+      act(async () => {
+        fireEvent.focusIn(note);
+        fireEvent.input(note, { target: { value } });
+      });
+    const send = async () => {
+      const submit = screen.getByRole("button", { name: "Send triage note" });
+      await waitFor(() => expect(submit).toBeEnabled());
+      await act(async () => {
+        fireEvent.click(submit);
+      });
+    };
+    await write("Tag for Q1");
+    expect(await writeAllNow("quit")).toBe(false);
+    await send();
+    // On its way it is in this page alone.
+    expect(await writeAllNow("quit")).toBe(false);
+    await act(async () => fake.failActions("no answer"));
+    expect(await writeAllNow("quit")).toBe(false);
+    await send();
+    await act(async () => fake.releaseActions());
+    await waitFor(async () => expect(await writeAllNow("quit")).toBe(true));
+    expect(note).toHaveValue("Tag for Q1");
+    await write("Tag for Q1, and one more");
+    expect(await writeAllNow("quit")).toBe(false);
+    stop();
   });
 
   it("I3 REQ-20 emits exactly one action for one click under StrictMode", async () => {

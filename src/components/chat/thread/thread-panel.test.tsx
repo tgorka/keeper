@@ -68,7 +68,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 import { ConversationBody, REPLY_GOES_TO_THREAD } from "@/components/chat/conversation-body";
 import { REPLY_IN_ITS_THREAD } from "@/components/chat/message-bubble";
 import { writeAllNow } from "@/lib/draft-writes";
-import { resetKeptTextsForTest, setOffers } from "@/lib/kept-texts";
+import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import {
   type ConversationStores,
   ConversationStoresProvider,
@@ -781,10 +781,12 @@ describe("what is not sent yet", () => {
       fireEvent.keyDown(within(panel).getByRole("textbox"), { key: "Enter" });
       await waitFor(() => expect(calls.sendText).toHaveBeenCalled());
       close();
-      // Nobody knows yet whether it goes, and its text stands in no field.
-      expect(await writeAllNow("quit")).toBe(false);
-      await act(async () => end(sent));
+      // Nobody knows yet whether it goes, and its text stands in no field: it is kept until then.
       expect(await writeAllNow("quit")).toBe(true);
+      expect(untold().flatMap(({ texts }) => texts)).toMatchObject([{ text: "on its way" }]);
+      await act(async () => end(sent));
+      await writeAllNow("quit");
+      expect(untold().flatMap(({ texts }) => texts)).toHaveLength(sent ? 0 : 1);
       const again = await openThread();
       await waitFor(() => expect(within(again).getByRole("textbox")).toHaveValue(left));
       write(again, "");

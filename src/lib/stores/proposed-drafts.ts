@@ -87,12 +87,13 @@ export const proposedDraftsStore = createStore<ProposedDraftsState>()(() => NOTH
 const keepEdits = keepsTextsOf(() => proposedDraftsStore.setState({ edits: {} }));
 proposedDraftsStore.subscribe(({ edits, drafts, rooms }, before) => {
   if (edits === before.edits) return;
-  keepEdits(
+  keepEdits.now(
     (drafts ?? []).flatMap(({ id, room, text: base }) => {
       const text = edits[id];
       if (text === undefined || text === base) return [];
       const name = `Draft of a program for ${rooms[room]?.[0]?.name ?? room}`;
-      return [{ of: `drafted ${id}`, name, text, base }];
+      const accounts = rooms[room]?.map(({ accountId }) => accountId);
+      return [{ of: `drafted ${id}`, name, text, base, accounts }];
     }),
   );
 });
@@ -119,6 +120,8 @@ function show(drafts: readonly MessagesDraftVm[]): void {
     list.map(({ id, state }) => `${id} ${state}`).join(" ");
   if (rows(before ?? []) !== rows(drafts)) movedAtMs = Date.now();
   const stands = new Set(drafts.map(({ id }) => id));
+  // Done with in another window, or too old: what the person wrote in it nobody sent or gave up.
+  for (const id of Object.keys(edits)) if (!stands.has(id)) keepEdits.leave(`drafted ${id}`);
   proposedDraftsStore.setState({
     drafts,
     edits: Object.fromEntries(Object.entries(edits).filter(([id]) => stands.has(id))),
@@ -395,6 +398,7 @@ export function editDrafted(id: string, text: string | null): void {
 /** `id` left the list, by the answer whose list is `revision`. */
 function gone(id: string, revision: number): void {
   newest = Math.max(newest, revision);
+  editDrafted(id, null);
   show((proposedDraftsStore.getState().drafts ?? []).filter((draft) => draft.id !== id));
 }
 
