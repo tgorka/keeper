@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { PlaceReading, PlaceVm } from "@/components/graph-journey/places/contract";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { placesFixture } from "../../../dev/river-places-fixture";
-import { needOf } from "./needs-the-person";
+import { besideNeed, needOf } from "./needs-the-person";
 import { NOT_READ, type SyncRead } from "./sync-state";
 
 const place = placesFixture(0)[0];
@@ -94,5 +94,58 @@ describe("what needs the person", () => {
     expect(needOf({ sync: read(null, { failed: "No answer." }), incognito: false })?.text).toBe(
       "Sync: not checked",
     );
+  });
+
+  it("is the keeper account and Chats below a recording, the gravest first, and each comes in its turn", () => {
+    const grant = {
+      state: "needsSignIn",
+      sentence: "Sign in again to keep your settings in sync.",
+    } as const;
+    const blocked = {
+      state: "blocked",
+      sentence: "Your Acme account does not have the keeper role.",
+    } as const;
+    const stale = {
+      state: "offline",
+      sentence: "Offline. These settings are of yesterday.",
+    } as const;
+    const all = {
+      recordings: RUNS as PlaceVm | undefined,
+      sync: offline({ garden: 1 }),
+      incognito: true,
+      chatsOffline: "Offline — showing your local archive." as string | null,
+    };
+    expect(needOf({ ...all, account: grant })?.what).toBe("recording");
+    all.recordings = undefined;
+    expect(needOf({ ...all, account: grant })).toEqual({
+      what: "sign-in",
+      text: grant.sentence,
+      long: true,
+    });
+    expect(needOf({ ...all, account: blocked })).toMatchObject({
+      what: "blocked",
+      text: blocked.sentence,
+    });
+    expect(needOf({ ...all, account: stale })).toMatchObject({
+      what: "offline",
+      text: all.chatsOffline,
+    });
+    all.chatsOffline = null;
+    // Yesterday's settings are said, but not before a drive in trouble.
+    expect(needOf({ ...all, account: stale })?.what).toBe("sync");
+    expect(needOf({ ...all, account: stale, sync: fine })).toMatchObject({
+      what: "account-offline",
+      text: stale.sentence,
+    });
+    expect(needOf({ ...all, account: null, sync: fine })?.what).toBe("incognito");
+  });
+
+  it("leaves incognito in sight beside whatever else has the line, and says it once", () => {
+    const now = { sync: offline({ garden: 1 }), incognito: true };
+    expect(besideNeed(needOf(now), true)?.text).toBe("Incognito");
+    expect(besideNeed(needOf({ ...now, recordings: RUNS }), true)?.text).toBe("Incognito");
+    expect(besideNeed(needOf({ ...now, sync: fine }), true)).toBeNull();
+    expect(besideNeed(needOf(now), false)).toBeNull();
+    expect(besideNeed(null, false)).toBeNull();
   });
 });

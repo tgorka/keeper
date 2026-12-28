@@ -111,7 +111,12 @@ async function open(accounts: AccountVm[] = [alice, bob], hides: string[] = []) 
   for (const { accountId } of accounts)
     accountStatusStore.getState().setStatus(accountId, "online");
   rig();
-  const places = placesFixture(0);
+  const [recorded, ...others] = placesFixture(0);
+  // An ordinary day: the fixture's recording would have the line.
+  const places = [
+    { ...recorded, reading: { tone: "quiet" as const, text: "10 saved" } },
+    ...others,
+  ];
   giveShell({
     ...shellWith(placesPort(places, docFixture(0))),
     placesList: async () => PlacesList,
@@ -155,8 +160,8 @@ describe("each act of the menu's foot, from Options", () => {
   it("signs out only by the answer to today's question, about the account that was pressed", async () => {
     await open();
     const acts = await unfold(bob);
-    const all = acts.getAllByRole(/^menuitem/ as never);
-    expect(all[all.length - 1]).toBe(acts.getByRole("menuitem", { name: "Sign out…" }));
+    const all = names();
+    expect(all.indexOf("Sign out…")).toBe(all.indexOf("Add account") - 1);
     fireEvent.click(acts.getByRole("menuitem", { name: "Sign out…" }));
     expect(screen.queryByRole("menu")).toBeNull();
     const dialog = await screen.findByRole("alertdialog", { name: "Sign out, keep local archive" });
@@ -356,6 +361,7 @@ describe("the group Accounts", () => {
     await openOptions();
     act(() => accountsStore.getState().removeAccount(alice.accountId));
     act(() => accountsStore.getState().addAccount(carol));
+    act(() => accountStatusStore.getState().setStatus(bob.accountId, "online"));
     expect(names().slice(0, 3)).toEqual([`${alice.userId}, signed out`, bob.userId, "Add account"]);
     expect(item(/^@alice/)).toBeDisabled();
   });

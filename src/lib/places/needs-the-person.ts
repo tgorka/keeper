@@ -1,7 +1,11 @@
 /**
  * The one thing that needs the person now (all-in-river E04-REQ-02): what the line at the right of a bar
- * says, wherever they are. The gravest first: a recording that runs, one that stands by itself, a sync in
- * trouble, incognito. On an ordinary day there is none.
+ * says, wherever they are. The gravest first: a recording that runs, one that stands by itself, the keeper
+ * account that has to be signed in to or was blocked, no connection to Chats, a sync in trouble, incognito.
+ * On an ordinary day there is none.
+ *
+ * No connection comes before a sync in trouble: it goes by itself, and the row and the flag of Sync go on
+ * saying theirs. A file in two versions may wait for days, and would keep the words from the person.
  *
  * {@link needOf} is the whole of the choice, over what the feeds read already. A clock is never part of
  * the words: whoever hears the screen is told of a change once, and not of every second.
@@ -10,10 +14,15 @@ import type { PlaceAct, PlaceClock, PlaceVm } from "@/components/graph-journey/p
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import { type SyncRead, syncReading } from "./sync-state";
 
+/** The keeper account has to be signed in to again, was blocked, or its settings are of yesterday. */
+type AccountNeed = "sign-in" | "blocked" | "account-offline";
+
 export interface Need {
-  what: "recording" | "stands" | "sync" | "incognito";
+  what: "recording" | "stands" | AccountNeed | "offline" | "sync" | "incognito";
   /** Words that stand alone. */
   text: string;
+  /** They are a sentence, which a narrow bar cuts short: they are read whole where the pointer rests. */
+  long?: true;
   clock?: PlaceClock;
   /** Ends the recording and saves it. */
   stop?: PlaceAct;
@@ -25,15 +34,47 @@ export interface Needing {
   sync: SyncRead;
   /** For every chat, as Settings has it. */
   incognito: boolean;
+  /** The keeper account while the foot of the menu speaks of it, in Rust's own words. */
+  account?: { state: "needsSignIn" | "blocked" | "offline"; sentence: string } | null;
+  /** What the foot of the menu says while no account's chats can be reached. */
+  chatsOffline?: string | null;
 }
 
-export function needOf({ recordings, sync, incognito }: Needing): Need | null {
+const INCOGNITO: Need = { what: "incognito", text: "Incognito" };
+
+export function needOf({
+  recordings,
+  sync,
+  incognito,
+  account = null,
+  chatsOffline = null,
+}: Needing): Need | null {
+  const accountNeed: Need | null = account && {
+    what: ACCOUNT_NEED[account.state],
+    text: account.sentence,
+    long: true,
+  };
+  // Yesterday's settings do for a day: that is said where there is nothing graver.
+  const stale = accountNeed?.what === "account-offline";
   return (
     recordingNeed(recordings) ??
+    (stale ? null : accountNeed) ??
+    (chatsOffline === null ? null : { what: "offline", text: chatsOffline, long: true }) ??
     syncNeed(sync) ??
-    (incognito ? { what: "incognito", text: "Incognito" } : null)
+    accountNeed ??
+    (incognito ? INCOGNITO : null)
   );
 }
+
+const ACCOUNT_NEED = {
+  needsSignIn: "sign-in",
+  blocked: "blocked",
+  offline: "account-offline",
+} as const satisfies Record<string, AccountNeed>;
+
+/** What stands beside `need`: incognito, whatever else there is to say. It is never out of sight while it is on. */
+export const besideNeed = (need: Need | null, incognito: boolean): Need | null =>
+  incognito && need !== null && need.what !== "incognito" ? INCOGNITO : null;
 
 function recordingNeed(place: Needing["recordings"]): Need | null {
   if (place === undefined) return null;

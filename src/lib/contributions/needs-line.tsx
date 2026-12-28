@@ -6,7 +6,17 @@
  * same. What is chosen, and in which words, is `needs-the-person.ts`.
  */
 import "./needs-line.css";
-import { ChevronDown, CirclePause, Mic, TriangleAlert, VenetianMask } from "lucide-react";
+import {
+  ChevronDown,
+  CirclePause,
+  CloudOff,
+  LogIn,
+  Mic,
+  ShieldAlert,
+  TriangleAlert,
+  VenetianMask,
+  WifiOff,
+} from "lucide-react";
 import {
   type FocusEvent,
   type FocusEventHandler,
@@ -18,18 +28,21 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
+import { useAccountStatusShown } from "@/components/account/account-status-line";
 import { formatElapsed } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
-import { incognitoGetGlobal } from "@/lib/ipc/client";
+import { incognitoGetGlobal, syncNow } from "@/lib/ipc/client";
 import { openSetting } from "@/lib/open-setting";
 import { needing } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
-import { goThere } from "@/lib/places/go-there";
+import { goThere, openThing } from "@/lib/places/go-there";
 import { type LineNow, lineStore } from "@/lib/places/line-now";
-import { type Need, needOf } from "@/lib/places/needs-the-person";
+import { besideNeed, type Need, needOf } from "@/lib/places/needs-the-person";
 import { publishedStore, showAlso, THE_LINE } from "@/lib/places/published";
 import { syncSignal, useSignal } from "@/lib/places/signals";
 import { followPresses, meantForAnother } from "@/lib/presses";
+import { OFFLINE_PILL_TEXT, useShellOffline } from "@/lib/stores/account-status";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { incognitoStore, useGlobalIncognito } from "@/lib/stores/incognito";
 
 /** Below this much of map there is no room for the words beside Options. */
@@ -38,6 +51,11 @@ export const LINE_NEEDS_PX = 1_150;
 const ICON = {
   recording: Mic,
   stands: TriangleAlert,
+  // As the foot of the menu has them.
+  "sign-in": LogIn,
+  blocked: ShieldAlert,
+  "account-offline": CloudOff,
+  offline: WifiOff,
   sync: TriangleAlert,
   incognito: VenetianMask,
 };
@@ -49,13 +67,22 @@ const iconOf = ({ what, clock }: Need) =>
 const WAY = {
   recording: "Go to Recordings",
   stands: "Go to Recordings",
+  "sign-in": "Go to the account",
+  blocked: "Go to the account",
+  "account-offline": "Go to the account",
+  offline: "Go to Chats and try again",
   sync: "Go to Sync",
   incognito: "Go to the switch",
 };
 
 function lead({ what }: Need): void {
   if (what === "incognito") openSetting("privacy", "incognito-global");
-  else if (what === "sync") goThere({ place: "sync", view: "sync" });
+  else if (what === "sign-in" || what === "blocked" || what === "account-offline")
+    openSetting("account");
+  else if (what === "offline") {
+    openThing("inbox");
+    void syncNow().catch(logFailure("places.syncNow"));
+  } else if (what === "sync") goThere({ place: "sync", view: "sync" });
   else goThere({ place: "recordings", view: "recordings" });
 }
 
@@ -78,10 +105,22 @@ export default function NeedsLine() {
   const recordings = places.find(({ id }) => id === "recordings");
   const sync = useSignal(syncSignal);
   const incognito = useGlobalIncognito();
+  const account = useAccountStatusShown();
+  const { state, sentence } = account ?? {};
+  const noChats = useHiddenViews().includes("inbox");
+  const chatsOffline = useShellOffline() && !noChats ? OFFLINE_PILL_TEXT : null;
   const need = useMemo(
-    () => needOf({ recordings, sync, incognito }),
-    [recordings, sync, incognito],
+    () =>
+      needOf({
+        recordings,
+        sync,
+        incognito,
+        account: state === undefined || sentence === undefined ? null : { state, sentence },
+        chatsOffline,
+      }),
+    [recordings, sync, incognito, state, sentence, chatsOffline],
   );
+  const beside = besideNeed(need, incognito);
   const waiting = needing(useAllPlaces(places));
 
   // Options has `Stop` too while there is no room here, and what is in an open menu may move under a press as this does.
@@ -108,13 +147,15 @@ export default function NeedsLine() {
   useEffect(() => {
     lineStore.setState({
       need,
+      beside,
       folded: narrow,
       lead: () => need !== null && lead(need),
+      leadBeside: () => beside !== null && lead(beside),
       stop: () => {
         if (need !== null && !meantForAnother(beganAt.current)) void stop(need);
       },
     });
-  }, [need, narrow]);
+  }, [need, beside, narrow]);
   useEffect(() => () => lineStore.setState(lineStore.getInitialState(), true), []);
   return (
     <div
@@ -125,7 +166,9 @@ export default function NeedsLine() {
     >
       <Said
         need={need}
+        beside={beside}
         lead={() => need !== null && lead(need)}
+        leadBeside={() => beside !== null && lead(beside)}
         stop={() => need !== null && void stop(need)}
       />
       {/* What the button Places and Options are called with, by these ids (`river-view.tsx`). */}
@@ -133,7 +176,7 @@ export default function NeedsLine() {
         {waitingWords(waiting)}
       </span>
       <span id="journey-options-need" hidden>
-        {narrow ? need?.text : ""}
+        {narrow ? [need, beside].flatMap((one) => one?.text ?? []).join(", ") : ""}
       </span>
     </div>
   );
@@ -166,7 +209,13 @@ export function RoomEnd({ onPlaces }: { onPlaces(): void }) {
 const waitingWords = (count: number): string =>
   count === 0 ? "" : `${count} ${count === 1 ? "needs" : "need"} you`;
 
-function Said({ need, lead, stop }: Pick<LineNow, "need" | "lead" | "stop">) {
+function Said({
+  need,
+  beside,
+  lead,
+  leadBeside,
+  stop,
+}: Pick<LineNow, "need" | "beside" | "lead" | "leadBeside" | "stop">) {
   const go = useRef<HTMLButtonElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
   const held = useRef<HTMLElement | null>(null);
@@ -176,8 +225,8 @@ function Said({ need, lead, stop }: Pick<LineNow, "need" | "lead" | "stop">) {
     held.current = null;
     const { activeElement, body } = document;
     if (activeElement !== null && activeElement !== body) return;
-    const beside = status.current?.parentElement?.nextElementSibling;
-    (go.current ?? (beside instanceof HTMLElement ? beside : null))?.focus();
+    const after = status.current?.parentElement?.nextElementSibling;
+    (go.current ?? (after instanceof HTMLElement ? after : null))?.focus();
   });
   const Icon = need === null ? null : iconOf(need);
   const onFocus = (event: FocusEvent<HTMLElement>) => {
@@ -196,7 +245,7 @@ function Said({ need, lead, stop }: Pick<LineNow, "need" | "lead" | "stop">) {
             type="button"
             className="needs-go"
             aria-label={need.text}
-            title={WAY[need.what]}
+            title={need.long ? `${need.text}\n${WAY[need.what]}` : WAY[need.what]}
             onFocus={onFocus}
             onClick={lead}
           >
@@ -209,6 +258,26 @@ function Said({ need, lead, stop }: Pick<LineNow, "need" | "lead" | "stop">) {
             <Icon />
           </span>
         </>
+      )}
+      {/* Told once as it comes, and so is that it goes: the words of the line are another thing's meanwhile. */}
+      <span className="needs-beside" aria-live="polite">
+        {beside !== null && (
+          <button
+            type="button"
+            aria-label={`Also ${beside.text.toLowerCase()}`}
+            title={WAY[beside.what]}
+            onFocus={onFocus}
+            onClick={leadBeside}
+          >
+            <VenetianMask aria-hidden />
+            {beside.text}
+          </button>
+        )}
+      </span>
+      {beside !== null && (
+        <span className="needs-mark" aria-hidden>
+          <VenetianMask />
+        </span>
       )}
     </>
   );

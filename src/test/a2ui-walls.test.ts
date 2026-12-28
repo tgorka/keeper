@@ -11,8 +11,10 @@
  *   module whose path, or a binding whose name, says "approv", nor names the approval commands
  *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. The same holds of a
  *   draft that waits to be sent, in Approvals and on the Drafts stone: its modules, and
- *   the commands that write, send, settle and delete one (all-in-river E03-REQ-04). A click's one
- *   path is `a2ui.action_emit`.
+ *   the commands that write, send, settle and delete one (all-in-river E03-REQ-04). And of the person's
+ *   accounts: what asks before it signs out, forgets or deletes an archive, what does it, what hands out
+ *   the setup link, verifies a device or turns incognito (all-in-river E04-REQ-03). A click's one path is
+ *   `a2ui.action_emit`.
  *
  * Read from the TypeScript syntax tree, as `feature-imports.test.ts` does, so formatting cannot
  * hide an edge: `import`/`import type`, `export … from`, `import("…")` and ``import(`…`)`` calls,
@@ -43,6 +45,36 @@ const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "delete_draft",
   "messages.settle",
 ]);
+
+/**
+ * The person's accounts (all-in-river E04-REQ-03): the questions before one is signed out, forgotten or loses its archive, the acts that
+ * open them, and by their names in `client.ts` the commands that carry them out, for all accounts and for one.
+ */
+const ACCOUNT =
+  /account-(acts|dialogs|footer|section|setup-sheet|share-sheet)|accounts-in-options|keeper-account-dialog|use-sign-out|^(signOut|deleteAccountArchive|account(SignIn|SignOut|Forget|Share|SetupConfirm)|incognitoSet\w+|dndSetGlobal|verification(Accept|Confirm|Start\w*))$/;
+const ACCOUNT_COMMANDS: ReadonlySet<string> = new Set([
+  "sign_out",
+  "delete_account_archive",
+  "account_sign_in",
+  "account_sign_out",
+  "account_forget",
+  "account_share",
+  "account_setup_confirm",
+  "incognito_set_global",
+  "incognito_set_account",
+  "incognito_set_chat",
+  "dnd_set_global",
+  "verification_accept",
+  "verification_confirm",
+  "verification_start",
+  "verification_start_sas",
+]);
+
+/** What no surface of an agent's may reach: by a module's or a binding's name, and by a command's. */
+const WALLS = [
+  { names: APPROVAL, commands: APPROVAL_COMMANDS, what: "approvals" },
+  { names: ACCOUNT, commands: ACCOUNT_COMMANDS, what: "the person's accounts" },
+] as const;
 
 function walk(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -187,15 +219,17 @@ function approvalViolations(files: ReadonlyMap<string, string>): string[] {
     .flatMap(([file, text]) =>
       scan(file, text).flatMap((found) => {
         const at = `${file}:${found.line}`;
-        if (found.specifier !== undefined && APPROVAL.test(found.specifier)) {
-          return [`${at} imports ${found.specifier}: an A2UI surface never reaches approvals`];
-        }
-        const name = found.names.find((candidate) => APPROVAL.test(candidate));
-        if (name !== undefined) {
-          return [`${at} imports ${name}: an A2UI surface never reaches approvals`];
-        }
-        if (found.literal !== undefined && APPROVAL_COMMANDS.has(found.literal)) {
-          return [`${at} names ${found.literal}: an A2UI surface never invokes approvals`];
+        for (const { names, commands, what } of WALLS) {
+          if (found.specifier !== undefined && names.test(found.specifier)) {
+            return [`${at} imports ${found.specifier}: an A2UI surface never reaches ${what}`];
+          }
+          const name = found.names.find((candidate) => names.test(candidate));
+          if (name !== undefined) {
+            return [`${at} imports ${name}: an A2UI surface never reaches ${what}`];
+          }
+          if (found.literal !== undefined && commands.has(found.literal)) {
+            return [`${at} names ${found.literal}: an A2UI surface never invokes ${what}`];
+          }
         }
         return [];
       }),
@@ -352,6 +386,35 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     [MIRROR, 'void invoke("delete_draft", {});', "names delete_draft"],
     [CATALOG, 'import { DraftsPlace } from "@/lib/places/drafts";', "imports @/lib/places/drafts"],
     [CATALOG, 'import { saveDraft } from "@/lib/draft-writes";', "imports @/lib/draft-writes"],
+    // The person's accounts (all-in-river E04-REQ-03).
+    [CATALOG, 'import { signOutAct } from "@/lib/account-acts";', "imports @/lib/account-acts"],
+    [
+      MIRROR,
+      'import { accountDialogsStore } from "@/lib/stores/account-dialogs";',
+      "imports @/lib/stores/account-dialogs",
+    ],
+    [
+      CATALOG,
+      'const rows = () => import("@/lib/contributions/accounts-in-options");',
+      "imports @/lib/contributions/accounts-in-options",
+    ],
+    [MIRROR, 'import { useSignOut } from "@/hooks/use-sign-out";', "imports @/hooks/use-sign-out"],
+    [MIRROR, 'import { signOut } from "@/lib/ipc/client";', "imports signOut"],
+    [
+      MIRROR,
+      'import { deleteAccountArchive as go } from "@/lib/ipc/client";',
+      "imports deleteAccountArchive",
+    ],
+    [CATALOG, 'import { accountForget } from "@/lib/ipc/client";', "imports accountForget"],
+    [
+      CATALOG,
+      'import { incognitoSetGlobal } from "@/lib/ipc/client";',
+      "imports incognitoSetGlobal",
+    ],
+    [MIRROR, 'void invoke("sign_out", {});', "names sign_out"],
+    [MIRROR, 'void invoke("account_forget", {});', "names account_forget"],
+    [MIRROR, 'void invoke("delete_account_archive", {});', "names delete_account_archive"],
+    [MIRROR, 'void invoke("incognito_set_account", {});', "names incognito_set_account"],
   ])("fails when %s gains %s", (file, line, what) => {
     const violations = approvalViolations(mutated(file, line));
     expect(violations).toHaveLength(1);

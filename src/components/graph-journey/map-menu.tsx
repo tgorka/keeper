@@ -70,6 +70,10 @@ const logRiverFailure = logFailure("journey.river");
 const NEED_ICON = {
   recording: "mic",
   stands: "warning",
+  "sign-in": "warning",
+  blocked: "warning",
+  "account-offline": "warning",
+  offline: "warning",
   sync: "warning",
   incognito: "person",
 } as const;
@@ -762,13 +766,14 @@ function menuFor({
   };
   /** What the line beside Options says, while there is no room for it. */
   const needEntries = (): RiverMenuEntry[] => {
-    const { need, folded, lead, stop } = lineStore.getState();
+    const { need, beside, folded, lead, leadBeside, stop } = lineStore.getState();
     if (need === null || !folded) return [];
     return [
       {
         kind: "item",
         id: "map-need",
         label: need.text,
+        title: need.long && need.text,
         icon: <PlaceGlyph icon={NEED_ICON[need.what]} className="size-3.5" />,
         onSelect: lead,
       },
@@ -781,6 +786,17 @@ function menuFor({
               label: "Stop the recording",
               icon: <PlaceGlyph icon="stop" className="size-3.5" />,
               onSelect: stop,
+            },
+          ]),
+      ...(beside === null
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              id: "map-beside",
+              label: beside.text,
+              icon: <PlaceGlyph icon={NEED_ICON[beside.what]} className="size-3.5" />,
+              onSelect: leadBeside,
             },
           ]),
       { kind: "separator", id: "sep-map-need" },

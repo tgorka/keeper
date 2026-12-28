@@ -25,7 +25,7 @@
   --needs-live: var(--place-live);
 }
 
-.needs-line > button {
+:is(.needs-line, .needs-beside) > button {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -42,11 +42,11 @@
   cursor: pointer;
 }
 
-.needs-line > button:hover {
+:is(.needs-line, .needs-beside) > button:hover {
   border-color: color-mix(in srgb, var(--needs-ink) 62%, transparent);
 }
 
-.needs-line > button:focus-visible {
+:is(.needs-line, .needs-beside) > button:focus-visible {
   outline: 2px solid var(--needs-ring);
   outline-offset: 2px;
 }
@@ -72,11 +72,12 @@
   color: var(--needs-live);
 }
 
-.needs-line:is([data-what="stands"], [data-what="sync"]) .needs-go > svg {
+.needs-line:not([data-what="recording"], [data-what="incognito"]) .needs-go > svg {
   color: var(--needs-warn);
 }
 
-.needs-stop {
+.needs-stop,
+.needs-beside {
   flex: none;
 }
 
@@ -95,7 +96,7 @@
   pointer-events: none;
 }
 
-.journey-topline > .needs-line > button {
+.journey-topline > .needs-line button {
   pointer-events: auto;
 }
 
@@ -106,8 +107,8 @@
 }
 
 /* Where there is no room for the words, and while the search is unfolded, it is a mark on Options, whose menu begins with it then. */
-.journey-topline > .needs-line[data-folded] > button,
-.journey-topline[data-search="open"] > .needs-line > button {
+.journey-topline > .needs-line[data-folded] button,
+.journey-topline[data-search="open"] > .needs-line button {
   display: none;
 }
 
@@ -126,16 +127,22 @@
   background: var(--needs-ground);
 }
 
+/* Two of them stand side by side. */
+.journey-topline > .needs-line > .needs-mark ~ .needs-mark {
+  margin-inline-end: 23px;
+}
+
 .needs-mark > svg {
   width: 12px;
   height: 12px;
 }
 
-.needs-line[data-what="recording"] > .needs-mark {
+.needs-line[data-what="recording"] > .needs-mark:not(.needs-mark ~ *) {
   color: var(--needs-live);
 }
 
-.needs-line:is([data-what="stands"], [data-what="sync"]) > .needs-mark {
+.needs-line:not([data-what="recording"], [data-what="incognito"])
+  > .needs-mark:not(.needs-mark ~ *) {
   color: var(--needs-warn);
 }
 

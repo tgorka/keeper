@@ -29,6 +29,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useReturnFocus } from "@/hooks/use-return-focus";
 import { useSignOut } from "@/hooks/use-sign-out";
 import { isBeeperAccount } from "@/lib/beeper";
 import { logFailure } from "@/lib/failure";
@@ -54,9 +55,13 @@ function BeeperCoverageDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const { onCloseAutoFocus } = useReturnFocus(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent aria-label={`Beeper coverage for ${userId}`}>
+      <DialogContent
+        aria-label={`Beeper coverage for ${userId}`}
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>Beeper coverage</DialogTitle>
           <DialogDescription>What keeper can and cannot sync for this Account.</DialogDescription>
@@ -92,6 +97,7 @@ function SignOutDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const signOut = useSignOut();
+  const { onCloseAutoFocus } = useReturnFocus(open);
   const [signingOut, setSigningOut] = useState(false);
   // Whether the destructive delete-archive path is armed (reveals the identity
   // field and destructive framing). Reversible without closing the dialog.
@@ -156,7 +162,7 @@ function SignOutDialog({
 
   return (
     <AlertDialog open={open} onOpenChange={handleOpenChange}>
-      <AlertDialogContent>
+      <AlertDialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>
             {armed ? "Delete this Account's archive" : "Sign out, keep local archive"}

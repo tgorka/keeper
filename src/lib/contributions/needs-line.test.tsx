@@ -4,11 +4,19 @@ import { resolve } from "node:path";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import { syncNow } from "@/lib/ipc/client";
 import { publishedStore, showingStore, THE_LINE } from "@/lib/places/published";
 import { chooseRoomSize } from "@/lib/room/rooms";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
+import { accountStatusStore, OFFLINE_PILL_TEXT } from "@/lib/stores/account-status";
+import { accountsStore } from "@/lib/stores/accounts";
+import { homeStore } from "@/lib/stores/home";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { settingsStoneStore } from "@/lib/stores/settings-stone";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { accountVm } from "@/test/account-fixture";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
+import { homeVm } from "@/test/home-vm";
 import { onAWideMap, standsOn } from "@/test/places-list-rig";
 import { goToView, inTheShell, leaveRoom, mayLeave, roomBox } from "@/test/river-in-the-shell-rig";
 import { settle } from "@/test/river-map-rig";
@@ -23,6 +31,7 @@ const ipc = vi.hoisted(() => ({ offline: false, incognito: false }));
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<object>()),
   incognitoGetGlobal: async () => ipc.incognito,
+  syncNow: vi.fn(async () => {}),
   filesSyncOverview: async () => {
     if (ipc.offline) throw { code: "x", message: "The drives did not answer.", retriable: false };
     return overviewFixture(domainFixture("garden", { drives: [driveFixture("main")] }));
@@ -35,6 +44,10 @@ afterEach(() => {
   incognitoStore.getState().clear();
   settingsStoneStore.setState(settingsStoneStore.getInitialState(), true);
   finish.mockClear();
+  accountStore.setState({ vm: NO_ACCOUNT });
+  accountsStore.setState({ accounts: [] });
+  accountStatusStore.getState().reset();
+  settingsUiStore.getState().clearReveal();
 });
 
 const [recorded, ...others] = placesFixture(0);
@@ -190,6 +203,108 @@ describe("the line", () => {
   });
 });
 
+describe("the keeper account and Chats", () => {
+  const GRANT = "Sign in again to keep your settings in sync.";
+  const BLOCKED = "Your Acme account does not have the keeper role. Ask your administrator.";
+  const account = (state: "needsSignIn" | "blocked" | "offline" | "ready", sentence: string) =>
+    act(() => accountStore.setState({ vm: accountVm({ state, sentence }) }));
+  const chatsAre = (status: "offline" | "online") =>
+    act(() => {
+      accountsStore.setState({
+        accounts: [
+          {
+            accountId: "a",
+            userId: "@alice:example.org",
+            homeserverUrl: "https://matrix.example.org/",
+            hueIndex: 0,
+            provider: "password",
+          },
+        ],
+      });
+      accountStatusStore.getState().setStatus("a", status);
+    });
+  const press = () =>
+    fireEvent.click(line().querySelector<HTMLElement>(".needs-go") as HTMLElement);
+
+  it("are said in the words of the menu's foot, below a recording, one at a time", async () => {
+    await open(runs);
+    chatsAre("offline");
+    account("needsSignIn", GRANT);
+    expect(said()).toBe("Recording paused");
+    publish(quiet);
+    expect(said()).toBe(GRANT);
+    account("blocked", BLOCKED);
+    expect(said()).toBe(BLOCKED);
+    // Cut short by a narrow bar, it is read whole where the pointer rests.
+    expect(line().querySelector(".needs-go")?.getAttribute("title")).toContain(BLOCKED);
+    account("ready", "Up to date.");
+    expect(said()).toBe(OFFLINE_PILL_TEXT);
+    chatsAre("online");
+    expect(said()).toBe("");
+    account("offline", "Offline. These settings are of yesterday.");
+    expect(said()).toBe("Offline. These settings are of yesterday.");
+  });
+
+  it.each([
+    "needsSignIn",
+    "blocked",
+    "offline",
+  ] as const)("leads from an account that is %s to that account in Settings", async (state) => {
+    await open();
+    account(state, GRANT);
+    press();
+    await waitFor(() => expect(roomBox()?.dataset.room).toBe("settings"));
+    expect(settingsUiStore.getState().reveal?.section).toBe("account");
+  });
+
+  it("leads from no connection to Chats, and tries again", async () => {
+    await open();
+    chatsAre("offline");
+    press();
+    await waitFor(() => expect(standsOn()).toBe("messages"));
+    expect(syncNow).toHaveBeenCalledOnce();
+  });
+
+  it("says nothing of Chats on a device that has none", async () => {
+    await open();
+    chatsAre("offline");
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
+    expect(said()).toBe("");
+  });
+});
+
+describe("incognito", () => {
+  const beside = () => within(line()).queryByRole("button", { name: "Also incognito" });
+
+  it("stays in sight beside whatever else has the line, is told as it comes, and leads to its switch", async () => {
+    ipc.offline = true;
+    await open();
+    await waitFor(() => expect(said()).toBe("Sync: not checked"));
+    expect(beside()).toBeNull();
+    const told = line().querySelector("[aria-live]");
+    act(() => incognitoStore.getState().applyGlobal(true));
+    expect(told).toHaveTextContent("Incognito");
+    expect(said()).toBe("Sync: not checked");
+    publish(runs);
+    expect(beside()).toHaveTextContent("Incognito");
+    fireEvent.click(beside() as HTMLElement);
+    await waitFor(() => expect(settingsStoneStore.getState().focusId).toBe("incognito-global"));
+
+    act(() => incognitoStore.getState().applyGlobal(false));
+    expect(beside()).toBeNull();
+  });
+
+  it("stands in the bar of a room in full screen too", async () => {
+    await open(runs);
+    act(() => incognitoStore.getState().applyGlobal(true));
+    goToView("files");
+    await screen.findByRole("textbox", { name: "Words" });
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    const inBar = within(roomBox() as HTMLElement);
+    expect(await inBar.findByRole("button", { name: "Also incognito" })).toBeInTheDocument();
+  });
+});
+
 describe("where there is no room for it", () => {
   const entries = () =>
     within(screen.getByRole("menu"))
@@ -224,6 +339,21 @@ describe("where there is no room for it", () => {
     expect(entries().slice(0, 2)).toEqual(["Recording paused", "Stop the recording"]);
     fireEvent.click(within(screen.getByRole("menu")).getAllByRole("menuitem")[0]);
     await waitFor(() => expect(standsOn()).toBe("recordings"));
+  });
+
+  it("has a second mark for incognito, which Options says and leads to as well", async () => {
+    wide(LINE_NEEDS_PX - 1);
+    await open(runs);
+    act(() => incognitoStore.getState().applyGlobal(true));
+    expect(line().querySelectorAll(".needs-mark")).toHaveLength(2);
+    expect(document.getElementById("journey-options-need")).toHaveTextContent(
+      "Recording paused, Incognito",
+    );
+    fireEvent.click(options());
+    await screen.findByRole("menu");
+    expect(entries().slice(0, 3)).toEqual(["Recording paused", "Stop the recording", "Incognito"]);
+    fireEvent.click(within(screen.getByRole("menu")).getAllByRole("menuitem")[2]);
+    await waitFor(() => expect(settingsStoneStore.getState().focusId).toBe("incognito-global"));
   });
 });
 
