@@ -514,8 +514,9 @@ struct Inner {
     /// with ([`databases::remembered_server`]), whose replicas stay listed
     /// and written to and never link.
     pairing: Option<Pairing>,
-    /// There is a pairing in the keychain that does not read: this device goes on as one that is
-    /// not paired, and which domains it holds nobody knows ([`Hq::domain_queues`]).
+    /// There is a pairing in the keychain, or without an address the server this device last
+    /// synced with, and it does not read: this device goes on as one that is not paired, and
+    /// which domains it holds nobody knows ([`Hq::domain_queues`]).
     is_pairing_unread: bool,
     /// Whose domains are held here; `None` until that was read ([`Hq::reopen`]).
     holder: Option<HqHolderVm>,
@@ -1794,7 +1795,10 @@ impl Hq {
             }
             None => None,
         };
-        let is_pairing_unread = matches!(stored, Some(None));
+        let is_pairing_unread = match &holding {
+            Some(_) => matches!(stored, Some(None)),
+            None => databases::is_remembered_unread(&data_dir),
+        };
         let pairing = stored.flatten();
         if let (Some(server), Some(_)) = (&server, &pairing) {
             if let Err(error) = databases::remember_server(&data_dir, server) {

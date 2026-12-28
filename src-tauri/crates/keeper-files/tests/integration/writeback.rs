@@ -14,7 +14,7 @@ use keeper_accounts_api::Role;
 use keeper_files::local::Probes;
 use keeper_files::writeback::{
     WriteBack, WriteBackProblem, WriteBackReport, CASE_SENTENCE, FOREIGN_SENTENCE, PAUSED_SENTENCE,
-    UNSPELLABLE_SENTENCE,
+    SHUT_SENTENCE, UNSPELLABLE_SENTENCE,
 };
 use keeper_files::{Files, Layout, Target};
 use keeper_files_api::roles::DriveRoles;
@@ -1300,12 +1300,28 @@ fn a_folder_that_does_not_list_owes_what_nobody_knows() {
     let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
     assert_eq!(owes(&wb), Some(0));
 
-    let mode = |mode| fs::set_permissions(a.path("Docs"), fs::Permissions::from_mode(mode));
-    mode(0o000).expect("shut");
-    let ran = a.files.write_back(&mut wb);
-    mode(0o755).expect("open again");
-    ran.expect("the pass itself runs");
-    assert_eq!(owes(&wb), None);
+    let shut = |wb: &mut WriteBack, rel: &str| {
+        let mode = |mode| fs::set_permissions(a.path(rel), fs::Permissions::from_mode(mode));
+        mode(0o000).expect("shut");
+        let ran = a.files.write_back(wb);
+        mode(0o755).expect("open again");
+        ran.expect("the pass itself runs");
+        wb.card(DRIVE).expect("card")
+    };
+    let card = shut(&mut wb, "Docs");
+    assert_eq!(card.unsent(|_| true), None);
+    // The person reads which folder it is.
+    let line = card.problems.iter().find(|line| line.path == "Docs");
+    let line = line.expect("it is named");
+    assert_eq!(line.problem, WriteBackProblem::Unlistable);
+    let _ = settle(&a, &mut wb);
+    assert_eq!(owes(&wb), Some(0));
+    assert!(wb.card(DRIVE).expect("card").problems.is_empty());
+
+    // The drive's own folder: it is here, and nobody says that its disk is not.
+    let card = shut(&mut wb, "");
+    assert_eq!(card.unsent(|_| true), None);
+    assert_eq!(card.warning.as_deref(), Some(SHUT_SENTENCE));
     let _ = settle(&a, &mut wb);
     assert_eq!(owes(&wb), Some(0));
 
@@ -1315,8 +1331,29 @@ fn a_folder_that_does_not_list_owes_what_nobody_knows() {
     let ran = a.files.write_back(&mut wb);
     fs::rename(&away, folder).expect("and put back");
     ran.expect("the pass itself runs");
-    assert!(wb.card(DRIVE).expect("card").warning.is_some(), "paused");
+    let card = wb.card(DRIVE).expect("card");
+    assert_eq!(card.warning.as_deref(), Some(PAUSED_SENTENCE));
     assert_eq!(owes(&wb), Some(0));
+
+    // The person keeps that drive here no more: what was not known of it goes with its card.
+    assert_eq!(shut(&mut wb, "Docs").unsent(|_| true), None);
+    a.files.local_store().unbind_folder(DRIVE).expect("unbound");
+    a.files.write_back(&mut wb).expect("the pass itself runs");
+    assert!(wb.card(DRIVE).is_none());
+}
+
+/// A person may call a folder as ext4 calls its own. It is sent as any other.
+#[test]
+fn a_persons_folder_called_lost_and_found_is_sent() {
+    let world = World::new();
+    let a = device(&world);
+    a.files.pin(&at(""), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    fs::create_dir(a.path("lost+found")).expect("a folder");
+    fs::write(a.path("lost+found/key.txt"), b"found").expect("a file");
+    let _ = settle(&a, &mut wb);
+    let entries = world.server.entries();
+    assert!(entries.iter().any(|entry| entry.name == "key.txt"));
 }
 
 #[test]

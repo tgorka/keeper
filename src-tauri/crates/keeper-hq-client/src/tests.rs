@@ -904,7 +904,7 @@ async fn a_change_of_person_forgets_no_copy_that_did_not_open() {
 /// open, and whoever asks what waits in them hears that nobody knows, and not that there is none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_waits_is_unknown_while_the_lists_of_drives_do_not_read() {
-    for damaged in ["domains", "markers", "pairing"] {
+    for damaged in ["domains", "markers", "pairing", "last server"] {
         let world = World::new();
         let server = world.paired("https://hq.example.org", &["alpha"]);
         let dir = world.data_dir();
@@ -926,6 +926,11 @@ async fn what_waits_is_unknown_while_the_lists_of_drives_do_not_read() {
             "markers" => {
                 let file = databases::waiting_stale_file(&dir, &server);
                 std::fs::write(file, "{").expect("damaged");
+            }
+            "last server" => {
+                keeper_core::registry::set_agents_server_url(&dir, None).expect("no address");
+                assert_eq!(queues().await, Some(1), "its drives stay here");
+                std::fs::write(databases::last_server_file(&dir), "{").expect("damaged");
             }
             _ => std::fs::write(databases::domains_file(&dir, &server), "{").expect("damaged"),
         }

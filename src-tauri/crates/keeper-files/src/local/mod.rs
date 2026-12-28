@@ -309,6 +309,11 @@ fn chosen_again(drive: &str) -> FilesError {
 pub(crate) enum Unbound {
     /// The folder, or the volume it is bound to, is not here.
     Gone,
+    /// It is here, and the system does not let keeper open it.
+    Shut,
+    /// It did not open, and nobody can say whether it is here: a disk that was pulled out may
+    /// answer so.
+    Unopened,
     /// A folder is at the path, but not the one chosen: its marker is
     /// missing, another generation's, or unreadable.
     Foreign,
@@ -1709,8 +1714,15 @@ impl Files {
         drive: &str,
         folder: &Path,
     ) -> Result<Result<Bound, Unbound>, FilesError> {
-        let Ok(dir) = DirHandle::open(folder) else {
-            return Ok(Err(Unbound::Gone));
+        let dir = match DirHandle::open(folder) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return Ok(Err(match error.kind() {
+                    std::io::ErrorKind::NotFound => Unbound::Gone,
+                    std::io::ErrorKind::PermissionDenied => Unbound::Shut,
+                    _ => Unbound::Unopened,
+                }))
+            }
         };
         if let Some(id) = self.local.volume(drive)? {
             if !matches!(

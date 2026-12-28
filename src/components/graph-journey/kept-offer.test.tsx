@@ -211,6 +211,23 @@ it("counts the first word that is composed in a live file from its first letter"
   expect(of(ANA).texts).toMatchObject([{ text: `za${FILE}` }]);
 });
 
+it("counts a word no more that was given up while it was composed in a live file", async () => {
+  core(true, "Two people are here.");
+  answer(ANA);
+  await open();
+  await screen.findByTestId("live-status-bar");
+  await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+  await settled();
+  const view = EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement);
+  Object.defineProperty(view, "composing", { configurable: true, get: () => true });
+  act(() => type("za"));
+  expect(countNow()).toEqual({ files: 1, drafts: 0 });
+  act(() => view?.dispatch({ changes: { from: 0, to: 2 } }));
+  expect(countNow()).toEqual({ files: 0, drafts: 0 });
+  lookAtTexts();
+  expect(of(ANA).texts).toEqual([]);
+});
+
 it("shows a text beside a file that changed since, and lets it go in two steps", async () => {
   answer(ANA, [text({ baseText: "an older file" })]);
   await open(true);

@@ -1999,8 +1999,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     fs::write(drafts.join("private.tmp"), "in progress").unwrap();
     fs::write(drafts.join("private.lock"), "").unwrap();
     fs::write(drafts.join("sealed.json.kseal"), "sealed draft").unwrap();
-    // Words that were set aside wait for their drive, and their request beside them.
-    fs::write(drafts.join("aside.copy"), "private words").unwrap();
+    // Words that were set aside wait for their drive.
     fs::write(drafts.join("sealed.copy.kseal"), "sealed words").unwrap();
     fs::write(drafts.join("aside.words"), "private words").unwrap();
     let puts = keeper_files::Layout::under(&files).queue_file;
@@ -2071,7 +2070,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
             "status":"blocked",
             "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
                 "unsaved_drafts":0,"transcription":false,"uploads":0},
-            "waits":[{"files":1,"folders":0,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":4}]
+            "waits":[{"files":1,"folders":0,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":3}]
         })
     );
     let after = beside();

@@ -101,6 +101,9 @@ pub const UPLOADING_SENTENCE: &str = "Uploading.";
 /// The folder's disk is not attached.
 pub const PAUSED_SENTENCE: &str =
     "The disk that holds this folder is not here. Nothing in it is sent until it is back.";
+/// The drive's own folder, where the system does not let keeper open it.
+pub const SHUT_SENTENCE: &str =
+    "keeper may not open this folder. Nothing in it is sent until it may.";
 /// A folder at the path, but not the one chosen.
 pub const FOREIGN_SENTENCE: &str =
     "This is not the folder keeper was given. Nothing in it is sent until you choose it again.";
@@ -845,9 +848,12 @@ impl Disk {
     ) -> Result<Below, FilesError> {
         let mut below = Below::new();
         tree.read(prefix)?;
-        let Ok((items, partial)) = dir.items() else {
-            self.incomplete = true;
-            return Ok(below);
+        let (items, partial) = match dir.items() {
+            Ok(listed) => listed,
+            Err(error) => {
+                self.shut(prefix, &error);
+                return Ok(below);
+            }
         };
         self.incomplete |= partial;
         let mut folds: HashMap<String, usize> = HashMap::new();
@@ -888,7 +894,7 @@ impl Disk {
             };
             let rel = join(prefix, &name);
             let spellings = folds.get(&name_fold(&name)).copied().unwrap_or(1);
-            match verdict(prefix, &name, kind, spellings, excludes, tree)? {
+            match verdict(dir, prefix, &name, kind, spellings, excludes, tree)? {
                 Verdict::Take => {}
                 Verdict::Skip => {
                     self.skip(dir, &rel, &item);
@@ -913,6 +919,16 @@ impl Disk {
             }
         }
         Ok(below)
+    }
+
+    /// The folder at `rel` did not let keeper look inside: what it holds nobody knows, and the
+    /// card names it. One that went meanwhile is only looked for again.
+    fn shut(&mut self, rel: &str, error: &std::io::Error) {
+        self.incomplete = true;
+        if error.kind() != std::io::ErrorKind::NotFound {
+            let line = WriteBackProblemVm::new(rel, WriteBackProblem::Unlistable);
+            self.problems.push(line);
+        }
     }
 
     /// Read the folders under a name that is not text: only their files'
@@ -1150,11 +1166,12 @@ enum Verdict {
     Named(WriteBackProblem),
 }
 
-/// The walk's one rule for the item `name` of `kind` listed in the folder at
+/// The walk's one rule for the item `name` of `kind` listed in the folder `dir` at
 /// `prefix`, where `spellings` names of that folder fold to `name`. Whatever
 /// acts on a path by what a walk would find there asks it too (119.3's local
 /// delete), so nothing is done below a place the walk leaves alone.
 fn verdict(
+    dir: &DirHandle,
     prefix: &str,
     name: &str,
     kind: ItemKind,
@@ -1171,7 +1188,7 @@ fn verdict(
         return Ok(Verdict::Skip);
     }
     let rel = join(prefix, name);
-    if excludes.skips(&rel, kind == ItemKind::Dir) {
+    if excludes.skips(&rel, kind == ItemKind::Dir) || dir.is_lost_and_found(OsStr::new(name)) {
         return Ok(Verdict::Skip);
     }
     // The spelling the manifest already names keeps its place; every other
@@ -1246,7 +1263,15 @@ impl Rules<'_> {
             .copied()
             .unwrap_or_default();
         Ok(matches!(
-            verdict(prefix, name, kind, spellings, &self.excludes, &self.tree)?,
+            verdict(
+                dir,
+                prefix,
+                name,
+                kind,
+                spellings,
+                &self.excludes,
+                &self.tree
+            )?,
             Verdict::Take
         ))
     }
@@ -1281,7 +1306,7 @@ fn walk(folder: DirHandle, excludes: &Excludes, tree: &LiveTree<'_>) -> Result<D
             match descent.next() {
                 None => break None,
                 Some((_, entered, Ok(()))) => break Some(entered),
-                Some((_, _, Err(_))) => disk.incomplete = true,
+                Some((_, (rel, ..), Err(error))) => disk.shut(&rel, &error),
             }
         };
         let Some((rel, dev, ino)) = entered else {
@@ -1825,7 +1850,7 @@ fn leftover(
         if is_os_metadata(dir, item) {
             continue;
         }
-        match verdict(rel, name, item.kind, spellings, excludes, tree)? {
+        match verdict(dir, rel, name, item.kind, spellings, excludes, tree)? {
             Verdict::Take => match item.kind {
                 ItemKind::Dir => {
                     let Ok(child) = dir.child(&item.name) else {
@@ -2028,7 +2053,7 @@ impl Files {
                 whole = false;
             }
             whole &= !scan.disk.incomplete;
-            scan.report.unlooked = scan.disk.incomplete || volume == Volume::Unproven;
+            scan.report.unlooked = scan.disk.incomplete;
             scans.push(scan);
         }
         #[cfg(test)]
@@ -2127,17 +2152,20 @@ impl Files {
             let mut card = WriteBackVm::empty(&self.at.domain, &drive);
             card.warning = Some(
                 match why {
-                    Unbound::Gone => PAUSED_SENTENCE,
+                    Unbound::Gone | Unbound::Unopened => PAUSED_SENTENCE,
+                    Unbound::Shut => SHUT_SENTENCE,
                     Unbound::Foreign => FOREIGN_SENTENCE,
                 }
                 .to_owned(),
             );
-            cards.insert(drive.clone(), card);
+            card.unlooked = matches!(why, Unbound::Shut | Unbound::Unopened);
             report.drives.push(DriveWriteBack {
-                drive,
+                drive: drive.clone(),
                 paused: true,
+                unlooked: card.unlooked,
                 ..DriveWriteBack::default()
             });
+            cards.insert(drive, card);
         }
         for mut scan in scans {
             scan.report.conflicts = scan.conflict_copies();
@@ -2151,6 +2179,8 @@ impl Files {
             cards.insert(scan.drive.clone(), card);
             report.drives.push(scan.report);
         }
+        // A drive that has no folder here any more has no card either.
+        cards.retain(|drive, _| report.drive(drive).is_some());
         Ok(report)
     }
 

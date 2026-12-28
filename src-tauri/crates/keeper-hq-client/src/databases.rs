@@ -35,7 +35,7 @@ pub fn local_replica(data_dir: &Path) -> PathBuf {
 }
 
 /// The server this device last held replicas of with a pairing.
-fn last_server_file(data_dir: &Path) -> PathBuf {
+pub(crate) fn last_server_file(data_dir: &Path) -> PathBuf {
     root(data_dir).join("last-server.json")
 }
 
@@ -105,6 +105,13 @@ pub fn remembered_server(data_dir: &Path) -> Option<ServerUrl> {
     let bytes = std::fs::read(path).ok()?;
     let last: LastServer = serde_json::from_slice(&bytes).ok()?;
     ServerUrl::parse(&last.server).ok().flatten()
+}
+
+/// Whether this device remembers a server and nobody can read which.
+pub fn is_remembered_unread(data_dir: &Path) -> bool {
+    let kept = std::fs::symlink_metadata(last_server_file(data_dir));
+    let is_kept = !matches!(kept, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    is_kept && remembered_server(data_dir).is_none()
 }
 
 /// Forget that this device synced with `server`, when it is the one kept.

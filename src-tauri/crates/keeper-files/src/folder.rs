@@ -409,6 +409,27 @@ impl DirHandle {
         )
     }
 
+    /// Whether `name` here is the folder in which the system puts what a check of the disk finds:
+    /// at the top of a disk, and root's, who alone may look into it. A person's folder of that
+    /// name is a folder like any other.
+    pub(crate) fn is_lost_and_found(&self, name: &OsStr) -> bool {
+        use rustix::fs::{statat, AtFlags};
+        name == "lost+found"
+            && statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|found| found.st_uid == 0)
+            && self.is_top_of_a_disk()
+    }
+
+    /// Whether what lies above this directory is on another disk, or nothing is.
+    fn is_top_of_a_disk(&self) -> bool {
+        use rustix::fs::{fstat, statat, AtFlags};
+        let above = statat(&self.fd, "..", AtFlags::SYMLINK_NOFOLLOW);
+        let (Ok(here), Ok(above)) = (fstat(&self.fd), above) else {
+            return false;
+        };
+        here.st_dev != above.st_dev || here.st_ino == above.st_ino
+    }
+
     /// The directory `name` here as its stamp; `None` when it is not one.
     pub(crate) fn stamp(&self, name: &OsStr) -> io::Result<Option<FolderStamp>> {
         use rustix::fs::{accessat, statat, Access, AtFlags};
@@ -824,6 +845,11 @@ impl DirHandle {
         )
     }
 
+    /// No disk has such a folder here.
+    pub(crate) fn is_lost_and_found(&self, _name: &OsStr) -> bool {
+        false
+    }
+
     /// The directory `name` here as its stamp; `None` when it is not one.
     pub(crate) fn stamp(&self, name: &OsStr) -> io::Result<Option<FolderStamp>> {
         let meta = std::fs::symlink_metadata(self.path.join(name))?;
@@ -1235,6 +1261,21 @@ impl<T> Descent<T> {
 mod tests {
     use super::{marker_name, write_marker, DirHandle, ItemKind, Marker};
     use keeper_folder::volume::MARKER_DIR;
+
+    /// ext4's own `lost+found` lies at the top of a disk and is root's. One that a person made is
+    /// a folder like any other, wherever it lies.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_systems_lost_and_found_is_known_by_its_place_and_its_owner() {
+        let open = |path: &str| DirHandle::open(path.as_ref()).expect("opens");
+        assert!(open("/proc").is_top_of_a_disk() && open("/").is_top_of_a_disk());
+        assert!(!open("/proc/self").is_top_of_a_disk());
+        let folder = tempfile::TempDir::new().expect("folder");
+        std::fs::create_dir(folder.path().join("lost+found")).expect("a person's");
+        let dir = DirHandle::open(folder.path()).expect("opens");
+        assert!(!dir.is_top_of_a_disk());
+        assert!(!dir.is_lost_and_found("lost+found".as_ref()));
+    }
 
     /// Where a volume cannot link (exFAT), the copy is written beside its
     /// name and takes it only whole: a crash mid-copy never leaves a part of

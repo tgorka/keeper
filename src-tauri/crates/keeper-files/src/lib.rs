@@ -106,7 +106,7 @@ pub mod writeback;
 #[cfg(test)]
 mod writeback_seam_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -303,8 +303,9 @@ impl Layout {
     }
 
     /// How many live files still owe their server something, and copies of them their drive, by
-    /// the names of their drafts alone: no text is read and no lock taken. One that is damaged or
-    /// sealed counts too.
+    /// the names of their drafts alone: no text is read and no lock on them taken. One that is
+    /// damaged or sealed counts too, and so does a copy until a pass of this process has found
+    /// that it stays where it is, whatever keeper does ([`LayoutLocks::left_alone`]).
     pub fn live_draft_count(&self) -> std::io::Result<usize> {
         let items = match std::fs::read_dir(self.live_drafts_dir()) {
             Ok(items) => items,
@@ -312,9 +313,18 @@ impl Layout {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
+        let locks = layout_locks(&self.local_db);
+        let left_alone = locks
+            .left_alone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut count = 0;
         for item in items {
-            let name = item?.file_name().to_string_lossy().to_ascii_lowercase();
+            let name = item?.file_name();
+            if left_alone.contains(&name) {
+                continue;
+            }
+            let name = name.to_string_lossy().to_ascii_lowercase();
             let plain = name.strip_suffix(keeper_ports::sealed::SEALED_ENDING);
             let (_, ending) = plain.unwrap_or(&name).rsplit_once('.').unwrap_or_default();
             count += usize::from(ending == "json" || ending == LIVE_COPY_ENDING);
@@ -349,6 +359,9 @@ pub(crate) struct LayoutLocks {
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
     /// The waiting puts that failed since this process began, by request.
     pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
+    /// The files of copies that the last pass left alone on purpose: one that does not read, two
+    /// that want one place, or another person's. They do not go to the drive by themselves.
+    pub(crate) left_alone: Mutex<HashSet<std::ffi::OsString>>,
 }
 
 /// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
@@ -442,6 +455,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 #[cfg(feature = "module")]
                 bringing: Mutex::new(HashMap::new()),
                 trouble: Mutex::new(HashMap::new()),
+                left_alone: Mutex::default(),
             })
         })
         .clone()
