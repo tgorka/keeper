@@ -142,13 +142,16 @@ pub struct JobAnswer {
     pub cancel_requested_at_ms: Option<u64>,
     pub result: Option<ResultRefAnswer>,
     pub failure: Option<FailureAnswer>,
-    /// What it waits on that no claimant can take.
+    /// Unmet requirement.
     pub waiting: Option<String>,
     pub cancel: Option<String>,
-    /// The worker's current progress step, trimmed; absent when unset or blank.
+    /// Current progress step.
     pub note: Option<String>,
-    /// Whether this device's person may cancel the job now.
+    /// Whether cancel is allowed.
     pub can_cancel: bool,
+    // It failed, and the same job succeeded since (no doc comment: keeps jobs.ls within B3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made_good: bool,
     // As `keeper-jobs`' `WorkflowJobVm` has it; not spelled out, for a description stays short (B3).
     /// A workflow run's step, question and result.
     #[serde(default, skip_serializing_if = "Option::is_none")]

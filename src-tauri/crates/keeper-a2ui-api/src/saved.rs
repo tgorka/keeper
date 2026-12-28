@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::origin::A2uiPanelOrigin;
+
 /// The format this keeper writes, and the highest it draws.
 pub const FORMAT: u64 = 1;
 
@@ -60,9 +62,11 @@ pub struct SavedPanel {
     pub components: Vec<Map<String, Value>>,
     /// The whole `/state`.
     pub state: Map<String, Value>,
-    /// Who drew the panel, as it was told. keeper writes none yet.
+    /// Who drew the panel, as it was told; absent, that is not known. A file's
+    /// is what the file says: what no origin has is left out of it as it is
+    /// read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<Map<String, Value>>,
+    pub origin: Option<A2uiPanelOrigin>,
     /// What the person had typed and not sent, keyed by `/draft/...` pointers;
     /// written only when the person chooses to include it, never including
     /// secret fields.
@@ -100,11 +104,14 @@ pub enum KeptWhy {
     Dismissed,
     /// Its agent deleted it.
     Deleted,
+    /// The person saved it, on this device alone (`a2ui.state_keep`): the panel
+    /// stays as it is.
+    Saved,
 }
 
 impl KeptWhy {
     /// Every one.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Evicted,
         Self::Refused,
         Self::RemovedElsewhere,
@@ -115,6 +122,7 @@ impl KeptWhy {
         Self::RestoredOver,
         Self::Dismissed,
         Self::Deleted,
+        Self::Saved,
     ];
 
     /// Its word, as JSON and a store have it.
@@ -131,21 +139,23 @@ impl KeptWhy {
             Self::RestoredOver => "restored_over",
             Self::Dismissed => "dismissed",
             Self::Deleted => "deleted",
+            Self::Saved => "saved",
         }
     }
 
     /// What gives way under a bound, the lowest first and among equals the oldest:
     /// 0, the panel was only changed; 1, its own agent deleted it; 2, it was lost,
     /// which an agent can bring about here (it draws until others give way) and on
-    /// another device; 3, a person's act left it. So nothing an agent calls, on
-    /// whichever device, pushes out what is of weight 3.
+    /// another device; 3, a person's act left it. One place of the order that
+    /// `Change::KeepState` has: [`Self::Saved`] stands on a shelf of its own, and has no
+    /// weight of its own, for an older keeper reads none above 3.
     #[must_use]
     pub const fn weight(self) -> u8 {
         match self {
             Self::Replaced | Self::ChangedElsewhere => 0,
             Self::Deleted => 1,
             Self::Evicted | Self::Refused | Self::RemovedElsewhere | Self::ReplacedElsewhere => 2,
-            Self::ReplacedByPerson | Self::RestoredOver | Self::Dismissed => 3,
+            Self::ReplacedByPerson | Self::RestoredOver | Self::Dismissed | Self::Saved => 3,
         }
     }
 
@@ -183,7 +193,12 @@ mod tests {
             slot: Some("graph/place/v1".to_owned()),
             components: Vec::new(),
             state: Map::new(),
-            origin: Some(Map::new()),
+            origin: Some(A2uiPanelOrigin {
+                told_by: crate::A2uiToldBy::Agent,
+                agent: Some("Sedge".to_owned()),
+                t3_environment: None,
+                t3_thread: None,
+            }),
             typed: Some(Map::new()),
             digest: Some("0".repeat(64)),
         };

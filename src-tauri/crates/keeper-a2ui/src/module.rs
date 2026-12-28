@@ -8,8 +8,8 @@
 //!   only a `present` handler reaches the store's crate-private mutators;
 //!   whether a door may call one at all is the dispatcher's rule
 //!   (`wire.surfaces`), never this module's.
-//! - `action_emit`, `state_check`, `surface_restore`, `kept_list` and
-//!   `kept_remove` are `decide`: their facade takes [`Decide`], which only a
+//! - `action_emit`, `state_check`, `surface_restore`, `state_keep`, `kept_list`
+//!   and `kept_remove` are `decide`: their facade takes [`Decide`], which only a
 //!   local caller is ever given.
 //! - `state_get`, `state_snapshot`, `state_export` and `action_poll` are
 //!   reads, and `state_watch` a read stream. A poll changes nothing the store
@@ -38,28 +38,61 @@ use std::task::{Context, Poll};
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
-    StateExportInput, StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput,
-    SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
+    StateExportInput, StateGetInput, StateKeepInput, StatePatchInput, StateWatchInput,
+    SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
-use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind, OwnerProvider};
+use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind, A2uiPanelOrigin, OwnerProvider};
 use keeper_runtime_api::{
-    stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
-    ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply, StartContext,
+    stream_error, ActionContribution, Bindings, BoxStream, CallContext, Caller as RuntimeCaller,
+    Condition, Contributions, Decide, ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present,
+    Read, Reply, StartContext,
 };
 
 use crate::error::{A2uiError, Code};
+use crate::origin;
 use crate::store::{Caller, Store, Watch};
 
+/// The command that saves the state of the agent's panel the person looks at, in
+/// the palette, the cheat sheet and the menu (D-125): what `Save state` in keeper's
+/// bar at that panel does.
+pub const SAVE_STATE_ACTION: &str = "a2ui-save-state";
+
+/// The command that shows every saved state this device knows of (D-125): the way
+/// back to a panel that is gone, when no bar of it stands anywhere.
+pub const SAVED_STATES_ACTION: &str = "a2ui-saved-states";
+
 /// What the module adds to the interface (A2UI/AD-13, MA/AD-9): one panel
-/// kind, `a2ui`, whose panel shows one surface. The shell binds it to a
-/// keeper-owned frame around the lazy renderer; no capability flag and no
-/// `app`-module kind stand in for it.
+/// kind, `a2ui`, whose panel shows one surface, and two actions. The shell binds
+/// the kind to a keeper-owned frame around the lazy renderer; no capability flag
+/// and no `app`-module kind stand in for it.
 static CONTRIBUTIONS: Contributions = Contributions {
     panel_kinds: &[PanelKindDecl {
         id: A2uiPanelKind::A2ui.id(),
         fallback_name: Some("Agent surface"),
         component: Some(A2uiPanelKind::A2ui.id()),
     }],
+    actions: &[
+        ActionContribution {
+            id: SAVE_STATE_ACTION,
+            title: "Save State of Agent Surface",
+            category: "Agents",
+            keywords: &["agent", "surface", "panel", "state", "save", "keep"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+        ActionContribution {
+            id: SAVED_STATES_ACTION,
+            title: "Show Saved States of Agent Surfaces",
+            category: "Agents",
+            keywords: &["agent", "surface", "panel", "state", "restore", "dismissed"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+    ],
     ..Contributions::NONE
 };
 
@@ -78,6 +111,10 @@ pub const NOT_OPEN_REASON: &str = "a2ui_unavailable";
 /// process will not open it. Not a store refusal either.
 pub const FAILED_REASON: &str = "a2ui_store_failed";
 
+/// The id of the T3 environment this keeper is connected to, while it knows one:
+/// what goes with a conversation T3's environment named (A2UI/AD-19).
+pub type T3Environment = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The a2ui module, over the one store the composition root opened.
 pub struct A2uiModule {
     source: Source,
@@ -86,6 +123,8 @@ pub struct A2uiModule {
     owner: Option<OwnerProvider>,
     /// The slots the composition's modules declare, set at start.
     slots: Slots,
+    /// Where the composition root knows the T3 environment from, if it does.
+    t3_environment: Option<T3Environment>,
 }
 
 /// The slot ids a started module's composition declares: empty until
@@ -178,6 +217,7 @@ impl A2uiModule {
             source: Source::Open(store),
             owner: None,
             slots: Slots::default(),
+            t3_environment: None,
         }
     }
 
@@ -195,6 +235,7 @@ impl A2uiModule {
             source: Source::Later(StoreSlot::Static(slot), None),
             owner: None,
             slots: Slots::default(),
+            t3_environment: None,
         }
     }
 
@@ -207,6 +248,7 @@ impl A2uiModule {
             source: Source::Later(StoreSlot::Shared(slot), None),
             owner: None,
             slots: Slots::default(),
+            t3_environment: None,
         }
     }
 
@@ -220,8 +262,7 @@ impl A2uiModule {
         match self.source {
             Source::Later(slot, _) => Self {
                 source: Source::Later(slot, Some(FailFlag::Static(failed))),
-                owner: self.owner,
-                slots: self.slots,
+                ..self
             },
             Source::Open(_) => self,
         }
@@ -233,8 +274,7 @@ impl A2uiModule {
         match self.source {
             Source::Later(slot, _) => Self {
                 source: Source::Later(slot, Some(FailFlag::Shared(failed))),
-                owner: self.owner,
-                slots: self.slots,
+                ..self
             },
             Source::Open(_) => self,
         }
@@ -248,6 +288,15 @@ impl A2uiModule {
             store.set_owner_provider(Arc::clone(&owner));
         }
         self.owner = Some(owner);
+        self
+    }
+
+    /// Name the T3 environment `known` answers beside the conversation a panel
+    /// was drawn in, where T3 named that. Asked at each such upsert, and only
+    /// then.
+    #[must_use]
+    pub fn with_t3_environment(mut self, known: T3Environment) -> Self {
+        self.t3_environment = Some(known);
         self
     }
 
@@ -310,8 +359,9 @@ fn surface_upsert(
     caller: Caller,
     input: SurfaceUpsertInput,
     declared: &[&str],
+    by_t3: Option<A2uiPanelOrigin>,
 ) -> Result<keeper_a2ui_api::op::SurfaceUpsertOutput, A2uiError> {
-    store.surface_upsert_declared(caller, input, declared)
+    store.surface_upsert_told(caller, input, declared, by_t3)
 }
 
 fn surface_delete(
@@ -356,6 +406,14 @@ fn surface_restore(
     declared: &[&str],
 ) -> Result<keeper_a2ui_api::op::SurfaceRestoreOutput, A2uiError> {
     store.surface_restore_declared(input, declared)
+}
+
+fn state_keep(
+    store: &Store,
+    _: &Decide,
+    input: &StateKeepInput,
+) -> Result<keeper_a2ui_api::op::StateKeepOutput, A2uiError> {
+    store.state_keep(input)
 }
 
 fn kept_list(
@@ -513,16 +571,20 @@ impl Module for A2uiModule {
         let source = self.source.clone();
         let owner = self.owner.clone();
         let slots = Arc::clone(&self.slots);
+        let t3_environment = self.t3_environment.clone();
         bindings.present(
             "a2ui.surface_upsert",
             move |context: CallContext<Present>, input: SurfaceUpsertInput| {
                 let store = source.get(owner.as_ref());
                 let declared = declared(&slots);
+                let by_t3 = origin::by_t3(context.t3_thread(), || {
+                    t3_environment.as_ref().and_then(|known| known())
+                });
                 async move {
                     let store = store?;
                     blocking(move || {
                         let who = caller(context.caller());
-                        surface_upsert(&store, context.witness(), who, input, &declared)
+                        surface_upsert(&store, context.witness(), who, input, &declared, by_t3)
                     })
                     .await
                 }
@@ -676,6 +738,18 @@ impl Module for A2uiModule {
                     let store = store?;
                     blocking(move || surface_restore(&store, context.witness(), &input, &declared))
                         .await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let owner = self.owner.clone();
+        bindings.decide(
+            "a2ui.state_keep",
+            move |context: CallContext<Decide>, input: StateKeepInput| {
+                let store = source.get(owner.as_ref());
+                async move {
+                    let store = store?;
+                    blocking(move || state_keep(&store, context.witness(), &input)).await
                 }
             },
         );

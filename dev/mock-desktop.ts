@@ -48,6 +48,8 @@ export const MOCK_ACTIONS = (
     ["notes-capture", "Quick Capture", "⌘⌥K", "Ctrl+Alt+K"],
     ["notes-search", "Search Notes", "⌘⇧F", "Alt+Shift+F"],
     ["open-tasks", "Open Tasks", "⌘8", "Alt+8"],
+    ["a2ui-save-state", "Save State of Agent Surface", null, null],
+    ["a2ui-saved-states", "Show Saved States of Agent Surfaces", null, null],
   ] as const
 ).map(([id, title, mac, linux]) => ({ id, title, shortcut: MOCK_LINUX ? linux : mac }));
 

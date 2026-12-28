@@ -51,6 +51,30 @@ import A2UI_LIMITS from "../../../syncular/limits.json";
 /** Whether the enclosing surface has an action awaiting its answer: buttons stay disabled (I5). */
 export const A2uiActionPendingContext = createContext<boolean>(false);
 
+/** Whether no agent can hear of the enclosing surface: its buttons rest, its fields can be used (D-125). */
+export const A2uiRestingContext = createContext<boolean>(false);
+
+/**
+ * Whether the enclosing surface is a saved state opened to read (D-125): a field is its label and its
+ * value, a button its label, an alert no live region. Nothing in it takes the focus or a click.
+ */
+export const A2uiReadOnlyContext = createContext<boolean>(false);
+
+/** What a field that holds nothing says in a saved state. */
+export const A2UI_NOT_FILLED_IN = "Not filled in";
+
+/** A field of a saved state. */
+function ReadField({ label, value }: { label: string; value: string }) {
+  return (
+    <div data-a2ui-read-field className="flex flex-col gap-0.5">
+      {label !== "" ? <p className="text-sm font-medium text-foreground">{label}</p> : null}
+      <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
+        {value.trim() === "" ? A2UI_NOT_FILLED_IN : value}
+      </p>
+    </div>
+  );
+}
+
 /**
  * The children a container draws: at most `a2uiTemplateMaxItems` (`syncular/limits.json`), the
  * bound on a template's items, where `@a2ui/web_core` stops only at 10,000.
@@ -239,10 +263,11 @@ const KeeperAlert = createComponentImplementation(AlertApi, ({ props }) => {
   const { lamp, word } = alertTone(tone);
   const title = asText(props.title);
   const destructive = tone === "destructive";
+  const readOnly = useContext(A2uiReadOnlyContext);
   return (
     <Alert
       variant={destructive ? "destructive" : "default"}
-      role={destructive ? "alert" : "status"}
+      role={readOnly ? "note" : destructive ? "alert" : "status"}
     >
       <AlertTitle className="flex items-center gap-2">
         <Lamp state={lamp} label={null} />
@@ -268,9 +293,13 @@ const KeeperTextField = createComponentImplementation(
   TextFieldApi,
   ({ props, context, accessibilityRef, validationErrorsRef }) => {
     const inputId = useId();
+    const readOnly = useContext(A2uiReadOnlyContext);
     const isSaved = isSavedBelowDraft(context.componentModel.properties.value);
     const errors = errorsOf(props.validationErrors);
     const helperText = asText(props.helperText);
+    if (readOnly) {
+      return <ReadField label={asText(props.label)} value={asText(props.value)} />;
+    }
     return (
       <div className="flex flex-col gap-1.5">
         <Label htmlFor={inputId}>{asText(props.label)}</Label>
@@ -302,7 +331,11 @@ const KeeperCheckBox = createComponentImplementation(
   CheckBoxApi,
   ({ props, accessibilityRef, validationErrorsRef }) => {
     const checkboxId = useId();
+    const readOnly = useContext(A2uiReadOnlyContext);
     const errors = errorsOf(props.validationErrors);
+    if (readOnly) {
+      return <ReadField label={asText(props.label)} value={asBool(props.value) ? "Yes" : "No"} />;
+    }
     return (
       <div className="flex flex-col gap-1">
         <div className="flex items-center gap-2">
@@ -337,6 +370,7 @@ const KeeperChoicePicker = createComponentImplementation(
   ChoicePickerApi,
   ({ props, accessibilityRef, validationErrorsRef }) => {
     const groupId = useId();
+    const readOnly = useContext(A2uiReadOnlyContext);
     const errors = errorsOf(props.validationErrors);
     const selected = asStringList(props.value);
     // One option per value, the first: a repeated value would share a key and toggle together.
@@ -347,6 +381,10 @@ const KeeperChoicePicker = createComponentImplementation(
     const label = asText(props.label);
     const labelId = `${groupId}-label`;
     const single = props.variant !== "multipleSelection";
+    if (readOnly) {
+      const chosen = options.filter(({ value }) => selected.includes(value));
+      return <ReadField label={label} value={chosen.map((option) => option.label).join(", ")} />;
+    }
     return (
       <div className="flex flex-col gap-1.5">
         {label !== "" ? (
@@ -409,7 +447,19 @@ const KeeperChoicePicker = createComponentImplementation(
 
 const KeeperButton = createComponentImplementation(ButtonApi, ({ props, accessibilityRef }) => {
   const pending = useContext(A2uiActionPendingContext);
-  const disabled = asBool(props.disabled) || props.isValid === false || pending;
+  const resting = useContext(A2uiRestingContext);
+  const readOnly = useContext(A2uiReadOnlyContext);
+  const disabled = asBool(props.disabled) || props.isValid === false || pending || resting;
+  if (readOnly) {
+    return (
+      <span
+        data-a2ui-read-button
+        className="inline-flex min-h-8 items-center rounded-md border border-dashed border-border px-2.5 text-sm text-muted-foreground"
+      >
+        {asText(props.label)}
+      </span>
+    );
+  }
   return (
     <Button
       ref={accessibilityRef}

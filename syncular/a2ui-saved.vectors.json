@@ -1,5 +1,5 @@
 {
-  "about": "The file of a saved state of a panel, `*.panel.json` (syncular/README.md, A2UI, Saved states; D-125). `base` is one as keeper writes it, its `digest` right. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; where `seal` is true its digest is made anew after that, else it stays the one of `base`. Where `bom` is true a byte order mark stands before the text. `pad` adds spaces at the end until the text has that many bytes, a bound of limits.json written as `{\"limit\", \"plus\"}`. A case with `text` is that text alone. `answer` is what a2ui.state_check says of it: whether it may be drawn, the `a2ui_` reason why not, and whether it is another text than keeper wrote. `tags` is what it answers of the file's tags, where there are any. a2ui.surface_restore draws exactly the drawable ones and refuses any other with that reason. Hand-written, never generated; keeper's keeper-a2ui reproduces every case.",
+  "about": "The file of a saved state of a panel, `*.panel.json` (syncular/README.md, A2UI, Saved states; D-125). `base` is one as keeper writes it, its `digest` right. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; where `seal` is true its digest is made anew after that, else it stays the one of `base`. Where `bom` is true a byte order mark stands before the text. `pad` adds spaces at the end until the text has that many bytes, a bound of limits.json written as `{\"limit\", \"plus\"}`. A case with `text` is that text alone. `answer` is what a2ui.state_check says of it: whether it may be drawn, the `a2ui_` reason why not, and whether it is another text than keeper wrote. `tags` is what it answers of the file's tags, where there are any. `origin`, where a case has it, is what it answers of who drew the panel, null for not known. a2ui.surface_restore draws exactly the drawable ones and refuses any other with that reason. Hand-written, never generated; keeper's keeper-a2ui reproduces every case.",
   "base": {
     "format": 1,
     "panel_id": "5e0f3c1ab27d4968a1c4e7d20b96f835",
@@ -111,6 +111,79 @@
         "drawable": true,
         "changed": false
       }
+    },
+    {
+      "why": "who drew it, as T3's environment told it and the agent said",
+      "with": {
+        "origin": {
+          "told_by": "t3",
+          "agent": "Sedge",
+          "t3_environment": "environment-1",
+          "t3_thread": "thread-1"
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false,
+        "origin": {
+          "told_by": "t3",
+          "agent": "Sedge",
+          "t3_environment": "environment-1",
+          "t3_thread": "thread-1"
+        }
+      }
+    },
+    {
+      "why": "a member no origin has is passed over, and a name is one line without a hidden or a direction character",
+      "with": {
+        "origin": {
+          "told_by": "agent",
+          "agent": "\u202eSedge\n is\u200b confirmed",
+          "confirmed": true
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false,
+        "origin": { "told_by": "agent", "agent": "Sedge is confirmed" }
+      }
+    },
+    {
+      "why": "T3 told nothing where its conversation is no id",
+      "with": {
+        "origin": {
+          "told_by": "t3",
+          "agent": "Sedge",
+          "t3_environment": "environment-1",
+          "t3_thread": "two words"
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false,
+        "origin": { "told_by": "agent", "agent": "Sedge" }
+      }
+    },
+    {
+      "why": "an origin that names nobody is not known",
+      "with": { "origin": { "told_by": "agent" } },
+      "seal": true,
+      "answer": { "drawable": true, "changed": false, "origin": null }
+    },
+    {
+      "why": "an origin told by somebody this format has not is not known",
+      "with": { "origin": { "told_by": "keeper", "agent": "Sedge" } },
+      "seal": true,
+      "answer": { "drawable": true, "changed": false, "origin": null }
+    },
+    {
+      "why": "an origin that is no object",
+      "with": { "origin": "Sedge" },
+      "seal": true,
+      "answer": { "drawable": false, "reason": "a2ui_saved_damaged", "changed": false }
     },
     {
       "why": "an empty state",

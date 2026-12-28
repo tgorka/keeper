@@ -73,6 +73,17 @@ pub struct DomainEntry {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub program_locators: bool,
+    /// Whether the domain's server knows the text of a saved panel (`*.panel.json`,
+    /// `*.panel.md`) for outside content wherever it lies, and so gives it to no
+    /// agent as anything else (D-125). Only `true` says so, as with
+    /// `program_locators`: silence is an older server's, and no panel is saved to
+    /// a drive of it.
+    #[serde(
+        default,
+        deserialize_with = "only_true",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub saved_panels_outside: bool,
 }
 
 /// A `databases[]` entry as the server sends it, before an entry with a
@@ -95,6 +106,8 @@ struct WireEntry {
     delegated_keys: Option<Vec<String>>,
     #[serde(default, deserialize_with = "only_true")]
     program_locators: bool,
+    #[serde(default, deserialize_with = "only_true")]
+    saved_panels_outside: bool,
 }
 
 impl WireEntry {
@@ -118,6 +131,7 @@ impl WireEntry {
             store: self.store,
             delegated_keys: self.delegated_keys,
             program_locators: self.program_locators,
+            saved_panels_outside: self.saved_panels_outside,
         })
     }
 }

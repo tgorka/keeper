@@ -1257,6 +1257,10 @@ struct Owner {
     schedule: Schedule,
     /// A local write or an asked-for round waits to be pushed.
     dirty: bool,
+    /// A live change was not taken in, and no round has brought all there is
+    /// since: until one has, none is taken in, for it would carry the replica's
+    /// place past the missing one.
+    missed: bool,
     /// Who waits for the next round to begin and end.
     round_waiters: Vec<Reply<bool>>,
     directory: u64,
@@ -1443,6 +1447,7 @@ impl Owner {
             linked,
             schedule: Schedule::default(),
             dirty: true,
+            missed: false,
             round_waiters: Vec::new(),
             directory: 0,
             rows: 0,
@@ -2091,11 +2096,20 @@ impl Owner {
                     self.abort_inbound_admission(&err);
                     return false;
                 }
+                // A round is due, or one was that did not bring all: it brings
+                // this one too ([`Owner::missed`]).
+                if self.missed || self.client.sync_needed() {
+                    self.missed = true;
+                    self.dirty = true;
+                    return true;
+                }
                 #[cfg(test)]
                 {
                     self.inbound_binary_admitted += 1;
                 }
                 self.client.on_realtime_binary(&mut self.transport, &bytes);
+                // Kept here: the client forgets it as the next round begins.
+                self.missed = self.client.sync_needed();
                 true
             }
             // The socket ended under the reader (a peer close, an I/O
@@ -2307,6 +2321,9 @@ impl Owner {
             self.rounds_on_socket = self.rounds_on_socket.saturating_add(1);
         }
         let is_whole = is_whole(&outcome, self.client.transport_enabled(), consent_aborted);
+        if is_whole {
+            self.missed = false;
+        }
         let verdict = verdict(&outcome);
         self.schedule.round_done(&verdict, Instant::now());
         for (blob, refusal) in std::mem::take(&mut self.transport.refused_uploads) {
@@ -4960,11 +4977,40 @@ pub(crate) mod tests {
         use syncular_client::ssp2::decode::WIRE_VERSION;
         use syncular_client::ssp2::encode_message;
         use syncular_client::ssp2::model::{Frame, Message, MsgKind};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
-        let port = listener.local_addr().expect("addr").port();
         let begun = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&begun);
-        let answer = move |mut stream: std::net::TcpStream, count: Arc<AtomicUsize>| {
+        let port = answering(move |request| {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(hold);
+            let units = test_wire::decode_sync_request_progress_ids(request);
+            let units = units.unwrap_or_default();
+            Some(if is_newer {
+                encode_message(&Message {
+                    wire_version: WIRE_VERSION,
+                    msg_kind: MsgKind::Response,
+                    frames: vec![Frame::RespHeader {
+                        required_schema_version: Some(9999),
+                        latest_schema_version: Some(9999),
+                        log_epoch: "epoch-1".to_owned(),
+                        reset_required: false,
+                    }],
+                })
+            } else if units.is_empty() {
+                test_wire::encode_empty_live_response("epoch-1", 1).expect("nothing new")
+            } else {
+                test_wire::encode_bootstrap_live_response("epoch-1", &units, 1).expect("the first")
+            })
+        });
+        (port, begun)
+    }
+
+    /// A server of rounds over HTTP and of nothing else, which answers each with what `answer` makes of it, or
+    /// fails.
+    fn answering(answer: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) -> u16 {
+        let answer = Arc::new(answer);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let serve = move |mut stream: std::net::TcpStream| {
             let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
             let mut read = |got: &mut Vec<u8>, stream: &mut std::net::TcpStream| {
                 let more = stream.read(&mut buf).unwrap_or(0);
@@ -5002,36 +5048,20 @@ pub(crate) mod tests {
             if !got.starts_with(b"POST") {
                 return say("503 No socket here", b"");
             }
-            count.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(hold);
-            let units = test_wire::decode_sync_request_progress_ids(&got[body..]);
-            let units = units.unwrap_or_default();
-            let told = if is_newer {
-                encode_message(&Message {
-                    wire_version: WIRE_VERSION,
-                    msg_kind: MsgKind::Response,
-                    frames: vec![Frame::RespHeader {
-                        required_schema_version: Some(9999),
-                        latest_schema_version: Some(9999),
-                        log_epoch: "epoch-1".to_owned(),
-                        reset_required: false,
-                    }],
-                })
-            } else if units.is_empty() {
-                test_wire::encode_empty_live_response("epoch-1", 1).expect("nothing new")
-            } else {
-                test_wire::encode_bootstrap_live_response("epoch-1", &units, 1).expect("the first")
-            };
-            say("200 OK", &told);
+            match answer(&got[body..]) {
+                Some(told) => say("200 OK", &told),
+                None => say("503 Service Unavailable", b""),
+            }
         };
+        let serve = Arc::new(serve);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                let count = Arc::clone(&count);
-                std::thread::spawn(move || answer(stream, count));
+                let serve = Arc::clone(&serve);
+                std::thread::spawn(move || serve(stream));
             }
         });
-        (port, begun)
+        port
     }
 
     #[test]
@@ -6793,6 +6823,157 @@ pub(crate) mod tests {
             "control check: admitted WS binary delta must reach on_realtime_binary"
         );
         owner.stop();
+    }
+
+    /// A server with a log of deletions, one for each place in it from the second on: the row `row-<place>`.
+    struct Log {
+        port: u16,
+        /// How far the log goes.
+        newest: Arc<std::sync::atomic::AtomicI64>,
+        /// From which place each request asked: a round asks until nothing is new.
+        asked: Arc<Mutex<Vec<i64>>>,
+        /// It answers none.
+        is_down: Arc<AtomicBool>,
+    }
+
+    fn deleted_at(place: i64) -> Vec<u8> {
+        let scopes = vec![("dir".to_owned(), "alpha".to_owned())];
+        let row = format!("row-{place}");
+        test_wire::encode_delete_row_response("epoch-1", place, "actors", &row, place, scopes)
+            .expect("a change")
+    }
+
+    impl Log {
+        fn serve() -> Self {
+            use syncular_client::ssp2::model::Frame;
+            use syncular_client::ssp2::{decode_message, encode_message};
+            let newest = Arc::new(std::sync::atomic::AtomicI64::new(1));
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let is_down = Arc::new(AtomicBool::new(false));
+            let (to, heard, down) = (
+                Arc::clone(&newest),
+                Arc::clone(&asked),
+                Arc::clone(&is_down),
+            );
+            let port = answering(move |request| {
+                let units = test_wire::decode_sync_request_progress_ids(request).expect("a round");
+                let from = decode_message(request).expect("a round").frames.into_iter();
+                let from = from.into_iter().find_map(|frame| match frame {
+                    Frame::PullHeader { cursor, .. } => Some(cursor),
+                    _ => None,
+                })?;
+                heard.lock().expect("the places").push(from);
+                if down.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let newest = to.load(Ordering::SeqCst);
+                if !units.is_empty() {
+                    let filled =
+                        test_wire::encode_bootstrap_live_response("epoch-1", &units, newest);
+                    return Some(filled.expect("the first"));
+                }
+                let nothing = test_wire::encode_empty_live_response("epoch-1", newest);
+                let mut told = decode_message(&nothing.expect("nothing new")).expect("a message");
+                let end = told.frames.pop().expect("its end");
+                for place in from + 1..=newest {
+                    let change = decode_message(&deleted_at(place)).expect("a change");
+                    let commits = change.frames.into_iter();
+                    told.frames
+                        .extend(commits.filter(|frame| matches!(frame, Frame::Commit { .. })));
+                }
+                told.frames.push(end);
+                Some(encode_message(&told))
+            });
+            Self {
+                port,
+                newest,
+                asked,
+                is_down,
+            }
+        }
+
+        /// From which places it was asked since the last look.
+        fn asked(&self) -> Vec<i64> {
+            std::mem::take(&mut *self.asked.lock().expect("the places"))
+        }
+    }
+
+    /// What a replica's file holds: its place in the log, and which of the rows 2 to 5 are there.
+    fn place_and_rows(dir: &std::path::Path) -> (String, Vec<String>) {
+        let file = rusqlite::Connection::open(dir.join("alpha.sqlite")).expect("opens");
+        let place = "SELECT value FROM _syncular_meta WHERE key = 'replicaCursor'";
+        let place = file
+            .query_row(place, [], |row| row.get(0))
+            .expect("a place");
+        let mut rows = file
+            .prepare("SELECT id FROM actors WHERE id LIKE 'row-%' ORDER BY id")
+            .expect("rows");
+        let rows = rows.query_map([], |row| row.get(0)).expect("rows");
+        (place, rows.collect::<Result<_, _>>().expect("rows"))
+    }
+
+    /// A live change that was not taken in is fetched by the next round. One that waits behind it must not carry
+    /// the replica's place past it before that: the server would never send the first one again. Nor after a
+    /// round that failed.
+    #[test]
+    fn no_live_change_goes_past_one_that_was_not_taken_in() {
+        for fails_once in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let log = Log::serve();
+            let (wake, _woken) = mpsc::channel();
+            let gate = Arc::new(AtomicBool::new(true));
+            let mut owner = Owner::open(&linked(dir.path(), log.port), gate, wake).expect("opens");
+            owner.round();
+            {
+                let file =
+                    rusqlite::Connection::open(dir.path().join("alpha.sqlite")).expect("opens");
+                for table in ["actors", "_syncular_base_actors"] {
+                    for place in 2..=5 {
+                        file.execute(
+                            &format!(
+                                "INSERT INTO {table}(id, kind, display_name, dir, created_at_ms, \
+                                 author_actor, author_client, _syncular_version) \
+                                 VALUES (?1, 'person', 'P', 'alpha', 1, 'server', 'server', 1)"
+                            ),
+                            [format!("row-{place}")],
+                        )
+                        .expect("a row");
+                    }
+                }
+            }
+            let holds = |place: &str, rows: &[&str]| {
+                let rows: Vec<String> = rows.iter().map(|row| (*row).to_owned()).collect();
+                assert_eq!(place_and_rows(dir.path()), (place.to_owned(), rows));
+            };
+            let live = |place: i64| Inbound::Binary(deleted_at(place));
+
+            log.newest.store(2, Ordering::SeqCst);
+            assert!(owner.handle_inbound_frame(live(2)));
+            holds("2", &["row-3", "row-4", "row-5"]);
+
+            // The third cannot be read here, as where the disk is full; the fourth is in the queue behind it.
+            log.newest.store(4, Ordering::SeqCst);
+            assert!(owner.handle_inbound_frame(Inbound::Binary(b"cut".to_vec())));
+            if fails_once {
+                log.is_down.store(true, Ordering::SeqCst);
+                owner.round();
+                log.is_down.store(false, Ordering::SeqCst);
+            }
+            assert!(owner.handle_inbound_frame(live(4)));
+            holds("2", &["row-3", "row-4", "row-5"]);
+
+            // The round asks from where the replica is, and brings both.
+            log.asked();
+            owner.round();
+            assert_eq!(log.asked().first(), Some(&2));
+            holds("4", &["row-5"]);
+
+            // From then on they are taken in as they come.
+            log.newest.store(5, Ordering::SeqCst);
+            assert!(owner.handle_inbound_frame(live(5)));
+            holds("5", &[]);
+            owner.stop();
+        }
     }
 
     /// Watch read-guard deadlock & semantics regression: holding a `rx.borrow()`

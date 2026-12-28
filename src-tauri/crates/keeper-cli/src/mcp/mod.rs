@@ -27,7 +27,7 @@ use std::future::Future;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 
-use keeper_wire_api::{Code, Detail, OperationEntry, OperationPage};
+use keeper_wire_api::{is_t3_thread, Code, Detail, OperationEntry, OperationPage};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     Implementation, JsonObject, ListResourcesResult, ListToolsResult, MetaObject,
@@ -107,13 +107,21 @@ pub struct Args {
     context_binding: Option<PathBuf>,
 }
 
-/// Whether the program keeps an environment variable (m4): only what it
-/// reads (`HOME`, `XDG_DATA_HOME`) and what a process needs to run, the
-/// POSIX locale categories by exact name. Any other may carry a credential,
-/// whatever its name: `LC_*` as a pattern would pass `LC_GH_TOKEN`, which
-/// SSH's stock `AcceptEnv LANG LC_*` forwards.
-fn kept(name: &OsStr) -> bool {
+/// What T3 names the conversation in, in which it started this program
+/// (A2UI/AD-19). It is told to keeper as that and read for nothing else.
+const T3_THREAD: &str = "T3CODE_THREAD_ID";
+
+/// Whether the program keeps the environment variable `name` that holds
+/// `value` (m4): only what it reads (`HOME`, `XDG_DATA_HOME`, and
+/// [`T3_THREAD`] while it holds the id of a conversation and no other text) and
+/// what a process needs to run, the POSIX locale categories by exact name. Any
+/// other may carry a credential, whatever its name: `LC_*` as a pattern would
+/// pass `LC_GH_TOKEN`, which SSH's stock `AcceptEnv LANG LC_*` forwards.
+fn kept(name: &OsStr, value: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
+        if name == T3_THREAD {
+            return value.to_str().is_some_and(is_t3_thread);
+        }
         // macOS: CoreFoundation, which the program links, sets
         // `__CF_USER_TEXT_ENCODING` (an encoding number, never a credential)
         // whenever it loads, so a run that dropped it would find it again.
@@ -158,17 +166,17 @@ fn clear_environment() -> std::io::Error {
         .arg0(CLEARED_ARG0)
         .args(std::env::args_os().skip(1))
         .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| kept(name)));
+        .envs(std::env::vars_os().filter(|(name, value)| kept(name, value)));
     command.exec()
 }
 
 /// Serve MCP on stdio until stdin closes; the exit code.
 pub fn main(args: Args) -> u8 {
-    if std::env::vars_os().any(|(name, _)| !kept(&name)) {
+    if std::env::vars_os().any(|(name, value)| !kept(&name, &value)) {
         if std::env::args_os().next().as_deref() == Some(OsStr::new(CLEARED_ARG0)) {
             // Fail closed, naming the variables (never their values).
             let names: Vec<String> = std::env::vars_os()
-                .filter(|(name, _)| !kept(name))
+                .filter(|(name, value)| !kept(name, value))
                 .map(|(name, _)| name.to_string_lossy().into_owned())
                 .collect();
             eprintln!(
@@ -213,7 +221,12 @@ pub fn main(args: Args) -> u8 {
         return kce::serve(&runtime, &data_dir, client);
     }
     runtime.block_on(async move {
-        let door = Door::new(data_dir);
+        // `kept` let it stay, so it has the shape. The door of one bound
+        // execution draws no panel, and says nothing of where it was started.
+        let t3_thread = std::env::var(T3_THREAD)
+            .ok()
+            .filter(|_| args.context_binding.is_none());
+        let door = Door::new(data_dir).in_t3(t3_thread);
         if let Some(refusal) = door.probe_closed().await {
             eprintln!("keeper-cli mcp: {}", refusal.detail);
             return refusal.exit;

@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/accounts.json` these types were generated from. */
-export const MODULE_DIGEST = "3130f226a4d2bc5dbf625a17142e9bb2d018ca6d1982c2d2c157b2f7ec94acc3";
+export const MODULE_DIGEST = "0267d6779b3143b43657e6d777b4daae21d093a788d027f33f7e78a3002e7681";
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -39,6 +39,11 @@ export type DomainAnswer = {
    * The git repository the domain replaces; never a drive already cut over.
    */
   replacedRepository?: string | null;
+  /**
+   * Whether its server knows a saved panel for outside content; absent for no,
+   * and then no panel is saved to its drive.
+   */
+  savedPanelsOutside?: boolean;
 };
 
 /**

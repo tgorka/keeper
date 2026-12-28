@@ -78,6 +78,10 @@ pub struct DomainAnswer {
     /// Whether its graph takes the address of a place in a program; absent for no.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub program_locators: bool,
+    /// Whether its server knows a saved panel for outside content; absent for no,
+    /// and then no panel is saved to its drive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_panels_outside: bool,
     /// `null` until the domain's directory is on this device.
     pub members: Option<Vec<DomainMemberAnswer>>,
 }

@@ -263,6 +263,19 @@ pub(crate) fn held() -> Vec<HeldDrive> {
     out
 }
 
+/// Whether [`held`] names every drive there is here, or some may only not be open yet
+/// (`keeper_daemon::window::drives::are_all`): keeper has just started, or the agents server
+/// is out of reach. Ask this before the drives.
+#[cfg(desktop)]
+pub(crate) fn are_listed() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::keeperds::are_listed();
+    }
+    crate::hq_ipc::started()
+        && crate::hq_ipc::service().is_none_or(|hq| keeper_daemon::window::drives::are_all(&hq))
+}
+
 /// `domain` opened with a transfer (a fetch may follow). In daemon mode the
 /// window opens no replica: a reader asks [`Keeperd`] instead.
 pub(crate) fn open(domain: &str) -> Result<Files, String> {

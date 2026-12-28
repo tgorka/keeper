@@ -249,6 +249,13 @@
               "string",
               "null"
             ]
+          },
+          "surface_id": {
+            "description": "The panel's alone that this surface shows, or showed until it went. Not\ntogether with `panel_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "title": "KeptListInput",
@@ -373,6 +380,11 @@
                 "const": "deleted",
                 "description": "Its agent deleted it.",
                 "type": "string"
+              },
+              {
+                "const": "saved",
+                "description": "The person saved it, on this device alone (`a2ui.state_keep`): the panel\nstays as it is.",
+                "type": "string"
               }
             ]
           },
@@ -440,6 +452,13 @@
             },
             "type": "array"
           },
+          "panel_id": {
+            "description": "The panel `surface_id` of the input is: the id its saved files hold.\nAbsent where none was asked for, or nothing is known of that surface.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "typed_dropped": {
             "description": "How many kept states holding unsent typed text for the signed-in\naccount were dropped under a storage bound, so nothing typed vanishes\nwithout notice.",
             "format": "uint64",
@@ -458,7 +477,7 @@
       "private": "not_reached",
       "proposal": "none",
       "scope": "app",
-      "summary": "for the person alone: the last states of panels that went or were replaced, which keeper keeps on this device for a while, without what is in them; and the panels it can neither draw nor keep",
+      "summary": "for the person alone: the states of panels kept on this device for a while, those the person kept and the last ones of panels that went or were replaced, without what is in them; and the panels keeper can neither draw nor keep",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -583,6 +602,56 @@
       "kind": "query",
       "output": {
         "$defs": {
+          "A2uiPanelOrigin": {
+            "additionalProperties": false,
+            "description": "What was told of a panel's origin. Where nothing was, there is none.",
+            "properties": {
+              "agent": {
+                "description": "What the agent calls itself: always its own word, whoever told the\nconversation. One line of plain text, at most `a2uiOriginNameMaxBytes`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_environment": {
+                "description": "The T3 environment that holds the conversation, where that is known.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_thread": {
+                "description": "The conversation's id in T3; there whenever `told_by` is `t3`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "told_by": {
+                "$ref": "#/$defs/A2uiToldBy",
+                "description": "Who told the conversation; `agent` where there is only a name."
+              }
+            },
+            "required": [
+              "told_by"
+            ],
+            "type": "object"
+          },
+          "A2uiToldBy": {
+            "description": "Who told in which conversation a panel was drawn.",
+            "oneOf": [
+              {
+                "const": "t3",
+                "description": "T3, in the environment of the program the agent called keeper with.",
+                "type": "string"
+              },
+              {
+                "const": "agent",
+                "description": "The agent itself.",
+                "type": "string"
+              }
+            ]
+          },
           "PanelNow": {
             "additionalProperties": false,
             "description": "A panel as it is now, beside a saved state of it.",
@@ -660,12 +729,15 @@
                 "type": "integer"
               },
               "origin": {
-                "additionalProperties": true,
-                "description": "Who drew the panel, as it was told. keeper writes none yet.",
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/A2uiPanelOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Who drew the panel, as it was told; absent, that is not known. A file's\nis what the file says: what no origin has is left out of it as it is\nread."
               },
               "panel_id": {
                 "description": "The panel's own id, 32 lowercase hex characters, which a copy restored\nfrom this file keeps. More than one panel may have it.",
@@ -935,6 +1007,13 @@
         "additionalProperties": false,
         "description": "`a2ui.state_export`'s input.",
         "properties": {
+          "include_conversation_id": {
+            "description": "Name the T3 conversation the panel was drawn in by its id, the person's\nalone to choose; off by default. Whoever reads the file reads the id, and\none of a delegated task holds words of it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "include_typed": {
             "description": "Include what the person had typed on this panel and not sent, the\nperson's alone to choose; off by default. Secret fields are never\nwritten.",
             "type": [
@@ -1000,13 +1079,14 @@
       "private": "carries_none",
       "proposal": "none",
       "scope": "app",
-      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing unless the person asks to include it",
+      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing and its T3 conversation's id unless the person asks to include them",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
       "wire_forbid": [
         "/tags",
-        "/include_typed"
+        "/include_typed",
+        "/include_conversation_id"
       ],
       "wire_gate": false,
       "wire_refuse": false
@@ -1084,6 +1164,84 @@
       "proposal": "none",
       "scope": "app",
       "summary": "a surface's /state, or the value at one path under it, with its revision",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/surface_id"
+        ],
+        "words": [
+          "a2ui",
+          "keep"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.state_keep",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_keep`'s input.",
+        "properties": {
+          "surface_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id"
+        ],
+        "title": "StateKeepInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_keep`'s answer: the state is among the kept ones, with what the\nperson typed on the panel and has not sent. The panel is as it was.",
+        "properties": {
+          "gave_way": {
+            "description": "How many states the person had saved before gave way to it under a bound\n(`a2uiKept*`). Omitted for none, and where it cannot be told.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kept_at_ms": {
+            "description": "When it was kept, in ms since the epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kept_id": {
+            "type": "string"
+          },
+          "panel_id": {
+            "type": "string"
+          },
+          "surface_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id",
+          "kept_id",
+          "panel_id",
+          "kept_at_ms"
+        ],
+        "title": "StateKeepOutput",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: keep a panel's present state on this device, with what they typed on it and have not sent, among the states keeper keeps by itself; the panel stays as it is",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -1674,6 +1832,36 @@
       "effect": "present",
       "id": "a2ui.surface_upsert",
       "input": {
+        "$defs": {
+          "SurfaceOriginInput": {
+            "additionalProperties": false,
+            "description": "What an agent says of itself as it draws a panel (`a2ui.surface_upsert`).",
+            "properties": {
+              "agent": {
+                "description": "The name you go by, one line of at most `a2uiOriginNameMaxBytes`. One that\nholds your conversation's id is refused (`a2ui_origin`): say a name, the\nconversation is known.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_environment": {
+                "description": "The T3 environment of `t3_thread`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_thread": {
+                "description": "The T3 conversation you draw it in.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "description": "`a2ui.surface_upsert`'s input: create the surface, or replace its\ndefinition.",
@@ -1689,6 +1877,17 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SurfaceOriginInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who you are and in which conversation you draw it. The person reads it\nat the panel as what you say, never as confirmed, and it gives no right.\nWhat was told first stays: a later upsert fills only what was not said."
           },
           "owner_token": {
             "description": "The token the create answered; needed to replace a surface.",

@@ -119,15 +119,17 @@ let lastConfirmed: RecordingSettingsVm | null = null;
  * print, and allows a retry on the next call.
  */
 export async function ensureRecordingSettingsHydrated(): Promise<void> {
-  if (recordingSettingsStore.getState().settings !== null) {
+  const { settings } = recordingSettingsStore.getState();
+  // A folder that stood in for a drive may be the drive again by now: read once more.
+  if (settings !== null && settings.destinationStandsIn !== true) {
     return;
   }
+  if (settings !== null) hydration = null;
+  const asked = writeId;
   hydration ??= recordingSettingsGet()
     .then((vm) => {
-      // Never clobber an optimistic edit that landed while hydrating (the
-      // controls are `disabled` until hydration lands, so in practice
-      // `writeId` is still 0 here).
-      if (writeId === 0) {
+      // Never clobber an optimistic edit that landed while hydrating.
+      if (writeId === asked) {
         lastConfirmed = vm;
         recordingSettingsStore.getState().setSettings(vm);
       }
