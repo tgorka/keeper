@@ -142,7 +142,7 @@ export function SavedListRow({
               )}
               {typed && (panel !== null || !everyPanel) && " · "}
               {typed && "With what you typed"}
-              {follows && !everyPanel && " · "}
+              {follows && (panel !== null || !everyPanel) && " · "}
               {follows && "Its node in the graph follows"}
             </span>
           )}

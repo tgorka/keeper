@@ -49,6 +49,7 @@ import {
   HARBOR,
   MARSH,
 } from "../../../../dev/a2ui-saved-fixture";
+import { savedStatesCommand } from "./commands";
 import { forgetFollowUpsForTest } from "./use-panel-states";
 
 const REEDS = "01JQ0KF0000000000000000001";
@@ -173,6 +174,12 @@ describe("a saved panel in the graph, through the window", () => {
     graph.setMood("refuse");
     await save("Dawn");
     expect(await row("Dawn")).toHaveTextContent(FOLLOWS);
+    // In every panel's list too, separated from the panel's name.
+    await act(async () => savedStatesCommand());
+    const dialog = await screen.findByRole("dialog", { name: "Saved states of agent surfaces" });
+    await waitFor(() => expect(dialog).toHaveTextContent(`“Dawn bird count” · ${FOLLOWS}`));
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Close" })));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(Object.keys(drive.states("harbor"))).toHaveLength(1);
     expect(nodeOf("Dawn")).toBeUndefined();
     // As after a restart: only the cookie is left of this window.
