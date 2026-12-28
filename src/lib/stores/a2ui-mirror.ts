@@ -1099,7 +1099,11 @@ export function createA2uiMirror(
         drop(error) {
           release();
           if (error !== undefined && !isLocked(error) && !isNoSurface(error)) {
-            recordError(surfaceId, "ACTION_FAILED", "a2ui.typed_get failed before action");
+            recordError(
+              surfaceId,
+              "ACTION_FAILED",
+              "a2ui.action_emit was not sent: the typed text was not read or saved in time",
+            );
           }
         },
       });

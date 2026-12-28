@@ -50,6 +50,8 @@ import type { A2uiCalls, A2uiTransport } from "@/lib/stores/a2ui-transport";
 
 /** Debounce interval after the last key before `a2ui.typed_keep` (A2UI/AD-18). */
 export const A2UI_TYPED_DEBOUNCE_MS = 2_000;
+/** So long a click waits for the requests before it. An older one would come as a surprise, and is let go. */
+export const A2UI_CLICK_WAIT_MS = 10_000;
 
 type Entry = { components: Components; catalogKnown: boolean };
 type DraftListener = (draft: unknown) => void;
@@ -85,7 +87,7 @@ export interface TypedClick {
   context: unknown;
   /** The text is still this person's: send it with `turn`, and call `over` with what came of it. */
   send: (turn: number, over: (error?: unknown) => void) => void;
-  /** It is not sent. With an `error` where the text could not be read. */
+  /** It is not sent. With an `error` where the text could not be read, or not in time. */
   drop: (error?: unknown) => void;
 }
 
@@ -95,6 +97,7 @@ interface Waiting extends TypedClick {
   /** What it sends and nobody changed since. */
   leaves: Leaves;
   sent: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 interface Request {
@@ -136,7 +139,10 @@ const newPanel = (id: string) => ({
   /** What was stray and went: a page that does not count generations may hand it over once more. */
   echo: new Map() as Leaves,
   edits: 0,
-  /** `typed` up to this edit is from before the panel was hidden, and not shown until it is read. */
+  /**
+   * `typed` up to this edit is from before the panel was hidden, and not shown until it is read: a batch from before a change of
+   * person may come after it and name the former turn, and the one who sits here now would see what the other had typed.
+   */
   hiddenAt: 0,
 
   under: null as Request | null,
@@ -216,6 +222,12 @@ export function createTypedText(options: TypedTextOptions) {
     panel.unsure ||
     (panel.stage === "read" ? !sameLeaves(wanted(panel), panel.base) : panel.typed.size > 0);
 
+  /** Whether what was typed since the panel was hidden is all that there is, and nothing but emptied fields. */
+  const isBlank = (panel: Panel): boolean =>
+    [...panel.typed.values()].every(
+      ({ value, edit }) => edit > panel.hiddenAt && isEmptyLeaf(value),
+    );
+
   const unsaved = (panel: Panel): boolean => held(panel) || filled(panel.stray).size > 0;
 
   const draftOf = (panel: Panel) => treeOf(screen(panel), panel.shape);
@@ -266,6 +278,7 @@ export function createTypedText(options: TypedTextOptions) {
       return false;
     }
     panel.click = null;
+    clearTimeout(click.timer);
     click.drop(error);
     return true;
   };
@@ -466,6 +479,9 @@ export function createTypedText(options: TypedTextOptions) {
       if (shut) {
         hide(panel);
         doubt(panel);
+      } else if (panel.stage === "told" && !panel.unsure && isBlank(panel)) {
+        // Typed and emptied again over a text that cannot be read: there is nothing to keep, or to hold a dismissal up for.
+        panel.typed.clear();
       }
       if (!panel.look) {
         giveUp(panel);
@@ -505,6 +521,7 @@ export function createTypedText(options: TypedTextOptions) {
     if (click?.sent === false) {
       if (sameJson(click.components, panel.components)) {
         click.sent = true;
+        clearTimeout(click.timer);
         click.send(turn, (error) => clicked(panel, click, error));
       } else {
         dropClick(panel);
@@ -530,7 +547,6 @@ export function createTypedText(options: TypedTextOptions) {
             panel.typed.delete(pointer);
           }
         }
-        panel.keep = held(panel);
         return;
       }
       trouble(panel);
@@ -685,6 +701,7 @@ export function createTypedText(options: TypedTextOptions) {
           lose(panel);
         }
         stopTimer(panel);
+        clearTimeout(panel.click?.timer);
         panels.delete(surfaceId);
         wake();
       }
@@ -765,7 +782,13 @@ export function createTypedText(options: TypedTextOptions) {
         return "refused";
       }
       const leaves = new Map([...shown].filter(([pointer]) => sent.has(pointer)));
-      panel.click = { ...click, turn, components, leaves, sent: false };
+      const waits: Waiting = { ...click, turn, components, leaves, sent: false };
+      panel.click = waits;
+      waits.timer = setTimeout(() => {
+        if (panel.click === waits) {
+          dropClick(panel, new Error("a2ui.action_emit waited too long"));
+        }
+      }, A2UI_CLICK_WAIT_MS);
       next(panel);
       return "waits";
     },
@@ -802,6 +825,7 @@ export function createTypedText(options: TypedTextOptions) {
       disposed = true;
       for (const panel of panels.values()) {
         stopTimer(panel);
+        clearTimeout(panel.click?.timer);
       }
       panels.clear();
       listeners.clear();
