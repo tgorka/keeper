@@ -967,6 +967,34 @@ describe("LocalApiSection", () => {
     expect(mockWireProposalDecide).toHaveBeenCalledWith("p-new", "1", "approve");
   });
 
+  it("has in the record what each thing is, the two an edge joins, and the id of what is made", async () => {
+    await renderEnabledAndWaitForSubscription();
+    const [from, to] = [
+      { id: "01ARZ3NDEKTSV4RRFFQ69G5FC1", title: "Notes", kind: "Collection" },
+      { id: "01ARZ3NDEKTSV4RRFFQ69G5FC2", title: null },
+    ];
+    const edges = [{ id: "e", type: "contains", from, to }];
+    emit({
+      entries: [
+        makeProposal({
+          operations: [
+            makeOperation({
+              kind: "archive_edge",
+              names: [{ id: "e", title: "contains edge" }],
+              edges,
+            }),
+            makeOperation({ names: [], creates: "01ARZ3NDEKTSV4RRFFQ69G5FC3" }),
+          ],
+        }),
+      ],
+    });
+    const [ends, made] = screen.getAllByTestId("wire-op");
+    expect(ends).toHaveTextContent(
+      `contains from Notes (Collection) to ${to.id} (${WIRE_UNRESOLVED})`,
+    );
+    expect(made).toHaveTextContent("id: 01ARZ3NDEKTSV4RRFFQ69G5FC3");
+  });
+
   it("leads to the stone where each is said in plain words", async () => {
     await renderEnabledAndWaitForSubscription();
     emit({ entries: [makeProposal()] });

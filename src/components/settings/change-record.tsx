@@ -98,6 +98,16 @@ function OperationValue({ kind, value, isOpen }: OperationValueProps) {
   );
 }
 
+/** A thing by its title, or by its id with that it has none here; and what it is, where that is known. */
+function NameOf({ name: { id, title, kind } }: { name: WireNameVm }) {
+  return (
+    <>
+      <QuotedData text={title ?? id} />
+      {title === null ? ` (${WIRE_UNRESOLVED})` : kind === undefined ? null : ` (${kind})`}
+    </>
+  );
+}
+
 function OperationItem({ operation, isOpen }: { operation: WireOperationVm; isOpen: boolean }) {
   const names = keyedItems(operation.names, (name) => `${name.id}:${name.title ?? ""}`);
   const values = keyedItems(
@@ -112,16 +122,29 @@ function OperationItem({ operation, isOpen }: { operation: WireOperationVm; isOp
         <span className="font-medium">{operation.kind}</span>
         {names.map(({ key, item: name }) => (
           <span key={key}>
-            {name.title !== null ? (
-              <QuotedData text={name.title} />
-            ) : (
-              <>
-                <QuotedData text={name.id} /> ({WIRE_UNRESOLVED})
-              </>
-            )}
+            <NameOf name={name} />
           </span>
         ))}
       </div>
+      {operation.creates === undefined ? null : (
+        <p className="pl-3 text-xs">
+          <span className="text-muted-foreground">id:</span> <QuotedData text={operation.creates} />
+        </p>
+      )}
+      {/* An edge has no title of its own: it is the two things it joins. */}
+      {operation.edges === undefined ? null : (
+        <ul className="space-y-1 pl-3 text-xs">
+          {operation.edges.map((edge) => (
+            <li key={edge.id}>
+              <QuotedData text={edge.type} />
+              <span className="text-muted-foreground"> from </span>
+              <NameOf name={edge.from} />
+              <span className="text-muted-foreground"> to </span>
+              <NameOf name={edge.to} />
+            </li>
+          ))}
+        </ul>
+      )}
       {values.length > 0 ? (
         <ul className="space-y-1 pl-3 text-xs">
           {values.map(({ key, item: value }) => (
