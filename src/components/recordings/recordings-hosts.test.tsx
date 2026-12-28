@@ -51,7 +51,6 @@ import {
 } from "@/components/transcription/transcribe-again";
 import { WINDOW_ROW_ATTR } from "@/components/ui/window-list";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
-import { forgetWhatGoesWithTheLock } from "@/lib/goes-with-the-lock";
 import { recordingsVm } from "@/lib/places/recordings";
 import { forgetRecordingsHere, recordingsHere } from "@/lib/places/recordings-here";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -234,7 +233,11 @@ describe.each([
     expect(listed()[0]).toContain("Harbor call");
   });
 
-  it("keeps what was filtered while the person is away, asks for nothing else first, and loses it with the lock", async () => {
+  it("keeps what was filtered while the person is away, asks for nothing else first, and writes it nowhere", async () => {
+    const setItem = vi.fn();
+    const keeps = { getItem: () => null, setItem, removeItem: () => {}, clear: () => {} };
+    vi.stubGlobal("localStorage", keeps);
+    vi.stubGlobal("sessionStorage", keeps);
     const first = await stand();
     fireEvent.click(screen.getByRole("button", { name: "Conversations" }));
     await waitFor(() => expect(askedLast().folders).toBeDefined());
@@ -256,12 +259,9 @@ describe.each([
     });
     second.unmount();
 
-    forgetWhatGoesWithTheLock();
-    render(<Host />);
-    expect(field("Search recordings")).toHaveValue("");
-    await waitFor(() => expect(count()).toBe("9,000 sessions"));
-    expect(askedLast()).toMatchObject({ query: "", tags: [] });
-    expect(askedLast().folders).toBeUndefined();
+    vi.unstubAllGlobals();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(document.cookie).not.toContain("walk");
   });
 
   it("asks before it transcribes over a transcript, and Cancel starts nothing", async () => {

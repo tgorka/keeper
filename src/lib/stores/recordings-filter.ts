@@ -1,11 +1,11 @@
 /**
  * What a person searched for and filtered among their recordings, for the Recordings view and for `Find`
  * on the Recordings stone alike (all-in-river Epic 3, Story 3.3, E03-REQ-06): who leaves and comes back
- * finds it as it was. In memory alone, for it is their content, and it goes with the lock.
+ * finds it as it was. In memory alone and written nowhere, for it is their content (INV-1): it is gone
+ * once keeper is closed.
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { goesWithTheLock } from "@/lib/goes-with-the-lock";
 import type { RecordingFoldersVm } from "@/lib/ipc/gen/RecordingFoldersVm";
 import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
 
@@ -42,5 +42,3 @@ export const filterRecordings = (part: Partial<RecordingsFilter>): void =>
 export const forgetRecordingsFilter = (): void => recordingsFilterStore.setState(NOTHING, true);
 
 export const useRecordingsFilter = (): RecordingsFilter => useStore(recordingsFilterStore);
-
-goesWithTheLock(forgetRecordingsFilter);
