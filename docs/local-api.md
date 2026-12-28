@@ -572,11 +572,12 @@ promises that nothing else is in the way: where a change waits and one of the ot
   (the name of a new group, a setting) is not counted.
 - `waits` has one entry for each domain this device works in, without its name: file changes, changes in the drives'
   folders, graph changes, jobs, commits, and live files that owe their server something. A file change counts until the
-  server has its bytes, also while it pauses after a refusal or nobody said what became of it. `folders` is what the
-  last look at the drives' folders found and could not send, a deletion and a move too; it is `null` until keeper has
-  looked, and while its last look failed. What only a person can settle, as a name the drive cannot have, is not in it. One change can
-  be in two of these counts. Domains that are not in the socket's reach are in it too. A domain that should be open and
-  is not has six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
+  server has its bytes, also while it pauses after a refusal or nobody said what became of it. One change can be in two
+  of these counts. Domains that are not in the socket's reach are in it too. A domain that should be open and is not has
+  six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
+- `folders` is what the last look at the drives' folders found and could not send, a deletion and a move too. What only
+  a person can settle, as a name the drive cannot have, is not in it. It is `null` until keeper has looked, which it
+  cannot before the server has answered once since keeper's start, and while its last look failed.
 - Behind the window's lock page nothing can be typed, so such a window holds nothing, but for a text the disk refused.
 - The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
 

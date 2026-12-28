@@ -78,7 +78,9 @@ fn counts(domain: DomainQueues, folders: Option<u32>) -> WaitingChanges {
             .ok()
             .and_then(|puts| u32::try_from(puts.iter().filter(|put| !put.landed).count()).ok()),
         folders,
-        graph: databases::unresolved_graph_intents_untouched(&domain.graph).ok(),
+        graph: domain.graph.map_or(Some(0), |queue| {
+            databases::unresolved_graph_intents_untouched(&queue).ok()
+        }),
         jobs: jobs.load().ok().and_then(|kept| {
             u32::try_from(
                 kept.commands

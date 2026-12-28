@@ -1740,12 +1740,52 @@ async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings
     drop(headless.stop().await);
 }
 
-/// Soon after its start keeper knows of the sound device and of the drives' folders.
+/// Soon after its start keeper knows of the sound device, and has tried to look at the
+/// folders of a domain that no server links here: from then on as if it had.
 async fn has_looked(headless: &Headless) -> bool {
     eventually(Duration::from_secs(5), || {
-        crate::device_source::here().is_some() && !headless.drives().followed().is_empty()
+        let drives = headless.drives();
+        crate::device_source::here().is_some() && drives.pretend_after_a_failed_look("tgdrive")
     })
     .await
+}
+
+/// The folders of a domain whose server answered are looked at, and nothing waits in them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_knows_the_folders_of_a_linked_domain() {
+    use crate::test_support::{seed_a_drive, Discovers};
+    let (dir, headless, _) =
+        crate::tests_replicas::keeperd_holding_routed(seed_a_drive, Discovers::open()).await;
+    let drives = Arc::clone(headless.drives());
+    let looked = || drives.unsent("tgdrive") == Some(0);
+    assert!(eventually(Duration::from_secs(10), looked).await);
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let answer = wire
+        .call("app.safe_to_close", json!({}), door(Door::Cli))
+        .await
+        .unwrap();
+    assert_eq!(answer["waits"][0]["folders"], 0, "{answer}");
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+/// Before the server has answered once since the start keeper opens no file of the domain,
+/// and does not know what waits in its folders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_cannot_tell_before_the_first_look_at_the_folders() {
+    let (dir, headless, _) = keeperd_holding_seeded(&[], with_an_agent).await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    let drives = Arc::clone(headless.drives());
+    let tried = || !drives.followed().is_empty();
+    assert!(eventually(Duration::from_secs(5), tried).await);
+    let answer = check().await.unwrap();
+    assert_eq!(answer["status"], "unknown", "{answer}");
+    assert!(answer["waits"][0]["folders"].is_null(), "{answer}");
+    assert!(has_looked(&headless).await);
+    assert_eq!(check().await.unwrap()["status"], "safe");
+    wire.close().await;
+    drop(headless.stop().await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

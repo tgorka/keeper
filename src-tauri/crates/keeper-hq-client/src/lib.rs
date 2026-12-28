@@ -315,7 +315,8 @@ pub struct DomainQueues {
     /// Which domain it is, for its host alone; `None` of what was written here for no server.
     pub name: Option<String>,
     pub files: PathBuf,
-    pub graph: PathBuf,
+    /// `None` of what was written here for no server: no graph is there.
+    pub graph: Option<PathBuf>,
     pub jobs: PathBuf,
     pub outbox: usize,
 }
@@ -823,11 +824,12 @@ impl Hq {
         if self.stopped.load(Ordering::SeqCst) || !matches!(inner.local_open, LocalOpen::Open) {
             return None;
         }
-        let queues = |name: Option<&String>, file: PathBuf, state: ReplicaState| {
+        let queues = |of: Option<(&String, PathBuf)>, file: PathBuf, state: ReplicaState| {
+            let (name, graph) = of.unzip();
             (state.link != LinkState::Closed).then(|| DomainQueues {
                 name: name.cloned(),
                 files: file.with_extension("files"),
-                graph: file.with_extension("graph-queue"),
+                graph,
                 jobs: file.with_extension("jobs"),
                 outbox: state.outbox,
             })
@@ -840,8 +842,10 @@ impl Hq {
         for db in &inner.dbs {
             let of = inner.holding.as_ref().zip(inner.pairing.as_ref());
             let held = of.and_then(|(server, pairing)| {
-                let file = databases::replica(&data, server, &db.name, &pairing.actor_id);
-                queues(Some(&db.name), file, db.replica.state())
+                let actor = &pairing.actor_id;
+                let file = databases::replica(&data, server, &db.name, actor);
+                let graph = databases::graph_queue(&data, server, &db.name, actor);
+                queues(Some((&db.name, graph)), file, db.replica.state())
             });
             slots.insert(&db.name, held);
         }

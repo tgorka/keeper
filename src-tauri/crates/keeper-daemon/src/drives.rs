@@ -217,6 +217,15 @@ impl Drives {
         u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
     }
 
+    /// The last look at the folders of `domain` failed, and from here on it is as if one had
+    /// run: a test's domain that no server links is never looked at.
+    #[cfg(test)]
+    pub(crate) fn pretend_after_a_failed_look(&self, domain: &str) -> bool {
+        let key = (Pass::WriteBack, domain.to_owned());
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        said.0.remove(&key).is_some()
+    }
+
     /// The domains write-back follows now.
     #[must_use]
     pub fn followed(&self) -> Vec<String> {
@@ -505,7 +514,10 @@ mod tests {
             &[WriteBackProblem::NameRefused, WriteBackProblem::HeldDeleted],
             0,
         );
-        cards.lock().unwrap().insert("theirs".to_owned(), theirs);
+        let put = |drive: &str, card: WriteBackVm| {
+            cards.lock().expect("cards").insert(drive.to_owned(), card);
+        };
+        put("theirs", theirs);
         assert_eq!(drives.unsent("alpha"), Some(0));
         let own = card(
             &[
@@ -514,10 +526,16 @@ mod tests {
             ],
             1,
         );
-        cards.lock().unwrap().insert("own".to_owned(), own);
+        put("own", own.clone());
         assert_eq!(drives.unsent("alpha"), Some(3));
         assert_eq!(drives.unsent("beta"), None);
-        cards.lock().unwrap().get_mut("own").unwrap().undeleted = 2;
+        put(
+            "own",
+            WriteBackVm {
+                undeleted: 2,
+                ..own
+            },
+        );
         assert_eq!(drives.unsent("alpha"), Some(5));
         drives.note(Pass::Round, "alpha", Err("full"));
         assert_eq!(drives.unsent("alpha"), Some(5), "not a look at the folders");
