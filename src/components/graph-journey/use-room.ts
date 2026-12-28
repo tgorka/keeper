@@ -2,7 +2,7 @@
  * The map while a view of keeper's stands over it (D-123). What leads somewhere on the map asks the room first, as it asks an open
  * file: one door for both, the room's before the file's. The map knows no more of the view than that.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { RoomOnRiver } from "@/lib/room/ground";
 import type { OpenFileState } from "./open-file/use-open-file";
 import type { Walk } from "./places/use-walk";
@@ -106,8 +106,14 @@ export function behindRoom(
  * Back and Forward while a room stands over the river (D-123): Back asks `room.within` first and
  * then steps to the real previous visit (falling back to leaving the room when history is empty).
  * Forward and `goStraight` run through `useWalk`'s room leave guard before mutating history.
+ * With the list of places over either (`list`) the first Back is the list's, and nothing under it is asked.
  */
-export function walkBehind(walk: Walk, room: RoomOnRiver | null): Walk {
+export function walkBehind(
+  walk: Walk,
+  room: RoomOnRiver | null,
+  list: RefObject<() => void> | false = false,
+): Walk {
+  if (list) return { ...walk, back: room?.title ?? "river", goBack: () => list.current() };
   if (room === null) return walk;
   return {
     ...walk,

@@ -45,6 +45,12 @@ export const riverFailureStore = createStore<RiverFailureState>()((set) => ({
   setFailed: (failed) => set((state) => (state.failed === failed ? state : { failed })),
 }));
 
+/**
+ * Whether a view stands out of sight under something of the map's, the list of places or the unfolded search: a chord that acts inside
+ * that view would act on what nobody sees.
+ */
+export const viewIsUnderMap = (): boolean => document.querySelector(".room[data-hidden]") !== null;
+
 export interface RiverGroundState {
   /** Whether `<Ground>` (hosting the mounted River map and any room over it) is currently mounted. */
   mounted: boolean;

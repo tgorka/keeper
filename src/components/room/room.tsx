@@ -212,8 +212,11 @@ export default function RoomOverRiver(props: RoomProps) {
               }
               return true;
             })(),
-      within: stepInside,
-      back,
+      // Nor is there a step inside what nobody sees: it might be the Cancel of a draft.
+      within: () => !latest.current.makesWay && stepInside(),
+      back: () => {
+        if (!latest.current.makesWay) back();
+      },
       // Once what stood over it has gone.
       focus: () => void requestAnimationFrame(focusIn),
       // Nobody is in it while something of the map's stands over it, wherever the pointer was last.

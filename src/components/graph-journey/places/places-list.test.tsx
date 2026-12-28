@@ -1,5 +1,5 @@
 /** The list of everything keeper has, on the real River in the shell's real ground (all-in-river E04-REQ-01). */
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { showingStore } from "@/lib/places/published";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -9,6 +9,7 @@ import {
   list,
   onAWideMap,
   openList,
+  ownBack,
   press,
   row,
   standsOn,
@@ -62,10 +63,7 @@ describe("Places beside the path", () => {
   it("goes by Escape, by its button and by Back to river, and the focus is where it was", async () => {
     await inTheShell();
     const stone = river().querySelector<HTMLElement>("[data-stone-button]") as HTMLElement;
-    for (const close of [
-      () => press("Escape"),
-      () => fireEvent.click(screen.getByRole("button", { name: "Back to river" })),
-    ]) {
+    for (const close of [() => press("Escape"), () => fireEvent.click(ownBack())]) {
       stone.focus();
       await openList();
       expect(stone).not.toHaveFocus();
@@ -178,10 +176,6 @@ describe("Places beside the path", () => {
     await openList();
     goTo("Messages");
     await waitFor(() => expect(standsOn()).toBe("messages"));
-    expect(list()).toBeNull();
-    await openList();
-    fireEvent.click(back());
-    await waitFor(() => expect(standsOn()).toBeNull());
     expect(list()).toBeNull();
     await openList();
     goToView("files");

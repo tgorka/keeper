@@ -4,7 +4,7 @@
  * `MapInShell` (`map-in-shell.tsx`) in the place of the shell's own binding, `DesktopJourneyView`.
  */
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { expect } from "vitest";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { PlacesList } from "@/components/graph-journey/places/places-list";
@@ -26,8 +26,12 @@ import { rig, shellWith } from "./river-map-rig";
 /** What the view in the room answers when it is asked whether it may go; `null`: nobody asks. */
 export const mayLeave: { answer: (() => Promise<boolean>) | null } = { answer: null };
 
+/** The view's step inside itself, which its Back and Escape ask first, as New session's Cancel; `null`: it has none. */
+export const innerStep: { take: (() => boolean) | null } = { take: null };
+
 function Pane({ view }: { view: string }) {
-  const { beforeLeave } = useRoom();
+  const { beforeLeave, within } = useRoom();
+  useEffect(() => within(() => innerStep.take?.() ?? false), [within]);
   const [asked] = useState(() => ({ off: () => {} }));
   return (
     <section
@@ -43,6 +47,9 @@ function Pane({ view }: { view: string }) {
   );
 }
 
+/** A view's real pane in the place of the one above, by the view's name. */
+let realPanes: Readonly<Record<string, ReactNode>> = {};
+
 function Shell() {
   useCommandPaletteShortcut();
   const view = usePrimaryView();
@@ -52,7 +59,7 @@ function Shell() {
   return (
     <Ground
       view={isRoomView(view) ? { id: view, title } : null}
-      pane={<Pane key={view} view={view} />}
+      pane={realPanes[view] ?? <Pane key={view} view={view} />}
     />
   );
 }
@@ -63,6 +70,7 @@ export async function inTheShell({
   more = {},
   can = {},
   drives = {},
+  panes = {},
 }: {
   places?: PlaceVm[];
   more?: Partial<JourneyShell>;
@@ -70,7 +78,9 @@ export async function inTheShell({
   can?: Partial<CapabilitiesVm>;
   /** What the drives answer, where it is not the fixture's. */
   drives?: Parameters<typeof rig>[0];
+  panes?: Readonly<Record<string, ReactNode>>;
 } = {}) {
+  realPanes = panes;
   rig(drives);
   const port = placesPort(places, docFixture(0));
   giveShell({ ...shellWith(port), placesList: async () => PlacesList, ...more });

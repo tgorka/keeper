@@ -74,9 +74,11 @@ for the stone a view has full screen from the start.
 every other place on the map, each once and with what it has to say. A press leads to the stone of a thing that has one, else to its
 view; `Full screen` beside such a row, or **Shift Enter**, opens the view of a thing that has both in full screen, this once: the size you
 chose for it stays. `River` is no row in it: `Back to river` is that way. The arrows, `Home`, `End` and the first
-letters move in it, and the row you used last has the focus the next time. `Escape` or `Back to river` closes it and you are where you
-were, also after a press on the empty space in it: the stone under it stays as you left it, with what you wrote there. If the row you are on
-goes away, the one that takes its place has the focus. From a view it stands over that view, which makes way and
+letters move in it, also once you have scrolled, and then from what is in view; the row you used last has the focus the next time. `Escape`,
+wherever you are, `Back to river` and the first Back of any kind (the arrow in the bar, `Alt ←`, `[`, the mouse's button) close it and do
+nothing else, and you are where you were: what is under it stays as you left it, with what you wrote there. If the row you are on
+goes away, the one that takes its place has the focus. While it stands nothing under it hears a key, a press, a paste or a dropped file; the
+flags and their chords lead on, as every place in sight does. From a view it stands over that view, which makes way and
 comes back with its cursor; a row leads to another view in its place, after the same question about unsaved work as ever. The list is
 no step of Back. If it could not be loaded, keeper says so where you are, and the view is back. If the map cannot be opened, `Places` is in what stands instead of it, and `Close` closes the list there. In a node's own window, on a phone and on a
 tablet `Options` lists the places of the map.

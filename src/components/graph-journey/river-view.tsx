@@ -1845,6 +1845,8 @@ export default function RiverView({
     until: "press",
   });
   const overStone = listing && PlacesList !== null;
+  /** Closes it and gives the focus back, once it stands. */
+  const leaveList = useRef(() => setListing(false));
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
   const [journeyRows, setJourneyRows] = useState<SelectionRow[]>([]);
   const updateJourneyRows = useCallback((rows: SelectionRow[]) => {
@@ -2406,7 +2408,7 @@ export default function RiverView({
     },
     detached ? null : { at: keptWalk, client, resume: initial.focus === undefined },
   );
-  const walk = walkBehind(walked, room);
+  const walk = walkBehind(walked, room, listing && leaveList);
   const walkedRef = useRef(walked);
   walkedRef.current = walked;
   useEffect(() => {
@@ -3008,6 +3010,8 @@ export default function RiverView({
   const goPin = (pin: Pin, onlyFresh = false) => {
     const flag = flagFor(pin);
     if (flag === null) return;
+    // Also to the very place the list stands over.
+    if (listing) leaveList.current();
     // Its stone is under the open file: then it leads off the file.
     if (flag.here && !onlyFresh && !filed) {
       focusAfter.current = RIVER_HOME;
@@ -4580,9 +4584,10 @@ export default function RiverView({
   fromNowhere.current = (event) => {
     if (shellCovered || underDialog()) return;
 
-    if (ASK_HANDOFF.get()?.handleRiverAltA(event, askHost, cancelPendingAskRef)) return;
-
     const key = placeKey(event);
+    // While the list of places stands the flags alone are the map's: every other key is the list's (`places-list.tsx`).
+    if (listing && key?.type !== "flag") return;
+    if (ASK_HANDOFF.get()?.handleRiverAltA(event, askHost, cancelPendingAskRef)) return;
     if (key === null) return;
     const { target } = event;
     // The flags are the flags everywhere while River stands (map, room, sidebar/banners, and
@@ -5026,8 +5031,8 @@ export default function RiverView({
                   return;
                 }
                 ambience.handlers.onClick(event);
-                // What is picked on the stone under a view stays picked.
-                if (room !== null) return;
+                // What is picked on the stone under a view or under the list of places stays picked.
+                if (room !== null || listing) return;
                 // The map's own selection waits for the search to end.
                 if (standing) {
                   if (onScenery(event.target)) setPickedId(null);
@@ -5332,7 +5337,7 @@ export default function RiverView({
                           about,
                           pinned: shell?.commands?.pinnedCompanion,
                           // Includes room?.covered === true via modalOpen.
-                          covered: modalOpen,
+                          covered: modalOpen || listing,
                           onState: setTalk,
                           refuse: setRefusal,
                         }
@@ -5354,6 +5359,7 @@ export default function RiverView({
                               room,
                               standing: onPlace,
                               turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
+                              leaving: leaveList,
                             }}
                             onClose={() => setListing(false)}
                           />
@@ -5574,7 +5580,7 @@ export default function RiverView({
             placeHere={placeHere}
             inFolder={places.inFolder}
             inboxPlace={places.byId.get("inbox")}
-            modalOpen={modalOpen || room !== null}
+            modalOpen={modalOpen || room !== null || listing}
             file={file}
             filesShell={shell?.files}
             connectionsShell={shell?.connections}

@@ -3,6 +3,13 @@
  * on `Places` loads it. On the map it stands where a search's answer does, over a stone that stays as it
  * was under it; where the map did not come, it stands in what is there instead (`map` absent).
  *
+ * **While it stands, every key, press and gesture is the list's or nobody's: nothing under it hears any.** What is under it is out of
+ * reach (`inert`), as a view is that makes way (`room.tsx`) and an open file: whatever of theirs listens on the window asks for that.
+ * Escape from anywhere and the first Back of any kind close the list and do nothing else; Forward and the map's own letters are
+ * nobody's; with the focus nowhere the arrows, `Home`, `End` and letters are the list's. What stands beside it in sight goes on: the
+ * bar, the flags with their chords, the other stones, a field somebody writes in, and keeper's chords for the whole window. What of it
+ * leads to where somebody is already leads out of the list.
+ *
  * It imports nothing of the map but types: what both use would leave the map's first chunk for one of its
  * own. What is listed is `all-places.ts`, and where a row leads is `go-there.ts`.
  */
@@ -13,6 +20,8 @@ import {
   type FocusEvent,
   type KeyboardEvent,
   type MouseEvent,
+  type RefObject,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -21,7 +30,6 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
-import { underDialog } from "@/lib/chord";
 import { iconFor } from "@/lib/contributions/icons";
 import { type ListedPlace, nameOf } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
@@ -44,6 +52,8 @@ export interface ListOnMap {
   standing: string | null;
   /** Another one as soon as the person has gone on by any other way: then the list is over. */
   turn: string;
+  /** What the map's Back calls while the list stands: closes it, and the focus is where it was. */
+  leaving: RefObject<() => void>;
 }
 
 export interface PlacesListProps {
@@ -70,11 +80,22 @@ const keyOf = ({ key }: ListedPlace) => key;
 const nothing = () => {};
 const isNowhere = (target: EventTarget | null) =>
   target === null || target === document.body || target === document.documentElement;
+const isField = (target: EventTarget | null): target is HTMLElement =>
+  target instanceof HTMLElement &&
+  (target.isContentEditable || target.matches("input, textarea, select"));
+/** Whether a dialog or a menu stands over the list, whose keys they are then. One on the stone under it is nobody's. */
+const underAnother = () =>
+  [
+    ...document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="menu"]',
+    ),
+  ].some((one) => one.closest("[inert]") === null);
 
 export function PlacesList({ places, map, onClose }: PlacesListProps) {
   const heading = useId();
   const all = useMemo(() => [...places.values()], [places]);
   const rows = useAllPlaces(all);
+  const root = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
   /** The row to have the focus next, brought into view by whatever scrolls the list. */
   const [wanted, want] = useState<string | undefined>(
@@ -85,6 +106,26 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     const { activeElement, body } = document;
     return activeElement instanceof HTMLElement && activeElement !== body ? activeElement : null;
   });
+
+  // What stands in the river stays as it was, mounted and out of reach, also a stone that comes only now.
+  useLayoutEffect(() => {
+    const plane = root.current?.closest(".journey-plane");
+    if (plane == null) return;
+    const under = new Set<Element>();
+    const cover = () => {
+      for (const stone of plane.querySelectorAll('[data-place="river"]:not([inert])')) {
+        stone.setAttribute("inert", "");
+        under.add(stone);
+      }
+    };
+    cover();
+    const drawn = new MutationObserver(cover);
+    drawn.observe(plane, { childList: true, subtree: true });
+    return () => {
+      drawn.disconnect();
+      for (const stone of under) stone.removeAttribute("inert");
+    };
+  }, []);
 
   // Each row says how its feature is: what the map shows of it now is this list.
   const ids = all.map(({ id }) => id).join("\n");
@@ -126,16 +167,40 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
       want(rows[Math.min(at, rows.length - 1)]?.key);
   }, [rows]);
 
+  // A scroll takes the row away that has the focus: then the list itself has it, and its keys go on from what is in view.
+  const has = useRef(rows);
+  has.current = rows;
+  const onScrolled = useCallback(() => {
+    const was = stood.current;
+    if (was === null || !isNowhere(document.activeElement)) return;
+    if (has.current.some(({ key }) => key === was.key))
+      root.current?.focus({ preventScroll: true });
+  }, []);
+  const rowOf = (key: string) =>
+    root.current?.querySelector<HTMLElement>(`[data-listed="${CSS.escape(key)}"]`);
+  /** The rows in view, by their places in the list. */
+  const inView = () => {
+    const box = root.current?.querySelector(".journey-face-scroller, .places-rows");
+    const { top = 0, bottom = 0 } = box?.getBoundingClientRect() ?? {};
+    return rows.flatMap(({ key }, at) => {
+      const row = rowOf(key)?.getBoundingClientRect();
+      const middle = row === undefined ? Number.NaN : (row.top + row.bottom) / 2;
+      return middle >= top && middle <= bottom ? [at] : [];
+    });
+  };
+
   /** Closes it, and the focus is where it was: what is asked next, asks before the person's own eyes. */
   const leave = () => {
+    const at = document.activeElement;
     flushSync(onClose);
-    const { activeElement } = document;
+    // Somebody who went on to write beside it stays there.
+    if (isField(at) && at.isConnected) return;
+    if (at instanceof HTMLElement) at.blur();
     if (opener?.isConnected && opener.closest("[inert]") === null)
       opener.focus({ preventScroll: true });
     // A view or a file that made way for it goes on where they were in it.
-    else if (map?.room) {
-      if (isNowhere(activeElement)) map.room.door.focus();
-    } else if (document.querySelector("[data-file-box]") === null)
+    else if (map?.room) map.room.door.focus();
+    else if (document.querySelector("[data-file-box]") === null)
       document.getElementById("journey-places")?.focus({ preventScroll: true });
   };
   const go = (row: ListedPlace, full: boolean) => {
@@ -144,32 +209,14 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     goThere(row, full);
   };
 
-  // Its title or the empty space in it was pressed, and the focus is nowhere: Escape is the list's still, before anybody's under it.
-  const leaving = useRef(leave);
-  leaving.current = leave;
-  useEffect(() => {
-    const hear = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || !isNowhere(event.target) || underDialog()) return;
-      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (!event.repeat) leaving.current();
-    };
-    window.addEventListener("keydown", hear, true);
-    return () => window.removeEventListener("keydown", hear, true);
-  }, []);
-
   const typed = useRef({ word: "", atMs: 0 });
-  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+  /** What a key means from in the list, or with the focus nowhere. Tab goes on, and so do the chords and keys of the whole window. */
+  const isMine = ({ key, ctrlKey, metaKey, altKey, isComposing }: globalThis.KeyboardEvent) =>
+    !ctrlKey && !metaKey && !altKey && !isComposing && key !== "Tab" && !/^F\d/.test(key);
+  const onKey = (event: globalThis.KeyboardEvent) => {
+    if (!isMine(event)) return;
     const { key, target } = event;
-    if (event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return;
-    // What the map does with a letter or an arrow is not meant here.
-    if (key !== "Tab") event.stopPropagation();
-    if (key === "Escape") {
-      event.preventDefault();
-      if (!event.repeat) leave();
-      return;
-    }
+    event.stopPropagation();
     const on = target instanceof HTMLElement ? target.dataset.listed : undefined;
     const here = rows.findIndex((row) => row.key === on);
     // Held down it is the press that opened the list, and no choice.
@@ -179,21 +226,87 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
       go(rows[here], true);
       return;
     }
-    // On the map the list has moved the focus itself by now, but from the head of it.
-    let to = { ArrowDown: here + 1, ArrowUp: here - 1, Home: 0, End: rows.length - 1 }[key];
-    if (to === undefined && key.length === 1 && key !== " ") {
+    let to: number | undefined;
+    if (key === "Home") to = 0;
+    else if (key === "End") to = rows.length - 1;
+    else if (key === "ArrowDown" || key === "ArrowUp") {
+      const down = key === "ArrowDown";
+      // From beside the rows, the line under them above all, to what is in view and not to the head of the list.
+      const seen = here < 0 ? inView() : [];
+      to = here < 0 ? seen[down ? 0 : seen.length - 1] : here + (down ? 1 : -1);
+    } else if (key.length === 1 && key !== " ") {
       const now = performance.now();
       const word = now - typed.current.atMs > TYPED_MS ? key : typed.current.word + key;
       typed.current = { word, atMs: now };
       const begins = ({ title }: ListedPlace) => title.toLowerCase().startsWith(word.toLowerCase());
       // A second letter may still be the same row's; one letter alone goes on to the next.
-      const from = word.length > 1 ? here : here + 1;
+      const from = Math.max(word.length > 1 ? here : here + 1, 0);
       const ahead = [...rows.slice(from), ...rows.slice(0, from)].find(begins);
       to = ahead === undefined ? undefined : rows.indexOf(ahead);
     }
     if (to === undefined) return;
     event.preventDefault();
-    want(rows[Math.min(Math.max(to, 0), rows.length - 1)].key);
+    const next = Math.min(Math.max(to, 0), rows.length - 1);
+    // One in view has the focus where it is; any other is brought into view first.
+    if (inView().includes(next)) rowOf(rows[next].key)?.focus({ preventScroll: true });
+    else want(rows[next].key);
+  };
+
+  // First on the window, before all that hears a key or the mouse's own buttons on the map and in what is under the list.
+  const now = useRef({ leave, onKey });
+  now.current = { leave, onKey };
+  useLayoutEffect(() => {
+    if (map !== undefined) map.leaving.current = () => now.current.leave();
+  }, [map]);
+  useEffect(() => {
+    const take = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const onWindowKey = (event: globalThis.KeyboardEvent) => {
+      const { key, target, altKey, ctrlKey, metaKey, shiftKey } = event;
+      if (event.defaultPrevented || event.isComposing || underAnother()) return;
+      const inside = target instanceof Node && root.current?.contains(target) === true;
+      const field = !inside && isField(target);
+      // A list of choices that is open beside it closes by its own Escape.
+      if (field && target.getAttribute("aria-expanded") === "true") return;
+      const plain = !altKey && !ctrlKey && !metaKey;
+      const step = altKey && !ctrlKey && !metaKey && !shiftKey;
+      const back = !field && ((plain && key === "[") || (step && key === "ArrowLeft"));
+      if (back || (plain && !shiftKey && key === "Escape")) {
+        take(event);
+        if (!event.repeat) now.current.leave();
+      } else if (!field && ((plain && key === "]") || (step && key === "ArrowRight"))) take(event);
+      else if (isNowhere(target)) now.current.onKey(event);
+      // On the bar a button keeps its own keys, and the map has none of its letters.
+      else if (!inside && !field && plain && (key === "Home" || (key.length === 1 && key !== " ")))
+        event.stopPropagation();
+    };
+    const onWindowMouse = (event: globalThis.MouseEvent) => {
+      if ((event.button !== 3 && event.button !== 4) || event.defaultPrevented) return;
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || underAnother())
+        return;
+      take(event);
+      if (event.button === 3) now.current.leave();
+    };
+    // Whatever leads to where somebody is does nothing by itself, a flag or a row of the menu: here it leads out of the list.
+    const onWindowClick = ({ target }: globalThis.MouseEvent) => {
+      const here = target instanceof Element ? target.closest("[aria-current]") : null;
+      if (here !== null && !root.current?.contains(here)) now.current.leave();
+    };
+    window.addEventListener("click", onWindowClick, true);
+    window.addEventListener("keydown", onWindowKey, true);
+    window.addEventListener("mouseup", onWindowMouse, true);
+    return () => {
+      window.removeEventListener("click", onWindowClick, true);
+      window.removeEventListener("keydown", onWindowKey, true);
+      window.removeEventListener("mouseup", onWindowMouse, true);
+    };
+  }, []);
+  /** A menu asked for on the list would be that of what is under it. */
+  const onContextMenu = (event: MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
   };
 
   const { Glyph } = map ?? {};
@@ -275,34 +388,41 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
           reveal={wanted ?? null}
           restore
           onRevealed={() => want(undefined)}
-          measure={nothing}
+          measure={onScrolled}
           renderRow={renderRow}
         />
       )}
     </>
   );
+  const own = {
+    ref: root,
+    tabIndex: -1,
+    "aria-labelledby": heading,
+    onKeyDown: (event: KeyboardEvent) => {
+      // What the map does with a letter or an arrow is not meant here, and React brings it there by itself.
+      if (isMine(event.nativeEvent)) event.stopPropagation();
+      onKey(event.nativeEvent);
+    },
+    onFocus,
+    onBlur,
+    onContextMenu,
+  };
   return map === undefined ? (
-    // biome-ignore lint/a11y/noStaticElementInteractions: the keys are the rows' own, heard where they bubble to.
-    <div
-      className="places-list places-list-plain"
-      onKeyDown={onKeyDown}
-      onFocus={onFocus}
-      onBlur={onBlur}
-    >
+    // biome-ignore lint/a11y/useSemanticElements: a list with its title, not a form's fieldset.
+    <div role="group" className="places-list places-list-plain" {...own}>
       {said}
     </div>
   ) : (
-    // biome-ignore lint/a11y/noStaticElementInteractions: as above.
+    // biome-ignore lint/a11y/useSemanticElements: as above.
     <div
+      role="group"
       className="journey-stone journey-stone-expanded places-list"
       data-placed=""
       data-places-list=""
       // A native view on the stone lies over all the page draws: it gives way (`agents-inside/covers.ts`).
       data-over-view=""
       style={map.rock}
-      onKeyDown={onKeyDown}
-      onFocus={onFocus}
-      onBlur={onBlur}
+      {...own}
     >
       <div className="journey-face places-face">{said}</div>
     </div>

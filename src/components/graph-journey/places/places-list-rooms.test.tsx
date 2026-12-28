@@ -6,7 +6,16 @@ import { followSlot } from "@/components/agents-inside/slot";
 import type { CompanionInsideRect } from "@/lib/ipc/companion-inside";
 import { chooseRoomSize } from "@/lib/room/rooms";
 import { primaryViewStore } from "@/lib/stores/primary-view";
-import { button, list, onAWideMap, openList, press, row, standsOn } from "@/test/places-list-rig";
+import {
+  button,
+  list,
+  onAWideMap,
+  openList,
+  ownBack,
+  press,
+  row,
+  standsOn,
+} from "@/test/places-list-rig";
 import { goToView, inTheShell, mayLeave, roomBox } from "@/test/river-in-the-shell-rig";
 import { back, opened, rig, river, settle } from "@/test/river-map-rig";
 import { PlacesList, type PlacesListProps } from "./places-list";
@@ -41,7 +50,7 @@ describe("from a room", () => {
     const box = words();
     await openList();
     expect(roomBox()).toHaveAttribute("data-hidden");
-    expect(screen.getByRole("button", { name: "Back to Files" })).toBeInTheDocument();
+    expect(ownBack()).toHaveTextContent("Back to Files");
     expect(row("Files")).toHaveAttribute("aria-current", "page");
     press("Escape");
     expect(list()).toBeNull();
@@ -107,21 +116,6 @@ describe.each([
     await waitFor(() => expect(words()).toHaveFocus());
     expect(words().selectionStart).toBe(11);
     expect(roomBox()?.dataset).toMatchObject(stands);
-  });
-
-  it("has the map's step Back on Alt and the left arrow, as from one of its rows", async () => {
-    await inTheShell();
-    for (const nowhere of [false, true]) {
-      await inRoom("files", full);
-      fireEvent.pointerMove(words());
-      await pressPlaces(full);
-      await screen.findByRole("list", { name: "Places" });
-      if (nowhere) letGo();
-      press("ArrowLeft", { altKey: true });
-      await waitFor(() => expect(roomBox()).toBeNull());
-      expect(list()).toBeNull();
-      expect(primaryViewStore.getState().view).toBe("journey");
-    }
   });
 });
 

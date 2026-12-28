@@ -20,7 +20,7 @@ import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { focusAsInABrowser } from "./inert-focus";
-import { mayLeave } from "./river-in-the-shell-rig";
+import { innerStep, mayLeave } from "./river-in-the-shell-rig";
 
 /** A map of 1440 x 900 on Linux for each test, and nothing of one test left for the next. */
 export function onAWideMap(): void {
@@ -44,6 +44,7 @@ export function onAWideMap(): void {
   });
   afterEach(() => {
     mayLeave.answer = null;
+    innerStep.take = null;
     forgetLastPlaceForTest();
     platformStore.setState({ desktop: linux });
     publishedStore.setState({ places: [] });
@@ -63,6 +64,8 @@ export function onAWideMap(): void {
 
 export const button = () => screen.getByRole("button", { name: /^Places(?! (behind|ahead))/ });
 export const list = () => screen.queryByRole("list", { name: "Places" });
+/** The list's own button; the Back arrow in the bar has the same name while the list stands. */
+export const ownBack = () => document.querySelector<HTMLElement>(".places-back") as HTMLElement;
 export const openList = async () => {
   fireEvent.click(button());
   return screen.findByRole("list", { name: "Places" });

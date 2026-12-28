@@ -168,7 +168,9 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   the second act of a thing that has both, holds this once (`fullOnceStore`): what the person chose for that view is not touched. The map's
   own `FaceList` scrolls it, handed in by the map, with its fades, its rail and the line that says how many there are. The list covers the stone and never takes its place: unmounted, a draft open on it would
   be closed. Over a view it uses the room's `makeWay`, as the search does, from the press on and not only once the list is
-  loaded: a view that came back between would take the keyboard. While it makes way a room owns no key. A native view on the stone gives way to
+  loaded: a view that came back between would take the keyboard. While it makes way a room owns no key and has no step inside itself: the inner step of a view may be the Cancel of a draft (New session).
+  **While the list stands every key, press and gesture is the list's or nobody's.** The stone under it is `inert`, as the room and the open file
+  are, and whatever of theirs listens on the window asks for that. The first Back and Escape are the list's, from anywhere. A native view on the stone gives way to
   the list by `data-over-view`. It is no visit, so Back never leads to it. While it is open
   it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
 - **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks one of four over what the feeds

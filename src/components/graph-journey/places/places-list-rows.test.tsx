@@ -9,7 +9,16 @@ import { draftsStore } from "@/lib/stores/drafts";
 import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
-import { enterRow, list, onAWideMap, openList, press, row, standsOn } from "@/test/places-list-rig";
+import {
+  enterRow,
+  list,
+  onAWideMap,
+  openList,
+  ownBack,
+  press,
+  row,
+  standsOn,
+} from "@/test/places-list-rig";
 import { goToView, inTheShell, leaveRoom, mayLeave, roomBox } from "@/test/river-in-the-shell-rig";
 import { back, goTo, settle } from "@/test/river-map-rig";
 import { RIVER_IDS } from "../../../../dev/river-fixture";
@@ -131,7 +140,8 @@ describe("a row of the list", () => {
     await waitFor(() => expect(standsOn()).toBe("messages"));
     await openList();
     expect(within(list() as HTMLElement).queryByRole("button", { name: /^River/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Back to river" }));
+    expect(ownBack()).toHaveTextContent("Back to river");
+    fireEvent.click(ownBack());
     expect(list()).toBeNull();
     expect(standsOn()).toBe("messages");
   });

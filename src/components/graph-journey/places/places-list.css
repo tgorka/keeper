@@ -23,6 +23,11 @@
   --places-warn: var(--river-lantern);
 }
 
+/* It has the focus itself only until the next key, once the row that had it is scrolled away. */
+.places-list:focus {
+  outline: none;
+}
+
 /* Over the rock's face, and over that of a view which makes way. */
 .journey-stone.places-list {
   z-index: 3;
