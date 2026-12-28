@@ -32,7 +32,7 @@ import {
   GONE_ELSEWHERE,
   ROOM_NOT_KNOWN,
 } from "@/components/approval/drafts-stone-body";
-import { NOT_SENT_CHANGED, ownDraftsStore } from "@/components/approval/own-drafts";
+import { NOT_SENT_CHANGED, ownDraftsStore, restOwnForTest } from "@/components/approval/own-drafts";
 import { Composer } from "@/components/chat/composer";
 import { PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { editCounts } from "@/lib/close-edits";
@@ -177,6 +177,7 @@ const press = (name: string) => fireEvent.click(button(name));
 /** A press once what stands there came to rest. */
 const calmly = (name: string) => {
   restForTest();
+  restOwnForTest();
   press(name);
 };
 const write = (value: string) =>
@@ -938,8 +939,20 @@ describe("when the list is true", () => {
     });
     // It is the same draft, only its name came.
     expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
-    calmly("Send");
-    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(button("Send")).toBeEnabled();
+    // Called something else after that, it wants a fresh look.
+    kept = [own("Ana", { displayName: "Everybody" })];
+    act(() =>
+      roomsStore.setState({
+        rooms: [
+          { accountId: "a", roomId: "!ana:h", displayName: "Everybody", network: null },
+        ] as never,
+      }),
+    );
+    await waitFor(() => expect(screen.getByText(CHANGED_ELSEWHERE)).toBeInTheDocument(), {
+      timeout: READ_MS,
+    });
+    expect(button("Send")).toBeDisabled();
     act(() => roomsStore.setState({ rooms: [] }));
   });
 });
@@ -981,7 +994,7 @@ describe("who may write over what", () => {
     expect(hasKeptDrafts()).toBe(true);
   });
 
-  it("puts a draft back over no newer one", async () => {
+  it("puts a draft back over no newer one, and shows both to whoever opens it", async () => {
     await show([], [own("Ana")]);
     await open(ownRow("a", "!ana:h"));
     calmly("Discard");
@@ -993,6 +1006,173 @@ describe("who may write over what", () => {
     await settle();
     expect(kept[0].body).toBe("begun anew");
     expect(hasKeptDrafts()).toBe(true);
+
+    await open(ownRow("a", "!ana:h"));
+    expect(screen.getByRole("textbox", { name: "Edit draft for Ana" })).toHaveValue(
+      "half a word to Ana",
+    );
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeInTheDocument();
+    expect(text()).toBe("begun anew");
+    expect(button("Send")).toBeDisabled();
+    // Looked at and left again, each is where it was.
+    press("All drafts");
+    await settle();
+    expect(kept[0].body).toBe("begun anew");
+    expect(hasKeptDrafts()).toBe(true);
+  });
+
+  it.each([
+    ["this window does not know of", <River key="map" />],
+    ["came while no list is followed", <p key="none">keeper without a River</p>],
+  ])("undoes nothing over a newer draft that %s", async (_, page) => {
+    const { rerender } = await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    calmly("Discard");
+    await waitFor(() => expect(said).toHaveBeenCalledTimes(1));
+    rerender(page);
+    kept = [own("Ana", { body: "begun anew" })];
+    act(() => said.mock.calls[0][1].action.onClick());
+    await settle();
+    expect(kept[0].body).toBe("begun anew");
+    expect(hasKeptDrafts()).toBe(true);
+  });
+
+  it.each([
+    ["the list has", true],
+    ["nobody here knows of", false],
+  ])("throws no newer text away with an emptied field, one that %s, and shows it", async (_, isKnown) => {
+    await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    press("Edit");
+    write("");
+    kept = [own("Ana", { body: "from the messages window" })];
+    if (isKnown) {
+      fireEvent.focus(window);
+      await waitFor(() => expect(screen.getByText(CHANGED_ELSEWHERE)).toBeInTheDocument(), {
+        timeout: READ_MS,
+      });
+    }
+    calmly("Done");
+    await waitFor(() => expect(text()).toBe("from the messages window"));
+    expect(kept[0].body).toBe("from the messages window");
+    expect(said).not.toHaveBeenCalledWith("Draft discarded", expect.anything());
+    expect(button("Send")).toBeDisabled();
+  });
+
+  it.each([
+    ["the chat holds another text", "newer"],
+    ["the disk refuses them", "refused"],
+  ])("keeps the words of a Send that came to nothing though the person left: %s", async (_, why) => {
+    const { rerender } = await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    press("Edit");
+    write("mine");
+    let holds = (_: string) => {};
+    vi.mocked(loadDraft).mockImplementationOnce(() => new Promise((resolve) => (holds = resolve)));
+    if (why === "refused") vi.mocked(saveDraft).mockRejectedValueOnce(new Error("disk full"));
+    calmly("Send");
+    rerender(<River stands={false} />);
+    await act(async () => holds(why === "newer" ? "newer" : "half a word to Ana"));
+    await settle();
+    expect(sent()).toEqual([]);
+    expect(hasKeptDrafts()).toBe(true);
+    rerender(<River />);
+    await waitFor(() => expect(rowOf(ownRow("a", "!ana:h"))).not.toBeNull());
+    await open(ownRow("a", "!ana:h"));
+    expect(screen.getByRole("textbox", { name: "Edit draft for Ana" })).toHaveValue("mine");
+  });
+
+  it("takes no word and no second press while a discard is under way", async () => {
+    await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    press("Edit");
+    write("mine");
+    let deletes = () => {};
+    vi.mocked(clearDraft).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deletes = () => {
+            kept = [];
+            resolve(false);
+          };
+        }),
+    );
+    calmly("Discard");
+    await settle();
+    expect(screen.getByRole("textbox", { name: "Edit draft for Ana" })).toHaveAttribute("readonly");
+    for (const name of ["Discard", "Send", "Done", "Undo my changes"]) {
+      expect(button(name)).toBeDisabled();
+    }
+    await act(async () => deletes());
+    await waitFor(() => expect(said).toHaveBeenCalledWith("Draft discarded", expect.anything()));
+    act(() => said.mock.calls[0][1].action.onClick());
+    await waitFor(() => expect(kept[0]?.body).toBe("mine"));
+  });
+
+  it("tries nothing again at a quit that was refused and then taken back", async () => {
+    await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    press("Edit");
+    write("mine");
+    vi.mocked(saveDraft).mockRejectedValueOnce(new Error("disk full"));
+    press("Done");
+    await waitFor(() => expect(said).toHaveBeenCalled());
+    calmly("Undo my changes");
+    await act(async () => {
+      await writeAllNow("quit");
+    });
+    await settle();
+    expect(kept[0].body).toBe("half a word to Ana");
+  });
+});
+
+describe("Approvals under the same rule", () => {
+  /** Approvals alone, with Ana's row. */
+  async function approvals() {
+    const { rerender } = await show([], [own("Ana")]);
+    act(() => primaryViewStore.setState({ view: "approval" }));
+    rerender(<River stands={false} approvals />);
+    await settle();
+    restForTest();
+    return () => screen.getByRole("button", { name: /Draft in Ana/ });
+  }
+  const send = (row: HTMLElement) => fireEvent.keyDown(row, { key: "Enter", metaKey: true });
+
+  it("sends no text that only now came under the key, and that text once it was there to read", async () => {
+    const row = await approvals();
+    kept = [own("Ana", { body: "another text" })];
+    fireEvent.focus(window);
+    await waitFor(() => expect(row()).toHaveTextContent("another text"), { timeout: READ_MS });
+    send(row());
+    await settle();
+    expect(sent()).toEqual([]);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+    send(row());
+    await waitFor(() => expect(sent()).toEqual([["a", "!ana:h", "another text"]]));
+  });
+
+  it("sends nothing a second time that went from the messages window", async () => {
+    const row = await approvals();
+    kept = [];
+    send(row());
+    await waitFor(() => expect(said).toHaveBeenCalledWith(NOT_SENT_CHANGED));
+    expect(sent()).toEqual([]);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Draft in Ana/ })).toBeNull());
+  });
+
+  it("writes an edit over no text that came under the editor, and keeps it beside", async () => {
+    const row = await approvals();
+    fireEvent.keyDown(row(), { key: "Enter" });
+    const editor = await screen.findByLabelText("Edit draft for Ana");
+    fireEvent.change(editor, { target: { value: "mine" } });
+    kept = [own("Ana", { body: "from the messages window" })];
+    fireEvent.focus(window);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await settle();
+    expect(kept[0].body).toBe("from the messages window");
+    expect(hasKeptDrafts()).toBe(true);
+    await waitFor(() => expect(row()).toHaveTextContent("from the messages window"));
   });
 });
 

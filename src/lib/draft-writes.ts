@@ -242,6 +242,14 @@ export function saveDraft(
   return ask(keyOf(accountId, roomId), () => core.saveDraft(accountId, roomId, body), label);
 }
 
+/** So many characters of a draft Rust keeps, with a note after them (`cap_draft_body`). */
+const DRAFT_KEEPS = 16_384;
+
+/** Whether a kept draft that reads `row` is `text`. */
+export const isKeptAs = (row: string, text: string | null): boolean =>
+  row === text ||
+  (text !== null && text.length > DRAFT_KEEPS && row.startsWith(text.slice(0, DRAFT_KEEPS)));
+
 /**
  * What came of {@link replaceDraft}. `other`: somebody wrote another text there, or a newer write of
  * this window took the place of this one; `gone`: there is none any more. Nothing was written then.
@@ -249,14 +257,15 @@ export function saveDraft(
 export type Replaced = "written" | "other" | "gone";
 
 /**
- * Write `body` as the chat's draft where that still reads as `over`, looked at as the write's turn comes:
- * what somebody wrote there since stays. Where there is none any more it is written only with `orNone`.
+ * Write `body` as the chat's draft where that still reads as one of `over`, looked at as the write's turn
+ * comes: what somebody wrote there since stays. Where there is none any more it is written only with
+ * `orNone`.
  */
 export async function replaceDraft(
   accountId: string,
   roomId: string,
   body: string,
-  over: string,
+  over: readonly string[],
   { orNone, label = defaultChatLabel(roomId) }: { orNone: boolean; label?: string },
 ): Promise<Replaced> {
   startedChatRevision += 1;
@@ -265,10 +274,12 @@ export async function replaceDraft(
     keyOf(accountId, roomId),
     async () => {
       const stored = await core.loadDraft(accountId, roomId);
+      const has = stored !== null && isKeptAs(stored, body);
       if (stored === null && !orNone) found = "gone";
-      else if (stored !== null && stored !== over && stored !== body) found = "other";
-      else {
-        if (stored !== body) await core.saveDraft(accountId, roomId, body);
+      else if (stored !== null && !has && !over.some((text) => isKeptAs(stored, text))) {
+        found = "other";
+      } else {
+        if (!has) await core.saveDraft(accountId, roomId, body);
         found = "written";
       }
     },
@@ -277,6 +288,17 @@ export async function replaceDraft(
     true,
   );
   return found;
+}
+
+/**
+ * What {@link replaceDraft} could not write in this chat is not wanted any more: it is not tried again as
+ * keeper quits. A composer's own write is left alone.
+ */
+export function forgetReplaced(accountId: string, roomId: string): void {
+  const key = keyOf(accountId, roomId);
+  if (failed.get(key)?.steps !== true) return;
+  failed.delete(key);
+  notifyFailed();
 }
 
 /**

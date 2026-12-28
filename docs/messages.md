@@ -386,11 +386,12 @@ what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messages
 - **The person's own draft on the stone** wants a fresh look before Send when its text, room or account changed elsewhere
   while it stood there. One rule, at the top of `own-drafts.ts`, says when the list is true and who may write over what.
   An answer counts only when no write of a draft was under way as it was asked for. A text is written, sent or taken away
-  only over the words the person had before them: what the chat holds is read as the write's turn comes (`replaceDraft` in
-  `src/lib/draft-writes.ts`), and another text stays there. Unfinished words go into the draft as the person leaves it,
-  however they do, in the chat's one line of writes, so that its composer reads them. Where they cannot, they are kept
-  beside it; where the draft was sent or thrown away, they become the room's draft anew. Changed words are in the
-  draft before they are sent. A room whose name is not known yet is said in words, and nothing is sent there.
+  only over the words the person had before them, in Approvals and by Undo too: what the chat holds is read as the write's
+  turn comes (`replaceDraft` in `src/lib/draft-writes.ts`), and another text stays there. Unfinished words go into the
+  draft as the person leaves it, however they do, in the chat's one line of writes, so that its composer reads them. Where
+  they cannot, they are kept beside it; where the draft was sent or thrown away, they become the room's draft anew. Changed
+  words are in the draft before they are sent. A room whose name is not known yet is said in words, and nothing is sent
+  there.
 
 ## Bridged rooms and stand-ins
 

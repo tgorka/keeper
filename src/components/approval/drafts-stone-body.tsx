@@ -10,10 +10,10 @@ import { type RefObject, useEffect, useId, useLayoutEffect, useRef, useState } f
 import { toast } from "sonner";
 import { DraftedCard, Warns } from "@/components/approval/drafted-section";
 import {
+  discardWords,
   keepBeside,
   keepWords,
   listedOf,
-  onDiscard,
   requery,
   roomNameOf,
   rowKey,
@@ -27,7 +27,7 @@ import { Button } from "@/components/ui/button";
 import { FOCUS_RING } from "@/components/ui/focus-ring";
 import { Textarea } from "@/components/ui/textarea";
 import { useUnkeptFile } from "@/lib/close-edits";
-import { writesWhenAsked } from "@/lib/draft-writes";
+import { forgetReplaced, writesWhenAsked } from "@/lib/draft-writes";
 import { formatDraftAge } from "@/lib/format-time";
 import { goToView } from "@/lib/go-to-view";
 import type { ApprovalDraftVm } from "@/lib/ipc/client";
@@ -189,7 +189,7 @@ const isSignedIn = ({ accountId }: ApprovalDraftVm) =>
 async function leave({ draft, text, base, clashes, held, version }: Unfinished): Promise<void> {
   // An account that signed out took its drafts along, and these words with them.
   if (!isSignedIn(draft) && listedOf(draft) === undefined) settleDraft(held, version);
-  else if (!clashes && (await keepWords(draft, text, base)) === "written") {
+  else if (!clashes && (await keepWords(draft, text, [base])) === "written") {
     settleDraft(held, version);
   } else keepBeside(draft, text, base, held, version);
 }
@@ -203,7 +203,7 @@ interface OwnDraftCardProps {
 }
 
 /** The person's own draft: its whole text, and what Approvals does with one by keys alone. */
-function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
+function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps) {
   const headingId = useId();
   // The draft as the person read it: another text, room or account in its place wants a fresh look.
   const [read, setRead] = useState(draft);
@@ -215,6 +215,9 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
   const version = useRef(0);
   // From the press on, and not only once it is drawn: what is on its way is no unfinished word.
   const onItsWay = useRef(false);
+  const [isLeaving, setIsLeaving] = useState(false);
+  /** It is being sent or thrown away: nothing is written or pressed here until that has its answer. */
+  const busy = isSending || isLeaving;
 
   const name = roomNameOf(draft);
   const text = edit ?? draft.body;
@@ -255,6 +258,7 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
   /** The words are in the draft, went with it, or are not wanted. */
   const settle = () => {
     if (held.current !== null) settleDraft(held.current, version.current);
+    forgetReplaced(draft.accountId, draft.roomId);
     write(null);
     setField(null);
   };
@@ -274,7 +278,7 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
         const words = latest.current.unfinished();
         // Two texts that clash are kept apart, and Rust has these words already.
         if (words === null || words.clashes) return true;
-        const found = await keepWords(words.draft, words.text, words.base);
+        const found = await keepWords(words.draft, words.text, [words.base]);
         if (found === "written") latest.current.written(words);
         return found !== "failed";
       }),
@@ -310,14 +314,24 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
     draftsStoneStore.getState().hold(row, hasWords);
     return () => draftsStoneStore.getState().hold(row, false);
   }, [row, hasWords]);
+  // The name that came is what the person reads from here on: another one later wants a fresh look.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: as the name comes.
+  useEffect(() => {
+    if (name === null) return;
+    const { displayName, network } = draft;
+    setRead((was) => (roomNameOf(was) === null ? { ...was, displayName, network } : was));
+  }, [name]);
   // It came, or says something else now: no press from before is meant for it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: by what the card shows.
   useLayoutEffect(rowsMoved, [draft.body, draft.displayName, waits]);
 
   const send = async () => {
+    if (onItsWay.current) return;
     const words = unfinished();
+    let isKept = false;
     onItsWay.current = true;
     const went = await sendWords(draft, text, read.body, () => {
+      isKept = true;
       if (words !== null) latest.current.written(words);
     });
     if (went) settle();
@@ -325,33 +339,48 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
     if (went) {
       const open = { label: "Open the room", onClick: () => openRoom(draft) };
       toast(`Your message goes to ${name}.`, { action: open });
-    }
+    } else if (words !== null && !isKept) leftBehind(words);
   };
-  const discard = () => {
-    if (rowsJustMoved()) return;
+  /** Nothing came of what was begun with `words`, and nobody stands here any more to go on with them. */
+  const leftBehind = ({ draft, text, base, held, version }: Unfinished) => {
+    if (!isHere.current) keepBeside(draft, text, base, held, version);
+  };
+  const discard = async (what: string) => {
+    if (onItsWay.current || rowsJustMoved()) return;
+    rowsMoved();
+    const words = unfinished();
+    onItsWay.current = true;
+    setIsLeaving(true);
     // Undo gives back what stands here now.
-    onDiscard(draft, text.trim() === "" ? draft.body : text);
-    settle();
+    const went = await discardWords(draft, what, read.body);
+    if (went) settle();
+    // It is another text after all: that stands here now, and no empty field.
+    else if (words === null) write(null);
+    onItsWay.current = false;
+    setIsLeaving(false);
+    if (!went && words !== null) leftBehind(words);
   };
   const finish = () => {
-    rowsMoved();
-    setField(null);
     const words = unfinished();
-    if (words === null) {
-      // Emptied is thrown away, with Undo, as in Approvals.
-      if (changed && !busy) discardEmptied();
-    } else if (!clashes) {
-      void keepWords(draft, text, words.base).then(async (found) => {
+    const isEmptied = words === null && changed && !busy;
+    if (isEmptied && !looksAgain && rowsJustMoved()) return;
+    setField(null);
+    if (words !== null) {
+      rowsMoved();
+      if (clashes) return;
+      void keepWords(draft, text, [words.base]).then(async (found) => {
         if (found !== "written") return;
         // Where it had gone it is a draft anew, and the card stays on it.
         if (!waits) await requery();
         latest.current.written(words);
       });
+    } else if (isEmptied) {
+      // Emptied is thrown away, with Undo, as in Approvals; but not a text that came meanwhile, which
+      // the person sees only now.
+      if (looksAgain) write(null);
+      else void discard(read.body);
+      rowsMoved();
     }
-  };
-  const discardEmptied = () => {
-    onDiscard(draft);
-    settle();
   };
 
   return (
@@ -440,10 +469,10 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
           disabled={busy || !waits || looksAgain || name === null || text.trim() === ""}
           onClick={() => void send()}
         >
-          {busy ? "Sending…" : "Send"}
+          {isSending ? "Sending…" : "Send"}
         </Button>
         {!waits && (
-          <Button type="button" variant="outline" onClick={finish}>
+          <Button type="button" variant="outline" disabled={busy} onClick={finish}>
             Keep it as a draft
           </Button>
         )}
@@ -474,7 +503,12 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
             Undo my changes
           </Button>
         )}
-        <Button type="button" variant="ghost" disabled={busy || clashes} onClick={discard}>
+        <Button
+          type="button"
+          variant="ghost"
+          disabled={busy || looksAgain}
+          onClick={() => void discard(text.trim() === "" ? read.body : text)}
+        >
           Discard
         </Button>
       </div>

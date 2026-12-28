@@ -9,6 +9,7 @@ import {
   followDraftWrites,
   followFailedChatDrafts,
   hasActiveChatWrites,
+  isKeptAs,
   keepDraft,
   loadDraft,
   replaceDraft,
@@ -113,7 +114,7 @@ it("reads a chat after what waits to be written there, and says when all is", as
 it("reads a chat after a write of several steps, though it began, and says as each begins", async () => {
   const begins = vi.fn(() => expect(hasActiveChatWrites()).toBe(true));
   const stop = followDraftWrites(begins);
-  const written = replaceDraft("a", "r", "mine", "theirs", { orNone: true });
+  const written = replaceDraft("a", "r", "mine", ["theirs"], { orNone: true });
   expect(begins).toHaveBeenCalledTimes(1);
   void loadDraft("a", "r");
   expect(said()).toEqual(["load r"]);
@@ -125,6 +126,17 @@ it("reads a chat after a write of several steps, though it began, and says as ea
   expect(said()).toEqual(["load r", "save r mine", "load r"]);
   stop();
   void written;
+});
+
+it("knows a text by what Rust keeps of a long one", () => {
+  const long = "x".repeat(20_000);
+  const row = `${long.slice(0, 16_384)}\n\n[keeper: clipped]`;
+  expect([isKeptAs(row, long), isKeptAs(long, long), isKeptAs("other", long)]).toEqual([
+    true,
+    true,
+    false,
+  ]);
+  expect([isKeptAs("abc", "ab"), isKeptAs("ab", null)]).toEqual([false, false]);
 });
 
 it("has every composer write what it waits with, until that one goes", () => {

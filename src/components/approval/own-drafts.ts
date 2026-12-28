@@ -14,10 +14,10 @@
  * - **It is asked for again whenever somebody else may have changed it:** a chat of this window wrote,
  *   this window came to the front (the messages window writes in its own page), the person came back to
  *   the map, the accounts changed, or a room is called something else.
- * - **A text is written, sent or taken away only over the words the person had before them.** What the
- *   chat holds is looked at as the write's turn comes. Where that is another text by then it stays,
- *   nothing is sent, and the person's words are kept beside it. Approvals' editor of one row alone
- *   writes over what is there, as it always did.
+ * - **A text is written, sent or taken away only over the words the person had before them,** from the
+ *   stone as from Approvals. What the chat holds is looked at as the write's turn comes. Where that is
+ *   another text by then it stays, nothing is sent, and the person's words are kept beside it, as begun
+ *   over those they had read: neither takes the other's place before the person has seen both.
  * - **Every write goes through the chat's one line of writes,** and begins in the very moment it is asked
  *   for: a composer that opens the chat next reads after it.
  */
@@ -32,7 +32,6 @@ import {
   hasActiveChatWrites,
   type Replaced,
   replaceDraft,
-  saveDraft,
 } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import {
@@ -60,9 +59,10 @@ export const SETTLED_MS = 400;
 
 /** Where the room holds other words by the time Send is pressed: they were not read. */
 export const NOT_SENT_CHANGED = "This draft changed somewhere else, so nothing was sent.";
-/** Undo met a newer draft in the room. */
-export const KEPT_BESIDE =
-  "This room has a newer draft. The one you threw away is kept with your unsaved texts.";
+/** The words met a newer draft in the room. */
+export const KEPT_BESIDE = "This room has a newer draft. Yours is kept with your unsaved texts.";
+/** What was thrown away was another text by then. */
+export const NEWER_STAYS = "This room has a newer draft, which stays.";
 
 /** A stable composite key for one draft row (`` `${accountId} ${roomId}` ``). */
 export function rowKey(accountId: string, roomId: string): string {
@@ -133,6 +133,11 @@ let waits: Promise<void> | null = null;
 /** How many look at the list: an answer that comes when nobody does is let go of. */
 let followers = 0;
 
+/** The rows as somebody who presses a key on one sees them: another text in one of them is another row. */
+const orderOf = (rows: readonly ApprovalDraftVm[]): string =>
+  rows.map((row) => JSON.stringify([row.accountId, row.roomId, row.body])).join("\n");
+const FAILED = "failed";
+
 // Depending on the serialized keys (not the size) catches a net-zero add+remove.
 function stood(order: string): void {
   if (ordered !== null && ordered !== order) leftAt = Date.now();
@@ -155,7 +160,7 @@ export function requery(): Promise<void> {
   const now = listPendingDrafts()
     .then((next) => {
       if (turn <= answered || followers === 0) return;
-      const order = next.map((row) => rowKey(row.accountId, row.roomId)).join("\n");
+      const order = orderOf(next);
       answered = turn;
       // Rows that came or went by themselves moved the others under the pointer.
       stood(order);
@@ -168,7 +173,7 @@ export function requery(): Promise<void> {
       // A query failure leaves the last-known rows in place rather than blanking
       // the airlock, and flags the failure so the empty branch offers a retry.
       // The banner that says so moves them too.
-      stood("failed");
+      stood(FAILED);
       ownDraftsStore.setState({ queryFailed: true });
     });
   asking = now;
@@ -206,22 +211,27 @@ function removeRow(accountId: string, roomId: string): void {
   setRows((prev) => prev.filter((r) => !isOf({ accountId, roomId })(r)));
 }
 
-/** Delete the draft (local + mirror + marker) where it reads as one of `own`: another text stays. */
-function takeAway(
+/**
+ * Delete the draft (local + mirror + marker) where it reads as one of `own`: another text stays, and is
+ * listed again. Whether it went; that the disk refused `failed` hears.
+ */
+async function takeAway(
   { accountId, roomId }: ApprovalDraftVm,
   own: readonly string[],
   failed: (raw: unknown) => void,
-): void {
-  ours(() => clearDraft(accountId, roomId, own))
-    .then((stays) => {
-      if (stays) draftsStore.getState().mark(accountId, roomId, true);
-      if (stays) void requery();
-    })
-    .catch((raw: unknown) => {
-      failed(raw);
-    });
+): Promise<"went" | "stays" | "failed"> {
+  const deleted = ours(() => clearDraft(accountId, roomId, own));
   clearDraftMirror(accountId, roomId).catch(logFailure("approval.clearDraftMirror"));
   draftsStore.getState().mark(accountId, roomId, false);
+  try {
+    if (!(await deleted)) return "went";
+  } catch (raw: unknown) {
+    failed(raw);
+    return "failed";
+  }
+  draftsStore.getState().mark(accountId, roomId, true);
+  void requery();
+  return "stays";
 }
 
 // Approve a row: dispatch through the single gate; ONLY on success clear the
@@ -230,10 +240,7 @@ function takeAway(
 // the same draft never dispatches twice (P4). On success the row is optimistically
 // removed so it can't be re-triggered and doesn't flicker back if the clear races
 // the re-query. Whether it went; `first` may say that it does not go.
-export async function onApprove(
-  draft: ApprovalDraftVm,
-  first?: () => Promise<boolean>,
-): Promise<boolean> {
+async function onApprove(draft: ApprovalDraftVm, first: () => Promise<boolean>): Promise<boolean> {
   const key = rowKey(draft.accountId, draft.roomId);
   if (
     ownDraftsStore.getState().sending.includes(key) ||
@@ -244,14 +251,14 @@ export async function onApprove(
   }
   ownDraftsStore.setState(({ sending }) => ({ sending: [...sending, key] }));
   try {
-    if (first !== undefined && !(await first())) return false;
+    if (!(await first())) return false;
     try {
       await approveDraft(draft.accountId, draft.roomId, draft.body);
     } catch {
       toast.error("Couldn't send this draft. It's still here — try again.");
       return false;
     }
-    takeAway(draft, [draft.body], logFailure("approval.clearDraft"));
+    void takeAway(draft, [draft.body], logFailure("approval.clearDraft"));
     leftAt = Date.now();
     removeRow(draft.accountId, draft.roomId);
     return true;
@@ -261,18 +268,21 @@ export async function onApprove(
 }
 
 /**
- * What a press of Send on the stone does: `words`, as they stand there, go once, while the room still
- * holds `over`, the text the person read. They are written into the draft first, so that no text is held
- * nowhere while it is on its way; `written` hears of that. Whether they went.
+ * What a press of Send does, on the stone as in Approvals: `words`, as they stand there, go once, while
+ * the room still holds `over`, the text the person read. They are written into the draft first, so that
+ * no text is held nowhere while it is on its way; `written` hears of that. Whether they went.
  */
 export function sendWords(
   draft: ApprovalDraftVm,
-  words: string,
-  over: string,
-  written: () => void,
+  words = draft.body,
+  over = draft.body,
+  written: () => void = () => {},
 ): Promise<boolean> {
   return onApprove({ ...draft, body: words }, async () => {
-    const found = await keepWords(draft, words, over, true);
+    const found = await keepWords(draft, words, [over], {
+      go: true,
+      says: "keeper couldn't save the draft, so nothing was sent.",
+    });
     if (found === "written") written();
     // Sent elsewhere, it would go a second time; changed there, nobody read it here.
     else if (found !== "failed") toast.error(NOT_SENT_CHANGED);
@@ -281,75 +291,98 @@ export function sendWords(
 }
 
 /**
- * Make `draft` wait again, with its text (local + marker + mirror). It awaits `saveDraft` before
- * re-marking presence so the restore can't race the re-query into a transient absent state.
+ * Undo: `words`, which were thrown away over `over`, wait again as the draft of their room (local + marker
+ * + mirror). Where a newer one stands there by now both stay. The words were begun over nothing else than
+ * themselves, so whoever opens the draft next is shown the two.
  */
-export async function putBack(draft: ApprovalDraftVm): Promise<void> {
-  const now = listedOf(draft);
-  if (now !== undefined && now.body !== draft.body) {
-    keepBeside(draft, draft.body, now.body);
-    toast(KEPT_BESIDE);
-    return;
-  }
-  await saveDraft(draft.accountId, draft.roomId, draft.body, wordsName(draft)).catch(
-    sayFailure("approval.undoDiscard", "keeper couldn't restore the draft."),
-  );
-  draftsStore.getState().mark(draft.accountId, draft.roomId, true);
-  mirrorDraft(draft.accountId, draft.roomId, draft.body).catch(logFailure("approval.mirrorDraft"));
+export async function putBack(draft: ApprovalDraftVm, words: string, over: string): Promise<void> {
+  const says = "keeper couldn't restore the draft.";
+  const found = await keepWords(draft, words, [over, words], { says });
+  if (found !== "failed") draftsStore.getState().mark(draft.accountId, draft.roomId, true);
+  if (found === "written") return;
+  keepBeside(draft, words, words);
+  if (found !== "failed") toast(KEPT_BESIDE);
 }
+
+/** The 5 s in which what was thrown away can be had again. */
+function offerUndo(draft: ApprovalDraftVm, words: string, over: string): void {
+  toast("Draft discarded", {
+    duration: 5000,
+    action: { label: "Undo", onClick: () => void putBack(draft, words, over) },
+  });
+}
+
+const notDiscarded = sayFailure("approval.discard", "keeper couldn't discard the draft.");
 
 // Discard a row: remove local + mirror + marker immediately (and drop the row
 // optimistically), behind a 5 s undo toast that fully restores the draft (local +
-// marker + mirror), with `words`, as they stood where it was thrown away.
-export function onDiscard(draft: ApprovalDraftVm, words = draft.body): void {
-  const failed = sayFailure("approval.discard", "keeper couldn't discard the draft.");
-  takeAway(draft, [draft.body, words], (raw) => {
-    failed(raw);
-    void requery();
+// marker + mirror). `over` is the text the person had read.
+export function onDiscard(draft: ApprovalDraftVm, over = draft.body): void {
+  void takeAway(draft, [over], notDiscarded).then((done) => {
+    if (done === "stays") toast(NEWER_STAYS);
+    if (done === "failed") void requery();
   });
   removeRow(draft.accountId, draft.roomId);
-  toast("Draft discarded", {
-    duration: 5000,
-    action: {
-      label: "Undo",
-      onClick: () => void putBack({ ...draft, body: words }),
-    },
-  });
+  offerUndo(draft, over, over);
 }
 
-/** The row says `body` from now on. */
-const reads = (draft: ApprovalDraftVm, body: string) =>
+/**
+ * Throw away `words`, as they stand on the stone, with the draft they were begun over. The row goes once
+ * the draft has: another text that stands there by now is shown in its place, and nothing is said to be
+ * thrown away. Whether it was.
+ */
+export async function discardWords(
+  draft: ApprovalDraftVm,
+  words: string,
+  over: string,
+): Promise<boolean> {
+  const done = await takeAway(draft, [over, words], notDiscarded);
+  if (done !== "went") {
+    void requery();
+    return false;
+  }
+  removeRow(draft.accountId, draft.roomId);
+  offerUndo(draft, words, over);
+  return true;
+}
+
+/** The row says `body` from now on, as its reader knows: it did not move. */
+function reads(draft: ApprovalDraftVm, body: string): void {
   setRows((prev) => prev.map((row) => (isOf(draft)(row) ? { ...row, body } : row)));
+  if (ordered !== null && ordered !== FAILED) ordered = orderOf(ownDraftsStore.getState().rows);
+}
 
 // Save an inline edit: a trimmed-empty body discards (identical to ⌘⌫), otherwise
-// persist via the normal draft save + mirror path.
-export function onSaveEdit(draft: ApprovalDraftVm, nextBody: string): void {
+// persist via the normal draft save + mirror path. `over` is the text the edit was begun over: the
+// row may say another one by now, under the editor.
+export function onSaveEdit(draft: ApprovalDraftVm, nextBody: string, over = draft.body): void {
   if (nextBody.trim().length === 0) {
-    onDiscard(draft);
+    onDiscard(draft, over);
     return;
   }
-  if (nextBody === draft.body) {
+  if (nextBody === over) {
     return;
   }
-  ours(() => saveDraft(draft.accountId, draft.roomId, nextBody, wordsName(draft))).catch(
-    sayFailure("approval.saveEdit", "keeper couldn't save the draft."),
-  );
-  mirrorDraft(draft.accountId, draft.roomId, nextBody).catch(logFailure("approval.mirrorDraft"));
   // Reflect the new body locally so the preview updates before the re-query.
-  reads(draft, nextBody);
+  if (draft.body === over) reads(draft, nextBody);
+  void keepWords(draft, nextBody, [over]).then((found) => {
+    if (found === "written") return;
+    keepBeside(draft, nextBody, over);
+    if (found !== "failed") toast(KEPT_BESIDE);
+  });
 }
 
 /**
  * Write the person's `words` into the draft of the room, begun in this very moment, where it still reads
- * as `over`. Where it was sent or thrown away meanwhile they are the room's draft anew, as a composer
- * keeps again what another window's message took away (D-53); but not where they `go` out next. What came
- * of it; that the disk refused is said.
+ * as one of `over`. Where it was sent or thrown away meanwhile they are the room's draft anew, as a
+ * composer keeps again what another window's message took away (D-53); but not where they `go` out next.
+ * What came of it; that the disk refused `says` tells.
  */
 export async function keepWords(
   draft: ApprovalDraftVm,
   words: string,
-  over: string,
-  go = false,
+  over: readonly string[],
+  { go = false, says = "keeper couldn't save the draft." }: { go?: boolean; says?: string } = {},
 ): Promise<Replaced | "failed"> {
   const { accountId, roomId } = draft;
   let found: Replaced;
@@ -358,10 +391,7 @@ export async function keepWords(
       replaceDraft(accountId, roomId, words, over, { orNone: !go, label: wordsName(draft) }),
     );
   } catch (raw: unknown) {
-    const sentence = go
-      ? "keeper couldn't save the draft, so nothing was sent."
-      : "keeper couldn't save the draft.";
-    sayFailure("approval.saveEdit", sentence)(raw);
+    sayFailure("approval.saveEdit", says)(raw);
     return "failed";
   }
   if (found !== "written") {
@@ -370,11 +400,19 @@ export async function keepWords(
     return found;
   }
   reads(draft, words);
-  draftsStore.getState().mark(accountId, roomId, true);
-  if (listedOf(draft) === undefined) void requery();
+  if (listedOf(draft) === undefined) {
+    // It had gone, and is a draft anew.
+    draftsStore.getState().mark(accountId, roomId, true);
+    void requery();
+  }
   // What goes out next is not told to the other devices as unsent.
   if (!go) mirrorDraft(accountId, roomId, words).catch(logFailure("approval.mirrorDraft"));
   return found;
+}
+
+/** Test-only: the rows came to rest. */
+export function restOwnForTest(): void {
+  leftAt = 0;
 }
 
 let stop: (() => void) | null = null;
