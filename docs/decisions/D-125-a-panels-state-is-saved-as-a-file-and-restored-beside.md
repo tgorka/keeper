@@ -94,8 +94,8 @@ says of such a text whether it may be drawn, and draws it again.
   it opens with a press. Where the bar cannot be loaded `Dismiss` stands alone. What it opens stands beside the drawing from 820 px on, over it below that, and
   in its place in a slot; the drawing stays mounted, and whatever is covered cannot be reached. `Save state` and the list of every panel are two commands of the
   module as well (`a2ui-save-state`, `a2ui-saved-states`): the second is the only way back to a panel that is gone once its notice is.
-- **The person may keep a state on this device alone.** `a2ui.state_keep` puts the present state among the kept ones, by the word `saved`. Another save of theirs takes the first
-  of eleven and says so (`gave_way`), and so does whatever has to find room in the 32 MB. `saved` has no weight of its own, for an older keeper reads none above 3. It is
+- **The person may keep a state on this device alone.** `a2ui.state_keep` puts the present state among the kept ones, by the word `saved`. Another save of theirs takes one
+  of eleven and says so (`gave_way`). Whatever has to find room in the 32 MB may take one as well: the person's own dismissal or restore says that, an agent's delete or its new panel tells nobody. `saved` has no weight of its own, for an older keeper reads none above 3. It is
   what `Save state` does where no drive takes the panel, and a choice where one does. The panel, its revision and its agent know nothing of it. Unlike what
   keeper kept by itself it stays in the list when it is drawn `here`, for the person put it there. A state that would not stay is refused and not said to be kept. An older keeper does not list
   it and keeps the rest.
@@ -108,7 +108,7 @@ says of such a text whether it may be drawn, and draws it again.
   in a cookie, with a digest of who read the drive then: when that changes, it is asked again with nothing proposed. The cookie names the last
   six drives saved to, so that their saved states are found, and holds that digest, no reader and nothing of a panel.
 - **Asked again at the save.** The question may stand there for an hour. As `Save state` is pressed the drives are asked for once more: where the drive is gone, its server says no more that it knows such
-  files, or others read it than those that were shown, nothing is written, and the question stands anew with the reason and nothing chosen. Between that answer and the write the panel's folder is found, which may read a file of up to 30 others; the server checks the right to
+  files, or others read it than those that were shown, nothing is written, and the question stands anew with the reason and nothing chosen. Between that answer and the write the panel's folder is found, which may read a file of up to 30 others, and one press may send the file up to three times (below), before which nobody is asked again; the server checks the right to
   write by itself, and who reads the drive at that moment is its word and not the window's.
 - **Never "not saved" where that is not known, and plainly so where it is.** `files.put` queues first and may fail after that, or its answer alone may be lost. So after a failure the window looks for the very bytes of the save in the
   folder: there, it is saved. Where they are not, the same name and the same bytes are sent once more, which makes no second file: a name that is taken and in no listing is this save's own, and it is on its way. Its name is not counted up then. A refusal for the right to write or for the size
@@ -116,6 +116,7 @@ says of such a text whether it may be drawn, and draws it again.
 - **Asking looks, a press sends.** While the end of a save is not known, the next `Save state` of that panel looks for it first and sends nothing. `Send again` does, after the drives were asked for as at a save; `Keep on this device` and `Save another` are there, and say that the file may still arrive. Where
   the person kept a state on this device since, that was their last word: `Let it be` stands first then, and nobody asks about that file any more. Such a save lies in the window's memory alone, for it holds the whole text, and is shown to the person who made it alone: after a restart nobody asks any more, and the file is in the list, on its way, or never left. A save
   that is on its way stands in the panel's list as not arrived until the drive lists it, for as long as the window is open: no operation tells which puts wait. One case is told wrongly: where a save's answer was lost and another device took the very name in the same minute, it is said to be on its way.
+  Another is told late: a file that waited on this device and was refused then stays as not arrived until the window closes. Where another file has the very name of a save whose end is not known, that is said, and the way on is `Save another`.
 - **A panel's folder is told by what its files hold.** The folders of its title are looked at first, then up to 30 others, the last changed first, one file of each. The folder's name is
   proposed from the title and confirmed by the person at the first save. The same is done on a drive that is chosen for the first
   time, for another device may have saved there. The file is not marked as written by the person: an agent drew what is in it.

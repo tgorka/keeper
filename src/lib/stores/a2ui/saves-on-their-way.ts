@@ -55,10 +55,10 @@ export function saveOnItsWay(
   return mine.open === null ? { save: mine.save } : { open: mine.open, kept: mine.kept };
 }
 
-/** The person kept a state of `surfaceId` on this device. */
+/** The person kept a state of `surfaceId` on this device: their word on a save of their own, and on nobody else's. */
 export function keptInstead(surfaceId: string): void {
   const mine = held.get(surfaceId);
-  if (mine !== undefined) mine.kept = true;
+  if (mine?.by === principalNow()) mine.kept = true;
 }
 
 /** Nobody asks any more about the save of `surfaceId`: it is known, or the person let it be. */

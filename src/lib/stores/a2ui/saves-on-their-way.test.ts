@@ -55,6 +55,15 @@ describe("a save on its way", () => {
     expect(saveOnItsWay("one")).toBeNull();
   });
 
+  it("is not marked by what somebody else keeps here", async () => {
+    followSave("one", Promise.resolve(unknown("a")));
+    await settled();
+    person.now = "teal";
+    keptInstead("one");
+    person.now = "wren";
+    expect(saveOnItsWay("one")).toEqual({ open: open("a"), kept: false });
+  });
+
   it("is no wait any more once it was seen on its drive, whatever becomes of it there", async () => {
     const other = { kind: "waiting" } as SaveEnd;
     followSave("one", Promise.resolve(waiting));
