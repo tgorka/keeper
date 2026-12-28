@@ -13,6 +13,8 @@
 import type {
   KeptListInput,
   KeptListOutput,
+  KeptRemoveInput,
+  KeptRemoveOutput,
   StateCheckInput,
   StateCheckOutput,
   StateExportInput,
@@ -144,6 +146,7 @@ export interface A2uiCalls {
   "a2ui.surface_restore": { input: SurfaceRestoreInput; output: SurfaceRestoreOutput };
   "a2ui.state_keep": { input: StateKeepInput; output: StateKeepOutput };
   "a2ui.kept_list": { input: KeptListInput; output: KeptListOutput };
+  "a2ui.kept_remove": { input: KeptRemoveInput; output: KeptRemoveOutput };
 }
 
 /** Metadata passed with each batch delivered by {@link A2uiTransport.subscribe}. */

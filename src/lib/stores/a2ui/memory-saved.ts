@@ -1,13 +1,14 @@
 /**
  * The saved states of the in-memory stand-in for `keeper-a2ui` (`a2ui-memory-transport.ts`), for tests and the
- * dev pages only. It answers `a2ui.state_export`, `state_check`, `surface_restore`, `state_keep` and `kept_list`
- * in the shapes and by the order of the real store's, and lets go of kept states in the order of its `trim`; it
- * checks nothing of a definition, keeps nothing on a disk, and nothing of it gets too old. What the real one
- * does is `keeper-a2ui`'s tests' to say.
+ * dev pages only. It answers `a2ui.state_export`, `state_check`, `surface_restore`, `state_keep`, `kept_list` and
+ * `kept_remove` in the shapes and by the order of the real store's, and lets go of kept states in the order of its
+ * `trim`; it checks nothing of a definition, keeps nothing on a disk, and nothing of it gets too old. What the real
+ * one does is `keeper-a2ui`'s tests' to say.
  */
 import type {
   KeptPanel,
   KeptWhy,
+  LeftPanel,
   PanelNow,
   SavedPanel,
   StateCheckOutput,
@@ -61,6 +62,7 @@ type Handlers = Pick<
   | "a2ui.surface_restore"
   | "a2ui.state_keep"
   | "a2ui.kept_list"
+  | "a2ui.kept_remove"
 >;
 
 export interface MemorySaved {
@@ -73,6 +75,8 @@ export interface MemorySaved {
   forgetNext(): void;
   /** A kept state of which only its values can still be read. */
   damage(id: string): void;
+  /** A panel that could neither be drawn nor kept. */
+  leave(panel: LeftPanel): void;
 }
 
 /**
@@ -131,6 +135,7 @@ function differ(saved: unknown, now: unknown, path: readonly string[], out: Valu
 
 export function createMemorySaved(host: SavedHost): MemorySaved {
   let kept: Kept[] = [];
+  let left: LeftPanel[] = [];
   let made = 0;
   let forget = false;
   const next = () => {
@@ -368,8 +373,16 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
             here: damaged || newer(saved) ? [] : placesOf(saved.panel_id),
           }),
         ),
-        left: [],
+        left,
       };
+    },
+    "a2ui.kept_remove": async ({ kept_id, surface_id }) => {
+      const before = kept.length + left.length;
+      kept = kept.filter(({ id }) => id !== kept_id);
+      left = left.filter((panel) => panel.surface_id !== surface_id);
+      const removed = before - kept.length - left.length;
+      if (removed === 0) throw host.refuse("NOT_FOUND", "a2ui_unknown_kept");
+      return { removed };
     },
   };
   return {
@@ -381,6 +394,9 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
     kept: () => kept.map(({ id, surfaceId, why }) => ({ id, surfaceId, why })),
     damage(id) {
       kept = kept.map((one) => (one.id === id ? { ...one, damaged: true } : one));
+    },
+    leave(panel) {
+      left = [...left, panel];
     },
   };
 }

@@ -19,6 +19,7 @@ const PLACE: DrivePlace = {
   label: "Harbor",
   own: true,
   readers: [],
+  writable: true,
 };
 const PANEL = "a".repeat(32);
 const OTHER = "b".repeat(32);

@@ -112,7 +112,7 @@ export interface MemoryA2uiTransport {
   /** Seed stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
   seedTyped(surfaceId: string, typed: Record<string, unknown>, ownerKey?: string): void;
   /** The states kept on this device, and what a test does to them. */
-  saved: Pick<MemorySaved, "keep" | "kept" | "damage" | "forgetNext">;
+  saved: Pick<MemorySaved, "keep" | "kept" | "damage" | "forgetNext" | "leave">;
   /** The clock of what is saved; the wall's until it is set. */
   setNow(ms: number): void;
 }

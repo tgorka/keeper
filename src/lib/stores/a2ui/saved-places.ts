@@ -35,6 +35,8 @@ export interface DrivePlace {
   readonly own: boolean;
   /** Who reads it; `null` while its directory is not on this device. */
   readonly readers: readonly Reader[] | null;
+  /** The person may change what is on it. */
+  readonly writable: boolean;
 }
 
 /** Why no drive takes a panel now. */
@@ -99,8 +101,9 @@ async function drivesHere(client: Pick<CoreClient, "call">) {
       label: alone.length > 1 ? `${domainName} › ${apart(drive, NAME_SHOWN)}` : domainName,
       own: isOwn(known),
       readers: readers ?? null,
+      writable: write.writable,
     };
-    return [{ place, known, writable: write.writable }];
+    return [{ place, known }];
   });
   drives.sort(
     (a, b) =>
@@ -119,7 +122,7 @@ export async function savePlaces(client: Pick<CoreClient, "call">): Promise<Save
   if (drives.length === 0) return none("not_connected");
   const said = drives.filter(({ known }) => known.savedPanelsOutside === true);
   if (said.length === 0) return none("old_server");
-  const writable = said.filter((one) => one.writable);
+  const writable = said.filter(({ place }) => place.writable);
   if (writable.length === 0) return none("not_writable");
   const places = writable.map(({ place }) => place).filter(({ readers }) => readers !== null);
   return places.length === 0 ? none("readers_unknown") : { places, why: null };
