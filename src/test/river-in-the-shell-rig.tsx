@@ -70,6 +70,7 @@ export async function inTheShell({
   more = {},
   can = {},
   drives = {},
+  gate = { rig },
   panes = {},
 }: {
   places?: PlaceVm[];
@@ -78,10 +79,12 @@ export async function inTheShell({
   can?: Partial<CapabilitiesVm>;
   /** What the drives answer, where it is not the fixture's. */
   drives?: Parameters<typeof rig>[0];
+  /** Holds the drives' answers back (`gate` of the map's rig). */
+  gate?: { rig(options?: Parameters<typeof rig>[0]): unknown };
   panes?: Readonly<Record<string, ReactNode>>;
 } = {}) {
   realPanes = panes;
-  rig(drives);
+  gate.rig(drives);
   const port = placesPort(places, docFixture(0));
   giveShell({ ...shellWith(port), placesList: async () => PlacesList, ...more });
   publishedStore.setState({ places });

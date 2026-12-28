@@ -36,6 +36,7 @@ import { useAllPlaces } from "@/lib/places/all-places-here";
 import { goThere } from "@/lib/places/go-there";
 import { showAlso } from "@/lib/places/published";
 import type { RoomOnRiver } from "@/lib/room/ground";
+import { typedAhead } from "@/lib/typed-ahead";
 import type { FaceList } from "../stone-face";
 import type { PlaceIcon, PlaceVm } from "./contract";
 
@@ -149,11 +150,18 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   }, [ids]);
   useEffect(() => () => shows.current?.(), []);
 
+  /** The row has the focus: now is the turn of what was typed right after the press, before there was a list to hear it. */
+  const revealed = useRef(() => {});
+  revealed.current = () => {
+    want(undefined);
+    for (const key of typedAhead())
+      now.current.onKey(new globalThis.KeyboardEvent("keydown", { key }));
+  };
   const List = map?.List;
   useEffect(() => {
     if (List !== undefined || wanted === undefined) return;
     list.current?.querySelector<HTMLElement>(`[data-listed="${CSS.escape(wanted)}"]`)?.focus();
-    want(undefined);
+    revealed.current();
   }, [List, wanted]);
 
   // Any other way on the map leads off it too: it is no step, and nothing is left of it.
@@ -405,7 +413,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
           pager={PAGER}
           reveal={wanted ?? null}
           restore
-          onRevealed={() => want(undefined)}
+          onRevealed={() => revealed.current()}
           measure={onScrolled}
           renderRow={renderRow}
         />

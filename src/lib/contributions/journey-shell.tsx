@@ -73,6 +73,7 @@ import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { awaitField } from "@/lib/typed-ahead";
 
 export { companionShell, setSubjectLoaderForTest };
 
@@ -148,8 +149,15 @@ const LateLine = lazy(async (): Promise<{ default: ComponentType }> => {
     return { default: () => null };
   }
 });
-const placesList = async () =>
+const loadPlacesList = async () =>
   (await import("@/components/graph-journey/places/places-list")).PlacesList;
+/** The list is drawn by then, and has taken what was typed for it: else it was not wanted any more, or did not come. */
+const DRAWN_MS = 300;
+/** By a press: what is typed until the list is there chooses a row of it, and is no key of the map's. */
+const placesList = () => {
+  const over = awaitField();
+  return loadPlacesList().finally(() => void setTimeout(over, DRAWN_MS));
+};
 
 /** Not every webview tells when it is idle: then this long after the map has drawn. */
 const IDLE_MS = 1_500;
@@ -167,7 +175,8 @@ function Line() {
   const drawn = useStore(drawnStore, (s) => s.drawn);
   // The list of places comes ahead of its press, for that one is waited for; what fails here is said by the press.
   useEffect(() => {
-    if (drawn) return whenIdle(() => void placesList().catch(logFailure("journey.placesAhead")));
+    if (drawn)
+      return whenIdle(() => void loadPlacesList().catch(logFailure("journey.placesAhead")));
   }, [drawn]);
   return drawn ? (
     <Suspense fallback={null}>

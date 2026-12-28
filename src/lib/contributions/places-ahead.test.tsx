@@ -2,6 +2,7 @@
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { drawnStore } from "@/lib/places/published";
+import { typedAhead } from "@/lib/typed-ahead";
 
 const asked = vi.hoisted(() => vi.fn());
 vi.mock("@/components/graph-journey/places/places-list", () => {
@@ -38,4 +39,24 @@ it("waits for the map and then for a quiet moment, and asks for nothing once the
   expect(asked).not.toHaveBeenCalled();
   await later(10_000);
   await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+});
+
+it("keeps what is typed after a press for the list, until it takes them", async () => {
+  const key = () => {
+    const event = new KeyboardEvent("keydown", { key: "p", bubbles: true, cancelable: true });
+    document.body.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  expect(key()).toBe(false);
+  const coming = desktopJourneyShell.placesList?.();
+  expect(key()).toBe(true);
+  await coming;
+  expect(typedAhead()).toBe("p");
+  expect(key()).toBe(false);
+
+  // Nobody draws it, for the person has gone on: the keys are not kept from the map for long.
+  await desktopJourneyShell.placesList?.();
+  expect(key()).toBe(true);
+  await later(400);
+  expect(key()).toBe(false);
 });

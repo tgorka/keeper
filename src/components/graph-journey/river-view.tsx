@@ -101,6 +101,7 @@ import {
 } from "@/lib/stores/proposed-texts";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
+import { awaitField } from "@/lib/typed-ahead";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
 import { Lanterns, LightOverlay } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
@@ -1917,7 +1918,7 @@ export default function RiverView({
   /** The press under way folded the bar: its click does nothing more. */
   const foldedByPress = useRef(false);
   /** The stone travelled to is to be filtered: its field takes focus instead. */
-  const filterThere = useRef(false);
+  const filterThere = useRef<(() => void) | null>(null);
 
   const path = frame?.path ?? [];
   const depth = Math.max(path.length, 1);
@@ -4079,19 +4080,21 @@ export default function RiverView({
       travelFocus.current !== frame.focus &&
       !frame.focus.split("+").includes(travelFocus.current)
     ) {
+      // It could not be read: then no field comes either, and what is typed is the map's again.
+      if (river.going === null) filterThere.current?.();
       return;
     }
     travelFocus.current = null;
     const active = document.activeElement;
     if (filterThere.current) {
-      filterThere.current = false;
+      filterThere.current = null;
       // Unless the person went on to write somewhere else meanwhile.
       if (!isTyping(active)) focusAfter.current = FILTER_FIELD;
       return;
     }
     if (active !== null && active !== document.body && active.isConnected) return;
     focusStone(frame.focus);
-  }, [frame, selectedRow]);
+  }, [frame, selectedRow, river.going]);
 
   const closeFilter = () => {
     finder.clearSearch();
@@ -4800,7 +4803,7 @@ export default function RiverView({
       activate(id, place);
       setMapFilterOpen(true);
       travelFocus.current = id;
-      filterThere.current = true;
+      filterThere.current = awaitField();
     },
   });
   const openStoneContextMenu = (

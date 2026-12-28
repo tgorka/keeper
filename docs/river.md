@@ -88,12 +88,15 @@ field, beside the map. The bar has the cursor and what stands there makes way; `
 what is in your drives and, under `Places`, keeper's own places by name: `↓` leads to them, `←` and `→` move among them, and `↓` again leads to the results. `>` and a word finds the
 commands of the palette, and `Enter` runs the marked one; on a phone and a tablet, which have none, `>` is searched for like any text. What you write over a view asks that view nothing: only `Enter`, `↓` to
 the results or a press on one leads off it, after its question if it has one, and Back leads to it again. Under a dialog, in Keeperbook and
-the companion's own view, and without a River, the key opens the palette; T3 Code's own client keeps the keys it takes.
+the companion's own view, and without a River, the key opens the palette; T3 Code's own client keeps the keys it takes. **What you type
+right after a press is for what you pressed**, also while keeper is busy or a folder is still being read: it is in the field of the search or
+of `Filter inside …`, or chooses a row under `Places`, and never pins or steps on the map.
 
 **What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
-there); one that was paused by itself; a drive that is offline for long, was not read, or has files in
-two versions or not sent; incognito for every chat. A press leads there. On an ordinary day nothing stands there. On a map narrower than
+there); one that was paused by itself; a drive that is offline for long, was not read, or has files
+that were not sent; incognito for every chat. A file in two versions waits without harm, so the line does not say it: the flag of Sync, its
+row under `Places` and the notices do, and the stone of Sync says over such files what happened and what a press does. A press leads there. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
 its own bar, beside `Places`. That button says to who hears the screen how many places need them.
 
