@@ -922,10 +922,11 @@ impl Disk {
     }
 
     /// The folder at `rel` did not let keeper look inside: what it holds nobody knows, and the
-    /// card names it. One that went meanwhile is only looked for again.
+    /// card names it. One that went or changed during the walk is only looked for again.
     fn shut(&mut self, rel: &str, error: &std::io::Error) {
+        use std::io::ErrorKind::{NotFound, Other};
         self.incomplete = true;
-        if error.kind() != std::io::ErrorKind::NotFound {
+        if !matches!(error.kind(), NotFound | Other) {
             let line = WriteBackProblemVm::new(rel, WriteBackProblem::Unlistable);
             self.problems.push(line);
         }
