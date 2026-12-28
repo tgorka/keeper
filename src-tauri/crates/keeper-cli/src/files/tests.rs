@@ -3852,6 +3852,27 @@ fn cli_check_and_release_mode_gate_private_holds_and_filter_summaries() {
         },
     );
     assert_eq!(pinned["ok"], json!(true), "{pinned}");
+    // One call judges for a quarter of a second, and what is not judged is not shown: a busy
+    // machine takes more calls for them all.
+    let judged = || {
+        let db = rusqlite::Connection::open(state.path().join("private.db"));
+        let count = |db: rusqlite::Connection| {
+            db.query_row("SELECT count(*) FROM judged", [], |row| {
+                row.get::<_, usize>(0)
+            })
+        };
+        db.and_then(count).unwrap_or(0)
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while judged() < priv_count + vis_count {
+        assert!(std::time::Instant::now() < until, "{} judged", judged());
+        let again = Command::Check {
+            drive: "main".to_owned(),
+            path: None,
+            choose: None,
+        };
+        assert_eq!(super::run(&args, &again)["ok"], json!(true));
+    }
 
     // Now seed held rows directly into `files.sqlite` (as after an unclean stop that finished
     // walking the folder): 205 private Differs, 1 unread Differs, 3 visible Differs, and 1
