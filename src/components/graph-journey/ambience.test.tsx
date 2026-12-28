@@ -252,17 +252,48 @@ describe("light (E02-REQ-36)", () => {
       }),
     );
 
-  it("rests with only the light shown: the feathered mask under Soft shade, no overlay in Original", async () => {
+  it("rests with only the light shown, and no overlay in Original", async () => {
     await opened();
     expect(tints()).toEqual({ soft: "lit" });
-    expect(backdrop().querySelector("mask")).not.toBeNull();
     key(view(), "l");
     expect(view()).toHaveAttribute("data-light", "original");
     await waitFor(() => expect(backdrop().querySelector(".journey-light")).toBeNull());
     key(view(), "l");
     expect(view()).toHaveAttribute("data-light", "dusk");
     expect(tints()).toEqual({ dusk: "lit" });
+  });
+
+  it("draws Soft shade once, without the water and the lit windows, and no mask that every repaint works out", async () => {
+    const cut: string[] = [];
+    const ink = {
+      fillStyle: "",
+      fillRect: vi.fn(),
+      fill: () => cut.push(ink.fillStyle),
+      beginPath() {},
+      lineTo() {},
+      arc() {},
+      translate() {},
+    };
+    const drawn: string[] = [];
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (
+      this: HTMLCanvasElement,
+    ) {
+      if (!this.matches(".journey-light-soft")) return null;
+      drawn.push(this.className);
+      return ink as never;
+    });
+    await opened();
+    expect(ink.fillRect).toHaveBeenCalledTimes(1);
+    // Each is left out whole.
+    expect(cut).toEqual(Array(1 + SCENES.bend.lanterns.length).fill("black"));
     expect(backdrop().querySelector("mask, filter")).toBeNull();
+    // What goes on over the landscape does not draw it again.
+    key(button(RIVER_IDS.root), "i");
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument(),
+    );
+    expect(drawn).toHaveLength(1);
+    vi.restoreAllMocks();
   });
 
   it("dissolves each light into the next, Original too: the old one sinks while the new one rises", async () => {

@@ -8,9 +8,10 @@ vi.mock("@/lib/failure", () => ({
   },
 }));
 
+import { toast } from "sonner";
 import { type CoreFrame, type CoreTransport, createCoreClient } from "@/lib/core";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
-import { createCoreA2uiTransport } from "./a2ui-core-transport";
+import { A2UI_STORE_FAILED, createCoreA2uiTransport } from "./a2ui-core-transport";
 import { createA2uiMirror } from "./a2ui-mirror";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -227,6 +228,25 @@ describe("the A2UI transport over the Core API (E01-REQ-08, E01-REQ-18)", () => 
     expect(onFailed).toHaveBeenCalledWith(failed);
     expect(onBatch).not.toHaveBeenCalled();
     expect(logged).toEqual([{ source: "a2ui.subscribe", raw: failed }]);
+  });
+
+  it("tells the person in one sentence that the store did not open, and of no other end", async () => {
+    const told = vi.spyOn(toast, "error").mockReturnValue("told");
+    const refused = (reason: string) => ({
+      code: "UNAVAILABLE",
+      reason,
+      message: "Rust's words",
+      retryable: false,
+    });
+    for (const reason of ["a2ui_unavailable", "a2ui_store_failed"]) {
+      const fake = core();
+      createCoreA2uiTransport(fake.client).subscribe(vi.fn(), vi.fn());
+      await flush();
+      fake.refuse(refused(reason));
+      await flush();
+    }
+    expect(told.mock.calls.map(([sentence]) => sentence)).toEqual([A2UI_STORE_FAILED]);
+    told.mockRestore();
   });
 
   it("logs a start that throws instead of throwing into the caller", async () => {

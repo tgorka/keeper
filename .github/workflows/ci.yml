@@ -4,11 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # A push to a pull request replaces its run. One on main is finished, and only the newest waits behind it: with a merge
-# every half hour the slow Mac jobs would otherwise never end there.
+# every half hour the slow Mac jobs would otherwise never end there. A run started by hand has a group of its own, so
+# that no later commit takes its place: for a commit that goes on a device (docs/release.md, "One commit to its end").
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # A Mac job's `timeout-minutes` is about twice the longest green run seen from October to December 2026: one that hangs
@@ -49,9 +51,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends minisign
           bun run check:sign-release
 
+  # On Linux since 28 Dec 2026: nothing in it needs a Mac, and it held one of the few machines for half an hour a run.
   frontend:
     name: Frontend (lint, typecheck, test)
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +67,7 @@ jobs:
       - run: bun run check:core-types
       - run: bun run check:a2ui-catalog
       # Node takes about 2 GB here by itself, and the whole project needs 2.4 GB (27 Dec 2026, 650,000 lines), half
-      # of it for the tests. The runner has 7 GB. The step prints what it used, so that the next limit is seen coming.
+      # of it for the tests. The runner has 16 GB. The step prints what it used, so that the next limit is seen coming.
       - run: bun run typecheck --diagnostics
         env:
           NODE_OPTIONS: --max-old-space-size=6144
@@ -278,6 +281,13 @@ jobs:
       # via AVAssetWriter (muxing only, no ScreenCaptureKit), so still no
       # capture hardware and no code-signing are needed.
       - run: bash scripts/test-keeper-rec.sh
+      # Shell code of the Mac's own build, under the Mac's own bash 3.2: the page job has bash 5 on Linux. Here because
+      # this job waits for no other; the two files take two seconds.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bunx vitest run scripts/check-bundle.test.ts scripts/build-sha.test.ts
 
   ios:
     name: iOS (compile check)
