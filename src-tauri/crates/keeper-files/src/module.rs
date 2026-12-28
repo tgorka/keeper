@@ -1026,9 +1026,10 @@ fn storage(error: &std::io::Error) -> OpError {
 
 /// Inline bytes kept in the domain's cache under their content id, where
 /// the cache keeps a body: a put queued while offline finds them there at
-/// its flush. Written beside it, then renamed into place. A body that is there
-/// already may be one nobody needs ([`Files::tidy`]): it is the put's first, and
-/// only then looked for.
+/// its flush. Written beside it, then renamed into place, and on the disk with
+/// its name before the queue speaks of it, as nobody else may have it. A body
+/// that is there already may be one nobody needs ([`Files::tidy`]): it is the
+/// put's first, and only then looked for.
 fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
     let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
     let path = files.cache().path(&content_id).map_err(|e| op_error(&e))?;
@@ -1046,7 +1047,12 @@ fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
     }
     let staging = path.with_extension("inline");
     std::fs::write(&staging, bytes).map_err(|e| storage(&e))?;
+    (std::fs::File::open(&staging).and_then(|file| file.sync_all())).map_err(|e| storage(&e))?;
     std::fs::rename(&staging, &path).map_err(|e| storage(&e))?;
+    // The cache's own folder may be new as well.
+    for dir in path.ancestors().skip(1).take(2) {
+        crate::local::sync_dir(dir).map_err(|e| op_error(&e))?;
+    }
     Ok(path)
 }
 
@@ -2426,6 +2432,27 @@ mod tests {
             assert_eq!(error.code, ErrorCode::InvalidArgument);
             assert_eq!(error.reason, "content");
         }
+    }
+
+    /// Inline bytes are said to be kept once they are on the disk with their name:
+    /// where that cannot be, the put fails, and no queue speaks of them.
+    #[test]
+    fn inline_bytes_are_on_the_disk_before_they_are_kept() {
+        let (_state, files, _, _) = context_fixture();
+        let kept = stage(&files, b"kept").expect("kept");
+        assert_eq!(std::fs::read(&kept).expect("body"), b"kept");
+        let folder = kept.parent().expect("folder").to_owned();
+        for dir in [folder.as_path(), folder.parent().expect("cache")] {
+            let _fails = crate::local::FailDirSyncGuard::on(dir);
+            assert!(stage(&files, b"not kept").is_err(), "{}", dir.display());
+            std::fs::remove_file(files.cache().path(&content_id(b"not kept")).expect("path"))
+                .expect("the body without its flush");
+        }
+        assert!(stage(&files, b"not kept").is_ok());
+    }
+
+    fn content_id(bytes: &[u8]) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
     }
 
     /// CR-5: `files.put`'s `to_proposal` over its committed vectors is the

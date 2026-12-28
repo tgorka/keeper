@@ -62,8 +62,6 @@ On purpose, some things take longer after such a stop:
 What keeper does not see:
 
 - A new file that was damaged while you saved it goes up as it lies there: nobody else has a version of it.
-- What `keeper-cli files put` took without a connection in the last moments before the stop, and had not reached the disk, is
-  gone.
 - An empty file is taken away before the drive's version comes, if no program is seen to have it open. What a program that keeper
   cannot see writes into it afterwards, having opened it before keeper's first look, is not kept.
 - A file whose size and time are right and whose content is not is found only if it was written shortly before the stop. It
