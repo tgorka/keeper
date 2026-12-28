@@ -11,6 +11,7 @@ import { platformStore } from "@/lib/stores/platform";
 import { rig, settle, shellWith } from "@/test/river-map-rig";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { PlaceVm } from "../places/contract";
+import { PHONE_BAR } from "../places/slots";
 import { FEATURE_STONE } from "../pressed";
 import RiverView from "../river-view";
 import type { JourneyShell } from "../shell-port";
@@ -173,6 +174,15 @@ describe("the conversation on the map", () => {
     expect(flagged()).toEqual(before);
     expect(pager()).toBeInTheDocument();
     expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0);
+  });
+
+  it("leaves the bar at the foot of the narrowest map to itself", () => {
+    const foot = (width: number) => {
+      const { top, height } = talkBounds(null, { width, height: 872 }, 0);
+      return 872 - top - height;
+    };
+    expect(foot(631)).toBe(12);
+    expect(foot(630)).toBe(PHONE_BAR);
   });
 
   it.each([

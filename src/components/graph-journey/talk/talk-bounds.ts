@@ -1,9 +1,11 @@
 import type { Rect } from "../layout";
+import { PHONE_BAR } from "../places/slots";
 import type { WritingLayout } from "../writing-layout";
 
 /**
  * Where the open conversation stands: over the side column down to its own line's foot, and at the
- * right of a map too small for the writing stone, in keeping with `journeyBounds`' room at its foot.
+ * right of a map too small for the writing stone, in keeping with `journeyBounds`' room at its foot, where
+ * the search bar and Options stand on the narrowest.
  */
 export function talkBounds(
   layout: WritingLayout | null,
@@ -13,7 +15,8 @@ export function talkBounds(
   const top = 60;
   if (layout === null) {
     const width = Math.min(340, size.width - 24);
-    const height = Math.max(240, size.height - inspector - top - 12);
+    const foot = size.width <= 630 ? PHONE_BAR : 12;
+    const height = Math.max(240, size.height - inspector - top - foot);
     return { left: size.width - width - 12, top, width, height };
   }
   const { side, ask } = layout;
