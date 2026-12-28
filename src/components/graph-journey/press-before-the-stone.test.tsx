@@ -2,14 +2,14 @@
  * A click is for what the hand saw (all-in-river, Story 4.5), on the real map: no second click of two, and none made before a stone or a
  * row was seen, leads anywhere.
  */
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, createEvent, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { lateClick } from "@/test/late-click";
 import { crumbs, goTo, opened, rig, river, settle } from "@/test/river-map-rig";
 import { growRiver, resetRiverFixture, shapeRiver } from "../../../dev/river-fixture";
 import { placesFixture } from "../../../dev/river-places-fixture";
-import { SEEN_MS } from "./came";
+import { came, isUnseen, SEEN_MS } from "./came";
 import { FEATURE_STONE } from "./pressed";
 
 beforeAll(() => FEATURE_STONE.load());
@@ -170,4 +170,20 @@ it("hears no late click on a feature stone made before it stood", async () => {
   await settle(SEEN_MS + 60);
   lateClick(actBtn, 0, 1);
   await waitFor(() => expect(run).toHaveBeenCalledOnce());
+});
+
+it("never blocks a zero-timestamp or mismatched-clock synthetic click", async () => {
+  const el = document.createElement("div");
+  came(el);
+  expect(isUnseen(el, 0)).toBe(false);
+  expect(isUnseen(el, -10)).toBe(false);
+  expect(isUnseen(el, performance.now() + 100)).toBe(false);
+  expect(isUnseen(el, performance.now() - 20_000)).toBe(false);
+
+  await begin();
+  const wiki = row("wiki");
+  const synthetic = createEvent.click(wiki, { detail: 1 });
+  Object.defineProperty(synthetic, "timeStamp", { value: 0 });
+  fireEvent(wiki, synthetic);
+  await isAt("All drives", "wiki");
 });

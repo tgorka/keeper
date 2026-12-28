@@ -11,6 +11,8 @@ import { type RefObject, useLayoutEffect } from "react";
 
 /** Nobody answers to what they see in less, so no click made sooner was aimed at it; and nobody notices that it was waited for. */
 export const SEEN_MS = 200;
+/** Past this a timestamp behind the page's clock is taken to be of another origin, not a late click. */
+const BEHIND_MOST_MS = 15_000;
 
 /** When what stands in an element came there, or moved, by the page's clock. */
 const cameAt = new WeakMap<Element, number>();
@@ -29,9 +31,10 @@ export function useCame(el: RefObject<Element | null>, ...where: readonly unknow
   useLayoutEffect(() => came(el.current), where);
 }
 
-/** Whether a click on `target` was made, by the page's clock, before what it falls on was seen. A time of another clock's says nothing. */
+/** Whether a click on `target` was made, by the page's clock, before what it falls on was seen. A zero or mismatched clock time says nothing. */
 export function isUnseen(target: Element, madeAt: number): boolean {
-  if (madeAt > performance.now()) return false;
+  const now = performance.now();
+  if (madeAt <= 0 || madeAt > now || now - madeAt > BEHIND_MOST_MS) return false;
   for (let at: Element | null = target; at !== null; at = at.parentElement) {
     const came = cameAt.get(at);
     if (came !== undefined && madeAt < came + SEEN_MS) return true;

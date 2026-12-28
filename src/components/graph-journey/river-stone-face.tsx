@@ -644,7 +644,11 @@ export function RiverStoneFace({
                 </button>
               </div>
             )}
-            {bare !== undefined && !filtering && (stoneTotal === 0 || onRows) ? (
+            {bare !== undefined &&
+            !filtering &&
+            !coming &&
+            Shelf === null &&
+            (stoneTotal === 0 || onRows) ? (
               // The map has read the folder and it holds nothing: a list that is still being read, or was not, says so itself.
               bare({
                 of: stone.node.id,

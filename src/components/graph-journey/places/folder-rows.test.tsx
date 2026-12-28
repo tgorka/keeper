@@ -5,14 +5,17 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useEffect } from "react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { back, crumbs, enter, goTo, NOTES, opened, rig, river, settle } from "@/test/river-map-rig";
 import { growRiver, resetRiverFixture } from "../../../../dev/river-fixture";
 import { placesFixture } from "../../../../dev/river-places-fixture";
-import { FACE_FILTER, FEATURE_STONE } from "../pressed";
+import { DriveLookContext } from "../drive-marks";
+import { FACE_FILTER, FEATURE_STONE, TOPIC_LIST } from "../pressed";
+import { NO_TOPS, RiverStoneFace } from "../river-stone-face";
 import type { PlaceFace, PlaceVm } from "./contract";
 
 beforeAll(() => Promise.all([FEATURE_STONE, FACE_FILTER].map((part) => part.load())));
@@ -266,4 +269,114 @@ it("gives the strip its height when a feature has choices, and scrolls the rows 
   expect(list?.style.minHeight).toBe("0px");
   const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "places.css"), "utf8");
   expect(css).toMatch(/\.place-bare\s*\{[^}]*flex:\s*1\s+1\s+0%/);
+});
+
+it("yields to a loading topic or an open notebook shelf on an empty folder", async () => {
+  const bare = vi.fn(() => <p>feature rows</p>);
+  const finder = {
+    text: "",
+    setText: () => {},
+    scope: "collection" as const,
+    setScope: () => {},
+    sort: "updated",
+    setSort: () => {},
+    priorities: [],
+    tags: [],
+    excludedTags: [],
+    properties: [],
+    setPriorities: () => {},
+    setTags: () => {},
+    setExcludedTags: () => {},
+    setProperties: () => {},
+    clear: () => {},
+    searching: false,
+    notice: null,
+    results: {
+      status: "ready" as const,
+      hits: [],
+      count: 0,
+      next: null,
+      error: null,
+      partial: null,
+      slow: [],
+      key: "k",
+      first: null,
+    },
+    loadMore: () => {},
+    retry: () => {},
+    refresh: () => {},
+  };
+  const baseStone = {
+    node: { id: "n-1", kind: "Collection" as const, title: "Empty", link: BARE, tag: null },
+    role: "current" as const,
+    bank: null,
+    tagged: false,
+    view: { mode: "records" as const, rows: 10, sort: "updated", stored: false },
+    collections: 0,
+    entries: 0,
+    rows: [],
+    hidden_nodes: 0,
+    below_priority: 0,
+    hidden_edges: 0,
+    unfolded: false,
+  };
+  const shared = {
+    atlas: null,
+    overviews: [],
+    bounds: { left: 0, top: 0, width: 480, height: 480 },
+    measure: () => {},
+    cutout: "rock-boulder",
+    root: false,
+    hasChildren: false,
+    selectedRow: null,
+    finder: finder as never,
+    filterOpen: false,
+    tops: { current: NO_TOPS },
+    bare,
+    reveal: null,
+    onRevealed: () => {},
+    onToggleFilter: () => {},
+    onToggleDrive: () => {},
+    windowsOpen: false as const,
+    onInspectStone: () => {},
+    onOpenRow: () => {},
+    onPickHit: () => {},
+  };
+
+  // Topic whose group list is still loading (`coming === true`): never flash `bare`.
+  vi.spyOn(TOPIC_LIST, "get").mockReturnValue(null);
+  vi.spyOn(TOPIC_LIST, "load").mockImplementation(() => new Promise(() => {}));
+  const topicView = render(
+    <ul>
+      <RiverStoneFace {...shared} stone={{ ...baseStone, node: { ...baseStone.node, tag: "t" } }} />
+    </ul>,
+  );
+  expect(screen.getByText("Reading files…")).toBeInTheDocument();
+  expect(bare).not.toHaveBeenCalled();
+  topicView.unmount();
+
+  // Notebook with an active shelf (`Shelf !== null`): shelf stands, not `bare`.
+  const FakeShelf = () => <div data-testid="book-shelf">Shelf</div>;
+  const FakeNotebook = ({ onNotebook }: { onNotebook(book: unknown): void }) => {
+    useEffect(() => {
+      onNotebook({ view: "shelf", notebook: {}, Shelf: FakeShelf, openPage: () => {} });
+    }, [onNotebook]);
+    return null;
+  };
+  const pages = { loadNotebook: async () => FakeNotebook };
+  render(
+    <DriveLookContext.Provider
+      value={{ atlas: null, hidden: [], icons: new Map(), pages: pages as never }}
+    >
+      <ul>
+        <RiverStoneFace
+          {...shared}
+          stone={baseStone}
+          notebook={{ at: { server: "s", domain: "d", node: "n" }, onPress: () => ({}) as never }}
+        />
+      </ul>
+    </DriveLookContext.Provider>,
+  );
+  await screen.findByTestId("book-shelf");
+  expect(bare).not.toHaveBeenCalled();
 });
