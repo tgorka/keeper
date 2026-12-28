@@ -15,6 +15,7 @@ import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure } from "@/lib/failure";
 import { recordingAudioStart } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
+import { LID_ANYWAY_LABEL, LID_TITLE, lidSentence } from "@/lib/recording-lid";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import type { DriveAsked, DriveFolder } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
@@ -28,6 +29,9 @@ const WHERE = "Choose where it goes.";
 const NO_MICROPHONE = "No microphone is connected.";
 const ONLY_COMPUTER =
   "No microphone is connected. Choose the computer's sound to record that alone.";
+
+/** How often a closed lid is looked at while the choices before Start name it. */
+const LID_LOOK_MS = 3_000;
 
 /** What the person has chosen so far for the recording they are about to start. */
 export interface RecordingAsk {
@@ -156,6 +160,16 @@ function offOf(setup: RecordingAudioSetupVm | null, offers: readonly Offer[]): s
   return offers.length === 1 ? why : `No drive here can take a recording now. ${why}`;
 }
 
+/** The microphone a start takes: the chosen one, else the default, else the first. */
+function microphoneOf(setup: RecordingAudioSetupVm, ask: Pick<RecordingAsk, "sourceId">) {
+  const { sources } = setup;
+  return (
+    sources.find(({ id }) => id === ask.sourceId) ??
+    sources.find(({ isDefault }) => isDefault) ??
+    sources[0]
+  );
+}
+
 /** Start's choices, and the one act that needs them. Taking it back is the stone's to offer. */
 function asking(
   state: NewRecordingState,
@@ -166,10 +180,7 @@ function asking(
   const { change } = state.do;
   const into = chosenOffer(offers, ask, setup.lastProfileId);
   const { sources } = setup;
-  const microphone =
-    sources.find(({ id }) => id === ask.sourceId) ??
-    sources.find(({ isDefault }) => isDefault) ??
-    sources[0];
+  const microphone = microphoneOf(setup, ask);
   const choices: PlaceChoice[] = [
     {
       id: "drive",
@@ -207,9 +218,12 @@ function asking(
   }
   const silent = sources.length === 0 && !ask.systemAudio ? ONLY_COMPUTER : null;
   const off = offOf(setup, offers) ?? (into === undefined ? WHERE : silent);
+  // Nobody is refused: they may open the lid when somebody speaks. The stone has two lines, and
+  // the drive is read below them.
+  const lid = microphone?.isOff ? `${LID_TITLE}. ${lidSentence(microphone.name)}` : null;
   return {
     // Why Start is off is read on the stone, as with every act of it.
-    lead: off ?? `It goes into ${trail(into?.name ?? "", into?.folder ?? "")}.`,
+    lead: off ?? lid ?? `It goes into ${trail(into?.name ?? "", into?.folder ?? "")}.`,
     fields: [
       {
         id: "title",
@@ -225,7 +239,7 @@ function asking(
     acts: [
       {
         id: "start",
-        label: "Start",
+        label: lid === null ? "Start" : LID_ANYWAY_LABEL,
         icon: "mic",
         main: true,
         off,
@@ -388,5 +402,14 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
   useEffect(() => {
     if (seen && short.current) readRecordingSetup();
   }, [seen, folders, drives]);
+
+  // The question speaks of a closed lid: no longer than it is closed.
+  const isMicrophoneOff =
+    ask !== null && setup !== null && microphoneOf(setup, ask)?.isOff === true;
+  useEffect(() => {
+    if (!isMicrophoneOff) return;
+    const timer = setInterval(readRecordingSetup, LID_LOOK_MS);
+    return () => clearInterval(timer);
+  }, [isMicrophoneOff]);
   return null;
 }

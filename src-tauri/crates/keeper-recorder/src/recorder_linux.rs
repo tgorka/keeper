@@ -36,12 +36,12 @@ use keeper_core::vm::{
 use keeper_recordings::recording::{
     sync_folder, HeldSession, PartialSegmentOutcome, PartialSegmentRecovery, Recorder,
     RecordingEvent, SessionManifest, SessionParams, Writer as SessionWriter, MIC_SILENT_CODE,
-    NOTHING_HEARD_CODE, PARTIAL_SEGMENT_SUFFIX,
+    PARTIAL_SEGMENT_SUFFIX,
 };
 use tokio::sync::mpsc;
 
 use crate::pause::{Loudness, PauseCommand, PauseRequests};
-use crate::silence::{patience, QuietAlarm, Said, SilenceAlarm};
+use crate::silence::{how_long, Hearing, Loss, QuietAlarm, Said, SilenceAlarm};
 use crate::writers::{Writer, Writers};
 
 /// Re-exported GStreamer element type so callers implementing [`SoundServer`] in tests
@@ -446,25 +446,12 @@ struct Run {
     writes: Option<Writer>,
 }
 
-/// What an input sends, in milliseconds after its run began: written with each buffer, by
-/// the thread that brings it.
-#[derive(Debug)]
-struct Ear {
-    /// Since when nothing but zeros, and when the last sound was; [`Ear::NEVER`] where not.
-    zeros_since: AtomicU64,
-    last_sound: AtomicU64,
-}
+/// What an input sends, by the clock of its run: written with each buffer, by the thread
+/// that brings it, and read once a second.
+#[derive(Debug, Default)]
+struct Ear(Mutex<Hearing>);
 
 impl Ear {
-    const NEVER: u64 = u64::MAX;
-
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            zeros_since: AtomicU64::new(Self::NEVER),
-            last_sound: AtomicU64::new(Self::NEVER),
-        })
-    }
-
     /// Every buffer of `pad` goes by this ear, and by nothing slower: a look at its bytes,
     /// which ends at the first that is not zero. Zero is silence in each format a sound
     /// server gives but 8 bits without a sign, which none of them does.
@@ -473,43 +460,25 @@ impl Ear {
         pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             if let Some(gst::PadProbeData::Buffer(buffer)) = &info.data {
                 if let Ok(bytes) = buffer.map_readable() {
-                    let at = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(Self::NEVER - 1);
-                    ear.hear(&bytes, at);
+                    if !bytes.is_empty() {
+                        let is_sound = bytes.iter().any(|byte| *byte != 0);
+                        ear.lock().hear(is_sound, epoch.elapsed());
+                    }
                 }
             }
             gst::PadProbeReturn::Ok
         });
     }
 
-    fn hear(&self, bytes: &[u8], at: u64) {
-        if bytes.is_empty() {
-            return;
-        }
-        if bytes.iter().any(|byte| *byte != 0) {
-            self.last_sound.store(at, Ordering::Relaxed);
-            self.zeros_since.store(Self::NEVER, Ordering::Relaxed);
-        } else {
-            // Only the first of them says when it began.
-            let _ = self.zeros_since.compare_exchange(
-                Self::NEVER,
-                at,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Hearing> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn zeros_since(&self) -> Option<Duration> {
-        Self::read(&self.zeros_since)
-    }
-
-    fn last_sound(&self) -> Option<Duration> {
-        Self::read(&self.last_sound)
-    }
-
-    fn read(at: &AtomicU64) -> Option<Duration> {
-        let at = at.load(Ordering::Relaxed);
-        (at != Self::NEVER).then(|| Duration::from_millis(at))
+    /// What was sent, on the clock of a session that began `by` before the run.
+    fn heard(&self, by: Duration) -> Hearing {
+        self.lock().after(by)
     }
 }
 
@@ -596,7 +565,7 @@ impl Run {
 
         let mut entries = Vec::new();
         let mut microphone = None;
-        let voice = Ear::new();
+        let voice = Arc::new(Ear::default());
         let mut computer = None;
         if let Some(one) = &plan.microphone {
             let source = server.microphone(&one.id)?;
@@ -616,7 +585,7 @@ impl Run {
         if plan.computer {
             let source = server.computer()?;
             entries.push(add_input(&pipeline, COMPUTER, &source, &into)?);
-            let ear = Ear::new();
+            let ear = Arc::new(Ear::default());
             // One that shows no pad yet is recorded all the same, and not listened to.
             if let Some(pad) = source.static_pad("src") {
                 ear.at(&pad, epoch);
@@ -1067,9 +1036,8 @@ struct Session {
 
 impl Session {
     fn tell(&mut self, event: RecordingEvent) {
-        // What is not recorded is not missed, and whoever hears of the pause drops the alarm.
         if event == RecordingEvent::Paused {
-            self.alarm = SilenceAlarm::default();
+            self.alarm.pause();
         }
         (self.tell)(event);
     }
@@ -1079,27 +1047,45 @@ impl Session {
         let Some((microphone, _)) = &run.microphone else {
             return;
         };
-        let (zeros, sound) = (run.voice.zeros_since(), run.voice.last_sound());
-        if zeros.is_none() && sound.is_none() {
-            return;
-        }
         let now = self.began.elapsed();
-        let began = now.saturating_sub(run.epoch.elapsed());
-        let patience = patience(sound.is_some(), microphone.id.starts_with("bluez"));
-        let name = microphone.name.clone();
-        match self.alarm.look(now, zeros.map(|at| began + at), patience) {
-            Some(Said::Raised) => {
-                let since = self.alarm.began().unwrap_or(now);
-                let computer = run.computer.as_ref().and_then(|ear| ear.last_sound());
-                if computer.is_some_and(|at| began + at >= since) {
-                    self.warn(MIC_SILENT_CODE, format!("“{name}” sends no sound, your voice is missing. Look whether it is muted, or choose another microphone"));
-                } else {
-                    self.warn(NOTHING_HEARD_CODE, format!("“{name}” sends no sound, and nothing else is heard: this recording is silent. Look whether it is muted, or choose another microphone"));
+        let by = now.saturating_sub(run.epoch.elapsed());
+        let computer = run.computer.as_ref().map(|ear| ear.heard(by));
+        let voice = run.voice.heard(by);
+        let said = self
+            .alarm
+            .look(now, &microphone.id, &voice, computer.as_ref());
+        if let Some(said) = said {
+            self.tell_silence(said, &microphone.name, computer.is_some());
+        }
+    }
+
+    /// Say it of the microphone called `name`, and of the computer where it is recorded.
+    fn tell_silence(&mut self, said: Said, name: &str, is_computer_recorded: bool) {
+        let what = |loss| {
+            let lost = match loss {
+                Loss::Voice => "your voice is missing",
+                Loss::Everything if is_computer_recorded => {
+                    "and the computer plays none: only silence is being recorded"
                 }
-            }
-            Some(Said::Ended { seconds }) => {
+                Loss::Everything => "only silence is being recorded",
+            };
+            // The session keeps the microphone it opened.
+            format!(
+                "“{name}” sends no sound, {lost}. Look whether it is muted, or stop and start \
+                 again with another microphone"
+            )
+        };
+        match said {
+            Said::Raised(loss) => self.warn(loss.code(), what(loss)),
+            Said::Changed { loss, is_known } => self.tell(RecordingEvent::WarningChanged {
+                code: loss.code().to_owned(),
+                message: what(loss),
+                quiet: is_known,
+            }),
+            Said::Ended { seconds } => {
                 let message = format!(
-                    "“{name}” sends sound again. Your voice is missing from {seconds:.0} seconds"
+                    "“{name}” sends sound again. Your voice is missing from {}",
+                    how_long(seconds)
                 );
                 tracing::warn!(target: "keeper::recording", "{message}");
                 self.tell(RecordingEvent::WarningEnded {
@@ -1108,7 +1094,6 @@ impl Session {
                     seconds: Some(seconds),
                 });
             }
-            None => {}
         }
     }
 
@@ -1175,7 +1160,11 @@ impl Session {
                     None
                 }
                 () = quiet.asked() => {
-                    self.alarm.quiet();
+                    if let (Some(run), Some(said)) = (&run, self.alarm.quiet()) {
+                        if let Some((microphone, _)) = &run.microphone {
+                            self.tell_silence(said, &microphone.name, run.computer.is_some());
+                        }
+                    }
                     None
                 }
                 signal = next_signal(&mut run) => self.hear(signal, run.as_mut()).await,

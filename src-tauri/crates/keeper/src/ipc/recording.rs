@@ -1343,7 +1343,8 @@ impl RecordingSink {
         // (ISO-8601 with offset, host-owned clock). EVERY terminal rebuilds the
         // segment list from disk — disk is authoritative (final segment, DW-992
         // backfill, real sizes) — before that write.
-        self.manifest.microphone_silent_seconds = self.silent.seconds();
+        self.manifest.microphone_silent_seconds =
+            self.silent.seconds(keeper_recorder::epoch_ms_now());
         let Some(closed) = self.close() else {
             tracing::warn!("recording manifest: this session is not finished yet");
             crate::note_recording_ipc::finish(&self.manifest, false);

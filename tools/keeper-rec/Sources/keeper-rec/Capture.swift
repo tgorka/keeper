@@ -62,7 +62,9 @@
 // `{"event":"state","state":"preflight"|"recording"|"rotating"|"stopping"|"finalized"}`,
 // `{"event":"segmentClosed",…}`, the non-fatal
 // `{"event":"warning","code":…,"message":…}` (Story 19.4 — mic loss never
-// aborts the session), and `{"event":"error","message":"…"}` — the host's
+// aborts the session), what became of a silent microphone's
+// (`warningChanged` with `quiet`, `warningEnded` with `seconds`; MicSilence.swift),
+// and `{"event":"error","message":"…"}` — the host's
 // parser drops unknown extras, so event lines may carry a `path`.
 
 import AVFoundation
@@ -236,7 +238,10 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
     private var micSilence = MicSilence()
     /// Whether the device feeding the mic track is the laptop's own microphone:
     /// a closed lid switches that one off.
-    private var activeMicIsBuiltIn = false
+    private var activeMicIsLaptopsOwn = false
+    /// Whether the host was told `recording` (on `mediaQueue`). It rejects a warning
+    /// that comes before, and the alarm would wait two minutes to say it again.
+    private var isAnnounced = false
     /// Host uptime of the last buffer of the computer's sound that was not all
     /// zeros, on `mediaQueue`; `nil` while there was none.
     private var lastComputerSoundUptime: Double?
@@ -686,6 +691,7 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
             // this instead — the honest moment audio actually flows.
             if !self.audioOnly {
                 emitEvent(["event": "state", "state": "recording", "path": path])
+                self.mediaQueue.async { self.isAnnounced = true }
             }
             // Arm the idle heartbeat (Story 20.5 soak fix): a 1 s tick on the
             // media queue that re-appends the last frame whenever the screen
@@ -731,6 +737,7 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
             sessionStarted = true
             segmentStartPTS = pts
             emitEvent(["event": "state", "state": "recording", "path": current.path])
+            isAnnounced = true
         }
         if !rotationInFlight {
             let elapsed = CMTimeSubtract(pts, segmentStartPTS).seconds
@@ -1128,6 +1135,7 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
                 segmentStartPTS = anchorPTS
                 segmentHasVideo = true
                 emitEvent(["event": "state", "state": "recording", "path": target.path])
+                isAnnounced = true
             }
             if !wantsAudio, !rotationInFlight {
                 let elapsed = CMTimeSubtract(anchorPTS, segmentStartPTS).seconds
@@ -1313,10 +1321,8 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
         let device = uid.flatMap { AVCaptureDevice(uniqueID: $0) }
         activeMicDeviceId = uid
         activeMicDeviceName = device?.localizedName
-        activeMicIsBuiltIn = device?.isBuiltIn ?? false
-        micSilence.opened(
-            isBluetooth: device?.isBluetooth ?? false,
-            isOff: device?.isSwitchedOffByTheLid ?? false)
+        activeMicIsLaptopsOwn = device?.isLaptopsOwn ?? false
+        micSilence.opened(isBluetooth: device?.isBluetooth ?? false)
     }
 
     /// The mic as a log line names it: `“MacBook Air Microphone” (BuiltIn…)`.
@@ -1386,26 +1392,22 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
     }
 
     private func mindMicSilence(isSilent: Bool, now: Double) {
+        let isMicOff = { [activeMicIsLaptopsOwn] in activeMicIsLaptopsOwn && Lid.isClosed }
         let said = micSilence.hear(
-            isSilent: isSilent, now: now, mayWarn: sessionStarted,
-            isCancelled: echoCancellationActive)
+            isSilent: isSilent, now: now, mayWarn: sessionStarted && isAnnounced,
+            isCancelled: echoCancellationActive, lastComputerSound: lastComputerSoundUptime,
+            isLidClosed: isMicOff)
         switch said {
-        case .raised:
-            let began = micSilence.began ?? now
-            let isNothingHeard = MicSilence.isNothingHeard(
-                began: began, lastComputerSound: lastComputerSoundUptime)
+        case .raised(let loss):
             emitLog(
                 .warn,
                 "microphone \(describeMic()) has delivered only digital silence for "
-                    + "\(Int(now - began)) s\(isNothingHeard ? ", and the computer no sound" : "")")
-            emitEvent([
-                "event": "warning",
-                "code": isNothingHeard ? MicSilence.nothingHeardCode : MicSilence.code,
-                "message": MicSilence.message(
-                    deviceName: activeMicDeviceName, isBuiltIn: activeMicIsBuiltIn,
-                    isLidClosed: Lid.isClosed, isNothingHeard: isNothingHeard),
-            ])
+                    + "\(Int(now - (micSilence.began ?? now))) s"
+                    + (loss == .everything ? ", and the computer no sound" : ""))
+            emitEvent(micAlarm("warning", of: loss))
             alarmSound.play()
+        case .changed(let loss, let isQuiet):
+            tellMicAlarmChanged(loss, isQuiet: isQuiet)
         case .ended(let seconds):
             alarmSound.stop()
             emitLog(.warn, "microphone \(describeMic()) is sending sound again")
@@ -1421,13 +1423,32 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
         }
     }
 
+    /// The alarm as the wire has it: what is lost, and what helps.
+    private func micAlarm(_ event: String, of loss: MicSilence.Loss) -> [String: Any] {
+        [
+            "event": event,
+            "code": MicSilence.code(of: loss),
+            "message": MicSilence.message(
+                deviceName: activeMicDeviceName, isOff: activeMicIsLaptopsOwn && Lid.isClosed,
+                loss: loss, isComputerRecorded: wantsAudio),
+        ]
+    }
+
+    /// What is shown of the alarm changes, and nobody is called for it.
+    private func tellMicAlarmChanged(_ loss: MicSilence.Loss, isQuiet: Bool) {
+        var changed = micAlarm("warningChanged", of: loss)
+        changed["quiet"] = isQuiet
+        emitEvent(changed)
+    }
+
     /// The person knows that the microphone is silent and records without it
     /// (the host's `quietMicAlarm`): nothing is said of it until it is heard again.
     func quietMicAlarm() {
         guard isActive else { return }
         mediaQueue.async { [self] in
-            micSilence.quiet()
             alarmSound.stop()
+            guard case .changed(let loss, let isQuiet) = micSilence.quiet() else { return }
+            tellMicAlarmChanged(loss, isQuiet: isQuiet)
         }
     }
 

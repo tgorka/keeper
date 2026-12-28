@@ -13,15 +13,29 @@
 import AVFoundation
 import Foundation
 
-/// Plays the alarm. Used on the media queue alone.
-final class AlarmSound {
+/// Plays the alarm, on a queue of its own: to open and start an output may take a
+/// while, most of all as headphones go away, and whoever calls this writes the
+/// recording.
+final class AlarmSound: @unchecked Sendable {
     /// One of the system's own sounds: a person knows them for a warning.
     static let file = URL(fileURLWithPath: "/System/Library/Sounds/Sosumi.aiff")
-    /// Held while it plays: a player that is let go of falls silent.
+    private let queue = DispatchQueue(label: "dev.tgorka.keeper-rec.alarm-sound")
+    /// Held while it plays: a player that is let go of falls silent. On `queue` alone.
     private var player: AVAudioPlayer?
 
     /// Three times in a row, so that it is not taken for a message that came in.
     func play() {
+        queue.async { [self] in start() }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            player?.stop()
+            player = nil
+        }
+    }
+
+    private func start() {
         do {
             let player = try AVAudioPlayer(contentsOf: Self.file)
             player.numberOfLoops = 2
@@ -32,10 +46,5 @@ final class AlarmSound {
         } catch {
             emitLog(.warn, "the alarm's sound could not be opened: \(error)")
         }
-    }
-
-    func stop() {
-        player?.stop()
-        player = nil
     }
 }

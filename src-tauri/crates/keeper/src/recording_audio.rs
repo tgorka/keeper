@@ -251,6 +251,7 @@ async fn hearable(_state: &AppState) -> Result<Hearable, String> {
                 id: one.id,
                 name: one.name,
                 is_default: one.is_default,
+                is_off: None,
             })
             .collect(),
     })
@@ -282,8 +283,8 @@ async fn sidecar_hearable(state: &AppState) -> Result<Hearable, String> {
             .map(|one| RecordingAudioSourceVm {
                 id: one.id,
                 name: one.name,
-                // The sidecar does not say which one the system would take.
-                is_default: false,
+                is_default: one.is_default == Some(true),
+                is_off: one.is_off,
             })
             .collect(),
     })

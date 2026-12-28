@@ -381,9 +381,9 @@ struct TrayState {
     /// error line is static (the terminal `error` never changes), so the tick
     /// only needs this flag to avoid rebuilding the menu every second.
     error_rendered: bool,
-    /// Whether the recording menu that is installed is the one of an alarm
-    /// ([`alarm_title`]): its glyph, its words beside it, and the item that quiets it.
-    alarm_rendered: bool,
+    /// The alarm whose recording menu is installed, by its words ([`alarm_title`]): its glyph,
+    /// those beside it, and the item that quiets it. Another alarm has other words.
+    alarm_rendered: Option<&'static str>,
     /// The notes items of whichever menu is currently installed (Story 36.7).
     ///
     /// `None` means the installed menu has none — either the notes capability is
@@ -899,7 +899,7 @@ pub fn set_tray_presence(app: &AppHandle, enabled: bool) {
             icon,
             status_item: None,
             error_rendered: false,
-            alarm_rendered: false,
+            alarm_rendered: None,
             notes: sections.notes,
             voice: sections.voice,
         });
@@ -997,7 +997,7 @@ pub fn apply_recording_state(app: &AppHandle, snapshot: &RecordingStatusVm) {
                 state.error_rendered,
                 state.alarm_rendered,
             ),
-            None => (None, None, false, false),
+            None => (None, None, false, None),
         }
     };
     let forced = FORCED_PRESENCE.load(Ordering::Relaxed);
@@ -1012,7 +1012,7 @@ pub fn apply_recording_state(app: &AppHandle, snapshot: &RecordingStatusVm) {
         PresenceAction::RenderRecording => {
             if let Some(tray) = tray {
                 // A menu of the other kind is replaced like one of no recording.
-                let stands = alarm_rendered == alarm_title(snapshot).is_some();
+                let stands = alarm_rendered == alarm_title(snapshot);
                 render_recording(app, &tray, status_item.filter(|_| stands), snapshot);
             }
         }
@@ -1075,7 +1075,7 @@ fn force_present(app: &AppHandle, snapshot: &RecordingStatusVm) {
                 icon: icon.clone(),
                 status_item: None,
                 error_rendered: false,
-                alarm_rendered: false,
+                alarm_rendered: None,
                 notes: sections.notes,
                 voice: sections.voice,
             });
@@ -1139,7 +1139,7 @@ fn render_recording(
         tracing::warn!(%error, "tray: could not install the recording menu");
         return;
     }
-    store_rendered_mode(tray.id(), Some(status), false, title.is_some());
+    store_rendered_mode(tray.id(), Some(status), false, title);
 }
 
 /// The words beside the glyph while a recording loses its sound and the person has not said
@@ -1155,11 +1155,18 @@ fn alarm_title(snapshot: &RecordingStatusVm) -> Option<&'static str> {
     })
 }
 
+/// The title that puts `words` beside the glyph, or takes them away. Never `None`:
+/// tray-icon 0.24 takes that for "leave them", and they would stand there for good.
+#[cfg(any(target_os = "macos", test))]
+fn title_of(words: Option<&'static str>) -> Option<&'static str> {
+    Some(words.unwrap_or_default())
+}
+
 /// Put `words` beside the glyph, or take them away. A Mac's alone: a Linux panel shows
 /// none, or shows them for good.
-fn set_tray_words(tray: &TrayIcon, words: Option<&str>) {
+fn set_tray_words(tray: &TrayIcon, words: Option<&'static str>) {
     #[cfg(target_os = "macos")]
-    if let Err(error) = tray.set_title(words) {
+    if let Err(error) = tray.set_title(title_of(words)) {
         tracing::warn!(%error, "tray: could not set the words beside the glyph");
     }
     #[cfg(not(target_os = "macos"))]
@@ -1196,7 +1203,7 @@ fn render_error(
         tracing::warn!(%error, "tray: could not install the error tray menu");
         return;
     }
-    store_rendered_mode(tray.id(), None, true, false);
+    store_rendered_mode(tray.id(), None, true, None);
 }
 
 /// Restore a user-owned tray to the idle rendering after a recording ended
@@ -1219,7 +1226,7 @@ fn restore_idle(app: &AppHandle, tray: &TrayIcon) {
         tracing::warn!("tray: could not restore the idle glyph");
     }
     set_tray_words(tray, None);
-    store_rendered_mode(tray.id(), None, false, false);
+    store_rendered_mode(tray.id(), None, false, None);
     // The fresh menu carries fresh notes and voice handles; the labels the
     // last tick computed are re-applied to them so a restore does not blank a
     // section until something changes.
@@ -1241,7 +1248,7 @@ fn store_rendered_mode(
     tray_id: &TrayIconId,
     item: Option<MenuItem<Wry>>,
     error_rendered: bool,
-    alarm_rendered: bool,
+    alarm_rendered: Option<&'static str>,
 ) {
     let mut guard = tray_guard();
     if let Some(state) = guard.as_mut() {
@@ -1934,6 +1941,11 @@ mod tests {
             snapshot.alarm = Some(alarm(true));
             assert_eq!(alarm_title(&snapshot), None);
         }
+        assert_eq!(
+            title_of(None),
+            Some(""),
+            "taken away, and not left as they are"
+        );
     }
 
     #[test]

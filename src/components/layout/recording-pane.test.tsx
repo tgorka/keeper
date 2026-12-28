@@ -115,7 +115,7 @@ import {
   BANNER_DISMISS_LABEL,
   BANNER_RESTART_LABEL,
 } from "@/components/recording/active-recording-banner";
-import { LID_TITLE, LID_WITHOUT_LABEL, lidSentence } from "@/components/recording/lid-question";
+import { LID_WITHOUT_LABEL } from "@/components/recording/lid-question";
 import {
   ADVANCED_TOGGLE_TESTID,
   FPS_SELECT_TESTID,
@@ -180,11 +180,12 @@ import {
   revealPath,
 } from "@/lib/ipc/client";
 import type { RecordingDeviceVm } from "@/lib/ipc/gen/RecordingDeviceVm";
+import { LID_ANYWAY_LABEL, LID_TITLE, lidSentence } from "@/lib/recording-lid";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { notesFiltersStore, resetNotesFiltersStoreForTest } from "@/lib/stores/notes-filters";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { primaryViewStore } from "@/lib/stores/primary-view";
-import { resetRecordingAudioForTest } from "@/lib/stores/recording-audio";
+import { resetRecordingAudioForTest, setSystemAudioEnabled } from "@/lib/stores/recording-audio";
 import {
   ensureCaptureSourcesHydrated,
   resetCaptureSourcesForTest,
@@ -526,6 +527,34 @@ describe("RecordingPane", () => {
     await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
     const [, , microphone, device] = mockStart.mock.calls[0];
     expect([microphone, device]).toEqual([false, null]);
+  });
+
+  it("offers no recording of nothing where the microphone is all there is", async () => {
+    const press = await withMicrophones([OWN]);
+    act(() => {
+      selectRecordingTarget({ kind: "audioOnly" });
+      setSystemAudioEnabled(false);
+    });
+    press();
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("Nothing else is recorded");
+    expect(screen.queryByRole("button", { name: LID_WITHOUT_LABEL })).toBeNull();
+    // They may open the lid when somebody speaks.
+    fireEvent.click(screen.getByRole("button", { name: LID_ANYWAY_LABEL }));
+    await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
+    const [target, system, microphone] = mockStart.mock.calls[0];
+    expect([target, system, microphone]).toEqual([{ kind: "audioOnly" }, false, true]);
+  });
+
+  it("asks before Restart too", async () => {
+    mockStatus.mockResolvedValue({
+      ...RECORDING_STATUS,
+      state: "failed",
+      error: "keeper-rec exited unexpectedly",
+    });
+    await withMicrophones([OWN]);
+    fireEvent.click(await screen.findByRole("button", { name: BANNER_RESTART_LABEL }));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(LID_TITLE);
+    expect(mockStart).not.toHaveBeenCalled();
   });
 
   it("asks nothing where the microphone hears, or another one is picked", async () => {

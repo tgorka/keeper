@@ -183,10 +183,18 @@ loudly, and says it again:
 
 - **When.** Three seconds after the start, for a microphone that has given no
   sound at all since it was opened; six on Bluetooth, which sends zeros while it
-  connects. One that was heard before is waited for longer, eight seconds (twenty
-  with echo cancellation, and on Linux, where what takes the noise out of a voice
-  may send zeros between two sentences). A microphone that went away and that no
-  other one took the place of counts as silent too.
+  connects. A laptop's own microphone whose lid is closed, before the start or in
+  the middle, is said after half a second. One that was heard before is waited for
+  longer, eight seconds. Twenty where something takes the noise out of the voice,
+  because that may send exact zeros until somebody speaks and between two
+  sentences: with echo cancellation, for a microphone that is a program on Linux
+  (RNNoise, Easy Effects), and for any on Linux that was heard before. A
+  microphone that went away and that no other one took the place of counts as
+  silent too.
+- **A microphone is learned.** One whose silence ended by itself is waited for
+  twice as long the next time, up to five minutes: a noise gate, or somebody who
+  mutes themselves while others speak, is no reason to call them at every pause.
+  Not where it was the lid, which is always said at once.
 - **How.** A sound, a notification, the menu bar (another glyph, with *Microphone
   silent* beside it) and a red block in the recording's banner. macOS may keep
   notifications back while the screen is recorded, so the notification is never
@@ -196,20 +204,28 @@ loudly, and says it again:
 - **Again every two minutes**, until the microphone is heard, or you press
   **Record without microphone** in the banner, on the map or in the menu bar. Then
   the banner goes back to an amber line, and it is quiet until the microphone was
-  heard and is lost again.
-- **No sound at all.** When the computer has played nothing since either, it says
-  *No sound is being recorded*.
-
+  heard and is lost again, over a pause too. Heard is half a second of sound: a
+  click ends nothing.
+- **No sound at all.** When the computer has played nothing since either, or is
+  not recorded, it says *No sound is being recorded*. Once the computer plays, the
+  banner and the menu bar say that only the voice is missing, and call nobody
+  for it.
 - **Before the start.** With the lid closed and the laptop's own microphone
   chosen, or being the system default, the Recording view says so under the
-  picker, and *Start* asks first: open the lid, choose another microphone, or
-  record without one. A start from the menu bar or by a hotkey is not held up by
-  a question nobody may see: it records, and the alarm comes at once.
+  picker, and *Start* and *Restart* ask first, there and in a note: open the lid,
+  choose another microphone, or record without one. On the map the choices before
+  *Start* say it. A headset in the headphone socket is not the laptop's own
+  microphone. A start from the menu bar or by a hotkey is not held up by a
+  question nobody may see: it records, and the alarm comes at once.
 - **Afterwards.** The finished recording says for how long the microphone sent no
-  sound, on its card and in its manifest (`microphoneSilentSeconds`).
+  sound, on its card and in its manifest (`microphoneSilentSeconds`). It is
+  written once, at the end, like the rest of the manifest: a recording that keeper
+  itself did not live to close does not say it.
 
-keeper never changes the microphone on its own. In the log it is `micSilent` or
-`nothingHeard`; the end of it is written there too.
+keeper never changes the microphone on its own, and a recording keeps the one it
+began with: choosing another in System Settings helps the next one, so the way
+out is to open the lid or to stop and start again. In the log it is `micSilent`
+or `nothingHeard`; what changes of it, and its end, are written there too.
 
 ## Audio processing
 

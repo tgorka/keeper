@@ -3559,6 +3559,10 @@ pub struct RecordingAudioSourceVm {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    /// Whether it hears nothing now, as [`RecordingDeviceVm::is_off`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_off: Option<bool>,
 }
 
 /// A drive that can keep recordings: `folder` is its recordings folder, drive-relative.

@@ -120,7 +120,8 @@ pub fn recording_ui_state(state: SessionState) -> RecordingUiState {
 /// it says that the session is paused: nothing is recorded until somebody comes.
 ///
 /// An alarm ([`alarm_of`](keeper_recordings::recording::alarm_of)) is told every time: its
-/// recorder repeats it as often as a person has to hear it. The `platform.notify` call itself runs
+/// recorder repeats it as often as a person has to hear it. What it changes of one that stands
+/// is shown and not told. The `platform.notify` call itself runs
 /// AFTER the lock is released — a slow/blocking notifier must never stall the
 /// snapshot readers (tray tick, status poll, quit finalize).
 pub fn fold_recording_event(
@@ -142,6 +143,16 @@ pub fn fold_recording_event(
             keeper_recordings::recording::alarm_of(code),
             message.clone(),
         )),
+        _ => None,
+    };
+    let changed = match &event {
+        RecordingEvent::WarningChanged {
+            code,
+            message,
+            quiet,
+        } => {
+            keeper_recordings::recording::alarm_of(code).map(|kind| (kind, message.clone(), *quiet))
+        }
         _ => None,
     };
     let ended = match &event {
@@ -174,20 +185,26 @@ pub fn fold_recording_event(
         if settled.is_some() && snapshot.warning == settled {
             snapshot.warning = None;
         }
+        let alarmed = |snapshot: &RecordingStatusVm, kind, quiet| RecordingAlarmVm {
+            kind,
+            since_epoch_ms: snapshot
+                .alarm
+                .map_or_else(epoch_ms_now, |before| before.since_epoch_ms),
+            quiet,
+        };
         let warning_onset = warning.and_then(|(alarm, message)| {
             let onset = snapshot.warning.as_ref() != Some(&message) || waits;
             snapshot.warning = Some(message.clone());
             if let Some(kind) = alarm {
-                let before = snapshot.alarm.take();
-                snapshot.alarm = Some(RecordingAlarmVm {
-                    kind,
-                    since_epoch_ms: before.map_or_else(epoch_ms_now, |one| one.since_epoch_ms),
-                    // It is said again, so nobody has said that they know.
-                    quiet: false,
-                });
+                // It is said again, so its recorder has not heard that the person knows.
+                snapshot.alarm = Some(alarmed(&snapshot, kind, false));
             }
             (onset || alarm.is_some()).then_some((alarm, message))
         });
+        if let Some((kind, message, quiet)) = changed {
+            snapshot.warning = Some(message);
+            snapshot.alarm = Some(alarmed(&snapshot, kind, quiet));
+        }
         if let Some(message) = ended {
             snapshot.warning = Some(message);
             snapshot.alarm = None;
@@ -646,6 +663,24 @@ pub(crate) mod tests {
         assert_eq!(alarm.kind, RecordingAlarmKind::NothingHeard);
         assert_eq!((alarm.since_epoch_ms, alarm.quiet), (began, false));
         assert_eq!(platform.calls()[4].0, "No sound is being recorded");
+
+        // The computer plays again, and the person knows: that is shown, and calls nobody.
+        // Its recorder says so too where the press and a repeat crossed.
+        for quiet in [false, true] {
+            assert!(fold(RecordingEvent::WarningChanged {
+                code: "micSilent".to_owned(),
+                message: "“Mic” sends no sound, your voice is missing".to_owned(),
+                quiet,
+            }));
+            let snapshot = status_lock(&status).clone();
+            let alarm = snapshot.alarm.expect("an alarm");
+            assert_eq!(alarm.kind, RecordingAlarmKind::MicSilent);
+            assert_eq!((alarm.since_epoch_ms, alarm.quiet), (began, quiet));
+            assert!(snapshot
+                .warning
+                .is_some_and(|said| said.ends_with("your voice is missing")));
+        }
+        assert_eq!(platform.calls().len(), 5);
 
         assert!(fold(RecordingEvent::WarningEnded {
             code: "micSilent".to_owned(),

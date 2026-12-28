@@ -20,10 +20,10 @@
  * max-w-[720px]`, the conversation-pane realization) rather than going full-bleed.
  */
 import { AudioLines, NotebookText } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { RecordingSummaryCard } from "@/components/layout/recording-summary-card";
 import { ActiveRecordingBanner } from "@/components/recording/active-recording-banner";
-import { LidQuestion } from "@/components/recording/lid-question";
+import { useLidQuestion } from "@/components/recording/lid-question";
 import { RecordingAdvancedControls } from "@/components/recording/recording-advanced-controls";
 import { RecordingAudioControls } from "@/components/recording/recording-audio-controls";
 import { RecordingDestinationControls } from "@/components/recording/recording-destination-controls";
@@ -52,17 +52,8 @@ import { openRecordingsSpace, useRecordingsSpace } from "@/lib/recordings-space"
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { systemAudioEnabled, useSystemAudioEnabled } from "@/lib/stores/recording-audio";
 import { consumeRecordingMeta } from "@/lib/stores/recording-meta";
-import {
-  micDeviceId,
-  micEnabled,
-  microphoneThatIsOff,
-  useMicEnabled,
-} from "@/lib/stores/recording-mic";
-import {
-  recordingSources,
-  selectedRecordingTarget,
-  useSelectedRecordingTarget,
-} from "@/lib/stores/recording-source";
+import { micDeviceId, useMicEnabled } from "@/lib/stores/recording-mic";
+import { selectedRecordingTarget, useSelectedRecordingTarget } from "@/lib/stores/recording-source";
 import { cameraDeviceId, webcamEnabled } from "@/lib/stores/recording-webcam";
 import { openTranscribeAFile, TRANSCRIBE_A_FILE_LABEL } from "@/lib/stores/transcription";
 
@@ -217,8 +208,6 @@ export function RecordingPane() {
   const { status, sessionFolders, elapsed, start, stop, acknowledge, quietAlarm, adoptRetitled } =
     useRecordingSession();
   const live = isLiveRecording(status);
-  // The microphone a closed lid has switched off, while the person is asked about it.
-  const [microphoneOff, setMicrophoneOff] = useState<string | null>(null);
   /** Start with the selections as they stand, consuming the Next-session fields. */
   const begin = (microphone: boolean) =>
     void start(
@@ -232,6 +221,7 @@ export function RecordingPane() {
       // ships no meta at all).
       consumeRecordingMeta(),
     );
+  const lid = useLidQuestion(begin);
   // The Recordings space in Notes, when the vault has one (Story 45.19).
   const recordingsSpace = useRecordingsSpace();
   // A recording made elsewhere can be transcribed from here too (the menu's
@@ -332,11 +322,7 @@ export function RecordingPane() {
                 // sources are on*); the device ids stay per-session, `null`
                 // meaning the system default. A source that is off ships no
                 // fields for it at all.
-                const off = micEnabled()
-                  ? microphoneThatIsOff(micDeviceId(), recordingSources())
-                  : null;
-                if (off === null) begin(micEnabled());
-                else setMicrophoneOff(off);
+                lid.start();
               }}
             >
               {START_RECORDING_LABEL}
@@ -354,11 +340,7 @@ export function RecordingPane() {
         </div>
       </header>
 
-      <LidQuestion
-        microphone={microphoneOff}
-        onWithout={() => begin(false)}
-        onClose={() => setMicrophoneOff(null)}
-      />
+      {lid.question}
 
       {/* The in-app active-recording banner + segment meter (Story 18.3):
           pinned between the header and the scrolling body, persistent while
@@ -381,7 +363,7 @@ export function RecordingPane() {
           // resets the hook's local state but never the stores, so Restart can
           // never silently revert a chosen app/mic/webcam/display to the
           // defaults.
-          begin(micEnabled());
+          lid.start();
         }}
         onDismiss={() => {
           void acknowledge();

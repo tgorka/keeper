@@ -18,6 +18,7 @@ use tokio::sync::oneshot;
 
 use super::{Format, LinuxAudioRecorder, Microphone, Sound, SoundServer};
 use crate::pause::{Loudness, PauseControl};
+use crate::silence::QuietAlarm;
 
 /// A room with tones in it. `first` breaks after so many buffers of ten milliseconds,
 /// and is then gone from the list, as an unplugged microphone is.
@@ -100,7 +101,11 @@ impl SoundServer for Room {
         let mut microphones = Vec::new();
         if !first_is_gone {
             microphones.push(Microphone {
-                id: "first".to_owned(),
+                // A device by its name, and no program that takes the noise out.
+                id: match self.is_muted {
+                    Some(_) => "alsa_input.first".to_owned(),
+                    None => "first".to_owned(),
+                },
                 name: "First microphone".to_owned(),
                 is_default: true,
             });
@@ -192,6 +197,7 @@ struct Kept {
 struct Live {
     writers: crate::writers::Writers,
     control: PauseControl,
+    quiet: QuietAlarm,
     stop: Option<oneshot::Sender<()>>,
     kept: Arc<Mutex<Kept>>,
     driver: tokio::task::JoinHandle<()>,
@@ -227,7 +233,9 @@ impl Live {
         let loudness = control.loudness();
         let (stop, stopped) = oneshot::channel::<()>();
         let told = Arc::clone(&kept);
-        let recorder = LinuxAudioRecorder::new(Arc::new(room), format, requests, loudness);
+        let quiet = QuietAlarm::default();
+        let recorder = LinuxAudioRecorder::new(Arc::new(room), format, requests, loudness)
+            .hushed_by(quiet.clone());
         let writers = recorder.writers();
         let driver = tokio::spawn(async move {
             recorder
@@ -278,6 +286,7 @@ impl Live {
         Self {
             writers,
             control,
+            quiet,
             stop: Some(stop),
             kept,
             driver,
@@ -668,6 +677,15 @@ async fn a_microphone_that_sends_only_zeros_is_said_out_loud() {
             .await;
         assert!(from.elapsed() >= crate::silence::FROM_THE_START);
         assert_eq!(live.state(), SessionState::Recording, "it records on");
+        // The person knows, and the recorder says that it heard them.
+        live.quiet.ask();
+        live.until_so("an answer", |live| {
+            let kept = live.kept.lock().expect("kept");
+            kept.events
+                .iter()
+                .any(|event| matches!(event, RecordingEvent::WarningChanged { quiet: true, .. }))
+        })
+        .await;
         is_muted.store(false, Ordering::SeqCst);
         let ended = |event: &RecordingEvent| matches!(event, RecordingEvent::WarningEnded { .. });
         live.until_so("an end", |live| {

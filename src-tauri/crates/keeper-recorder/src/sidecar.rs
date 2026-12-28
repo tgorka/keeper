@@ -637,6 +637,16 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
                         code = %code,
                         "recording warning: {message}"
                     ),
+                    RecordingEvent::WarningChanged {
+                        code,
+                        message,
+                        quiet,
+                    } => tracing::warn!(
+                        target: "keeper::recording",
+                        code = %code,
+                        quiet,
+                        "recording warning goes on: {message}"
+                    ),
                     RecordingEvent::WarningEnded { code, message, .. } => tracing::warn!(
                         target: "keeper::recording",
                         code = %code,

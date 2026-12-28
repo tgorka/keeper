@@ -22,6 +22,7 @@ import {
   startGate,
 } from "@/components/layout/recording-pane";
 import { ActiveRecordingBanner } from "@/components/recording/active-recording-banner";
+import { useLidQuestion } from "@/components/recording/lid-question";
 import { RecordingAudioControls } from "@/components/recording/recording-audio-controls";
 import { RecordingSourcePicker } from "@/components/recording/recording-source-picker";
 import { RecordingWebcamControls } from "@/components/recording/recording-webcam-controls";
@@ -42,7 +43,7 @@ import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { notesVaultsStore, setActiveVault } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
 import { systemAudioEnabled, useSystemAudioEnabled } from "@/lib/stores/recording-audio";
-import { micDeviceId, micEnabled, useMicEnabled } from "@/lib/stores/recording-mic";
+import { micDeviceId, useMicEnabled } from "@/lib/stores/recording-mic";
 import {
   ensureRecordingSettingsHydrated,
   useRecordingSettings,
@@ -269,15 +270,15 @@ function RecorderControls({
   // so the disk names it too. A block moved or removed meanwhile keeps its
   // `record = "new"` and says so — the recording then gets its own note when
   // it stops.
-  const begin = async () => {
+  const begin = async (microphone: boolean) => {
     const at = notePath();
     if (at === null || profileId === "") return;
     setUnnamed(false);
     const started = await start(
       selectedRecordingTarget(),
       systemAudioEnabled(),
-      micEnabled(),
-      micDeviceId(),
+      microphone,
+      microphone ? micDeviceId() : null,
       webcamEnabled(),
       cameraDeviceId(),
       noteLink === null ? undefined : { title: noteLink },
@@ -298,6 +299,7 @@ function RecorderControls({
       setUnnamed(true);
     }
   };
+  const lid = useLidQuestion((microphone) => void begin(microphone));
 
   const banner =
     status.state === "failed" ? (
@@ -307,9 +309,7 @@ function RecorderControls({
         onStop={() => {
           void stop();
         }}
-        onRestart={() => {
-          void begin();
-        }}
+        onRestart={lid.start}
         onDismiss={() => {
           void acknowledge();
         }}
@@ -352,13 +352,7 @@ function RecorderControls({
     const place = settings?.destinationProfileName ?? settings?.destinationDir ?? null;
     startRow = (
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
-        <Button
-          type="button"
-          disabled={!canStart}
-          onClick={() => {
-            void begin();
-          }}
-        >
+        <Button type="button" disabled={!canStart} onClick={lid.start}>
           {START_RECORDING_LABEL}
         </Button>
         {place !== null && (
@@ -402,6 +396,7 @@ function RecorderControls({
         </div>
       )}
       {banner}
+      {lid.question}
       {body}
     </section>
   );

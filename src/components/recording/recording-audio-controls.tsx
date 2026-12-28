@@ -50,6 +50,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { logFailure } from "@/lib/failure";
 import { requestMicrophonePermission, type TccPermission } from "@/lib/ipc/client";
+import { LID_TITLE, lidSentence } from "@/lib/recording-lid";
 import { setSystemAudioEnabled, useSystemAudioEnabled } from "@/lib/stores/recording-audio";
 import {
   ensureCaptureSourcesHydrated,
@@ -70,7 +71,6 @@ import {
   useRecordingSettingsWriter,
 } from "@/lib/stores/recording-settings";
 import { useRecordingSources } from "@/lib/stores/recording-source";
-import { LID_TITLE, lidSentence } from "./lid-question";
 
 /** The Switch's label (recording voice: content-audio, not a device). */
 export const SYSTEM_AUDIO_LABEL = "System audio";

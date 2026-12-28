@@ -108,6 +108,14 @@ pub enum RecordingEvent {
         /// path, token, or media bytes).
         message: String,
     },
+    /// An alarm ([`alarm_of`]) goes on, and what is shown of it changes: the computer plays
+    /// after all, or the person knows. Nobody is called for it, as a warning would do.
+    WarningChanged {
+        code: String,
+        message: String,
+        /// The person knows, as the recorder has it.
+        quiet: bool,
+    },
     /// What a [`RecordingEvent::Warning`] of this code said is over: the microphone sends
     /// sound again. Legal where a warning is, and as little a change of state.
     WarningEnded {
@@ -239,8 +247,11 @@ impl RecordingSession {
         // is rejected like any other misplaced event; the shell's sink drops
         // the rejection best-effort, so a late warning never resurrects a
         // settled session.
-        // The end of one is the next thing said, and as little a change of state.
-        if let E::Warning { message, .. } | E::WarningEnded { message, .. } = &event {
+        // What becomes of one is the next thing said, and as little a change of state.
+        if let E::Warning { message, .. }
+        | E::WarningChanged { message, .. }
+        | E::WarningEnded { message, .. } = &event
+        {
             return match self.state {
                 S::Recording | S::Rotating | S::Paused | S::Stopping => {
                     self.warning = Some(message.clone());
@@ -299,6 +310,7 @@ fn event_label(event: &RecordingEvent) -> &'static str {
         RecordingEvent::Paused => "paused",
         RecordingEvent::SegmentClosed { .. } => "segmentClosed",
         RecordingEvent::Warning { .. } => "warning",
+        RecordingEvent::WarningChanged { .. } => "warningChanged",
         RecordingEvent::WarningEnded { .. } => "warningEnded",
         RecordingEvent::Stopping => "stopping",
         RecordingEvent::Finalized => "finalized",
@@ -385,6 +397,7 @@ impl RecordingClock {
             RecordingEvent::PreflightStarted
             | RecordingEvent::SegmentRotating
             | RecordingEvent::Warning { .. }
+            | RecordingEvent::WarningChanged { .. }
             | RecordingEvent::WarningEnded { .. } => {}
         }
     }
@@ -409,8 +422,11 @@ fn segment_length_ms(pts_start: Option<f64>, pts_end: Option<f64>) -> Option<u64
 /// - `"event":"segmentClosed"` + `"index":<u32>` — [`RecordingEvent::SegmentClosed`].
 /// - `"event":"warning"` + `"code"`/`"message"` — [`RecordingEvent::Warning`]
 ///   (Story 19.4; both fields best-effort, defaulted when missing/blank).
+/// - `"event":"warningChanged"` + `"code"`/`"message"`/`"quiet"` —
+///   [`RecordingEvent::WarningChanged`]; one without a code or a message is dropped, since
+///   what stands is then as good.
 /// - `"event":"warningEnded"` + `"code"`/`"message"`/`"seconds"` —
-///   [`RecordingEvent::WarningEnded`], read as leniently.
+///   [`RecordingEvent::WarningEnded`], read as leniently as a warning.
 /// - `"event":"error"` + `"message":"<m>"` — [`RecordingEvent::Failed`].
 ///
 /// Anything else (unknown `event`, unknown `state`, missing/mistyped field, non-JSON)
@@ -482,22 +498,19 @@ pub fn parse_event(line: &str) -> Option<RecordingEvent> {
                 .to_owned();
             Some(RecordingEvent::Warning { code, message })
         }
-        "warningEnded" => {
-            let said = |key: &str| {
-                obj.get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|text| !text.trim().is_empty())
-                    .map(str::to_owned)
-            };
-            Some(RecordingEvent::WarningEnded {
-                code: said("code").unwrap_or_else(|| "unknown".to_owned()),
-                message: said("message").unwrap_or_else(|| "The sound is back".to_owned()),
-                seconds: obj
-                    .get("seconds")
-                    .and_then(serde_json::Value::as_f64)
-                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0),
-            })
-        }
+        "warningChanged" => Some(RecordingEvent::WarningChanged {
+            code: words(obj, "code")?,
+            message: words(obj, "message")?,
+            quiet: obj.get("quiet").and_then(serde_json::Value::as_bool) == Some(true),
+        }),
+        "warningEnded" => Some(RecordingEvent::WarningEnded {
+            code: words(obj, "code").unwrap_or_else(|| "unknown".to_owned()),
+            message: words(obj, "message").unwrap_or_else(|| "The sound is back".to_owned()),
+            seconds: obj
+                .get("seconds")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0),
+        }),
         "error" => {
             // A malformed / absent `message` must NOT swallow the failure — surface a
             // `Failed` with a generic, non-secret fallback so the machine still reaches
@@ -3343,6 +3356,14 @@ pub const MIC_SILENT_CODE: &str = "micSilent";
 /// It does, and the computer has played nothing since either.
 pub const NOTHING_HEARD_CODE: &str = "nothingHeard";
 
+/// The text under `key`, where there is any but blanks.
+fn words(line: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    line.get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// Post the native notification for an alarm ([`alarm_of`]), each time it is said.
 ///
 /// macOS may keep every notification back while the screen is recorded, so this is never
@@ -3837,6 +3858,22 @@ mod tests {
                 ("unknown".to_owned(), "The sound is back".to_owned(), None)
             );
         }
+
+        // What changes of an alarm says nothing without both its words.
+        assert_eq!(
+            parse_event(
+                r#"{"event":"warningChanged","code":"nothingHeard","message":"m","quiet":true}"#
+            ),
+            Some(RecordingEvent::WarningChanged {
+                code: NOTHING_HEARD_CODE.to_owned(),
+                message: "m".to_owned(),
+                quiet: true,
+            })
+        );
+        assert_eq!(
+            parse_event(r#"{"event":"warningChanged","quiet":true}"#),
+            None
+        );
 
         let end = || RecordingEvent::WarningEnded {
             code: MIC_SILENT_CODE.to_owned(),
