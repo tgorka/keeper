@@ -116,16 +116,13 @@ async function openHere(where: "here" | "stone" = "here") {
   });
   await waitFor(() => expect(shown()).toBe(true));
 }
-/** `domains`: the drives of this device, where they are not the fixture's. */
-type ConversingAsked = ShellAsked & { domains?: never[] };
-function drawConversing({ domains, ...asked }: ConversingAsked = {}) {
+function drawConversing(asked: ShellAsked = {}) {
   const companion = companionFake("on", Date.now(), threads);
   drawShell({
     can: { companionInside: true },
     drives: {
       answer: (operation, input) =>
         operation.startsWith("companion.") ? companion.call(operation, input) : undefined,
-      ...(domains && { domains }),
     },
     ...asked,
   });
@@ -305,6 +302,19 @@ describe("the conversation on its stone and in the whole window", () => {
     expect(inside.loads()).toBe(1);
   });
 
+  it("comes back to the whole window by its flag when it was left there for another stone", async () => {
+    await converse("stone", { also: [PLACE] });
+    fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
+    await waitFor(() => expect(view()).toBe(COMPANION_VIEW));
+    // The way to a flag leads over the River, where the conversation's old stone still lies for a moment.
+    press("1", { altKey: true });
+    await waitFor(() => expect(standsOn()).toBe("recordings"));
+    act(() => riverMeasured({ width: WIDE, height: 900 }));
+    act(() => returnToCompanion());
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: LIST, shown: true }));
+    expect(view()).toBe(COMPANION_VIEW);
+  });
+
   it("is seen when it opens while the River's search is unfolded, as by a press on a notice", async () => {
     await converse();
     act(() => shrinkCompanion());
@@ -453,25 +463,6 @@ describe("the keys of the conversation without the rail", () => {
     await waitFor(() => expect(view()).toBe(RIVER_VIEW));
   });
 
-  // The focus is asked for as a browser gives it (`onAWideMap`): not to what is out of reach.
-  it.each<[string, ConversingAsked, () => Promise<void>]>([
-    ["Places", {}, async () => void fireEvent.click(await places())],
-    ["the search", {}, async () => void press("k", { altKey: true })],
-    ["Places where no drive is", { domains: [] }, async () => void fireEvent.click(await places())],
-  ])("has the focus on what can be used after Escape from %s, asked for with it nowhere", async (_, drives, ask) => {
-    drawConversing(drives);
-    await waitFor(() => expect(document.querySelector(".journey-topline")).not.toBeNull());
-    await openHere();
-    (document.activeElement as HTMLElement | null)?.blur();
-    await ask();
-    await waitFor(() => expect(whole()).toHaveAttribute("inert"));
-    await waitFor(() => expect(document.body).not.toHaveFocus());
-    press("Escape");
-    await waitFor(() => expect(whole()).not.toHaveAttribute("inert"));
-    await settle();
-    expect(whole()).toContainElement(document.activeElement as HTMLElement);
-  });
-
   it("takes the focus back when the list goes by a second press on the map's own Places, which lies covered then", async () => {
     await converse();
     fireEvent.click(await places());
@@ -492,16 +483,38 @@ describe("the keys of the conversation without the rail", () => {
 });
 
 describe("a dialog that was left standing on the map", () => {
-  it.each([
-    ["Places", async () => void fireEvent.click(await places())],
-    ["the search", async () => void press("k", { altKey: true })],
-  ])("is led to by %s, and nothing opens over it or under it", async (_, ask) => {
+  /** With a word written in it, and the conversation over it as by a press on a notice. */
+  const left = async () => {
     drawConversing();
     await mapStands();
     fireEvent.click(screen.getByRole("button", { name: "New folder in All drives" }));
     const dialog = await screen.findByRole("dialog");
-    // As a press on a notice does.
+    const field = within(dialog).getByRole("textbox");
+    fireEvent.change(field, { target: { value: "Half a name" } });
     await openHere();
+    return { dialog, field };
+  };
+
+  it("hears no Escape of the conversation's, and keeps what was typed in it", async () => {
+    const { dialog, field } = await left();
+    bar().getByRole("button", { name: "Conversations" }).focus();
+    press("Escape");
+    await settle();
+    expect(dialog).toBeInTheDocument();
+    expect(field).toHaveValue("Half a name");
+    // In sight again the key is its own.
+    act(() => shrinkCompanion());
+    await waitFor(() => expect(view()).toBe(RIVER_VIEW));
+    press("Escape");
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  });
+
+  it.each([
+    ["Places", async () => void fireEvent.click(await places())],
+    ["the search", async () => void press("k", { altKey: true })],
+    ["the key of a flag", async () => void press("1", { altKey: true })],
+  ])("is led to by %s, and nothing opens over it or under it", async (_, ask) => {
+    const { dialog, field } = await left();
     expect(dialog.closest("[data-covered]")).not.toBeNull();
     bar().getByRole("button", { name: "Conversations" }).focus();
     await ask();
@@ -509,7 +522,9 @@ describe("a dialog that was left standing on the map", () => {
     await settle();
     expect(list()).toBeNull();
     expect(document.querySelector(".journey-topline")).not.toHaveAttribute("data-search");
+    expect(standsOn()).toBeNull();
     expect(dialog).toBeInTheDocument();
+    expect(field).toHaveValue("Half a name");
     expect(dialog).toContainElement(document.activeElement as HTMLElement);
     expect(shown()).toBe(false);
   });

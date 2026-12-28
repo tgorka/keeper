@@ -912,8 +912,10 @@ export function followCompanionInside(): () => void {
       setState({ cameFrom: before.view, fromStone, stood: "here" });
     }
     if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
-    // The stone lies mounted under every view, so it is not come to stand anew when it is in sight again.
-    if (view === RIVER_VIEW && before.view !== view && getState().onStone)
+    // The stone lies mounted under every view, so it is not come to stand anew when it is in sight again. Only `Shrink` leads back to it
+    // (`full` is over then): whoever goes anywhere else from the whole window passes the River too, with the old stone still on it.
+    const { onStone, full } = getState();
+    if (view === RIVER_VIEW && before.view !== view && onStone && !full)
       setState({ stood: "stone" });
     if (view !== before.view) hideIfNotStanding();
   });
