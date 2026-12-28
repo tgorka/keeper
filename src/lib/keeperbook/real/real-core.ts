@@ -107,6 +107,9 @@ class Relay {
     const server = createServer((near) => {
       if (!relay.open) return void near.destroy();
       const far = createConnection({ host: to.hostname, port: Number(to.port) });
+      const silence = () => void far.unpipe(near);
+      relay.lines.add(silence);
+      near.on("close", () => relay.lines.delete(silence));
       for (const [one, other] of [
         [near, far],
         [far, near],
@@ -117,6 +120,14 @@ class Relay {
         if (one === near) {
           near.on("data", (part) => {
             if (relay.deafTo !== null && part.includes(relay.deafTo)) near.destroy();
+            if (relay.muteTo !== null && part.includes(relay.muteTo)) {
+              relay.muteTo = null;
+              far.unpipe(near);
+              // Before the network goes nothing is heard over the other lines either.
+              if (relay.cutAfter) for (const silence of relay.lines) silence();
+              // The server has it by then.
+              setTimeout(() => (relay.cutAfter ? relay.cut() : near.destroy()), 700);
+            }
           });
         }
         one.on("close", () => {
@@ -135,6 +146,11 @@ class Relay {
 
   /** Whoever says this to the server has the line drop, and no answer; `null`: everything goes through. */
   deafTo: string | null = null;
+  /** Whoever says this next is heard, and gets no answer; with {@link cutAfter} the line is cut after it. */
+  muteTo: string | null = null;
+  cutAfter = false;
+  /** Stops what the server says, line by line. */
+  private readonly lines = new Set<() => void>();
 
   cut(): void {
     this.open = false;
@@ -467,6 +483,12 @@ export class RealCore {
   /** One question of the core never reaches the server, however often it is asked; the rest does. */
   neverAsks(operation: string | null): void {
     this.relay.deafTo = operation;
+  }
+
+  /** The server does what is asked next with this operation, and its answer is lost; `cut`: and the network with it. */
+  losesAnswerOf(operation: string, cut = false): void {
+    this.relay.cutAfter = cut;
+    this.relay.muteTo = operation;
   }
 
   /** The replica is lost under the running app, with all that waited in it, and an empty one takes its place. */
