@@ -149,6 +149,9 @@ pub struct JobAnswer {
     pub note: Option<String>,
     /// Whether this device's person may cancel the job now.
     pub can_cancel: bool,
+    /// It failed, and the same job succeeded since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made_good: bool,
     // As `keeper-jobs`' `WorkflowJobVm` has it; not spelled out, for a description stays short (B3).
     /// A workflow run's step, question and result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
