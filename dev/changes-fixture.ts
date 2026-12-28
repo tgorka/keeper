@@ -130,10 +130,17 @@ export function changesFixture(
         "update_node",
         [recordings],
         { ...relies, set_properties: { "okf:extra": { keeper: { view: { sort: "date" } } } } },
+        { old: { set_properties: { "okf:extra": { keeper: { view: { sort: "title" } } } } } },
+      ),
+      // The same, and a word of the person's own would be lost with it.
+      op(
+        "update_node",
+        [named("Ferries", "Collection")],
+        { ...relies, set_properties: { "okf:extra": { keeper: { view: { sort: "date" } } } } },
         {
           old: {
             set_properties: {
-              "okf:extra": { keeper: { view: { sort: "title", rows: 40 } }, note: "by hand" },
+              "okf:extra": { keeper: { view: { sort: "title" } }, note: "by hand" },
             },
           },
         },
