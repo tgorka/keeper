@@ -1042,6 +1042,7 @@ fn slowly(dir: &Path, replica: Arc<dyn Replica>) -> Arc<Indexes> {
         server: SERVER.to_owned(),
         source,
         default: None,
+        is_default_away: false,
         file: dir.join("tgdrive.sqlite.search"),
         texts: Arc::new(Slowly(dir.to_owned())),
         embedder: None,

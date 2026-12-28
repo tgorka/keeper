@@ -807,6 +807,11 @@ pub struct WaitingStale {
     pub entries: Vec<StaleWaiting>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blind_windows: Vec<BlindWindow>,
+    /// Those of `entries` whose copy did not open when they were left: nobody
+    /// knows what waits in it, so nothing of it and nothing beside it is
+    /// deleted. Kept here, for a change of person empties `domains.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened: Vec<StaleWaiting>,
 }
 
 /// What the server last said about this device: whether it did not know it
@@ -902,12 +907,34 @@ impl WaitingStale {
         true
     }
 
+    /// [`WaitingStale::mark`], of a database left with a copy that did not open.
+    pub fn mark_unopened(&mut self, database: &str, actor_id: &str) {
+        self.mark(database, actor_id);
+        if !self.is_unopened(database, actor_id) {
+            self.unopened.push(StaleWaiting {
+                database: database.to_owned(),
+                actor_id: actor_id.to_owned(),
+            });
+            self.unopened.sort();
+        }
+    }
+
+    /// Whether `actor_id` left `database` with a copy that did not open.
+    #[must_use]
+    pub fn is_unopened(&self, database: &str, actor_id: &str) -> bool {
+        self.unopened
+            .iter()
+            .any(|entry| entry.database == database && entry.actor_id == actor_id)
+    }
+
     /// Clear `(database, actor_id)` once its waiting directory has been drained
     /// cleanly. Returns `true` if removed.
     pub fn clear(&mut self, database: &str, actor_id: &str) -> bool {
+        let others =
+            |entry: &StaleWaiting| !(entry.database == database && entry.actor_id == actor_id);
         let before = self.entries.len();
-        self.entries
-            .retain(|entry| !(entry.database == database && entry.actor_id == actor_id));
+        self.entries.retain(others);
+        self.unopened.retain(others);
         self.entries.len() != before
     }
 

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::{ToSqlOutput, Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -1911,6 +1912,14 @@ fn image_in_memory(bytes: &[u8]) -> rusqlite::Result<Connection> {
     Ok(img)
 }
 
+/// keeper: whether the file at `path` is empty or missing while its `-wal` is
+/// not. This client writes a database's first pages before it turns WAL on, so
+/// that is never a new replica.
+fn wal_outlived_its_file(path: &str) -> bool {
+    let size = |path: &str| std::fs::metadata(path).map_or(0, |file| file.len());
+    !path.is_empty() && path != ":memory:" && size(path) == 0 && size(&format!("{path}-wal")) > 0
+}
+
 /// Open a replica file. On a browser worker the file must recover a hot
 /// journal before any statement reads it: `wasm_vfs` replaces the installed
 /// OPFS VFS's reserved lock callback before the connection opens its file. A
@@ -1925,6 +1934,13 @@ fn open_replica(path: &str) -> Result<Connection, String> {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     if browser {
         crate::wasm_vfs::disable_foreign_lock_check()?;
+    }
+    // keeper: SQLite takes an empty or missing file for a new database, and
+    // deletes the `-wal` beside it with every commit that is only there.
+    if !browser && wal_outlived_its_file(path) {
+        return Err(format!(
+            "client.storage_corrupt: db {path:?} is empty or gone, and its -wal still holds commits"
+        ));
     }
     let conn = Connection::open(path).map_err(|e| format!("open db {path:?}: {e}"))?;
     if browser {
@@ -2001,6 +2017,15 @@ impl SyncClient {
         // even created, so a rejected constructor leaves no file behind.
         parse_schema_json(schema_json)?;
         let conn = open_replica(path)?;
+        // keeper: the last connection to close writes the `-wal` into the
+        // database and deletes it, also where the database is damaged and
+        // nothing of it was read. Until startup succeeded it must not.
+        let keep_wal = |conn: &Connection, keep: bool| {
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep)
+                .map(|_| ())
+                .map_err(|error| format!("configure db {path:?} checkpoint on close: {error}"))
+        };
+        keep_wal(&conn, true)?;
         // A file-backed native client uses an independent read connection for
         // latency-critical snapshots. WAL is SQLite's intended reader/writer
         // concurrency mode: a view read never holds a rollback-journal lock
@@ -2031,6 +2056,7 @@ impl SyncClient {
                 );
             }
         }
+        keep_wal(&client.conn, false)?;
         Ok(client)
     }
 

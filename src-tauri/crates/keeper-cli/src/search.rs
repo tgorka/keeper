@@ -99,6 +99,8 @@ fn domains(
             server: server.to_owned(),
             source: source.clone(),
             default: general.cloned(),
+            // `--home` names one that opened, or there is none.
+            is_default_away: false,
             file: file(state, &source.database),
             texts: Arc::new(HeldTexts::new(state, server, source, bringing)),
             embedder: embedder.clone(),
