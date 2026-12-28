@@ -15,6 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::origin::PanelOrigins;
 use crate::saved::KeptWhy;
 
 /// The codec every stored blob is written by.
@@ -207,6 +208,9 @@ pub struct SurfaceRow {
     /// been seen to read; 0, there is none. Until it is read the agent changes
     /// nothing (D-125). Local only.
     pub unread_restore: u64,
+    /// Who drew it, as it was told (A2UI/AD-19). Local only, and one that cannot
+    /// be read is not known: it takes nothing of the surface with it.
+    pub origins: PanelOrigins,
 }
 
 /// A surface's state snapshot: the codec's bytes and the version they hold.
@@ -274,6 +278,8 @@ pub struct KeptState {
     /// The clock when it was kept.
     pub kept_at_ms: u64,
     pub wire_authored: bool,
+    /// Who drew it, as it was told.
+    pub origins: PanelOrigins,
     pub content: KeptContent,
     /// Present for a [`KeptWhy::RestoredOver`] backup that returned an `undo`
     /// id: the originating surface's post-restore `(epoch, definition_rev,
@@ -368,6 +374,8 @@ pub struct KeptWhole {
     pub state: Option<String>,
     /// A snapshot and the deltas after it, in order.
     pub blobs: Vec<Vec<u8>>,
+    /// Who drew it, as it was told: nothing also where that cannot be read.
+    pub origins: PanelOrigins,
     /// The queried [`TypedOwner`]'s unsent typed text as JSON, if any was kept
     /// with this state; always `None` for any other owner.
     pub typed: Option<String>,
@@ -411,9 +419,13 @@ pub enum Change {
     },
     /// Keep a panel's state, before the change of the same commit that removes
     /// or replaces it. The kept ones past a bound of `limits.json` go in the same
-    /// transaction, those of the lowest [`KeptWhy::weight`] first and of these the
-    /// oldest. One of the highest weight is there once this is committed: a
-    /// backend that cannot keep it fails the commit. What is `a2uiKeptTtlMs` old
+    /// transaction. What the person saved ([`KeptWhy::Saved`]) and all others have the
+    /// states of a panel and the panels each for themselves, and the bytes together.
+    /// The last to go is what this commit leaves of a panel that goes or that a person
+    /// replaces, then what the person saved, then typed text, a higher
+    /// [`KeptWhy::weight`] and the newer. The way back of a restore
+    /// and what the person saves are there once this is committed: a backend that
+    /// cannot keep one fails the commit. What is `a2uiKeptTtlMs` old
     /// goes as well. This and those below are this device's alone: a replicating
     /// backend hands nothing of them on.
     KeepState(KeptState),

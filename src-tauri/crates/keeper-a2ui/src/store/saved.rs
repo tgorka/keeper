@@ -9,7 +9,8 @@
 //! only tells that somebody changed it. No owner token, no action and no
 //! secret field is ever written into one; unsent typed text is left out by
 //! default and included only when the person opts in via `include_typed: true`,
-//! and nothing of a file's content is logged.
+//! the id of the T3 conversation it was drawn in only where the person's window
+//! asks for it, and nothing of a file's content is logged.
 
 use std::collections::BTreeSet;
 
@@ -20,8 +21,8 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
 use keeper_a2ui_api::{
-    reason, Change, KeptState, KeptWhole, OwnerSnapshot, SnapshotRow, StateCodec, SurfaceRow,
-    TypedOwner, UndoTarget, LIMITS,
+    reason, Change, KeptState, KeptWhole, OwnerSnapshot, PanelOrigins, SavedWord, SnapshotRow,
+    StateCodec, SurfaceRow, TypedOwner, UndoTarget, LIMITS,
 };
 use keeper_graph_protocol::{okf, tag};
 use loro::LoroDoc;
@@ -37,6 +38,7 @@ use super::{
 };
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
+use crate::origin;
 use crate::validate::{self, Validators};
 
 /// The member that holds a file's own digest, and is no part of it.
@@ -435,6 +437,12 @@ pub(super) struct Reading {
     /// Originating `(surface_id, UndoTarget)` when the source is an Undo backup
     /// (`KeptWhy::RestoredOver`) with a recorded post-restore target.
     terminal_undo: Option<(String, UndoTarget)>,
+    /// The person kept it themselves (`KeptWhy::Saved`): it stays in the list when
+    /// it is drawn in the place of its panel, as a file of it stays.
+    by_person: bool,
+    /// Who drew it as the store itself remembers it, of a state it kept; `None` of
+    /// a file, which says that itself.
+    kept: Option<PanelOrigins>,
 }
 
 impl Reading {
@@ -446,8 +454,11 @@ impl Reading {
                     .map(|target| (kept.row.surface_id.clone(), target))
             })
             .flatten();
+        let by_person = kept.row.why == KeptWhy::Saved;
+        let origins = kept.origins.clone();
         let (panel, parts) = saved_of(kept);
         Self {
+            kept: Some(origins),
             refused: panel
                 .is_none()
                 .then(|| A2uiError::refuse(reason::SAVED_DAMAGED, "the kept state cannot be read")),
@@ -455,6 +466,7 @@ impl Reading {
             parts,
             changed: false,
             terminal_undo,
+            by_person,
         }
     }
 
@@ -465,6 +477,8 @@ impl Reading {
             changed: false,
             refused: Some(error),
             terminal_undo: None,
+            by_person: false,
+            kept: None,
         }
     }
 
@@ -499,6 +513,13 @@ impl Reading {
             .into_iter()
             .filter(|(key, _)| MEMBERS.contains(&key.as_str()))
             .collect();
+        // An `origin` is an object or it is damage; what is in it is read by its
+        // own rule, and what is none is not known.
+        let mut known = known;
+        if let Some(Value::Object(held)) = known.get("origin") {
+            let origin = origin::of_object(held).and_then(|read| serde_json::to_value(read).ok());
+            known.insert("origin".to_owned(), origin.unwrap_or(Value::Null));
+        }
         // `tags`, whenever present, must be a JSON array (`null` is not a list);
         // `typed`, whenever present, must be a JSON object (`null` is not a map).
         let tags_ok = known.get("tags").is_none_or(Value::is_array);
@@ -538,6 +559,8 @@ impl Reading {
             changed,
             refused,
             terminal_undo: None,
+            by_person: false,
+            kept: None,
         }
     }
 }
@@ -843,9 +866,11 @@ impl Store {
     /// `a2ui.state_export`: a live surface as the text of one `*.panel.json`
     /// file. It writes no file, and it says to an agent what
     /// `a2ui.state_snapshot` says to it, with the panel's id and slot: no
-    /// owner token, no action, and no unsent typed text unless the person
-    /// explicitly opts in via `include_typed: true` (secret fields are never
-    /// written).
+    /// owner token, no action, the name its agent gave itself, and only where the
+    /// person asks for them unsent typed text (`include_typed: true`; secret fields
+    /// are never written) and the conversation's id (`include_conversation_id:
+    /// true`). Nobody here knows who reads the place the text goes to, so an agent's
+    /// has no id either, not even its own.
     ///
     /// # Errors
     /// As [`Store::state_get`]; `a2ui_tags`; `a2ui_json_depth` for a state nested deeper
@@ -867,6 +892,12 @@ impl Store {
             return Err(A2uiError::refuse(
                 reason::TYPED,
                 "only the person chooses whether a saved state includes unsent typing",
+            ));
+        }
+        if caller == Caller::Agent && input.include_conversation_id.is_some() {
+            return Err(A2uiError::refuse(
+                reason::ORIGIN,
+                "only the person chooses whether a saved state names its conversation",
             ));
         }
         let tags = match &input.tags {
@@ -910,7 +941,13 @@ impl Store {
                 slot: definition.slot.clone(),
                 components: definition.components.clone(),
                 state: LoroCodec::state(&live.doc),
-                origin: None,
+                origin: match caller {
+                    Caller::Person => live.origin(),
+                    Caller::Agent => origin::of_the_panel(&live.row.origins),
+                }
+                .and_then(|told| {
+                    origin::in_a_file(told, input.include_conversation_id == Some(true))
+                }),
                 typed,
                 digest: None,
             };
@@ -1292,8 +1329,9 @@ impl Store {
                 // A kept state that is drawn in the place of its panel is live again
                 // and kept no more for this owner (while preserving the row if
                 // another account holds `kept_typed` on it). A look beside takes
-                // nothing.
-                let taken = input.kept_id.as_ref().map(|kept_id| Change::TakeKept {
+                // nothing, and what the person kept themselves stays.
+                let taken = input.kept_id.as_ref().filter(|_| !reading.by_person);
+                let taken = taken.map(|kept_id| Change::TakeKept {
                     kept_id: kept_id.clone(),
                     owner: initial_owner.owner.clone(),
                 });
@@ -1304,6 +1342,7 @@ impl Store {
                     declared,
                     taken,
                     reading.terminal_undo.as_ref(),
+                    reading.kept,
                     &initial_owner,
                 )?
             } else {
@@ -1328,7 +1367,9 @@ impl Store {
     /// its kept id is what undoes this; where it cannot be kept nothing happens. A
     /// dismissed surface has none.
     ///
-    /// The surface stays what it is: its token, its marks and its slot. An agent
+    /// The surface stays what it is: its token, its marks and its slot. What was
+    /// told of who drew it stays too, and stands behind what the saved state says
+    /// until the agent draws anew ([`origin::put_here`]). An agent
     /// that has the token finds `surface_restored` in the action log, and changes
     /// nothing until it has read that ([`Live::heard`]).
     #[allow(
@@ -1343,6 +1384,7 @@ impl Store {
         declared: &[&str],
         taken: Option<Change>,
         terminal_undo: Option<&(String, UndoTarget)>,
+        kept: Option<PanelOrigins>,
         initial_owner: &OwnerSnapshot,
     ) -> Result<(u64, Option<String>), A2uiError> {
         let mut inner = self.write()?;
@@ -1366,6 +1408,7 @@ impl Store {
             .then(|| plan.kept.as_ref().map(|kept| kept.kept_id.clone()))
             .flatten();
         let mut row = SurfaceRow {
+            origins: origin::put_here(&live.row, panel.origin, kept),
             title: panel.title,
             definition_rev: plan.definition_rev,
             definition: Some(plan.text),
@@ -1494,6 +1537,12 @@ impl Store {
             panel_id: panel.panel_id,
             restored: true,
             unread_restore: 0,
+            // Nobody told of this panel: what is known is what the file, or the
+            // kept state, says.
+            origins: PanelOrigins {
+                own: None,
+                saved: Some(SavedWord(panel.origin)),
+            },
         };
         let restored_typed = panel
             .typed

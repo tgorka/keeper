@@ -190,8 +190,13 @@ struct Handshake {
 }
 
 /// Dial `socket`, refuse a listener that is not this user's, say `hello`
-/// as `name`, and read the server's: what [`Client`] and [`RawLink`] share.
-async fn handshake(socket: &Path, name: &str) -> Result<Handshake, ClientError> {
+/// as `name`, started in the T3 conversation `t3_thread` if any, and read the
+/// server's: what [`Client`] and [`RawLink`] share.
+async fn handshake(
+    socket: &Path,
+    name: &str,
+    t3_thread: Option<&str>,
+) -> Result<Handshake, ClientError> {
     let stream = UnixStream::connect(socket)
         .await
         .map_err(ClientError::Connect)?;
@@ -204,6 +209,7 @@ async fn handshake(socket: &Path, name: &str) -> Result<Handshake, ClientError> 
     let hello = ClientFrame::Hello(ClientHello {
         wire: vec![WIRE_V1.to_owned()],
         client: Some(name.to_owned()),
+        t3_thread: t3_thread.map(str::to_owned),
     });
     write
         .write_all(&line(&hello))
@@ -269,7 +275,7 @@ impl RawLink {
             write,
             hello,
             hello_line,
-        } = handshake(socket, name).await?;
+        } = handshake(socket, name, None).await?;
         let limit = usize::try_from(hello.max_line_bytes)
             .unwrap_or(MAX_LINE_BYTES)
             .min(MAX_LINE_BYTES);
@@ -333,18 +339,32 @@ impl RawWriter {
 impl Client {
     /// Check `data_dir` and its `wire/` as the server does, then connect.
     pub async fn connect(data_dir: &Path, name: &str) -> Result<Self, ClientError> {
+        Self::connect_from(data_dir, name, None).await
+    }
+
+    /// [`Self::connect`] of a client started in the T3 conversation
+    /// `t3_thread` ([`ClientHello::t3_thread`]).
+    pub async fn connect_from(
+        data_dir: &Path,
+        name: &str,
+        t3_thread: Option<&str>,
+    ) -> Result<Self, ClientError> {
         let socket = check_for_dial(data_dir).map_err(ClientError::Place)?;
-        Self::connect_socket(&socket, name).await
+        Self::over(&socket, name, t3_thread).await
     }
 
     /// Connect to `socket` itself (no directory check; the peer check stays).
     pub async fn connect_socket(socket: &Path, name: &str) -> Result<Self, ClientError> {
+        Self::over(socket, name, None).await
+    }
+
+    async fn over(socket: &Path, name: &str, t3_thread: Option<&str>) -> Result<Self, ClientError> {
         let Handshake {
             reader,
             write,
             hello,
             ..
-        } = handshake(socket, name).await?;
+        } = handshake(socket, name, t3_thread).await?;
         let limit = usize::try_from(hello.max_line_bytes).unwrap_or(MAX_LINE_BYTES);
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {

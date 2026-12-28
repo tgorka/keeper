@@ -44,6 +44,10 @@ fn kept(store: &Store) -> Vec<String> {
 /// A data directory a keeper of schema 7 left: `orders` stands there, and `birds` was
 /// dismissed and kept.
 fn of_schema_7(clock: &std::sync::Arc<ManualClock>) -> tempfile::TempDir {
+    of_schema(7, clock)
+}
+
+fn of_schema(version: usize, clock: &std::sync::Arc<ManualClock>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("dir");
     let store = open(dir.path(), clock);
     draw(&store, "orders", "Three orders");
@@ -56,7 +60,7 @@ fn of_schema_7(clock: &std::sync::Arc<ManualClock>) -> tempfile::TempDir {
         .surface_delete(Caller::Person, birds)
         .expect("dismissed");
     drop(store);
-    crate::sqlite::back_to(7, dir.path());
+    crate::sqlite::back_to(version, dir.path());
     dir
 }
 
@@ -127,6 +131,40 @@ fn a_new_store_and_one_that_needs_no_step_leave_none() {
     assert!(
         names.iter().all(|name| !name.contains(".db.v")),
         "{names:?}"
+    );
+}
+
+/// Each step has its own copy, and one that is there of an earlier step is let be. The
+/// text typed and not sent is in the store and in no copy.
+#[test]
+fn the_step_from_schema_8_leaves_its_own_copy_without_typed_text() {
+    let clock = ManualClock::at(T0);
+    let dir = of_schema(8, &clock);
+    let earlier = file(dir.path(), "a2ui.db.v7");
+    std::fs::write(&earlier, b"of the step before").expect("a file");
+    let db = Connection::open(file(dir.path(), "a2ui.db")).expect("conn");
+    db.execute(
+        "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, updated_at_ms) \
+         SELECT surface_id, 's', 'p', '{\"/draft/a\":\"typed by hand\"}', 28, 1 FROM surface \
+         WHERE surface_id = 'orders'",
+        [],
+    )
+    .expect("typed");
+    drop(db);
+    let typed = |name: &str| -> i64 {
+        Connection::open(file(dir.path(), name))
+            .and_then(|conn| conn.query_row("SELECT COUNT(*) FROM typed", [], |r| r.get(0)))
+            .expect("rows")
+    };
+
+    let store = open(dir.path(), &clock);
+    assert_eq!(schema(&file(dir.path(), "a2ui.db.v8")), 8);
+    assert_eq!(typed("a2ui.db.v8"), 0);
+    assert_eq!(typed("a2ui.db"), 1);
+    assert_eq!(title(&store, "orders"), json!("Three orders"));
+    assert_eq!(
+        std::fs::read(&earlier).expect("there yet"),
+        b"of the step before"
     );
 }
 

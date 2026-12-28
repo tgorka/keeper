@@ -10,6 +10,20 @@
  *
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
+import type {
+  KeptListInput,
+  KeptListOutput,
+  KeptRemoveInput,
+  KeptRemoveOutput,
+  StateCheckInput,
+  StateCheckOutput,
+  StateExportInput,
+  StateExportOutput,
+  StateKeepInput,
+  StateKeepOutput,
+  SurfaceRestoreInput,
+  SurfaceRestoreOutput,
+} from "@/lib/core/gen/modules/a2ui";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiPanelKind } from "@/lib/ipc/gen/A2uiPanelKind";
 
@@ -126,6 +140,13 @@ export interface A2uiCalls {
   "a2ui.surface_delete": { input: A2uiSurfaceInput; output: A2uiSurfaceDeleteOutput };
   "a2ui.typed_keep": { input: A2uiTypedKeepInput; output: A2uiTypedKeepOutput };
   "a2ui.typed_get": { input: A2uiTypedGetInput; output: A2uiTypedGetOutput };
+  // Saved states (D-125), as the catalogue has them: only keeper's own bar calls these.
+  "a2ui.state_export": { input: StateExportInput; output: StateExportOutput };
+  "a2ui.state_check": { input: StateCheckInput; output: StateCheckOutput };
+  "a2ui.surface_restore": { input: SurfaceRestoreInput; output: SurfaceRestoreOutput };
+  "a2ui.state_keep": { input: StateKeepInput; output: StateKeepOutput };
+  "a2ui.kept_list": { input: KeptListInput; output: KeptListOutput };
+  "a2ui.kept_remove": { input: KeptRemoveInput; output: KeptRemoveOutput };
 }
 
 /** Metadata passed with each batch delivered by {@link A2uiTransport.subscribe}. */
