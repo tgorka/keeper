@@ -42,12 +42,14 @@ import {
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { LeafViewerProps } from "../leaf-viewer";
-import { FEATURE_STONE } from "../pressed";
+import { FACE_FILTER, FEATURE_STONE, SEARCH_ANSWER } from "../pressed";
 import RiverView, { resetFollowedLinksForTest } from "../river-view";
 import type { JourneyShell } from "../shell-port";
 import type { PlaceVm } from "./contract";
 
-beforeAll(() => FEATURE_STONE.load());
+beforeAll(() =>
+  Promise.all([FEATURE_STONE, FACE_FILTER, SEARCH_ANSWER].map((part) => part.load())),
+);
 
 const linux = platformStore.getState().desktop;
 beforeEach(() => {

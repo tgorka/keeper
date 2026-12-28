@@ -3,7 +3,8 @@
  * Incoming, priority bands, folders or files, `#tag` / `−#tag`, `key=value`.
  */
 import { useLayoutEffect, useRef } from "react";
-import { AddChip, BANDS, Chip, KINDS, TagChip } from "./finder";
+import { AddChip, Chip, TagChip } from "./chips";
+import { BANDS, KINDS } from "./find-rules";
 import { PRIORITY_LABEL } from "./layout";
 import { TagInput } from "./tag-input";
 import type { Finder } from "./use-finder";
