@@ -71,7 +71,22 @@ fn a_step_leaves_a_copy_that_is_the_way_back() {
     let clock = ManualClock::at(T0);
     let dir = of_schema_7(&clock);
     let (db, copy) = (file(dir.path(), "a2ui.db"), file(dir.path(), "a2ui.db.v7"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let own = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&db, own).expect("the person's alone");
+    }
     let store = open(dir.path(), &clock);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&copy)
+            .expect("a copy")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     assert_eq!(schema(&copy), 7);
     assert!(schema(&db) > 7);
     assert!(!file(dir.path(), "a2ui.db.v7.part").exists());
@@ -201,19 +216,55 @@ fn a_copy_stays_fourteen_days_from_the_first_opening_and_while_none_opens() {
     assert!(!copy.exists());
 }
 
-/// What the person removes may lie in the copy too.
+/// What passed before the step is none of the copy's days.
 #[test]
-fn a_copy_goes_with_what_the_person_removes() {
+fn a_copy_stays_fourteen_days_where_the_store_was_long_not_opened() {
     let clock = ManualClock::at(T0);
     let dir = of_schema_7(&clock);
     let copy = file(dir.path(), "a2ui.db.v7");
+    let step = T0 + 20 * DAY;
+    clock.set(step);
     let store = open(dir.path(), &clock);
-    draw(&store, "orders-2", "What an agent draws removes nothing");
-    assert!(copy.exists());
-    let input = KeptRemoveInput {
-        kept_id: Some(kept(&store)[0].clone()),
-        ..KeptRemoveInput::default()
-    };
-    store.kept_remove(&input).expect("removed");
+    for day in 1..14 {
+        clock.set(step + day * DAY);
+        kept(&store);
+        assert!(copy.exists(), "day {day}");
+    }
+    clock.set(step + 15 * DAY);
+    kept(&store);
     assert!(!copy.exists());
+}
+
+/// What the person removes may lie in the copy too, and is not said to be gone while it does.
+/// A newer store they set aside themselves on the way back is theirs.
+#[test]
+fn a_copy_goes_with_what_the_person_removes() {
+    for whole_panel in [false, true] {
+        let clock = ManualClock::at(T0);
+        let dir = of_schema_7(&clock);
+        let copy = file(dir.path(), "a2ui.db.v7");
+        let theirs = file(dir.path(), "a2ui.db.v99");
+        std::fs::write(&theirs, b"set aside").expect("a file");
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders-2", "What an agent draws removes nothing");
+        assert!(copy.exists());
+
+        // It cannot be removed at first.
+        std::fs::remove_file(&copy).expect("a file");
+        std::fs::create_dir(&copy).expect("in its place");
+        let list = store.kept_list(&KeptListInput::default()).expect("a list");
+        let first = list.kept[0].clone();
+        let input = KeptRemoveInput {
+            kept_id: (!whole_panel).then(|| first.kept_id.clone()),
+            panel_id: whole_panel.then(|| first.panel_id.clone()),
+            ..KeptRemoveInput::default()
+        };
+        let removed = store.kept_remove(&input).expect("removed");
+        assert!(removed.erasure_pending);
+        std::fs::remove_dir(&copy).expect("out of the way");
+        std::fs::write(&copy, b"the copy").expect("the copy again");
+        assert!(kept(&store).is_empty());
+        assert!(!copy.exists(), "the next look finishes it");
+        assert!(theirs.exists());
+    }
 }

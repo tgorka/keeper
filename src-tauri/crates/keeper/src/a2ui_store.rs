@@ -202,9 +202,10 @@ async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
 
 /// Mark the opening settled with no store: this process does not hold the
 /// data directory's lock and will never open one, so [`opened`] answers
-/// `None` at once instead of waiting out its bound.
+/// `None` at once instead of waiting out its bound. No store failed: another
+/// keeper has it open, and this one's window says of it nothing.
 pub(crate) fn none_opens() {
-    settle();
+    SETTLED.send_replace(true);
 }
 
 /// The store, once its opening has finished: at once when it is open,

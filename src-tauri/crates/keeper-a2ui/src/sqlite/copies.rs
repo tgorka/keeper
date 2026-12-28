@@ -9,8 +9,10 @@
 //! A copy is a second place for what a person may want gone, so it holds no text
 //! they typed and did not send, and no kept state that would pass `a2uiKeptTtlMs`
 //! while it lies there. It goes [`STAYS_MS`] after the store it was left for first
-//! opened whole, and at once where the person removes a kept state. While that
-//! store does not open it is the only one that can be read, and stays.
+//! opened whole, each by its own days, and at once where the person removes a kept
+//! state. While that store does not open it is the only one that can be read, and
+//! stays. A file of this keeper's schema or a newer one, set aside under such a name
+//! on the way back, is none of these and is let be.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,13 +21,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use keeper_a2ui_api::{PortError, LIMITS};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
-use super::{kept, storage, to_sql, FILE};
+use super::{kept, storage, to_sql, FILE, MIGRATIONS};
 
 /// How long a copy stays, counted from the first opening of the stepped store.
 const STAYS_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
-/// When that opening was, in `meta`; absent, there was none since the last step.
-pub(super) const SINCE: &str = "copies_since";
+/// The person removed what may lie in a copy, in `meta` until every copy is gone.
+const UNWANTED: &str = "copies_unwanted";
+
+/// When the days of the copy of schema `version` began, in `meta`; absent, not yet.
+fn since(version: usize) -> String {
+    format!("copy_since:{version}")
+}
 
 /// The end of a copy's name while it is not known to be whole.
 const PART: &str = ".part";
@@ -34,24 +41,27 @@ fn named(version: usize) -> String {
     format!("{FILE}.v{version}")
 }
 
-/// Whether `name` is a copy's or a part's, or a part's journal. A file a person named
-/// in their own way beside them is none.
-fn is_ours(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(FILE).and_then(|r| r.strip_prefix(".v")) else {
-        return false;
-    };
+/// The schema version `name` says, of a copy, a part or a part's journal, and whether
+/// it is a copy. A file a person named in their own way beside them is none of them.
+fn read_name(name: &str) -> Option<(usize, bool)> {
+    let rest = name.strip_prefix(FILE)?.strip_prefix(".v")?;
     let version = rest.trim_end_matches("-journal").trim_end_matches(PART);
-    !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+    let digits = !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit());
+    let of = version.parse().ok().filter(|_| digits)?;
+    (of < MIGRATIONS.len()).then_some((of, version == rest))
 }
 
-fn all(dir: &Path) -> Vec<PathBuf> {
+/// The copies in `dir`, and what a copy that was broken off left.
+fn all(dir: &Path) -> Vec<(usize, bool, PathBuf)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     entries
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_str().is_some_and(is_ours))
-        .map(|entry| entry.path())
+        .filter_map(|entry| {
+            let (version, whole) = read_name(entry.file_name().to_str()?)?;
+            Some((version, whole, entry.path()))
+        })
         .collect()
 }
 
@@ -140,7 +150,7 @@ fn is_whole(from: &Connection, copy: &Connection, version: usize) -> Result<(), 
 fn leave_out(copy: &Connection, version: usize, now: u64) -> Result<(), PortError> {
     copy.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
         .map_err(storage)?;
-    if version >= 8 {
+    if version >= 8 && has_table(copy, "kept_typed")? && has_table(copy, "typed")? {
         copy.execute_batch(
             "UPDATE kept SET bytes = max(0, bytes - (SELECT \
                  COALESCE(SUM(length(CAST(t.typed AS BLOB))), 0) \
@@ -149,7 +159,7 @@ fn leave_out(copy: &Connection, version: usize, now: u64) -> Result<(), PortErro
         )
         .map_err(storage)?;
     }
-    if version >= 7 {
+    if version >= 7 && has_table(copy, "kept")? {
         let passed = kept::time_at_most(copy, now)?;
         if let Some(too_old) = passed.checked_sub(LIMITS.kept_ttl_ms.saturating_sub(STAYS_MS)) {
             copy.execute(
@@ -162,6 +172,12 @@ fn leave_out(copy: &Connection, version: usize, now: u64) -> Result<(), PortErro
     copy.execute_batch("VACUUM").map_err(storage)
 }
 
+/// A damaged store may lack a table, and opens all the same.
+fn has_table(conn: &Connection, name: &str) -> Result<bool, PortError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+    conn.query_row(sql, [name], |r| r.get(0)).map_err(storage)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -170,36 +186,58 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Remove every copy: the person removed something, and it may be in one.
-pub(super) fn forget(dir: &Path) {
-    for copy in all(dir) {
-        if let Err(error) = remove(&copy) {
-            tracing::warn!(%error, "a2ui: a copy of a2ui.db could not be removed");
-        }
+/// Say, in the transaction of a removal by the person, that no copy may stay.
+pub(super) fn are_unwanted(tx: &Connection) -> Result<(), PortError> {
+    kept::put_number(tx, UNWANTED, Some(1))
+}
+
+/// Remove every copy where [`are_unwanted`] said so.
+///
+/// # Errors
+/// [`PortError::Storage`]: one is there yet, and it stays owed.
+pub(super) fn let_go_of_unwanted(conn: &Connection, dir: &Path) -> Result<(), PortError> {
+    if kept::number(conn, UNWANTED)?.is_none() {
+        return Ok(());
     }
+    for (_, _, path) in all(dir) {
+        remove(&path)?;
+    }
+    kept::put_number(conn, UNWANTED, None)
+}
+
+/// The days of the copy left for a step from `version` begin when the store opens whole.
+pub(super) fn begin_anew(tx: &Connection, version: usize) -> Result<(), PortError> {
+    kept::put_number(tx, &since(version), None)
 }
 
 /// Look at the copies while the store is open: the first look begins their days, and
-/// the last one ends them. By the clock the kept states go by, so one that is wrong for
-/// a while takes none away.
+/// the last one ends them, by the clock the kept states go by. They begin at the time
+/// it is if the clock is right: what passed before the step, while nobody looked, is
+/// none of them, and a clock that turns out wrong begins them again.
 pub(super) fn grow_old(conn: &mut Connection, dir: &Path, now: u64) -> Result<(), PortError> {
-    if all(dir).is_empty() {
+    let copies = all(dir);
+    if copies.is_empty() {
         return Ok(());
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
     let time = kept::time(&tx, now)?;
-    let since = kept::number(&tx, SINCE)?.filter(|since| *since <= time);
-    let is_over = since.is_some_and(|since| time - since >= STAYS_MS);
-    if since.is_none() {
-        kept::put_number(&tx, SINCE, Some(time))?;
+    let mut over = Vec::new();
+    for (version, whole, path) in copies {
+        let key = since(version);
+        match kept::number(&tx, &key)?.filter(|since| *since <= time) {
+            _ if !whole => over.push(path),
+            Some(since) if time - since >= STAYS_MS => {
+                kept::put_number(&tx, &key, None)?;
+                over.push(path);
+            }
+            Some(_) => {}
+            None => kept::put_number(&tx, &key, Some(kept::time_at_most(&tx, now)?))?,
+        }
     }
     tx.commit().map_err(storage)?;
-    if is_over {
-        forget(dir);
-    }
-    Ok(())
+    over.iter().try_for_each(|path| remove(path))
 }
 
 #[cfg(test)]
@@ -211,24 +249,46 @@ mod tests {
 
     #[test]
     fn only_what_keeper_names_so_is_a_copy() {
-        for ours in [
-            "a2ui.db.v7",
-            "a2ui.db.v12",
-            "a2ui.db.v7.part",
-            "a2ui.db.v7.part-journal",
+        let newest = MIGRATIONS.len();
+        for (name, read) in [
+            ("a2ui.db.v7".to_owned(), Some((7, true))),
+            ("a2ui.db.v7.part".to_owned(), Some((7, false))),
+            ("a2ui.db.v7.part-journal".to_owned(), Some((7, false))),
+            (format!("a2ui.db.v{}", newest - 1), Some((newest - 1, true))),
+            // The person's own, set aside on the way back.
+            (format!("a2ui.db.v{newest}"), None),
+            (format!("a2ui.db.v{}", newest + 1), None),
+            ("a2ui.db".to_owned(), None),
+            ("a2ui.db-wal".to_owned(), None),
+            ("a2ui.db.v".to_owned(), None),
+            ("a2ui.db.v+7".to_owned(), None),
+            ("a2ui.db.v7-mine".to_owned(), None),
+            ("a2ui.db.v7.old".to_owned(), None),
+            ("my-a2ui.db.v7".to_owned(), None),
         ] {
-            assert!(is_ours(ours), "{ours}");
+            assert_eq!(read_name(&name), read, "{name}");
         }
-        for other in [
-            "a2ui.db",
-            "a2ui.db-wal",
-            "a2ui.db.v",
-            "a2ui.db.v7-mine",
-            "a2ui.db.v7.old",
-            "a2ui.db.before",
-            "my-a2ui.db.v7",
+    }
+
+    #[test]
+    fn a_copy_that_is_not_whole_is_none() {
+        let dir = tempfile::tempdir().expect("dir");
+        let made = |name: &str, sql: &str| {
+            let conn = Connection::open(dir.path().join(name)).expect("conn");
+            conn.execute_batch("CREATE TABLE a (x); INSERT INTO a VALUES (1), (2);")
+                .expect("rows");
+            conn.pragma_update(None, "user_version", 7).expect("7");
+            conn.execute_batch(sql).expect("a change");
+            conn
+        };
+        let from = made("from", "");
+        is_whole(&from, &made("same", ""), 7).expect("the same");
+        for (name, sql) in [
+            ("less", "DELETE FROM a WHERE x = 2;"),
+            ("older", "PRAGMA user_version = 6;"),
+            ("no-table", "DROP TABLE a;"),
         ] {
-            assert!(!is_ours(other), "{other}");
+            assert!(is_whole(&from, &made(name, sql), 7).is_err(), "{name}");
         }
     }
 
