@@ -265,7 +265,8 @@ the unpacked tarball and switch it on again to point the unit at the new place.
 device's data while everything else of keeper is restarted or installed anew (D-118). **It is
 switched off:** nothing starts its unit, `keeper-key.service`, no setting leads to it, and keeperd
 does not ask it for a key yet. Its unit lies beside `keeperd.service` in the tarball and the Nix
-package.
+package. It stays that way for now: the disk and the screen are locked by the system, and the whole
+of D-118 is deferred (its last section).
 
 - It opens no store and does not take `keeper.lock`. It holds `<data dir>/key.lock` and listens on
   `<data dir>/wire/key.sock` (`0600`), a line of its own that carries no operation of
