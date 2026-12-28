@@ -633,6 +633,7 @@ describe("what makes room for what", () => {
         state: birds(hour, 1, 8),
         restored: false,
         unheard: false,
+        origins: {},
       };
       store.saved.keep(BIRDS_ID, surface, "replaced");
     }
@@ -896,6 +897,20 @@ describe("restoring", () => {
     expect(await screen.findByText("Your previous state is back.")).toBeVisible();
     expect(state()).toEqual(birds(7, 1, 8));
     await waitFor(() => expect(screen.getByLabelText("Field note")).toHaveValue(NOTE));
+  });
+
+  it("says at the panel whose word stands there: the saved state's, and T3's again after Undo", async () => {
+    const origin = { told_by: "t3", t3_thread: "thread-1", agent: "Sedge" } as const;
+    store.agent.upsert(BIRDS_ID, { components: BIRDS_COMPONENTS, state: birds(2, 1, 8), origin });
+    await begin();
+    const line = () => document.querySelector("[data-panel-origin]")?.textContent;
+    const fromT3 = "T3 says it is from a conversation in T3. The agent says it is “Sedge”";
+    await waitFor(() => expect(line()).toBe(fromT3));
+    await press("Restore here");
+    const saved = "The saved state says it is from a conversation in T3, by “Sedge”";
+    await waitFor(() => expect(line()).toBe(saved));
+    await press("Undo restore");
+    await waitFor(() => expect(line()).toBe(fromT3));
   });
 
   it("here is refused, and nothing replaced, where what was typed cannot be put by", async () => {

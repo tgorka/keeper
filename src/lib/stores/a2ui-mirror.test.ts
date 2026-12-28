@@ -1188,6 +1188,23 @@ describe("the graph catalog and slots (RJ/AD-6, RJ/AD-7)", () => {
     mirror.receive({ ...create("plain", 1), slot: undefined });
     expect(entryOf(mirror, "plain")?.slot).toBeNull();
   });
+
+  it("keeps who drew a surface as a definition batch says it, by its absence too (A2UI/AD-19)", () => {
+    const { mirror } = setup();
+    const origin = { told_by: "agent", agent: "Sedge" } as const;
+    mirror.receive({ ...create(ID, 1), origin });
+    expect(entryOf(mirror)?.origin).toEqual(origin);
+    mirror.receive(patch(ID, 2, "/state/status", "done"));
+    expect(entryOf(mirror)?.origin).toEqual(origin);
+    mirror.receive({ ...create(ID, 3), origin: undefined });
+    expect(entryOf(mirror)?.origin).toBeNull();
+    expect(entryOf(mirror)?.fromSaved).toBe(false);
+    mirror.receive({ ...create(ID, 4), origin, fromSaved: true });
+    mirror.receive(patch(ID, 5, "/state/status", "again"));
+    expect(entryOf(mirror)).toMatchObject({ origin, fromSaved: true });
+    mirror.receive({ ...create(ID, 6), origin });
+    expect(entryOf(mirror)).toMatchObject({ origin, fromSaved: false });
+  });
 });
 
 describe("typed text persistence (Story 1.4, AD-18)", () => {

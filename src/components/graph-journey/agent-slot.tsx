@@ -22,7 +22,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useStore } from "zustand";
 import { A2UI_SOURCE_BADGE } from "@/components/a2ui/a2ui-panel";
-import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import { A2uiLazySurface, A2uiOriginLine } from "@/components/a2ui/lazy-surface";
 import { NodeRefContext, type NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import { A2UI_DISMISS_LABEL, A2uiSurfaceHost } from "@/components/a2ui/surface-host";
 import { Badge } from "@/components/ui/badge";
@@ -101,6 +101,7 @@ function SlotSurfaces({ slot, resolver }: { slot: string; resolver: NodeRefResol
           {A2UI_SOURCE_BADGE}
         </Badge>
       </header>
+      <A2uiOriginLine key={shown.surfaceId} surfaceId={shown.surfaceId} />
       {surfaces.length > 1 && (
         <div className="journey-agent-picker">
           <label htmlFor={pickerId} className="sr-only">

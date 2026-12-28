@@ -389,3 +389,47 @@ fn s1195_m1_a_folder_whose_marker_went_is_bound_again() {
         "bound at a new generation"
     );
 }
+
+/// Notes that wait are on the drive's card on a phone too, by name; what is shown after a refresh
+/// says what they wait for, once.
+#[test]
+fn what_waits_on_a_phone_is_on_the_drives_card() {
+    let world = World::new();
+    world.file("10-notes/welcome.md", b"# Welcome\n");
+    let (replica, files, _state) = fresh_files(&world, "phone.cards");
+    files.set_roles(DRIVE, &phone_roles()).expect("roles");
+    let data_dir = TempDir::new().expect("data_dir");
+    let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
+    let drive_id = files.reference(DRIVE).drive_id();
+    let folder = assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id)
+        .expect("assign phone folder");
+    let mut wb = phone_write_back(DOMAIN).with_settle_ms(0);
+    assert!(phone_round(&files, &mut wb).is_empty());
+
+    world.store.set_reachable(false);
+    replica.set_online(false);
+    for name in ["one.md", "two.md"] {
+        std::fs::write(folder.join("10-notes").join(name), name).expect("a note");
+    }
+    let _ = phone_round(&files, &mut wb);
+    for round in 0..3 {
+        let sentences = phone_round(&files, &mut wb);
+        assert_eq!(sentences.len(), 1, "round {round}: {sentences:?}");
+        assert!(sentences[0].contains("Waiting for the network"));
+        let card = crate::files_ipc::write_back_card(DOMAIN, DRIVE).expect("the drive's card");
+        let mut named: Vec<_> = card.problems.iter().map(|line| &*line.path).collect();
+        named.sort_unstable();
+        assert_eq!(
+            named,
+            ["10-notes/one.md", "10-notes/two.md"],
+            "round {round}"
+        );
+    }
+
+    world.store.set_reachable(true);
+    replica.set_online(true);
+    replica.pull();
+    assert!(phone_round(&files, &mut wb).is_empty());
+    let card = crate::files_ipc::write_back_card(DOMAIN, DRIVE).expect("the drive's card");
+    assert!(card.problems.is_empty(), "{:?}", card.problems);
+}

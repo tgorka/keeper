@@ -22,10 +22,10 @@ use keeper_a2ui_api::op::{
 };
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
-    reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Catalog, Change, Floor, Floors,
-    OwnerProvider, OwnerSnapshot, PeerId, PortError, Receipt, Remote, SnapshotRow, StateBackend,
-    StateCodec, SurfaceRow, TypedOwner, CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS,
-    RESTORED_EVENT,
+    reason, A2uiBatchVm, A2uiMessage, A2uiPanelOrigin, ActionRecord, Arrival, Catalog, Change,
+    Floor, Floors, OwnerProvider, OwnerSnapshot, PanelOrigins, PeerId, PortError, Receipt, Remote,
+    SnapshotRow, StateBackend, StateCodec, SurfaceRow, TypedOwner, CATALOG_ID, CHROME_SOURCE,
+    DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ use tracing::field::Empty;
 use crate::clock::Clock;
 use crate::codec::{lookup, LoroCodec, STATE_ROOT};
 use crate::error::{A2uiError, Code};
+use crate::origin;
 use crate::sqlite::LocalSqliteBackend;
 use crate::validate::{self, Validators};
 
@@ -197,6 +198,16 @@ impl Live {
     /// device (A2UI/AD-19). A click on it would be kept and never read.
     fn unheard(&self) -> bool {
         self.row.owner_token_sha256.is_none()
+    }
+
+    /// Who drew what stands there, as such a batch says it (A2UI/AD-19).
+    fn origin(&self) -> Option<A2uiPanelOrigin> {
+        self.row.origins.shown().cloned()
+    }
+
+    /// Whether that is what a saved state says.
+    fn from_saved(&self) -> Option<bool> {
+        self.row.origins.saved.is_some().then_some(true)
     }
 }
 
@@ -912,6 +923,19 @@ fn full_batch(
         restored: live.restored(),
         unheard: live.unheard().then_some(true),
         turn,
+        origin: live.origin(),
+        from_saved: live.from_saved(),
+    }
+}
+
+/// `batch` as an agent that follows its own surface gets it: without what is
+/// for the person's window alone, their turn and who drew the surface.
+fn for_an_agent(batch: A2uiBatchVm) -> A2uiBatchVm {
+    A2uiBatchVm {
+        turn: None,
+        origin: None,
+        from_saved: None,
+        ..batch
     }
 }
 
@@ -926,6 +950,8 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         restored: None,
         unheard: None,
         turn: None,
+        origin: None,
+        from_saved: None,
     }
 }
 
@@ -1396,13 +1422,9 @@ impl Store {
             {
                 return true;
             }
-            let outgoing = if subscriber.caller == Caller::Agent && batch.turn.is_some() {
-                A2uiBatchVm {
-                    turn: None,
-                    ..batch.clone()
-                }
-            } else {
-                batch.clone()
+            let outgoing = match subscriber.caller {
+                Caller::Agent => for_an_agent(batch.clone()),
+                Caller::Person => batch.clone(),
             };
             let sent = match subscriber.tx.try_send(outgoing) {
                 Ok(()) => true,
@@ -1559,8 +1581,11 @@ impl Store {
     /// slots `declared` (RJ/AD-7): a surface may ask for one of them, and
     /// for no other (`a2ui_slot`, E03-REQ-16).
     #[cfg_attr(
-        not(any(test, feature = "module")),
-        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+        not(test),
+        allow(
+            dead_code,
+            reason = "the module binds the variant that is told the conversation"
+        )
     )]
     pub(crate) fn surface_upsert_declared(
         &self,
@@ -1568,10 +1593,27 @@ impl Store {
         input: SurfaceUpsertInput,
         declared: &[&str],
     ) -> Result<SurfaceUpsertOutput, A2uiError> {
+        self.surface_upsert_told(caller, input, declared, None)
+    }
+
+    /// [`Store::surface_upsert_declared`] of a caller of which T3's environment
+    /// told `by_t3` ([`origin::by_t3`]): kept with the panel beside what the
+    /// agent says of itself, and read by nothing else (A2UI/AD-19).
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
+    pub(crate) fn surface_upsert_told(
+        &self,
+        caller: Caller,
+        input: SurfaceUpsertInput,
+        declared: &[&str],
+        by_t3: Option<A2uiPanelOrigin>,
+    ) -> Result<SurfaceUpsertOutput, A2uiError> {
         self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
-            let out = self.upsert(caller, &input, bytes, declared)?;
+            let out = self.upsert(caller, &input, bytes, declared, by_t3)?;
             let revision = out.revision;
             Ok((out, revision))
         })
@@ -1583,6 +1625,7 @@ impl Store {
         input: &SurfaceUpsertInput,
         bytes: usize,
         declared: &[&str],
+        by_t3: Option<A2uiPanelOrigin>,
     ) -> Result<SurfaceUpsertOutput, A2uiError> {
         let id = input.surface_id.as_str();
         validate::surface_id(id)?;
@@ -1624,6 +1667,7 @@ impl Store {
         if let Some(title) = &input.title {
             validate::scan(&Value::String(title.clone()), false)?;
         }
+        let said = input.origin.as_ref().map(origin::said).transpose()?;
         validator.definition(&input.catalog_id, &input.components)?;
         // The digest of the catalog that validated it; none at v1's
         // baseline (E03-REQ-30, E03-REQ-31), always for a graph one.
@@ -1748,6 +1792,19 @@ impl Store {
             },
             restored: previous.is_some_and(|live| live.row.restored),
             unread_restore: previous.map_or(0, |live| live.unread_restore(caller)),
+            origins: PanelOrigins {
+                // What was told of the panel before stays; this call fills what
+                // is still open.
+                own: origin::together([
+                    previous.and_then(|live| live.row.origins.own.clone()),
+                    by_t3,
+                    said.flatten(),
+                ]),
+                // Its agent draws it, so it is what a saved state left no more.
+                saved: previous
+                    .filter(|_| caller == Caller::Person && !redraw)
+                    .and_then(|live| live.row.origins.saved.clone()),
+            },
         };
         changes.push(Change::PutSurface(row.clone()));
         let held = previous.map_or(0, |live| live.deltas_held);
@@ -1829,6 +1886,8 @@ impl Store {
                 restored: live.restored(),
                 unheard: live.unheard().then_some(true),
                 turn: batch_turn,
+                origin: live.origin(),
+                from_saved: live.from_saved(),
             }
         };
         let output = SurfaceUpsertOutput {
@@ -1968,6 +2027,8 @@ impl Store {
             restored: None,
             unheard: None,
             turn: batch_turn,
+            origin: None,
+            from_saved: None,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -2470,12 +2531,11 @@ impl Store {
             let turn = (caller == Caller::Person)
                 .then(|| self.batch_turn(&live.row.surface_id, live.row.epoch))
                 .flatten();
-            tx.try_send(full_batch(
-                live,
-                LoroCodec::state(&live.doc),
-                self.catalogs,
-                turn,
-            ))
+            let batch = full_batch(live, LoroCodec::state(&live.doc), self.catalogs, turn);
+            tx.try_send(match caller {
+                Caller::Agent => for_an_agent(batch),
+                Caller::Person => batch,
+            })
             .map_err(|_| A2uiError::internal("a state_watch opening did not fit its queue"))?;
         }
         let lagged = Arc::new(AtomicBool::new(false));
@@ -2634,6 +2694,8 @@ impl Store {
                 restored: None,
                 unheard: None,
                 turn: batch_turn,
+                origin: None,
+                from_saved: None,
             },
             false,
         );
@@ -2789,6 +2851,13 @@ impl Store {
             },
             restored: local.is_some_and(|live| live.row.restored),
             unread_restore: local.map_or(0, |live| live.row.unread_restore),
+            // No replica says who drew it. A document of another device's is
+            // not what was drawn here, so what was told of that one is not told
+            // of this.
+            origins: local
+                .filter(|_| same_doc)
+                .map(|live| live.row.origins.clone())
+                .unwrap_or_default(),
         };
         // Another document in the place of the one an agent here has a token of,
         // or where its panel was until it was dismissed:
@@ -2907,6 +2976,8 @@ impl Store {
                 restored: live.restored(),
                 unheard: live.unheard().then_some(true),
                 turn: batch_turn,
+                origin: live.origin(),
+                from_saved: live.from_saved(),
             }
         } else {
             full_batch(&live, state, self.catalogs, batch_turn)

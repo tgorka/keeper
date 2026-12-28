@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use keeper_wire_api::client::Client;
 use keeper_wire_api::{Code, Door};
 use serde_json::{json, Value};
 
@@ -56,6 +57,21 @@ async fn refused_a2ui_calls_log_no_payload_and_no_token() {
     let dir = private_dir();
     let store = open_store(dir.path());
     let listening = Listening::start(dir.path(), &store, true);
+    // The conversation a client says it was started in is no line of the log,
+    // whether it has the shape of one or not (A2UI/AD-19).
+    let odd = format!("{MARK} two words");
+    for said in [MARK, odd.as_str()] {
+        let connected = Client::connect_from(dir.path(), "a2ui test", Some(said)).await;
+        let client = connected.expect("connect");
+        let mut told = upsert("told");
+        told["surface_id"] = Value::from(format!("told_{}", said.len()));
+        told["origin"] = json!({"agent": MARK, "t3_thread": MARK});
+        client
+            .call("a2ui.surface_upsert", told, through(Door::Mcp, said))
+            .await
+            .expect("drawn");
+        client.close().await;
+    }
     let client = client(dir.path()).await;
     let token = create(&client, "orders").await;
 
@@ -84,7 +100,11 @@ async fn refused_a2ui_calls_log_no_payload_and_no_token() {
             json!({"surface_id": "orders", "owner_token": [token]}),
         ),
     ];
+    // The store refuses an origin that names nothing.
+    let mut nobody = upsert("drawn");
+    nobody["origin"] = json!({"agent": MARK, "t3_thread": odd});
     let mut calls: Vec<(&str, Value)> = vec![
+        ("a2ui.surface_upsert", nobody),
         ("a2ui.surface_upsert", unknown_property),
         ("a2ui.surface_upsert", unknown_name),
         ("a2ui.surface_upsert", twice),
@@ -105,7 +125,7 @@ async fn refused_a2ui_calls_log_no_payload_and_no_token() {
         .lines()
         .filter(|l| l.contains("a wire call answered an error"))
         .count();
-    assert_eq!(errors, 6, "every refusal was logged: {text}");
+    assert_eq!(errors, 7, "every refusal was logged: {text}");
     assert!(text.contains("a2ui_not_in_catalog"), "{text}");
     assert!(
         !text.contains("LEAKMARK"),

@@ -13,7 +13,13 @@ import {
 } from "@/lib/ipc/a2ui-call-error";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
-import { createMemorySaved, type MemorySaved } from "@/lib/stores/a2ui/memory-saved";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
+import {
+  createMemorySaved,
+  type MemorySaved,
+  type Origins,
+  shownOrigin,
+} from "@/lib/stores/a2ui/memory-saved";
 import { newActionId } from "@/lib/stores/a2ui-mirror";
 import { getAt, parsePointer, setAt } from "@/lib/stores/a2ui-pointer";
 import {
@@ -39,8 +45,19 @@ interface MemorySurface {
   title?: string;
   /** The declared slot it asks for, as Rust's definition records it (RJ/AD-7). */
   slot?: string;
+  /** Who drew it, as Rust remembers it (A2UI/AD-19). */
+  origins: Origins;
   components: Record<string, unknown>[];
   state: unknown;
+}
+
+/** What a batch with the definition says of who drew it. */
+function toldOf({ origins }: MemorySurface): Pick<A2uiBatchVm, "origin" | "fromSaved"> {
+  const origin = shownOrigin(origins);
+  return {
+    ...(origin === undefined ? {} : { origin }),
+    ...(origins.saved === undefined ? {} : { fromSaved: true }),
+  };
 }
 
 /** One action the fake store appended, as `a2ui.action_poll` would answer it. */
@@ -64,6 +81,10 @@ export interface MemoryA2uiAgent {
       title?: string;
       /** The slot it asks for; absent: none. A definition says its slot whole, as Rust's does. */
       slot?: string;
+      /** Who drew it, as it was told; what was told before stays, as in Rust. */
+      origin?: A2uiPanelOrigin;
+      /** What is drawn came from a saved state: `origin` is what that says, whatever was told. */
+      fromSaved?: boolean;
     },
   ): void;
   /** Writes each `{path, value}` under `/state`, in one batch. */
@@ -289,6 +310,7 @@ export function createMemoryA2uiTransport(
       ...(surface.slot === undefined ? {} : { slot: surface.slot }),
       ...(surface.restored ? { restored: true } : {}),
       ...(surface.unheard ? { unheard: true } : {}),
+      ...toldOf(surface),
       ...(turn === undefined ? {} : { turn }),
       messages: [
         { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
@@ -321,6 +343,11 @@ export function createMemoryA2uiTransport(
         catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
         title: definition.title ?? existing?.title,
         slot: definition.slot,
+        // What was told first stays, and an agent that draws anew ends what a saved state said.
+        origins:
+          definition.fromSaved === true
+            ? { own: existing?.origins.own, saved: { word: definition.origin } }
+            : { own: existing?.origins.own ?? definition.origin },
         components: definition.components,
         state: definition.state ?? existing?.state ?? {},
       };
@@ -344,6 +371,7 @@ export function createMemoryA2uiTransport(
         ...(definition.slot === undefined ? {} : { slot: definition.slot }),
         ...(surface.restored ? { restored: true } : {}),
         ...(surface.unheard ? { unheard: true } : {}),
+        ...toldOf(surface),
         ...(turn === undefined ? {} : { turn }),
         messages,
       });
@@ -419,7 +447,7 @@ export function createMemoryA2uiTransport(
       if (Object.keys(typed).length === 0) map.delete(surfaceId);
       else map.set(surfaceId, JSON.parse(JSON.stringify(typed)) as Record<string, unknown>);
     },
-    draw(surfaceId, panel, beside) {
+    draw(surfaceId, panel, beside, origins) {
       const existing = surfaces.get(surfaceId);
       dismissed.delete(surfaceId);
       const surface: MemorySurface = {
@@ -433,6 +461,7 @@ export function createMemoryA2uiTransport(
         title: panel.title ?? undefined,
         // Beside stands in no slot; in its own place it keeps the one it has.
         slot: beside ? undefined : (existing?.slot ?? panel.slot ?? undefined),
+        origins,
         components: JSON.parse(JSON.stringify(panel.components)) as Record<string, unknown>[],
         state: JSON.parse(JSON.stringify(panel.state)) as unknown,
       };

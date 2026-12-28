@@ -486,6 +486,9 @@ pub struct WireDispatcher {
     node_context: bool,
     table: Arc<Mutex<Table>>,
     limits: Arc<Mutex<Limits>>,
+    /// The T3 conversation the connection's client was started in, as it said
+    /// ([`WireDispatcher::from_t3`]).
+    t3_thread: Option<Arc<str>>,
 }
 
 fn refused(reason: &str) -> OpError {
@@ -541,6 +544,7 @@ impl WireDispatcher {
             node_context: false,
             table: Arc::new(Mutex::new(Table::default())),
             limits: Arc::new(Mutex::new(Limits::default())),
+            t3_thread: None,
         }
     }
 
@@ -565,6 +569,7 @@ impl WireDispatcher {
             node_context: self.node_context,
             table: Arc::clone(&self.table),
             limits: Arc::clone(&self.limits),
+            t3_thread: self.t3_thread.clone(),
         }
     }
 
@@ -580,6 +585,20 @@ impl WireDispatcher {
             node_context: self.node_context,
             table: Arc::clone(&self.table),
             limits: Arc::clone(&self.limits),
+            t3_thread: self.t3_thread.clone(),
+        }
+    }
+
+    /// The same dispatcher for the calls of a connection whose client was
+    /// started in the T3 conversation `t3_thread`, by its own word
+    /// (A2UI/AD-19). A `present` handler is told it, and nothing else reads it:
+    /// no step of a call looks at it, and a call sent again answers what the
+    /// first did, whichever conversation it comes from.
+    #[must_use]
+    pub fn from_t3(&self, t3_thread: Option<Arc<str>>) -> Self {
+        Self {
+            t3_thread,
+            ..self.clone()
         }
     }
 
@@ -1286,8 +1305,9 @@ impl WireDispatcher {
             }
             // Admitted by step 4 only under `wire.surfaces` (A2UI/AD-8).
             Handler::Present(handler) => {
+                let told = self.t3_thread.clone();
                 handler(
-                    runtime_only::context(caller, runtime_only::present()),
+                    runtime_only::presented(caller, runtime_only::present(), told),
                     input,
                 )
                 .await

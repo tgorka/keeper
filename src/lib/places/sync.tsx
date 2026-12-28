@@ -18,6 +18,7 @@ import type {
   PlaceTie,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
+import { SYNC_CONFLICT_LEAD } from "@/components/sync/conflict-copies";
 import type { SyncShown } from "@/components/sync/drives-sync-panel";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
@@ -258,6 +259,7 @@ export function syncVm(
   const off = able.length === 0 ? "No drive can be synced now." : null;
   const opened = open === null ? undefined : drives.find((one) => isAt(one, open));
   const conflicts = onTheMap(read, drives);
+  const twice = drives.some(({ domain, drive }) => drive && conflictsOf(domain.domain, drive)[0]);
   const follows = followed?.(of) ?? null;
   const links: PlaceLink[] = [
     ...(opened === undefined ? conflicts : onTheMap(read, [opened]))
@@ -281,7 +283,8 @@ export function syncVm(
     },
   ];
   const list: PlaceFace = {
-    lead: failed ?? vm?.serverSentence ?? null,
+    // The rows say `Two versions`: what that is and what to do with it stands over them.
+    lead: failed ?? (twice ? SYNC_CONFLICT_LEAD : vm?.serverSentence) ?? null,
     acts: [
       {
         id: "now",

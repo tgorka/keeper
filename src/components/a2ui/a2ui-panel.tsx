@@ -16,7 +16,7 @@
  */
 import { type ReactNode, useMemo } from "react";
 import { useStore } from "zustand";
-import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import { A2uiLazySurface, A2uiOriginLine } from "@/components/a2ui/lazy-surface";
 import { NodeRefContext } from "@/components/a2ui/node-ref-context";
 import { nodeRefResolver } from "@/components/a2ui/node-ref-resolver";
 import { A2uiSurfaceHost } from "@/components/a2ui/surface-host";
@@ -103,6 +103,7 @@ function A2uiPanelBody({
         actions={null}
         frame={frame}
       />
+      <A2uiOriginLine surfaceId={surfaceId} />
       {/* Around the bar as well: a saved state opened there names its nodes as the panel does. */}
       <NodeRefContext.Provider value={resolver}>
         <A2uiSurfaceHost

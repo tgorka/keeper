@@ -3,7 +3,7 @@
   "catalogId": "keeper:a2ui/v1",
   "groups": {
     "C3": {
-      "about": "Ids, path segments and owner tokens (review C3): a surface id matches ^[a-z][a-z0-9_]{2,55}$, a component id is a UAX #31 identifier, no key or pointer segment is __proto__, constructor or prototype, and a caller that is not the person reaches a surface only with the token its create answered; a missing or wrong token is the same NOT_FOUND as an unknown surface.",
+      "about": "Ids, path segments and owner tokens (review C3): a surface id matches ^[a-z][a-z0-9_]{2,55}$, a component id is a UAX #31 identifier, no key or pointer segment is __proto__, constructor or prototype, and a caller that is not the person reaches a surface only with the token its create answered; a missing or wrong token is the same NOT_FOUND as an unknown surface. An `origin` names a T3 conversation and its environment by ids: ASCII letters, digits and -._~:%, a letter or a digit first (A2UI/AD-19).",
       "accept": [
         {
           "name": "a surface id of letters, digits and underscores",
@@ -232,6 +232,26 @@
               "expect": {
                 "ok": true
               }
+            }
+          ]
+        },
+        {
+          "name": "an origin of the ids T3 gives, and one that says nothing after all",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c3_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": {
+                  "agent": "\u200b",
+                  "t3_environment": "0b7c2f4e-1111",
+                  "t3_thread": "thread:delegated%3A0b7c2f4e_1.2~x"
+                }
+              },
+              "expect": { "ok": true }
             }
           ]
         }
@@ -776,6 +796,54 @@
               }
             }
           ]
+        },
+        {
+          "name": "an origin whose conversation is no id",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c3_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": { "agent": "Sedge", "t3_thread": "two words" }
+              },
+              "expect": { "code": "INVALID_ARGUMENT", "reason": "a2ui_origin" }
+            }
+          ]
+        },
+        {
+          "name": "an origin whose conversation begins with no letter or digit",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c3_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": { "t3_thread": "%3Athread" }
+              },
+              "expect": { "code": "INVALID_ARGUMENT", "reason": "a2ui_origin" }
+            }
+          ]
+        },
+        {
+          "name": "an origin of an environment without a conversation",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c3_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": { "t3_environment": "0b7c2f4e-1111" }
+              },
+              "expect": { "code": "INVALID_ARGUMENT", "reason": "a2ui_origin" }
+            }
+          ]
         }
       ]
     },
@@ -1122,6 +1190,32 @@
                 "ok": true
               },
               "times": 18
+            }
+          ]
+        },
+        {
+          "name": "an origin whose name and ids are as long as they may be",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c4_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": {
+                  "agent": {
+                    "$string": { "length": { "limit": "a2uiOriginNameMaxBytes", "plus": 0 } }
+                  },
+                  "t3_environment": {
+                    "$string": { "length": { "limit": "a2uiOriginIdMaxBytes", "plus": 0 } }
+                  },
+                  "t3_thread": {
+                    "$string": { "length": { "limit": "a2uiOriginIdMaxBytes", "plus": 0 } }
+                  }
+                }
+              },
+              "expect": { "ok": true }
             }
           ]
         }
@@ -1527,6 +1621,46 @@
                 "code": "RESOURCE_EXHAUSTED",
                 "reason": "a2ui_state_bytes"
               }
+            }
+          ]
+        },
+        {
+          "name": "a name one byte past a2uiOriginNameMaxBytes",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c4_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": {
+                  "agent": {
+                    "$string": { "length": { "limit": "a2uiOriginNameMaxBytes", "plus": 1 } }
+                  }
+                }
+              },
+              "expect": { "code": "INVALID_ARGUMENT", "reason": "a2ui_origin" }
+            }
+          ]
+        },
+        {
+          "name": "a conversation one byte past a2uiOriginIdMaxBytes",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "wire",
+              "input": {
+                "surface_id": "c4_origin",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [{ "id": "root", "component": "Text", "text": "x" }],
+                "origin": {
+                  "t3_thread": {
+                    "$string": { "length": { "limit": "a2uiOriginIdMaxBytes", "plus": 1 } }
+                  }
+                }
+              },
+              "expect": { "code": "INVALID_ARGUMENT", "reason": "a2ui_origin" }
             }
           ]
         }

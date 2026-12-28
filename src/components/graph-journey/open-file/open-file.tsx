@@ -23,6 +23,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { useStore } from "zustand";
 import { underDialog } from "@/lib/chord";
 import { coreClient } from "@/lib/core";
@@ -30,7 +31,9 @@ import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { entryKey, knownLeaf, noteKey } from "@/lib/leaf-key";
 import { parseKeeperLink } from "@/lib/links/keeper-link";
+import { giveFocusBack } from "@/lib/places/question-focus";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { isTypingField } from "@/lib/typing";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
 import { MayChange } from "@/lib/viewers/may-change";
@@ -136,6 +139,12 @@ function Frame(props: OpenFileProps) {
   } | null>(null);
   const ask = useRef<(go: () => void) => void>((go) => go());
   const [asking, setAsking] = useState(false);
+  /** How often the person was asked. */
+  const asks = useRef(1);
+  /** What had the focus when they were. */
+  const askedFrom = useRef<Element | null>(null);
+  /** They stay, and the focus is not back yet. */
+  const staying = useRef(false);
   const editVersionRef = useRef(0);
   const askTakenRef = useRef(false);
   /** The file goes, and nobody is asked any more. */
@@ -176,6 +185,19 @@ function Frame(props: OpenFileProps) {
   /** What the map learnt of this one. */
   const learnt = useRef<(() => void) | null>(null);
   const [, again] = useReducer((n: number) => n + 1, 0);
+  /**
+   * Told whenever the person was asked and the file is not left; `from`: where they were when the question stood, for what they had
+   * pressed may be gone by then, as the entry of a menu, or the frame was not asked itself.
+   */
+  const stayed = useCallback((from: Element | null = null) => {
+    staying.current = true;
+    if (askedFrom.current?.isConnected !== true) askedFrom.current = from;
+    // At once: the next key is theirs already, and the map has nothing to give the focus back for.
+    flushSync(() => {
+      setAsking(false);
+      again();
+    });
+  }, []);
 
   const [store] = useState(() => {
     const openFile = (at: FilePlace) =>
@@ -201,6 +223,7 @@ function Frame(props: OpenFileProps) {
       requestRoom: (room) => latest.current.file.want(room),
       openFile: (at) => void openFile(at).catch(logFile),
       ask: (go) => ask.current(go),
+      stays: stayed,
       markEdited: () => {
         editVersionRef.current += 1;
       },
@@ -258,8 +281,12 @@ function Frame(props: OpenFileProps) {
       attachModalWatch(onModalFocus);
       if (before !== null) {
         before.not?.();
+        // It asks about this way now, and has the keyboard again.
+        asks.current += 1;
+        again();
         return;
       }
+      askedFrom.current = document.activeElement;
       const late = setTimeout(() => setAsking(true), SHOW_ASKING_MS);
       store
         .mayLeave()
@@ -283,13 +310,15 @@ function Frame(props: OpenFileProps) {
           if (mounted.current) setAsking(false);
           if (!mounted.current || !may || taken === null) {
             taken?.not?.();
+            if (mounted.current) stayed();
             return;
           }
+          askedFrom.current = null;
           if (taken.stays) taken.go();
           else pass(taken.go);
         });
     },
-    [store, pass, attachModalWatch],
+    [store, pass, stayed, attachModalWatch],
   );
   ask.current = (go) => leave(go, undefined, true);
   const back = useCallback(() => {
@@ -460,13 +489,15 @@ function Frame(props: OpenFileProps) {
   const tools = useSyncExternalStore(store.subscribe, () => store.said().tools ?? null);
   const modal = useSyncExternalStore(store.subscribe, () => store.said().modal === true);
   const busy = useSyncExternalStore(store.subscribe, () => store.said().busy === true);
+  const prompts = useSyncExternalStore(store.subscribe, () => store.said().leavePrompt === true);
   const { want, setModal, setHidden } = file;
   useLayoutEffect(() => {
     // Again whenever it is put before the person anew, which starts on the stone.
     if (onlyFull && file.room === "stone") want("full");
   }, [onlyFull, file.room, want]);
   useLayoutEffect(() => setModal(modal), [modal, setModal]);
-  const hidden = !props.shown && !asking;
+  // A question comes out from under whatever covers the file, whoever put it.
+  const hidden = !props.shown && !asking && !prompts;
   useLayoutEffect(() => setHidden(hidden), [hidden, setHidden]);
 
   const placed = useRef({ room: file.room, face: file.face });
@@ -536,7 +567,7 @@ function Frame(props: OpenFileProps) {
   // The list under it keeps its scroll, its filter and its row, and is out of reach. The river's stone
   // may be another element by now: a drive came to it, or an answer went.
   useLayoutEffect(() => {
-    if (!onStone || !(props.shown || asking)) return;
+    if (!onStone || hidden) return;
     const list = map.current?.querySelector('[data-place="river"]');
     list?.setAttribute("inert", "");
     return () => list?.removeAttribute("inert");
@@ -555,6 +586,10 @@ function Frame(props: OpenFileProps) {
   useLayoutEffect(() => {
     store.put({ room, rooms, bar, views: bar ? views : null, tools: hasSlot ? slot : null });
   }, [store, room, rooms, bar, views, hasSlot, slot]);
+  // At every drawing: a view in full screen covers the map and this with it.
+  useLayoutEffect(() => {
+    store.put({ asks: box.current?.closest("[inert]") === null ? asks.current : 0 });
+  });
 
   // What was pressed to change the room went with it: the focus stays in the file.
   const was = useRef(room);
@@ -587,6 +622,29 @@ function Frame(props: OpenFileProps) {
     });
     return () => cancelAnimationFrame(frame);
   }, [shown]);
+  // Whoever was asked and stays goes on where they were: in the field they were writing in, else in the file, or in what covers it
+  // again. The search bar folds as the question takes the focus from it, and the file is seen for a moment. Nobody moved, so an Ask
+  // that waits goes on too.
+  useLayoutEffect(() => {
+    if (!staying.current || asking || prompts) return;
+    const { activeElement } = document;
+    const taken =
+      activeElement !== null &&
+      activeElement !== document.body &&
+      activeElement.closest("[inert]") === null;
+    const inFile = box.current?.contains(lastIn.current)
+      ? lastIn.current
+      : box.current?.querySelector<HTMLElement>(".journey-viewer");
+    const from = askedFrom.current?.isConnected ? askedFrom.current : null;
+    const to = hidden || isTypingField(from) ? from : inFile;
+    if (!taken && to instanceof HTMLElement && to !== document.body) {
+      // Once it is drawn without what covers it.
+      if (to.closest("[inert]") !== null) return;
+      giveFocusBack(() => to.focus({ preventScroll: true }));
+    }
+    staying.current = false;
+    askedFrom.current = null;
+  });
 
   // ── What the viewer does through its host ──
 
@@ -720,7 +778,8 @@ function Frame(props: OpenFileProps) {
           : undefined
       }
       onFocusCapture={(event) => {
-        lastIn.current = event.target;
+        // A question goes again, and whoever stays is back where they were before it.
+        if (event.target.closest('[role="alertdialog"]') === null) lastIn.current = event.target;
       }}
       onInputCapture={() => {
         editVersionRef.current += 1;

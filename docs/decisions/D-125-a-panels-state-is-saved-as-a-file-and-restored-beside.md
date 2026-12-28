@@ -23,7 +23,7 @@ says of such a text whether it may be drawn, and draws it again.
 - **The store reaches no drive.** `a2ui.state_export` gives a text and the files module writes it, with its own rights, conflicts and undo.
   An agent gets the text with its panel's token, as it gets a snapshot; it holds no token, no action and nothing typed.
 - **Checked as a drawing is.** A file is a text from outside, whoever saved it. It passes the checks of a drawn definition and of its state, whole
-  or not at all. Too large, damaged and from a newer keeper are three answers. The digest inside only tells that somebody changed the file: anybody
+  or not at all. Too large, damaged and from a newer keeper are three answers. The digest inside shows a mistake and not a forger, for it has no key: anybody
   can compute one, so a wrong one is a notice and not a refusal.
 - **Beside, and nobody listens.** A restored panel is a new one, with an id of keeper's own and in no slot. No agent has a token of it, so a click on it is
   refused rather than kept for nobody. It counts as an agent's work: it travels to another device only where an agent's panels may. In a full store
@@ -129,5 +129,30 @@ says of such a text whether it may be drawn, and draws it again.
   `No agent is listening to this panel.` over resting buttons; its fields can be used. A copy restored beside a slot's panel is shown in that slot, for the river has no panel strip, and comes back into it by
   the Undo of its dismissal. Restored from the list of every panel over a view without a strip, the notice has `Show`.
 - **Undo is reached by the keyboard.** A `Dismiss` by the keyboard takes its button away, so the focus goes to the notice's `Undo`, which stays while it has it, and from there to the bar of the panel that is back. The pointer moves no focus.
-- **Not here yet.** Who drew the panel (`origin`, Story 2.2), renaming and removing a saved file (2.1), the panel's page and nodes (2.3) and its place on the river's stone (2.4).
+- **Who drew it is told, not known (schema v9, Story 2.2, A2UI/AD-19).** Any agent may say any name and start a program with any environment, so an origin says who told
+  it: `t3`, whose environment named the conversation (`T3CODE_THREAD_ID`) to `keeper-cli mcp`; `agent`, by `origin` of `a2ui.surface_upsert`; or there is none, and it is not known.
+  The panel shows it in those words, "T3 says it is …", "The agent says it is …", "Not known who drew it", and never as confirmed. What the agent calls itself is its own word under either.
+- **It is no right.** Nothing is allowed, found or refused by it, and it is no part of a caller: `keeper-runtime` hands the conversation to a `present` handler beside the caller, not in
+  it. One of another shape is passed over where it comes from a connection, and refused (`a2ui_origin`) where the agent says it, for that is a mistake it can mend.
+- **One variable passes.** `keeper-cli mcp` clears its environment as before; `T3CODE_THREAD_ID` alone of what T3 sets stays, and only while it holds an id: at most 512 ASCII letters, digits
+  and `-._~:%`. T3 nests ids, a delegated conversation's holds its parent's with percent signs, so a UUID's shape would have refused real ones. The program says it once, in its `hello`; the
+  listener looks at the shape again. A door bound to one execution draws nothing and says nothing. keeper adds the environment's id from its own companion connection where it has one
+  at that moment, and does not fill it in later: that would take a guess at which T3 it was.
+- **What was told first stays.** A panel has one name and one conversation. A later upsert fills what nobody said; T3's word on the conversation takes the place of an agent's, once. So an agent
+  that is given another's token does not rename the panel, and a conversation goes with its environment or not at all.
+- **It goes with the panel on this device.** Kept states and a dismissed panel drawn again have it. It is in no `a2ui_*` row; a panel from another device is of nobody known, and so is
+  one here whose document another device put in the place of ours, for that is not what was drawn here. The window's batches carry it and an agent's do not. An agent
+  that asks for its own panel's text finds what it said or was told of, and not the environment keeper added: no door is told which T3 keeper is connected to.
+- **A saved state speaks for itself alone.** `origin` in a `*.panel.json` is the file's word, whatever `told_by` stands in it: whoever can write a file on a drive writes the ids of another's
+  conversation into it and computes the digest anew. So a panel restored from one, beside or here, shows "The saved state says it is …", without a title, also after a restart; the batch says so with
+  `fromSaved`, for a panel restored here keeps its agent and is not marked `restored`. What was told of a panel stands behind that and comes back when its agent draws it anew, not at a patch.
+  What keeper kept by itself is no file, nobody else writes there: put back in its own place, as the undo does, the panel is what it was, T3's word with it. A copy beside is a copy, from
+  whichever source.
+- **What a file may say.** It is read for what an agent could have said; what is not that is not known, and is no damage. The ids stand in the file, so whoever reads that drive can read them; the
+  title of a conversation is in no file, no log and no database. The window shows it beside T3's word where it has read that conversation's row already, never beside the claim of an agent or
+  a file, where it would look as if keeper had looked it up.
+- **Others' words stay inside their quotation.** A name and a title stand in quotes, and slanted and lighter than keeper's words around them, which no character can put on or take off. Every run
+  of what looks like a quotation mark or shows nothing becomes one `'`, and what ends a sentence is dropped before a space, for a voice that speaks no quotes. What is left without a letter is no name.
+- **An origin that cannot be read is not known** and takes nothing of its panel with it. A keeper of schema v8 refuses a store of v9; a store of v8 opens with every panel not known.
+- **Not here yet.** Renaming and removing a saved file (2.1), the panel's page and nodes (2.3) and its place on the river's stone (2.4).
 - **Status / owner:** the owner asked for it on 2026-12-26, and decided on the same day that a dismissed or deleted panel leaves its last state.

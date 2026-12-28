@@ -520,6 +520,73 @@ pub(crate) mod desktop_tests {
         assert!(!failed.retryable);
     }
 
+    /// A2UI/AD-19 in the embedded app: its listener's dispatcher hands the
+    /// conversation a connection says on to the live runtime, and keeper adds the
+    /// environment of the T3 it is connected to.
+    #[tokio::test]
+    async fn a_conversation_comes_through_the_apps_own_listener() {
+        use keeper_testkit::companion::{FakeCompanionServer, Script};
+        use keeper_wire::Dispatch as _;
+
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let state = state_slot();
+        let settings = fill(state, dir.path());
+        settings.set("wire.surfaces", "on").expect("surfaces on");
+        settings
+            .set(crate::state::COMPANION_ENABLED, "1")
+            .expect("the companion on");
+        let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
+            .expect("the store opens");
+        let store = Arc::new(store);
+        assert!(slot.store.set(Arc::clone(&store)).is_ok());
+        let core = Core::start(Start {
+            build: "test-build".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: Some(slot),
+            state: Some(state),
+            companion: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+        })
+        .expect("the list starts");
+        let shell: Arc<dyn Shell> = Arc::new(Ports(None));
+        core.bind_if_changed(dir.path(), &shell).expect("binds");
+        let status = core
+            .local()
+            .call(keeper_companion_api::STATUS, json!({}))
+            .await
+            .expect("a status");
+        assert_eq!(status["connected"], true);
+
+        let listener = crate::LiveDispatch(Arc::new(core));
+        for (id, t3_thread) in [("in_t3", Some("thread-1")), ("not_told", None)] {
+            listener
+                .call_from(
+                    Door::Mcp,
+                    t3_thread.map(Arc::from),
+                    id,
+                    "a2ui.surface_upsert",
+                    upsert(id),
+                )
+                .await
+                .expect("drawn");
+        }
+        let mut shown = store
+            .watch(keeper_a2ui::Caller::Person, Default::default())
+            .expect("the person's window");
+        let mut origins = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let batch = shown.recv().await.expect("a panel");
+            origins.insert(batch.surface_id, json!(batch.origin));
+        }
+        assert_eq!(
+            json!(origins),
+            json!({
+                "in_t3": {"told_by": "t3", "t3_environment": "env-fake", "t3_thread": "thread-1"},
+                "not_told": null,
+            })
+        );
+    }
+
     /// Review (Neon) 3a, A2UI/AD-12: one store behind both doors. A surface
     /// an agent draws and patches over the socket is read by the person
     /// through the shell's `local()`; the person's patch is read back over
