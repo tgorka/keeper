@@ -355,6 +355,23 @@ describe("a note in the frame", () => {
     expect(ipc.create).toHaveBeenCalledOnce();
   });
 
+  it("is written on the rock itself in the river's colours, and on keeper's own ground in the full room", async () => {
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    const river = () => editor().dom.closest(".journey-file-river");
+    expect(river()).toHaveClass("dark");
+    // The line that is written stays over the stone's foot, where the text goes out.
+    await waitFor(() => expect(editor().state.facet(EditorView.scrollMargins)).toHaveLength(1));
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(box()?.dataset.room).toBe("full"));
+    expect(river()).toBeNull();
+    act(() => editor().contentDOM.blur());
+    act(() => editor().focus());
+    await settle();
+    expect(editor().state.facet(EditorView.scrollMargins)).toHaveLength(1);
+  });
+
   it("keeps its editor, its words and its cursor as the drive and the map get its file", async () => {
     await onTheMap();
     await newNote();

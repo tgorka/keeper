@@ -34,7 +34,8 @@ face of the writing stone.
   anew, and the cursor, the undo and a stroke under the pen would be gone. Two open files are compared by all they are known by (`isSameLeaf`).
 - **An open file is a step** of Back and Forward, on the stone. On a map without the writing stone it is none, as before.
 - **The river's colours are keeper's night tokens** on the frame's own parts, in either theme, with the river's own over them. A viewer
-  that speaks to the frame keeps keeper's theme on its paper.
+  that speaks to the frame keeps keeper's theme on its paper. A note has none: on the stone it is written on the rock, as any other
+  text is, by the wrapper around its editor (`note-in-frame.tsx`), and in the full room it has the ground a text file has there.
 - **Refused:** a second, smaller editor for the stone; scaling the full view down, which puts a pen beside its line; closing the file
   without a word and keeping a draft, since drafts live as long as keeper runs and nothing on the map would say there is one.
 - **Open:** the main window's close asks no file, as before: it hides keeper, and on a Linux desktop without a tray it quits. Links that lead to
