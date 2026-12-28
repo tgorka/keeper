@@ -158,6 +158,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
         snapshots.push(currentRiver);
         return currentRiver;
       },
+      penDown: () => false,
       leave: (_, go) => go(),
       restore: (snap) => {
         restored.push(snap);
@@ -243,6 +244,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const restored: unknown[] = [];
     const unreg = registerRiverShowHost({
       snapshot: () => "where they were",
+      penDown: () => false,
       leave: (_, go) => go(),
       restore: (snap) => {
         restored.push(snap);
@@ -332,6 +334,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       const seen: string[] = [];
       const unreg = registerRiverShowHost({
         snapshot: () => "where they were",
+        penDown: () => false,
         leave: (_, go) => {
           seen.push(primaryViewStore.getState().view);
           if (may) go();
@@ -416,6 +419,8 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       field.blur();
       meanwhile(river);
       const again = slowFolder();
+      // Pressed twice, since its sign stays until it is there.
+      agentShowStore.getState().apply(knownPath(1));
       agentShowStore.getState().apply(knownPath(1));
       await again();
       await river.arrive();
@@ -483,6 +488,27 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       unmount();
     });
 
+    it("waits while they write by hand in the file that is open", async () => {
+      let down = false;
+      const unreg = registerRiverShowHost({
+        snapshot: () => null,
+        penDown: () => down,
+        leave: (_, go) => go(),
+        restore: () => {},
+      });
+      const { may, unmount } = map();
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      await answer();
+      down = true;
+      expect(may()).toBe(false);
+      expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 1 } });
+      agentShowStore.getState().receive(nodeEvent({ seq: 2 }));
+      expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 2 } });
+      unmount();
+      unreg();
+    });
+
     it("does not come after Back", async () => {
       const answer = slowFolder();
       agentShowStore.getState().receive(knownPath(1));
@@ -545,6 +571,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const doorCalls: PrimaryView[] = [];
     const unregRiver = registerRiverShowHost({
       snapshot: () => riverSnap,
+      penDown: () => false,
       leave: (_, go) => go(),
       restore: (snap) => {
         restored.push(snap);
@@ -606,6 +633,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const restored: unknown[] = [];
     const unregRiver = registerRiverShowHost({
       snapshot: () => riverSnap,
+      penDown: () => false,
       leave: (_, go) => go(),
       restore: (snap) => {
         restored.push(snap);
@@ -690,6 +718,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const restored: unknown[] = [];
     const unregRiver = registerRiverShowHost({
       snapshot: () => riverSnap,
+      penDown: () => false,
       leave: (_, go) => go(),
       restore: (snap) => {
         restored.push(snap);

@@ -161,7 +161,7 @@ describe("openEntry", () => {
     let turn = 1;
     const { unmount } = renderHook(() =>
       useRequestedNode(async () => LOCATED, false, undefined, {
-        current: { ticket: () => turn, press: () => ++turn },
+        current: { ticket: () => turn },
       }),
     );
     primaryViewStore.setState({ view: RIVER_VIEW });

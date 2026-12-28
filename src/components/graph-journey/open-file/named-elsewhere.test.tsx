@@ -15,7 +15,8 @@ import {
   resetRequestedPlaceForTest,
 } from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { back, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
+import { back, gate, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
+import { RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { LeafViewerProps } from "../leaf-viewer";
 import { FEATURE_STONE, OPEN_FILE } from "../pressed";
@@ -52,14 +53,17 @@ function Leaf({ node, frame }: LeafViewerProps) {
 }
 const leaf = () => screen.queryByTestId("leaf");
 
-async function opened() {
-  rig();
+async function atRoot() {
   render(
     <RiverView
       shell={{ ...shellWith(placesPort(placesFixture(0), docFixture(0))), LeafViewer: Leaf }}
     />,
   );
   await screen.findByRole("list", { name: "All drives entries" });
+}
+async function opened() {
+  rig();
+  await atRoot();
   goTo("Messages");
   await screen.findByRole("heading", { name: "Messages" });
 }
@@ -110,6 +114,34 @@ it("gives way to another of its folder, with one step for each", async () => {
   await settle();
   fireEvent.click(back());
   await shown("f-notes-0");
+});
+
+it("stays over the stone they stand on, though they were on the way to another", async () => {
+  const slow = gate((op, { focus }) => op === "graph.river" && focus === RIVER_IDS.notes);
+  slow.rig();
+  await atRoot();
+  slow.shut();
+  const first = ask("f-notes-0");
+  await waitFor(() => expect(slow.held()).toBeGreaterThan(0));
+  ask("f-readme");
+  await shown("f-readme");
+  await slow.open();
+  await settle(200);
+  expect(leaf()).toHaveTextContent("f-readme");
+  expect(screen.queryByRole("list", { name: "Notes entries", hidden: true })).toBeNull();
+  expect(first).not.toHaveBeenCalled();
+});
+
+it("says nothing of a file that is gone to whoever may not be moved", async () => {
+  await opened();
+  const onMissing = vi.fn();
+  const may = vi.fn(() => false);
+  act(() => {
+    landOnRiverNodeNow(nodeLink("tgdrive", "f-nowhere"), { open: may, onMissing });
+  });
+  await waitFor(() => expect(may).toHaveBeenCalledOnce());
+  await settle();
+  expect(onMissing).not.toHaveBeenCalled();
 });
 
 it("stays when it may not be left, and what was asked for never comes", async () => {

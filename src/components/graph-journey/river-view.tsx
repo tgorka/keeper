@@ -2659,12 +2659,14 @@ export default function RiverView({
   ) => {
     const liveFrame = frameRef.current;
     if (liveFrame === null) return;
-    if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
-      river.toggleDrive(drive);
-    }
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
     const there = isStone(atlasRef.current, liveFrame.focus, to);
+    // A travel still on its way would take them from here as it lands.
+    if (there && river.asked.focus !== shown.focus) river.stay();
+    if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
+      river.toggleDrive(drive);
+    }
     // The stone's own name, where `to` is folded into it: the walk and the selection know it by that.
     const at = there ? liveFrame.focus : to;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
@@ -2750,15 +2752,14 @@ export default function RiverView({
     }
     const asked = walk.press();
     const state = await places.links.read(link);
-    if (asked !== walk.ticket()) return null;
+    const may = () => typeof open !== "function" || open();
+    // Asked before anything of theirs is left, and again wherever time has passed.
+    if (asked !== walk.ticket() || !may()) return null;
     if (typeof state === "string") {
       if (onMissing === undefined) setRefusal(ASTRAY[state]);
       else onMissing();
       return null;
     }
-    const may = () => typeof open !== "function" || open();
-    // Asked before anything of theirs is left, and again wherever time has passed.
-    if (!may()) return null;
     const { node, path } = state.hit;
     // An address outside keeper is opened by a press alone, and here nobody pressed it.
     const opens = Boolean(open) && node.kind !== "Collection" && node.source === undefined;
@@ -3457,6 +3458,8 @@ export default function RiverView({
     openLeaf,
     atlas,
     revisit: river.revisit,
+    stay: river.stay,
+    door: file.door,
     ask: search.ask,
     endSearch: search.end,
     room,
@@ -3499,6 +3502,7 @@ export default function RiverView({
           openLeaf: cur.openLeaf,
         };
       },
+      penDown: () => agentShowRef.current.door.current?.penDown() === true,
       leave,
       restore,
     });
@@ -3532,6 +3536,8 @@ export default function RiverView({
         (d) => d.domain === active.domain && (active.server === "" || d.server === active.server),
       );
       const drives = [matched ? driveKey(matched) : `${active.server} ${active.domain}`];
+      // A travel still on its way would end the search as it lands.
+      cur.stay();
       if (active.kind === "search") {
         cur.ask({ ...NO_QUESTION, how: "best", text: active.query, drives, literal: true });
       } else {

@@ -55,6 +55,8 @@ export type RiverShowSnapshot = unknown;
 
 export interface RiverShowHost {
   snapshot(): RiverShowSnapshot;
+  /** They write by hand in the file that is open, or it is at work: it is not taken from under them. */
+  penDown(): boolean;
   /** `go` once the file that is open lets the person go back to `snapshot`; not at all when it keeps them. */
   leave(snapshot: RiverShowSnapshot, go: () => void): void;
   restore(snapshot: RiverShowSnapshot): void;

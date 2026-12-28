@@ -87,6 +87,8 @@ export function isUserTyping(active: Element | null = document.activeElement): b
   return false;
 }
 
+const penDown = (): boolean => mountedRiver()?.penDown() === true;
+
 /** Fixed label for who showed this, strictly from keeper's `WindowShowBy`. */
 export function agentShowByLabel(by: WindowShowBy): string {
   switch (by) {
@@ -188,7 +190,7 @@ function openPathTarget(
   // It takes a while to find the file and to go there: whoever begins to write meanwhile is asked first.
   const may = () => {
     if (token !== pendingApplyToken) return false;
-    if (!isUserTyping() || typing) return true;
+    if ((typing || !isUserTyping()) && !penDown()) return true;
     // It may have led them out of a room and to the folder already.
     wait(true);
     return false;
@@ -245,7 +247,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     }
     set({ seenSeq: event.seq });
     // Never interrupt somebody typing, and never jump forward past the foreground rate limit.
-    if (!event.bringForward || isUserTyping() || inClient()) {
+    if (!event.bringForward || isUserTyping() || penDown() || inClient()) {
       set({ waiting: event });
       return;
     }
@@ -258,7 +260,6 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     // Keep the person's ORIGINAL place from before the first agent show in a row. One kept for a show
     // that stopped counts no more once they went on from there by themselves.
     const kept = state.active !== null || stopped?.() ? state.returnTo : null;
-    stopped = null;
     giveUpComing();
     coming = { seq: event.seq };
     const returnTo: AgentShowReturnTo = kept ?? {
