@@ -319,7 +319,7 @@
                 "type": "integer"
               },
               "canCancel": {
-                "description": "Whether this device's person may cancel the job now.",
+                "description": "Whether cancel is allowed.",
                 "type": "boolean"
               },
               "cancel": {
@@ -360,13 +360,16 @@
               "kind": {
                 "type": "string"
               },
+              "madeGood": {
+                "type": "boolean"
+              },
               "maxAttempts": {
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "note": {
-                "description": "The worker's current progress step, trimmed; absent when unset or blank.",
+                "description": "Current progress step.",
                 "type": [
                   "string",
                   "null"
@@ -412,7 +415,7 @@
                 "type": "integer"
               },
               "waiting": {
-                "description": "What it waits on that no claimant can take.",
+                "description": "Unmet requirement.",
                 "type": [
                   "string",
                   "null"
@@ -728,7 +731,7 @@
                 "type": "integer"
               },
               "canCancel": {
-                "description": "Whether this device's person may cancel the job now.",
+                "description": "Whether cancel is allowed.",
                 "type": "boolean"
               },
               "cancel": {
@@ -769,13 +772,16 @@
               "kind": {
                 "type": "string"
               },
+              "madeGood": {
+                "type": "boolean"
+              },
               "maxAttempts": {
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "note": {
-                "description": "The worker's current progress step, trimmed; absent when unset or blank.",
+                "description": "Current progress step.",
                 "type": [
                   "string",
                   "null"
@@ -821,7 +827,7 @@
                 "type": "integer"
               },
               "waiting": {
-                "description": "What it waits on that no claimant can take.",
+                "description": "Unmet requirement.",
                 "type": [
                   "string",
                   "null"

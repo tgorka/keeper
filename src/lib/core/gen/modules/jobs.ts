@@ -4,7 +4,7 @@
 import type { AccountsDomainTarget } from "./accounts";
 
 /** The SHA-256 of `catalogue/modules/jobs.json` these types were generated from. */
-export const MODULE_DIGEST = "c5d939bd4a3bd3a50c2a00b313eac939338d49f0f75b1098d0c87293d90f1845";
+export const MODULE_DIGEST = "ab077c623ae47f8b4b72c88cb3fc96dbf57c8606cf2b950e8dc80c5d06492510";
 
 /**
  * A client of the domain's directory.
@@ -59,7 +59,7 @@ export type FreshnessAnswer = "current" | "offline" | "local";
 export type JobAnswer = {
   attempts: number;
   /**
-   * Whether this device's person may cancel the job now.
+   * Whether cancel is allowed.
    */
   canCancel: boolean;
   cancel?: string | null;
@@ -68,9 +68,10 @@ export type JobAnswer = {
   failure?: FailureAnswer | null;
   id: string;
   kind: string;
+  madeGood?: boolean;
   maxAttempts: number;
   /**
-   * The worker's current progress step, trimmed; absent when unset or blank.
+   * Current progress step.
    */
   note?: string | null;
   ranOn?: ClientAnswer | null;
@@ -81,7 +82,7 @@ export type JobAnswer = {
   submitter: SubmitterAnswer;
   updatedAtMs: number;
   /**
-   * What it waits on that no claimant can take.
+   * Unmet requirement.
    */
   waiting?: string | null;
   /**

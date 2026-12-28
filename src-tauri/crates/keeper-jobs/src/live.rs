@@ -73,7 +73,9 @@ fn said(view: &DomainJobsVm, since: Option<u64>) -> LiveSaid {
         (JobsFreshness::Offline, None) => Some("at a time that is not known".to_owned()),
     };
     let of = |state: fn(&JobVm) -> bool| view.jobs.iter().filter(move |job| state(job));
-    let failed: Vec<&JobVm> = of(|job| matches!(job.state, JobState::Failed | JobState::Dead))
+    let is_failed =
+        |job: &JobVm| matches!(job.state, JobState::Failed | JobState::Dead) && !job.made_good;
+    let failed: Vec<&JobVm> = of(is_failed)
         .filter(|job| since.is_some_and(|since| ended(job) >= since))
         .collect();
     let running: Vec<&JobVm> = of(|job| job.state == JobState::Claimed).collect();

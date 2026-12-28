@@ -28,8 +28,8 @@ import { useSeen } from "./views-here";
 import { jobsIn } from "./within";
 import {
   askedHere,
-  FAILED_SAID_MS,
   failedJobs,
+  failuresToSay,
   failureWords,
   jobName,
   type ListedJob,
@@ -89,7 +89,8 @@ function waitingWords({ job, current }: ListedJob): string {
 function endedWords({ job }: ListedJob): string {
   const ended = job.state === "dead" ? "Gave up" : "Failed";
   const why = failureWords(job);
-  return why === null ? ended : `${ended}: ${why}`;
+  const words = why === null ? ended : `${ended}: ${why}`;
+  return job.madeGood === true ? `${words.replace(/\.$/, "")}. A later run succeeded.` : words;
 }
 
 function cancelActs(job: JobVm): PlaceAct[] | undefined {
@@ -152,7 +153,7 @@ function reading(
   lost: readonly Lost[],
   nowMs: number,
 ): PlaceReading {
-  const recent = failedJobs(value, nowMs).filter(({ atMs }) => nowMs - atMs < FAILED_SAID_MS);
+  const recent = failuresToSay(value, nowMs);
   if (recent.length > 0) {
     return { tone: "warn", text: `${jobs(recent.length)} failed`, icon: "warning" };
   }
@@ -205,7 +206,9 @@ export function jobsVm({ jobs: heard, nowMs, at = [], of }: JobsState): PlaceVm 
         ...runningJobs(value).map((job) =>
           row(job, { detail: runningWords(job), tone: job.current ? "live" : "quiet" }),
         ),
-        ...ended.map((job) => row(job, { detail: endedWords(job), tone: "warn" })),
+        ...ended.map((job) =>
+          row(job, { detail: endedWords(job), tone: job.job.madeGood === true ? "quiet" : "warn" }),
+        ),
         ...askedHere(value).map(
           ({ domain, asked }): PlaceRow => ({
             id: `asked:${asked.requestId}`,

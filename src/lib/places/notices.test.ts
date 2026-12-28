@@ -56,7 +56,7 @@ const proposal = (proposalId: string, over: Partial<WireProposalVm> = {}) =>
     madeAtMs: NOW - HOUR,
     ...over,
   }) as WireProposalVm;
-const failedJob = (id: string, endedAtMs = NOW - HOUR) =>
+const failedJob = (id: string, endedAtMs = NOW - HOUR, over: Partial<JobVm> = {}) =>
   ({
     id,
     kind: "files.import",
@@ -64,6 +64,7 @@ const failedJob = (id: string, endedAtMs = NOW - HOUR) =>
     endedAtMs,
     updatedAtMs: endedAtMs,
     failure: { code: "x", sentence: "The folder moved." },
+    ...over,
   }) as JobVm;
 const jobs = (...all: JobVm[]): NoticeSignals["jobs"] => ({
   value: {
@@ -227,6 +228,19 @@ describe("what each cause says, and where it leads", () => {
     expect(notices[1].detail).toBe("The folder moved.");
   });
 
+  it("a failed job is told for a day, and no longer once the same job succeeded", () => {
+    const day = 24 * HOUR;
+    const told = of({
+      jobs: jobs(
+        failedJob("today", NOW - day + 1),
+        failedJob("yesterday", NOW - day),
+        failedJob("again", NOW - HOUR, { madeGood: true }),
+        failedJob("gave-up", NOW - HOUR, { state: "dead", failure: null }),
+      ),
+    });
+    expect(told.map(({ id }) => id).sort()).toEqual(["job:gave-up", "job:today"]);
+  });
+
   it("names a drive by its domain, in the row that stands for many of its files too", () => {
     const conflicts = Array.from({ length: 8 }, (_, at) => {
       return `n${at}.sync-conflict-20261222-080000-nas.md`;
@@ -355,7 +369,8 @@ describe("what each cause says, and where it leads", () => {
 
 describe("the order", () => {
   it("is the newest day first, and what needs the person before the rest within a day", () => {
-    const yesterday = NOW - 24 * HOUR;
+    // The day before, and yet within the day a failed job is told for.
+    const yesterday = NOW - 23 * HOUR;
     const saved = (id: string, atMs: number) => ({
       id,
       title: id,
