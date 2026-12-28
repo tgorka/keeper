@@ -1352,6 +1352,9 @@ pub(crate) struct Scan<'f> {
     copies: Vec<String>,
     pub(crate) disk: Disk,
     pub(crate) vanished: Vec<Vanished>,
+    /// Entries the drive has deleted whose files are not here either: their rows
+    /// would make a deletion of the next life one of them gets there.
+    over: Vec<String>,
     /// New files (no live entry at the path), by index into `disk.files`.
     pub(crate) new_files: Vec<usize>,
     /// Files at a place a put from here waits for.
@@ -2058,6 +2061,11 @@ impl Files {
                 // inferred from it.
                 scan.vanished.clear();
                 whole = false;
+            } else if !scan.over.is_empty() && self.still_bound(&scan)? {
+                for id in &scan.over {
+                    self.local.forget_seen(id)?;
+                    self.local.delete_row(id)?;
+                }
             }
             whole &= !scan.disk.incomplete;
             scans.push(scan);
@@ -3445,6 +3453,7 @@ impl Files {
         // What this device had: still here, gone, or deleted elsewhere.
         let mut vanished = Vec::new();
         let mut gone_elsewhere: HashMap<String, Seen> = HashMap::new();
+        let mut over = Vec::new();
         for seen in self.local.seen_in(&drive)? {
             let ledger = self.local.row(&seen.entry_id)?;
             if ledger.is_none() {
@@ -3462,7 +3471,17 @@ impl Files {
                 continue;
             };
             let key = fold_path(&seen.path);
+            let is_absent = disk.file_at(&seen.path).is_none()
+                && !disk.incomplete
+                && !disk.is_skipped(&seen.path)
+                && !excludes.is_scratch(&seen.path, false);
             if entry.lifecycle != Lifecycle::Live {
+                if is_absent
+                    && had.get(&entry.id) == Some(&seen)
+                    && !waiting.replaces.contains_key(&entry.id)
+                {
+                    over.push(seen.entry_id.clone());
+                }
                 gone_elsewhere.insert(key, seen);
                 continue;
             }
@@ -3475,12 +3494,7 @@ impl Files {
             let here = tree
                 .path_of(&entry.id)?
                 .is_some_and(|path| fold_path(&path) == key);
-            if here
-                && disk.file_at(&seen.path).is_none()
-                && !disk.incomplete
-                && !disk.is_skipped(&seen.path)
-                && !excludes.is_scratch(&seen.path, false)
-            {
+            if here && is_absent {
                 vanished.push(Vanished { entry, seen });
             }
         }
@@ -3614,6 +3628,7 @@ impl Files {
             copies,
             disk,
             vanished,
+            over,
             new_files,
             awaited,
             changed,

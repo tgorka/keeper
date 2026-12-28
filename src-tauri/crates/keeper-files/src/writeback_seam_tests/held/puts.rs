@@ -582,6 +582,70 @@ fn what_is_left_of_a_put_goes_though_another_drive_is_still_looked_at() {
     assert_eq!(live_with(&here.world, MINE), 1);
 }
 
+/// keeper took a file away that the drive had deleted, and the stop brought the row back
+/// that spoke of it, but not the file. Then somebody takes the deletion back: the file is
+/// nobody's to delete again. So it is where the stop took the drive's list back as well.
+#[test]
+fn a_file_that_came_back_to_the_drive_is_not_deleted_for_a_row_a_stop_brought_back() {
+    for list_too in [false, true] {
+        let mut here = Here::pinned(false);
+        let id = here.file("a.md", WHOLE);
+        here.file("b.md", b"b");
+        here.passes(2);
+        let local = &here.dev.files.local;
+        let rows = (
+            local.seen(&id).unwrap().unwrap(),
+            local.row(&id).unwrap().unwrap(),
+        );
+        let list = another_replica(&here.world);
+        delete_on_server(&here.world, &id);
+        here.passes(2);
+        assert_eq!(here.read("a.md"), None);
+        let local = &here.dev.files.local;
+        assert_eq!(local.seen(&id).unwrap(), None);
+        let generation = local.folder_generation(DRIVE).unwrap().unwrap();
+        assert!(local.set_seen(&rows.0, &generation).unwrap());
+        local.upsert(&rows.1).unwrap();
+        if list_too {
+            here.dev._replica = list;
+            here.offline(true);
+        }
+        here.stop();
+        if list_too {
+            here.dev.files.write_back(&mut here.wb).unwrap();
+            here.offline(false);
+        }
+        here.passes(3);
+        on_server(&here.world, &id, "restore");
+        here.events = here.world.server.events().len();
+        here.passes(4);
+        assert_eq!(here.sent(), Vec::new(), "the list too {list_too}");
+        assert_eq!(here.on_the_drive(&id), Some(cid(WHOLE)), "{list_too}");
+        assert_eq!(here.read("a.md").as_deref(), Some(WHOLE), "{list_too}");
+    }
+}
+
+/// Without a stop: a file is deleted here and on another device at the same time, and one of
+/// the two is taken back. That is the last word.
+#[test]
+fn a_file_deleted_on_both_sides_comes_back_when_that_is_undone() {
+    let mut here = Here::pinned(false);
+    let id = here.file("a.md", WHOLE);
+    here.passes(2);
+    here.offline(true);
+    fs::remove_file(here.path("a.md")).unwrap();
+    delete_on_server(&here.world, &id);
+    here.offline(false);
+    here.passes(3);
+    assert!(!here.world.live(&id));
+    on_server(&here.world, &id, "restore");
+    here.events = here.world.server.events().len();
+    here.passes(4);
+    assert_eq!(here.sent(), Vec::new());
+    assert_eq!(here.on_the_drive(&id), Some(cid(WHOLE)));
+    assert_eq!(here.read("a.md").as_deref(), Some(WHOLE));
+}
+
 /// The store and the queue of the keeper before this one, with everything a queue may have
 /// in it: nothing of it is lost, sent twice or sent before the look, and what was changed
 /// after that keeper ended is to check.

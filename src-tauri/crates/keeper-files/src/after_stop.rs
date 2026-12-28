@@ -664,6 +664,11 @@ impl Files {
                 }
                 Ok(None) if entry.is_some() || awaited => holds.push(gone(0, &nothing)),
                 Ok(None) => {
+                    // The drive has deleted it, and it is not here: its row, which the stop may
+                    // have brought back, would make a deletion of its next life there.
+                    if !unknown {
+                        lost.push(was.entry_id.as_str());
+                    }
                     if was.inode != 0 {
                         displaced.push((0, was.inode, was.content_id.as_str()));
                     }
@@ -1204,8 +1209,10 @@ impl Files {
                 continue;
             };
             if !is_file(&entry) {
-                // Deleted elsewhere.
+                // Deleted elsewhere, and not here: nothing speaks of it any more.
                 self.local.rehold(&hold, None)?;
+                self.local.forget_seen(id)?;
+                self.local.delete_row(id)?;
                 continue;
             }
             if self.transfer.is_none() {
