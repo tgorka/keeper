@@ -2,7 +2,7 @@
  * The one thing that needs the person now (all-in-river E04-REQ-02): what the line at the right of a bar
  * says, wherever they are. On an ordinary day there is none.
  *
- * First what the person can mend: a recording that runs, one that stands by itself, the keeper account that
+ * First what the person can mend: a recording that runs, or runs and hears nothing, one that stands by itself, the keeper account that
  * has to be signed in to, a sync in trouble. Then what passes: the chats offline. Last what stands for weeks
  * and nobody at this computer can change: the keeper account blocked, its settings of yesterday. Then
  * incognito, which stands beside every other as well. Drives and chats that are offline together are one
@@ -18,7 +18,7 @@ import { listedDrives, STATE_LOOK, type SyncRead, syncReading } from "./sync-sta
 type AccountNeed = "sign-in" | "blocked" | "account-offline";
 
 export interface Need {
-  what: "recording" | "stands" | AccountNeed | "offline" | "sync" | "incognito";
+  what: "recording" | "silent" | "stands" | AccountNeed | "offline" | "sync" | "incognito";
   /** Words that stand alone. */
   text: string;
   /** They are longer than the map's bar has room for: what stands of them there. */
@@ -92,18 +92,21 @@ function recordingNeed(place: Needing["recordings"]): Need | null {
   if (place === undefined) return null;
   const { reading, face } = place;
   const { clock, tone } = reading;
-  // One that failed has ended, and a notice says so.
+  const stop = face.acts.find(({ id }) => id === "finish");
   if (tone === "warn") {
-    return clock === undefined
-      ? null
-      : { what: "stands", text: "Recording paused by itself", clock };
+    // One that failed has ended, and a notice says so.
+    if (clock === undefined) return null;
+    if (clock.sinceMs === null)
+      return { what: "stands", text: "Recording paused by itself", clock };
+    // It runs and loses something with each second, as its flag says: those words, and no time beside them.
+    return { what: "silent", text: reading.text, stop };
   }
   if (tone !== "live") return null;
   // It begins or is being saved: there is nothing to stop yet, or any more.
   if (clock === undefined)
     return { what: "recording", text: `Recording: ${reading.text.toLowerCase()}` };
   const text = clock.sinceMs === null ? "Recording paused" : "Recording";
-  return { what: "recording", text, clock, stop: face.acts.find(({ id }) => id === "finish") };
+  return { what: "recording", text, clock, stop };
 }
 
 function syncNeed(read: SyncRead): Need | null {

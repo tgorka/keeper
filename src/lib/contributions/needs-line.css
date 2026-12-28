@@ -149,7 +149,7 @@
  * sooner than beside the rest. */
 @container (max-width: 1400px) {
   .journey-topline
-    > .needs-line:is([data-what="recording"], [data-what="stands"])
+    > .needs-line:is([data-what="recording"], [data-what="silent"], [data-what="stands"])
     .needs-beside
     .needs-words {
     display: none;

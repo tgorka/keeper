@@ -60,6 +60,13 @@ describe("what needs the person", () => {
     ["begins", { tone: "live", text: "Starting" }, "recording", "Recording: starting", false],
     ["is being saved", { tone: "live", text: "Saving" }, "recording", "Recording: saving", false],
     [
+      "runs and hears nothing",
+      { tone: "warn", text: "Microphone silent", clock: { baseMs: 1, sinceMs: 1 } },
+      "silent",
+      "Microphone silent",
+      true,
+    ],
+    [
       "stands by itself",
       { tone: "warn", text: "Paused by itself", clock: { baseMs: 1, sinceMs: null } },
       "stands",
@@ -70,6 +77,8 @@ describe("what needs the person", () => {
     const need = needOf({ recordings: recordings(reading), sync: fine, incognito: false });
     expect(need).toMatchObject({ what, text });
     expect(need?.stop !== undefined).toBe(stops);
+    // Beside a loss there is no time either: the words are what counts.
+    if (what === "silent") expect(need?.clock).toBeUndefined();
     // Whoever hears it is not told the time.
     expect(need?.text).not.toMatch(/\d/);
   });

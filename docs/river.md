@@ -94,7 +94,7 @@ of `Filter inside …`, or chooses a row under `Places`, and never pins or steps
 
 **What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, and first what you can mend: a
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
-there); one that was paused by itself; your keeper account, when you have to sign in again; a
+there), or, where it hears nothing, `Microphone silent` or `No sound recorded` with `Stop`; one that was paused by itself; your keeper account, when you have to sign in again; a
 drive that is offline for long, was not read, or has files that were not sent; no connection to your chats; your keeper account, when it was
 blocked; settings that are of yesterday, for your account cannot be reached; incognito by default, for an account or a chat may have its own. When your drives and your chats are
 offline together it says the one word `Offline`; and `Messages` says that too, in `Places` and on its flag, where it would have nothing else to

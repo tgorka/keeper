@@ -76,6 +76,7 @@ const logRiverFailure = logFailure("journey.river");
 /** The map has no mask among its icons: incognito is the person's own. */
 const NEED_ICON = {
   recording: "mic",
+  silent: "warning",
   stands: "warning",
   "sign-in": "warning",
   blocked: "warning",

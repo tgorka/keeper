@@ -12,6 +12,7 @@ import {
   CloudOff,
   LogIn,
   Mic,
+  MicOff,
   ShieldAlert,
   TriangleAlert,
   VenetianMask,
@@ -50,6 +51,7 @@ export const LINE_NEEDS_PX = 1_150;
 
 const ICON = {
   recording: Mic,
+  silent: MicOff,
   stands: TriangleAlert,
   // As the foot of the menu has them.
   "sign-in": LogIn,
@@ -66,6 +68,7 @@ const iconOf = ({ what, clock }: Need) =>
 /** Where it leads, in words. */
 const WAY = {
   recording: "Go to Recordings",
+  silent: "Go to Recordings",
   stands: "Go to Recordings",
   "sign-in": "Go to the account",
   blocked: "Go to the account",
