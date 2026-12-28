@@ -286,6 +286,7 @@ pub(crate) fn held_differ(app: &tauri::AppHandle) {
 fn roles_changed(app: &tauri::AppHandle) {
     crate::notes_vault::refresh(app);
     crate::sessions_root::refresh(app);
+    crate::ipc::recordings_drives_changed(app);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     crate::shell_mode::notify_report();
     wake_write_back(None);

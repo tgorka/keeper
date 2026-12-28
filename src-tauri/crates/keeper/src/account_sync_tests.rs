@@ -48,7 +48,7 @@ const ACME: &str = r#"{
     "config": { "url": "https://git.acme.dev/people/keeper-config.git" }
 }"#;
 
-struct Folder(PathBuf);
+pub(crate) struct Folder(pub(crate) PathBuf);
 
 impl Platform for Folder {
     fn data_dir(&self) -> Result<PathBuf, CoreError> {

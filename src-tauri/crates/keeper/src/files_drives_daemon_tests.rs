@@ -458,3 +458,137 @@ async fn saves_ask_keeperd_first(
         "the emptied list rescans: no vault or zone stays on the forgotten drive"
     );
 }
+
+/// keeperd with the drive `tg`, whose recordings go into `media/recordings`, and this process
+/// attached to it as a window that has not heard yet which drives there are. The drive's id
+/// is asked past the window's list.
+async fn window_before_the_list(
+    dir: &std::path::Path,
+) -> (keeper_daemon::headless::Headless, String) {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let headless = keeper_daemon::test_support::keeperd_holding_linked(
+        dir,
+        keeper_daemon::test_support::seed_a_drive,
+        keeper_daemon::test_support::Discovers::open(),
+    )
+    .await;
+    attach(&headless).await;
+    let drive = |more: Value| {
+        let mut asked = json!({"domain": "tgdrive", "drive": "tg"});
+        asked
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        asked
+    };
+    let folder = dir.join("tg");
+    crate::relay::call("files_set_folder", drive(json!({"folder": folder})))
+        .await
+        .expect("the folder is set");
+    crate::relay::call(
+        "files_set_roles",
+        drive(json!({"roles": {"recordings": "media/recordings"}})),
+    )
+    .await
+    .expect("it holds recordings");
+    let list: Vec<keeper_daemon_api::window::HeldDriveVm> =
+        crate::relay::call_as("files_held", json!({}))
+            .await
+            .expect("keeperd answers");
+    let id = keeper_files_api::roles::FilesRef::parse(&list[0].reference)
+        .expect("a reference")
+        .drive_id();
+    assert!(!super::are_listed(), "the window has not heard of it");
+    (headless, id)
+}
+
+/// A hotkey, pressed as keeper's window opens: the drive the person chose is not listed yet,
+/// which is not "not there". The recording waits for the list and goes into the drive. It
+/// once went into the plain folder, and the log alone knew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_begun_before_the_drives_are_listed_goes_into_the_drive() {
+    use crate::ipc::{bound_for, unseen_roots, SessionStart};
+
+    let (dir, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (headless, id) = window_before_the_list(dir.path()).await;
+    let recordings = dir
+        .path()
+        .join("tg")
+        .canonicalize()
+        .unwrap()
+        .join("media/recordings");
+    keeper_core::registry::set_recording_destination_profile(own.path(), &id).expect("chosen");
+    let platform: Arc<dyn keeper_core::platform::Platform> = Arc::new(
+        crate::account_ipc::sync_tests::Folder(own.path().to_owned()),
+    );
+    let plain = unseen_roots(&platform);
+    assert_eq!(plain.len(), 1, "keeper starts with the plain folder alone");
+    assert_ne!(plain[0], recordings);
+
+    let pressed = tokio::spawn({
+        let platform = Arc::clone(&platform);
+        async move { bound_for(&platform, SessionStart::nothing_asked()).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!pressed.is_finished(), "it waits");
+    super::daemon::refresh_held().await.expect("the list comes");
+    let start = pressed.await.unwrap().expect("begins");
+    let destination = start.destination.expect("settled");
+    assert_eq!(destination.root, recordings);
+    assert_eq!(destination.profile_id.as_deref(), Some(id.as_str()));
+    assert_eq!((destination.missed, start.warning), (None, None));
+
+    // What the start of keeper did without the drive is done for it now, once.
+    assert_eq!(unseen_roots(&platform), [recordings]);
+    assert!(unseen_roots(&platform).is_empty());
+
+    // One that is chosen and takes none: nobody waits, and it is said beside what else is.
+    keeper_core::registry::set_recording_destination_profile(own.path(), "files-gone")
+        .expect("chosen");
+    let mut asked = SessionStart::nothing_asked();
+    asked.warning = Some("Without your microphone".to_owned());
+    let from = std::time::Instant::now();
+    let start = bound_for(&platform, asked).await.expect("begins");
+    assert!(from.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(start.destination.expect("settled").root, plain[0]);
+    let warning = start.warning.expect("said");
+    assert!(
+        warning.starts_with("Without your microphone. The drive chosen for recordings"),
+        "{warning}"
+    );
+    assert!(warning.ends_with(&plain[0].display().to_string()));
+    drop(headless.stop().await);
+}
+
+/// keeperd never says which drives there are: the recording begins all the same, and says
+/// where it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_whose_drives_are_never_listed_says_where_it_goes() {
+    use crate::ipc::{bound_for, SessionStart};
+
+    let own = tempfile::tempdir().unwrap();
+    crate::shell_mode::act_as_shell_for_test();
+    let platform: Arc<dyn keeper_core::platform::Platform> = Arc::new(
+        crate::account_ipc::sync_tests::Folder(own.path().to_owned()),
+    );
+    let start = bound_for(&platform, SessionStart::nothing_asked())
+        .await
+        .expect("begins");
+    let root = start.destination.expect("settled").root;
+    let warning = start.warning.expect("said");
+    assert!(
+        warning.starts_with("keeper does not see its drives yet"),
+        "{warning}"
+    );
+    assert!(warning.ends_with(&root.display().to_string()), "{warning}");
+
+    // A folder that the person chose themselves is no second best.
+    let chosen = own.path().join("mine");
+    keeper_core::registry::set_recording_destination_dir(own.path(), &chosen.display().to_string())
+        .expect("chosen");
+    let start = bound_for(&platform, SessionStart::nothing_asked())
+        .await
+        .expect("begins");
+    assert_eq!(start.destination.expect("settled").root, chosen);
+    assert_eq!(start.warning, None);
+}

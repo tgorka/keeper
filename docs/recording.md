@@ -372,6 +372,13 @@ a recordings root without the notes indexer walking your video. Turning the
 switch off removes the flag and nothing else — no file moves, and a destination
 pointing at that folder falls back to the plain folder above.
 
+A recording that falls back says so from its first moment, in its banner and by a
+notification, with the folder it goes into. As keeper starts, a moment passes
+until it knows its drives. A recording begun just then, by a hotkey or from the
+menu bar, waits up to three seconds for them. If they are still not known, it
+records into the plain folder and says that too: a recording that begins is worth
+more than one that does not.
+
 ### The whole path, in one card
 
 You do not have to go to Settings → Sync to change the subfolder. The Recording
@@ -481,10 +488,10 @@ removes that too, if nobody changed it and nothing else is in the folder.
 The recordings browser and its search read an index (`archive.db`) that keeper
 rebuilds from the session folders themselves, at startup, whenever a synced
 folder is added, removed, paused, resumed or edited or the destination is
-saved, and **once a day** on its own. Every synced folder that declares a
-recordings subfolder is walked — not only the one recordings land in today —
-so a second folder's meetings are searchable and each session is listed under
-the folder it is actually in.
+saved, as soon as keeper knows its drives after a start, and **once a day** on
+its own. Every synced folder that declares a recordings subfolder is walked —
+not only the one recordings land in today — so a second folder's meetings are
+searchable and each session is listed under the folder it is actually in.
 
 The daily pass is what catches what keeper did not see happen: a session moved
 by hand, a copy that arrived by pull, a drive plugged in after keeper started.

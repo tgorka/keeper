@@ -115,6 +115,12 @@ pub(crate) mod keeperds {
             .unwrap_or_default()
     }
 
+    /// Whether keeperd has said which drives it holds: before that, that a drive is not
+    /// among [`drives`] says nothing.
+    pub(crate) fn are_listed() -> bool {
+        lock().is_some()
+    }
+
     /// `domain`'s `files_writes` as keeperd last said it.
     pub(crate) fn writes(domain: &str) -> Option<Writes> {
         lock()
