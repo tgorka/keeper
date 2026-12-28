@@ -526,12 +526,9 @@ export function AppShell() {
                   map={riverHere || !companionHere}
                 />
               ) : opening ? (
-                // Nothing yet while it is not known whether this device starts there.
-                startsOn !== "asking" && (
-                  <JourneyLoading>
-                    <MenuMeanwhile />
-                  </JourneyLoading>
-                )
+                <JourneyLoading known={startsOn !== "asking"}>
+                  <MenuMeanwhile />
+                </JourneyLoading>
               ) : view === undefined ? (
                 <ChatsRoom />
               ) : (

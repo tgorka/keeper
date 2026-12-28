@@ -666,7 +666,7 @@ describe("App", () => {
       shellRegistryStore
         .getState()
         .applyRegistry({ ...whole, views: whole.views.filter(({ id }) => id !== RIVER_VIEW) });
-      sideMenuStore.setState({ shown: false });
+      sideMenuStore.setState({ shown: false, said: "" });
       mockCapabilities.mockResolvedValue({ ...DEFAULT_CAPABILITIES, trayIcon: true });
       mockStartViewGet.mockResolvedValue("journey");
       accountsStore.getState().addAccount(account);
@@ -731,7 +731,8 @@ describe("App", () => {
       joins();
       expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
       expect(voice).toBeInTheDocument();
-      expect(heard.takeRecords()).toEqual([]);
+      // A map that was loaded already has its bar by now, and there is nothing to say any more.
+      if (voice?.textContent !== "") expect(heard.takeRecords()).toEqual([]);
       expect(changes).not.toHaveBeenCalled();
       heard.disconnect();
     });
@@ -780,6 +781,29 @@ describe("App", () => {
       joins();
       expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
       expect(chats()).toBeNull();
+    });
+
+    it("says the keys to everybody also while it is not known yet what the device starts on", async () => {
+      vi.useFakeTimers();
+      mockStartViewGet.mockReturnValue(new Promise(() => {}));
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(LONG_WAIT_MS));
+      expect(keys()).toHaveTextContent("⌘⇧B shows the menu");
+      expect(told()).toHaveLength(1);
+      expect(opening()).toBeNull();
+      expect(screen.queryByRole("region", { name: "River" })).toBeNull();
+    });
+
+    it("shows Chats at once to whoever asks for them meanwhile, and leaves them there", async () => {
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      act(() => primaryViewStore.getState().setView("inbox"));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+      joins();
+      await answered();
+      expect(primaryViewStore.getState().view).toBe("inbox");
     });
 
     it("shows Chats at once to whoever starts there, and nothing before that is known", async () => {

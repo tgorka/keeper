@@ -13,7 +13,7 @@ import {
 import { useDefaultAgentStore } from "@/lib/stores/default-agent";
 import { hiddenViews, homeSettled } from "@/lib/stores/home";
 import { usePlatformStore } from "@/lib/stores/platform";
-import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { hearViewAsked, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -61,6 +61,10 @@ export function useLaunchIntoAgents(): void {
       const left = hiddenViews().includes(previous.view);
       if (state.view !== previous.view && !left && !applying.current) move();
     });
+    // Chats stand there already, as the view a start begins on: whoever asks for them moves nothing, and means them all the same.
+    const offAsked = hearViewAsked(() => {
+      if (!applying.current) move();
+    });
     const offRoom = roomsStore.subscribe((state, previous) => {
       if (state.selected !== previous.selected && !applying.current) move();
     });
@@ -69,6 +73,7 @@ export function useLaunchIntoAgents(): void {
     });
     return () => {
       offView();
+      offAsked();
       offRoom();
       offSession();
       startsOn(null);
