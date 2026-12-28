@@ -307,7 +307,7 @@ describe("Dismiss (E03-REQ-07)", () => {
     fireEvent.click(within(panel(TRIAGE_TITLE)).getByRole("button", { name: PANEL_CLOSE_LABEL }));
     expect(screen.queryByRole("region", { name: TRIAGE_TITLE })).toBeNull();
     expect(a2uiApp().store.getState().surfaces[ID]).toBeDefined();
-    expect(fake.calls).toEqual([]);
+    expect(fake.calls.filter((call) => call.operation !== "a2ui.typed_get")).toEqual([]);
   });
 });
 

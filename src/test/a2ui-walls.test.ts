@@ -11,7 +11,9 @@
  *   module whose path, or a binding whose name, says "approv", nor names the approval commands
  *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. The same holds of a
  *   draft that waits to be sent, in Approvals and on the Drafts stone: its modules, and
- *   the commands that write, send, settle and delete one (all-in-river E03-REQ-04). And of the person's
+ *   the commands that write, send, settle and delete one (all-in-river E03-REQ-04); and of the yes to
+ *   the account's settings preview (`accountPreviewSet`, `account_preview_set`), which is a person's
+ *   press too. And of the person's
  *   accounts: what asks before it signs out, forgets or deletes an archive, what does it, what hands out
  *   the setup link, verifies a device or turns incognito (all-in-river E04-REQ-03), what signs in, restores
  *   a key backup, pairs or revokes a device, and the palette's acts and the Settings dialog, which hold
@@ -36,9 +38,10 @@ const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
 /**
  * Approvals, and what reads, sends or changes a draft that waits, also on the Drafts stone of the map (all-in-river
  * E03-REQ-04): by the modules it lies in, and by the names its commands have in `client.ts`, whose module says nothing.
+ * And the call that says yes to the account's settings preview.
  */
 const APPROVAL =
-  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$/i;
+  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
 const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "agent_session_approval_decide",
   "agent_approval_always_allow",
@@ -46,6 +49,7 @@ const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "set_draft",
   "delete_draft",
   "messages.settle",
+  "account_preview_set",
 ]);
 
 /**
@@ -391,6 +395,8 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       "const command = `agent_approval_always_allow`;",
       "names agent_approval_always_allow",
     ],
+    [CATALOG, 'import { accountPreviewSet } from "@/lib/ipc/client";', "imports accountPreviewSet"],
+    [MIRROR, 'void invoke("account_preview_set", { on: true });', "names account_preview_set"],
     [
       MIRROR,
       "const decide = () => import(`@/lib/stores/agent-approvals`);",
@@ -504,6 +510,17 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       'import { a2uiActionEmit } from "@/lib/ipc/client";',
     ])
       expect(approvalViolations(mutated(MIRROR, line)), line).toEqual([]);
+  });
+
+  it("lets a panel's typed text be asked for as keeper closes, by a module that reaches nothing", () => {
+    const files = tree();
+    const asked = "src/lib/work-at-close.ts";
+    const app = "src/lib/stores/a2ui-app.ts";
+    const edges = (file: string) =>
+      scan(file, files.get(file) ?? "").flatMap((found) => found.specifier ?? []);
+    expect(edges(app)).toContain("@/lib/work-at-close");
+    expect(files.has(asked)).toBe(true);
+    expect(edges(asked)).toEqual([]);
   });
 
   it("guards the a2ui hooks and ipc helpers too (review (Neon) minor 4)", () => {

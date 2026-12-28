@@ -35,6 +35,9 @@ export const A2UI_CHROME_SOURCE = "$keeper_chrome";
 export const A2UI_PANEL_KIND: A2uiPanelKind = "a2ui";
 
 export {
+  A2UI_LOCKED_REASON,
+  A2UI_TYPED_OWNER_CHANGED_REASON,
+  A2UI_TYPED_OWNER_UNKNOWN_REASON,
   A2UI_UNKNOWN_SURFACE_REASON,
   type A2uiCallError,
   isA2uiCallError,
@@ -49,6 +52,11 @@ export interface A2uiActionEmitInput {
   event: string;
   /** The action's explicitly bound context, and nothing else. */
   context: Record<string, unknown>;
+  /**
+   * Optional Rust-issued account and panel document turn token from `a2ui.typed_get`, required
+   * when the action reads from `/draft` and verified atomically before appending.
+   */
+  turn?: number;
 }
 
 /** `a2ui.action_emit`'s answer, identical on a replay. */
@@ -84,11 +92,55 @@ export interface A2uiSurfaceDeleteOutput {
   surface_id: string;
 }
 
+/** `a2ui.typed_keep`'s input: durably persist unsent `/draft/...` text on this device alone. */
+export interface A2uiTypedKeepInput {
+  surface_id: string;
+  typed: Record<string, unknown>;
+  /** Required Rust-issued turn token from `a2ui.typed_get` for the active account and panel generation. */
+  turn: number;
+}
+
+/** `a2ui.typed_keep`'s answer, returned only after durable disk commit. */
+export interface A2uiTypedKeepOutput {
+  surface_id: string;
+  turn: number;
+  erasure_pending?: boolean;
+}
+
+/** `a2ui.typed_get`'s input: read this account's unsent `/draft/...` text for a live panel. */
+export interface A2uiTypedGetInput {
+  surface_id: string;
+}
+
+/** `a2ui.typed_get`'s answer. */
+export interface A2uiTypedGetOutput {
+  surface_id: string;
+  typed: Record<string, unknown>;
+  turn: number;
+}
+
 /** The operations the webview calls, with their inputs and outputs. */
 export interface A2uiCalls {
   "a2ui.action_emit": { input: A2uiActionEmitInput; output: A2uiActionEmitOutput };
   "a2ui.state_get": { input: A2uiStateGetInput; output: A2uiStateGetOutput };
   "a2ui.surface_delete": { input: A2uiSurfaceInput; output: A2uiSurfaceDeleteOutput };
+  "a2ui.typed_keep": { input: A2uiTypedKeepInput; output: A2uiTypedKeepOutput };
+  "a2ui.typed_get": { input: A2uiTypedGetInput; output: A2uiTypedGetOutput };
+}
+
+/** Metadata passed with each batch delivered by {@link A2uiTransport.subscribe}. */
+export interface A2uiSubscribeBatchMeta {
+  /**
+   * Whether this batch belongs to an underlying watch stream's opening replay (either the initial
+   * opening or an automatic reconnect after `fell_behind`), before that watch's opening boundary.
+   */
+  opening: boolean;
+  /**
+   * Monotonic identifier of the underlying watch stream's opening pass (when known), paired with
+   * the `openingId` passed to `onOpeningComplete` so aborted reconnects cannot leak stale surface
+   * ids into a later opening pass.
+   */
+  openingId?: number;
 }
 
 /** What the mirror needs from the store: one call, and one stream of batches. */
@@ -109,17 +161,24 @@ export interface A2uiTransport {
    * `onBatch` after the unsubscribe, however late it arrives. The mirror ignores such a batch too
    * (`createA2uiMirror`'s `start`), and the in-memory fake's `startAsync` mode behaves this way.
    *
-   * `onOpened` marks the opening boundary: it is called once, right after the last of the opening
-   * batches (one per surface live when the subscription opened) has reached `onBatch`, and at once
-   * when there were none. Every batch after it is a live change. Never called after the unsubscribe
-   * or when the start fails.
+   * `onOpened` marks the initial opening boundary: it is called once, right after the last of the
+   * opening batches (one per surface live when the subscription opened) has reached `onBatch`, and
+   * at once when there were none. Every batch after it is a live change. Never called after the
+   * unsubscribe or when the start fails. Transports that reconnect automatically (e.g. after
+   * `fell_behind`) propagate per-watch opening status via `meta.opening` without firing `onOpened`
+   * a second time, and signal each watch stream's opening completion via `onOpeningComplete`.
    *
    * `onFailed` is called once when the start fails (after the implementation logged it): no
    * opening will come. Never called after the unsubscribe.
+   *
+   * `onOpeningComplete` is called once per underlying watch stream right when that stream's opening
+   * boundary completes (initial opening and every automatic reconnect), allowing callers to
+   * reconcile surfaces absent from that opening set while keeping `onOpened` strictly one-shot.
    */
   subscribe(
-    onBatch: (batch: A2uiBatchVm) => void,
+    onBatch: (batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => void,
     onOpened?: () => void,
     onFailed?: (error: unknown) => void,
+    onOpeningComplete?: (openingId?: number) => void,
   ): () => void;
 }

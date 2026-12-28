@@ -155,13 +155,13 @@ itself (D-73). keeper's own recordings are none of this: *Transcribe after recor
   both: a Mac that is set up anew and takes over its old place in your account does nothing until you
   turn the switch on there. A keeper from before the list writes down at its first start what the Mac
   did until then, and goes on with it.
-- **The switch takes your account and nothing more.** The preview of your account's settings, which
-  has no screen yet, is a separate question: agreeing to it turns nothing on, and taking that back
-  turns nothing off. Beside `keeperd`, keeper asks your account for its records only once you turn a
-  switch on, uses them for this alone, and lets them go when no drive needs them. Without `keeperd`
-  they are on the Mac anyway, for the settings that go with your account; that turns no switch on
-  either. If another Mac turns out to have the drive, the switch goes back and names it; turn it on
-  again to take over.
+- **The switch takes your account and nothing more.** The preview of your account's settings
+  (Settings › Account › *Show what my account holds*) is a separate question: agreeing to it turns
+  nothing on, and taking that back turns nothing off. Beside `keeperd`, keeper asks your account
+  for its records only once you turn a switch on, uses them for this alone, and lets them go when no
+  drive needs them. Without `keeperd` they are on the Mac anyway, for the settings that go with your
+  account; that turns no switch on either. If another Mac turns out to have the drive, the switch
+  goes back and names it; turn it on again to take over.
 - **While you are signed out it waits.** The switch says so, and how many recordings wait; after you
   sign in it goes on by itself. The list is yours alone: somebody else's sign-in, your account set up
   anew or a new pairing leaves it as it is. Only when that other person turns a switch on here does

@@ -4,7 +4,7 @@ import type { PlaceReading, PlaceVm } from "@/components/graph-journey/places/co
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { placesFixture } from "../../../dev/river-places-fixture";
 import { besideNeed, needName, needOf } from "./needs-the-person";
-import { NOT_READ, type SyncRead } from "./sync-state";
+import { NOT_READ, type SyncRead, syncReading } from "./sync-state";
 
 const place = placesFixture(0)[0];
 const recordings = (reading: PlaceReading): PlaceVm => ({ ...place, reading });
@@ -90,7 +90,7 @@ describe("what needs the person", () => {
         }),
       ),
     );
-    expect(needOf({ sync: conflicts, incognito: false })?.text).toMatch(/^Sync: 1 /);
+    expect(needOf({ sync: conflicts, incognito: false })).toBeNull();
     expect(needOf({ sync: read(null, { failed: "No answer." }), incognito: false })?.text).toBe(
       "Sync: not checked",
     );
@@ -183,5 +183,27 @@ describe("what needs the person", () => {
       "Account blocked. Your account does not have the keeper role.",
     );
     expect(needName({ what: "incognito", text: "Incognito" })).toBe("Incognito");
+  });
+
+  it("says nothing of a file in two versions, which may lie there for weeks, and still what stands behind it", () => {
+    const copy = "notes/plan.sync-conflict-20261224-101112-ABCDEFG.md";
+    const drives = (more: Parameters<typeof driveFixture>[1], domain = {}) =>
+      read(
+        overviewFixture(
+          domainFixture("garden", { ...domain, drives: [driveFixture("main", more)] }),
+        ),
+      );
+    const need = (sync: SyncRead) => needOf({ sync, incognito: false })?.text ?? null;
+    const twice = drives({ conflicts: [copy] });
+    expect(syncReading(twice)).toMatchObject({ tone: "warn", text: "1 conflict" });
+    expect(need(twice)).toBeNull();
+    expect(needOf({ sync: twice, incognito: true })?.text).toBe("Incognito");
+    const problems = [
+      { path: "a.txt", escaped: null, problem: "failed" as const, sentence: "Not sent." },
+    ];
+    expect(need(drives({ conflicts: [copy], problems }))).toBe("Sync: 1 file not sent");
+    expect(need(drives({ conflicts: [copy] }, { error: "It could not be read." }))).toBe(
+      "Sync: not checked",
+    );
   });
 });

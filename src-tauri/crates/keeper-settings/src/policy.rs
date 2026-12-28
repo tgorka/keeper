@@ -426,6 +426,19 @@ pub struct DiffEntry {
     pub shadowed_by: Option<String>,
 }
 
+/// How [`DiffEntry::shadowed_by`] begins where a settings file decides the key.
+const FILE_LAYER: &str = "local file layer";
+
+impl DiffEntry {
+    /// Whether a settings file decides this key, and not a pin of the account.
+    #[must_use]
+    pub fn by_a_file(&self) -> bool {
+        self.shadowed_by
+            .as_deref()
+            .is_some_and(|by| by.starts_with(FILE_LAYER))
+    }
+}
+
 /// Full dry-run preview report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewReport {
@@ -1346,7 +1359,7 @@ pub fn diff_with_context(
 
         let shadowed_by = if is_pref_slot {
             if let Some(layer) = local.file_layer_pins.get(bare) {
-                Some(format!("local file layer ({})", sanitize_text(layer)))
+                Some(format!("{FILE_LAYER} ({})", sanitize_text(layer)))
             } else if device_pins.contains(bare) {
                 Some("device pin (<device>/pin:...)".to_owned())
             } else if person_pins.contains(bare) {
@@ -1360,7 +1373,7 @@ pub fn diff_with_context(
             local
                 .file_layer_pins
                 .get(bare)
-                .map(|layer| format!("local file layer ({})", sanitize_text(layer)))
+                .map(|layer| format!("{FILE_LAYER} ({})", sanitize_text(layer)))
         } else {
             None
         };

@@ -193,12 +193,24 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   the list by `data-over-view`. It is no visit, so Back never leads to it. While it is open
   it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
 - **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks the first of what there is (its
-  order: Story 4.2 below) over what the feeds read; a short drop of a link is none, by the rule of the notices, and a recording that failed has a notice. The shell gives the element to
+  order: Story 4.2 below) over what the feeds read; a short drop of a link is none, by the rule of the notices, a recording that failed has a
+  notice, and a file in two versions is none either: it may lie there for weeks, and the owner took the line for something that broke that day
+  (2026-12-28). The shell gives the element to
   the map's bar (`JourneyShell.Line`) and to a room's in full screen, both loaded once the map has drawn. Only the map's reads: it shows
   itself as `THE_LINE`, by which the recordings feed asks whether one runs and the sync signal goes on, also under full screen.
   `Stop` cannot be taken back, so it hears no press that was meant for what stood there before, by the same measure as a draft's `Send`
   (`lib/presses.ts`). The River's colours are for its art and hold under `.journey-view` alone: a room's bar and the list that stands for a
   failed map have keeper's own. The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
+- **A letter is for what was pressed before it (2026-12-28).** A webview hands keys and presses on in two lines, and a press waits in its own
+  until the page has answered the last move of the pointer: on a busy page the first letter after a press on the search came before it, and `p`
+  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): one that comes late by
+  the page's clock waits a moment for the press it may have overtaken, any other key gives it its turn first, and then it does what it means,
+  with nothing pressed again. From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
+  field gets the letters once the press has set its cursor. Refused: a listener for the whole window that stands before all others. It was
+  built and took keys from a rendered HTML file, from dialogs and from Keeperbook. Refused too: giving the focus in the press's own event,
+  which it has already, for the page had not heard of that press.
+- **What makes way is gone at once.** The list is loaded once the map is idle and drawn before the feeds wake, and until it is there the stone
+  says `Opening Places…`, and what stands in the river is out of reach from the press on. What hides by `visibility` lets nothing in it animate, or a control that animates all of itself stays behind.
 - **One meaning for the search key (Story 4.1: E04-REQ-06).** `Alt K` / `⌘K` unfolds the River's search wherever keeper has the focus and
   a healthy River stands under it (`openRiverSearch`); else, and under a dialog, it opens the palette as before. Full screen, of a room or
   of a file, makes way too: `makesWay` uncovers the map and hides the room, in both sizes. Escape gives the focus back to the element

@@ -40,8 +40,10 @@ import {
   lazy,
   type MouseEvent,
   Suspense,
+  type SyntheticEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -78,6 +80,7 @@ import {
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
+import { followPresses, heldSince, RIPE_MS } from "@/lib/presses";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -135,6 +138,22 @@ export const TYPED_MEANWHILE =
 /** Over unsaved text when the open file changed on disk or by an agent (story 1.5, C1-REQ-18). */
 export const CHANGED_ON_DISK =
   "This file changed while you have unsaved edits. Your edits are still here.";
+
+/** Over what this device has of a file and the drive has not got yet. */
+export const NOT_SENT_YET =
+  "Not sent yet: this is what was last saved on this device. The drive gets it once its server can be reached and takes it.";
+
+/** Over the drive's text, where what was saved here after it cannot be shown: why, and what to do. */
+export const NOT_SHOWN_HERE: Record<string, string> = {
+  waits:
+    "A newer version of this file was saved on this device and waits to be sent, and keeper cannot show it yet. This is the drive's version. Reload the file once the newer one is sent; until then nothing can be saved over it.",
+  lost: "What was last saved of this file on this device was changed or removed before it was sent, so keeper cannot show or send it. This is the drive's version, and you can go on from it.",
+  unknown:
+    "keeper cannot read what waits to be sent on this device, so a newer version of this file may be among it. This is the drive's version. Nothing can be saved until that is readable: restart keeper, and if this stays, copy your text elsewhere.",
+};
+/** A save over words that wait here and that this text was not made from. */
+export const NOT_OVER_WAITING =
+  "Not saved: another version of this file was saved on this device and waits to be sent. Your text stays here. Save it again once that one is sent, or copy it into a new file.";
 
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
@@ -321,8 +340,18 @@ type Shown =
       text: string;
       /** The drive its media blocks are resolved in; `null` while that has no folder on this device. */
       driveId: string | null;
+      unsent?: string;
+      /** Why something newer that was saved here is not what is shown. */
+      notShown?: string;
     }
-  | { kind: "pdf"; entryId: string; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
+  | {
+      kind: "pdf";
+      entryId: string;
+      file: ViewerFile;
+      entry: ViewerEntry;
+      bytes: Uint8Array;
+      unsent?: string;
+    }
   | { kind: "refused"; entryId: string; file: ViewerFile; entry: ViewerEntry; sentence: string }
   | {
       kind: "asset";
@@ -330,6 +359,8 @@ type Shown =
       file: ViewerFile;
       entry: ViewerEntry;
       Component: ViewerComponent;
+      /** The content of what is shown, while it waits on this device to be sent. */
+      unsent?: string;
     };
 
 function retryableOf(error: unknown): boolean {
@@ -465,12 +496,15 @@ async function read(
     return { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
   }
 
+  // A page of Keeperbook tells by itself what of it is not sent.
+  const unsent = entry.viewer === "keeperbook-page" ? undefined : meta?.unsent;
   if (entry.viewer === "document" && entry.format === "pdf") {
     try {
       const buffer = await filesReadonlyBytes(domain.domain, entryId);
       if (buffer instanceof ArrayBuffer && buffer.byteLength > 0) {
         await ensurePdfCanvasViewer();
-        return { kind: "pdf", entryId, file, entry, bytes: new Uint8Array(buffer) };
+        const bytes = new Uint8Array(buffer);
+        return { kind: "pdf", entryId, file, entry, bytes, unsent };
       }
     } catch (error: unknown) {
       // For PDFs over the 50 MiB binary IPC cap (`too_large`), fall back to `DocumentViewer`
@@ -481,17 +515,23 @@ async function read(
       // If binary IPC is unavailable (e.g., stubbed unit test) or PDF exceeds cap, fall back.
     }
     const { resolveViewerComponent } = await import("@/lib/viewers");
-    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
+    const Component = resolveViewerComponent(entry);
+    return { kind: "asset", entryId, file, entry, Component, unsent };
   }
 
   if (entry.viewer !== "text" && entry.viewer !== "unknown") {
     const { resolveViewerComponent } = await import("@/lib/viewers");
-    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
+    const Component = resolveViewerComponent(entry);
+    return { kind: "asset", entryId, file, entry, Component, unsent };
   }
 
   try {
     // What was brought just now, or mended, is read as it is now.
-    const { text } = await (early === null || meta?.fetched
+    const {
+      text,
+      unsent,
+      not_shown: notShown,
+    } = await (early === null || meta?.fetched
       ? readText()
       : early.catch((error: unknown) => {
           if (notHere(error)) return readText();
@@ -506,7 +546,8 @@ async function read(
     // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
     const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
     const driveId = meta?.drive_id ?? null;
-    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text, driveId };
+    const opened = { entryId, openedId: entryId, file, entry: resolvedEntry };
+    return { kind: "text", ...opened, text, driveId, unsent, notShown };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
@@ -1126,8 +1167,14 @@ export function LeafViewer({
           throw err;
         }
       }
-      const { text: nextText } = await filesReadonlyText(domain.domain, entryId);
+      const now = await filesReadonlyText(domain.domain, entryId);
+      const { text: nextText, unsent, not_shown: notShown } = now;
       if (loadGenRef.current !== gen) return;
+      setShown((prev) =>
+        prev.kind === "text" && (prev.unsent !== unsent || prev.notShown !== notShown)
+          ? { ...prev, unsent, notShown }
+          : prev,
+      );
       if (nextText === savedTextRef.current) return;
 
       if (entryId !== current.entryId) {
@@ -1198,13 +1245,18 @@ export function LeafViewer({
   // know live files load zero live chunks and offer nothing at all.
   const textEntryId = shown.kind === "text" ? shown.entryId : null;
   const shownEntryId = "entryId" in shown ? shown.entryId : null;
+  /** The content of what is open here, while it waits on this device to be sent. */
+  const unsent = ("unsent" in shown && shown.unsent) || null;
+  const notShown = (shown.kind === "text" && shown.notShown) || null;
+  const isUnsent = unsent !== null || notShown !== null;
   useEffect(() => {
     // Not in a window of its own: the core has one session of a file for all of keeper's windows, and
     // the first of them to leave would close it under the other. A page of Keeperbook joins again by
     // itself; a text there is edited and saved by itself, as it always was.
     // Nor where nothing may change: it is read there, and read again as the map is told of it.
-    setNotLive(standalone);
-    if (textEntryId === null || standalone || !mayChange) {
+    // Nor over what the drive has not got: the live text would be the one from before it.
+    setNotLive(standalone || isUnsent);
+    if (textEntryId === null || standalone || !mayChange || isUnsent) {
       setLiveState(null);
       return;
     }
@@ -1360,7 +1412,7 @@ export function LeafViewer({
           });
       }
     };
-  }, [client, domain.server, domain.domain, textEntryId, standalone, mayChange]);
+  }, [client, domain.server, domain.domain, textEntryId, standalone, mayChange, isUnsent]);
 
   const liveActive = liveState?.active === true;
   // Readers watch live read-only; editors whose role was removed (roleLost) MAY keep editing
@@ -1512,11 +1564,56 @@ export function LeafViewer({
     else leaving.answer(true);
   }, [leaving, saving, dirty, liveActive, setPendingNav]);
 
-  useEffect(() => {
-    if (pendingNav !== null) {
-      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
-    }
+  /** What had the focus before the question took it. */
+  const askedFrom = useRef<Element | null>(null);
+  /** When it came, and whether a key went down on it since: what is held since before was no answer. */
+  const askedAtMs = useRef(0);
+  const answered = useRef(false);
+  useEffect(followPresses, []);
+  useLayoutEffect(() => {
+    if (pendingNav === null) return;
+    askedFrom.current = document.activeElement;
+    askedAtMs.current = Date.now();
+    answered.current = false;
   }, [pendingNav]);
+  /** Enter held on what led here goes with the focus to the first button, and would press it. */
+  const onlyAnswers = (event: SyntheticEvent) => {
+    const { nativeEvent: made } = event;
+    if (made instanceof globalThis.KeyboardEvent) {
+      if (made.key !== "Enter" && made.key !== " ") return;
+      if (!made.repeat) {
+        answered.current = true;
+        return;
+      }
+    } else {
+      // The second click of two was for what led here, and may fall on `Discard`. A click without any press is a screen reader's.
+      const byPointer = (made as globalThis.MouseEvent).detail > 0;
+      if (
+        byPointer
+          ? Date.now() - askedAtMs.current >= RIPE_MS
+          : answered.current || !heldSince(askedAtMs.current)
+      )
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  const asks = stand?.asks ?? 1;
+  useEffect(() => {
+    if (pendingNav !== null && asks > 0)
+      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [pendingNav, asks]);
+  /** The person stays: the question goes, and the focus is where they were. */
+  const stay = () => {
+    const from = askedFrom.current;
+    // The frame hears it first: once the question is gone, what covered the file may cover it again.
+    frame?.stays?.(from);
+    flushSync(() => setPendingNav(null));
+    if (frame !== undefined) return;
+    const own = embedded ? embeddedRef.current : containerRef.current;
+    const there = from instanceof HTMLElement && from !== document.body && from.isConnected;
+    (there ? from : own)?.focus({ preventScroll: true });
+  };
 
   const baseName =
     shown.kind === "text" ||
@@ -1611,6 +1708,7 @@ export function LeafViewer({
         return false;
       }
       const gen = loadGenRef.current;
+      let changed = false;
       savingRef.current = true;
       setSaving(true);
       setSaveError(null);
@@ -1618,7 +1716,8 @@ export function LeafViewer({
       try {
         const its = nodeId();
         const document = its === null ? undefined : { nodeId: its, before: savedText };
-        const res = await saveFileText(client, domain, shown.entryId, nextText, document);
+        const { entryId } = shown;
+        const res = await saveFileText(client, domain, entryId, nextText, document, unsent);
         // Said of the text that was saved, whoever is here and whatever is open by now.
         if (!res.conflictCopy) held.saved(nextText);
         if (res.recreated && res.entryId !== shown.entryId) {
@@ -1644,6 +1743,9 @@ export function LeafViewer({
           setSaveError(res.sentence);
           return false;
         }
+        setShown((prev) =>
+          prev.kind === "text" ? { ...prev, unsent: res.unsent, notShown: undefined } : prev,
+        );
         setSaves((n) => n + 1);
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
         baseTextRef.current = nextText;
@@ -1663,14 +1765,30 @@ export function LeafViewer({
       } catch (error: unknown) {
         if (loadGenRef.current !== gen) return false;
         logLeafFailure(error);
-        setSaveError(actionErrorSentence(error, "keeper could not save this file."));
+        // Another window saved it meanwhile: its text is read, and stands beside this one.
+        changed = isCoreError(error) && error.reason === "files.changed";
+        const failed = "keeper could not save this file.";
+        setSaveError(changed ? NOT_OVER_WAITING : actionErrorSentence(error, failed));
         return false;
       } finally {
         savingRef.current = false;
         setSaving(false);
+        if (changed) void refreshInPlace();
       }
     },
-    [client, domain, shown, savable, savedText, edited, saved, nodeId, standalone],
+    [
+      client,
+      domain,
+      shown,
+      savable,
+      savedText,
+      edited,
+      saved,
+      nodeId,
+      standalone,
+      unsent,
+      refreshInPlace,
+    ],
   );
 
   const runNav = useCallback(
@@ -1783,7 +1901,7 @@ export function LeafViewer({
     if (pendingNav !== null) {
       event.preventDefault();
       event.stopPropagation();
-      if (!saving) setPendingNav(null);
+      if (!saving) stay();
       return;
     }
     if (bothOpen) {
@@ -2242,13 +2360,17 @@ export function LeafViewer({
           />
         </div>
       )}
-      {(saveMessage !== null || saveError !== null) && (
+      {(saveMessage !== null || saveError !== null || isUnsent) && (
         <div
           className={saveError !== null ? "journey-viewer-banner-error" : "journey-viewer-banner"}
           role={saveError !== null ? "alert" : "status"}
           inert={modalLocked}
         >
-          <span>{saveError ?? saveMessage}</span>
+          <span>
+            {saveError ??
+              saveMessage ??
+              (notShown !== null ? NOT_SHOWN_HERE[notShown] : NOT_SENT_YET)}
+          </span>
           {diskConflict !== null && (
             <button
               type="button"
@@ -2299,6 +2421,8 @@ export function LeafViewer({
           role="alertdialog"
           aria-label="Unsaved changes"
           inert={modalLocked}
+          onKeyDownCapture={onlyAnswers}
+          onClickCapture={onlyAnswers}
         >
           <p>You have unsaved changes in “{name}”.</p>
           <button
@@ -2324,12 +2448,7 @@ export function LeafViewer({
           >
             Discard
           </button>
-          <button
-            type="button"
-            className="journey-viewer-button"
-            disabled={saving}
-            onClick={() => setPendingNav(null)}
-          >
+          <button type="button" className="journey-viewer-button" disabled={saving} onClick={stay}>
             Keep editing
           </button>
         </div>

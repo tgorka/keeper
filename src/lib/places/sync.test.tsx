@@ -15,6 +15,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import { SYNC_CONFLICT_LEAD } from "@/components/sync/conflict-copies";
 import {
   filesReadonlyList,
   filesReadonlyRoots,
@@ -129,6 +130,18 @@ describe("syncVm", () => {
       "makidrive",
     ]);
     expect(vm?.reading.text).toBe("makidrive not checked");
+  });
+
+  it("says over them what happened and what to do, and else whose server it is", () => {
+    const lead = (read: SyncRead, of?: string[]) =>
+      of === undefined ? vmOf(read)?.face.lead : vmOf(read)?.within?.(of)?.face.lead;
+    const twice = { ...NOT_READ, vm: conflicted(BRIEF) };
+    expect(lead(twice)).toBe(SYNC_CONFLICT_LEAD);
+    expect(SYNC_CONFLICT_LEAD).toMatch(/both versions are kept/);
+    // On the stone of a drive without any, nothing is said of another's.
+    expect(lead(twice, ["tgdrive"])).not.toBe(SYNC_CONFLICT_LEAD);
+    expect(lead({ ...NOT_READ, vm: conflicted() })).toBe(twice.vm.serverSentence);
+    expect(lead({ ...twice, failed: "keeper did not answer." })).toBe("keeper did not answer.");
   });
 
   it("leads to the folder where the file has no node, and draws no edge to it", () => {

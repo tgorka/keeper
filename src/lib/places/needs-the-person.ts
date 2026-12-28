@@ -56,7 +56,7 @@ export function needOf({
   };
   const chats: Need | null =
     chatsOffline === null ? null : { what: "offline", text: chatsOffline, short: "Offline" };
-  const drives = steadied(sync);
+  const drives = pressing(sync);
   return (
     recordingNeed(recordings) ??
     (accountNeed?.what === "sign-in" ? accountNeed : null) ??
@@ -119,15 +119,25 @@ function isOnlyOffline(read: SyncRead): boolean {
   return troubled.length > 0 && troubled.every(({ state }) => state.kind === "offline");
 }
 
-/** A link that drops for a moment is no trouble, as it is no notice: only what is offline for long is offline here. */
-const steadied = (read: SyncRead): SyncRead => ({
+/**
+ * What of `read` cannot wait. A link that drops for a moment is no trouble, as it is no notice: only what is offline for long is offline
+ * here. Nor is a file in two versions: nothing is lost and nothing stops, it may lie there for weeks, and the line would say so every day.
+ * The flag of Sync, its row under `Places` and the notices say it.
+ */
+const pressing = (read: SyncRead): SyncRead => ({
   ...read,
   vm: read.vm && {
     ...read.vm,
-    domains: read.vm.domains.map((domain) =>
-      domain.link === "offline" && read.offline[domain.domain] === undefined
-        ? { ...domain, link: "connecting" }
-        : domain,
-    ),
+    domains: read.vm.domains.map((domain) => ({
+      ...domain,
+      link:
+        domain.link === "offline" && read.offline[domain.domain] === undefined
+          ? "connecting"
+          : domain.link,
+      drives: domain.drives.map(({ card, ...drive }) => ({
+        ...drive,
+        card: { ...card, writeBack: card.writeBack && { ...card.writeBack, conflicts: [] } },
+      })),
+    })),
   },
 });

@@ -22,6 +22,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{Files, FilesError};
+use keeper_graph_protocol::wire;
 
 /// The mark's name.
 const WRITTEN: &str = keeper_graph_protocol::okf::WRITTEN;
@@ -30,8 +31,13 @@ const NOTES_DIR: &str = "written";
 /// The most saves kept of one file between two passes; the oldest goes.
 const MOST_SAVES: usize = 256;
 
-const NOBODY: &str = "This note was written in keeper, and keeper cannot say here that it is not \
-     any more. Replace it from keeper on a computer.";
+/// Why such a file is not replaced where nobody can take the mark away.
+pub(crate) const NOBODY: &str = "This note was written in keeper, and it cannot be replaced from \
+     here. Replace it from keeper on a computer.";
+/// The same on the drive's card, of new text that stays here for it.
+pub(crate) const NOBODY_AND_KEPT: &str = "This note was written in keeper, and it cannot be \
+     replaced from here. The new text is safe on this device. Copy it into a new note, or replace \
+     this one from keeper on a computer.";
 
 /// How a file stands for bytes the editor did not write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +91,11 @@ impl Files {
         let Some(node) = found.get("node_id").filter(|id| id.is_string()) else {
             return Ok(Unmarked::Done);
         };
-        let of = json!({"version": 1, "id": node, "include_archived": true});
-        let Ok(image) = self.read("graph.get_node", of) else {
+        // Whole, in the graph's own words: the server refuses a question that lacks a member, and
+        // a refused one is no answer however often it is asked.
+        let node = node.as_str().unwrap_or_default();
+        let of = wire::get_params(None, node, true);
+        let Ok(image) = self.read(wire::GET_NODE, of) else {
             return Ok(Unmarked::Waiting);
         };
         match image.get("properties").and_then(|held| held.get(WRITTEN)) {

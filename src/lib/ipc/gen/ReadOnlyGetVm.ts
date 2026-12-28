@@ -10,4 +10,9 @@ export type ReadOnlyGetVm = { name: string, media_type: string | null, size_byte
  * The id a media block in the file resolves its names against (`Files::folder_id`): `None` while
  * its drive has no folder on this device, and from a keeperd that does not say it yet.
  */
-drive_id: string | null, };
+drive_id: string | null, 
+/**
+ * The content of the bytes, where the person saved them on this device and the drive has not
+ * got them yet; `None` too from a keeperd that does not say it yet.
+ */
+unsent?: string, };
