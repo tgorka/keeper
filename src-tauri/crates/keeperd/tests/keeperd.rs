@@ -533,8 +533,14 @@ fn a_second_start_migrates_nothing_again() {
     let home = Home::new();
     home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
     let mut first = Keeperd::start(&home);
+    assert_eq!(first.terminate().code(), Some(0));
+    // A replica that opens asks `wire/state.db` what it may hold, read-only and at a moment
+    // of its own, before the end of the start or after it: only the first opening is counted.
+    let mut opened = home.stores_opened();
+    let mut is_state_open = false;
+    opened.retain(|name| name != "wire/state.db" || !std::mem::replace(&mut is_state_open, true));
     assert_eq!(
-        home.stores_opened(),
+        opened,
         [
             "keeper.db",
             "wire/state.db",
@@ -544,9 +550,10 @@ fn a_second_start_migrates_nothing_again() {
         ],
         "the mode, then the session state and the agents server's keys, each copied once"
     );
-    assert_eq!(first.terminate().code(), Some(0));
     std::fs::remove_file(home.store_log()).unwrap();
     let mut second = Keeperd::start(&home);
+    assert!(second.line("daemon.ready").contains("catalogue"));
+    assert_eq!(second.terminate().code(), Some(0));
     let opened = home.stores_opened();
     assert!(opened.contains(&"wire/state.db".to_owned()), "{opened:?}");
     // Story E05 S2 (D-3): the agents server's keys live in `wire/state.db`
@@ -555,8 +562,6 @@ fn a_second_start_migrates_nothing_again() {
         !opened.contains(&"keeper.db".to_owned()),
         "state.db alone: {opened:?}"
     );
-    assert!(second.line("daemon.ready").contains("catalogue"));
-    assert_eq!(second.terminate().code(), Some(0));
 }
 
 /// The service manager's end of `$NOTIFY_SOCKET` (Linux): a datagram
