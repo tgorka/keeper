@@ -1,8 +1,9 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
+import { startStore, useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import type { AgentDefaultSessionVm, ShellRegistryVm, StartView } from "@/lib/ipc/client";
+import { openLinkTarget } from "@/lib/links/open-link";
 import {
   COMPANION_PLACE_ID,
   requestedPlaceStore,
@@ -93,11 +94,15 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
     const full = shellRegistryStore.getState().registry as ShellRegistryVm;
     shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
     renderHook(() => useLaunchIntoAgents());
+    // Meanwhile it says where it is going, and first that it does not know yet.
+    expect(startStore.getState().to).toBe("asking");
     await act(async () => {});
     expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(startStore.getState().to).toBe("river");
 
     act(() => shellRegistryStore.getState().applyRegistry(full));
     await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
+    expect(startStore.getState().to).toBeNull();
     expect(launchAgent).not.toHaveBeenCalled();
   });
 
@@ -127,9 +132,39 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
     await act(async () => {});
 
     act(() => primaryViewStore.getState().setView("settings"));
+    expect(startStore.getState().to).toBeNull();
     act(() => shellRegistryStore.getState().applyRegistry(full));
     await act(async () => {});
     expect(primaryViewStore.getState().view).toBe("settings");
+  });
+
+  it.each([
+    ["a notice, a key or the menu", () => primaryViewStore.getState().setView("inbox")],
+    ["a link", () => void openLinkTarget({ kind: "view", view: "inbox" })],
+  ])("stays with Chats, where a start stands already, when %s asks for them", async (_, ask) => {
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
+    renderHook(() => useLaunchIntoAgents());
+    await act(async () => {});
+    expect(startStore.getState().to).toBe("river");
+    act(ask);
+    expect(startStore.getState().to).toBeNull();
+    act(() => shellRegistryStore.getState().applyRegistry(full));
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe("inbox");
+  });
+
+  it("stays with Chats when a link asked for them before keeper was ready to follow it", async () => {
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    capabilitiesStore.setState({ hydrated: false });
+    renderHook(() => useLaunchIntoAgents());
+    openLinkTarget({ kind: "view", view: "inbox" });
+    act(() => shellRegistryStore.getState().applyRegistry(registryWithoutJourney()));
+    act(() => capabilitiesStore.setState({ hydrated: true }));
+    await act(async () => {});
+    act(() => shellRegistryStore.getState().applyRegistry(full));
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe("inbox");
   });
 
   it("yields when the person moves while the start-view setting is pending", async () => {
@@ -182,6 +217,7 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
     renderHook(() => useLaunchIntoAgents());
     await act(async () => {});
     expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(startStore.getState().to).toBeNull();
     expect(launchAgent).not.toHaveBeenCalled();
   });
 

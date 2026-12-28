@@ -122,6 +122,11 @@ pub struct LeftDomainVm {
     /// The copy, with those writes, is still on this device.
     #[serde(default)]
     pub kept: bool,
+    /// Its copy did not open when it was left, so nobody knows what waits in
+    /// it: it is kept, and nothing beside it is deleted either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub unopened: bool,
     #[ts(type = "number")]
     pub left_at_ms: i64,
 }
@@ -216,6 +221,8 @@ impl DomainsVm {
                     (left.display_name.clone(), left.kind)
                 }),
         };
+        // One that did not open is no better known when its leaving is told again.
+        let unopened = self.is_left_unopened(name);
         self.left.retain(|left| left.name != name);
         self.left.insert(
             0,
@@ -225,7 +232,8 @@ impl DomainsVm {
                 kind,
                 unsent: unsent.outbox,
                 graph_intents: unsent.graph_intents,
-                kept: unsent.keeps_copy(),
+                kept: unopened || unsent.keeps_copy(),
+                unopened,
                 left_at_ms: at_ms,
             },
         );
@@ -237,6 +245,24 @@ impl DomainsVm {
             deleted += 1;
             deleted <= LEFT_KEPT
         });
+    }
+
+    /// The person left `name` at `at_ms`, and its copy does not open.
+    pub fn leave_unopened(&mut self, name: &str, at_ms: i64) {
+        let unknown = Unsent {
+            unreadable: true,
+            ..Unsent::default()
+        };
+        self.leave(name, unknown, at_ms);
+        for left in self.left.iter_mut().filter(|left| left.name == name) {
+            left.unopened = true;
+        }
+    }
+
+    /// Whether `name` was left with a copy that did not open.
+    pub fn is_left_unopened(&self, name: &str) -> bool {
+        let mut left = self.left.iter();
+        left.any(|left| left.name == name && left.unopened)
     }
 
     /// Whether this device keeps `name`'s copy of a domain the person left:
@@ -464,6 +490,7 @@ mod tests {
                 unsent: 3,
                 graph_intents: 1,
                 kept: true,
+                unopened: false,
                 left_at_ms: 2,
             }]
         );
@@ -491,6 +518,24 @@ mod tests {
         }
         assert!(vm.is_kept("crew"));
         assert_eq!(vm.left.len(), LEFT_KEPT + 1);
+    }
+
+    /// A copy that did not open when its domain was left stays known as one,
+    /// however often its leaving is told, until the domain is joined again.
+    #[test]
+    fn a_domain_left_with_a_copy_that_does_not_open_is_remembered_as_that() {
+        let mut vm = DomainsVm::default();
+        vm.discovered(&[entry("crew", DomainKind::Group)], 1);
+        vm.leave_unopened("crew", 2);
+        vm.leave("crew", Unsent::default(), 3);
+        assert!(vm.is_kept("crew") && vm.is_left_unopened("crew"));
+        let kept = serde_json::to_string(&vm).expect("json");
+        let vm: DomainsVm = serde_json::from_str(&kept).expect("reads");
+        assert!(vm.is_left_unopened("crew"));
+        let mut vm = vm;
+        vm.discovered(&[entry("crew", DomainKind::Group)], 4);
+        vm.leave("crew", Unsent::default(), 5);
+        assert!(!vm.is_kept("crew") && !vm.is_left_unopened("crew"));
     }
 
     /// 114.5-AC9 over the contract's vectors: `replaced_repository`,

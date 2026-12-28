@@ -190,7 +190,7 @@ says of such a text whether it may be drawn, and draws it again.
   newer store aside on the way back gives it a name of another kind, such as `a2ui.db.set-aside`: this keeper lets one be that is named by its own schema or a later one, but a later keeper takes such a name for its own copy. **Known:** a store whose pages are damaged where SQLite needs them cannot be copied, so it stays closed where an older keeper still opened it. After the
   way back a store that syncs writes again from an earlier count under the same peer id; what Loro makes of that is not tried, so `a2ui.sync_target` is to be off before the copy is put back.
 - **A store that does not open stops nothing else.** One of a newer keeper, a damaged one, one of which no copy could be left: `keeperd` runs on without panels, as the app does, `a2ui.*` answers `a2ui_store_failed`, and the window says in
-  one sentence that agents' panels could not be opened and that everything else works. The file is left as it is. **Known:** a store whose very first bytes are not SQLite's is taken for an encrypted one
-  (D-118), and keeper starts closed as on a protected device whose key is not there.
+  one sentence that agents' panels could not be opened and that everything else works. The file is left as it is. That holds for a store without its first bytes, too, where
+  `keeper.db` or `wire/state.db` stands there plain; where neither tells what the device is, such a store is still taken for an encrypted one (D-118), and keeper starts closed.
 - **Not here yet.** The panel's page and nodes (2.3) and its place on the river's stone (2.4).
 - **Status / owner:** the owner asked for it on 2026-12-26, and decided on the same day that a dismissed or deleted panel leaves its last state.

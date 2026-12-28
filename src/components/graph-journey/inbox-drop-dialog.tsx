@@ -8,9 +8,11 @@
  * - Names every item that did not arrive on partial failure (C4-REQ-04).
  * - Uses only Riverlight semantic CSS classes (`journey-action-*`, `check:design`-clean).
  */
+
 import { Globe, Loader2, Upload, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { CoreClient } from "@/lib/core";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import type { Collide } from "@/lib/ipc/gen/Collide";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
@@ -101,6 +103,7 @@ export function InboxDropDialog({
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopLost, setStopLost] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
   const stopRef = useRef(false);
   const runIdRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
@@ -114,14 +117,8 @@ export function InboxDropDialog({
 
   // Escape closes when not actively uploading.
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy || state.phase === "running") return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    if (busy || state.phase === "running") return;
+    return dialogEscape(dialog, onClose);
   }, [busy, state.phase, onClose]);
 
   const executeUpload = useCallback(
@@ -335,6 +332,7 @@ export function InboxDropDialog({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

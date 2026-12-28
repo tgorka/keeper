@@ -24,6 +24,7 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_accounts::view::DomainsState;
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{
     WindowEnd, WindowError, WindowItem, WindowItems, WindowSubscribe, WindowSubscribed,
@@ -61,6 +62,7 @@ pub const STREAMS: &[&str] = &[
     "spoken_answer",
     "files_upload",
     "files_held",
+    "files_held_all",
     "drive_settings",
 ];
 
@@ -68,6 +70,11 @@ pub const STREAMS: &[&str] = &[
 /// change named (a drive's folder set over the wire, a domain's head
 /// listing a drive).
 pub const HELD_EVERY: Duration = Duration::from_secs(10);
+
+/// How often the `files_held_all` stream looks again once the server has answered and some
+/// drives may not be open yet: nothing says that a domain is linked now. Before that answer
+/// there is nothing to look for, and it is said.
+pub const ALL_HELD_EVERY: Duration = Duration::from_secs(1);
 
 /// The reason a queue stream ends with when the window fell behind.
 pub const OVERRUN: &str = "overrun";
@@ -553,6 +560,43 @@ pub fn subscribe(
                                 changed = domains.changed() => if changed.is_err() { return },
                                 changed = moved.changed() => if changed.is_err() { return },
                                 () = tokio::time::sleep(HELD_EVERY) => {}
+                            }
+                        }
+                    })
+                })
+            })
+        }
+        // Whether `files_held` names every drive there is here (`drives::are_all`).
+        "files_held_all" => {
+            read_args::<NoArgs>(args)?;
+            hq.and_then(|hq| {
+                let mut domains = hq.domains();
+                let mut status = hq.status();
+                subscriptions.start(Mode::Latest, None, move |sink| {
+                    tokio::spawn(async move {
+                        let mut last = None;
+                        loop {
+                            domains.mark_unchanged();
+                            status.mark_unchanged();
+                            let asked = Arc::clone(&hq);
+                            let look = move || super::drives::are_all(&asked);
+                            let current = tokio::task::spawn_blocking(look).await.unwrap_or(false);
+                            if last != Some(current) {
+                                if !sink.send(&current) {
+                                    return;
+                                }
+                                last = Some(current);
+                            }
+                            let links = domains.borrow().state == DomainsState::Current;
+                            let again = if links && !current {
+                                ALL_HELD_EVERY
+                            } else {
+                                HELD_EVERY
+                            };
+                            tokio::select! {
+                                changed = domains.changed() => if changed.is_err() { return },
+                                changed = status.changed() => if changed.is_err() { return },
+                                () = tokio::time::sleep(again) => {}
                             }
                         }
                     })

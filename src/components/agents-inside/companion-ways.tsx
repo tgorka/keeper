@@ -5,10 +5,12 @@
 import { Maximize2, Minimize2, SquareArrowOutUpRight } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { VIEW_NAME } from "@/lib/go-to-view";
+import { useRiverState } from "@/lib/room/river-state";
 import {
   type CompanionInsideStore,
   fillWindow,
   shrinkCompanion,
+  shrinksTo,
   useCompanionInside,
 } from "@/lib/stores/companion-inside";
 import { RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -20,11 +22,10 @@ export const NOT_DETACHED = "The separate window did not open.";
 export const BAR_BUTTON =
   "flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-sm outline-none [&_svg]:size-4 [&_svg]:shrink-0";
 
-const whereTo = ({ fromStone, cameFrom: view }: CompanionInsideStore): string => {
-  if (fromStone) return "Shrink to stone";
-  return view === null || view === RIVER_VIEW || !(view in VIEW_NAME)
-    ? "Shrink to map"
-    : `Shrink to ${VIEW_NAME[view]}`;
+const whereTo = (state: CompanionInsideStore): string => {
+  const to = shrinksTo(state);
+  if (to === "stone") return "Shrink to stone";
+  return to === RIVER_VIEW || !(to in VIEW_NAME) ? "Shrink to map" : `Shrink to ${VIEW_NAME[to]}`;
 };
 
 /** Pressed by hand on the stone, the button has the keyboard in the whole window too. The map does that itself. */
@@ -41,6 +42,8 @@ export function CompanionWays({
   /** The key that does the same here, where one does. */
   detachKey?: string;
 }) {
+  // Asked again as the River goes, or comes: it leads there no more then.
+  useRiverState();
   const words = useCompanionInside(whereTo);
   const apart = useCompanionInside((s) => s.vm.place === "window" && s.vm.state !== "none");
   const button = useRef<HTMLButtonElement>(null);

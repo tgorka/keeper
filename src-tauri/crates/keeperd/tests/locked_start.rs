@@ -1168,6 +1168,41 @@ async fn unprotected_start_is_unchanged_inv_2() {
         .exists());
 }
 
+/// A sudden stop may leave a store whose first page never reached the disk. Beside a plain `keeper.db`
+/// it is damaged and not encrypted: `keeperd` starts as ever, and leaves the file as it is. The store
+/// of the panels is opened at every start and has a test of its own (`keeperd.rs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_store_beside_a_plain_core_stops_no_start() {
+    let stores = [
+        "archive.db",
+        "sync.db",
+        "hq/servers/s/d/ana.sqlite",
+        "hq/servers/s/d/ana.search",
+    ];
+    for store in stores {
+        let home = Home::new();
+        let conn = rusqlite::Connection::open(home.data().join("keeper.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key, value) VALUES ('daemon.mode', 'daemon');",
+        )
+        .unwrap();
+        drop(conn);
+        let damaged = home.data().join(store);
+        std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+        std::fs::write(&damaged, [0_u8; 8192]).unwrap();
+
+        let mut daemon = Keeperd::wait_ready(&home, &[], None);
+        let client = Client::connect(&home.data(), "plain-test").await.unwrap();
+        let state = client.server_hello().state.clone();
+        assert_eq!(state.as_deref(), Some("launcher"), "beside {store}");
+        drop(client);
+        let status = daemon.terminate();
+        assert_eq!(status.code(), Some(0), "{store}: {:?}", daemon.lines());
+        assert_eq!(std::fs::read(&damaged).unwrap(), [0_u8; 8192], "{store}");
+    }
+}
+
 /// B1: a standalone `--state` directory holding ONLY an encrypted `wire/state.db`
 /// (no envelope, no latch, no `keeper.db`, no `hq/`) enters `recovery` (exit 6),
 /// leaves bytes untouched, and never writes `.keeper-cli` or `keeper.lock`.

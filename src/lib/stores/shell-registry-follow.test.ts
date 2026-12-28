@@ -1,12 +1,13 @@
 /**
  * The registry mirror follows the shell (E02-REQ-48): a binding made live after boot adds the graph
  * module's River view, and the page shows it without a reload; a view that leaves the registry
- * falls back to the Inbox; a burst of notices is at most two reads, never out of order.
+ * falls back to the Inbox, and one that no registry lists stays; a burst of notices is at most two
+ * reads, never out of order.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
 import SHELL_REGISTRY_SNAPSHOT from "../../../catalogue/shell-registry.json";
-import { primaryViewStore } from "./primary-view";
+import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "./primary-view";
 import { shellRegistryStore } from "./shell-registry";
 import {
   DEFAULT_VIEW,
@@ -92,6 +93,44 @@ describe("the registry follows the shell's bindings (E02-REQ-48)", () => {
     shell.answers = [BOUND];
     await refreshShellRegistry();
     expect(primaryViewStore.getState().view).toBe("journey");
+    shell.answers = [AT_START];
+    await refreshShellRegistry();
+    expect(primaryViewStore.getState().view).toBe(DEFAULT_VIEW);
+  });
+
+  it("leaves somebody in the conversation where they are, however often it is read again", async () => {
+    shell.answers = [AT_START];
+    followShellRegistry();
+    await settle();
+    primaryViewStore.getState().setView(COMPANION_VIEW);
+    const left = vi.fn();
+    const off = primaryViewStore.subscribe(left);
+    // The River joins, a drive is paired, and the River goes again.
+    for (const [generation, answer] of [BOUND, BOUND, AT_START].entries()) {
+      shell.answers = [answer];
+      shell.notify?.(generation + 1);
+      await settle();
+    }
+    off();
+    expect(shell.reads).toBe(4);
+    expect(left).not.toHaveBeenCalled();
+    expect(primaryViewStore.getState().view).toBe(COMPANION_VIEW);
+  });
+
+  it("waits with whoever was led to the River before that joined it", async () => {
+    shell.answers = [AT_START];
+    await refreshShellRegistry();
+    primaryViewStore.getState().setView(RIVER_VIEW);
+    // Read again for something else.
+    shell.answers = [AT_START, BOUND];
+    await refreshShellRegistry();
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    await refreshShellRegistry();
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+  });
+
+  it("leaves a view that the first registry of a start does not have", async () => {
+    primaryViewStore.getState().setView(RIVER_VIEW);
     shell.answers = [AT_START];
     await refreshShellRegistry();
     expect(primaryViewStore.getState().view).toBe(DEFAULT_VIEW);

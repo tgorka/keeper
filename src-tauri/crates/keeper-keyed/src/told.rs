@@ -145,7 +145,8 @@ impl Untold {
     /// their names, and at the first bytes of the core databases that are named.
     /// keeper-cli names none, since it opens nothing of the app's. Where envelope
     /// and latch are both gone it takes closed databases for plain ones: SQLite
-    /// then says "not a database", which is true, and nothing is made anew.
+    /// then says "not a database", which is true, and nothing is made anew but what
+    /// is made of other data, as a search index.
     pub fn without_a_key(&self, devices: &[Device]) -> Result<Standing, Failed> {
         let mut answer = Standing::Nothing;
         let mut roots = Vec::new();

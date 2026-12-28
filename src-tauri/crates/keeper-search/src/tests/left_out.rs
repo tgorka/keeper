@@ -393,6 +393,18 @@ fn what_is_not_known_yet_is_given_to_no_model() {
     assert_eq!(asked.words("kruk"), ["e.md"]);
     drop(asked);
 
+    // Nor beside one whose copy does not open here.
+    let world = drive();
+    let mut domain = world.domain(Some(Ideas::new("ideas-1")));
+    domain.is_default_away = true;
+    let indexes = Arc::new(Indexes::open(vec![domain]));
+    Arc::clone(&indexes).follow();
+    let asked = Asked(indexes);
+    asked.until_words("kruk", &["e.md"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(meant(&asked).is_empty());
+    drop(asked);
+
     let world = drive();
     world.rules("version = 1\n[words]\nexclud = []\n");
     let asked = world.follow(Some(Ideas::new("ideas-1")));

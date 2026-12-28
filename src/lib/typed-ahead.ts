@@ -17,13 +17,19 @@
 import { flushSync } from "react-dom";
 import { underDialog } from "@/lib/chord";
 
-/** A key heard this long after it was pressed may have overtaken a press. */
-export const LATE_MS = 100;
+/** A key heard this long after it was pressed may have overtaken a press. One that comes sooner may too, and is the map's all the same. */
+export const LATE_MS = 50;
 const BEHIND_MOST_MS = 10_000;
-/** So long a late letter waits for that press: by then the webview has handed it on. */
-export const OVERTAKEN_MS = 80;
+/** So long the page is free ({@link giveBackAfter}) before a late letter is the map's: by then the webview has handed that press on. */
+export const OVERTAKEN_MS = 250;
 /** And so long for what that press opens. */
 export const OPENS_MS = 400;
+/** But from the first letter on no longer than this by the clock, however busy the page is: a press was seen to come after 5.3 s. */
+export const LONGEST_MS = 8_000;
+/** The wait goes in steps of this length, */
+export const STEP_MS = 25;
+/** and in one that took longer than this the page was not free. */
+export const BUSY_MS = 100;
 /** Nobody waits longer for a field, whatever became of it. */
 const FIELD_MS = 15_000;
 
@@ -59,6 +65,8 @@ interface Waiting {
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 let waiting: Waiting | null = null;
+/** When the first letter of those came, by the clock on the wall: the page's own may stand while the machine sleeps. */
+let since = 0;
 
 const HEARS = [
   ["keydown", (event: Event) => onKey(event as KeyboardEvent)],
@@ -69,6 +77,7 @@ const HEARS = [
 function begin(): Waiting {
   if (waiting === null) {
     for (const [name, hear] of HEARS) window.addEventListener(name, hear, true);
+    since = Date.now();
     waiting = {
       keys: [],
       promised: false,
@@ -99,7 +108,24 @@ function until(ms: number, then: () => void): void {
 function giveBack(keys: readonly Kept[] = end()): void {
   // What came meanwhile and asks something has the keys now.
   if (underDialog()) return;
+  // Nobody expects its work any more who comes back to keeper, opens the lid or has set the clock.
+  const ago = Date.now() - since;
+  if (document.hidden || ago < 0 || ago > LONGEST_MS * 2) return;
   for (const { does } of keys) if (does !== null) flushSync(does);
+}
+
+/**
+ * The keys that wait are the map's once the page was free for `ms`. By the clock alone they would be so as soon as one long task is over,
+ * and the press comes only behind it: the webview hands it on when the page has answered the pointer's last move, and that takes its turns.
+ * So the wait goes in steps, and one that the page is late for counts for nothing.
+ */
+function giveBackAfter(ms: number): void {
+  const asked = performance.now();
+  until(STEP_MS, () => {
+    const left = performance.now() - asked > BUSY_MS ? ms : ms - STEP_MS;
+    if (left <= 0 || Date.now() - since > LONGEST_MS) giveBack();
+    else giveBackAfter(left);
+  });
 }
 
 const isCharacter = (key: string): boolean => [...key].length === 1;
@@ -163,7 +189,7 @@ function keep(event: KeyboardEvent, does: Kept["does"]): void {
   const { key, code } = event;
   const { keys, pressed } = begin();
   keys.push({ key, code, does, event });
-  if (!pressed) until(OVERTAKEN_MS, giveBack);
+  if (!pressed) giveBackAfter(OVERTAKEN_MS);
 }
 
 /** Heard only while something waits. */
@@ -210,7 +236,7 @@ function onKey(event: KeyboardEvent): void {
 const isLate = ({ timeStamp }: Event): boolean => {
   const behind = performance.now() - timeStamp;
   // A time of another clock's says nothing.
-  return behind > LATE_MS && behind < BEHIND_MOST_MS;
+  return behind >= LATE_MS && behind < BEHIND_MOST_MS;
 };
 
 function onPress(event: Event): void {
@@ -226,7 +252,7 @@ function onPress(event: Event): void {
     if (behind < 0) end();
     else {
       waiting.pressed = true;
-      until(OPENS_MS, giveBack);
+      giveBackAfter(OPENS_MS);
     }
     giveBack(before);
   }
@@ -274,6 +300,8 @@ export function onceSure(event: KeyboardEvent, does: () => void): void {
 export function awaitField(): () => void {
   const mine = begin();
   mine.promised = true;
+  // It is the next one that is promised, and not the one that has the focus now.
+  mine.field = null;
   mine.keys = mine.keys
     .filter((one) => !isTaken(one))
     .map(({ key, code }) => ({ key, code, does: null }));
