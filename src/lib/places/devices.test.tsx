@@ -31,6 +31,7 @@ import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import type { DeviceFiguresVm } from "@/lib/ipc/gen/DeviceFiguresVm";
 import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
 import { platformStore } from "@/lib/stores/platform";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { deviceFixture, domainsFixture, PEOPLE, statusFixture } from "@/test/hq-status-fixture";
 import { activityVm } from "./activity";
@@ -41,6 +42,7 @@ import { DEVICES_SIGN, loadingPlace } from "./later";
 import type { NodeAt } from "./module-nodes";
 import { type NodeSettings, offerSettings, settingsStore } from "./module-settings";
 import { publishedStore, showPlaces } from "./published";
+import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
 import { DEVICE_EVERY_MS, type DeviceRead, type Heard } from "./signals";
 
 const NOW = Date.UTC(2026, 11, 22, 12);
@@ -552,6 +554,8 @@ describe("the settings of this device (E05-REQ-04)", () => {
   });
 
   it("lead to its section, and say so when the name could not be read", async () => {
+    resetRequestedPlaceForTest();
+    settingsUiStore.getState().clearReveal();
     vi.mocked(deviceNameGet).mockRejectedValue(new Error("no answer"));
     const mine = { ...AT[0], node: "a-set", title: "My devices" };
     // A node of a drive of several people configures nothing of the person's devices.
@@ -564,6 +568,9 @@ describe("the settings of this device (E05-REQ-04)", () => {
     const { target } = said().links[0];
     if (target.to !== "elsewhere") throw new Error("Settings is not on the map");
     act(() => target.run());
-    expect(settingsUiStore.getState().reveal?.section).toBe("device-name");
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe("settings");
+    expect(settingsUiStore.getState().reveal).toBeNull();
+    resetRequestedPlaceForTest();
   });
 });

@@ -123,6 +123,14 @@ export interface ConversationChatProps {
   className?: string;
 }
 
+export interface FolderTextsStoneProps {
+  at: { server: string; domain: string; folder: string; title: string };
+  /** The map holds several drives: the panel says whose texts these are. */
+  several: boolean;
+  onClose(): void;
+  onChanged(): void;
+}
+
 /** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17; story 3.4). */
 export interface JourneyConversationShell {
   /** This device's connected T3 environment id; `null` while disconnected or unknown. */
@@ -299,4 +307,10 @@ export interface JourneyShell {
   promote?: JourneyPromoteShell;
   /** Conversation opener from a saved conversation's node (desktop / detached shell). */
   conversation?: JourneyConversationShell;
+  /**
+   * Lazy inline proposed-texts review panel for a folder stone (all-in-river E02-REQ-06).
+   * Desktop main window only; absent on phones, detached windows, and the Web UI so the web
+   * extension bundles no Tauri IPC (`check:web-extension`).
+   */
+  folderTexts?: () => Promise<ComponentType<FolderTextsStoneProps>>;
 }

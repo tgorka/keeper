@@ -329,6 +329,17 @@ describe("NoteActions", () => {
     expect(notesDelete).not.toHaveBeenCalled();
   });
 
+  it("offers no Cancel while the note is being deleted", async () => {
+    notesDelete.mockReturnValueOnce(new Promise(() => {}));
+    render(<NoteActions vaultId="v1" noteId="note-7" title="Standup" />);
+    const menu = await openActions(`${NOTE_ACTIONS_LABEL} Standup`);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: NOTE_DELETE_LABEL }));
+    fireEvent.click(await screen.findByRole("button", { name: NOTE_DELETE_CONFIRM }));
+    expect(screen.getByRole("button", { name: NOTE_DELETE_CANCEL })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    expect(screen.getByText(PLAN.question)).toBeInTheDocument();
+  });
+
   /**
    * Another story's item renders, and renders ABOVE Delete. The order is the
    * contract two stories were given: destructive last, so nothing has to reason

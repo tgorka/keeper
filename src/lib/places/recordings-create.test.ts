@@ -67,7 +67,13 @@ function create(parts: Partial<NewRecordingState>) {
     folders: [],
     drives: [drive("alpha"), drive("beta")],
     ask: null,
-    do: { ask: () => null, change: () => {}, cancel: () => {}, start: async () => null },
+    do: {
+      ask: () => null,
+      change: () => {},
+      cancel: () => {},
+      close: () => {},
+      start: async () => null,
+    },
     ...parts,
   });
 }

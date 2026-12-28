@@ -924,7 +924,7 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     await ASK_HANDOFF.load();
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const ask = vi.fn(async (_subject, opts?: { actionId?: number }) => {
-      requestRiverPlace("conversation", opts?.actionId);
+      requestRiverPlace("conversation", { actionId: opts?.actionId });
       return true;
     });
     const conversationPlace: PlaceVm = {
@@ -1373,7 +1373,7 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     );
     try {
       askImpl = async (_subj, opts) => {
-        requestRiverPlace("conversation", opts?.actionId);
+        requestRiverPlace("conversation", { actionId: opts?.actionId });
         return true;
       };
       // 3a. Intervening edit while FEATURE_STONE is loading invalidates approval and re-prompts!
