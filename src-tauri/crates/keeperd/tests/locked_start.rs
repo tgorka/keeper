@@ -194,6 +194,19 @@ fn collect_digests(dir: &Path, out: &mut BTreeMap<PathBuf, [u8; 32]>) {
     }
 }
 
+/// Whether the log names `file` as what is wrong with the protection. On Linux it stands in a field of
+/// its own; elsewhere keeperd says it in the sentence of the error alone.
+fn names_file(lines: &[String], file: &str) -> bool {
+    lines.iter().any(|line| {
+        line.contains(&format!("file=\"{file}\""))
+            || line.contains(&format!("file={file}"))
+            || (!cfg!(target_os = "linux")
+                && line.contains("protection check requires recovery")
+                && (line.contains(&format!("the file '{file}'"))
+                    || line.contains(&format!("the {file} "))))
+    })
+}
+
 fn is_store_path(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal") {
@@ -812,9 +825,7 @@ async fn protected_start_is_locked_with_zero_stores_zero_network_and_cli_exit_5(
         "recovery keeperd must make zero network connections"
     );
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("file=\"envelope\"") || l.contains("file=envelope")),
+        names_file(&lines, "envelope"),
         "recovery diagnostics should name envelope (M2): {lines:?}"
     );
 }
@@ -903,9 +914,7 @@ async fn corrupt_unknown_version_or_foreign_latch_starts_in_recovery() {
         std::fs::write(&latch_file, b"KLAT\x01truncated").unwrap();
         let lines = assert_closed_daemon(&home, &["--service"], STATE_RECOVERY, 6, false).await;
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("file=\"latch\"") || l.contains("file=latch")),
+            names_file(&lines, "latch"),
             "corrupt latch diagnostics should name latch (M2): {lines:?}"
         );
     }
@@ -1716,12 +1725,8 @@ async fn edge_cases_new_only_previous_only_unreadable_and_missing_wire_dir() {
             assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
             let lines = daemon.lines();
             assert_eq!(daemon.terminate().code(), Some(0));
-            let quoted = format!("file=\"{expected_file}\"");
-            let bare = format!("file={expected_file}");
             assert!(
-                lines
-                    .iter()
-                    .any(|l| l.contains(&quoted) || l.contains(&bare)),
+                names_file(&lines, expected_file),
                 "unreadable {expected_file} diagnostic must name {expected_file} (M2): {lines:?}"
             );
         }
