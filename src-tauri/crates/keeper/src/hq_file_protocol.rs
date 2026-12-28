@@ -118,6 +118,8 @@ mod tests {
             Ok(CachedFile {
                 file,
                 media_type: Some("video/mp4".into()),
+                unsent: None,
+                not_shown: None,
             }),
             Some("bytes=10-19".into()),
         );
@@ -154,6 +156,8 @@ mod tests {
             Ok(CachedFile {
                 file,
                 media_type: Some("text/html".into()),
+                unsent: None,
+                not_shown: None,
             }),
             None,
         );

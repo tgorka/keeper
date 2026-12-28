@@ -17,7 +17,7 @@ use keeper_files::local::Probes;
 use keeper_files::organise::{Collide, UploadOutcomeKind};
 use keeper_files::readonly::Writes;
 use keeper_files::writeback::WriteBack;
-use keeper_files::{editor, Files, FilesError, Layout, PutOutcome, Target};
+use keeper_files::{editor, Files, FilesError, Layout, PutOutcome, Relies, Target};
 use keeper_folder::platform::OpenFileState;
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::written::{MarkStays, WrittenMarks};
@@ -411,6 +411,36 @@ fn an_edit_of_bytes_from_elsewhere_is_not_their_own() {
     dev.write_back();
     assert_eq!(world.holds(), cid(&edited));
     assert!(!dev.graph.marked());
+}
+
+/// Words typed in keeper wait, and a program's put over them is refused: before
+/// it takes the mark off that they are the person's, or gives the store a byte.
+#[test]
+fn a_put_that_is_refused_touches_neither_the_mark_nor_the_store() {
+    let world = Arc::new(world());
+    let dev = device(&world, &[At::Live]);
+    dev.replica.set_online(false);
+    let typed = dev.source(b"typed\n");
+    dev.files
+        .put_by(&typed, &note(), true, &mut |_| {})
+        .expect("kept");
+    let theirs = dev.state.path().join("theirs.md");
+    fs::write(&theirs, THEIRS).expect("theirs");
+    let before = world.store.store_bytes_received();
+    let refused = dev.files.put_relying(
+        &theirs,
+        &note(),
+        Relies::Nothing,
+        (false, true),
+        &mut |_| {},
+    );
+    assert!(
+        matches!(refused, Err(FilesError::Changed { waiting: true, .. })),
+        "{refused:?}"
+    );
+    assert_eq!(dev.graph.asked(), [], "nobody asked for the mark");
+    assert!(dev.graph.marked());
+    assert_eq!(world.store.store_bytes_received(), before);
 }
 
 /// Where nobody can take a mark away, a phone say, a marked note takes no

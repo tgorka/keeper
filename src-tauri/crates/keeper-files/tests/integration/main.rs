@@ -18,6 +18,8 @@ mod readers;
 mod refused_puts;
 #[cfg(feature = "module")]
 mod relying;
+#[cfg(feature = "module")]
+mod reopened;
 mod review;
 mod sync_view;
 mod text;
