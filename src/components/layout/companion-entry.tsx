@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
 import { useListFolded } from "@/hooks/use-companion-inside";
 import { isFresh } from "@/lib/conversation-key";
-import { lookAtCompanion, useCompanion, watchCompanion } from "@/lib/stores/companion";
+import { useCompanion } from "@/lib/stores/companion";
 import {
   askForNeeds,
   COMPANION_VIEW,
@@ -22,23 +22,10 @@ import {
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { cn } from "@/lib/utils";
 
-/** The entry is on screen in every view, and what it counts is followed as long. */
-function useFollowed(here: boolean): void {
-  const on = useCompanion((s) => s.on);
-  const told = useCompanion((s) => s.told);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `told` is the ask to look again.
-  useEffect(() => {
-    if (here) void lookAtCompanion();
-  }, [here, told]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: as above.
-  useEffect(() => (here && on === true ? watchCompanion() : undefined), [here, on, told]);
-}
-
 const MOST = 99;
 
 export function CompanionEntry({ collapsed }: { collapsed: boolean }) {
   const here = useOpensHere();
-  useFollowed(here);
   const on = useCompanion((s) => s.on);
   const connected = useCompanion((s) => s.status?.connected === true);
   const needs = useCompanion(

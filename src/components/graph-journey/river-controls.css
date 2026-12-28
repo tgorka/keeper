@@ -569,6 +569,11 @@
   animation: places-waits 1ms 300ms backwards;
 }
 
+/* On a map without a stone it has no rock to stand on. */
+.journey-map > .places-waits {
+  inset: 72px 16px auto;
+}
+
 @keyframes places-waits {
   from {
     opacity: 0;

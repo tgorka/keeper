@@ -453,6 +453,7 @@ fn test_destination() -> Option<RecordingDestination> {
         kind: keeper_core::vm::RecordingDestinationKind::Folder,
         profile_id: None,
         profile_name: None,
+        missed: None,
     })
 }
 
@@ -672,36 +673,13 @@ mod tests {
         ] {
             let mut session = SessionStart {
                 system_audio: Some(wants_computer),
-                ..nothing_asked()
+                ..SessionStart::nothing_asked()
             };
             let recorder = linux_recorder(Arc::new(Here(here)), &mut session).await;
             assert_eq!(
                 recorder.err().map(|error| error.message).as_deref(),
                 refusal
             );
-        }
-    }
-
-    fn nothing_asked() -> SessionStart {
-        SessionStart {
-            target: Some(RecordingTargetVm::AudioOnly),
-            system_audio: None,
-            microphone_enabled: Some(true),
-            microphone_device_id: None,
-            camera_enabled: Some(false),
-            camera_device_id: None,
-            meta_title: None,
-            meta_participants: None,
-            meta_note: None,
-            meta_tags: None,
-            meta_custom: None,
-            note: None,
-            destination: None,
-            audio_extension: "m4a",
-            pause: None,
-            quiet: QuietAlarm::default(),
-            writers: None,
-            warning: None,
         }
     }
 
@@ -713,7 +691,7 @@ mod tests {
             target: Some(target),
             system_audio: Some(computer),
             microphone_device_id: Some("theirs".to_owned()),
-            ..nothing_asked()
+            ..SessionStart::nothing_asked()
         };
         let screen = || RecordingTargetVm::Display {
             display_id: Some(1),

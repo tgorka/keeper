@@ -412,6 +412,7 @@ pub(crate) fn domains(
         wanted.domains.push(Domain {
             server: server.to_owned(),
             default,
+            is_default_away: hq.organisation_beside(&source.database).is_err(),
             file: databases::search_index(data_dir, &address, &source.database, &source.actor),
             source,
             texts: Arc::new(texts),
@@ -661,6 +662,7 @@ mod tests {
         move |_| Wanted {
             domains: vec![Domain {
                 default: None,
+                is_default_away: false,
                 server: SERVER.to_owned(),
                 source: source.clone(),
                 file: file.clone(),

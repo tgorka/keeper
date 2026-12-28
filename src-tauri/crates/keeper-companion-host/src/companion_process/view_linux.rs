@@ -16,6 +16,7 @@
 //! gone.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -192,6 +193,8 @@ struct Held {
     waiting: RefCell<Vec<Waiting>>,
     opened: Cell<u64>,
     spent: RefCell<Spent>,
+    /// The times of the last keys the person pasted with.
+    pasted_by: RefCell<VecDeque<u32>>,
     saves: Rc<Saves>,
     /// Files on their way.
     arriving: RefCell<Vec<glib::WeakRef<Download>>>,
@@ -305,6 +308,7 @@ impl View {
             waiting: RefCell::default(),
             opened: Cell::new(0),
             spent: RefCell::default(),
+            pasted_by: RefCell::default(),
             saves: before.map_or_else(
                 || Rc::new(Saves::new(&page.web_data)),
                 |before| Rc::clone(&before.held.saves),
@@ -549,7 +553,7 @@ impl Held {
         page.connect_key_press_event(
             clone!(@weak self as held => @default-return Propagation::Proceed,
                 move |_, event| {
-                    if pastes(event) {
+                    if pastes(event) && held.pastes_anew(event.time()) {
                         held.pastes();
                     }
                     Propagation::Proceed
@@ -811,6 +815,21 @@ impl Held {
                 held.fails();
             }),
         );
+    }
+
+    /// Whether a key of this time that pastes is pressed now: one the page had no
+    /// use for comes by again, each of several in its turn.
+    fn pastes_anew(&self, time: u32) -> bool {
+        const LAST: usize = 16;
+        let mut known = self.pasted_by.borrow_mut();
+        if time != 0 && known.contains(&time) {
+            return false;
+        }
+        known.push_back(time);
+        if known.len() > LAST {
+            known.pop_front();
+        }
+        true
     }
 
     /// The person pastes: a picture alone is handed over by keeper

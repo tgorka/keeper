@@ -190,8 +190,8 @@ says of such a text whether it may be drawn, and draws it again.
   newer store aside on the way back gives it a name of another kind, such as `a2ui.db.set-aside`: this keeper lets one be that is named by its own schema or a later one, but a later keeper takes such a name for its own copy. **Known:** a store whose pages are damaged where SQLite needs them cannot be copied, so it stays closed where an older keeper still opened it. After the
   way back a store that syncs writes again from an earlier count under the same peer id; what Loro makes of that is not tried, so `a2ui.sync_target` is to be off before the copy is put back.
 - **A store that does not open stops nothing else.** One of a newer keeper, a damaged one, one of which no copy could be left: `keeperd` runs on without panels, as the app does, `a2ui.*` answers `a2ui_store_failed`, and the window says in
-  one sentence that agents' panels could not be opened and that everything else works. The file is left as it is. **Known:** a store whose very first bytes are not SQLite's is taken for an encrypted one
-  (D-118), and keeper starts closed as on a protected device whose key is not there.
+  one sentence that agents' panels could not be opened and that everything else works. The file is left as it is. That holds for a store without its first bytes, too, where
+  `keeper.db` or `wire/state.db` stands there plain; where neither tells what the device is, such a store is still taken for an encrypted one (D-118), and keeper starts closed.
 - **On the River (Story 2.4, A2UI/AD-21).** `Agent surfaces` is a place of the map while at least one surface is open, with their number, and goes with the last; nobody is moved off its stone for that. What stands in a
   slot of the map, or was restored beside such a one, is drawn there and counts here as nothing. The place is on every device that keeps surfaces: no view hides them, so no hidden view takes it away.
 - **It draws its own face (D-122), and is no body of the ordinary stone.** Such a face has the wider rock, no pin and no line in the kept history without a word in the map, and a panel needs all three: 648 px

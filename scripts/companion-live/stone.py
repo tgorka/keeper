@@ -3025,3 +3025,44 @@ def stone_after_window(world):
 
 SCENARIOS.append(stone_after_window)
 stone_after_window.world = Stone
+
+
+def links_left_open(world):
+    """The list of links is left open on the stone: in the whole window T3 is seen, and on
+    the stone again too. The link is of a drive that keeper can read whole."""
+    from joint import IN_WINDOW, lies, one_load
+
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.bind_drives()
+    world.opened(first)
+    world.keep()
+    # What the person sent is a link of the conversation's; what an agent began it with is none.
+    # It is sent before the stone stands: keeper reads the links there, and not again so soon.
+    world.write(f"SAY: First {TIDE_LINK} and then the boats.")
+    world.key("Return")
+    world.shows("and then the boats.", 20)
+    wait("it is sent", lambda: world.draft() == "", 10)
+    world.write("Bring the blanket")
+    world.from_the_list("Plan the picnic", first)
+    links = (
+        f"[...document.querySelectorAll('{BAR} button')]"
+        ".find((e) => /^\\d+ links?$/.test(e.textContent.trim()))"
+    )
+    world.tap(links, within=40)
+    world.hidden_now("the list of links stands there")
+    world.still("links")
+    world.tap(world.one(FILL))
+    wait("the whole window", lambda: world.own(IN_WINDOW))
+    world.shown_now("in the whole window")
+    lies(world, "window")
+    time.sleep(1)
+    same(world.on_screen(), True, "it stays")
+    world.tap(world.one(SHRINK))
+    wait("the stone", lambda: not world.own(IN_WINDOW))
+    world.shown_now("on the stone, and not the list of links")
+    lies(world, "stone")
+    one_load(world, "Bring the blanket", "after the links")
+
+
+links_left_open.world = AboutStone
+SCENARIOS.append(links_left_open)

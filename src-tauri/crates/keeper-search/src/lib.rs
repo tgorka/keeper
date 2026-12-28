@@ -71,6 +71,9 @@ pub struct Domain {
     /// the general domain itself, and where it is not on this device. No other
     /// row of it is read.
     pub default: Option<Arc<dyn Replica>>,
+    /// There is a general domain beside this one and it cannot be read here, so
+    /// what it leaves out is not known.
+    pub is_default_away: bool,
     /// The index's file: `<replica>.search`. Its directory exists.
     pub file: PathBuf,
     pub texts: Arc<dyn Texts>,

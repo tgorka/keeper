@@ -149,10 +149,16 @@ fn attaches(code: &str) -> bool {
 /// `ATTACH` calls no hook: from a connection without a key it makes a plain
 /// file. The sole permitted site in shipped code is the migration exporter
 /// (`keeper-migrate/src/db_copy.rs`, AD-2, Story 3.2). `VACUUM INTO` attaches
-/// internally and remains forbidden everywhere, including there.
+/// internally and is forbidden there, too. One file alone may use it: the copy
+/// of the panels' store before a step of its schema (`keeper-a2ui`), which is
+/// opened again and compared before it gets its name. Where the data is
+/// protected that reading back asks for a key the plain copy does not have, so
+/// it fails and the copy is taken away. Whoever switches protection on has to
+/// give that copy another way first.
 #[test]
 fn nobody_attaches_a_database() {
     const ATTACH_ALLOWED: &[&str] = &["keeper-migrate/src/db_copy.rs"];
+    const VACUUM_INTO_ALLOWED: &[&str] = &["keeper-a2ui/src/sqlite/copies.rs"];
     let files = shipped();
     assert!(
         files
@@ -171,7 +177,7 @@ fn nobody_attaches_a_database() {
         .filter(|(_, code)| vacuums_into(code))
         .map(|(name, _)| name.clone())
         .collect();
-    assert_eq!(found_vacuum_into, Vec::<String>::new());
+    assert_eq!(found_vacuum_into, VACUUM_INTO_ALLOWED);
     for code in [
         "ATTACH ?1 AS x",
         "attach ?1 as x",
