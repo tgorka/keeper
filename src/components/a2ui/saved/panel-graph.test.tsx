@@ -379,7 +379,7 @@ describe("a saved panel in the graph, through the window", () => {
     } as typeof graph.client);
     await strip();
     await press(/^Saved states/);
-    await row("Dawn");
+    expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS);
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(calls).toEqual([]);
     expect(

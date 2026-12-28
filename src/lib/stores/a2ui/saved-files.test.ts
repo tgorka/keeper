@@ -306,4 +306,24 @@ describe("the saved states of a panel on a drive", () => {
       drive.write("harbor", `${at}-${hour}00-a.panel.json`, huge);
     expect((await folderOf(files, PLACE, PANEL, "Birds"))?.states).toHaveLength(4);
   });
+
+  it("sets nodeFollows to false on a read-only drive even when an owed cookie remains", async () => {
+    const { setPrincipalForTest } = await import("@/lib/stores/a2ui/memory-graph");
+    const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
+    const { writeCookie } = await import("@/components/ui/cookie-writer");
+    setPrincipalForTest("ann");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+    try {
+      const { drive, files } = begin();
+      const entry = write(drive, "Dawn-bird-count", "2026-06-18-0712-First.panel.json", PANEL);
+      oweNode(entry, []);
+      const rw = await folderOf(files, { ...PLACE, writable: true }, PANEL, "Dawn bird count");
+      const ro = await folderOf(files, { ...PLACE, writable: false }, PANEL, "Dawn bird count");
+      expect(rw?.states[0]?.nodeFollows).toBe(true);
+      expect(ro?.states[0]?.nodeFollows).toBe(false);
+    } finally {
+      writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+      setPrincipalForTest(null);
+    }
+  });
 });

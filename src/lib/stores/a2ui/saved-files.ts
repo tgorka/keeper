@@ -84,7 +84,7 @@ const shown = (place: DrivePlace, entry: FileEntry): FileState => {
   const { id, name, path, changedMs, revision, contentId, size, node } = entry;
   const told = readFileName(name);
   const at = told.at ?? (changedMs > 0 ? new Date(changedMs) : null);
-  const nodeFollows = place.hasGraph && owedOf(id) !== undefined;
+  const nodeFollows = place.writable && place.hasGraph && owedOf(id) !== undefined;
   const file = { id, path, revision, contentId, size, node, nodeFollows };
   return { from: "drive", place, name: told.name, at, ...file };
 };
@@ -344,7 +344,7 @@ async function attempt(
       at,
       path: where,
       ...UNREAD,
-      nodeFollows: place.hasGraph,
+      nodeFollows: place.writable && place.hasGraph,
     },
   });
   const waiting = (how: {
@@ -440,7 +440,7 @@ export async function askAgain(
       at,
       path: own.path,
       ...UNREAD,
-      nodeFollows: place.hasGraph,
+      nodeFollows: place.writable && place.hasGraph,
     };
     return { kind: "saved", place, state, about: open.about };
   }
