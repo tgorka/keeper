@@ -7,7 +7,7 @@
  * Doing an act twice does it once: an element that is there is not added again, words that are there are not typed
  * again. That is what makes it safe to send what may have arrived already.
  */
-import { assemble, readLine, readLines, withRev, writeElement } from "./format";
+import { assemble, looseRanges, readLine, readLines, withRev, writeElement } from "./format";
 import {
   type OpContext,
   opSplices,
@@ -46,6 +46,8 @@ export interface PageAct {
     readonly order: readonly string[];
   };
   readonly meta?: { readonly before: PageMeta; readonly after: PageMeta };
+  /** Letters that lay loose in the text and went from there into the box this act adds. */
+  readonly moved?: readonly string[];
 }
 
 /** How the elements of a page stand; it counts its rows only when it is asked for one. */
@@ -64,6 +66,7 @@ export function actBetween(
   before: PageDoc,
   after: PageDoc,
   touched: Iterable<string> | null,
+  moved?: readonly string[],
 ): PageAct {
   const elements = [];
   const [stoodBefore, standsAfter] = [standing(before), standing(after)];
@@ -81,6 +84,7 @@ export function actBetween(
     };
   }
   if (before.meta !== after.meta) act.meta = { before: before.meta, after: after.meta };
+  if (moved !== undefined) act.moved = moved;
   return act;
 }
 
@@ -517,9 +521,34 @@ function ofOneWriter(acts: readonly PageAct[], how: Replay): (id: string) => boo
   };
 }
 
+/** The page without the loose letters that the acts to be done again put into a box. */
+function withoutMoved(text: string, acts: readonly PageAct[], how: Replay): string {
+  return acts.reduce((now, { moved, elements }, index) => {
+    if (moved === undefined || how.isThere?.(index) === true) return now;
+    // The box is there: its letters went from where they lay in the same change.
+    if (elements.some(({ id }) => now.includes(`id="${id}`))) return now;
+    return moved.reduce(withoutLoose, now);
+  }, text);
+}
+
+function withoutLoose(text: string, letters: string): string {
+  let start = 0;
+  for (const line of readLines(text)) {
+    for (const [from, to] of looseRanges(line)) {
+      const at = line.text.slice(from, to).indexOf(letters);
+      if (at === -1) continue;
+      const cut = start + from + at;
+      return text.slice(0, cut) + text.slice(cut + letters.length);
+    }
+    start += line.text.length;
+  }
+  return text;
+}
+
 /** Does `acts` again on the page `text`, one after another. */
-export function replay(text: string, acts: readonly PageAct[], how: Replay = {}): string {
-  if (acts.length === 0) return text;
+export function replay(given: string, acts: readonly PageAct[], how: Replay = {}): string {
+  if (acts.length === 0) return given;
+  const text = withoutMoved(given, acts, how);
   const lines = readLines(text);
   const start: PageState = { text, lines, doc: assemble(lines, null) };
   const orders = [how.rows, ...acts.map((act) => act.rows?.order)];

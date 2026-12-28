@@ -151,6 +151,8 @@ export interface PageChange {
   readonly touched: ReadonlySet<string> | null;
   readonly bandsChanged: boolean;
   readonly origin: "local" | "remote" | "undo" | "load";
+  /** Letters that lay loose in the text and stand in a box now ({@link PageModel.takeIn}). */
+  readonly moved?: readonly string[];
 }
 
 /**
@@ -170,6 +172,11 @@ export interface PageModel {
    * page here and in this device's draft, so "Save a copy" holds it, and goes to nobody. Absent where nothing is kept.
    */
   keep?(op: PageOp | readonly PageOp[]): readonly TextSplice[];
+  /**
+   * What this window typed into a box that somebody removed at that moment lies loose in the text. Puts it into a box of its own,
+   * a line below where that one stood, in one change; `[]` for nothing.
+   */
+  takeIn?(): readonly TextSplice[];
   undo(): readonly TextSplice[];
   redo(): readonly TextSplice[];
   /** Takes the text as others changed it. Never fails: a line it cannot read is kept as it is. */
