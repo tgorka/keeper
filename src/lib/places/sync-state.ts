@@ -119,11 +119,11 @@ export const conflictTitle = (conflict: Conflict, read: SyncRead): string =>
 export const versionsWords = (conflict: Conflict): string =>
   conflict.copies.length === 1 ? "Two versions" : `${conflict.copies.length + 1} versions`;
 
-/** The file on the map, else its folder there, else the file in Files. */
+/** The file, else its folder on the map, else what Files has of it. */
 export function conflictLead(conflict: Conflict, read: SyncRead): Lead {
   const original = read.originals[conflict.key];
-  const link = original?.link ?? original?.folderLink ?? null;
-  if (link !== null) return { to: "node", link };
+  if (original?.link != null) return { to: "file", link: original.link };
+  if (original?.folderLink != null) return { to: "node", link: original.folderLink };
   if (original?.entry != null) {
     return { to: "files", domain: conflict.domain, drive: conflict.drive, ...original.entry };
   }
