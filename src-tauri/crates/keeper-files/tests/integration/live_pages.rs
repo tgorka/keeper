@@ -5443,6 +5443,23 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
         0
     );
+    let returned_drafts: Vec<Value> = drive
+        .drafts("json")
+        .into_iter()
+        .map(|p| serde_json::from_slice(&std::fs::read(p).expect("read")).expect("json"))
+        .collect();
+    assert_eq!(
+        returned_drafts.len(),
+        2,
+        "both gen-0 and legacy drafts return stamped for gen 1"
+    );
+    assert!(returned_drafts.iter().all(|d| d["membership"] == json!(1)));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("STALE_DRAFT"))));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("LEGACY_DRAFT"))));
     let rejoined_files = Files::new(
         SERVER,
         drive.replica.source("alpha"),
@@ -5491,9 +5508,7 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     .expect("rejoin live");
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    let joined = text(&page);
-    assert!(joined.contains("STALE_DRAFT"));
-    assert!(joined.contains("LEGACY_DRAFT"));
+    assert!(text(&page).contains("STALE_DRAFT"));
 }
 
 /// Regression test for B2: an open `LiveSession` calling `suspend()` or `end()` in the window
