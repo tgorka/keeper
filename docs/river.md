@@ -649,7 +649,10 @@ To let a viewer of the registry say more than its picture, take `fileFrame` from
 
 1. Call `say` in an effect when something changed, with all there is to say. What you leave out, the file's host says.
 2. Answer `canLeave` when you know that what you hold is kept, or ask the person yourself. It is asked at every way off the
-   file, not when keeper shows another view and unmounts you: keep what you have then, as ever.
+   file, not when keeper shows another view and unmounts you: keep what you have then, as ever. Lay a question of your own over the
+   window, as a dialog is: an answer, the list of places or a view may cover the file as it is asked, and a browser gives the focus
+   to nothing under them. The host's question takes it once it is out (`HostStand.asks`). Whoever stays is back where they were: the
+   frame sees to that for both.
 3. Draw your tools into `stand.tools` with `createPortal`, and inside the page while that is `null`.
 
 A viewer that keeps its file by itself says what it holds with `onHolds` (`src/lib/viewers/types.ts`), in a frame or without
