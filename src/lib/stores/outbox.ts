@@ -181,11 +181,23 @@ interface GivenBack {
   files?: number;
 }
 
-// The files are in this page alone; what was written waits in `kept-between.ts` as well.
+/** What the text of a place is kept as. */
+function textOf(place: string): string {
+  // Neither an account's id nor a room's has a space.
+  const [accountId, roomId, ...thread] = place.split(" ");
+  return threadText(accountId, roomId, thread.length === 0 ? null : thread.join(" "));
+}
+
+// The files are in this page alone, and so is a line that an Undo or a refused send gave back; what was written waits in
+// `kept-between.ts` as well.
 writesWhenAsked(
   () => [...waiting.values()].flat().every(({ files = 0 }) => files === 0),
-  // `reportThreads` says it as it changes.
-  () => [],
+  () =>
+    [...waiting].flatMap(([place, given]) =>
+      given.some(({ files = 0, isTyped }) => files > 0 || isTyped !== true)
+        ? [{ key: textOf(place), kind: "thread" as const }]
+        : [],
+    ),
 );
 keptTextsStore.subscribe((now, before) => {
   if (now.editors === before.editors) return;
@@ -221,12 +233,8 @@ export function waitsHere(): boolean {
 
 /** What waits for a place, and what stands in an open thread, by what its text is kept as. */
 function waitingTexts(): string[] {
-  const places = [...waiting.keys()].map((key) => {
-    const [accountId, roomId, ...thread] = key.split(" ");
-    return threadText(accountId, roomId, thread.length === 0 ? null : thread.join(" "));
-  });
   const open = [...threads].flatMap(([unsent, of]) => (unsent() ? [of()] : []));
-  return [...new Set([...places, ...open])];
+  return [...new Set([...[...waiting.keys()].map(textOf), ...open])];
 }
 
 /** Open and put-aside thread composers share one source of truth with the quit question. */

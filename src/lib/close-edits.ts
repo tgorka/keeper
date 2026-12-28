@@ -1,7 +1,7 @@
 /** Per webview. Only counts and the quit question's fixed categories leave it. */
 import { useLayoutEffect, useRef } from "react";
 import type { KeptDraft } from "@/lib/kept-drafts";
-import { followTexts, isUntouched, markPreAnswerEdit } from "@/lib/kept-texts";
+import { followTexts, isUntouched, markPreAnswerEdit, onDisk } from "@/lib/kept-texts";
 import { type EditKind, notOnDisk } from "@/lib/not-on-disk";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { unansweredFields } from "@/lib/typed-fields";
@@ -130,14 +130,21 @@ export function editCounts() {
 }
 
 /**
- * What this page has at this moment that is not safe on this disk, for `keeper-cli app safe-to-close`: what it reports, and all
- * that whoever has it says only when asked (`not-on-disk.ts`). It writes nothing and changes nothing.
+ * What this page has at this moment that is not safe on this disk, for `keeper-cli app safe-to-close`. Words count from the first
+ * letter until the disk has said that it has them, whatever the page reports of them for the quit question; what is in no text, as
+ * a file that is not sent, counts while it is here. It writes nothing and changes nothing.
  */
 export function countNow(): { files: number; drafts: number } {
+  const here = notOnDisk();
   const { files, unsent } = reported();
+  // Words that were typed since it had them are among `here`.
+  for (const key of onDisk()) {
+    files.delete(key);
+    unsent.delete(key);
+  }
   const fields = unansweredFields();
   if (fields > 0) files.delete(IN_A_FIELD);
-  for (const { key, kind } of notOnDisk()) {
+  for (const { key, kind } of here) {
     if (files.has(key) || unsent.has(key)) continue;
     if (kind === undefined || UNSENT.has(kind)) unsent.add(key);
     else files.add(key);

@@ -568,22 +568,25 @@ of the others is unknown, the answer is `3`.
 
 - A fact that is not known is `null`.
 - `unsaved_files` and `unsaved_drafts` are what the windows hold at that moment and this disk has not. Each window is
-  asked anew and counts itself; one that does not answer within 0.7 s makes both `null`. Asking writes nothing. The
-  quit question goes by the same facts, once every window has written what it can. Counted are:
-  - what somebody has still to save or to send, also where a copy of it is on the disk for a crash: files, passage
-    comments, graph nodes, notes, details and transcripts of recordings, rules for agents (`unsaved_files`); texts of
-    agent sessions, threads, message edits, files not sent with a message, changes to messages waiting for approval and
-    a new room (`unsaved_drafts`);
-  - any other field somebody typed in, as the name of a new topic or a setting, until it is saved, sent or on the disk
+  asked anew and counts itself; one that does not answer within 0.7 s makes both `null`. Asking writes nothing. Counted
+  are:
+  - words from the first letter until the disk has them: of files, passage comments, graph nodes, notes, details and
+    transcripts of recordings, rules for agents (`unsaved_files`), and of agent sessions, chats, threads, message edits,
+    changes to messages waiting for approval and whatever form keeps its text (`unsaved_drafts`). keeper writes them
+    down when the person pauses, after a second and a half at the latest, so in ordinary use this is a short moment;
+  - the same words for as long as the disk refuses them, also of a window that is closed by now, and a Keeperbook page
+    that it refuses;
+  - what a page gives to the browser's store, for a second: WebKit has it on the disk half a second later and tells
+    nobody;
+  - a field that keeps nothing, as a setting or the name of a view, while somebody's words stand in it
     (`unsaved_drafts`);
-  - what the disk refused: a note together with the copy of its words, a chat's draft, a Keeperbook page. A text that
-    the disk refused of a window that is closed by now is counted too;
-  - a write that is still under way. What a page gives to the browser's store counts for a second, since WebKit has it
-    on the disk half a second later and tells nobody;
+  - files that are not sent with a message, and a message until it is on its way (`unsaved_drafts`);
   - a dictation, while keeper listens and until the words are text (`unsaved_drafts`).
-- Not counted is what is on this disk already and is offered again after the next start: a note that is not saved yet, a
-  chat's draft, a message in a room. Nor what no window has any more: the words of a form that was closed, and a setting
-  that is saved as the person leaves its field and whose saving then failed.
+- Not counted is what is on this disk already, though nobody saved or sent it: keeper offers it again after the next
+  start. A person who quits is asked about it all the same, since their answer may give it up; a stop by the system or
+  by an installation gives up nothing. Nor is counted what no window has any more: the words in a field that keeps
+  nothing, once its form was closed, and a setting that is saved as the person leaves its field and whose saving then
+  failed.
 - A transcription that begins by itself after a recording, on a Mac, is not in `transcription`: it is made again from
   the recording. Chat messages waiting to be sent are on the disk, and in none of these counts.
 - `waits` has one entry for each domain this device works in, without its name: file changes, changes in the drives'

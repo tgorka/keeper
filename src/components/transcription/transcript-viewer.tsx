@@ -1676,7 +1676,7 @@ function InsertPanel({
   const [speakerId, setSpeakerId] = useState(utterance.speaker);
   const [text, setText] = useState("");
   const of = JSON.stringify(["transcript line after", path, utterance.id]);
-  useUnkeptFile(text !== "", of, "transcript");
+  useUnkeptFile(text.trim() !== "", of, "transcript");
   const kept = useKeptField(
     {
       of,

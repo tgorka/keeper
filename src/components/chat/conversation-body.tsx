@@ -91,6 +91,7 @@ import {
 import { subscribeThread } from "@/lib/ipc/messenger/threads";
 import { threadText, wasSent } from "@/lib/kept-between";
 import { keptTextsStore } from "@/lib/kept-texts";
+import { saysWhatItHolds } from "@/lib/not-on-disk";
 import { useRoom } from "@/lib/room/room";
 import { useAccountStatus } from "@/lib/stores/account-status";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -963,6 +964,12 @@ export function ConversationBody({
     async (send: () => Promise<void>) => {
       underWay.current += 1;
       reportThreads();
+      // In this page alone until it is through, also where its thread is closed meanwhile.
+      const isThrough = saysWhatItHolds(() => [
+        inThread
+          ? { key: threadText(accountId ?? "", roomId ?? "", threadName.current), kind: "thread" }
+          : { key: tray, kind: "attachments" },
+      ]);
       try {
         await send();
         // From a thread that was closed meanwhile: what it left behind is over.
@@ -983,11 +990,12 @@ export function ConversationBody({
         }
         throw raw;
       } finally {
+        isThrough();
         underWay.current -= 1;
         reportThreads();
       }
     },
-    [accountId, roomId, timeline, isTheirs],
+    [accountId, roomId, timeline, isTheirs, inThread, tray],
   );
 
   const sendInContext = useCallback(

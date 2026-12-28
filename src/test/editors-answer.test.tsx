@@ -21,7 +21,6 @@ import { RecordingMetaCard } from "@/components/recording/recording-meta-card";
 import { CreateRoomForm } from "@/components/rooms/create-room-form";
 import { PromotePanel } from "@/components/sessions/promote-panel";
 import { TranscriptViewer } from "@/components/transcription/transcript-viewer";
-import { editCounts } from "@/lib/close-edits";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
 import * as ipc from "@/lib/ipc/client";
@@ -41,14 +40,16 @@ import {
   BO,
   begins,
   core,
-  counted,
+  countsUntilWritten,
   ends,
+  isOverAtOnce,
   keeper,
   kept,
   MOMENTS,
   Page,
   pauses,
   settled,
+  total,
   type,
 } from "./answer-rig";
 
@@ -472,27 +473,18 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     expect(kept()).toEqual([[name, `${text}!`]]);
   });
 
-  it("counts once until the disk has it, or it is saved or sent", async () => {
+  it("counts from the key until the disk has it, and no longer", async () => {
     const it = await open();
-    const total = async () => {
-      const { files = 0, drafts = 0 } = await counted();
-      return files + drafts;
-    };
-    expect(await total()).toBe(0);
-    type(it, typed);
-    expect(await total()).toBe(1);
-    keeper.isFull = true;
-    await asked("locking");
-    expect(await total()).toBe(1);
-    keeper.isFull = false;
-    await asked("locking");
-    // Some are named by the quit question whatever the disk has.
-    const { files, drafts } = editCounts();
-    expect(files + drafts).toBeLessThanOrEqual(1);
-    expect(await total()).toBe(files + drafts);
+    await countsUntilWritten((more) => type(it, `${typed}${more}`));
     end(it);
     await settled();
     expect(await total()).toBe(0);
+  });
+
+  it("counts no more once it was saved, sent or given up while its write is under way", async () => {
+    const it = await open();
+    type(it, typed);
+    await isOverAtOnce(() => end(it));
   });
 
   it("is not called kept where the disk takes nothing, and stays where it is", async () => {

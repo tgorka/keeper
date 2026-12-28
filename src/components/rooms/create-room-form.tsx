@@ -70,8 +70,9 @@ export function CreateRoomForm({
   const [titleKey, messageKey] = ["title", "message"].map((part) =>
     JSON.stringify(["new room", target?.server, target?.domain, entryId, part]),
   );
-  useUnkeptFile(title !== untitled, titleKey, "room");
-  useUnkeptFile(openingMessage !== "", messageKey, "room");
+  // Blanks alone are nothing, as in `use-kept-field.ts`.
+  useUnkeptFile(title !== untitled && (title + untitled).trim() !== "", titleKey, "room");
+  useUnkeptFile(openingMessage.trim() !== "", messageKey, "room");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const where = `New room in ${target?.domain ?? "keeper"}`;

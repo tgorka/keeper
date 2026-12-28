@@ -12,7 +12,19 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import * as ipc from "@/lib/ipc/client";
 import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import { purgeDrafts } from "@/lib/kept-drafts";
-import { at, begins, ends, kept, MOMENTS, Page, pauses, settled, type } from "./answer-rig";
+import {
+  at,
+  begins,
+  countsUntilWritten,
+  ends,
+  isOverAtOnce,
+  kept,
+  MOMENTS,
+  Page,
+  pauses,
+  settled,
+  type,
+} from "./answer-rig";
 
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({ onDragDropEvent: vi.fn(async () => () => {}) }),
@@ -22,6 +34,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   windowEditsOpen: vi.fn(),
   windowEditsLook: vi.fn(),
   windowEditsTold: vi.fn(async () => {}),
+  windowEditsCounted: vi.fn(async () => {}),
   windowReportEdits: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
   agentSessionOpen: vi.fn(),
@@ -150,7 +163,25 @@ it.each(
   expect(kept().map(([, text]) => text)).toEqual([WORDS]);
 });
 
+it.each(EDITORS)("$place counts from the key until the disk has it, and no longer", async ({
+  draw,
+  field,
+}) => {
+  render(<Page>{draw()}</Page>);
+  await settled();
+  const it = await field();
+  await countsUntilWritten((more) => type(it, `${WORDS}${more}`));
+});
+
 describe.each(EXITS)("$place, after $exit", ({ draw, field, leave }) => {
+  it("counts no more, though its write is under way", async () => {
+    render(<Page>{draw()}</Page>);
+    await settled();
+    const it = await field();
+    type(it, WORDS);
+    await isOverAtOnce(() => act(async () => void (await leave(it))));
+  });
+
   it.each(MOMENTS)("is offered to nobody, %s", async (moment) => {
     render(<Page>{draw()}</Page>);
     await settled();

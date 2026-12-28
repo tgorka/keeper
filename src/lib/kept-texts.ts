@@ -148,6 +148,10 @@ const holders = new Map<string, OneText>();
 // It is told to Rust as it is typed, and is on the disk once Rust says so.
 saysWhatItHolds(() => [...texts.keys()].map((id) => holders.get(id)?.counts ?? { key: id }));
 
+/** The keys of the texts of which this disk has the words that were handed over last. */
+export const onDisk = (): unknown[] =>
+  [...holders].flatMap(([id, { counts }]) => (texts.has(id) ? [] : [counts.key]));
+
 /** One text from its first word on, until it is saved or given up: what every value here has. */
 abstract class OneText {
   /** What it is counted as while the disk has it not: once, whoever else speaks of it. */

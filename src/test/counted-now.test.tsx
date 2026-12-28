@@ -8,6 +8,8 @@ import { Composer } from "@/components/chat/composer";
 import { writeRoomDraft } from "@/components/rooms/room-draft-storage";
 import { saveNote } from "@/hooks/use-notes-body";
 import * as ipc from "@/lib/ipc/client";
+import { goesOn, threadText } from "@/lib/kept-between";
+import { HeldWords, holdFile, TYPED } from "@/lib/kept-texts";
 import { saveStartDraft } from "@/lib/places/workflows-form";
 import { attachmentsStore } from "@/lib/stores/attachments";
 import {
@@ -19,7 +21,20 @@ import {
   readNoteDocument,
 } from "@/lib/stores/notes-editor";
 import { keepUnsent } from "@/lib/stores/outbox";
-import { begins, counted, ends, keeper, kept, memory, Page, settled, type } from "./answer-rig";
+import {
+  begins,
+  counted,
+  countsUntilWritten,
+  ends,
+  isOverAtOnce,
+  keeper,
+  kept,
+  memory,
+  Page,
+  pauses,
+  settled,
+  type,
+} from "./answer-rig";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof ipc>()),
@@ -40,8 +55,6 @@ vi.mock("sonner", () => ({
 
 const NOTHING = { files: 0, drafts: 0 };
 const ONE = { files: 0, drafts: 1 };
-const passes = (ms: number) =>
-  act(async () => void (await new Promise((ok) => setTimeout(ok, ms))));
 const open = async (children?: React.ReactNode) => {
   render(<Page>{children}</Page>);
   await settled();
@@ -76,7 +89,7 @@ describe("a message in a chat", () => {
     type(field, "half a thought");
     expect(ipc.saveDraft).not.toHaveBeenCalled();
     expect(await counted()).toEqual(ONE);
-    await passes(400);
+    await pauses(400);
     expect(ipc.saveDraft).toHaveBeenCalledTimes(1);
     expect(await counted()).toEqual(ONE);
     lands();
@@ -88,10 +101,10 @@ describe("a message in a chat", () => {
     const field = await message();
     vi.mocked(ipc.saveDraft).mockRejectedValueOnce(new Error("the disk is full"));
     type(field, "half a thought");
-    await passes(400);
+    await pauses(400);
     expect(await counted()).toEqual(ONE);
     type(field, "half a thought more");
-    await passes(400);
+    await pauses(400);
     expect(await counted()).toEqual(NOTHING);
   });
 });
@@ -120,7 +133,7 @@ describe("a note", () => {
       return { confirmedIds: texts.map(({ id }) => id), failed: [], removalError: null };
     });
     act(() => editBuffer("harbor", "n1", "As it was. And more."));
-    await passes(500);
+    await pauses(500);
     expect(await counted()).toEqual({ files: 1, drafts: 0 });
     lands();
     await settled();
@@ -134,7 +147,7 @@ describe("a note", () => {
     keeper.isFull = true;
     vi.mocked(ipc.notesSave).mockRejectedValue(new Error("the disk is full"));
     act(() => editBuffer("harbor", "n1", "As it was. And more."));
-    await passes(500);
+    await pauses(500);
     await act(async () => expect(await saveNote("harbor", "n1")).toBe(false));
     expect(await counted()).toEqual({ files: 1, drafts: 0 });
   });
@@ -158,23 +171,64 @@ it("is only counted: nothing is written, begun or forgotten for the question", a
   expect(await counted()).toEqual({ files: 0, drafts: 2 });
 });
 
-it("is a file that is not sent, in a chat and in a thread that was closed", async () => {
+describe("a file that is not sent", () => {
   const photo = { id: "p", kind: "path", path: "/p.jpg", filename: "p.jpg" } as const;
-  await open(
-    <Composer
-      accountId="a"
-      roomId="!r"
-      draftLabel="Crew"
-      onSend={vi.fn()}
-      onSendAttachments={vi.fn()}
-    />,
-  );
-  act(() => attachmentsStore.getState().add(photo));
-  expect(await counted()).toEqual(ONE);
-  act(() => attachmentsStore.getState().remove("p"));
-  expect(await counted()).toEqual(NOTHING);
-  act(() => keepUnsent("a", "!r", "t", "with a word", [photo]));
-  expect(await counted()).toEqual(ONE);
+
+  it("counts in a chat until it is gone from there", async () => {
+    await open(
+      <Composer
+        accountId="a"
+        roomId="!r"
+        draftLabel="Crew"
+        onSend={vi.fn()}
+        onSendAttachments={vi.fn()}
+      />,
+    );
+    act(() => attachmentsStore.getState().add(photo));
+    await pauses(2_000);
+    expect(await counted()).toEqual(ONE);
+    act(() => attachmentsStore.getState().remove("p"));
+    expect(await counted()).toEqual(NOTHING);
+  });
+
+  it("counts in a thread that was closed, also once the disk has the words beside it", async () => {
+    await open();
+    const of = threadText("a", "!r", "t");
+    const text = "with a word";
+    const words = new HeldWords(TYPED, of, () => "Answer in a thread");
+    act(() => {
+      goesOn(of, { words, version: 1, text }, "a");
+      keepUnsent("a", "!r", "t", text, []);
+    });
+    expect(await counted()).toEqual(ONE);
+    await pauses();
+    expect(kept()).toEqual([["Answer in a thread", text]]);
+    expect(await counted()).toEqual(NOTHING);
+    act(() => keepUnsent("a", "!r", "t", "", [photo]));
+    await pauses(2_000);
+    expect(await counted()).toEqual(ONE);
+  });
+});
+
+describe("the text of a file", () => {
+  const file = () => holdFile("harbor", "e1", "n1", "plan.md");
+  const hold = (one: ReturnType<typeof file>) => {
+    one.wrote = true;
+    return one;
+  };
+
+  it("counts from the key until the disk has it, and no longer", async () => {
+    await open();
+    const plan = hold(file());
+    await countsUntilWritten((more) => act(() => plan.write(`half a plan${more}`, "")));
+  });
+
+  it("counts no more once the file is saved, though its write is under way", async () => {
+    await open();
+    const plan = hold(file());
+    act(() => plan.write("half a plan", ""));
+    await isOverAtOnce(() => act(() => plan.saved("half a plan")));
+  });
 });
 
 describe("what the browser stores", () => {
@@ -190,7 +244,7 @@ describe("what the browser stores", () => {
     await open();
     store();
     expect(await counted()).toEqual(ONE);
-    await passes(1_100);
+    await pauses(1_100);
     expect(await counted()).toEqual(NOTHING);
   });
 
@@ -203,10 +257,10 @@ describe("what the browser stores", () => {
     });
     await open();
     saveStartDraft("w", { workflow: "w", version: "1", jsonInput: "{}", schemaValues: {} });
-    await passes(1_100);
+    await pauses(1_100);
     expect(await counted()).toEqual(ONE);
     vi.stubGlobal("localStorage", memory());
     saveStartDraft("w", { workflow: "w", version: "1", jsonInput: "{}", schemaValues: {} });
-    await passes(1_100);
+    await pauses(1_100);
   });
 });
