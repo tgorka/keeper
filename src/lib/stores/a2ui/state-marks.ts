@@ -115,11 +115,12 @@ function moved(tree: Tree, size: number, room: number): Tree {
   return next;
 }
 
-/** `value` as marks. The order of an object's names says nothing. */
-async function treeOf(value: unknown, pieces: Pieces): Promise<Tree> {
+/** `value` as marks; `null` where one of its numbers is not held exactly. The order of an object's names says nothing. */
+async function treeOf(value: unknown, pieces: Pieces): Promise<Tree | null> {
   let tree = roomFor(256);
   let size = 0;
   const open: Open[] = [];
+  let exact = true;
 
   /** Gives the value at `at` its mark, and its part in the mark of what holds it. */
   const marked = (at: number) => {
@@ -148,6 +149,7 @@ async function treeOf(value: unknown, pieces: Pieces): Promise<Tree> {
       open.push({ at, held, names, count, next: 0, high: 0, low: 0 });
       return;
     }
+    if (Number.isInteger(one) && !Number.isSafeInteger(one)) exact = false;
     if (kind !== SCALAR) mark(kind === OBJECT ? 4 : 5, "");
     else mark(typeof one === "string" ? 6 : typeof one === "number" ? 7 : 8, String(one));
     marked(at);
@@ -168,17 +170,22 @@ async function treeOf(value: unknown, pieces: Pieces): Promise<Tree> {
     if (name === undefined) enter((top.held as readonly unknown[])[place], place);
     else enter((top.held as Record<string, unknown>)[name], keyOf(name));
   }
-  return moved(tree, size, size);
+  return exact ? moved(tree, size, size) : null;
 }
 
-/** What is compared of a saved state; `null` for what is none. */
+/**
+ * What is compared of a saved state; `null` for what is none, and where it holds a whole number that a window
+ * cannot tell from the next one: nobody could say then that it did not change.
+ */
 export async function marksOf(
   saved: unknown,
   pieces: Pieces = new Pieces(),
 ): Promise<StateMarks | null> {
   if (!isBag(saved) || !isBag(saved.state) || !Array.isArray(saved.components)) return null;
   const values = await treeOf(saved.state, pieces);
+  if (values === null) return null;
   const drawn = await treeOf([saved.catalog_id ?? null, saved.components], pieces);
+  if (drawn === null) return null;
   return { values, drawing: `${drawn.high[0]}.${drawn.low[0]}` };
 }
 

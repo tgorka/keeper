@@ -322,6 +322,16 @@ describe("another name", () => {
     expect(within(item("Second sweep")).queryByRole("form")).toBeNull();
   });
 
+  it("is told as the file has it, where it was too long for a drive", async () => {
+    await begin();
+    await rename("First sweep", "🐦".repeat(60));
+    const [path = ""] = Object.keys(drive.files("harbor")).filter((one) => one.includes("0712"));
+    const birds = [...path].filter((one) => one === "🐦").length;
+    expect(birds).toBeLessThan(60);
+    expect(await said(words(`“First sweep” is now called “${"🐦".repeat(birds)}”.`))).toBeVisible();
+    await waitFor(() => expect(row("🐦".repeat(birds))).toHaveFocus());
+  });
+
   it("that is taken is told in the form, which keeps what was typed", async () => {
     await begin();
     await save("harbor", "0712", "Taken");
@@ -347,7 +357,7 @@ describe("another name", () => {
     await begin();
     drive.loseNextChange("cut");
     await rename("First sweep", "Second sweep");
-    expect(await said(/keeper does not know whether it was renamed/)).toBeVisible();
+    expect(await said(/it does not know whether it was renamed/)).toBeVisible();
     expect(document.body).not.toHaveTextContent("Nothing was renamed");
   });
 
@@ -549,7 +559,7 @@ describe("every panel's list", () => {
     startA2uiSurfaces();
     const dialog = await open();
     const group = await within(dialog).findByRole("region", { name: /^Cannot be opened/ });
-    expect(group).toHaveTextContent(/keeper can neither show nor keep these/);
+    expect(group).toHaveTextContent(/keeper can neither show these nor keep their last state/);
     const [tides, nameless] = within(group).getAllByRole("listitem");
     expect(tides).toHaveTextContent(/Tide table.*Too large to keep/);
     expect(nameless).toHaveTextContent(/A panel without a name.*Couldn’t be written/);

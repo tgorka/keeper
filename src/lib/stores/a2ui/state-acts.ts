@@ -91,10 +91,17 @@ export function stateDrive(
 
 /** Why a change was not made. */
 export type WhyNot =
+  /** The server was not reached, and nothing was sent. */
   | "offline"
+  /** This device's own copy of the drive could not be read. */
+  | "unread"
   | "taken"
+  /** The drive does not take such a name. */
+  | "bad_name"
   | "gone"
   | "changed"
+  /** The server has something newer, and this device does not know yet what. */
+  | "behind"
   | "forbidden"
   | "not_held"
   | "outdated"
@@ -126,12 +133,16 @@ function refused(error: unknown): WhyNot | null {
       return "forbidden";
     case "not_held":
       return "not_held";
-    // A core from before knows no `expected_revision`.
     case "outdated":
-    case "not_understood":
       return "outdated";
+    case "not_understood":
+      if (/^(name_refused|path_refused|bad_name)$/.test(error.reason)) return "bad_name";
+      // A core from before knows no `expected_revision`.
+      return /does not take|expected_revision/.test(`${error.reason} ${error.message}`)
+        ? "outdated"
+        : "refused";
     default:
-      if (error.reason === "conflict") return "changed";
+      if (error.reason === "conflict") return "behind";
       return error.code === "INTERNAL" ? null : "refused";
   }
 }
@@ -225,7 +236,7 @@ export async function renameState(
     there = (await drive.list(folder)) ?? [];
   } catch (error: unknown) {
     logSaved("a2ui.saved_rename", error);
-    return not(refused(error) ?? "offline");
+    return not("unread");
   }
   // An earlier try, whose answer was lost.
   if (landed(there)) return DONE;
@@ -244,9 +255,15 @@ export async function renameState(
     } catch (error: unknown) {
       logSaved("a2ui.saved_rename", error);
       const why = refused(error);
-      if (why !== null) {
-        // The server's word for a conflict says not of what; this device may know by now.
-        return not(why === "changed" && taken(await here(drive, folder)) ? "taken" : why);
+      if (why !== null && why !== "behind") return not(why);
+      if (why === "behind") {
+        // The server's word for a conflict says not of what; this device hears of it soon.
+        const moved = (there: readonly FileEntry[]) => ours(there)?.path !== state.path;
+        await follows(drive, folder, (there) => taken(there) || moved(there));
+        const again = await drive.list(folder).catch(sawNothing);
+        if (again === null) return not("behind");
+        if (taken(again)) return not("taken");
+        return not(ours(again) === undefined ? "gone" : moved(again) ? "changed" : "behind");
       }
       const after = await lookedUp(drive, state.id);
       const done = gotIt(after) && after?.event !== last?.event;
@@ -294,9 +311,12 @@ export async function bringBack(
     } catch (error: unknown) {
       logSaved("a2ui.saved_back", error);
       const why = refused(error);
-      if (why !== null) {
-        const taken = (await here(drive, folder)).some((one) => fold(one.name) === fold(file));
-        return not(why === "changed" ? (taken ? "taken" : "refused") : why);
+      if (why !== null && why !== "behind") return not(why);
+      if (why === "behind") {
+        const named = (there: readonly FileEntry[]) =>
+          there.some((one) => fold(one.name) === fold(file));
+        await follows(drive, folder, named);
+        return not(named(await here(drive, folder)) ? "taken" : "refused");
       }
       const done = (await lookedUp(drive, state.id))?.operation === "restore";
       if (!done && !(await here(drive, folder)).some(back)) return { kind: "unknown" };
@@ -344,26 +364,34 @@ export type Act = "rename" | "remove" | "back";
 
 const DID: Record<Act, string> = { rename: "renamed", remove: "deleted", back: "brought back" };
 
-const WHY: Record<Exclude<WhyNot, "offline" | "taken">, string> = {
-  gone: "This state is not there any more. Somebody moved or removed it.",
-  changed: "Somebody changed this state meanwhile. The list shows it as it is now.",
-  forbidden: "You may not change files on this drive.",
+/** Why, where it takes a sentence of its own. That nothing was done is certain with each of them. */
+const WHY: Record<Exclude<WhyNot, "taken" | "bad_name" | "gone">, string> = {
+  offline: "The drive cannot be reached right now.",
+  unread: "keeper could not read this drive.",
+  changed: "Somebody changed this state meanwhile.",
+  behind: "The drive has something newer than this device.",
+  forbidden: "The drive does not let you do this.",
   not_held: "The drive is not on this device any more.",
   outdated: "keeper’s service is older than this window. Restart keeper.",
-  refused: "The drive did not take it.",
+  refused: "The drive refused it.",
 };
 
 /** Why `act` was not done, or that nobody knows. */
 export function outcomeSentence(act: Act, outcome: Exclude<Outcome, { kind: "done" }>): string {
   const did = DID[act];
   if (outcome.kind === "unknown") {
-    return `The drive did not answer, so keeper does not know whether it was ${did}.`;
+    return `keeper got no clear answer, so it does not know whether it was ${did}.`;
   }
-  if (outcome.why === "offline") {
-    return `The drive cannot be reached right now. Nothing was ${did}.`;
+  switch (outcome.why) {
+    case "taken":
+      return act === "back"
+        ? "Another file has its name now, so it cannot come back."
+        : "This name is taken. Give it another one.";
+    case "bad_name":
+      return "The drive does not take this name. Give it another one.";
+    case "gone":
+      return "This state is not there any more. Somebody moved or removed it.";
+    default:
+      return `${WHY[outcome.why]} Nothing was ${did}.${outcome.why === "behind" ? " Try again in a moment." : ""}`;
   }
-  if (outcome.why !== "taken") return WHY[outcome.why];
-  return act === "back"
-    ? "Another file has its name now, so it cannot come back."
-    : "This name is taken. Give it another one.";
 }

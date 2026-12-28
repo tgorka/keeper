@@ -67,7 +67,7 @@ export function LeftPanels({
         </span>
       </h4>
       <p className="px-3 pb-1 text-meta text-muted-foreground">
-        keeper can neither show nor keep these. They stay on this device until you delete them.
+        keeper can neither show these nor keep their last state. It tries again each time it starts.
       </p>
       {/* biome-ignore lint/a11y/noRedundantRoles: WebKit drops a list's role once its markers are styled away */}
       <ul role="list" className="m-0 flex list-none flex-col gap-0.5 px-1 py-0">
@@ -115,7 +115,7 @@ export function LeftPanels({
                     onCancel={() => cancel(surfaceId)}
                     onDelete={() => void remove(panel)}
                   >
-                    It is on this device alone, and nothing brings it back.
+                    keeper cannot bring it back on this device.
                   </AskFirst>
                 </div>
               )}

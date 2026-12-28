@@ -192,12 +192,52 @@ describe("a new name", () => {
     expect(await renameState({ ...drive, rename }, sweep, "Second")).toEqual({ kind: "unknown" });
   });
 
-  it("says that the person may not", async () => {
+  it.each([
+    ["REFUSED", "forbidden", "", "The drive does not let you do this. Nothing was renamed."],
+    ["REFUSED", "propose_required", "", "The drive does not let you do this. Nothing was renamed."],
+    ["REFUSED", "change_limit", "", "The drive refused it. Nothing was renamed."],
+    ["NOT_FOUND", "not_held", "", "The drive is not on this device any more. Nothing was renamed."],
+    [
+      "INVALID_ARGUMENT",
+      "name_refused",
+      "",
+      "The drive does not take this name. Give it another one.",
+    ],
+    ["INVALID_ARGUMENT", "usage", "x", "The drive refused it. Nothing was renamed."],
+    [
+      "INVALID_ARGUMENT",
+      "usage",
+      "files.move does not take expected_revision",
+      "keeper’s service is older than this window. Restart keeper. Nothing was renamed.",
+    ],
+    [
+      "REFUSED",
+      "conflict",
+      "",
+      "The drive has something newer than this device. Nothing was renamed. Try again in a moment.",
+    ],
+    [
+      "INTERNAL",
+      "storage",
+      "",
+      "keeper got no clear answer, so it does not know whether it was renamed.",
+    ],
+  ])("refused with %s %s %s says %s", async (code, reason, message, sentence) => {
     const rename = async () => {
-      throw { code: "REFUSED", reason: "forbidden", message: "", retryable: false };
+      throw { code, reason, message, retryable: false };
     };
     const outcome = await renameState({ ...drive, rename }, sweep, "Second");
-    expect(outcome).toEqual({ kind: "not", why: "forbidden" });
+    if (outcome.kind === "done") throw new Error("done");
+    expect(outcomeSentence("rename", outcome)).toBe(sentence);
+    expect(paths()).toContain(at("0712-First-sweep"));
+  });
+
+  it("does not blame the connection where this device's own copy cannot be read", async () => {
+    const list = async () => {
+      throw { code: "INTERNAL", reason: "storage", message: "", retryable: false };
+    };
+    const outcome = await renameState({ ...drive, list }, sweep, "Second");
+    expect(outcome).toEqual({ kind: "not", why: "unread" });
   });
 });
 

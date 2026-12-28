@@ -123,6 +123,16 @@ describe("what changed between two saved states (D-125)", () => {
     });
   });
 
+  it("does not say of a number it cannot hold exactly that nothing changed", async () => {
+    // To a window they are the same number.
+    const [was, now] = ['{"id":12345678901234567}', '{"id":12345678901234568}'].map((text) => {
+      return file(JSON.parse(text) as Bag);
+    });
+    expect(was).toEqual(now);
+    expect([await marksOf(was), await marksOf(now)]).toEqual([null, null]);
+    expect(await values({ id: 9_007_199_254_740_991, x: 1.5e-7 }, { id: 2, x: 1.5e-7 })).toBe(1);
+  });
+
   it("knows what is no saved state", async () => {
     for (const none of [null, "text", [], {}, { state: {} }, { components: [], state: [] }]) {
       expect(await marksOf(none)).toBeNull();

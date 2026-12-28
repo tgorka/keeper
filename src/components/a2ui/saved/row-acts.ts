@@ -5,7 +5,7 @@
 import { useState } from "react";
 import { coreClient } from "@/lib/core";
 import type { FileState } from "@/lib/stores/a2ui/saved-files";
-import { apart, nameSafe, shownName } from "@/lib/stores/a2ui/saved-names";
+import { apart, nameSafe, readFileName } from "@/lib/stores/a2ui/saved-names";
 import { whyNot } from "@/lib/stores/a2ui/saved-states";
 import {
   type Act,
@@ -14,6 +14,7 @@ import {
   outcomeSentence,
   removeKept,
   removeState,
+  renamedFile,
   renameState,
   stateDrive,
 } from "@/lib/stores/a2ui/state-acts";
@@ -76,7 +77,7 @@ export function useRowActs({
     outcome: Exclude<Outcome, { kind: "done" }>,
   ): Promise<string | null> => {
     const sentence = outcomeSentence(act, outcome);
-    const stands = outcome.kind === "not" && !["gone", "changed"].includes(outcome.why);
+    const stands = outcome.kind === "not" && !["gone", "changed", "behind"].includes(outcome.why);
     if (stands) return sentence;
     await reload();
     say({ text: sentence });
@@ -103,13 +104,15 @@ export function useRowActs({
     busy,
     rename: (row, name) =>
       alone(async () => {
-        const next = shownName(nameSafe(name));
         if (nameSafe(name) === nameSafe(row.name)) {
           goTo(rowKey(row));
           return null;
         }
         const outcome = await renameState(driveOf(row), row, name);
         if (outcome.kind !== "done") return undone("rename", row, outcome);
+        // As the file has it: a long name is cut.
+        const file = renamedFile(row.path.slice(row.path.lastIndexOf("/") + 1), name);
+        const { name: next } = readFileName(file);
         await reload();
         say({ text: `${quoted(row.name)} is now called ${quoted(next)}.` });
         goTo(rowKey(row));
