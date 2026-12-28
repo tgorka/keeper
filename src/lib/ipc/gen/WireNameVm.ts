@@ -8,4 +8,16 @@ export type WireNameVm = { id: string,
 /**
  * `None`: the id does not resolve here, and approve is disabled.
  */
-title: string | null, };
+title: string | null, 
+/**
+ * What it is, as this device holds it or as the same change makes it: a
+ * node's kind (`Collection`, `Guidance`, …), of a file's entry `file` or
+ * `dir`. `None`: not known here (an edge, a content, a `keeperd` that
+ * does not say yet), which never means an ordinary one.
+ */
+kind?: string, 
+/**
+ * Whether it is a claim a person verified: any other change of it ends
+ * that. `None`: not known here.
+ */
+verified?: boolean, };

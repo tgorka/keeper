@@ -24,17 +24,45 @@ pub enum WireProposalStatus {
 
 /// A node, edge or content an operation names, and its title as this device
 /// resolves it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WireNameVm {
     pub id: String,
     /// `None`: the id does not resolve here, and approve is disabled.
     pub title: Option<String>,
+    /// What it is, as this device holds it or as the same change makes it: a
+    /// node's kind (`Collection`, `Guidance`, …), of a file's entry `file` or
+    /// `dir`. `None`: not known here (an edge, a content, a `keeperd` that
+    /// does not say yet), which never means an ordinary one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kind: Option<String>,
+    /// Whether it is a claim a person verified: any other change of it ends
+    /// that. `None`: not known here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub verified: Option<bool>,
+}
+
+/// An edge an operation names, with the two things it joins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireEdgeVm {
+    pub id: String,
+    /// Its type (`contains`, `guidance_scope`, …).
+    #[serde(rename = "type")]
+    pub edge_type: String,
+    pub from: WireNameVm,
+    pub to: WireNameVm,
 }
 
 /// One value an operation sets: its field, the value now (when known) and
-/// the value the change sets, each as the JSON text the caller wrote.
+/// the value the change sets, each as the JSON text the caller wrote. Of
+/// `set_properties` and `remove_properties` the value now is an object of
+/// those of its keys that the node or edge has: a key that is not in it has
+/// no value now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -49,7 +77,7 @@ pub struct WireValueVm {
 }
 
 /// One operation of the change.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WireOperationVm {
@@ -57,10 +85,21 @@ pub struct WireOperationVm {
     pub kind: String,
     pub names: Vec<WireNameVm>,
     pub values: Vec<WireValueVm>,
-    /// The file the operation names changed after it was proposed: its
-    /// revision here is not the one the proposal recorded, so keeper-hq's
-    /// revision check would refuse it, and approve is disabled.
+    /// What the operation names changed after it was proposed: its revision
+    /// here is not the one the proposal recorded, so keeper-hq's revision
+    /// check would refuse it. Also where what is shown could not be read
+    /// together, as of one moment.
     pub changed_since_proposed: bool,
+    /// The edges it makes, changes or, in a merge, rewrites, each with the two
+    /// things it joins; one this device cannot read is left to `names`, where
+    /// it has no title.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<WireEdgeVm>>", optional)]
+    pub edges: Vec<WireEdgeVm>,
+    /// The id of what it makes: other operations of the change name it by that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub creates: Option<String>,
 }
 
 /// How many operations of one kind the change holds.

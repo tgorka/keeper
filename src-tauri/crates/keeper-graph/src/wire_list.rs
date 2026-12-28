@@ -6,14 +6,15 @@
 use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
-    WireDecisionVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
-    WireProposalVm, WireProposalsVm, WireValueVm,
+    WireDecisionVm, WireEdgeVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm,
+    WireProposalStatus, WireProposalVm, WireProposalsVm, WireValueVm,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::{DomainRef, ErrorCode, Reply};
 use serde_json::{json, Map, Value};
 
 use crate::client::GraphClient;
+use crate::protocol::assertion;
 use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SUMMARY};
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::{NodeView, ProposalRow};
@@ -28,6 +29,19 @@ const NAME_FIELDS: &[&str] = &[
     "to_id",
     "target_id",
 ];
+
+/// How often a proposal is read again because the replica changed meanwhile.
+const READS_AT_MOST: usize = 3;
+
+/// What a node calls the revision an edge's ends are held to.
+const LIFECYCLE: &str = "lifecycle_revision";
+
+/// What the change itself makes, as its other operations name it.
+struct Created {
+    title: String,
+    /// A node's kind; `None` of an edge or a content.
+    kind: Option<String>,
+}
 
 #[derive(Clone, Copy)]
 enum EntityKind {
@@ -201,8 +215,11 @@ pub fn wire_proposals_from(
             .and_then(|rows| rows.into_iter().find(|r| r.revision == entry.revision));
 
         let vm = if let Some(row) = row {
-            let (operations, counts, event_time_ms, digest, complete) =
-                render(&entry.domain, &row, &client, now_ms);
+            let ((mut operations, counts, event_time_ms, digest, complete), together) =
+                of_one_moment(source, || render(&entry.domain, &row, &client, now_ms));
+            if !together {
+                not_together(&mut operations);
+            }
             let status = status_of(&row, now_ms);
             let approvable = matches!(status, WireProposalStatus::Open) && complete;
             WireProposalVm {
@@ -233,6 +250,40 @@ pub fn wire_proposals_from(
     WireProposalsVm { entries }
 }
 
+/// What `read` answers, and whether nothing in `source`'s replica changed
+/// while it read: what stands on one card is of one moment. It is read again
+/// a few times where something did. A replica that does not tell its revision
+/// is left to the revisions each operation relies on ([`moved_since`]).
+pub(crate) fn of_one_moment<T>(source: &Source, mut read: impl FnMut() -> T) -> (T, bool) {
+    let at = || {
+        source
+            .replica
+            .query_at("SELECT 1 AS one", &[])
+            .ok()
+            .and_then(|(_, revision)| revision)
+    };
+    let mut before = at();
+    let mut answer = read();
+    for turn in 1..=READS_AT_MOST {
+        let after = at();
+        if after == before {
+            return (answer, true);
+        }
+        if turn < READS_AT_MOST {
+            before = after;
+            answer = read();
+        }
+    }
+    (answer, false)
+}
+
+/// The card says of every operation that it may stand otherwise by now.
+fn not_together(operations: &mut [WireOperationVm]) {
+    for operation in operations {
+        operation.changed_since_proposed = true;
+    }
+}
+
 /// An entry whose revision this device cannot read now: shown, never
 /// approvable.
 fn unread(module: &str, entry: WireProposalRecord) -> WireProposalVm {
@@ -261,37 +312,37 @@ fn whole(value: Option<&Value>) -> Option<u64> {
     value.and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
 }
 
-/// A file entry's name as the replica knows it.
-fn entry_name(source: &Source, id: &str) -> Option<String> {
-    source
-        .replica
-        .query(
-            "SELECT name FROM files_entries WHERE id = ?1",
-            &[Value::String(id.to_owned())],
-        )
-        .ok()?
-        .first()?
-        .get("name")
-        .and_then(Value::as_str)
+/// A text of a replica's row.
+fn row_text(row: &Map<String, Value>, field: &str) -> Option<String> {
+    row.get(field).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// A revision as text, held as a number or as its text.
+fn revision_text(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    value
+        .as_str()
         .map(str::to_owned)
+        .or_else(|| whole(Some(value)).map(|n| n.to_string()))
 }
 
 /// An active node as a hand-in names it, titled as the replica knows it.
 fn node_name(source: &Source, id: &str) -> WireNameVm {
     let rows = source.replica.query(
-        "SELECT title FROM kg_nodes WHERE graph = ?1 AND id = ?2 AND lifecycle = 'active'",
+        "SELECT title, kind FROM kg_nodes \
+         WHERE graph = ?1 AND id = ?2 AND lifecycle = 'active'",
         &[
             Value::String(source.database.clone()),
             Value::String(id.to_owned()),
         ],
     );
-    let title = |rows: Vec<Map<String, Value>>| {
-        let title = rows.first()?.get("title")?.as_str()?;
-        Some(title.to_owned())
-    };
+    let row = rows.ok().and_then(|rows| rows.into_iter().next());
+    let text = |field: &str| row.as_ref().and_then(|row| row_text(row, field));
     WireNameVm {
         id: id.to_owned(),
-        title: rows.ok().and_then(title),
+        title: text("title"),
+        kind: text("kind"),
+        verified: None,
     }
 }
 
@@ -300,7 +351,8 @@ fn entry_row(source: &Source, id: &str) -> Option<serde_json::Map<String, Value>
     source
         .replica
         .query(
-            "SELECT name, parent_id, content_id, revision FROM files_entries WHERE id = ?1",
+            "SELECT name, kind, parent_id, content_id, size, mtime_ms, mode, revision \
+             FROM files_entries WHERE id = ?1",
             &[Value::String(id.to_owned())],
         )
         .ok()?
@@ -340,100 +392,136 @@ fn text_value(field: &str, old: Option<&str>, new: &str) -> WireValueVm {
     }
 }
 
+/// The members of a file's operation that `names` holds.
+const FILE_NAMES: [&str; 3] = ["op", "id", "parent_id"];
+/// Those shown first, in this order; the others follow by their names.
+const FILE_FIRST: [&str; 3] = ["name", "content_id", "size"];
+/// What a `replace` puts in the place of what the entry has now.
+const FILE_REPLACED: [&str; 4] = ["content_id", "size", "mtime_ms", "mode"];
+
+/// Every member of a file's operation that `names` does not hold, as written.
+/// One that is `null` says nothing: the contract reads it as left out. With
+/// `now`, the entry's row, a member that takes the place of what is there has
+/// that beside it.
+fn file_members(op: &Value, now: Option<&Map<String, Value>>) -> Vec<WireValueVm> {
+    let Some(op) = op.as_object() else {
+        return Vec::new();
+    };
+    let mut fields: Vec<&str> = op
+        .iter()
+        .filter(|(key, value)| !FILE_NAMES.contains(&key.as_str()) && !value.is_null())
+        .map(|(key, _)| key.as_str())
+        .collect();
+    fields.sort_by_key(|key| {
+        let first = FILE_FIRST.iter().position(|one| one == key);
+        (first.unwrap_or(FILE_FIRST.len()), *key)
+    });
+    fields
+        .into_iter()
+        .map(|field| WireValueVm {
+            field: field.to_owned(),
+            old: now
+                .filter(|_| FILE_REPLACED.contains(&field))
+                .and_then(|row| row.get(field))
+                .map(Value::to_string),
+            new: op[field].to_string(),
+            generated: false,
+        })
+        .collect()
+}
+
 /// One operation of a file change: the entry it names (titled by the name
 /// it gives, else by its name here; a moved entry by its name here) and the
-/// folder it goes in, and the values it sets, each as JSON text. A move
-/// shows its whole place before and after (`path`), a delete the place, the
-/// revision the proposal recorded and, while the file is still at it, that
-/// revision's content (`path`, `revision`, `content_id`). Whether every
-/// name resolved and the file is still at the revision proposed.
-fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
+/// folder it goes in, and every other member of it, each as JSON text. All
+/// show the place (`path`), a move its whole place before and after, a
+/// replacement what the file has now, a delete the revision the proposal
+/// recorded (`revision`) and, while the file is still at it, that revision's
+/// content (`content_id`). Whether every name resolved and, of a delete, the
+/// file is still at the revision proposed.
+pub(crate) fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
     let kind = op.get("op").and_then(Value::as_str).unwrap_or("unknown");
+    let text = |field: &str| op.get(field).and_then(Value::as_str);
     let mut resolved = true;
     let mut names = Vec::new();
-    let id = op.get("id").and_then(Value::as_str);
+    let id = text("id");
+    let row = id.and_then(|id| entry_row(source, id));
+    let here = |field: &str| row.as_ref().and_then(|row| row_text(row, field));
     if let Some(id) = id {
-        let given = op.get("name").and_then(Value::as_str).map(str::to_owned);
         let title = if kind == "move" {
-            entry_name(source, id)
+            here("name")
         } else {
-            given.or_else(|| entry_name(source, id))
+            text("name").map(str::to_owned).or_else(|| here("name"))
         };
         resolved &= title.is_some();
         names.push(WireNameVm {
             id: id.to_owned(),
             title,
+            kind: text("kind").map(str::to_owned).or_else(|| here("kind")),
+            verified: None,
         });
     }
-    let parent = op.get("parent_id").and_then(Value::as_str);
+    let parent = text("parent_id");
+    let folder = parent.and_then(|parent| entry_path(source, parent));
     if let Some(parent) = parent {
-        let title = entry_name(source, parent);
+        let row = entry_row(source, parent);
+        let of = |field: &str| row.as_ref().and_then(|row| row_text(row, field));
+        let title = of("name");
         resolved &= title.is_some();
         names.push(WireNameVm {
             id: parent.to_owned(),
             title,
+            kind: of("kind"),
+            verified: None,
         });
     }
-    let mut values: Vec<WireValueVm> = ["name", "content_id", "size"]
-        .iter()
-        .filter_map(|field| {
-            let new = op.get(*field).filter(|v| !v.is_null())?;
-            Some(WireValueVm {
-                field: (*field).to_owned(),
-                old: None,
-                new: new.to_string(),
-                generated: false,
-            })
-        })
-        .collect();
-    let mut changed = false;
-    match (kind, id) {
-        ("move", Some(id)) => {
-            let from = entry_path(source, id);
-            let to = parent
-                .and_then(|parent| entry_path(source, parent))
-                .zip(op.get("name").and_then(Value::as_str))
-                .map(|(folder, name)| format!("{folder}/{name}"));
-            resolved &= from.is_some() && to.is_some();
-            if let (Some(from), Some(to)) = (from, to) {
+    // The revision it relies on, and the one the entry is at here. Another one
+    // is a change made since, and keeper-hq's revision check would refuse it.
+    let proposed = text("expected_revision");
+    let now = row
+        .as_ref()
+        .and_then(|row| revision_text(row.get("revision")));
+    let mut changed = proposed.is_some() && now.is_some() && now.as_deref() != proposed;
+    let replaced = row.as_ref().filter(|_| kind == "replace" && !changed);
+    let mut values = file_members(op, replaced);
+    let place = id.and_then(|id| entry_path(source, id));
+    let goes_to = folder
+        .zip(text("name"))
+        .map(|(folder, name)| format!("{folder}/{name}"));
+    match kind {
+        "move" => {
+            resolved &= place.is_some() && goes_to.is_some();
+            if let (Some(from), Some(to)) = (place, goes_to) {
                 values.push(text_value("path", Some(&from), &to));
             }
         }
-        ("delete", Some(id)) => {
-            let path = entry_path(source, id);
-            resolved &= path.is_some();
-            if let Some(path) = path {
+        "delete" => {
+            resolved &= place.is_some();
+            if let Some(path) = place {
                 values.push(text_value("path", None, &path));
             }
             // What the proposal recorded is the revision it deletes. The
             // content shown is that revision's, read here only while the
-            // entry is still at it; otherwise the file changed since it was
-            // proposed, and keeper-hq's revision check would refuse it.
-            let proposed = op.get("expected_revision").and_then(Value::as_str);
-            let row = entry_row(source, id);
-            let now = row
-                .as_ref()
-                .and_then(|row| row.get("revision"))
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| whole(Some(v)).map(|n| n.to_string()))
-                });
+            // entry is still at it.
+            values.retain(|value| value.field != "expected_revision");
             if let Some(proposed) = proposed {
                 values.push(text_value("revision", None, proposed));
             }
             changed = proposed.is_none() || now.as_deref() != proposed;
             resolved &= !changed;
-            let content = row.filter(|_| !changed).and_then(|row| {
-                row.get("content_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-            if let Some(content) = content {
+            if let Some(content) = here("content_id").filter(|_| !changed) {
                 values.push(text_value("content_id", None, &content));
             }
         }
-        _ => {}
+        "create" => {
+            if let Some(path) = goes_to {
+                values.push(text_value("path", None, &path));
+            }
+        }
+        _ => {
+            if let Some(path) = place {
+                values.push(text_value("path", None, &path));
+            }
+        }
     }
     (
         WireOperationVm {
@@ -441,6 +529,8 @@ fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
             names,
             values,
             changed_since_proposed: changed,
+            creates: id.filter(|_| kind == "create").map(str::to_owned),
+            ..WireOperationVm::default()
         },
         resolved,
     )
@@ -488,11 +578,19 @@ fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WirePropo
     let mut complete = ops.is_some_and(|ops| !ops.is_empty());
     let mut operations = Vec::new();
     let mut counts = Vec::new();
-    for op in ops.into_iter().flatten() {
-        let (rendered, resolved) = file_operation(op, source);
+    let (read, together) = of_one_moment(source, || {
+        ops.into_iter()
+            .flatten()
+            .map(|op| file_operation(op, source))
+            .collect::<Vec<_>>()
+    });
+    for (rendered, resolved) in read {
         complete &= resolved;
         increment_count(&mut counts, &rendered.kind);
         operations.push(rendered);
+    }
+    if !together {
+        not_together(&mut operations);
     }
     let hand_in = entry.hand_in.as_ref().map(|hand_in| WireHandInVm {
         place: hand_in.place.as_deref().map(|id| node_name(source, id)),
@@ -618,7 +716,7 @@ pub fn file_decision_vm(answer: &Reply) -> WireDecisionVm {
     }
 }
 
-fn collect_created(ops: &[Value]) -> HashMap<String, String> {
+fn collect_created(ops: &[Value]) -> HashMap<String, Created> {
     let mut created = HashMap::new();
     for op in ops {
         let Some(obj) = op.as_object() else {
@@ -638,7 +736,18 @@ fn collect_created(ops: &[Value]) -> HashMap<String, String> {
             .and_then(Value::as_str)
             .unwrap_or(id)
             .to_owned();
-        created.insert(id.to_owned(), title);
+        let node_kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|_| kind == "create_node")
+            .map(str::to_owned);
+        created.insert(
+            id.to_owned(),
+            Created {
+                title,
+                kind: node_kind,
+            },
+        );
     }
     created
 }
@@ -682,18 +791,23 @@ fn describe_summary_ids(ops: &[Value]) -> HashSet<&str> {
 
 fn render_operation(
     op: &Value,
-    created: &HashMap<String, String>,
+    created: &HashMap<String, Created>,
     summary_ids: &HashSet<&str>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
 ) -> (WireOperationVm, bool) {
     let Some(obj) = op.as_object() else {
         return (
+            // What is no operation at all is shown as it was sent.
             WireOperationVm {
                 kind: "unknown".to_owned(),
-                names: Vec::new(),
-                values: Vec::new(),
-                changed_since_proposed: false,
+                values: vec![WireValueVm {
+                    field: "operation".to_owned(),
+                    old: None,
+                    new: op.to_string(),
+                    generated: false,
+                }],
+                ..WireOperationVm::default()
             },
             true,
         );
@@ -702,23 +816,166 @@ fn render_operation(
     let kind = obj.get("op").and_then(Value::as_str).unwrap_or("unknown");
     let names = extract_names(kind, obj, created, client, node_cache);
     let all_resolved = names.iter().all(|name| name.title.is_some());
-    let values = extract_values(kind, obj, summary_ids, client, node_cache);
+    let edges = edges_of(kind, obj, client);
+    let values = extract_values(kind, obj, summary_ids, edges.first(), client, node_cache);
+    let changed_since_proposed = moved_since(kind, obj, &edges, client, node_cache);
+    let edges = named_edges(kind, obj, &edges, created, client, node_cache);
 
     (
         WireOperationVm {
             kind: kind.to_owned(),
             names,
             values,
-            changed_since_proposed: false,
+            changed_since_proposed,
+            edges,
+            creates: id_of(obj)
+                .filter(|_| kind.starts_with("create_"))
+                .map(str::to_owned),
         },
         all_resolved,
     )
 }
 
+fn id_of(obj: &Map<String, Value>) -> Option<&str> {
+    obj.get("id").and_then(Value::as_str)
+}
+
+/// The members of `field`, a list of objects, of a `merge_nodes`.
+fn listed<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+) -> impl Iterator<Item = &'a Map<String, Value>> {
+    obj.get(field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+}
+
+/// The edges an operation changes, as they are here now.
+fn edges_of(kind: &str, obj: &Map<String, Value>, client: &GraphClient) -> Vec<Map<String, Value>> {
+    let edge = |id: &str| client.get_edge(id, true).ok().flatten();
+    if is_edge_id_op(kind) {
+        id_of(obj).and_then(edge).into_iter().collect()
+    } else if kind == "merge_nodes" {
+        listed(obj, "edges")
+            .filter_map(id_of)
+            .filter_map(edge)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The edges an operation makes or changes, each with the two things it joins.
+fn named_edges(
+    kind: &str,
+    obj: &Map<String, Value>,
+    held: &[Map<String, Value>],
+    created: &HashMap<String, Created>,
+    client: &GraphClient,
+    node_cache: &mut HashMap<String, Option<NodeView>>,
+) -> Vec<WireEdgeVm> {
+    let made = (kind == "create_edge").then_some(obj);
+    let mut out = Vec::new();
+    for edge in made.into_iter().chain(held) {
+        let text = |field: &str| edge.get(field).and_then(Value::as_str);
+        let (Some(id), Some(edge_type), Some(from), Some(to)) =
+            (text("id"), text("type"), text("from_id"), text("to_id"))
+        else {
+            continue;
+        };
+        let mut end = |id: &str| resolve_name(id, EntityKind::Node, created, client, node_cache);
+        out.push(WireEdgeVm {
+            id: id.to_owned(),
+            edge_type: edge_type.to_owned(),
+            from: end(from),
+            to: end(to),
+        });
+    }
+    out
+}
+
+/// Whether something the operation relies on is at another revision here than
+/// the one it names: what a card shows of it is then not what the change was
+/// made over, and keeper-hq would refuse it. What this device cannot read says
+/// nothing here: it has no title.
+fn moved_since(
+    kind: &str,
+    obj: &Map<String, Value>,
+    edges: &[Map<String, Value>],
+    client: &GraphClient,
+    node_cache: &mut HashMap<String, Option<NodeView>>,
+) -> bool {
+    let differs = |now: Option<&Value>, op: &Map<String, Value>, field: &str| {
+        let expected = op.get(field).and_then(Value::as_str);
+        let now = revision_text(now);
+        expected.is_some() && now.is_some() && now.as_deref() != expected
+    };
+    let mut node = |op: &Map<String, Value>, id: Option<&str>, field: &str, at: &str| {
+        id.and_then(|id| lookup_node(client, node_cache, id))
+            .is_some_and(|view| differs(view.image.get(at), op, field))
+    };
+    let text = |field: &str| obj.get(field).and_then(Value::as_str);
+    match kind {
+        "update_node" | "archive_node" | "unarchive_node" | "verify_assertion" => {
+            node(obj, id_of(obj), "expected_revision", "revision")
+        }
+        "add_tag" | "remove_tag" => node(obj, text("node_id"), "expected_revision", "revision"),
+        "create_edge" => {
+            node(obj, text("from_id"), "from_lifecycle_revision", LIFECYCLE)
+                || node(obj, text("to_id"), "to_lifecycle_revision", LIFECYCLE)
+        }
+        "update_content" => id_of(obj)
+            .and_then(|id| client.get_content(id, true).ok().flatten())
+            .is_some_and(|content| differs(content.get("revision"), obj, "expected_revision")),
+        _ => {
+            let merged = kind == "merge_nodes"
+                && (node(obj, text("target_id"), "target_revision", "revision")
+                    || listed(obj, "absorbed")
+                        .any(|one| node(one, id_of(one), "expected_revision", "revision")));
+            merged
+                || edges.iter().any(|edge| {
+                    let end = |field: &str| edge.get(field).and_then(Value::as_str);
+                    let op = if kind == "merge_nodes" {
+                        listed(obj, "edges").find(|one| id_of(one) == id_of(edge))
+                    } else {
+                        Some(obj)
+                    };
+                    op.is_some_and(|op| {
+                        differs(edge.get("revision"), op, "expected_revision")
+                            || node(op, end("from_id"), "from_lifecycle_revision", LIFECYCLE)
+                            || node(op, end("to_id"), "to_lifecycle_revision", LIFECYCLE)
+                    })
+                })
+        }
+    }
+}
+
+/// Those of the properties an operation sets or removes that are there now, as
+/// an object by their names. `None`: what has them cannot be read here.
+fn properties_now(held: Option<&Map<String, Value>>, field: &str, value: &Value) -> Option<String> {
+    let named: Vec<&str> = match field {
+        "set_properties" => value.as_object()?.keys().map(String::as_str).collect(),
+        "remove_properties" => value.as_array()?.iter().filter_map(Value::as_str).collect(),
+        _ => return None,
+    };
+    let none = Map::new();
+    let properties = held?
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&none);
+    let now: Map<String, Value> = named
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), properties.get(key)?.clone())))
+        .collect();
+    Some(Value::Object(now).to_string())
+}
+
 fn extract_names(
     kind: &str,
     obj: &Map<String, Value>,
-    created: &HashMap<String, String>,
+    created: &HashMap<String, Created>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
 ) -> Vec<WireNameVm> {
@@ -777,6 +1034,7 @@ fn extract_values(
     kind: &str,
     obj: &Map<String, Value>,
     summary_ids: &HashSet<&str>,
+    edge: Option<&Map<String, Value>>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
 ) -> Vec<WireValueVm> {
@@ -798,8 +1056,20 @@ fn extract_values(
         None
     };
 
+    let held = if is_edge_id_op(kind) {
+        edge
+    } else {
+        current_image
+    };
+    let body_now = |field: &str| {
+        let id = id_of(obj).filter(|_| kind == "update_content" && field == "body")?;
+        let content = client.get_content(id, true).ok()??;
+        content.get(field).map(Value::to_string)
+    };
+
     // An update's `set` is its new values field by field, each beside the
-    // node's value now; every other field is shown as written.
+    // node's value now, and so are the properties it sets or removes and the
+    // text it replaces; every other field is shown as written.
     let is_describe = kind == "update_node" && is_describe_update_op(obj);
     let is_summary_content = matches!(kind, "create_content" | "update_content")
         && obj
@@ -814,7 +1084,7 @@ fn extract_values(
                     values.push(WireValueVm {
                         field: field.clone(),
                         old: current_image
-                            .and_then(|image| image.get(field))
+                            .and_then(|image| image.get(now_as(field)))
                             .and_then(|old| serde_json::to_string(old).ok()),
                         new: serde_json::to_string(new).unwrap_or_default(),
                         generated: is_describe
@@ -827,7 +1097,7 @@ fn extract_values(
             }
             _ => values.push(WireValueVm {
                 field: key.clone(),
-                old: None,
+                old: properties_now(held, key, value).or_else(|| body_now(key)),
                 new: serde_json::to_string(value).unwrap_or_default(),
                 generated: is_summary_content && key.as_str() == "body",
             }),
@@ -836,27 +1106,47 @@ fn extract_values(
     values
 }
 
+/// What a node calls the field an update sets as `field`.
+fn now_as(field: &str) -> &str {
+    if field == "description_source" {
+        "description_source_id"
+    } else {
+        field
+    }
+}
+
 fn resolve_name(
     id: &str,
     entity: EntityKind,
-    created: &HashMap<String, String>,
+    created: &HashMap<String, Created>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
 ) -> WireNameVm {
-    let title = if let Some(created_title) = created.get(id) {
-        Some(created_title.clone())
-    } else {
-        match entity {
-            EntityKind::Node => node_title(client, node_cache, id),
-            EntityKind::Edge => lookup_edge_title(client, id),
-            EntityKind::Content => lookup_content_title(client, created, node_cache, id),
-        }
-    };
-
-    WireNameVm {
+    let mut name = WireNameVm {
         id: id.to_owned(),
-        title,
+        ..WireNameVm::default()
+    };
+    if let Some(made) = created.get(id) {
+        name.title = Some(made.title.clone());
+        name.kind.clone_from(&made.kind);
+        // What is made in a change is verified by none of its operations.
+        name.verified = made.kind.as_ref().map(|_| false);
+        return name;
     }
+    match entity {
+        EntityKind::Node => {
+            if let Some(NodeView { image, .. }) = lookup_node(client, node_cache, id) {
+                name.title = row_text(image, "title");
+                name.kind = row_text(image, "kind");
+                name.verified = Some(assertion::is_verified(image));
+            }
+        }
+        EntityKind::Edge => name.title = lookup_edge_title(client, id),
+        EntityKind::Content => {
+            name.title = lookup_content_title(client, created, node_cache, id);
+        }
+    }
+    name
 }
 
 fn node_title(
@@ -875,14 +1165,14 @@ fn node_title(
 /// approve stays disabled).
 fn lookup_content_title(
     client: &GraphClient,
-    created: &HashMap<String, String>,
+    created: &HashMap<String, Created>,
     node_cache: &mut HashMap<String, Option<NodeView>>,
     id: &str,
 ) -> Option<String> {
     let content = client.get_content(id, true).ok()??;
     let owner = content.get("owner_node_id").and_then(Value::as_str)?;
     let title = match created.get(owner) {
-        Some(title) => title.clone(),
+        Some(made) => made.title.clone(),
         None => node_title(client, node_cache, owner)?,
     };
     Some(format!("content of {title}"))
