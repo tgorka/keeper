@@ -15,9 +15,10 @@
  *   the account's settings preview (`accountPreviewSet`, `account_preview_set`), which is a person's
  *   press too. And of the person's
  *   accounts: what asks before it signs out, forgets or deletes an archive, what does it, what hands out
- *   the setup link, verifies a device or turns incognito (all-in-river E04-REQ-03), what signs in, restores
- *   a key backup, pairs or revokes a device, and the palette's acts and the Settings dialog, which hold
- *   some of that. `client.ts` is named by its bindings alone: taken whole, by a namespace, by `export *`
+ *   the setup link, verifies a device or turns incognito (all-in-river E04-REQ-03), what signs in, makes or
+ *   restores a key backup, chooses or forgets the server, pairs or revokes a device, and the palette's acts
+ *   and the Settings dialog, which hold some of that. A command is walled with the function that calls it:
+ *   by what `client.ts` says, so that no list of commands has to follow the names. `client.ts` is named by its bindings alone: taken whole, by a namespace, by `export *`
  *   or by a dynamic import, it would hand every command on unseen. A click's one path is `a2ui.action_emit`.
  *
  * Read from the TypeScript syntax tree, as `feature-imports.test.ts` does, so formatting cannot
@@ -42,15 +43,8 @@ const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
  */
 const APPROVAL =
   /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
-const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
-  "agent_session_approval_decide",
-  "agent_approval_always_allow",
-  "approve_draft",
-  "set_draft",
-  "delete_draft",
-  "messages.settle",
-  "account_preview_set",
-]);
+/** What no function of `client.ts` calls; the others are read from it ({@link commandsOf}). */
+const APPROVAL_COMMANDS = ["messages.settle"];
 
 /** What `stores/account` opens: the sheet that asks before a setup link is taken, and the one that asks for such a link. */
 const OPENS = ["openSetup", "openEntry"];
@@ -72,9 +66,10 @@ const ACCOUNT = new RegExp(
       "account(SignIn|SignOut|Forget|Share|SetupConfirm)",
       ...OPENS,
       "login(Password|Oidc|Beeper)",
-      "backup(Restore|SavedRecoveryKey)",
-      "hq(DeviceRevoke|PairRedeem)",
+      "backup(Enable|Restore|SaveRecoveryKey|SavedRecoveryKey)",
+      "hq(DeviceRevoke|PairRedeem|PairStart|PairOfferAccept|ServerSet|ServerForget)",
       "incognitoSet\\w+",
+      "turnIncognitoDefault",
       "dndSetGlobal",
       "verification(Accept|Confirm|Start\\w*)",
     ].join("|")})$`,
@@ -83,29 +78,42 @@ const ACCOUNT = new RegExp(
 /** `client.ts` under any spelling, and what stands for all it exports. */
 const CLIENT = /(^|\/)ipc\/client(\.ts)?$/;
 const WHOLE = "*";
-const ACCOUNT_COMMANDS: ReadonlySet<string> = new Set([
-  "sign_out",
-  "delete_account_archive",
-  ...OPENS,
-  "account_sign_in",
-  "account_sign_out",
-  "account_forget",
-  "account_share",
-  "account_setup_confirm",
-  "incognito_set_global",
-  "incognito_set_account",
-  "incognito_set_chat",
-  "dnd_set_global",
-  "verification_accept",
-  "verification_confirm",
-  "verification_start",
-  "verification_start_sas",
-]);
+/** How `client.ts` calls a command, which is the first of what it hands over. */
+const CALLS = new Set(["invoke", "subscribe", "subscribeWithStringId", "coreCall"]);
+
+/** The commands that the functions of `client.ts` with one of `names` call. */
+function commandsOf(names: RegExp): string[] {
+  const file = "src/lib/ipc/client.ts";
+  const text = readFileSync(join(ROOT, file), "utf8");
+  const found: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      CALLS.has(node.expression.text) &&
+      node.arguments[0] !== undefined &&
+      ts.isStringLiteralLike(node.arguments[0])
+    )
+      found.push(node.arguments[0].text);
+    ts.forEachChild(node, visit);
+  };
+  for (const one of ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true).statements)
+    if (ts.isFunctionDeclaration(one) && names.test(one.name?.text ?? "")) visit(one);
+  return found;
+}
 
 /** What no surface of an agent's may reach: by a module's or a binding's name, and by a command's. */
 const WALLS = [
-  { names: APPROVAL, commands: APPROVAL_COMMANDS, what: "approvals" },
-  { names: ACCOUNT, commands: ACCOUNT_COMMANDS, what: "the person's accounts" },
+  {
+    names: APPROVAL,
+    commands: new Set([...APPROVAL_COMMANDS, ...commandsOf(APPROVAL)]),
+    what: "approvals",
+  },
+  {
+    names: ACCOUNT,
+    commands: new Set([...OPENS, ...commandsOf(ACCOUNT)]),
+    what: "the person's accounts",
+  },
 ] as const;
 
 function walk(dir: string): string[] {
@@ -481,17 +489,6 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     ],
     [CATALOG, "const { openEntry } = accountStore.getState();", "imports openEntry"],
     [MIRROR, 'const ask = accountStore.getState()["openSetup"];', "names openSetup"],
-    [MIRROR, 'import { loginPassword } from "@/lib/ipc/client";', "imports loginPassword"],
-    [MIRROR, 'import { loginOidc } from "@/lib/ipc/client";', "imports loginOidc"],
-    [MIRROR, 'import { loginBeeper } from "@/lib/ipc/client";', "imports loginBeeper"],
-    [CATALOG, 'import { backupRestore } from "@/lib/ipc/client";', "imports backupRestore"],
-    [
-      CATALOG,
-      'import { backupSavedRecoveryKey } from "@/lib/ipc/client";',
-      "imports backupSavedRecoveryKey",
-    ],
-    [MIRROR, 'import { hqDeviceRevoke } from "@/lib/ipc/client";', "imports hqDeviceRevoke"],
-    [MIRROR, 'import { hqPairRedeem } from "@/lib/ipc/client";', "imports hqPairRedeem"],
     // All of the client at once names nothing, and so hides what is called.
     [MIRROR, 'import * as ipc from "@/lib/ipc/client";', "takes @/lib/ipc/client whole"],
     [MIRROR, 'export * from "@/lib/ipc/client";', "takes @/lib/ipc/client whole"],
@@ -510,6 +507,59 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     const violations = approvalViolations(mutated(file, line));
     expect(violations).toHaveLength(1);
     expect(violations[0]).toContain(`${file}:1 ${what}`);
+  });
+
+  it.each([
+    ["signOut", "sign_out"],
+    ["deleteAccountArchive", "delete_account_archive"],
+    ["accountSignIn", "account_sign_in"],
+    ["accountSignOut", "account_sign_out"],
+    ["accountForget", "account_forget"],
+    ["accountShare", "account_share"],
+    ["accountSetupConfirm", "account_setup_confirm"],
+    ["accountPreviewSet", "account_preview_set"],
+    ["loginPassword", "login_password"],
+    ["loginOidc", "login_oidc"],
+    ["loginBeeper", "login_beeper"],
+    ["backupEnable", "backup_enable"],
+    ["backupRestore", "backup_restore"],
+    ["backupSaveRecoveryKey", "backup_save_recovery_key"],
+    ["backupSavedRecoveryKey", "backup_saved_recovery_key"],
+    ["hqDeviceRevoke", "hq_device_revoke"],
+    ["hqPairRedeem", "hq_pair_redeem"],
+    ["hqPairStart", "hq_pair_start"],
+    ["hqPairOfferAccept", "hq_pair_offer_accept"],
+    ["hqServerSet", "hq_server_set"],
+    ["hqServerForget", "hq_server_forget"],
+    ["incognitoSetGlobal", "incognito_set_global"],
+    ["incognitoSetAccount", "incognito_set_account"],
+    ["incognitoSetChat", "incognito_set_chat"],
+    ["dndSetGlobal", "dnd_set_global"],
+    ["verificationStart", "verification_start"],
+    ["verificationStartSas", "verification_start_sas"],
+    ["verificationAccept", "verification_accept"],
+    ["verificationConfirm", "verification_confirm"],
+    ["agentSessionApprovalDecide", "agent_session_approval_decide"],
+    ["agentApprovalAlwaysAllow", "agent_approval_always_allow"],
+    ["approveDraft", "approve_draft"],
+    ["saveDraft", "set_draft"],
+    ["clearDraft", "delete_draft"],
+  ])("walls %s and the command it calls, %s", (name, command) => {
+    for (const line of [
+      `import { ${name} } from "@/lib/ipc/client";`,
+      `void invoke("${command}", {});`,
+    ])
+      expect(approvalViolations(mutated(MIRROR, line)), line).toHaveLength(1);
+  });
+
+  it("walls the store's own way to turn incognito, and not the one that says how it stands", () => {
+    const from = 'from "@/lib/stores/incognito";';
+    expect(
+      approvalViolations(mutated(MIRROR, `import { turnIncognitoDefault } ${from}`)),
+    ).toHaveLength(1);
+    expect(approvalViolations(mutated(MIRROR, `import { useGlobalIncognito } ${from}`))).toEqual(
+      [],
+    );
   });
 
   it("lets a surface know who is signed in, and name one command of the client", () => {
