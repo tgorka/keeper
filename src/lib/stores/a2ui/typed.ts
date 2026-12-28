@@ -2,9 +2,8 @@
  * What a person typed on agents' panels and did not send (A2UI/AD-18, D-125; Stories 1.4 and 1.6).
  *
  * **One request at a time.** A panel has at most one request about typed text under way, a read
- * (`a2ui.typed_get`) or a save (`a2ui.typed_keep`). What comes meanwhile is a wish, not a queue:
- * `look`, `click`, `keep`. When the request is over, `next` carries out what is still wished, on the
- * text as it is then. So no two answers ever have to be put in order.
+ * (`a2ui.typed_get`) or a save (`a2ui.typed_keep`). What comes meanwhile is a wish (`look`, `click`,
+ * `keep`), and `next` carries it out on the text as it is then. No two answers have to be put in order.
  *
  * **Three layers, by pointer.** `base` is what Rust said; `typed` is what the person changed since, in
  * the turn the panel has; `aside` is on the screen alone, for it was sent or is secret. The draft on
@@ -129,7 +128,7 @@ const newPanel = (id: string) => ({
   secrets: new Set<string>(),
 
   base: new Map() as Leaves,
-  /** `undefined`: it has to go from the disk and is not shown. `edit` counts what the person did. */
+  /** `undefined`: it has to go from the disk and is not shown. `edit`: at which edit it came. */
   typed: new Map<string, { value: unknown; edit: number }>(),
   aside: new Map() as Leaves,
   /** Typed while nobody was known: it is nobody's, and never saved. */
@@ -329,9 +328,9 @@ export function createTypedText(options: TypedTextOptions) {
   };
 
   /**
-   * An answer says that it is another person, or that keeper is locked. What is shown begins anew. A read
-   * under way was sent before this, so it is repeated once it is over (`doubts`); and what lies hidden
-   * waits for news, so that no lock is asked about without end.
+   * An answer says that it is another person, or that keeper is locked. What is shown begins anew; a read
+   * under way is repeated once it is over (`doubts`); what lies hidden waits for news, or a lock would be
+   * asked about without end.
    */
   const doubt = (but?: Panel) => {
     doubts += 1;
@@ -366,8 +365,7 @@ export function createTypedText(options: TypedTextOptions) {
     panel.look = panel.bound;
   };
 
-  const isGood = (panel: Panel, turn: number | undefined) =>
-    turn === panel.turn && !panel.past.has(turn);
+  const isGood = (panel: Panel, turn?: number) => turn === panel.turn && !panel.past.has(turn);
 
   const setTurn = (panel: Panel, turn: number) => {
     panel.turn = turn;
@@ -520,9 +518,8 @@ export function createTypedText(options: TypedTextOptions) {
     panel.keep = false;
     panel.unsure = true;
     stopTimer(panel);
-    const typed = Object.fromEntries(text);
-    const input = { surface_id: panel.id, typed, turn: turn as number };
-    send(panel, "a2ui.typed_keep", input, (error, answer) => {
+    const input = { typed: Object.fromEntries(text), turn: turn as number };
+    send(panel, "a2ui.typed_keep", { surface_id: panel.id, ...input }, (error, answer) => {
       ownerUnknown = isOwnerUnknown(error);
       if (answer !== null) {
         // A field may have become secret since it was sent.
