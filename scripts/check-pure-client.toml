@@ -202,8 +202,8 @@ S4 = [
   "account_send_log:hq",
   "account_send_log:refuses",
   "account_send_log:zones",
-  "account_settings_preview:account",
-  "account_settings_preview_opt_in:account",
+  "account_preview:account",
+  "account_preview_set:account",
   "account_setup_confirm:account",
   "account_setup_confirm:drives",
   "account_setup_confirm:hq",
@@ -333,6 +333,8 @@ S4 = [
 
 [stays]
 "account_ipc::ThenResync::drop" = "Starts the sync a change already asked for while its caller held the gate: the one `account_sync` starts, whose reaches are listed under S4, and nothing when no change is owed."
+"account_preview:hq" = "Asks whether the settings go with the account here already, which is so only where this process holds the Hq; in daemon mode there is none and the answer is no."
+"account_preview_set:hq" = "Asks whether the settings go with the account here already, which is so only where this process holds the Hq; in daemon mode there is none and the answer is no."
 "files_ipc::held_differ" = "Embedded mode alone: what `spawn_round_driver` calls, which answers before it takes it in daemon mode (keeperd names the held drives there, `keeperds::on_change`)."
 "hq_ipc::end" = "Ends one of the window's own subscriptions; with no Hq here `HQ.get()` is `None` and the relayed stream is ended by `relay`."
 "hq_ipc::reconcile" = "Follows `agents.server_url` on the window's Hq, which daemon mode never builds (`None`: returns); keeperd follows the setting itself (`shell_mode::mirror_server_url`)."
@@ -351,9 +353,9 @@ S4 = [
 "fn:account_ipc::rename_to:hq" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::rename_to:refuses" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
 "fn:account_ipc::rename_to:zones" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
-"fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:hq" = "embedded side of `account_settings_preview_opt_in`; daemon mode relays to keeperd before calling it"
-"fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:refuses" = "embedded side of `account_settings_preview_opt_in`; daemon mode relays to keeperd before calling it"
-"fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:account" = "embedded side of `account_settings_preview_opt_in`: whether the account's own sync holds the records here; asked only where the window holds the Hq, for daemon mode relays to keeperd before calling it"
+"fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:hq" = "embedded side of `account_preview_set`; daemon mode relays to keeperd before calling it"
+"fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:refuses" = "embedded side of `account_preview_set`; daemon mode relays to keeperd before calling it"
+"fn:account_ipc::run_embedded_preview_opt_in_holding_runtime_gate_at:account" = "embedded side of `account_preview_set`: whether the account's own sync holds the records here; asked only where the window holds the Hq, for daemon mode relays to keeperd before calling it"
 "fn:account_ipc::with_embedded_pairing:account" = "embedded side of `hq_pair_redeem` and `hq_pair_offer_accept`; daemon mode refuses both before calling it"
 "fn:account_ipc::with_embedded_pairing:hq" = "embedded side of `hq_pair_redeem` and `hq_pair_offer_accept`; daemon mode refuses both before calling it"
 "fn:account_ipc::with_embedded_server_forget:account" = "embedded side of `hq_server_forget`; daemon mode uses `with_daemon_server_forget` (listed under S4)"
