@@ -562,6 +562,7 @@ describe("taking an upload into the inbox back", () => {
       return later<typeof RUN>().promise;
     });
     await shown([ALPHA]);
+    expect(face()?.heard).toBeNull();
     let said: unknown;
     await act(async () => {
       said = await face()?.acts[0].run();
@@ -571,6 +572,7 @@ describe("taking an upload into the inbox back", () => {
     expect(face()?.lead).toBe(
       `The stop did not arrive, so it goes on. Press it again. ${PLAN.summary}`,
     );
+    expect(face()?.heard).toBe("The stop did not arrive, so it goes on. Press it again.");
     expect(face()?.acts[0].off).toBeNull();
     // It stays said while the upload goes on, until it is pressed again.
     act(() => step({ sentence: "Sending a.txt.", done: 5, total: 10 }));

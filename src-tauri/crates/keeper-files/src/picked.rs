@@ -365,11 +365,10 @@ impl Picked {
             copy.second = same.first().map(Same::place);
             copy.looked = true;
             // The server took its time, and a put may have begun to wait for this very copy.
-            if !had {
-                return Ok(false);
+            if !copy.needed {
+                copy.needed = again()?.names(&copy.path);
             }
-            copy.needed = again()?.names(&copy.path);
-            if copy.needed {
+            if !had || copy.needed {
                 return Ok(false);
             }
             self.remove(&copy)
@@ -434,7 +433,14 @@ impl Picked {
                 Ok(Some(why)) => said.push(why),
                 Err(error) => {
                     tracing::warn!(%error, "files: a picked copy could not be deleted");
-                    said.push(format!("“{}” could not be deleted.", copy.name()));
+                    said.push(if copy.folder {
+                        format!(
+                            "“{}” could not be deleted whole, and a part of it may be gone.",
+                            copy.name()
+                        )
+                    } else {
+                        format!("“{}” could not be deleted.", copy.name())
+                    });
                     copy.look_again();
                 }
             }
@@ -443,12 +449,12 @@ impl Picked {
         let more = said.len().saturating_sub(REASONS);
         said.truncate(REASONS);
         if more > 0 {
-            let stay = if more == 1 { "stays" } else { "stay" };
-            said.push(format!("{more} more {stay} as well."));
+            let were = if more == 1 { "was" } else { "were" };
+            said.push(format!("{more} more {were} not deleted."));
         }
         // keeper may have let it go by itself since it was named.
         if !found {
-            said.push("That copy is not in the list any more.".to_owned());
+            said.push("What you asked about is not in the list any more.".to_owned());
         }
         (stay, (!said.is_empty()).then(|| said.join(" ")))
     }
@@ -1148,11 +1154,11 @@ mod tests {
         let (left, ask) = {
             use std::os::unix::fs::PermissionsExt as _;
             let shut =
-                |mode| fs::set_permissions(taken.join("Data"), PermissionsExt::from_mode(mode));
+                |mode| fs::set_permissions(taken.join("Data"), fs::Permissions::from_mode(mode));
             shut(0o555).expect("read-only");
             let (left, said) = phone.picked.delete_asked(left, &ask.ids, false, &[], &[]);
             shut(0o755).expect("restore");
-            assert_eq!(said.as_deref(), Some("“Talk.key” could not be deleted."));
+            assert!(said.expect("why").contains("could not be deleted whole"));
             assert!(taken.join("Data/a.jpg").exists());
             let vm = left_vm(&left, None, false);
             (left, vm.files[0].ask.clone().expect("again"))
@@ -1181,15 +1187,40 @@ mod tests {
         let (left, said) = phone.picked.delete_asked(left, &ids, true, &[], &[]);
         let said = said.expect("why");
         assert_eq!(said.matches("finds no second copy").count(), 3);
-        assert!(said.ends_with("2 more stay as well.") && left.len() == 53);
+        assert!(said.ends_with("2 more were not deleted.") && left.len() == 53);
         // What nobody ever named deletes nothing, and does not say that it did.
         let (left, said) = phone
             .picked
             .delete_asked(left, &["nobody".to_owned()], false, &[], &[]);
         assert_eq!(
             (left.len(), said.as_deref()),
-            (53, Some("That copy is not in the list any more."))
+            (
+                53,
+                Some("What you asked about is not in the list any more.")
+            )
         );
+    }
+
+    #[test]
+    fn a_folder_that_went_in_part_is_the_same_one_and_a_newer_file_is_not() {
+        let phone = phone();
+        let talk = phone.dir.path().join("tmp/dev.example-Inbox/Talk.key");
+        fs::create_dir(&talk).expect("folder");
+        for (name, bytes) in [("index", &b"ab"[..]), ("data", b"cdef")] {
+            fs::write(talk.join(name), bytes).expect("write");
+        }
+        // Long ago, so that what goes now is seen in its time.
+        let handle = fs::File::open(&talk).expect("open");
+        handle.set_modified(SystemTime::UNIX_EPOCH).expect("time");
+        let file = phone.put("Caches/a.jpg", b"old");
+        let mut left = phone.picked.left();
+        let at = left.iter().position(|copy| copy.folder).expect("folder");
+        fs::remove_file(talk.join("index")).expect("a part");
+        fs::rename(phone.put("tmp/new", b"newer"), file).expect("rename");
+        assert!(left.iter().all(|copy| !copy.stands()));
+        left.iter_mut().for_each(Left::look_again);
+        assert!(left[at].stands() && left[at].size == 4);
+        assert_eq!(left.iter().filter(|copy| copy.stands()).count(), 1);
     }
 
     /// One of the system's own is taken out of the chooser's reach before it goes.

@@ -1047,6 +1047,33 @@ fn a_cancel_makes_no_folder_or_says_that_it_is_there() {
         stopped.summary,
         "1 not sent, 2 skipped. The upload was cancelled."
     );
+    // Stopped before it began, it says of an empty folder too why that cannot be made.
+    write(dev.picks.path(), "New/d.txt", b"d");
+    fs::create_dir_all(dev.picks.path().join("empty/Work")).expect("folder");
+    let both = [source(&dev, "New"), source(&dev, "empty/Work")];
+    let run = |sources: &[String], stop: bool| {
+        let plan = dev.files.upload_plan(OPEN, DRIVE, "Docs", sources);
+        dev.files
+            .upload_run(plan.expect("plan"), Collide::Skip, &mut |_| {}, &|| stop)
+            .expect("run")
+    };
+    let stopped = run(&both, true);
+    assert_eq!((stopped.skipped, stopped.refused), (1, 1));
+    assert!(stopped
+        .outcomes
+        .iter()
+        .any(|one| one.target == "Docs/Work" && one.kind == UploadOutcomeKind::Refused));
+    assert!(!dev.files.in_drive(DRIVE, "Docs/New").expect("asked"));
+    // A folder that is there already is not made, stopped or not.
+    fs::create_dir_all(dev.picks.path().join("empty/Trip")).expect("folder");
+    let there = [source(&dev, "empty/Trip")];
+    assert_eq!(run(&there, false).summary, "Nothing was uploaded.");
+    let stopped = run(&there, true);
+    assert!(stopped.cancelled && stopped.folders.is_empty());
+    assert_eq!(
+        stopped.summary,
+        "Nothing was uploaded. The upload was cancelled."
+    );
 }
 
 #[test]

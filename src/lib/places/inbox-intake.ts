@@ -238,6 +238,8 @@ export function intakeFace(
         : ask.stopLost
           ? `${STOP_LOST} ${lead}`
           : lead,
+      // The lead changes with every step, and is not read out.
+      heard: ask.stopping ? "Stopping after this file." : ask.stopLost ? STOP_LOST : null,
       acts: [
         {
           id: "stop-upload",

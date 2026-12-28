@@ -376,16 +376,34 @@ describe("an open drive in Files", () => {
   it("says that a stop did not arrive, and lets it be pressed again", async () => {
     mock.dialog.mockResolvedValue(PICKS);
     mock.plan.mockResolvedValue({ ...PLAN, question: null, choices: [], collisions: 0 });
-    mock.run.mockReturnValue(new Promise(() => {}));
-    mock.cancel.mockRejectedValueOnce(new Error("no"));
+    let step: (progress: UploadProgressVm) => void = () => {};
+    mock.run.mockImplementation((...args: unknown[]) => {
+      step = args[6] as typeof step;
+      return new Promise(() => {});
+    });
+    let lose: () => void = () => {};
+    mock.cancel.mockReturnValueOnce(
+      new Promise((_, no) => {
+        lose = () => no(new Error("no"));
+      }),
+    );
     render(<ReadOnlyRootBrowser root={ROOT} />);
     await rowOf("notes.md");
     fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
-    const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    let panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
     fireEvent.click(await within(panel).findByRole("button", { name: UPLOAD_LABEL }));
-    const stop = await within(panel).findByRole("button", { name: UPLOAD_STOP_LABEL });
-    fireEvent.click(stop);
-    expect(await within(panel).findByRole("alert")).toHaveTextContent(/did not arrive/);
+    fireEvent.click(await within(panel).findByRole("button", { name: UPLOAD_STOP_LABEL }));
+    // It is lost while a file is open, and the upload goes on: that is said on the way back.
+    fireEvent.click(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-notes.md`));
+    await screen.findByTestId("files-read-only-viewer");
+    await act(async () => lose());
+    const at = { index: 2, files: 2, current: "notes.md", fileDone: 0, fileTotal: 1 };
+    act(() => step({ ...at, done: 0, total: 1, sentence: "Sending 2 of 2: notes.md" }));
+    fireEvent.click(screen.getByRole("button", { name: READ_ONLY_CLOSE_LABEL }));
+    panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    expect(within(panel).getByRole("alert")).toHaveTextContent(/did not arrive/);
+    expect(within(panel).getByText(/^Sending 2 of 2/)).toBeInTheDocument();
+    const stop = within(panel).getByRole("button", { name: UPLOAD_STOP_LABEL });
     expect(stop).toBeEnabled();
     fireEvent.click(stop);
     await waitFor(() => expect(within(panel).queryByRole("alert")).toBeNull());

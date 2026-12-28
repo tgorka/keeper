@@ -185,13 +185,16 @@ pub async fn files_upload_cancel(run_id: String) -> Result<(), IpcError> {
             .await
             .map(|_| ());
     }
-    let mut asked = cancelled();
-    // One that came after its run's end finds nobody to take it away.
+    keep_stop(&mut cancelled(), run_id);
+    Ok(())
+}
+
+/// One that came after its run's end finds nobody to take it away: the oldest goes.
+fn keep_stop(asked: &mut VecDeque<String>, run_id: String) {
     if asked.len() >= STOPS_KEPT {
         asked.pop_front();
     }
     asked.push_back(run_id);
-    Ok(())
 }
 
 /// Rename the entry at `path` of `drive` to `name` in its folder; its new
@@ -333,5 +336,20 @@ pub async fn files_reveal_here(
         let file = brought_here(domain, drive, path).await?;
         tauri_plugin_opener::reveal_item_in_dir(&file)
             .map_err(|error| refusal(format!("could not show the file: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_that_find_no_upload_do_not_pile_up() {
+        let mut asked = VecDeque::new();
+        for late in 0..1_000 {
+            keep_stop(&mut asked, late.to_string());
+        }
+        assert_eq!(asked.len(), STOPS_KEPT);
+        assert_eq!(asked.back().map(String::as_str), Some("999"));
     }
 }

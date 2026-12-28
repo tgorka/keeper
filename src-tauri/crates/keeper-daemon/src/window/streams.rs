@@ -1215,6 +1215,19 @@ mod tests {
             assert!(uploads.wait(Duration::from_secs(5)).await, "{run}");
             assert_eq!(done(&files), sent, "{run}");
         }
+        // Its job runs all the same: only that can answer as a run which was stopped.
+        uploads.cancel("told");
+        let told = counter();
+        let ran = std::sync::Arc::clone(&told);
+        super::start_upload(&subscriptions, &uploads, "told", move |ticket, _| {
+            if ticket.cancelled() {
+                ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(json!({ "cancelled": true }))
+        })
+        .unwrap();
+        assert!(uploads.wait(Duration::from_secs(5)).await);
+        assert_eq!(done(&told), 1);
         // Those that never find a run do not pile up.
         for late in 0..1_000 {
             uploads.cancel(&format!("late-{late}"));

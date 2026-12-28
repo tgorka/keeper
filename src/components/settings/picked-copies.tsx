@@ -35,7 +35,7 @@ export function PickedCopies({ open }: { open: boolean }) {
   // A tapped button does not take the focus in every webview, so what asked is kept.
   const opener = useRef<HTMLElement | null>(null);
   const summary = useRef<HTMLElement>(null);
-  const status = useRef<HTMLParagraphElement>(null);
+  const all = useRef<HTMLDivElement>(null);
   const ask = (what: PickedAskVm | null, by: HTMLElement) => {
     opener.current = by;
     setAsked(what);
@@ -92,10 +92,14 @@ export function PickedCopies({ open }: { open: boolean }) {
 
   if (left === null || (left.sentence === null && left.said === null && !done)) return null;
   return (
-    <div className="flex min-w-0 flex-col gap-1 text-muted-foreground">
+    <div
+      ref={all}
+      tabIndex={-1}
+      className="flex min-w-0 flex-col gap-1 text-muted-foreground outline-none"
+    >
       {left.sentence !== null && <p>{left.sentence}</p>}
       {/* Always there, so that what comes of a delete is heard. */}
-      <p ref={status} role="status" aria-live="polite" tabIndex={-1}>
+      <p role="status" aria-live="polite">
         {left.looking ? "keeper is looking for second copies in your drives…" : done && "Deleted."}
       </p>
       {left.said !== null && (
@@ -153,10 +157,10 @@ export function PickedCopies({ open }: { open: boolean }) {
       >
         <AlertDialogContent
           onCloseAutoFocus={(event) => {
-            // What asked went with its copy: then the list has the focus, or what is said when the last
-            // one went.
+            // What asked went with its copy: then the list has the focus, or what is said once there is
+            // none.
             const by = opener.current?.isConnected ? opener.current : null;
-            const back = by ?? summary.current ?? status.current;
+            const back = by ?? summary.current ?? all.current;
             if (back === null) return;
             event.preventDefault();
             back.focus();
@@ -177,11 +181,12 @@ export function PickedCopies({ open }: { open: boolean }) {
             <AlertDialogAction
               variant="destructive"
               className="min-h-11"
-              disabled={deleting}
+              disabled={deleting || !asking}
               onClick={(event) => {
                 // Kept open until it is done.
                 event.preventDefault();
-                if (asked !== null) void confirm(asked);
+                // Still there as it closes, and then it asks no more.
+                if (asking && asked !== null) void confirm(asked);
               }}
             >
               {deleting ? "Deleting…" : "Delete"}

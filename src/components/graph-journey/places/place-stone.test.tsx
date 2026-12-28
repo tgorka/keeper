@@ -125,6 +125,23 @@ describe("what a feature's stone says", () => {
     expect(screen.getByText("Read 4 seconds ago.")).not.toHaveAttribute("role");
   });
 
+  it("reads out what changes in the lead, on the stone and on the folder's strip", () => {
+    const face = (heard: string | null) => place("sync", { lead: "Sending.", heard });
+    const hears = (redraw: (next: PlaceVm) => void) => {
+      const regions = screen.getAllByRole("status");
+      redraw(face("The stop did not arrive."));
+      expect(regions.map((region) => region.textContent)).toContain("The stop did not arrive.");
+    };
+    const { redraw, unmount } = stone(face(null));
+    hears(redraw);
+    unmount();
+    const strip = (next: PlaceVm) => (
+      <PlaceStrip place={next} pin={null} onTarget={() => {}} driveOf={driveOf} />
+    );
+    const { rerender } = render(strip(face(null)));
+    hears((next) => rerender(strip(next)));
+  });
+
   it("marks what a row is in, and when, with the whole time", () => {
     vi.setSystemTime(new Date("2026-12-22T13:00:00"));
     stone(place("notifications", { rows: placesFixture()[3].face.rows }));

@@ -482,6 +482,11 @@ describe("AccountFooter", () => {
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     fail();
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Could not sign out.");
+    // That was the other act's: the one that deletes has not failed.
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "…and delete this Account's archive" }),
+    );
+    expect(within(dialog).queryByRole("alert")).toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   });

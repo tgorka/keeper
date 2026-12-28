@@ -898,8 +898,9 @@ impl Files {
             return Err(OrganiseError::Refused(reason));
         }
         let makes = |(_, state): &(String, FolderState)| matches!(state, FolderState::Make);
-        if plan.folders.iter().any(makes) && cancelled() {
-            // Nothing went yet: no folder is made for what will not come.
+        if (plan.items.is_empty() || plan.folders.iter().any(makes)) && cancelled() {
+            // Nothing went yet: no folder is made for what will not come, and with no file nobody asks
+            // again.
             return Ok(nothing_sent(&plan));
         }
         let ids = self.make_upload_folders(&plan)?;
@@ -1172,11 +1173,8 @@ fn run_summary(run: &UploadRunVm, made: usize) -> String {
     if run.skipped > 0 {
         parts.push(format!("{} skipped", run.skipped));
     }
-    if parts.is_empty() && !run.folders.is_empty() {
-        parts.push(format!(
-            "{} created",
-            count_text(run.folders.len(), "folder", "folders")
-        ));
+    if parts.is_empty() && made > 0 {
+        parts.push(format!("{} created", count_text(made, "folder", "folders")));
     }
     let mut line = if parts.is_empty() {
         "Nothing was uploaded.".to_owned()

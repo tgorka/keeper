@@ -87,7 +87,7 @@ it("keeps the focus when the last copy goes", async () => {
   await screen.findByText("4 copies are here.");
   const dialog = await asks("Delete the copy of c.pdf");
   fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
-  await waitFor(() => expect(screen.getByRole("status")).toHaveFocus());
+  await waitFor(() => expect(screen.getByRole("status").parentElement).toHaveFocus());
   expect(screen.getByRole("status")).toHaveTextContent("Deleted.");
 });
 
