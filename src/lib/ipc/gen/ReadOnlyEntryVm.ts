@@ -62,7 +62,7 @@ outside?: string,
  */
 behind?: string, 
 /**
- * What was saved into it on this device still waits here to be sent, so
- * neither its revision nor its size tells of that.
+ * What was saved or typed into it on this device still waits here to be
+ * sent, so neither its revision nor its size tells of that.
  */
 unsent?: boolean, };

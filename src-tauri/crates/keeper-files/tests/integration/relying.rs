@@ -333,33 +333,40 @@ fn a_listing_names_the_revision_a_delete_relies_on() {
     assert!(live_names(&world).is_empty());
 }
 
-/// What was written here and is not sent yet is in no revision: the listing says that it waits, and so does
-/// the delete.
+/// What was saved here and is not sent yet is in no revision, so a person's listing says that it waits.
 #[test]
-fn a_delete_does_not_take_a_file_whose_save_still_waits_here() {
+fn a_listing_says_that_a_save_waits_here() {
     let world = World::new();
     let copy = world.file(&world.root, "week 1.sync-conflict-x.md", b"one");
     let device = Device::new(&world, "dev.1");
     let files = device.files(&world);
     let before = listed(&files, &copy);
     assert!(!before.unsent);
-    let read = before.revision;
     device.replica.set_online(false);
-    let saved = json!({"entry": copy, "expected_revision": read});
+    let saved = json!({"entry": copy, "expected_revision": before.revision});
     put(&files, &put_input(saved, b"more of it")).expect("it waits");
     let shown = listed(&files, &copy);
     assert!(shown.unsent);
-    let shown = shown.revision;
-    assert_eq!(shown, read);
+    assert_eq!(shown.revision, before.revision);
+}
+
+/// As it was before the listing told of it: a delete by revision is refused while a save waits.
+#[test]
+fn a_delete_by_revision_is_refused_as_before_while_a_save_waits() {
+    let world = World::new();
+    let copy = world.file(&world.root, "copy.html", b"one");
+    let device = Device::new(&world, "dev.1");
+    let files = device.files(&world);
+    let read = device.revision(&world, &copy);
+    device.replica.set_online(false);
+    let saved = json!({"entry": copy, "expected_revision": read});
+    put(&files, &put_input(saved, b"more of it")).expect("it waits");
     for online in [false, true] {
         device.replica.set_online(online);
-        let detail = refused(
-            delete(&files, &delete_input(&copy, &shown)),
-            "files.changed",
-        );
+        let detail = refused(delete(&files, &delete_input(&copy, &read)), "files.changed");
         assert_eq!(detail["waiting"], true, "online: {online}");
     }
-    assert_eq!(live_names(&world), ["week 1.sync-conflict-x.md"]);
+    assert_eq!(live_names(&world), ["copy.html"]);
 }
 
 /// One writes into the file as the other deletes it: whichever comes first, the bytes of an

@@ -4195,6 +4195,40 @@ fn a_draft_over_an_unknown_ground_goes_beside_the_file() {
     );
 }
 
+/// Words that only a draft has are in no revision and in no queue: the listing says that something waits, and
+/// a delete by revision leaves the file until they are sent.
+#[test]
+fn words_that_only_a_draft_has_are_told_of_and_keep_their_file() {
+    let drive = Drive::new();
+    let listed = || {
+        let page = drive.files.read_only_listing(
+            Some(keeper_files::readonly::Writes::Open),
+            DRIVE,
+            "notes",
+        );
+        let entries = page.expect("a listing").entries;
+        let page = entries.into_iter().find(|one| one.id == drive.page);
+        page.expect("the page")
+    };
+    let before = listed();
+    assert!(!before.unsent);
+    drive.left_in_a_draft("<p id=d>NEVER SENT</p>");
+    assert!(drive.files.pending().expect("the queue").is_empty());
+    let now = listed();
+    assert!(now.unsent);
+    assert_eq!(now.revision, before.revision);
+    let target = keeper_files::Target::Entry(drive.page.clone());
+    let error = drive.files.delete_at(&target, &now.revision, None);
+    let error = error.expect_err("it stays");
+    assert!(
+        matches!(
+            error,
+            keeper_files::FilesError::Changed { waiting: true, .. }
+        ),
+        "{error:?}"
+    );
+}
+
 /// What lies where a file's draft belongs may be another person's, or not be readable now: it stays
 /// as it is, and what this person owes is kept beside it. Can it be read again, there are two of one
 /// person: the last goes on, and the first goes beside the file.

@@ -491,8 +491,8 @@ pub struct ReadOnlyEntryVm {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub behind: Option<String>,
-    /// What was saved into it on this device still waits here to be sent, so
-    /// neither its revision nor its size tells of that.
+    /// What was saved or typed into it on this device still waits here to be
+    /// sent, so neither its revision nor its size tells of that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub unsent: bool,
@@ -717,10 +717,8 @@ impl Files {
             .into_iter()
             .filter(|pending| pending.drive == drive)
             .collect();
-        let unsent: std::collections::HashSet<&str> = into_drive
-            .iter()
-            .map(crate::queue::Pending::entry_id)
-            .collect();
+        let waiting = self.waiting()?;
+        let waiting = waiting.for_many();
         let entries: Vec<ReadOnlyEntryVm> = listing
             .entries
             .into_iter()
@@ -729,7 +727,11 @@ impl Files {
                 let entry = listed.entry;
                 let kind = entry_kind(entry.kind, entry.media_type.as_deref());
                 ReadOnlyEntryVm {
-                    unsent: unsent.contains(entry.id.as_str()),
+                    unsent: waiting.holds(
+                        &entry.id,
+                        &entry.parent_id,
+                        &keeper_files_api::names::fold(&entry.name),
+                    ),
                     id: entry.id,
                     name: entry.name,
                     path: listed.path,

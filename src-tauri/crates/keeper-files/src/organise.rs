@@ -81,6 +81,12 @@ pub fn sentence(error: &FilesError) -> String {
             "Sent; the server's answer has not arrived yet. Look again in a moment.".to_owned()
         }
         FilesError::Refused { code, .. } => refusal_sentence(*code),
+        FilesError::Changed { waiting: false, .. } => refusal_sentence(Code::Conflict),
+        FilesError::Changed { waiting: true, .. } => {
+            "What was written into it on this device is not sent yet, so nothing was changed. \
+             Try again once it is."
+                .to_owned()
+        }
         FilesError::NameRefused(name) => format!("“{name}” is not a name a drive allows."),
         FilesError::PathRefused(_) => "That path is not one a drive allows.".to_owned(),
         FilesError::NotFound(_) => "It is no longer in this drive.".to_owned(),
