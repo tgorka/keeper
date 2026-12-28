@@ -132,11 +132,14 @@ struct Voice {
     /// Since when the person is away. Only an iPhone, an iPad and a Mac ever say so ([`seen`]).
     away: Away,
     /// How many more looks may arm the phrase again after a return ([`REARMS`]).
+    #[cfg(any(test, target_os = "ios", target_os = "macos"))]
     rearms: u8,
 }
 
-/// The microphone may come later than the person: one on a cable or in a display wakes in its own time. A
-/// minute of a Mac's looks, and not for ever, as a refusal may also be here to stay.
+/// The microphone may come later than the person: one on a cable or in a display wakes in its own time. That
+/// is a minute of a Mac's looks and two and a half of an iPhone's, and not for ever, as a refusal may also be
+/// here to stay.
+#[cfg(any(test, target_os = "ios", target_os = "macos"))]
 const REARMS: u8 = 30;
 
 /// Boot handles recorded during `.setup()` without touching SQLite,
@@ -165,6 +168,7 @@ fn voice() -> MutexGuard<'static, Voice> {
             app: None,
             seeded: false,
             away: Away::default(),
+            #[cfg(any(test, target_os = "ios", target_os = "macos"))]
             rearms: 0,
         })
     });
@@ -1659,7 +1663,7 @@ mod tests {
             let less = |left: usize| left.checked_sub(1);
             let absent = self
                 .absent
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, less);
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, less);
             match absent {
                 Ok(_) => Err(VoiceUnavailable::NoMicrophone),
                 Err(_) => Ok(()),
