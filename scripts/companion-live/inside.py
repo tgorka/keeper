@@ -327,14 +327,18 @@ class World:
 
     def conversation(self, title, text, until_done=True):
         def starts():
-            # A server that has just begun does not know its agent yet.
-            try:
-                return self.cli(
-                    *["thread", "start", ".", text, "--title", title, "--provider", "echo"],
-                    *["--model", "default", "--json", *(["--wait"] if until_done else [])],
-                )
-            except AssertionError:
-                return None
+            # A server that has just begun does not know its agent yet. Until it has asked
+            # it which models it has, it knows one alone, `default`; from then on that one
+            # is refused.
+            for model in ("echo", "default"):
+                try:
+                    return self.cli(
+                        *["thread", "start", ".", text, "--title", title, "--provider", "echo"],
+                        *["--model", model, "--json", *(["--wait"] if until_done else [])],
+                    )
+                except AssertionError:
+                    pass
+            return None
 
         return wait(f"the conversation {title!r} begins", starts, 90, 1)["threadId"]
 

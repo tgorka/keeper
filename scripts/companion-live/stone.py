@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import ProxyHandler, Request, build_opener
 
 from inside import free_port, same, wait
@@ -378,7 +379,6 @@ def stone_hears(world):
     same(world.windows(question), [], "it was asked once")
 
 
-HARBOR_SERVER = "http://127.0.0.1:9"
 TIDE_NODE = node_id(21)
 TIDE_TITLE = "Tide tables for the winter"
 TIDE_LINK = f"keeper://d/{DRIVE}/node/{TIDE_NODE}"
@@ -394,6 +394,45 @@ ALT_ROOT_NODE = node_id(23)
 LINKED_OTHERS_SWITCH = "Show conversations of my other machines"
 ABOUT_POLL_INTERVAL_S = 0.30
 ABOUT_COOLDOWN_WINDOW_MS = 250
+
+
+class _Discovers:
+    """The drives' server as far as keeper needs one to bind a folder to a drive and to
+    save into it: it says that this device's token opens `harbor`, and nothing else. All
+    other routes answer 503, so no row and no file ever comes from it or goes to it: what
+    is on the map is what `seed_drive` wrote. `Discovers` of keeper-daemon's tests is
+    the same."""
+
+    def __init__(self):
+        entry = {"name": DRIVE, "mount": f"/{DRIVE}", "kind": "personal", "display_name": DRIVE}
+        found = {"actorId": ACTOR, "clientId": "c1", "databases": [entry | {"files_writes": "open"}]}
+
+        class Answers(BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                opens = (self.command, self.path) == ("GET", "/databases")
+                known = self.headers.get("authorization") == "Bearer keeper-test"
+                code = (200 if known else 401) if opens else 503
+                said = json.dumps(found if code == 200 else {"code": "unavailable", "message": "a test"}).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(said)))
+                self.end_headers()
+                self.wfile.write(said)
+
+            do_GET = do_POST = do_PUT = do_DELETE = answer
+
+            def log_message(self, *_):
+                """Nothing: it is asked again and again."""
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        self._server.daemon_threads = True
+        self.origin = f"http://127.0.0.1:{self._server.server_port}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self._server.shutdown()
+        self._server.server_close()
 
 
 class _LoopbackSpy:
@@ -705,10 +744,11 @@ def _assert_composer_caret_at_end(caret_state, expected_line, how):
     )
 
 
-def _assert_composer_prefix_and_body(state, expected_line, expected_body, how, canary=None):
+def _assert_composer_prefix_and_body(state, expected_line, expected_body, how, canary=None, behind=False):
     """Before Send, verify the visible editable composer still starts with the exact
     intact canonical subject line followed by a blank line separator, and carries
-    the appended body text cleanly after it."""
+    the appended body text cleanly after it; with `behind`, that the body stands right
+    behind the line's colon, and that there is nothing else."""
     assert isinstance(expected_line, str) and expected_line != "" and "\n" not in expected_line, (
         f"invalid expected_line ({how}): {expected_line!r}"
     )
@@ -718,6 +758,9 @@ def _assert_composer_prefix_and_body(state, expected_line, expected_body, how, c
     text = _require_visible_composer_text(state, how)
     if canary is not None:
         assert canary not in text, f"content canary leaked into composer ({how}): {text!r}"
+    if behind:
+        same(text.rstrip("\n"), f"{expected_line}{expected_body}", f"the line with the text right behind it ({how})")
+        return text
     lines = text.split("\n")
     assert len(lines) >= 3 and lines[0] == expected_line, (
         f"composer first line corrupted or split ({how}): expected {expected_line!r}, got {lines[0] if lines else None!r} in {text!r}"
@@ -1022,6 +1065,26 @@ def self_check_about_helpers():
         f"{expected_line}\n\n\n{body}\n",
         "valid subject + extra blank line + body passes",
     )
+    behind = f"{expected_line}{body}"
+    same(
+        _assert_composer_prefix_and_body(composer_of(f"{behind}\n"), expected_line, body, "pos behind", TIDE_CANARY, True),
+        f"{behind}\n",
+        "text right behind the colon passes where it is meant",
+    )
+    for what, wrong in (
+        ("text split off", f"{expected_line}\n\n{body}"),
+        ("text in the middle of the line", f'About "Tide {body}tables for the winter" ({TIDE_LINK}):'),
+        ("half of the text", f"{expected_line}SAY: Checked"),
+        ("no text", expected_line),
+        ("more than the text", f"{behind} and more"),
+        ("the file's text", f"{behind} {TIDE_CANARY}"),
+    ):
+        must_fail(
+            f"behind the colon: {what}",
+            lambda wrong=wrong: _assert_composer_prefix_and_body(
+                composer_of(wrong), expected_line, body, "neg behind", TIDE_CANARY, True
+            ),
+        )
     must_fail(
         "corrupted split first line",
         lambda: _assert_composer_prefix_and_body(
@@ -1322,6 +1385,8 @@ class AboutStone(Stone):
         super().__init__(options)
         self._read_tokens = {}
         self._http = build_opener(ProxyHandler({}))
+        self.drives = _Discovers()
+        self.harbor = self.drives.origin
         self.spy = None
         self.far = None
         self._last_about_at = 0.0
@@ -1333,19 +1398,16 @@ class AboutStone(Stone):
             self.spy.stop()
             self.spy = None
         super().end()
-
-    def _replica_path(self):
-        data = self.home / "data/dev.tgorka.keeper"
-        name = f"127.0.0.1_9-{hashlib.sha256(HARBOR_SERVER.encode()).hexdigest()[:32]}"
-        return data / "hq/servers" / name / DRIVE / f"{ACTOR}.sqlite"
+        self.drives.stop()
 
     def _queue_path(self):
-        return self._replica_path().with_name(f"{ACTOR}.graph-queue")
+        """Where an edit of the map made in keeper's window waits (`keeper_graph::ui::queue_file`)."""
+        return self.replica().parent.with_suffix(".graph-queue")
 
     def _seed_rows(self, rows):
         assert self.seed, "the whole keeper's scenarios need --seed"
         subprocess.run(
-            [self.seed, self._replica_path(), DRIVE, "c1"],
+            [self.seed, self.replica(), DRIVE, "c1"],
             input=json.dumps(rows),
             text=True,
             check=True,
@@ -1363,6 +1425,12 @@ class AboutStone(Stone):
         (self.drive_folder / "tide-tables.md").write_bytes(tide_bytes)
         alt_bytes = f"# {ALT_TIDE_TITLE}\n\nAlternate drive content.\n".encode()
         (self.alt_folder / "alt-tide.md").write_bytes(alt_bytes)
+        # What was read on this device before lies in keeper's cache by its digest: without
+        # it the file's viewer has only "not on this device yet" to show.
+        read = self.replica().with_suffix(".files") / "cache/sha256"
+        read.mkdir(parents=True, mode=0o700)
+        for one in (tide_bytes, alt_bytes):
+            (read / hashlib.sha256(one).hexdigest()).write_bytes(one)
 
         who = {"author_actor": "server", "author_client": "server"}
         at = {"created_event_id": "e", "updated_event_id": "e", "lifecycle": "active", "revision": "1"}
@@ -1491,7 +1559,16 @@ class AboutStone(Stone):
         self._seed_rows(rows)
 
     def bind_drives(self):
-        self.call("files_set_folder", domain=DRIVE, drive="files", folder=str(self.drive_folder))
+        """The two folders of the drives. keeper takes a folder for a drive only once its
+        server answered since keeper began."""
+
+        def bound():
+            said = self.call_raw("files_set_folder", domain=DRIVE, drive="files", folder=str(self.drive_folder))
+            early = "holds no copy" in str((said.get("error") or {}).get("message"))
+            assert "error" not in said or early, f"files_set_folder: {said['error']}"
+            return not early
+
+        wait("the drive `files` has its folder", bound, 20, 0.3)
         self.call("files_set_roles", domain=DRIVE, drive="files", roles={"sessions": "60-sessions"})
         self.call("files_pin", domain=DRIVE, drive="files", path="60-sessions")
         self.call("files_set_folder", domain=DRIVE, drive="alt", folder=str(self.alt_folder))
@@ -1538,14 +1615,16 @@ class AboutStone(Stone):
             "})()"
         )
 
-    def active_threads(self):
-        return self.call("core_call", operation="companion.threads", input={"shelf": "active"}) or {}
+    def active_threads(self, **more):
+        """The active conversations of this device; with `machines=True` those of the linked
+        machines among them, which keeper leaves out for whoever does not ask."""
+        return self.call("core_call", operation="companion.threads", input={"shelf": "active"} | more) or {}
 
-    def about_node_raw(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER):
+    def about_node_raw(self, target_id=TIDE_NODE, domain=DRIVE, server=None):
         return self.call_raw(
             "core_call",
             operation="companion.about_node",
-            input={"server": server, "domain": domain, "nodeId": target_id},
+            input={"server": server or self.harbor, "domain": domain, "nodeId": target_id},
         )
 
     def wait_about_node(
@@ -1554,7 +1633,7 @@ class AboutStone(Stone):
         predicate,
         target_id=TIDE_NODE,
         domain=DRIVE,
-        server=HARBOR_SERVER,
+        server=None,
         within=30,
     ):
         """Poll `companion.about_node` spaced past the 250 ms cooldown, tolerating ONLY
@@ -1576,7 +1655,7 @@ class AboutStone(Stone):
 
         return wait(what, step, within, ABOUT_POLL_INTERVAL_S)
 
-    def about_node_query(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER, within=10):
+    def about_node_query(self, target_id=TIDE_NODE, domain=DRIVE, server=None, within=10):
         """Bounded ordinary `companion.about_node` probe: retries ONLY documented
         `REFUSED / neighbours_busy` (e.g. if the Inspector just started the shared
         250 ms cooldown) while failing immediately on any other error."""
@@ -1594,7 +1673,7 @@ class AboutStone(Stone):
         first_target=TIDE_NODE,
         second_target=ALT_TIDE_NODE,
         domain=DRIVE,
-        server=HARBOR_SERVER,
+        server=None,
     ):
         """Deterministically prove the shared 250 ms `companion.about_node` cooldown:
         issue two back-to-back calls within one JS turn, measure the whole-pair
@@ -1605,7 +1684,7 @@ class AboutStone(Stone):
         js = (
             "(async () => {"
             " const invoke = window.__TAURI_INTERNALS__.invoke;"
-            f" const server = {json.dumps(server)}, domain = {json.dumps(domain)};"
+            f" const server = {json.dumps(server or self.harbor)}, domain = {json.dumps(domain)};"
             " const t0 = performance.now();"
             " let first;"
             " try {"
@@ -1656,7 +1735,7 @@ class AboutStone(Stone):
         """Read the live physical `files_entries` + `kg_file_refs` binding directly from
         the offline replica so physical drive identity (`harbor/files` vs `harbor/alt`)
         is proven alongside `graph.view_node`."""
-        with sqlite3.connect(self._replica_path()) as conn:
+        with sqlite3.connect(self.replica()) as conn:
             row = conn.execute(
                 "SELECT f.drive_key, f.lifecycle, r.node_id, r.node_kind "
                 "FROM files_entries f "
@@ -1757,8 +1836,10 @@ class AboutStone(Stone):
         assert canary not in draft, f"content canary leaked into draft ({how}): {draft!r}"
         non_empty_lines = [part for part in draft.splitlines() if part.strip()]
         same(non_empty_lines, [expected_line], f"entire expected subject line ({how}): {draft!r}")
+        # keeper sends the line with a blank one under it; T3 Code 0.1.17 cuts that off
+        # a prompt that came by an address, so the line ends the draft.
         trailing = draft[len(expected_line) :]
-        assert draft.startswith(expected_line) and trailing in ("\n", "\n\n"), (
+        assert draft.startswith(expected_line) and trailing in ("", "\n", "\n\n"), (
             f"unexpected draft layout after subject line ({how}): {draft!r}"
         )
         same(self.state()["threadId"], None, f"no conversation was made of it ({how})")
@@ -1780,7 +1861,16 @@ class AboutStone(Stone):
         )
         self.press_in(self.COMPOSER)
         wait(f"composer focused for clear ({how})", self.in_view, 10)
-        self.key("ctrl+a", "BackSpace")
+        self.key("ctrl+a")
+        # The editor takes the selection up a moment later: before that BackSpace takes
+        # one character of the link.
+        whole = "".join(before.split())
+        wait(
+            f"the whole draft is selected ({how})",
+            lambda: "".join((self.view("getSelection().toString()") or "").split()) == whole,
+            10,
+        )
+        self.key("BackSpace")
 
         def cleared():
             text = self.raw_draft(f"{how} after clear")
@@ -1925,6 +2015,53 @@ class AboutStone(Stone):
         same(self.in_view(), True, f"native T3 view kept focus at composer end ({how})")
         return caret
 
+    def open_tide_file(self, row):
+        """Open the drive's file on the stone, once the map rests: a row on its way takes
+        the first press alone."""
+        self.at_rest(lambda: self.box(row))
+        self.twice(row)
+        return self.tide_text()
+
+    def send_about(self, body, how, but, apart=False):
+        """The draft about the tide tables stands: the person goes on right behind its
+        colon, or with `apart` makes a blank line first (Shift+Enter twice), and sends it.
+        The conversation it becomes; none of `but`."""
+        line = f'About "{TIDE_TITLE}" ({TIDE_LINK}):'
+        self.focus_composer_at_end(line, f"{how} before typing body")
+        if apart:
+            self.key("shift+Return", "shift+Return")
+        self.type(body)
+        wait(f"typed body present in composer before Send ({how})", lambda: body in self.raw_draft(how), 15)
+        _assert_composer_prefix_and_body(
+            self.composer_state(), line, body, f"{how} before Send", canary=TIDE_CANARY, behind=not apart
+        )
+        self.key("Return")
+
+        def became():
+            now = self.state()["threadId"]
+            return None if now in (None, *but) else now
+
+        return wait(f"new conversation thread id after Send ({how})", became, 40)
+
+    def found_about(self, *threads):
+        """keeper lists exactly these conversations as about the tide tables. It looks at one
+        once in 30 s: when its first look comes before the message is there, the second is
+        what finds it."""
+        found = self.wait_about_node(
+            f"local observation records {len(threads)} sent in companion.about_node",
+            lambda ans: isinstance(ans, dict)
+            and sorted(str(one.get("threadId")) for one in ans.get("rows") or []) == sorted(threads),
+            within=45,
+        )
+        same({one["relation"] for one in found["rows"]}, {"about"}, "exact about relation")
+        return found
+
+    def tide_text(self):
+        """The editor of the open file, once its text is in it."""
+        text = self.one(".journey-viewer .cm-content")
+        wait("the file's text", lambda: TIDE_CANARY in (self.own(f"{text}?.innerText") or ""), 20)
+        return text
+
     def open_file_ask_button(self):
         """Press `Ask about this file` in the open file bar (or its More overflow menu),
         matching accessible labels while ignoring aria-hidden shortcut hints."""
@@ -1974,7 +2111,7 @@ class AboutStone(Stone):
 
     def _replica_rows_from_queued_edit(self, request_id):
         """Read the exact `create_node`/`create_edge` ops emitted by keeper's production
-        `graph.edit` (`document_facts::read`) from `<actor>.graph-queue`, commit them as
+        `graph.edit` (`document_facts::read`) from `<domain>.graph-queue`, commit them as
         replica rows, and clear that queued intent."""
         queue_path = self._queue_path()
         assert queue_path.is_file(), f"graph queue file missing at {queue_path}"
@@ -2087,7 +2224,7 @@ class AboutStone(Stone):
                 "core_call",
                 operation="graph.edit",
                 input={
-                    "target": {"server": HARBOR_SERVER, "domain": DRIVE},
+                    "target": {"server": self.harbor, "domain": DRIVE},
                     "edit": {
                         "kind": "add_entry",
                         "entry_id": entry_id,
@@ -2181,19 +2318,38 @@ def asked_about(world):
     assert_unchanged("after Alt+A discard")
 
     # 4. File path: open the file-backed node and activate `Ask about this file`.
-    world.twice(row)
-    wait(
-        "file viewer opened for Tide tables",
-        lambda: world.own(
-            f"Boolean({world.menu_item('Ask about this file', 'button')}) || Boolean({world.menu_item('More', 'button')})"
-        ),
-        20,
-    )
+    world.open_tide_file(row)
     world.open_file_ask_button()
     file_draft = world.check_exact_draft("Ask about this file")
     assert_unchanged("after Ask about this file")
     world.discard_draft(file_draft, "Ask about this file")
     assert_unchanged("after file discard")
+
+    # 5. The same with unsaved text in the file, and `Save & continue`: the text is kept,
+    # and the conversation still opens, with its one line. Put away, it left the file open.
+    text = world.tide_text()
+    world.tap(text)
+    world.key("ctrl+End")
+    world.type("Checked at the quay. ")
+    wait("the text is in the file", lambda: "Checked at the quay." in world.own(f"{text}.innerText"), 10)
+    world.open_file_ask_button()
+    asks = '[role=alertdialog][aria-label="Unsaved changes"]'
+    wait("keeper asks about the unsaved text", lambda: world.own(f"Boolean({world.one(asks)})"), 10)
+    same(world.own(STANDS), False, "no conversation before the person answered")
+    world.still("unsaved")
+    world.tap(world.menu_item("Save & continue", f"{asks} button"))
+    saved_draft = world.check_exact_draft("Save & continue")
+    assert "Checked at the quay." not in saved_draft, f"the file's text is in the draft: {saved_draft!r}"
+    world.still("saved-and-asked")
+    assert_unchanged("after Save & continue")
+    world.discard_draft(saved_draft, "Save & continue")
+    assert_unchanged("after Save & continue discard")
+    # The text waits in keeper's queue for the drives' server. The viewer shows the old one
+    # until that answers, after `Save` as well: so it is looked for where it is kept.
+    store = world.replica().with_suffix(".files")
+    kept = [one.name for one in (store / "cache/sha256").iterdir() if one.is_file() and b"Checked at the quay." in one.read_bytes()]
+    same(len(kept), 1, "the saved text is kept once")
+    assert kept[0] in (store / "files-queue.json").read_text(), "the saved text does not wait to be sent"
 
     # Discarded drafts must create zero `about_node` rows and leave the previous conversation untouched.
     about = world.about_node_query(TIDE_NODE)
@@ -2261,14 +2417,7 @@ def about_node(world):
     alt_draft = world.check_exact_draft("about_node Alt+A before Send")
     world.discard_draft(alt_draft, "about_node Alt+A")
 
-    world.twice(row)
-    wait(
-        "file viewer opened",
-        lambda: world.own(
-            f"Boolean({world.menu_item('Ask about this file', 'button')}) || Boolean({world.menu_item('More', 'button')})"
-        ),
-        20,
-    )
+    world.open_tide_file(row)
     world.open_file_ask_button()
     file_draft = world.check_exact_draft("about_node file before Send")
     world.discard_draft(file_draft, "about_node file")
@@ -2282,47 +2431,27 @@ def about_node(world):
     world.press_inspector_ask_held_enter("about_node inspector held Enter")
     world.on_the_stone("after about_node inspector held Enter release")
     world.check_exact_draft("about_node inspector held Enter")
-    expected_subject_line = f'About "{TIDE_TITLE}" ({TIDE_LINK}):'
-    send_body = "SAY: Checked winter tides."
-    world.focus_composer_at_end(expected_subject_line, "about_node before typing body")
-    world.type(send_body)
-    wait(
-        "typed body present in composer before Send",
-        lambda: send_body in world.raw_draft("about_node waiting for typed body"),
-        15,
-    )
-    _assert_composer_prefix_and_body(
-        world.composer_state(),
-        expected_subject_line,
-        send_body,
-        "about_node before Send",
-        canary=TIDE_CANARY,
-    )
-    world.key("Return")
-    sent_thread = wait(
-        "new conversation thread id after Send",
-        lambda: world.state()["threadId"] if world.state()["threadId"] not in (None, first) else None,
-        40,
-    )
+    # Right behind the colon, as a person types who goes on where the draft ends: T3 Code
+    # cut off the blank line keeper sent (`check_exact_draft`).
+    sent_thread = world.send_about("SAY: Checked winter tides.", "about_node", (first,))
     world.shows("Checked winter tides.", 40)
-
-    # Deterministic wait for the local observation spaced past the 250 ms cooldown.
-    observed = world.wait_about_node(
-        "local observation records sent_thread in companion.about_node",
-        lambda ans: isinstance(ans, dict)
-        and len(ans.get("rows") or []) == 1
-        and ans["rows"][0].get("threadId") == sent_thread,
-        within=30,
-    )
+    observed = world.found_about(sent_thread)
     same(len(observed["rows"]), 1, "exactly one observed result")
-    same(observed["rows"][0]["relation"], "about", "exact about relation")
+
+    # What keeper found it keeps while nothing changes. It forgets it with every step of
+    # the drives' revision, which "rises only on drive/domain/file visibility changes".
+    revision = world.active_threads()["drivesRevision"]
+    time.sleep(12)
+    same(world.active_threads()["drivesRevision"], revision, "the drives' revision while nobody touches a drive")
 
     # Seed a same-ID linked decoy on `birch` (referencing the same link) while linked machines are enabled,
     # and wait until it is actually observed on the active linked shelf before checking about_node.
     world.far.conversation_of(
         sent_thread,
         "Linked decoy same ID",
-        f'About "{TIDE_TITLE}" ({TIDE_LINK}):\n\nSAY: Remote decoy should never be fetched.',
+        # At work for a minute: one that ends between two looks keeper sees only with the
+        # whole list, every five minutes.
+        f'About "{TIDE_TITLE}" ({TIDE_LINK}):\n\nSTREAM: 60\nRemote decoy should never be fetched.',
     )
     local_env = world.environment()
     far_env = world.far.environment()
@@ -2333,9 +2462,9 @@ def about_node(world):
             one.get("id") == sent_thread
             and (one.get("machine") or {}).get("environmentId") == far_env
             and (one.get("machine") or {}).get("here") is False
-            for one in (world.active_threads().get("rows") or [])
+            for one in (world.active_threads(machines=True).get("rows") or [])
         ),
-        30,
+        60,
         0.3,
     )
     after_decoy = world.about_node_query(TIDE_NODE)
@@ -2560,7 +2689,7 @@ def about_node(world):
     same_view = world.call(
         "core_call",
         operation="graph.view_node",
-        input={"target": {"server": HARBOR_SERVER, "domain": DRIVE}, "node": same_drive_saved_node},
+        input={"target": {"server": world.harbor, "domain": DRIVE}, "node": same_drive_saved_node},
     )
     saved_project = _assert_ingested_chat_log_metadata(
         same_view,
@@ -2576,7 +2705,7 @@ def about_node(world):
     wrong_view = world.call(
         "core_call",
         operation="graph.view_node",
-        input={"target": {"server": HARBOR_SERVER, "domain": DRIVE}, "node": wrong_drive_saved_node},
+        input={"target": {"server": world.harbor, "domain": DRIVE}, "node": wrong_drive_saved_node},
     )
     _assert_ingested_chat_log_metadata(
         wrong_view,
@@ -2613,9 +2742,8 @@ def about_node(world):
     world.t3_process.wait(10)
     world.to_folder("Tides")
     world.tap(world.map_row(TIDE_TITLE))
-    fact = world.one('[data-testid="inspector-conversations-fact"]')
-    if world.own(f"Boolean({fact})"):
-        world.tap(fact)
+    # keeper began anew: its Inspector is folded.
+    world.tap(world.one('[data-testid="inspector-conversations-fact"]'), within=15)
     wait(
         "offline disconnected saved-only notice and single same-drive row",
         lambda: "Showing saved links only." in (world.text('[data-testid="node-conversations"]') or "")
@@ -2638,6 +2766,33 @@ def about_node(world):
     same(world.spy.transcript_calls, 0, "zero remote transcript calls across full about_node flow")
 
 
+def about_apart(world):
+    """The same with a blank line the person makes under the draft's line: found as well,
+    beside one that was typed right behind the colon."""
+    [first] = world.begin(PICNIC)
+    world.bind_drives()
+    world.to_folder("Tides")
+    row = world.map_row(TIDE_TITLE)
+
+    def ask():
+        world.at_rest(lambda: world.box(row))
+        world.tap(row)
+        world.key("alt+a")
+        world.check_exact_draft("about_apart")
+
+    ask()
+    apart = world.send_about("SAY: Asked under the line.", "a blank line first", (first,), apart=True)
+    world.shows("Asked under the line.", 40)
+    world.found_about(apart)
+    world.tap(world.one(AWAY))
+    wait("the stone is put away", lambda: not world.own(STANDS), 10)
+
+    ask()
+    behind = world.send_about("SAY: Asked behind it.", "right behind the colon", (first, apart))
+    world.shows("Asked behind it.", 40)
+    world.found_about(apart, behind)
+
+
 for one in (
     stone,
     stone_away,
@@ -2648,7 +2803,7 @@ for one in (
     stone_hears,
 ):
     one.world = Stone
-for one in (asked_about, about_node):
+for one in (asked_about, about_node, about_apart):
     one.world = AboutStone
 SCENARIOS = [
     stone,
@@ -2660,6 +2815,7 @@ SCENARIOS = [
     stone_hears,
     asked_about,
     about_node,
+    about_apart,
 ]
 
 
