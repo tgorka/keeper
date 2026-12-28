@@ -290,6 +290,14 @@ pub(crate) fn install_busy_handler(conn: &mut rusqlite::Connection) -> rusqlite:
     }))
 }
 
+/// A transaction of `conn` that writes. It has the store from the beginning: one that reads
+/// first is turned away at once, however long it would wait, if another handle wrote since.
+pub(super) fn to_write(
+    conn: &rusqlite::Connection,
+) -> Result<rusqlite::Transaction<'_>, FilesError> {
+    rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)
+}
+
 impl LocalStore {
     /// Open (creating the parent directory and the schema) the store at `path`.
     ///
@@ -1496,7 +1504,7 @@ impl LocalStore {
             false,
             |&done| done,
             |conn| {
-                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let tx = to_write(conn)?;
                 let bound: bool = tx
                     .query_row(
                         "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",

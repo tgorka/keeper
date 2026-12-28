@@ -17,7 +17,7 @@ use keeper_files_api::local::LocalRefusal;
 use rusqlite::{params, OptionalExtension as _, TransactionBehavior};
 
 use super::boot::Start;
-use super::store::{db_err, map_seen, u64_to_i64, LocalStore, Seen};
+use super::store::{db_err, map_seen, to_write, u64_to_i64, LocalStore, Seen};
 use crate::after_stop::HeldWhy;
 use crate::FilesError;
 
@@ -417,7 +417,7 @@ impl LocalStore {
             false,
             |&removed| removed > 0,
             |conn| {
-                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let tx = to_write(conn)?;
                 if let Some(drive) = tx
                     .query_row(
                         "SELECT u.drive FROM unwalked AS u WHERE u.server = ?1 AND u.domain = ?2 \
@@ -495,7 +495,7 @@ impl LocalStore {
             false,
             |&wrote| wrote,
             |conn| {
-                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let tx = to_write(conn)?;
                 let same: bool = tx
                     .query_row(
                         "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
@@ -595,7 +595,7 @@ impl LocalStore {
     /// The files of `looked` were looked at, and `holds` came of it.
     pub(crate) fn looked_at(&self, looked: &[&str], holds: &[Hold]) -> Result<(), FilesError> {
         self.with_write(false, |conn| {
-            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            let tx = to_write(conn)?;
             self.write_looks(&tx, looked, holds, &[], &[])?;
             tx.commit().map_err(db_err)
         })
@@ -799,7 +799,7 @@ impl LocalStore {
             false,
             |&changed| changed,
             |conn| {
-                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let tx = to_write(conn)?;
                 let what = match why {
                     Some(_) => "UPDATE held SET why = ?6, failed = NULL",
                     None => "DELETE FROM held",
@@ -866,7 +866,7 @@ impl LocalStore {
     /// was said of it holds it again.
     pub(crate) fn release_held_note(&self, file: &Seen, file_dev: u64) -> Result<(), FilesError> {
         self.with_write(false, |conn| {
-            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            let tx = to_write(conn)?;
             tx.execute(
                 "UPDATE held SET mtime_ns = '0', inode = '0' WHERE server = ?1 AND domain = ?2 \
                  AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6)",
@@ -950,7 +950,7 @@ impl LocalStore {
     /// those no row speaks of.
     pub(crate) fn look_again(&self, hold: &Hold) -> Result<(), FilesError> {
         self.with_write(false, |conn| {
-            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            let tx = to_write(conn)?;
             let file = &hold.file;
             let of = params![self.server(), self.domain(), &file.drive];
             tx.execute("INSERT OR IGNORE INTO unwalked VALUES (?1, ?2, ?3)", of)
@@ -985,7 +985,7 @@ impl LocalStore {
             false,
             |&wrote| wrote,
             |conn| {
-                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let tx = to_write(conn)?;
                 let same: bool = tx
                     .query_row(
                         "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",

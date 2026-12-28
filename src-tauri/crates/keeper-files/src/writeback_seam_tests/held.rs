@@ -1781,3 +1781,37 @@ fn measure_the_first_look() {
     }
     assert_eq!(here.lines(), Vec::new());
 }
+
+/// As after a start the round and the pass write the store at once, each with a handle of its
+/// own: one waits for the other, and neither fails because the other was quicker.
+#[test]
+fn a_look_and_a_round_write_the_store_at_once() {
+    let mut here = Here::pinned(false);
+    let (_, id) = here.file_in("box", "a.md", WHOLE);
+    here.passes(2);
+    let other = here.opened();
+    let store = &here.dev.files.local;
+    let bound = store.folder_generation(DRIVE).unwrap().unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let place = [("another".to_owned(), "another".to_owned())];
+            while !done.load(Ordering::SeqCst) {
+                other.local.set_folder_places("other", &place).unwrap();
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        });
+        let failed = (0..200).find_map(|turn| {
+            let ways = [("box", "there"), ("there", "box")];
+            let (from, to) = ways[turn % 2];
+            let looked = &[id.as_str()];
+            let looked = store.looked_at_in(DRIVE, &bound, &[], looked, &[], &[], &[], &[], &[]);
+            let walked = store.finish_walk(DRIVE, &bound, &[], &[], true);
+            let carried = store.carry_below(DRIVE, from, to, &bound);
+            let mut all = [looked, walked, carried].into_iter();
+            all.find_map(Result::err)
+        });
+        done.store(true, Ordering::SeqCst);
+        assert!(failed.is_none(), "{failed:?}");
+    });
+}
