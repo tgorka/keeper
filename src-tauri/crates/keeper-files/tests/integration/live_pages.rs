@@ -5446,6 +5446,9 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let token = drive
         .live
         .add_actor("ana", "tab-2", "person", "owner", "Ana");
+    for unit in keeper_files::units("alpha", "ana", "tab-2") {
+        drive.replica.subscribe(unit).expect("subscribe tab-2");
+    }
     let fresh_dir = TempDir::new().expect("fresh replica dir");
     let live_source = drive
         .live
@@ -5463,7 +5466,8 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         Some(transfer(&drive.world, drive.state.path())),
         &layout,
     )
-    .expect("rejoin");
+    .expect("rejoin")
+    .with_receipt_wait(Duration::from_millis(500));
     assert_eq!(fresh.pending().expect("pending").len(), 2);
     fresh.flush().expect("flush");
     assert!(fresh.pending().expect("pending after flush").is_empty());
@@ -6907,7 +6911,7 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     let reports = rejoined.flush().expect("flush");
     assert_eq!(reports.len(), 1, "expected 1 accepted put: {reports:?}");
     assert!(
-        matches!(reports[0].outcome, PutOutcome::Accepted { .. }),
+        matches!(reports[0].outcome, PutOutcome::Accepted),
         "rejoined upload must succeed: {reports:?}"
     );
     assert_eq!(

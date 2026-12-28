@@ -2477,6 +2477,7 @@ mod tests {
         // Also a synced draft with no unsent changes: it must NOT be laid by.
         let mut synced = draft("synced");
         synced.text = synced.synced_text.clone();
+        synced.commits.clear();
         let mut synced_place = drafts.claim_new_place("synced").expect("claim synced");
         assert_eq!(
             drafts
@@ -2541,6 +2542,7 @@ mod tests {
         // 2. Synced `.json` draft (must be removed, not laid by)
         let mut synced = draft("clean");
         synced.text = synced.synced_text.clone();
+        synced.commits.clear();
         let mut synced_place = drafts.claim_new_place("clean").expect("claim clean");
         drafts.save(&mut synced_place, &synced).expect("save clean");
         drop(synced_place);
