@@ -272,7 +272,7 @@ it("gives the strip its height when a feature has choices, and scrolls the rows 
 });
 
 it("yields to a loading topic or an open notebook shelf on an empty folder", async () => {
-  const bare = vi.fn(() => <p>feature rows</p>);
+  const bare = vi.fn(() => <p data-testid="bare-rows">feature rows</p>);
   const finder = {
     text: "",
     setText: () => {},
@@ -307,7 +307,14 @@ it("yields to a loading topic or an open notebook shelf on an empty folder", asy
     refresh: () => {},
   };
   const baseStone = {
-    node: { id: "n-1", kind: "Collection" as const, title: "Empty", link: BARE, tag: null },
+    node: {
+      id: "n-1",
+      kind: "Collection" as const,
+      title: "Empty",
+      link: BARE,
+      tag: null,
+      priority: null,
+    },
     role: "current" as const,
     bank: null,
     tagged: false,
@@ -378,5 +385,5 @@ it("yields to a loading topic or an open notebook shelf on an empty folder", asy
     </DriveLookContext.Provider>,
   );
   await screen.findByTestId("book-shelf");
-  expect(bare).not.toHaveBeenCalled();
+  expect(screen.queryByTestId("bare-rows")).toBeNull();
 });

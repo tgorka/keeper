@@ -41,7 +41,8 @@ import { openNodeWindow } from "./new-window";
 import type { FileOpenMode } from "./open-file-mode";
 import type { Pin, PlacesChange, SavedSearch } from "./places/contract";
 import { KeepSearch } from "./places/keep-search";
-import { linkOf, newSearch } from "./places/kept-search";
+import { linkOf } from "./places/kept-search";
+import { newSearch } from "./places/kept-search-stone";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
 import { FOUND_IN } from "./river-edges";
@@ -62,7 +63,7 @@ import {
 
 /** What keeps the answer under a name stands on this stone alone: it comes with it. */
 export { FreshSwitch } from "./places/fresh-switch";
-export { readOnStone } from "./places/kept-search";
+export { readOnStone } from "./places/kept-search-stone";
 export { KeepSearch };
 
 const isThere = (hit: SearchHit | null): hit is SearchHit => hit !== null;

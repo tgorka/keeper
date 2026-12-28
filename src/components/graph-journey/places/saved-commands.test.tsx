@@ -27,7 +27,7 @@ import { placesFixture, type placesPort } from "../../../../dev/river-places-fix
 import { RIVER_MENU, SAVED_INSPECTOR, WATER_INSPECTOR } from "../pressed";
 import { NO_QUESTION } from "../search-question";
 import type { Pin, PlacesChange, PlacesDoc, PlaceVm } from "./contract";
-import { newSearch } from "./kept-search";
+import { newSearch } from "./kept-search-stone";
 
 // What comes with its press is `pressed.test.tsx`'s: here it is there at once.
 beforeAll(async () => {

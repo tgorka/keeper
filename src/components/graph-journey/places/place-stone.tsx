@@ -79,9 +79,8 @@ import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } 
 /** What stands on the map's own stones comes with the stone, not with the map. */
 export { FolderRows } from "./folder-rows";
 export { historyRows } from "./history-rows";
-export { newSearch } from "./kept-search";
-export { askingFirst } from "./own";
-export { searchesFace, settingsFace } from "./own-faces";
+export { newSearch } from "./kept-search-stone";
+export { askingFirst, searchesFace, settingsFace } from "./own-faces";
 export { pinsFace } from "./pins-stone";
 export { standRoom } from "./room-stone";
 

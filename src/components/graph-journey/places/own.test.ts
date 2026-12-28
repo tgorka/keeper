@@ -6,16 +6,16 @@ import { LIGHTS } from "../ambience.ts";
 import { driveKey } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { Pin, PlaceReading, PlaceRow, PlaceVm } from "./contract";
-import { type KeptAnswer, newSearch } from "./kept-search";
+import type { KeptAnswer } from "./kept-search";
+import { newSearch } from "./kept-search-stone";
 import {
-  askingFirst,
   type MapSettings,
   pinsPlace,
   type SearchesPlaceInput,
   searchesPlace,
   withMapSettings,
 } from "./own";
-import { searchesFace, settingsFace } from "./own-faces";
+import { askingFirst, searchesFace, settingsFace } from "./own-faces";
 import type { PinSources } from "./pins";
 import { type PinActs, pinsFace } from "./pins-stone";
 
