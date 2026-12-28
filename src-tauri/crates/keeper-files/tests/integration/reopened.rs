@@ -302,6 +302,7 @@ fn a_save_from_the_map_is_not_dropped_for_one_in_the_folder() {
             .materialize(&entry(&id), &mut |_| {})
             .expect("here");
         dev.pass();
+        assert_eq!(dev.opened(&id), OLD);
         dev.stands(&world, how);
         let (map, folder) = (
             format!("{OLD}from the map\n"),

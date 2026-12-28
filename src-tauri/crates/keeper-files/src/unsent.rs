@@ -72,12 +72,12 @@ impl Files {
             content_id: put.content_id.clone(),
             size: put.size,
         };
-        Ok(self.lies_at(put, look)?.map(|file| (unsent, file)))
+        Ok(self.bytes_of_put(put, look)?.map(|file| (unsent, file)))
     }
 
     /// Where the bytes of `put` lie on this device: in the file they are to be
     /// sent from, or once the store has them in the cache or the drive's folder.
-    fn lies_at(&self, put: &Pending, look: Look) -> Result<Option<PathBuf>, FilesError> {
+    fn bytes_of_put(&self, put: &Pending, look: Look) -> Result<Option<PathBuf>, FilesError> {
         let cached = self.cache.path(&put.content_id)?;
         if let Some(PendingBody::Source(file)) = &put.body {
             return Ok(holds(file, put, look, *file == cached).then(|| file.clone()));
