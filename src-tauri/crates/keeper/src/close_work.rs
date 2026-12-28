@@ -1712,10 +1712,13 @@ mod tests {
             took.map(|taken| taken.write.failed_writes.len())
         };
         assert_eq!(writes(1).ok(), Some(0));
-        let folder = dir.path().join("unsaved-files");
-        let aside = dir.path().join("aside");
-        std::fs::rename(&folder, &aside).expect("aside");
-        std::fs::write(&folder, "no folder").expect("in its place");
+        let files = std::fs::read_dir(dir.path().join("unsaved-files")).expect("kept");
+        let mut paths = files.filter_map(|file| Some(file.ok()?.path()));
+        let file = paths
+            .find(|path| path.extension().is_some_and(|end| end == "json"))
+            .expect("its file");
+        std::fs::remove_file(&file).expect("out of the way");
+        std::fs::create_dir(&file).expect("in its place");
         assert_eq!(writes(2).ok(), Some(1), "the disk refuses it");
         assert_eq!(
             held(&[label], 5_000),
@@ -1726,8 +1729,7 @@ mod tests {
         kept_texts::let_go(&[page]);
         assert_eq!(held(&[], 0), Some((1, 0)));
         assert!(unsure(1, [].into_iter()), "nor does a quit pass over it");
-        std::fs::remove_file(&folder).expect("away");
-        std::fs::rename(&aside, &folder).expect("back");
+        std::fs::remove_dir(&file).expect("away");
         kept_texts::settle(dir.path()).expect("written");
         assert_eq!(held(&[], 0), Some((0, 0)));
         assert!(!unsure(1, [].into_iter()));

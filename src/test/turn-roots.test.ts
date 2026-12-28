@@ -38,6 +38,7 @@ const HOLDS_WORDS = [
   "components/transcription/transcript-viewer.tsx",
   "components/viewers/comments/comments-panel.tsx",
   "components/viewers/use-text-file.ts",
+  "components/voice/dictation-mic.tsx",
 ];
 const HOLDS =
   /\b(useUnkeptFile|useSessionDraft|useKeptDraft|useKeptField|useNotesBody|writesWhenAsked|holdFile)\(|<KeepsText\b/;
