@@ -10,8 +10,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_a2ui_api::{
-    A2uiPanelOrigin, ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PeerId, PortError,
-    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner,
+    A2uiPanelOrigin, ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PanelOrigins, PeerId,
+    PortError, RemoteCallback, SavedWord, SnapshotRow, StateBackend, StoredSurface, SurfaceRow,
+    TypedOwner,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -165,16 +166,18 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (owner_server, owner_person)
     ) STRICT;",
     // v9 (Story 2.2, A2UI/AD-19): who drew a panel, as it was told, as JSON; no
-    // row of before has one, and none is not known. A kept state's stands in
-    // `kept_content` ([`KEPT_CONTENT_LATER`]).
-    "ALTER TABLE surface ADD COLUMN origin TEXT;",
+    // row of before has one, and none is not known. And what a saved state says
+    // of that whose content stands there, `{}` where it says nothing. A kept
+    // state's stand in `kept_content` ([`KEPT_CONTENT_LATER`]).
+    "ALTER TABLE surface ADD COLUMN origin TEXT;
+    ALTER TABLE surface ADD COLUMN saved_origin TEXT;",
 ];
 
 /// The columns `kept_content` got after v7's table: the first six in builds of v7
-/// itself before it was released, `origin` in v9. They are added wherever they are
+/// itself before it was released, the last two in v9. They are added wherever they are
 /// missing, and not by a step: a file whose `kept_content` is lost to damage has to
 /// open all the same.
-const KEPT_CONTENT_LATER: [(&str, &str); 7] = [
+const KEPT_CONTENT_LATER: [(&str, &str); 8] = [
     ("raw_has_snapshot", "INTEGER"),
     ("raw_delta_count", "INTEGER"),
     ("raw_digest", "BLOB"),
@@ -182,6 +185,7 @@ const KEPT_CONTENT_LATER: [(&str, &str); 7] = [
     ("undo_definition_rev", "INTEGER"),
     ("undo_revision", "INTEGER"),
     ("origin", "TEXT"),
+    ("saved_origin", "TEXT"),
 ];
 
 /// How long a statement waits for another connection.
@@ -620,7 +624,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
 
 const SURFACE_COLUMNS: &str = "surface_id, title, definition_rev, definition, revision, \
      owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored, panel_id, restored, \
-     unread_restore, origin";
+     unread_restore, origin, saved_origin";
 
 /// A text column of a surface; its bytes may be none of UTF-8, and then it reads
 /// with replacement characters and `whole` turns false.
@@ -639,21 +643,43 @@ fn text(
     }
 }
 
-/// Who drew a panel, as the column has it. It is not among the texts that have
-/// to be read: where it cannot be, that is not known, and the panel is drawn.
-fn told_origin(row: &rusqlite::Row<'_>, column: usize) -> Option<A2uiPanelOrigin> {
-    match row.get_ref(column) {
+/// The value of `column` as it lies there. A query without that column is a fault
+/// of this code and not of the data, and fails in every test.
+fn at<'r>(row: &'r rusqlite::Row<'_>, column: &str) -> rusqlite::Result<ValueRef<'r>> {
+    let read = row.get_ref(column);
+    debug_assert!(
+        !matches!(read, Err(rusqlite::Error::InvalidColumnName(_))),
+        "the query has no column {column}"
+    );
+    read
+}
+
+/// Who drew a panel, as `origin` and `saved_origin` of a row have it. They are
+/// not among the texts that have to be read: where one cannot be, that is not
+/// known, and the panel is drawn. What stood there from a saved state is still
+/// from one then.
+fn told_origins(row: &rusqlite::Row<'_>) -> PanelOrigins {
+    let read = |column: &str| match at(row, column) {
         Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes).ok().and_then(origin::of_text),
         _ => None,
+    };
+    let from_saved = !matches!(at(row, "saved_origin"), Ok(ValueRef::Null) | Err(_));
+    PanelOrigins {
+        own: read("origin"),
+        saved: from_saved.then(|| SavedWord(read("saved_origin"))),
     }
 }
 
-/// An origin as a column has it.
-fn origin_text(origin: Option<&A2uiPanelOrigin>) -> Result<Option<String>, PortError> {
-    origin
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(storage)
+/// `origins` as the two columns have them.
+fn stored_origins(origins: &PanelOrigins) -> Result<(Option<String>, Option<String>), PortError> {
+    let text = |origin: &A2uiPanelOrigin| serde_json::to_string(origin).map_err(storage);
+    let own = origins.own.as_ref().map(text).transpose()?;
+    let saved = match &origins.saved {
+        Some(SavedWord(Some(word))) => Some(text(word)?),
+        Some(SavedWord(None)) => Some("{}".to_owned()),
+        None => None,
+    };
+    Ok((own, saved))
 }
 
 /// A surface's row, and whether every text of it could be read.
@@ -673,7 +699,7 @@ fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SurfaceRow, bool)> 
         panel_id: text(row, 10, &mut whole)?.unwrap_or_default(),
         restored: row.get::<_, i64>(11)? != 0,
         unread_restore: from_sql(row.get(12)?),
-        origin: told_origin(row, 13),
+        origins: told_origins(row),
     };
     Ok((read, whole))
 }
@@ -839,10 +865,10 @@ fn apply(
 ) -> Result<bool, PortError> {
     match change {
         Change::PutSurface(row) => {
-            let origin = origin_text(row.origin.as_ref())?;
+            let (origin, saved_origin) = stored_origins(&row.origins)?;
             tx.prepare_cached(&format!(
                 "INSERT INTO surface ({SURFACE_COLUMNS}, definition_arrived) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
                  ON CONFLICT (surface_id) DO UPDATE SET \
                  definition_arrived = CASE WHEN surface.definition IS excluded.definition \
                  AND surface.title IS excluded.title \
@@ -855,7 +881,8 @@ fn apply(
                  last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq, \
                  epoch = excluded.epoch, wire_authored = excluded.wire_authored, \
                  panel_id = excluded.panel_id, restored = excluded.restored, \
-                 unread_restore = excluded.unread_restore, origin = excluded.origin"
+                 unread_restore = excluded.unread_restore, origin = excluded.origin, \
+                 saved_origin = excluded.saved_origin"
             ))
             .and_then(|mut stmt| {
                 stmt.execute(params![
@@ -873,6 +900,7 @@ fn apply(
                     i64::from(row.restored),
                     to_sql(row.unread_restore),
                     origin,
+                    saved_origin,
                     i64::from(arrived),
                 ])
             })
@@ -1222,7 +1250,9 @@ pub(crate) fn back_to(version: usize, data_dir: &Path) {
     }
     let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
     conn.execute_batch(
-        "ALTER TABLE surface DROP COLUMN origin; ALTER TABLE kept_content DROP COLUMN origin;",
+        "ALTER TABLE surface DROP COLUMN origin; ALTER TABLE surface DROP COLUMN saved_origin; \
+         ALTER TABLE kept_content DROP COLUMN origin; \
+         ALTER TABLE kept_content DROP COLUMN saved_origin;",
     )
     .expect("back to v8");
     if version < 8 {
@@ -1271,12 +1301,15 @@ mod tests {
             panel_id: "0123456789abcdef0123456789abcdef".to_owned(),
             restored: true,
             unread_restore: 7,
-            origin: Some(A2uiPanelOrigin {
-                told_by: keeper_a2ui_api::A2uiToldBy::T3,
-                agent: Some("Sedge".to_owned()),
-                t3_environment: None,
-                t3_thread: Some("thread-1".to_owned()),
-            }),
+            origins: PanelOrigins {
+                own: Some(A2uiPanelOrigin {
+                    told_by: keeper_a2ui_api::A2uiToldBy::T3,
+                    agent: Some("Sedge".to_owned()),
+                    t3_environment: None,
+                    t3_thread: Some("thread-1".to_owned()),
+                }),
+                saved: Some(SavedWord(None)),
+            },
         }
     }
 

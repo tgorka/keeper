@@ -9,7 +9,7 @@ use keeper_a2ui_api::op::{
     StateWatchInput, SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput,
 };
 use keeper_a2ui_api::origin::SurfaceOriginInput;
-use keeper_a2ui_api::saved::{KeptWhy, SavedPanel};
+use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{reason, A2uiBatchVm, A2uiPanelOrigin, LIMITS};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -73,9 +73,17 @@ fn drain(rx: &mut Watch) -> Vec<A2uiBatchVm> {
     std::iter::from_fn(|| rx.try_recv().ok()).collect()
 }
 
-/// What the person's window is told of `id` as it opens.
+/// What the person's window is told of `id` as it opens, by T3 or its agent.
 fn shown(store: &Store, id: &str) -> Option<Value> {
     let batch = drain(&mut follow(store, Caller::Person, Some(id), None)).remove(0);
+    assert_eq!(batch.from_saved, None, "{id}: {:?}", batch.origin);
+    batch.origin.map(|origin| json!(origin))
+}
+
+/// The same of a panel whose content came from a saved state: what that says.
+fn saved_says(store: &Store, id: &str) -> Option<Value> {
+    let batch = drain(&mut follow(store, Caller::Person, Some(id), None)).remove(0);
+    assert_eq!(batch.from_saved, Some(true), "{id}: {:?}", batch.origin);
     batch.origin.map(|origin| json!(origin))
 }
 
@@ -113,6 +121,18 @@ fn restore(store: &Store, text: Option<&str>, kept_id: Option<&str>, here: Optio
         here: here.map(str::to_owned),
     });
     restored.expect("restored").surface_id
+}
+
+/// The agent reads its log to the end, as it has to once the person restored an
+/// earlier state of its panel.
+fn reads_its_log(store: &Store, id: &str, token: &str) {
+    let poll = ActionPollInput {
+        surface_id: id.to_owned(),
+        owner_token: Some(token.to_owned()),
+        cursor: None,
+        limit: None,
+    };
+    store.action_poll(Caller::Agent, poll).expect("read");
 }
 
 fn db(dir: &Path) -> Connection {
@@ -235,8 +255,9 @@ fn what_was_told_first_stays() {
     assert_eq!(shown(&store, "orders"), None);
 }
 
-/// A kept state holds it, whichever way the panel went, and a copy drawn from
-/// one has it. What is put here takes nothing from the panel that stands there.
+/// A kept state holds it, whichever way the panel went. The store wrote that
+/// itself, so a panel put back in its own place is what it was; a copy beside is of
+/// nobody but the saved state's word.
 #[test]
 fn a_kept_state_and_a_restore_have_it() {
     let dir = tempfile::tempdir().expect("dir");
@@ -247,7 +268,6 @@ fn a_kept_state_and_a_restore_have_it() {
     store
         .surface_delete(Caller::Person, surface("orders", None))
         .expect("dismissed");
-    let named = json!({"told_by": "agent", "agent": "Sedge"});
     let whys = |store: &Store| -> Vec<(KeptWhy, Option<Value>)> {
         kept(store)
             .into_iter()
@@ -262,18 +282,102 @@ fn a_kept_state_and_a_restore_have_it() {
 
     let kept_id = kept(&store)[0].0.clone();
     let beside = restore(&store, None, Some(&kept_id), None);
-    assert_eq!(shown(&store, &beside), Some(from_t3()));
+    assert_eq!(saved_says(&store, &beside), Some(from_t3()));
     let back = restore(&store, None, Some(&kept_id), Some("orders"));
     assert_eq!(shown(&store, &back), Some(from_t3()));
 
-    // The file of another moment of the same panel, which says something else.
-    let mut file: SavedPanel = serde_json::from_str(&export(&store, "orders")).expect("a file");
-    file.origin = serde_json::from_value(named).expect("an origin");
-    let other = serde_json::to_string(&file).expect("JSON");
-    restore(&store, Some(&other), None, Some("orders"));
-    assert_eq!(shown(&store, "orders"), Some(from_t3()), "its own");
+    // Put into the copy, it is a copy still: that one has no agent.
+    reads_its_log(&store, "orders", &token);
+    draw(&store, "orders", Some(&token), None, says("Rush", None));
+    let text = export(&store, "orders");
+    restore(&store, Some(&text), None, Some("orders"));
+    let own = kept(&store)[0].0.clone();
+    restore(&store, None, Some(&own), Some(&beside));
+    assert_eq!(saved_says(&store, &beside), Some(from_t3()));
+}
+
+/// Any member of a drive may write a file with the ids of another's conversation
+/// and its digest. Restored, beside or here, it is what the file says and not what
+/// T3 says, after a restart too. The panel's own comes back when its agent draws it
+/// anew, and with the undo.
+#[test]
+fn what_a_file_says_is_never_what_t3_says() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let mut store = open(dir.path(), &clock);
+    let said = says("Sedge", None);
+    let token = draw(&store, "orders", None, by_t3(THREAD), said).expect("a token");
+    let forged = json!({
+        "told_by": "t3",
+        "agent": "Rush",
+        "t3_environment": ENVIRONMENT,
+        "t3_thread": "thread-of-another",
+    });
+    let write = |origin: Option<&Value>| {
+        let text = export(&store, "orders");
+        let mut file = object(serde_json::from_str(&text).expect("a file"));
+        file.remove("origin");
+        file.extend(origin.map(|origin| ("origin".to_owned(), origin.clone())));
+        super::saved::sealed_as_keeper_does(file)
+    };
+    let (with, without) = (write(Some(&forged)), write(None));
+
+    let checked = store.state_check(&StateCheckInput {
+        text: Some(with.clone()),
+        kept_id: None,
+    });
+    assert!(!checked.expect("an answer").changed, "a digest is no key");
+    let beside = restore(&store, Some(&with), None, None);
+    let silent = restore(&store, Some(&without), None, None);
+    restore(&store, Some(&with), None, Some("orders"));
     let undo = kept(&store)[0].clone();
     assert_eq!((undo.1, undo.2), (KeptWhy::RestoredOver, Some(from_t3())));
+    for reopened in [false, true] {
+        if reopened {
+            drop(store);
+            store = open(dir.path(), &clock);
+        }
+        assert_eq!(saved_says(&store, &beside), Some(forged.clone()));
+        assert_eq!(saved_says(&store, "orders"), Some(forged.clone()));
+        assert_eq!(saved_says(&store, &silent), None, "nor is that T3's");
+    }
+
+    // Its agent reads what happened. The file's word is none of its own, so its
+    // export has none; a patch draws nothing anew.
+    reads_its_log(&store, "orders", &token);
+    let own = || {
+        let own = store.state_export(Caller::Agent, surface("orders", Some(&token)).into());
+        own.expect("its own").text
+    };
+    assert!(!own().contains("origin"), "{}", own());
+    store
+        .state_patch(
+            Caller::Agent,
+            StatePatchInput {
+                surface_id: "orders".to_owned(),
+                owner_token: Some(token.clone()),
+                patches: vec![StatePatch {
+                    path: "/state/title".to_owned(),
+                    value: json!("patched"),
+                }],
+            },
+        )
+        .expect("patched");
+    assert_eq!(saved_says(&store, "orders"), Some(forged.clone()));
+
+    draw(&store, "orders", Some(&token), None, None);
+    assert_eq!(shown(&store, "orders"), Some(from_t3()), "its own again");
+    assert!(own().contains(THREAD));
+
+    // And back to before: the store's own memory of the panel, not a file.
+    restore(&store, Some(&with), None, Some("orders"));
+    let undo = kept(&store)[0].0.clone();
+    restore(&store, None, Some(&undo), Some("orders"));
+    assert_eq!(shown(&store, "orders"), Some(from_t3()));
+    // To and fro: the state that stood here from the file is the file's still.
+    let again = kept(&store)[0].0.clone();
+    restore(&store, None, Some(&again), Some("orders"));
+    assert_eq!(saved_says(&store, "orders"), Some(forged));
 }
 
 /// A panel that gives way, and one that no longer passes the check at start.
@@ -342,7 +446,7 @@ fn a_file_carries_it() {
     let elsewhere = tempfile::tempdir().expect("dir");
     let elsewhere = open(elsewhere.path(), &ManualClock::at(T0));
     let id = restore(&elsewhere, Some(&text), None, None);
-    assert_eq!(shown(&elsewhere, &id), Some(from_t3()));
+    assert_eq!(saved_says(&elsewhere, &id), Some(from_t3()));
 
     for (written, read) in [
         (
@@ -371,7 +475,7 @@ fn a_file_carries_it() {
         let told = checked.saved.expect("read").origin;
         assert_eq!(told.map(|origin| json!(origin)), read);
         let id = restore(&elsewhere, Some(&text), None, None);
-        assert_eq!(shown(&elsewhere, &id), read);
+        assert_eq!(saved_says(&elsewhere, &id), read);
     }
 }
 
@@ -389,7 +493,9 @@ fn an_agent_reads_no_other_panels_origin() {
     draw(&store, "orders", Some(&token), by_t3(THREAD), said());
     let (agents, persons) = (drain(&mut agents), drain(&mut persons));
     assert_eq!((agents.len(), persons.len()), (2, 2), "opening and change");
-    assert!(agents.iter().all(|batch| batch.origin.is_none()));
+    assert!(agents
+        .iter()
+        .all(|batch| batch.origin.is_none() && batch.from_saved.is_none()));
     assert!(persons.iter().all(|batch| batch.origin.is_some()));
 
     let whole = SurfaceInput {
@@ -500,6 +606,14 @@ fn a_damaged_origin_is_not_known() {
         let store = open(dir.path(), &clock);
         assert_eq!(shown(&store, "orders"), None, "{damage}");
         assert!(kept(&store).is_empty(), "nothing was let go");
+    }
+    // What came from a saved state is from one, also where its word is lost.
+    for damage in ["saved_origin = '{'", "saved_origin = CAST(X'FF' AS TEXT)"] {
+        db(dir.path())
+            .execute(&format!("UPDATE surface SET {damage}"), [])
+            .expect("damaged");
+        let store = open(dir.path(), &clock);
+        assert_eq!(saved_says(&store, "orders"), None, "{damage}");
     }
 }
 

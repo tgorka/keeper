@@ -3065,10 +3065,11 @@ file; nothing about it is a row of these tables. It is one JSON object with thes
   `a2ui_saved_damaged`; what is too large `a2ui_saved_bytes`. Everything else is held against the rules of a
   drawn definition and its `/state`, with their reasons: the definition within `a2uiBatchMaxBytes`, the state
   within `a2uiStateMaxBytes`, for patches may have made it larger than a batch.
-- A `digest` that does not match, or none, says that somebody changed the file. That is a notice and no refusal:
-  a digest anybody can compute vouches for nothing, and the checks above are what keeps a file harmless.
-- `origin` decides nothing: the panel is drawn whatever it says, a copy beside takes it over, and one put in the place of its own panel leaves what
-  that one was told. Nobody confirmed it, and whoever changed the file may have written it, so a reader shows it in the words of who told it. It is read for what an
+- A `digest` that does not match, or none, says that somebody changed the file. That is a notice and no refusal. One that does match says nothing: it has no
+  key, so it shows a mistake and not a forger, and the checks above are what keeps a file harmless.
+- `origin` decides nothing: the panel is drawn whatever it says. It is the file's word and nobody else's, also where `told_by` is `t3`: whoever can write the file can
+  write it, and the digest. So a reader shows it as what the saved state says, of a copy beside and of one put in the place of its own panel alike, never as what T3 or an
+  agent says and without a conversation's title. It is read for what an
   agent could have said and no more: an unknown member is passed over, a name is one line without hidden and direction characters of at most `a2uiOriginNameMaxBytes`, an id
   is ASCII letters, digits and `-._~:%`, a letter or a digit first, of at most `a2uiOriginIdMaxBytes`, and what is left without a name and a conversation, or has another
   `told_by`, is not known. Only an `origin` that is no object is damage. It is in no row of the tables above.

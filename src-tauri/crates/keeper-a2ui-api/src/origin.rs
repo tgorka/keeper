@@ -45,6 +45,34 @@ pub struct A2uiPanelOrigin {
     pub t3_thread: Option<String>,
 }
 
+/// What a saved state says of who drew it. That is its own word and nobody
+/// else's, whatever `told_by` stands in it: whoever can write its file can write
+/// that, and compute the digest anew. `None` where it says nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedWord(pub Option<A2uiPanelOrigin>);
+
+/// Who drew a panel, as a store keeps it: what was told of the panel, and apart
+/// from it what a saved state says that was put in its place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelOrigins {
+    /// What T3 or the agent told as it was drawn on this device; `None`, nothing.
+    pub own: Option<A2uiPanelOrigin>,
+    /// What stands in the panel came from a saved state, and this is what that
+    /// says. `None` once its agent has drawn it, or drawn it anew.
+    pub saved: Option<SavedWord>,
+}
+
+impl PanelOrigins {
+    /// What is told of what stands in the panel now.
+    #[must_use]
+    pub fn shown(&self) -> Option<&A2uiPanelOrigin> {
+        match &self.saved {
+            Some(SavedWord(word)) => word.as_ref(),
+            None => self.own.as_ref(),
+        }
+    }
+}
+
 /// What an agent says of itself as it draws a panel (`a2ui.surface_upsert`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
@@ -65,6 +93,27 @@ pub struct SurfaceOriginInput {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A saved state's word stands before the panel's own, also where it is none:
+    /// what stands there is not what was told of.
+    #[test]
+    fn a_saved_states_word_covers_the_panels_own() {
+        let told = |name: &str| A2uiPanelOrigin {
+            told_by: A2uiToldBy::Agent,
+            agent: Some(name.to_owned()),
+            t3_environment: None,
+            t3_thread: None,
+        };
+        let mut origins = PanelOrigins {
+            own: Some(told("Sedge")),
+            saved: None,
+        };
+        assert_eq!(origins.shown(), Some(&told("Sedge")));
+        origins.saved = Some(SavedWord(Some(told("Rush"))));
+        assert_eq!(origins.shown(), Some(&told("Rush")));
+        origins.saved = Some(SavedWord(None));
+        assert_eq!(origins.shown(), None);
+    }
 
     #[test]
     fn an_origin_reads_as_a_file_has_it() {

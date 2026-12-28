@@ -20,8 +20,8 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
 use keeper_a2ui_api::{
-    reason, Change, KeptState, KeptWhole, OwnerSnapshot, SnapshotRow, StateCodec, SurfaceRow,
-    TypedOwner, UndoTarget, LIMITS,
+    reason, Change, KeptState, KeptWhole, OwnerSnapshot, PanelOrigins, SavedWord, SnapshotRow,
+    StateCodec, SurfaceRow, TypedOwner, UndoTarget, LIMITS,
 };
 use keeper_graph_protocol::{okf, tag};
 use loro::LoroDoc;
@@ -436,6 +436,9 @@ pub(super) struct Reading {
     /// Originating `(surface_id, UndoTarget)` when the source is an Undo backup
     /// (`KeptWhy::RestoredOver`) with a recorded post-restore target.
     terminal_undo: Option<(String, UndoTarget)>,
+    /// Who drew it as the store itself remembers it, of a state it kept; `None` of
+    /// a file, which says that itself.
+    kept: Option<PanelOrigins>,
 }
 
 impl Reading {
@@ -447,8 +450,10 @@ impl Reading {
                     .map(|target| (kept.row.surface_id.clone(), target))
             })
             .flatten();
+        let origins = kept.origins.clone();
         let (panel, parts) = saved_of(kept);
         Self {
+            kept: Some(origins),
             refused: panel
                 .is_none()
                 .then(|| A2uiError::refuse(reason::SAVED_DAMAGED, "the kept state cannot be read")),
@@ -466,6 +471,7 @@ impl Reading {
             changed: false,
             refused: Some(error),
             terminal_undo: None,
+            kept: None,
         }
     }
 
@@ -546,6 +552,7 @@ impl Reading {
             changed,
             refused,
             terminal_undo: None,
+            kept: None,
         }
     }
 }
@@ -920,8 +927,8 @@ impl Store {
                 components: definition.components.clone(),
                 state: LoroCodec::state(&live.doc),
                 origin: match caller {
-                    Caller::Person => live.row.origin.clone(),
-                    Caller::Agent => live.row.origin.clone().map(origin::for_its_agent),
+                    Caller::Person => live.origin(),
+                    Caller::Agent => origin::for_its_agent(&live.row.origins),
                 },
                 typed,
                 digest: None,
@@ -1316,6 +1323,7 @@ impl Store {
                     declared,
                     taken,
                     reading.terminal_undo.as_ref(),
+                    reading.kept,
                     &initial_owner,
                 )?
             } else {
@@ -1340,8 +1348,9 @@ impl Store {
     /// its kept id is what undoes this; where it cannot be kept nothing happens. A
     /// dismissed surface has none.
     ///
-    /// The surface stays what it is: its token, its marks, its slot and who drew
-    /// it, whatever the saved state says of that. An agent
+    /// The surface stays what it is: its token, its marks and its slot. What was
+    /// told of who drew it stays too, and stands behind what the saved state says
+    /// until the agent draws anew ([`origin::put_here`]). An agent
     /// that has the token finds `surface_restored` in the action log, and changes
     /// nothing until it has read that ([`Live::heard`]).
     #[allow(
@@ -1356,6 +1365,7 @@ impl Store {
         declared: &[&str],
         taken: Option<Change>,
         terminal_undo: Option<&(String, UndoTarget)>,
+        kept: Option<PanelOrigins>,
         initial_owner: &OwnerSnapshot,
     ) -> Result<(u64, Option<String>), A2uiError> {
         let mut inner = self.write()?;
@@ -1379,6 +1389,7 @@ impl Store {
             .then(|| plan.kept.as_ref().map(|kept| kept.kept_id.clone()))
             .flatten();
         let mut row = SurfaceRow {
+            origins: origin::put_here(&live.row, panel.origin, kept),
             title: panel.title,
             definition_rev: plan.definition_rev,
             definition: Some(plan.text),
@@ -1507,8 +1518,12 @@ impl Store {
             panel_id: panel.panel_id,
             restored: true,
             unread_restore: 0,
-            // What the file, or the kept state, says of who drew the panel.
-            origin: panel.origin,
+            // Nobody told of this panel: what is known is what the file, or the
+            // kept state, says.
+            origins: PanelOrigins {
+                own: None,
+                saved: Some(SavedWord(panel.origin)),
+            },
         };
         let restored_typed = panel
             .typed

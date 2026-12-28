@@ -100,7 +100,7 @@ function SlotSurfaces({ slot, resolver }: { slot: string; resolver: NodeRefResol
           {A2UI_DISMISS_LABEL}
         </Button>
       </header>
-      <A2uiOriginLine surfaceId={shown.surfaceId} />
+      <A2uiOriginLine key={shown.surfaceId} surfaceId={shown.surfaceId} />
       {surfaces.length > 1 && (
         <div className="journey-agent-picker">
           <label htmlFor={pickerId} className="sr-only">

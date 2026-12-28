@@ -23,9 +23,9 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
     reason, A2uiBatchVm, A2uiMessage, A2uiPanelOrigin, ActionRecord, Arrival, Catalog, Change,
-    Floor, Floors, OwnerProvider, OwnerSnapshot, PeerId, PortError, Receipt, Remote, SnapshotRow,
-    StateBackend, StateCodec, SurfaceRow, TypedOwner, CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT,
-    LIMITS, RESTORED_EVENT,
+    Floor, Floors, OwnerProvider, OwnerSnapshot, PanelOrigins, PeerId, PortError, Receipt, Remote,
+    SnapshotRow, StateBackend, StateCodec, SurfaceRow, TypedOwner, CATALOG_ID, CHROME_SOURCE,
+    DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -192,6 +192,16 @@ impl Live {
     /// The mark a batch with its definition carries (D-125).
     fn restored(&self) -> Option<bool> {
         self.row.restored.then_some(true)
+    }
+
+    /// Who drew what stands there, as such a batch says it (A2UI/AD-19).
+    fn origin(&self) -> Option<A2uiPanelOrigin> {
+        self.row.origins.shown().cloned()
+    }
+
+    /// Whether that is what a saved state says.
+    fn from_saved(&self) -> Option<bool> {
+        self.row.origins.saved.is_some().then_some(true)
     }
 }
 
@@ -906,7 +916,8 @@ fn full_batch(
         slot: live.slot(),
         restored: live.restored(),
         turn,
-        origin: live.row.origin.clone(),
+        origin: live.origin(),
+        from_saved: live.from_saved(),
     }
 }
 
@@ -916,6 +927,7 @@ fn for_an_agent(batch: A2uiBatchVm) -> A2uiBatchVm {
     A2uiBatchVm {
         turn: None,
         origin: None,
+        from_saved: None,
         ..batch
     }
 }
@@ -931,6 +943,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         restored: None,
         turn: None,
         origin: None,
+        from_saved: None,
     }
 }
 
@@ -1771,13 +1784,19 @@ impl Store {
             },
             restored: previous.is_some_and(|live| live.row.restored),
             unread_restore: previous.map_or(0, |live| live.unread_restore(caller)),
-            // What was told of the panel before stays; this call fills what is
-            // still open.
-            origin: origin::together([
-                previous.and_then(|live| live.row.origin.clone()),
-                by_t3,
-                said.flatten(),
-            ]),
+            origins: PanelOrigins {
+                // What was told of the panel before stays; this call fills what
+                // is still open.
+                own: origin::together([
+                    previous.and_then(|live| live.row.origins.own.clone()),
+                    by_t3,
+                    said.flatten(),
+                ]),
+                // Its agent draws it, so it is what a saved state left no more.
+                saved: previous
+                    .filter(|_| caller == Caller::Person && !redraw)
+                    .and_then(|live| live.row.origins.saved.clone()),
+            },
         };
         changes.push(Change::PutSurface(row.clone()));
         let held = previous.map_or(0, |live| live.deltas_held);
@@ -1858,7 +1877,8 @@ impl Store {
                 slot: live.slot(),
                 restored: live.restored(),
                 turn: batch_turn,
-                origin: live.row.origin.clone(),
+                origin: live.origin(),
+                from_saved: live.from_saved(),
             }
         };
         let output = SurfaceUpsertOutput {
@@ -1998,6 +2018,7 @@ impl Store {
             restored: None,
             turn: batch_turn,
             origin: None,
+            from_saved: None,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -2655,6 +2676,7 @@ impl Store {
                 restored: None,
                 turn: batch_turn,
                 origin: None,
+                from_saved: None,
             },
             false,
         );
@@ -2813,9 +2835,10 @@ impl Store {
             // No replica says who drew it. A document of another device's is
             // not what was drawn here, so what was told of that one is not told
             // of this.
-            origin: local
+            origins: local
                 .filter(|_| same_doc)
-                .and_then(|live| live.row.origin.clone()),
+                .map(|live| live.row.origins.clone())
+                .unwrap_or_default(),
         };
         // Another document in the place of the one an agent here has a token of,
         // or where its panel was until it was dismissed:
@@ -2933,7 +2956,8 @@ impl Store {
                 slot: live.slot(),
                 restored: live.restored(),
                 turn: batch_turn,
-                origin: live.row.origin.clone(),
+                origin: live.origin(),
+                from_saved: live.from_saved(),
             }
         } else {
             full_batch(&live, state, self.catalogs, batch_turn)

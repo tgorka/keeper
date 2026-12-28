@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::origin::A2uiPanelOrigin;
+use crate::origin::PanelOrigins;
 use crate::saved::KeptWhy;
 
 /// The codec every stored blob is written by.
@@ -208,10 +208,9 @@ pub struct SurfaceRow {
     /// been seen to read; 0, there is none. Until it is read the agent changes
     /// nothing (D-125). Local only.
     pub unread_restore: u64,
-    /// Who drew it, as it was told; `None`, not known (A2UI/AD-19). Local only,
-    /// and one that cannot be read is not known: it takes nothing of the
-    /// surface with it.
-    pub origin: Option<A2uiPanelOrigin>,
+    /// Who drew it, as it was told (A2UI/AD-19). Local only, and one that cannot
+    /// be read is not known: it takes nothing of the surface with it.
+    pub origins: PanelOrigins,
 }
 
 /// A surface's state snapshot: the codec's bytes and the version they hold.
@@ -280,7 +279,7 @@ pub struct KeptState {
     pub kept_at_ms: u64,
     pub wire_authored: bool,
     /// Who drew it, as it was told.
-    pub origin: Option<A2uiPanelOrigin>,
+    pub origins: PanelOrigins,
     pub content: KeptContent,
     /// Present for a [`KeptWhy::RestoredOver`] backup that returned an `undo`
     /// id: the originating surface's post-restore `(epoch, definition_rev,
@@ -375,8 +374,8 @@ pub struct KeptWhole {
     pub state: Option<String>,
     /// A snapshot and the deltas after it, in order.
     pub blobs: Vec<Vec<u8>>,
-    /// Who drew it, as it was told; `None` also where that cannot be read.
-    pub origin: Option<A2uiPanelOrigin>,
+    /// Who drew it, as it was told: nothing also where that cannot be read.
+    pub origins: PanelOrigins,
     /// The queried [`TypedOwner`]'s unsent typed text as JSON, if any was kept
     /// with this state; always `None` for any other owner.
     pub typed: Option<String>,

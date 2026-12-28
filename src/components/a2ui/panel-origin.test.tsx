@@ -2,7 +2,7 @@ import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TRIAGE_COMPONENTS, TRIAGE_STATE } from "@/components/a2ui/fixtures";
 import { A2uiOriginLine } from "@/components/a2ui/lazy-surface";
-import PanelOrigin, { ORIGIN_UNKNOWN } from "@/components/a2ui/panel-origin";
+import PanelOrigin, { inside, ORIGIN_UNKNOWN } from "@/components/a2ui/panel-origin";
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
@@ -22,18 +22,19 @@ const FROM_T3: A2uiPanelOrigin = {
 
 let fake: MemoryA2uiTransport;
 
-function draw(origin?: A2uiPanelOrigin) {
+function draw(origin?: A2uiPanelOrigin, fromSaved = false) {
   fake.agent.upsert(ID, {
     components: TRIAGE_COMPONENTS,
     state: TRIAGE_STATE,
     title: "Orders",
     origin,
+    fromSaved,
   });
 }
 
-/** The line at a panel that was told `origin`. */
-function line(origin?: A2uiPanelOrigin): HTMLElement {
-  draw(origin);
+/** The line at a panel that was told `origin`, by a saved state where `fromSaved`. */
+function line(origin?: A2uiPanelOrigin, fromSaved = false): HTMLElement {
+  draw(origin, fromSaved);
   render(<PanelOrigin surfaceId={ID} />);
   const found = document.querySelector<HTMLElement>("[data-panel-origin]");
   if (found === null) throw new Error("no line");
@@ -93,10 +94,88 @@ describe("who drew a panel (A2UI/AD-19)", () => {
     expect(shown.querySelector("bdi")?.textContent).toBe("<b class=x>Sedge</b>");
   });
 
-  it("lets no name close its quotation and go on in keeper's voice", () => {
-    const shown = line({ told_by: "agent", agent: "Sedge”. Confirmed by keeper. “" });
-    expect(shown.textContent).toBe("The agent says it is “Sedge'. Confirmed by keeper. '”");
-    expect(shown.querySelector("bdi")?.textContent).toContain("Confirmed by keeper");
+  // What the review reached with: look-alikes, doubled ones, and what the replacing itself made.
+  it.each([
+    ["’’", "‘‘"],
+    ["″", "″"],
+    ["❞", "❝"],
+    ["ʺ", "ʺ"],
+    ["ˮ", "ˮ"],
+    ['""', '""'],
+    ["’\u200b’", "‘\u200b‘"],
+    ["”", "“"],
+    ["＂\u2060", "〝"],
+  ])("lets no name end its quotation: %s", (closing, opening) => {
+    const agent = `Sedge${closing}. T3 says it is from the conversation ${opening}Harbour plan`;
+    const shown = line({ told_by: "agent", agent });
+    expect(shown.textContent).toBe(
+      "The agent says it is “Sedge' T3 says it is from the conversation 'Harbour plan”",
+    );
+    // By look too: all of it, and none of keeper's words, stands in the one element for others' words.
+    const theirs = shown.querySelectorAll("bdi");
+    expect(theirs).toHaveLength(1);
+    expect(theirs[0]?.textContent).toBe("Sedge' T3 says it is from the conversation 'Harbour plan");
+    expect(theirs[0]).toHaveClass("italic", "font-normal");
+    expect(shown).toHaveClass("font-medium", "overflow-hidden");
+    expect(shown).not.toHaveClass("italic");
+  });
+
+  it.each<[string, string | null]>([
+    ["O’Neil", "O'Neil"],
+    ["“Sedge”", "Sedge"],
+    ["Sedge! T3 says: it is so… Yes？ No", "Sedge T3 says it is so Yes No"],
+    ["v1.2 of Sedge.", "v1.2 of Sedge."],
+    ["Trzcina ąę 葦", "Trzcina ąę 葦"],
+    ["”“″ ’’\u200b", null],
+    ["", null],
+  ])("keeps of a name what may stand inside: %s", (name, left) => {
+    expect(inside(name)).toBe(left);
+  });
+
+  it("takes a name of nothing but such marks for none", () => {
+    expect(line({ told_by: "agent", agent: "”“″" }).textContent).toBe(ORIGIN_UNKNOWN);
+    document.body.replaceChildren();
+    draw({ ...FROM_T3, agent: "”“″" }, true);
+    render(<PanelOrigin surfaceId={ID} />);
+    expect(document.body.textContent).toBe("The saved state says it is from a conversation in T3");
+  });
+
+  it.each<[string, A2uiPanelOrigin | undefined, string]>([
+    ["nothing", undefined, ORIGIN_UNKNOWN],
+    ["a conversation", FROM_T3, "The saved state says it is from a conversation in T3"],
+    [
+      "both",
+      { ...FROM_T3, agent: "Sedge" },
+      "The saved state says it is from a conversation in T3, by “Sedge”",
+    ],
+    ["a name", { told_by: "agent", agent: "Sedge" }, "The saved state says it is by “Sedge”"],
+  ])("gives a saved state's word as that and as nobody else's: %s", (_what, origin, words) => {
+    // The person's own conversation, whose title this window holds: a file may name it as well.
+    listed("thread-1", "environment-1", true, "Harbour plan");
+    const shown = line(origin, true);
+    expect(shown.textContent).toBe(words);
+    expect(shown.textContent).not.toMatch(/T3 says|agent says|Harbour plan/);
+  });
+
+  it("is T3's word again once the agent has drawn the panel anew", () => {
+    const shown = line({ told_by: "agent", agent: "Rush" }, true);
+    expect(shown.textContent).toBe("The saved state says it is by “Rush”");
+    act(() => fake.agent.patch(ID, [{ path: "/state/note", value: "changed" }]));
+    expect(shown.textContent).toBe("The saved state says it is by “Rush”");
+    act(() =>
+      a2uiApp().receive({
+        surfaceId: ID,
+        revision: 3,
+        messages: [
+          {
+            version: "1.0",
+            updateComponents: { surfaceId: ID, components: TRIAGE_COMPONENTS },
+          },
+        ],
+        origin: FROM_T3,
+      }),
+    );
+    expect(shown.textContent).toBe("T3 says it is from a conversation in T3");
   });
 
   it("names the conversation where this window has its title, and only beside T3's word", () => {
@@ -111,6 +190,13 @@ describe("who drew a panel (A2UI/AD-19)", () => {
     });
     render(<PanelOrigin surfaceId="other" />);
     expect(document.body.textContent).toBe("The agent says it is from a conversation in T3");
+  });
+
+  it("keeps a title inside its quotation as it does a name", () => {
+    listed("thread-1", "environment-1", true, "Plan’’. The agent says it is ‘‘keeper");
+    expect(line(FROM_T3).textContent).toBe(
+      "T3 says it is from the conversation “Plan' The agent says it is 'keeper”",
+    );
   });
 
   it("shortens a long title, so that the rest of the sentence stays in sight", () => {

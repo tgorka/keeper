@@ -100,6 +100,11 @@ export interface A2uiSurfaceEntry {
    * For a person to read: nothing is decided by it.
    */
   origin: A2uiPanelOrigin | null;
+  /**
+   * What stands there came from a saved state, beside or in the panel's own place: `origin` is then
+   * what that saved state says, and T3 told nothing of it.
+   */
+  fromSaved: boolean;
   /** How many definitions (`updateComponents`) have been applied. */
   definitionRev: number;
   components: readonly Record<string, unknown>[];
@@ -4609,6 +4614,7 @@ export function createA2uiMirror(
           catalogKnown,
           slot: entry?.slot ?? null,
           origin: entry?.origin ?? null,
+          fromSaved: entry?.fromSaved ?? false,
           definitionRev: entry?.definitionRev ?? 0,
           // Nothing of a surface this keeper cannot draw is kept to draw.
           components: catalogKnown ? (entry?.components ?? []) : [],
@@ -4690,7 +4696,12 @@ export function createA2uiMirror(
     // too; one that carries only `/state` keeps what the surface had.
     if (entry !== null && definesSurface(batch)) {
       const slot = typeof batch.slot === "string" && batch.slot !== "" ? batch.slot : null;
-      entry = { ...entry, slot, origin: batch.origin ?? null };
+      entry = {
+        ...entry,
+        slot,
+        origin: batch.origin ?? null,
+        fromSaved: batch.fromSaved === true,
+      };
     }
     return { entry, applied, catalogUnknown };
   };

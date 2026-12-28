@@ -1073,7 +1073,7 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   was started by T3 its conversation counts and yours does not. What was told first stays, and a later upsert fills only what nobody said. It gives no right and
   no answer of keeper's depends on it; one that names nothing is refused with `INVALID_ARGUMENT` (`a2ui_origin`). It stays on that computer, but for the
   text of a saved state. No batch you follow carries it, and of another panel you never read it. In the text of your own panel stands what you said or were
-  told of, without the environment keeper added itself.
+  told of, without the environment keeper added itself, and nothing where the person put a saved state in its place: what that says is not yours.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
   (`a2uiKeptTtlMs`), for the person alone.
   A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.

@@ -7,6 +7,14 @@ import { describe, expect, it, vi } from "vitest";
  * wrapper's `React.lazy` asks for the chunk.
  */
 const requested = vi.hoisted(() => ({ count: 0 }));
+const logged = vi.hoisted(() => [] as string[]);
+
+vi.mock("@/lib/failure", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/failure")>()),
+  logFailure: (source: string) => () => {
+    logged.push(source);
+  },
+}));
 
 vi.mock("@/components/a2ui/surface-view", async (importOriginal) => {
   requested.count += 1;
@@ -14,7 +22,11 @@ vi.mock("@/components/a2ui/surface-view", async (importOriginal) => {
 });
 
 import { TRIAGE_COMPONENTS, TRIAGE_STATE, TRIAGE_SURFACE_ID } from "@/components/a2ui/fixtures";
-import { A2UI_CATALOG_UNKNOWN_SENTENCE, A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import {
+  A2UI_CATALOG_UNKNOWN_SENTENCE,
+  A2uiLazySurface,
+  A2uiOriginLine,
+} from "@/components/a2ui/lazy-surface";
 import { PANEL_REASON_TESTID } from "@/lib/panel-kinds";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { createA2uiMirror } from "@/lib/stores/a2ui-mirror";
@@ -79,5 +91,32 @@ describe("the lazy wrapper over a surface of a newer catalog (E03-REQ-21, E03-RE
     ).toBeInTheDocument();
     expect(requested.count).toBe(1);
     expect(screen.queryByText(A2UI_CATALOG_UNKNOWN_SENTENCE)).toBeNull();
+  });
+});
+
+describe("the lazy line that says who drew a surface (A2UI/AD-19)", () => {
+  it("takes nothing with it where it does not load, and is asked for again at the next panel", async () => {
+    const line = "@/components/a2ui/panel-origin";
+    vi.doMock(line, () => {
+      throw new Error("the chunk did not come");
+    });
+    const first = render(
+      <>
+        <p>the panel</p>
+        <A2uiOriginLine surfaceId="first" />
+      </>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(first.container.textContent).toBe("the panel");
+    expect(logged).toEqual(["a2ui.origin_line"]);
+
+    vi.doMock(line, () => ({
+      default: ({ surfaceId }: { surfaceId: string }) => <p>who drew {surfaceId}</p>,
+    }));
+    render(<A2uiOriginLine surfaceId="second" />);
+    expect(await screen.findByText("who drew second")).toBeInTheDocument();
+    vi.doUnmock(line);
   });
 });

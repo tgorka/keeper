@@ -8,7 +8,9 @@
 //! hides the words beside it.
 
 use keeper_a2ui_api::origin::SurfaceOriginInput;
-use keeper_a2ui_api::{reason, A2uiPanelOrigin, A2uiToldBy, LIMITS};
+use keeper_a2ui_api::{
+    reason, A2uiPanelOrigin, A2uiToldBy, PanelOrigins, SavedWord, SurfaceRow, LIMITS,
+};
 use serde_json::{Map, Value};
 
 use crate::error::A2uiError;
@@ -54,17 +56,20 @@ fn is_hidden(c: char) -> bool {
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
     )
 }
 
-/// A name as it is kept and shown: one line, a space for every run of spaces and
-/// controls, and nothing hidden. `None`: nothing is left of it.
+/// A name as it is kept: one line, a space for every run of spaces, blanks and
+/// controls, and nothing hidden. `None`: nothing is left of it. What could end the
+/// quotation it is shown in is the window's to take out (`panel-origin.tsx`), as
+/// for a conversation's title, which is never here.
 fn plain(name: &str) -> Option<String> {
     let mut read = String::with_capacity(name.len());
     for c in name.chars().filter(|c| !is_hidden(*c)) {
-        if c.is_whitespace() || c.is_control() {
+        if c.is_whitespace() || c.is_control() || c == '\u{2800}' {
             if !read.is_empty() && !read.ends_with(' ') {
                 read.push(' ');
             }
@@ -145,14 +150,40 @@ pub(crate) fn together(
     })
 }
 
-/// `origin` as the panel's own agent reads it: without the environment where
-/// keeper itself put it there, for no door is told which T3 keeper is connected to.
-pub(crate) fn for_its_agent(origin: A2uiPanelOrigin) -> A2uiPanelOrigin {
-    A2uiPanelOrigin {
+/// `origins` as the panel's own agent reads them: what it said or was told of,
+/// without the environment where keeper itself put it there, for no door is told
+/// which T3 keeper is connected to. What a saved state says is another's word, and
+/// for the person alone.
+pub(crate) fn for_its_agent(origins: &PanelOrigins) -> Option<A2uiPanelOrigin> {
+    let origin = origins.own.clone().filter(|_| origins.saved.is_none())?;
+    Some(A2uiPanelOrigin {
         t3_environment: origin
             .t3_environment
             .filter(|_| origin.told_by == A2uiToldBy::Agent),
         ..origin
+    })
+}
+
+/// What is known of the panel in `row` once a saved state is put in its place
+/// that says `word` of who drew it. `kept` is what the store itself knows of that
+/// state, where it kept it: nobody else writes there, so a panel put back as it
+/// stood is what it was, and what a file says is what the file says. A copy that
+/// was drawn from a saved state is one whatever is put in it: it has no agent.
+pub(crate) fn put_here(
+    row: &SurfaceRow,
+    word: Option<A2uiPanelOrigin>,
+    kept: Option<PanelOrigins>,
+) -> PanelOrigins {
+    let own = row.origins.own.clone();
+    match kept {
+        Some(kept) if !row.restored => PanelOrigins {
+            own: own.or(kept.own),
+            saved: kept.saved,
+        },
+        _ => PanelOrigins {
+            own,
+            saved: Some(SavedWord(word)),
+        },
     }
 }
 
@@ -217,6 +248,7 @@ mod tests {
             ("Se\u{200b}d\u{2066}ge\u{2069}\u{feff}", Some("Sedge")),
             ("Sedge\u{0}\u{7}\u{1b}[31m", Some("Sedge [31m")),
             ("S\u{e0041}e\u{ad}dge\u{fe0f}", Some("Sedge")),
+            ("Sedge\u{2800}\u{1bca1}\u{2800}Rush", Some("Sedge Rush")),
             ("Trzcina \u{105}\u{119}", Some("Trzcina \u{105}\u{119}")),
             ("\u{2028}\u{200f} \n", None),
             ("", None),

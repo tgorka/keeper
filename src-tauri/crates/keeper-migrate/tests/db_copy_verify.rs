@@ -223,7 +223,7 @@ fn seed_a2ui_db(data_dir: &Path) -> (PathBuf, i64) {
             panel_id: "0123456789abcdef0123456789abcdef".to_owned(),
             restored: false,
             unread_restore: 0,
-            origin: None,
+            origins: Default::default(),
         })])
         .expect("put surface");
     drop(backend);

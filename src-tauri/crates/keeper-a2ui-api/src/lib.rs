@@ -43,7 +43,7 @@ pub use batch::{
     A2uiUpdateDataModel, A2uiVersion,
 };
 pub use catalog::{Catalog, CATALOG_JSON, GRAPH_CATALOG_JSON};
-pub use origin::{A2uiPanelOrigin, A2uiToldBy};
+pub use origin::{A2uiPanelOrigin, A2uiToldBy, PanelOrigins, SavedWord};
 pub use ports::{
     strip_header, ActionRecord, Arrival, Change, Floor, Floors, KeptContent, KeptRow, KeptState,
     KeptWhole, OwnerProvider, OwnerSnapshot, PeerId, PortError, Receipt, Remote, RemoteCallback,

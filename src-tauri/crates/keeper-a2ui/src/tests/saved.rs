@@ -357,6 +357,12 @@ fn sha256_of(file: &Map<String, Value>) -> String {
     hex::encode(Sha256::digest(sorted(&Value::Object(rest)).as_bytes()))
 }
 
+/// `file` as whoever can write it makes it pass for keeper's: its digest anew.
+pub(super) fn sealed_as_keeper_does(mut file: Map<String, Value>) -> String {
+    file.insert("digest".to_owned(), json!(sha256_of(&file)));
+    Value::Object(file).to_string()
+}
+
 /// Every case of the shared vectors: the check's answer, and the restore that
 /// draws exactly what the check calls drawable and changes nothing otherwise.
 #[test]

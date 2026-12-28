@@ -44,4 +44,4 @@ slot?: string,
  * on a `/state`-only batch a renderer keeps what it last saw. Left out of
  * the operation's schema, as `newer_catalog` is.
  */
-restored?: boolean, turn?: number, origin?: A2uiPanelOrigin, };
+restored?: boolean, turn?: number, origin?: A2uiPanelOrigin, fromSaved?: boolean, };

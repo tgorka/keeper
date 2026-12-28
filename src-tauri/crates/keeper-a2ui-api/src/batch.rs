@@ -85,6 +85,14 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional)]
     pub origin: Option<A2uiPanelOrigin>,
+    // `true` where what stands in the surface came from a saved state, beside
+    // or in the surface's own place, until its agent draws it anew: `origin` is
+    // then what the saved state says and nobody's word else, T3's neither. On
+    // the batches `origin` is on, and like it never delivered to an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub from_saved: Option<bool>,
 }
 
 /// The A2UI protocol version every message names.
@@ -260,6 +268,7 @@ mod tests {
             restored: None,
             turn: None,
             origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -304,6 +313,7 @@ mod tests {
             restored: None,
             turn: None,
             origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert!(wire.get("title").is_none());
@@ -335,6 +345,7 @@ mod tests {
             restored: None,
             turn: None,
             origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -388,6 +399,7 @@ mod tests {
             restored: None,
             turn: None,
             origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["slot"], json!("graph/journey-finder-agent/v1"));
@@ -420,6 +432,7 @@ mod tests {
             restored: Some(true),
             turn: None,
             origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["restored"], json!(true));
@@ -456,6 +469,7 @@ mod tests {
             restored: None,
             turn: Some(42),
             origin: None,
+            from_saved: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["turn"], json!(42));
@@ -493,6 +507,7 @@ mod tests {
                 t3_environment: None,
                 t3_thread: Some("thread-1".to_owned()),
             }),
+            from_saved: Some(true),
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -500,17 +515,17 @@ mod tests {
             json!({"told_by": "t3", "t3_thread": "thread-1"})
         );
         assert!(!wire["messages"].to_string().contains("thread-1"));
+        assert_eq!(wire["fromSaved"], json!(true));
         assert_eq!(
             serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
             batch
         );
         let unknown = A2uiBatchVm {
             origin: None,
+            from_saved: None,
             ..batch
         };
-        assert!(serde_json::to_value(&unknown)
-            .expect("json")
-            .get("origin")
-            .is_none());
+        let unknown = serde_json::to_value(&unknown).expect("json");
+        assert!(unknown.get("origin").is_none() && unknown.get("fromSaved").is_none());
     }
 }
