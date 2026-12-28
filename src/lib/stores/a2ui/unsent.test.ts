@@ -96,8 +96,12 @@ describe("a press that fails", () => {
     expect(said()).toEqual(["birds"]);
   });
 
-  it("is told at once where nothing of it was sent", () => {
+  it("is told at once where nothing of it was sent, and counts up on a second refusal", () => {
     pressRefused(mirror, "birds");
-    expect(said()).toEqual(["birds"]);
+    const first = unsentOf(mirror).getState().birds;
+    expect(first).toBeGreaterThan(0);
+    pressRefused(mirror, "birds");
+    const second = unsentOf(mirror).getState().birds;
+    expect(second).toBeGreaterThan(first ?? 0);
   });
 });

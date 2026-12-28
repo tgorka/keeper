@@ -14,7 +14,7 @@ import {
   whyNoUndo,
 } from "@/lib/stores/a2ui/saved-states";
 import { a2uiApp, holdBeside } from "@/lib/stores/a2ui-app";
-import { broughtBack, showOnStone } from "@/lib/stores/a2ui-stone";
+import { broughtBack, isComing, showOnStone } from "@/lib/stores/a2ui-stone";
 import { A2UI_PANEL_KIND } from "@/lib/stores/a2ui-transport";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { hiddenViews } from "@/lib/stores/hidden-views";
@@ -53,6 +53,8 @@ const onScreen = (surfaceId: string): boolean =>
 
 /** What `Show` says where the panel went before it was pressed. */
 export const GONE_SENTENCE = "This panel is gone.";
+/** What `Show` says where a restored panel's batch has not reached this window yet. */
+export const COMING_SENTENCE = "This panel is still on its way.";
 
 export interface ShowAction {
   readonly label: string;
@@ -69,11 +71,12 @@ export async function wayTo(surfaceId: string): Promise<ShowAction | null> {
     if (onScreen(surfaceId)) return null;
     await new Promise((resolve) => setTimeout(resolve, LOOK_MS));
   }
-  return {
+  const show: ShowAction = {
     label: "Show",
     onClick: () => {
       if (a2uiApp().store.getState().surfaces[surfaceId] === undefined) {
-        toast(GONE_SENTENCE);
+        if (isComing(surfaceId)) toast(COMING_SENTENCE, { duration: UNDO_MS, action: show });
+        else toast(GONE_SENTENCE);
         return;
       }
       const { registry } = shellRegistryStore.getState();
@@ -85,6 +88,7 @@ export async function wayTo(surfaceId: string): Promise<ShowAction | null> {
       else if (!showOnStone(surfaceId)) goToView((beside?.id ?? "files") as PrimaryView, present);
     },
   };
+  return show;
 }
 
 /**
@@ -96,6 +100,7 @@ export async function sayOver({ text, undo, surfaceId }: Notice): Promise<void> 
     toast(text, { duration: UNDO_MS, action: { label: "Undo", onClick: once(undo) } });
     return;
   }
+  if (surfaceId !== undefined) broughtBack(surfaceId);
   const show = surfaceId === undefined ? null : await wayTo(surfaceId);
   toast(text, { duration: UNDO_MS, ...(show && { action: show }) });
 }

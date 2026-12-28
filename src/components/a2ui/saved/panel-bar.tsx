@@ -138,7 +138,7 @@ export default function PanelBar({
   useEffect(() => {
     if (drives !== null) tellSubject(surfaceId, subjectOf(drives));
   }, [surfaceId, drives]);
-  const unsent = useStore(unsentOf(a2uiApp()), (all) => all[surfaceId] === true);
+  const unsent = useStore(unsentOf(a2uiApp()), (all) => all[surfaceId] ?? 0);
   const used = () => barUsed(me);
 
   /** Closes the pane and gives the focus back to what opened it. */
@@ -210,8 +210,9 @@ export default function PanelBar({
           fields, but nothing is sent.
         </p>
       )}
-      {unsent && (
+      {unsent > 0 && (
         <p
+          key={unsent}
           role="alert"
           className="shrink-0 border-b border-border px-3 py-1.5 text-sm font-medium text-destructive"
         >

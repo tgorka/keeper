@@ -346,7 +346,9 @@ it("a click is not sent where the button says something else by the time it coul
     expect(mirror.store.getState().errors.map(({ code }) => code)).toEqual(
       label === "Send" ? [] : ["ACTION_FAILED"],
     );
-    expect(unsentOf(mirror).getState()[ID]).toBe(label === "Send" ? undefined : true);
+    expect(unsentOf(mirror).getState()[ID]).toEqual(
+      label === "Send" ? undefined : expect.any(Number),
+    );
   }
 });
 
@@ -362,7 +364,7 @@ it("a typed click on a panel Rust no longer holds is said where the panel still 
   expect(store.actions).toHaveLength(0);
   expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull();
   expect(mirror.store.getState().errors.map(({ code }) => code)).toEqual(["ACTION_FAILED"]);
-  expect(unsentOf(mirror).getState()[ID]).toBe(true);
+  expect(unsentOf(mirror).getState()[ID]).toBeGreaterThan(0);
 });
 
 it("a typed click let go under a lock stays silent", async () => {

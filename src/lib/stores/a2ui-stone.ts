@@ -8,7 +8,7 @@
 import { createStore } from "zustand/vanilla";
 import { landOnRiverNow } from "@/lib/places/requested-place";
 import { a2uiApp, heldBeside } from "@/lib/stores/a2ui-app";
-import type { A2uiMirrorState, A2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import type { A2uiMirror, A2uiMirrorState, A2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { isHostedSlot } from "@/lib/stores/a2ui-slots";
 
 export const AGENT_SURFACES_PLACE_ID = "agent-surfaces";
@@ -74,15 +74,17 @@ const COMES_MS = 3_000;
 /** Those that Rust has made at the person's word and no batch has named yet: until when, and whether they open. */
 const expected = new Map<string, { readonly untilMs: number; readonly opens: boolean }>();
 
-let watching: (() => void) | null = null;
+let watching: { readonly mirror: A2uiMirror; readonly stop: () => void } | null = null;
 
 /**
  * Notes from now on which surfaces come and go, for as long as the window is open. What is there as this begins
  * is not new: keeper cannot say when it came.
  */
 export function watchArrivals(): void {
-  if (watching !== null) return;
-  const { store } = a2uiApp();
+  const mirror = a2uiApp();
+  if (watching?.mirror === mirror) return;
+  watching?.stop();
+  const { store } = mirror;
   let known: ReadonlySet<string> | null = null;
   const look = ({ opened, surfaces }: A2uiMirrorState) => {
     // Closed and opened again, the stream brings what it had: only what this window never saw is new.
@@ -90,7 +92,10 @@ export function watchArrivals(): void {
     const now = new Set(Object.keys(surfaces));
     const was = known;
     known = now;
-    if (was === null) return;
+    if (was === null) {
+      for (const id of now) expected.delete(id);
+      return;
+    }
     const arrived = [...now].filter((id) => !was.has(id));
     const gone = [...was].filter((id) => !now.has(id));
     if (arrived.length === 0 && gone.length === 0) return;
@@ -110,7 +115,7 @@ export function watchArrivals(): void {
     if (opens !== undefined) openOnList(opens);
   };
   look(store.getState());
-  watching = store.subscribe(look);
+  watching = { mirror, stop: store.subscribe(look) };
 }
 
 /**
@@ -120,10 +125,20 @@ export function watchArrivals(): void {
 export function broughtBack(surfaceId: string, opens = false): void {
   if (a2uiApp().store.getState().surfaces[surfaceId] === undefined) {
     expected.set(surfaceId, { untilMs: Date.now() + COMES_MS, opens });
+    watchArrivals();
     return;
   }
   noNews(surfaceId);
   if (opens) openOnList(surfaceId);
+}
+
+/** Whether `surfaceId` was brought back by the person and its batch is still awaited. */
+export function isComing(surfaceId: string): boolean {
+  const one = expected.get(surfaceId);
+  if (one === undefined) return false;
+  if (Date.now() <= one.untilMs) return true;
+  expected.delete(surfaceId);
+  return false;
 }
 
 function noNews(surfaceId: string): void {
@@ -200,7 +215,7 @@ export function rememberScroll(of: string, top: number): void {
 
 /** Test-only. */
 export function resetA2uiStoneForTest(): void {
-  watching?.();
+  watching?.stop();
   watching = null;
   tops.clear();
   expected.clear();

@@ -10,7 +10,8 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { A2uiMirror, A2uiMirrorState, A2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 
-type Unsent = Readonly<Record<string, true>>;
+/** Sequence number of the last failed press per surface; absent when none failed. */
+type Unsent = Readonly<Record<string, number>>;
 
 interface Heard {
   readonly store: StoreApi<Unsent>;
@@ -28,11 +29,14 @@ function hear(mirror: A2uiMirror): Heard {
   const known = heard.get(mirror);
   if (known !== undefined) return known;
   const store = createStore<Unsent>(() => ({}));
+  let seq = 0;
   const say = (surfaceId: string, failed: boolean) =>
     store.setState((all) => {
-      if ((all[surfaceId] ?? false) === failed) return all;
+      if (!failed && !(surfaceId in all)) return all;
       const { [surfaceId]: _, ...others } = all;
-      return failed ? { ...others, [surfaceId]: true } : others;
+      if (!failed) return others;
+      seq += 1;
+      return { ...others, [surfaceId]: seq };
     }, true);
   /** Pressed, with no end yet. */
   const pressed = new Set<string>();

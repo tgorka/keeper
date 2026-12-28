@@ -26,7 +26,7 @@ vi.mock("@/lib/contributions/journey-companion-desktop", () => ({
 }));
 
 import { UNSENT_SENTENCE } from "@/components/a2ui/saved/panel-bar";
-import { GONE_SENTENCE, sayBeside } from "@/components/a2ui/saved/say";
+import { COMING_SENTENCE, GONE_SENTENCE, sayBeside } from "@/components/a2ui/saved/say";
 import { LIST_LEAD, NONE_OPEN } from "@/components/a2ui/stone-body";
 import { resetAskAboutForTest } from "@/components/graph-journey/ask-about";
 import type { ThreadAt } from "@/components/graph-journey/places/contract";
@@ -810,6 +810,30 @@ describe("what the person brings back", () => {
     vi.useRealTimers();
     expect(a2uiStoneStore.getState()).toMatchObject({ open: null, fresh: ["late"] });
   });
+
+  it("does not call a restored panel gone while its batch is still on its way", async () => {
+    startA2uiSurfaces();
+    onTheMap(<Elsewhere />);
+    await draws("birds");
+    await shows("late_copy");
+    expect(notice().head).toBe(COMING_SENTENCE);
+    expect(screen.getByText("Elsewhere")).toBeInTheDocument();
+    const again = notice().action as unknown as { label: string; onClick: () => void };
+    expect(again.label).toBe("Show");
+    await draws("late_copy");
+    await act(async () => again.onClick());
+    expect(await screen.findByRole("heading", { name: "late_copy" })).toBeInTheDocument();
+    // Once the wait is over and nothing came, Show says it is gone.
+    try {
+      await shows("never_came", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(Date.now() + 3_500);
+      });
+      expect(notice().head).toBe(GONE_SENTENCE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("a press that failed", () => {
@@ -956,7 +980,13 @@ describe("a press that was not sent", () => {
     await map.stand();
     fireEvent.change(await noteField(), { target: { value: "a private word" } });
     await act(async () => fireEvent.click(row(/^Send it/)));
-    expect(await screen.findByRole("alert")).toHaveTextContent(UNSENT_SENTENCE);
+    const first = await screen.findByRole("alert");
+    expect(first).toHaveTextContent(UNSENT_SENTENCE);
+    // A second refused press in a row mounts a fresh alert node so screen readers hear it again.
+    await act(async () => fireEvent.click(row(/^Send it/)));
+    const second = await screen.findByRole("alert");
+    expect(second).not.toBe(first);
+    expect(second).toHaveTextContent(UNSENT_SENTENCE);
     expect((await noteField()).value).toBe("a private word");
     expect(store.actions).toEqual([]);
     vi.mocked(console.error).mockRestore();
