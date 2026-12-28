@@ -117,6 +117,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "proposed texts review rendered inline on a folder stone, loaded only when opened from a folder with waiting texts (all-in-river E02-REQ-06)",
   },
+  {
+    name: "Drafts stone body",
+    module: /\/src\/components\/approval\/drafts-stone-body\.tsx$/,
+    reason:
+      "Approvals' own card of one draft on the Drafts stone, loaded only when one is opened (all-in-river E03-REQ-04)",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */
@@ -127,6 +133,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Rooms", module: /\/src\/lib\/places\/rooms\.tsx$/ },
   { name: "Messages", module: /\/src\/lib\/places\/messages\.tsx$/ },
+  { name: "Drafts", module: /\/src\/lib\/places\/drafts\.tsx$/ },
   { name: "Settings", module: /\/src\/lib\/places\/settings\.tsx$/ },
   { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },
   { name: "Notifications", module: /\/src\/lib\/places\/notifications\.tsx$/ },

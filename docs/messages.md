@@ -356,14 +356,20 @@ what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messages
   everybody in the room comes first and is never only counted. With several
   accounts in the room the person picks one. With none there is only Discard. What the person changes is kept while the
   window is open.
+- **On the map** the stone `Drafts` (`src/lib/places/drafts.tsx`, [river.md](river.md)) lists them and opens one whole: the same
+  card with the same store behind it (`src/components/approval/drafts-stone-body.tsx`). The person's own unsent text is listed
+  there too, and what a press does with it is Approvals' own code (`own-drafts.ts`): one list, one guard and one set of
+  sends on their way for both, since Approvals may stand over that stone. A list, a flag and the notice hold no word of
+  any of them. No agent's surface reaches this code (`src/test/a2ui-walls.test.ts`).
 - **What was read is what is sent.** A card remembers the account and the room as the person read them, and puts no other
   in their place. When the account left the room or signed out, Send is off until the person picks one. When the room's
   name, its network or how many are in it changed, Send is off until the person says that they looked again. The room is
   looked up again at the press of Send, and Rust sends only while the draft's address leads to that room on that account
   (`send_drafted`): nothing is held for Undo otherwise.
 - **Above the composer** (`src/components/chat/drafted/`). While a draft waits for the open room one line says so: whose it
-  is, how it begins and that it may have gone, where that is so. Its one action, *Open in Approvals*, goes to that draft
-  there, which is scrolled to and takes the keyboard. The line does nothing with the draft, and never writes into the
+  is, how it begins and that it may have gone, where that is so. Its one action, *Open the draft*, goes to that draft on
+  the Drafts stone (`openDraft` in `src/lib/open-draft.ts`). Without a healthy desktop River it is *Open in Approvals*, which
+  scrolls to the draft there and gives it the keyboard. The line does nothing with the draft, and never writes into the
   message field. The messages window has no Approvals: there the line says that the draft waits in keeper's main window.
 - **Sent once.** The page tells keeper `sending` before it sends, and keeper lets one begin: until it said yes nothing is
   sent. Then it calls `approve_draft`, with Undo Send as for every approved draft, and tells `sent` or `failed`.
@@ -375,7 +381,12 @@ what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messages
   sent or discarded, the person's own among them: a press meant for what stood there before would land on it. Nor does
   one count while Enter, Space or a pointer is held since before that. A click without a press, as a screen reader makes
   it, counts after the half second.
-- Notifications has one row for all of them, which leads to Approvals and holds none of their words.
+- Notifications has one row for all of them, which leads to the draft, or to the list where several wait, and holds none of
+  their words.
+- **The person's own draft on the stone** wants a fresh look before Send when its text, room or account changed elsewhere
+  while it stood there. Words that are not finished go into the draft as the person leaves it, however they do. Where
+  the draft changed meanwhile, or cannot be written, they are kept beside it (`useKeptDraft`) and stand in the field
+  again; where it was sent or thrown away, they become the room's draft anew.
 
 ## Bridged rooms and stand-ins
 

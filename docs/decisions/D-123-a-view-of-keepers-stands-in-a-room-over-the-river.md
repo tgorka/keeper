@@ -146,6 +146,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   before the view changes, where the question can be seen, and the way back stays until the file lets them go. Files has the entry as before without a healthy
   desktop River, for an entry with no active node, where the map does not know the node yet (`onMissing`), for whoever is in Files
   already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
+- **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on
+  this computer drafted and what the person did not send, and opens one in the stone's lazy body: `DraftedCard` of Approvals for
+  a program's, a card with the whole text for the person's own. **No approval is given from a place** still holds of a row, a
+  flag, an edge and a notice, which hold no word of a draft; the body is where its content can be read. What a press does
+  is one code with Approvals (`proposed-drafts.ts`, `own-drafts.ts`), and what is on its way is known to both, for the pane may
+  stand in a room over the stone. Under a room the body draws nothing, so one draft never has two cards. `openDraft` leads there
+  from the notice and the chat's line, by the rules of `openSetting`; `Open Approval Pane` goes on opening the view.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

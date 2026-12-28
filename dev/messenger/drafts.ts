@@ -2,9 +2,10 @@
  * Other programs' drafts without keeper's core (Companion E05 S5): the person's three operations over
  * a list held in memory, for the rig and the tests. The rules are Rust's (`keeper-messages`).
  *
- * The mock shell reads `?drafts=some`: two for the rig's one room and one for a room nobody is in.
- * Without it none waits.
+ * The mock shell reads `?drafts=some`: two for the rig's one room and one for a room nobody is in, and
+ * three the person wrote and did not send. Without it none waits.
  */
+import type { ApprovalDraftVm } from "@/lib/ipc/client";
 import type { CoreError } from "@/lib/ipc/gen/CoreError";
 import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
@@ -137,3 +138,68 @@ export function draftsFake(list: MessagesDraftVm[]) {
 const asked = new URLSearchParams(globalThis.location?.search ?? "").get("drafts");
 
 export const draftOperations = draftsFake(asked === "some" ? SOME() : []).operations;
+
+/** The person's own unsent text, as `list_pending_drafts` gives it and the composer's commands change it. */
+export function ownDraftsFake(list: ApprovalDraftVm[]) {
+  let drafts = list;
+  /** A room is called the same when its draft comes back (`Undo`). */
+  const rooms = [...list];
+  type Room = { accountId: string; roomId: string };
+  const isOf =
+    ({ accountId, roomId }: Room) =>
+    (one: ApprovalDraftVm) =>
+      one.accountId === accountId && one.roomId === roomId;
+  return {
+    list: () => drafts,
+    set: ({ body, ...room }: Room & { body: string }) => {
+      const known = drafts.find(isOf(room));
+      const named = known ?? rooms.find(isOf(room)) ?? { ...ownDraft(room.roomId, ""), ...room };
+      drafts = [
+        ...drafts.filter((one) => one !== known),
+        { ...named, body, updatedTs: Date.now() },
+      ];
+      return null;
+    },
+    remove: (room: Room) => {
+      drafts = drafts.filter((one) => !isOf(room)(one));
+      return false;
+    },
+  };
+}
+
+const ownDraft = (roomId: string, body: string, over: Partial<ApprovalDraftVm> = {}) => ({
+  accountId: "01J8ACCOUNTMOCKAAAAAAAAAAA",
+  accountUserId: "@harness:example.org",
+  hueIndex: 3,
+  roomId,
+  displayName: roomId,
+  network: null,
+  body,
+  updatedTs: Date.now() - HOUR / 2,
+  ...over,
+});
+
+const LONG = Array.from(
+  { length: 24 },
+  (_, at) =>
+    `${at + 1}. The harbor crew meets at the north pier, brings its own ropes and looks at every mooring before noon.`,
+).join("\n");
+
+export const ownDrafts = ownDraftsFake(
+  asked === "some"
+    ? [
+        ownDraft("!marta:example.org", "See you on Friday, and bring the", {
+          displayName: "Marta",
+        }),
+        ownDraft("!harbor-crew:example.org", LONG, {
+          displayName: "Harbor crew",
+          network: "Slack",
+          updatedTs: Date.now() - 5 * HOUR,
+        }),
+        ownDraft("!reading:example.org", "What about the second chapter?", {
+          displayName: "Reading group",
+          updatedTs: Date.now() - 30 * HOUR,
+        }),
+      ]
+    : [],
+);

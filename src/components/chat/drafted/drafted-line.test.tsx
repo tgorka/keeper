@@ -1,6 +1,7 @@
 /**
  * Another program's draft above the composer (Companion E05 S5): it says that there is one, and leads to
- * it in Approvals. Nothing here does anything with it or with the person's message.
+ * it on the Drafts stone of the map, or in Approvals without one. Nothing here does anything with it or
+ * with the person's message.
  */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -17,7 +18,9 @@ import { ApprovalPane } from "@/components/approval/approval-pane";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { invoke } from "@/lib/ipc/client";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
-import { primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
+import { requestedPlaceStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { riverFailureStore } from "@/lib/room/river-state";
+import { primaryViewStore, RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import { resetDraftedForTest, restForTest, useHasApprovals } from "@/lib/stores/proposed-drafts";
 import { draftFixture, draftsFake } from "../../../../dev/messenger/drafts";
 import { DraftedLine, IN_THE_MAIN_WINDOW, MAY_HAVE_GONE } from "./drafted-line";
@@ -47,6 +50,9 @@ const open = () => fireEvent.click(screen.getByRole("button", { name: "Open in A
 
 beforeEach(() => {
   resetDraftedForTest();
+  resetRequestedPlaceForTest();
+  // Without a River but where a test has one.
+  riverFailureStore.getState().setFailed(true);
   primaryViewStore.getState().setView("inbox");
   vi.mocked(invoke)
     .mockReset()
@@ -66,6 +72,8 @@ afterEach(() => {
   cleanup();
   resetDraftedForTest();
   resetCoreClientForTest();
+  resetRequestedPlaceForTest();
+  riverFailureStore.getState().setFailed(false);
 });
 
 it("stands in the draft's room alone, says whose it is and how it begins, and has one action", async () => {
@@ -127,6 +135,17 @@ it("opens that very draft in Approvals: scrolled to, and with the keyboard and a
   await line();
   act(() => primaryViewStore.getState().setView("approval"));
   expect(await screen.findByRole("article", { name: "For Team" })).not.toHaveFocus();
+});
+
+it("leads to the Drafts stone where there is a River, and says so", async () => {
+  riverFailureStore.getState().setFailed(false);
+  start(draftFixture("d1", { room: TEAM, text: "for the team" }));
+  render(<MainWindow />);
+  await line();
+  expect(screen.queryByRole("button", { name: "Open in Approvals" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Open the draft" }));
+  expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+  expect(requestedPlaceStore.getState().placeId).toBe("drafts");
 });
 
 it("says where Approvals is in a window that has none", async () => {

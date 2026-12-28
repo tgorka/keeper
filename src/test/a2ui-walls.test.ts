@@ -9,7 +9,9 @@
  *   no file under `src/components/a2ui/**`, `src/lib/stores/a2ui*` or `src/lib/stores/a2ui/**`
  *   (tests aside) imports a
  *   module whose path, or a binding whose name, says "approv", nor names the approval commands
- *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. A click's one
+ *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. The same holds of a
+ *   draft that waits to be sent, in Approvals and on the Drafts stone: its modules, `approve_draft` and
+ *   `messages.settle` (all-in-river E03-REQ-04). A click's one
  *   path is `a2ui.action_emit`.
  *
  * Read from the TypeScript syntax tree, as `feature-imports.test.ts` does, so formatting cannot
@@ -27,10 +29,14 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const RENDERER = /^src\/components\/a2ui\//;
 const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
-const APPROVAL = /approv/i;
+/** Approvals, and what sends or changes a draft that waits, also on the Drafts stone of the map (all-in-river E03-REQ-04). */
+const APPROVAL =
+  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|messenger\/drafts/i;
 const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "agent_session_approval_decide",
   "agent_approval_always_allow",
+  "approve_draft",
+  "messages.settle",
 ]);
 
 function walk(dir: string): string[] {
@@ -317,6 +323,24 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       "const decide = () => import(`@/lib/stores/agent-approvals`);",
       "imports @/lib/stores/agent-approvals",
     ],
+    [
+      CATALOG,
+      'import { DraftsStoneBody } from "@/components/approval/drafts-stone-body";',
+      "imports @/components/approval/drafts-stone-body",
+    ],
+    [
+      MIRROR,
+      'import { sendDrafted } from "@/lib/stores/proposed-drafts";',
+      "imports @/lib/stores/proposed-drafts",
+    ],
+    [
+      MIRROR,
+      'const stone = () => import("@/lib/stores/drafts-stone");',
+      "imports @/lib/stores/drafts-stone",
+    ],
+    [CATALOG, 'import { openDraft } from "@/lib/open-draft";', "imports @/lib/open-draft"],
+    [MIRROR, 'void invoke("approve_draft", {});', "names approve_draft"],
+    [MIRROR, 'void call("messages.settle", {});', "names messages.settle"],
   ])("fails when %s gains %s", (file, line, what) => {
     const violations = approvalViolations(mutated(file, line));
     expect(violations).toHaveLength(1);

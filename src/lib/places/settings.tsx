@@ -32,6 +32,7 @@ import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-ston
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
 import { type DriveFolder, findSettingsFolder, useDriveFolders } from "./drive-folders";
 import { publishPlace } from "./published";
+import { stoneScroll } from "./stone-scroll";
 
 const ID = "settings";
 
@@ -292,25 +293,12 @@ export function settingsVm({
   };
 }
 
-/** Captures both live Settings stone scroll offsets before drilling into a category. */
-function readSettingsStoneScroll(): { top: number; bodyTop: number } {
-  if (typeof document === "undefined") return { top: 0, bodyTop: 0 };
-  const stone = document.querySelector<HTMLElement>('[data-place-stone="settings"]');
-  if (stone === null) return { top: 0, bodyTop: 0 };
-  const scroller = stone.querySelector<HTMLElement>(".journey-face-scroller");
-  const body = stone.querySelector<HTMLElement>(".place-stone-body");
-  return {
-    top: Math.round(scroller?.scrollTop ?? 0),
-    bodyTop: Math.round(body?.scrollTop ?? 0),
-  };
-}
-
 const go: SettingsGo = {
   section(id) {
     openSetting(id);
   },
   category(id, from = `category:${id}`) {
-    const { top, bodyTop } = readSettingsStoneScroll();
+    const { top, bodyTop } = stoneScroll(ID);
     settingsStoneStore.getState().openCategory(id, from, top, bodyTop);
   },
   back() {
