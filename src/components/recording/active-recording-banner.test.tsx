@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ActiveRecordingBanner,
@@ -194,8 +194,7 @@ describe("ActiveRecordingBanner", () => {
 
   const SILENT = "“MacBook Air Microphone” sends no sound: your voice is missing.";
   const alarm = (kind: RecordingAlarmKind, quiet = false) => ({
-    warning: SILENT,
-    alarm: { kind, sinceEpochMs: 1_700_000_100_000, quiet },
+    alarm: { kind, message: SILENT, sinceEpochMs: 1_700_000_100_000, quiet },
   });
 
   it.each(["micSilent", "nothingHeard"] as const)("says in red that %s, with one press", (kind) => {
@@ -204,7 +203,7 @@ describe("ActiveRecordingBanner", () => {
     expect(said).toHaveTextContent(BANNER_ALARM_TITLES[kind]);
     expect(said).toHaveTextContent(SILENT);
     expect(screen.getByTestId("recording-alarm").className).toContain("bg-recording-red");
-    // One thing is said once: the amber line gives way to it.
+    // One thing is said once.
     expect(screen.queryByTestId("recording-warning")).toBeNull();
     const banner = container.querySelector('[data-slot="active-recording-banner"]');
     expect(banner?.className).toContain("border-recording-red");
@@ -220,6 +219,20 @@ describe("ActiveRecordingBanner", () => {
     expect(screen.getByTestId("recording-warning")).toHaveTextContent(
       `${BANNER_QUIETED} ${SILENT}`,
     );
+  });
+
+  it("keeps its own sentence beside another warning, red and amber", () => {
+    const both = (quiet: boolean) => ({ ...alarm("micSilent", quiet), warning: MIC_WARNING });
+    renderBanner(both(false));
+    expect(screen.getByTestId("recording-alarm")).toHaveTextContent(SILENT);
+    expect(screen.getByTestId("recording-alarm")).not.toHaveTextContent(MIC_WARNING);
+    expect(screen.getByTestId("recording-warning")).toHaveTextContent(MIC_WARNING);
+    cleanup();
+    renderBanner(both(true));
+    expect(screen.getAllByTestId("recording-warning").map((line) => line.textContent)).toEqual([
+      expect.stringContaining(SILENT),
+      expect.stringContaining(MIC_WARNING),
+    ]);
   });
 
   // --- The sticky warning variant (Story 19.4) -----------------------------

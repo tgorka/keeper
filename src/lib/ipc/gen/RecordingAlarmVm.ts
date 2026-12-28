@@ -6,6 +6,11 @@ import type { RecordingAlarmKind } from "./RecordingAlarmKind";
  */
 export type RecordingAlarmVm = { kind: RecordingAlarmKind, 
 /**
+ * The recorder's sentence: what is lost, and what helps. Its own, so that no other
+ * warning of the session takes its place, and gone with it.
+ */
+message: string, 
+/**
  * When it was said first (Unix epoch ms).
  */
 sinceEpochMs: number, 

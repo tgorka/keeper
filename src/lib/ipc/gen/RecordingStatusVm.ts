@@ -60,7 +60,7 @@ warning: string | null,
 /**
  * What this recording is losing right now, while it lasts: said again and again,
  * by a sound and in red, until the sound is back or the person says that it may be
- * so. `None` while nothing is lost. [`Self::warning`] carries the sentence.
+ * so. `None` while nothing is lost. [`Self::warning`] stands beside it.
  */
 alarm?: RecordingAlarmVm, 
 /**

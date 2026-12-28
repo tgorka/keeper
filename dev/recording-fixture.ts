@@ -122,9 +122,13 @@ export function recordingMockHandlers(
     if (audio === "silent") {
       setTimeout(() => {
         if (live.since === null) return;
-        live.warning =
-          "“MacBook Air Microphone” sends no sound: your voice is missing. The closed lid switches it off. Open the lid, or choose another microphone in System Settings › Sound › Input";
-        live.alarm = { kind: "micSilent", sinceEpochMs: Date.now(), quiet: false };
+        live.alarm = {
+          kind: "micSilent",
+          message:
+            "“MacBook Air Microphone” sends no sound: your voice is missing. The closed lid switches it off. Open the lid, or stop and start again with another microphone",
+          sinceEpochMs: Date.now(),
+          quiet: false,
+        };
       }, 3_350);
     }
     if (audio === "lost") {

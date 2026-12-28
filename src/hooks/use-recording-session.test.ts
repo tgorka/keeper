@@ -77,7 +77,7 @@ describe("useRecordingSession (Story 18.4 acknowledge)", () => {
   });
 
   it("quietAlarm() adopts what Rust answers", async () => {
-    const alarm = { kind: "micSilent" as const, sinceEpochMs: 1, quiet: true };
+    const alarm = { kind: "micSilent" as const, message: "m", sinceEpochMs: 1, quiet: true };
     mockStatus.mockResolvedValue(RECORDING);
     vi.mocked(recordingQuietAlarm).mockResolvedValue({ ...RECORDING, alarm });
     const { result } = renderHook(() => useRecordingSession());

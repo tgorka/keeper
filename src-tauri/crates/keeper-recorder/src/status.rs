@@ -164,8 +164,9 @@ pub fn fold_recording_event(
     if machine.apply(event).is_err() {
         return false;
     }
-    // Going on ends the warning that said why the session waited: the snapshot's goes
-    // with it, unless it is another one's by now (the disk guard's).
+    // Going on ends the warning that said why the session waited, and an alarm the one that
+    // said the last alarm was over: the snapshot's goes with it, unless it is another one's
+    // by now (the disk guard's).
     let settled = warned.filter(|_| machine.warning().is_none());
     // A session that waits for the person has to say so whatever it said before; one
     // that goes on says each thing once.
@@ -185,25 +186,26 @@ pub fn fold_recording_event(
         if settled.is_some() && snapshot.warning == settled {
             snapshot.warning = None;
         }
-        let alarmed = |snapshot: &RecordingStatusVm, kind, quiet| RecordingAlarmVm {
-            kind,
-            since_epoch_ms: snapshot
-                .alarm
-                .map_or_else(epoch_ms_now, |before| before.since_epoch_ms),
-            quiet,
+        let alarm = |snapshot: &mut RecordingStatusVm, kind, message, quiet| {
+            let before = snapshot.alarm.take();
+            snapshot.alarm = Some(RecordingAlarmVm {
+                kind,
+                message,
+                since_epoch_ms: before.map_or_else(epoch_ms_now, |one| one.since_epoch_ms),
+                quiet,
+            });
         };
-        let warning_onset = warning.and_then(|(alarm, message)| {
+        let warning_onset = warning.and_then(|(kind, message)| {
             let onset = snapshot.warning.as_ref() != Some(&message) || waits;
-            snapshot.warning = Some(message.clone());
-            if let Some(kind) = alarm {
+            match kind {
                 // It is said again, so its recorder has not heard that the person knows.
-                snapshot.alarm = Some(alarmed(&snapshot, kind, false));
+                Some(kind) => alarm(&mut snapshot, kind, message.clone(), false),
+                None => snapshot.warning = Some(message.clone()),
             }
-            (onset || alarm.is_some()).then_some((alarm, message))
+            (onset || kind.is_some()).then_some((kind, message))
         });
         if let Some((kind, message, quiet)) = changed {
-            snapshot.warning = Some(message);
-            snapshot.alarm = Some(alarmed(&snapshot, kind, quiet));
+            alarm(&mut snapshot, kind, message, quiet);
         }
         if let Some(message) = ended {
             snapshot.warning = Some(message);
@@ -644,13 +646,17 @@ pub(crate) mod tests {
             let alarm = snapshot.alarm.expect("an alarm");
             assert_eq!(alarm.kind, RecordingAlarmKind::MicSilent);
             assert!(!alarm.quiet);
-            assert_eq!(snapshot.warning.as_deref(), Some("“Mic” sends no sound"));
+            assert_eq!(alarm.message, "“Mic” sends no sound");
+            // Each keeps its own sentence.
+            assert!(snapshot
+                .warning
+                .is_some_and(|said| said.starts_with("microphone stopped")));
             assert_eq!(platform.calls().len(), 1 + times);
         }
         assert_eq!(platform.calls()[1].0, "Your voice is not being recorded");
 
         let since = |status: &Mutex<RecordingStatusVm>| {
-            let alarm = status_lock(status).alarm;
+            let alarm = status_lock(status).alarm.clone();
             alarm.map(|alarm| (alarm.since_epoch_ms, alarm.quiet))
         };
         let (began, _) = since(&status).expect("an alarm");
@@ -659,7 +665,7 @@ pub(crate) mod tests {
 
         // Now the computer is silent as well. It is one loss, and worse than they knew.
         assert!(fold(silent("nothingHeard")));
-        let alarm = status_lock(&status).alarm.expect("an alarm");
+        let alarm = status_lock(&status).alarm.clone().expect("an alarm");
         assert_eq!(alarm.kind, RecordingAlarmKind::NothingHeard);
         assert_eq!((alarm.since_epoch_ms, alarm.quiet), (began, false));
         assert_eq!(platform.calls()[4].0, "No sound is being recorded");
@@ -676,21 +682,22 @@ pub(crate) mod tests {
             let alarm = snapshot.alarm.expect("an alarm");
             assert_eq!(alarm.kind, RecordingAlarmKind::MicSilent);
             assert_eq!((alarm.since_epoch_ms, alarm.quiet), (began, quiet));
-            assert!(snapshot
-                .warning
-                .is_some_and(|said| said.ends_with("your voice is missing")));
+            assert!(alarm.message.ends_with("your voice is missing"));
         }
         assert_eq!(platform.calls().len(), 5);
 
         assert!(fold(RecordingEvent::WarningEnded {
             code: "micSilent".to_owned(),
             message: "“Mic” sends sound again".to_owned(),
-            seconds: Some(12.0),
         }));
         let snapshot = status_lock(&status).clone();
         assert_eq!(snapshot.alarm, None);
         assert_eq!(snapshot.warning.as_deref(), Some("“Mic” sends sound again"));
         assert_eq!(platform.calls().len(), 5, "good news interrupts nobody");
+
+        // It is lost again: what said that it is heard goes.
+        assert!(fold(silent("micSilent")));
+        assert_eq!(status_lock(&status).warning, None);
     }
 
     /// No alarm outlives what it is about.
@@ -712,7 +719,9 @@ pub(crate) mod tests {
                     event
                 ));
             }
-            assert_eq!(status_lock(&status).alarm, None);
+            let snapshot = status_lock(&status).clone();
+            assert_eq!(snapshot.alarm, None);
+            assert_eq!(snapshot.warning, None, "nor does its sentence stay behind");
         }
     }
 

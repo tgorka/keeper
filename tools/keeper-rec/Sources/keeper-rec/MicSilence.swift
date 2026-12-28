@@ -28,12 +28,18 @@ struct MicSilence {
     /// exact zeros until somebody speaks, and between two sentences.
     static let cancelled: Double = 20
     /// The longest that is ever waited, whatever was learned (`learned`).
-    static let longest: Double = 300
+    static let longest: Double = 120
     /// How often it is said again while it lasts and nobody says that they know.
     static let again: Double = 120
-    /// How long sound has to go on before the microphone counts as heard. A click
-    /// is no voice: it ends no alarm, and takes back no word of the person's.
+    /// How much sound makes the microphone count as heard. A click is no voice: it
+    /// ends no alarm, and takes back no word of the person's. Single words add up
+    /// (`amount`), and zeros take away a quarter of the time they last.
     static let heard: Double = 0.5
+    /// Two buffers of sound this near to each other are one sound.
+    static let together: Double = 0.25
+    /// Zeros that nobody was told of count as lost from this length on
+    /// (`silentSoFar`). Shorter ones are a pause in somebody's speech.
+    static let counts: Double = 20
 
     /// How long zeros may go on before they are said. `learned` is what the
     /// microphone has shown of itself.
@@ -73,8 +79,8 @@ struct MicSilence {
         let began: Double
         var lastSaid: Double
         var loss: Loss
-        /// Whether its end shows what the microphone is like (`learned`). Not where
-        /// the lid was closed, nor where another microphone took over.
+        /// Whether its end may show what the microphone is like (`learned`). Not
+        /// where the lid was closed, nor where another microphone took over.
         var teaches: Bool
         var isQuiet = false
     }
@@ -82,16 +88,22 @@ struct MicSilence {
     /// When the unbroken run of zeros that still goes on began.
     private(set) var since: Double?
     private var standing: Standing?
-    /// When the run of sound that goes on began, and its last buffer.
+    /// The last sound: when it began, its last buffer, and how much there was.
     private var soundSince: Double?
     private var lastSound: Double?
+    private var amount: Double = 0
+    /// The seconds of zeros that are over and counted.
+    private var lost: Double = 0
     /// Whether the microphone in use has been heard yet, and what it is.
     private var wasHeard = false
     private var isBluetooth = false
-    /// Twice the longest silence of this microphone that ended by itself: a noise
-    /// gate, or a person who mutes themselves while others speak. It is waited
-    /// for that long, so that nobody is called at every pause of theirs.
+    /// Twice the longest silence of this microphone that says what it is like: a
+    /// noise gate, or a person who mutes themselves while others speak. It is
+    /// waited for that long, so that nobody is called at every pause of theirs. One
+    /// the person knew of says that, or the second that ended. The first may as well
+    /// be a loss that they heard of here and mended, and the next one like it.
     private var learned: Double = 0
+    private var hasEnded = false
     /// Whether the lid had switched it off, and when that was looked at.
     private var isOff = false
     private var lookedAtLid: Double?
@@ -104,8 +116,10 @@ struct MicSilence {
         since = nil
         soundSince = nil
         lastSound = nil
+        amount = 0
         wasHeard = false
         learned = 0
+        hasEnded = false
         isOff = false
         lookedAtLid = nil
         standing?.teaches = false
@@ -158,19 +172,38 @@ struct MicSilence {
     }
 
     private mutating func hearSound(now: Double) -> Said? {
+        if standing == nil { lost += unsaid(now: now) }
         since = nil
-        if let last = lastSound, now - last > Self.heard { soundSince = nil }
-        let from = soundSince ?? now
-        soundSince = from
+        let gap = lastSound.map { now - $0 } ?? .infinity
+        amount =
+            gap <= Self.together ? min(Self.heard, amount + gap) : max(0, amount - gap / 4)
+        if gap > Self.heard || amount == 0 { soundSince = now }
         lastSound = now
-        guard now - from >= Self.heard else { return nil }
+        guard amount >= Self.heard else { return nil }
         wasHeard = true
         isOff = false
         guard let told = standing else { return nil }
         standing = nil
-        let seconds = from - told.began
-        if told.teaches { learned = min(Self.longest, max(learned, 2 * seconds)) }
+        let seconds = (soundSince ?? now) - told.began
+        lost += seconds
+        if told.teaches {
+            if told.isQuiet || hasEnded {
+                learned = min(Self.longest, max(learned, 2 * seconds))
+            }
+            hasEnded = true
+        }
         return .ended(seconds: seconds)
+    }
+
+    /// How long the zeros go on that nobody was told of, where that counts.
+    private func unsaid(now: Double) -> Double {
+        guard let since, now - since >= Self.counts else { return 0 }
+        return now - since
+    }
+
+    /// For how many seconds of the session so far the microphone sent nothing.
+    func silentSoFar(now: Double) -> Double {
+        lost + (standing.map { now - $0.began } ?? unsaid(now: now))
     }
 
     /// The person knows, and goes on without the microphone. Until it is heard

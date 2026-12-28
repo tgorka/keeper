@@ -22,12 +22,18 @@ pub const FROM_THE_START_BLUETOOTH: Duration = Duration::from_secs(6);
 /// two sentences, and a person listens for longer than that.
 pub const FILTERED: Duration = Duration::from_secs(20);
 /// The longest that is ever waited, whatever a microphone has shown of itself.
-pub const LONGEST: Duration = Duration::from_secs(300);
+pub const LONGEST: Duration = Duration::from_secs(120);
 /// How often it is said again while it lasts and nobody says that they know.
 pub const AGAIN: Duration = Duration::from_secs(120);
-/// How long sound has to go on before the microphone counts as heard. A click is no voice:
-/// it ends no alarm, and takes back no word of the person's.
+/// How much sound makes the microphone count as heard. A click is no voice: it ends no
+/// alarm, and takes back no word of the person's. Single words add up, and zeros take away a
+/// quarter of the time they last.
 pub const HEARD: Duration = Duration::from_millis(500);
+/// Two buffers of sound this near to each other are one sound.
+pub const TOGETHER: Duration = Duration::from_millis(250);
+/// Zeros that nobody was told of count as lost from this length on. Shorter ones are a pause
+/// in somebody's speech.
+pub const COUNTS: Duration = Duration::from_secs(20);
 
 /// How long zeros may go on before they are said, for a microphone by its name on the sound
 /// server.
@@ -48,10 +54,13 @@ pub fn patience(id: &str, was_heard: bool) -> Duration {
 pub struct Hearing {
     /// When the zeros that still come began.
     zeros_since: Option<Duration>,
-    /// The last run of sound: when it began, and when it was last heard.
+    /// The last sound: when it began, when it was last heard, and how much there was of it.
     run: Option<(Duration, Duration)>,
-    /// The last of those that went on for [`HEARD`].
+    amount: Duration,
+    /// The last of those that were enough ([`HEARD`]).
     heard: Option<(Duration, Duration)>,
+    /// The last zeros that are over and count as lost ([`COUNTS`]): from when to when.
+    silence: Option<(Duration, Duration)>,
 }
 
 impl Hearing {
@@ -60,24 +69,39 @@ impl Hearing {
             self.zeros_since.get_or_insert(at);
             return;
         }
-        self.zeros_since = None;
+        if let Some(since) = self.zeros_since.take() {
+            if at.saturating_sub(since) >= COUNTS {
+                self.silence = Some((since, at));
+            }
+        }
+        let gap = self.run.map(|(_, last)| at.saturating_sub(last));
+        self.amount = match gap {
+            Some(gap) if gap <= TOGETHER => HEARD.min(self.amount + gap),
+            Some(gap) => self.amount.saturating_sub(gap / 4),
+            None => Duration::ZERO,
+        };
         let from = match self.run {
-            Some((from, last)) if at.saturating_sub(last) <= HEARD => from,
+            Some((from, last)) if at.saturating_sub(last) <= HEARD && !self.amount.is_zero() => {
+                from
+            }
             _ => at,
         };
         self.run = Some((from, at));
-        if at.saturating_sub(from) >= HEARD {
+        if self.amount >= HEARD {
             self.heard = self.run;
         }
     }
 
     /// The same on the clock of whoever began `by` before this one.
     pub fn after(self, by: Duration) -> Self {
-        let later = |run: Option<(Duration, Duration)>| run.map(|(from, to)| (by + from, by + to));
+        let later =
+            |span: Option<(Duration, Duration)>| span.map(|(from, to)| (by + from, by + to));
         Self {
             zeros_since: self.zeros_since.map(|at| by + at),
             run: later(self.run),
+            amount: self.amount,
             heard: later(self.heard),
+            silence: later(self.silence),
         }
     }
 
@@ -136,7 +160,7 @@ struct Standing {
     began: Duration,
     last_said: Duration,
     loss: Loss,
-    /// Whether its end shows what the microphone is like. Not where another one took over.
+    /// Whether its end may show what the microphone is like. Not where another one took over.
     teaches: bool,
 }
 
@@ -147,11 +171,19 @@ pub struct SilenceAlarm {
     /// The person knows, and goes on without the microphone. Until it is heard again, and
     /// over a pause too: nothing was heard in one.
     is_known: bool,
-    /// The microphone in use, and twice the longest silence of it that ended by itself: a
-    /// noise gate, or a person who mutes themselves while others speak. It is waited for
-    /// that long, so that nobody is called at every pause of theirs.
+    /// The microphone in use, and twice the longest silence of it that says what it is like:
+    /// a noise gate, or a person who mutes themselves while others speak. It is waited for
+    /// that long, so that nobody is called at every pause of theirs. One the person knew of
+    /// says that, or the second that ended. The first may as well be a loss that they heard
+    /// of here and mended, and the next one like it.
     microphone: String,
     learned: Duration,
+    has_ended: bool,
+    /// The zeros that are over and counted, and until when they were.
+    lost: Duration,
+    counted: Duration,
+    /// When the zeros began that go on and that nobody was told of.
+    unsaid: Option<Duration>,
 }
 
 impl SilenceAlarm {
@@ -167,17 +199,22 @@ impl SilenceAlarm {
         if self.microphone != id {
             id.clone_into(&mut self.microphone);
             self.learned = Duration::ZERO;
+            self.has_ended = false;
             if let Some(standing) = &mut self.standing {
                 standing.teaches = false;
             }
         }
         if let Some((from, last)) = voice.heard {
             if self.standing.is_none_or(|standing| last > standing.began) {
-                self.is_known = false;
+                let was_known = std::mem::take(&mut self.is_known);
                 if let Some(standing) = self.standing.take() {
                     let lasted = from.saturating_sub(standing.began);
+                    self.count(standing.began, from);
                     if standing.teaches {
-                        self.learned = self.learned.max(2 * lasted).min(LONGEST);
+                        if was_known || self.has_ended {
+                            self.learned = self.learned.max(2 * lasted).min(LONGEST);
+                        }
+                        self.has_ended = true;
                     }
                     let seconds = lasted.as_secs_f64();
                     return Some(Said::Ended { seconds });
@@ -199,12 +236,17 @@ impl SilenceAlarm {
             }
             return None;
         }
+        if let Some((from, to)) = voice.silence {
+            self.count(from, to);
+        }
+        self.unsaid = voice.zeros_since;
         let began = voice.zeros_since?;
         let patience = patience(id, voice.was_heard()).max(self.learned);
         if now.saturating_sub(began) < patience {
             return None;
         }
         let loss = Loss::since(began, computer);
+        self.unsaid = None;
         self.standing = Some(Standing {
             began,
             last_said: now,
@@ -226,9 +268,31 @@ impl SilenceAlarm {
         Some(self.shown(loss))
     }
 
-    /// Nothing is recorded now, so nothing is lost, and whoever shows the alarm drops it.
-    pub fn pause(&mut self) {
+    /// Nothing is recorded from `now` on, so nothing is lost, and whoever shows the alarm
+    /// drops it.
+    pub fn pause(&mut self, now: Duration) {
+        self.lost = self.silent_so_far(now);
+        self.counted = now;
         self.standing = None;
+        self.unsaid = None;
+    }
+
+    /// For how long of the session so far the microphone sent nothing.
+    pub fn silent_so_far(&self, now: Duration) -> Duration {
+        let goes_on = match (&self.standing, self.unsaid) {
+            (Some(standing), _) => now.saturating_sub(standing.began),
+            (None, Some(since)) if now.saturating_sub(since) >= COUNTS => now.saturating_sub(since),
+            _ => Duration::ZERO,
+        };
+        self.lost + goes_on
+    }
+
+    /// Zeros that are over, once.
+    fn count(&mut self, from: Duration, to: Duration) {
+        if from >= self.counted {
+            self.lost += to.saturating_sub(from);
+            self.counted = to;
+        }
     }
 
     fn shown(&self, loss: Loss) -> Said {
@@ -255,49 +319,51 @@ pub fn how_long(seconds: f64) -> String {
 /// finished recording says of itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SilentTime {
-    /// When the silence that goes on was said, in epoch milliseconds.
-    since_ms: Option<u64>,
-    lost_ms: u64,
+    /// What the recorder counted, and when it said so, in epoch milliseconds.
+    seconds: f64,
+    said_ms: u64,
+    /// The silence goes on: until the recorder says more, it is as long as that ago.
+    goes_on: bool,
 }
 
 impl SilentTime {
     /// Fold one accepted event in.
     pub fn hear(&mut self, event: &RecordingEvent, now_ms: u64) {
         match event {
+            RecordingEvent::SilentSoFar { seconds } => {
+                self.seconds = *seconds;
+                self.said_ms = now_ms;
+            }
             RecordingEvent::Warning { code, .. } | RecordingEvent::WarningChanged { code, .. }
-                if alarm_of(code).is_some() =>
+                if alarm_of(code).is_some() && !self.goes_on =>
             {
-                self.since_ms.get_or_insert(now_ms);
+                self.goes_on = true;
+                self.said_ms = now_ms;
             }
-            RecordingEvent::WarningEnded { seconds, .. } => {
-                let Some(since) = self.since_ms.take() else {
-                    return;
-                };
-                // The recorder counts from the first zero, not from when it was said.
-                let lost = seconds.map_or_else(
-                    || now_ms.saturating_sub(since),
-                    |seconds| Duration::from_secs_f64(seconds.min(1e9)).as_millis() as u64,
-                );
-                self.lost_ms = self.lost_ms.saturating_add(lost);
-            }
-            // Whoever stops or pauses it ends the silence with it.
+            RecordingEvent::WarningEnded { .. } => self.goes_on = false,
+            // Whoever stops or pauses it ends the silence with it, and so does a recorder
+            // that dies and says no end of it.
             RecordingEvent::Paused | RecordingEvent::Stopping | RecordingEvent::Failed { .. } => {
-                if let Some(since) = self.since_ms.take() {
-                    self.lost_ms = self.lost_ms.saturating_add(now_ms.saturating_sub(since));
-                }
+                self.seconds = self.until(now_ms);
+                self.goes_on = false;
             }
             _ => {}
         }
     }
 
-    /// In whole seconds at the session's end; `None` where it was heard all along. A silence
-    /// that goes on is counted up to `now_ms`: a recorder that died said no end of it.
+    fn until(&self, now_ms: u64) -> f64 {
+        let more = if self.goes_on {
+            Duration::from_millis(now_ms.saturating_sub(self.said_ms)).as_secs_f64()
+        } else {
+            0.0
+        };
+        self.seconds + more
+    }
+
+    /// In whole seconds at the session's end; `None` where it was heard all along.
     pub fn seconds(&self, now_ms: u64) -> Option<u64> {
-        let still = self
-            .since_ms
-            .map_or(0, |since| now_ms.saturating_sub(since));
-        let lost = self.lost_ms.saturating_add(still);
-        Some(lost.div_ceil(1_000)).filter(|seconds| *seconds > 0)
+        let whole = Duration::try_from_secs_f64(self.until(now_ms)).ok()?;
+        Some(whole.as_millis().div_ceil(1_000) as u64).filter(|seconds| *seconds > 0)
     }
 }
 
@@ -411,14 +477,14 @@ mod tests {
         assert_eq!(bench.silent(10..900), [] as [u64; 0]);
 
         // Nothing is heard in a pause: they know still, and it is shown and not called out.
-        bench.alarm.pause();
+        bench.alarm.pause(at(900));
         bench.voice = Hearing::default();
         assert_eq!(bench.send(false, 1_000..1_900), [(1_003, known)]);
 
         // It was heard again, and is lost again: that is news.
         assert_eq!(bench.send(true, 1_900..1_901).len(), 1);
         assert_eq!(bench.alarm.quiet(), None);
-        assert_eq!(bench.silent(1_901..2_300).len(), 1);
+        assert_eq!(bench.silent(1_901..2_100), [2_021]);
     }
 
     #[test]
@@ -426,7 +492,7 @@ mod tests {
         let mut bench = Bench::new(DEVICE);
         assert_eq!(bench.silent(0..10), [3]);
         assert!(bench.alarm.quiet().is_some());
-        bench.alarm.pause();
+        bench.alarm.pause(at(10));
         bench.voice = Hearing::default();
         assert_eq!(bench.send(true, 20..30), []);
         assert_eq!(bench.silent(30..60), [50]);
@@ -443,11 +509,11 @@ mod tests {
             called.extend(bench.silent(from..from + 59));
             bench.send(true, from + 59..from + 60);
         }
-        assert_eq!(called, [21], "once, and no more");
-        // Longer than any before it is news, and nobody waits for more than five minutes.
+        assert_eq!(called, [21, 81], "and no more: the first may be a loss");
+        // Longer than any before it is news, and nobody waits for more than two minutes.
         assert_eq!(bench.silent(601..1_200)[0], 601 + 118);
         bench.send(true, 1_200..1_201);
-        assert_eq!(bench.silent(1_201..1_600), [1_501]);
+        assert_eq!(bench.silent(1_201..1_600)[0], 1_321);
         // Another microphone has shown nothing of itself, and the loss is the same.
         bench.id = "alsa_input.pci-Mic";
         bench.voice = Hearing::default();
@@ -456,6 +522,64 @@ mod tests {
             [(1_601, Said::Ended { seconds: 399.0 })]
         );
         assert_eq!(bench.silent(1_601..1_700), [1_621]);
+    }
+
+    #[test]
+    fn one_word_of_the_person_is_enough_to_learn_from() {
+        let mut bench = Bench::new(DEVICE);
+        bench.send(true, 0..1);
+        assert_eq!(bench.silent(1..60), [21]);
+        assert!(bench.alarm.quiet().is_some());
+        bench.send(true, 60..61);
+        assert_eq!(bench.silent(61..120), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn a_loss_that_the_person_mended_teaches_nothing() {
+        // Muted from the start, they hear of it, unmute, and lose it again much later.
+        let mut bench = Bench::new(DEVICE);
+        assert_eq!(bench.silent(0..150), [3, 123]);
+        bench.send(true, 150..2_400);
+        assert_eq!(bench.silent(2_400..2_430), [2_420]);
+    }
+
+    #[test]
+    fn single_words_add_up_and_clicks_do_not() {
+        let ends = |sound: u64| {
+            let mut bench = Bench::new(DEVICE);
+            assert_eq!(bench.silent(0..10), [3]);
+            (10..40).find(|second| {
+                for tenth in 0..10 {
+                    let at = at(*second) + Duration::from_millis(100 * tenth);
+                    bench.voice.hear(tenth < sound, at);
+                }
+                let said = bench.alarm.look(at(second + 1), DEVICE, &bench.voice, None);
+                matches!(said, Some(Said::Ended { .. }))
+            })
+        };
+        assert!(ends(4).is_some_and(|second| second < 13));
+        assert_eq!(ends(1), None);
+    }
+
+    #[test]
+    fn the_silent_time_counts_from_its_first_zero_and_what_nobody_was_told_of() {
+        let mut bench = Bench::new(DEVICE);
+        assert_eq!(bench.silent(0..150), [3, 123]);
+        assert_eq!(bench.alarm.silent_so_far(at(150)), at(150));
+        assert!(bench.alarm.quiet().is_some());
+        bench.send(true, 150..1_000);
+        assert_eq!(bench.alarm.silent_so_far(at(1_000)), at(150));
+        // It is waited for now, and stops before anybody is told.
+        assert_eq!(bench.silent(1_000..1_090), [] as [u64; 0]);
+        assert_eq!(bench.alarm.silent_so_far(at(1_090)), at(240));
+        bench.send(true, 1_090..2_000);
+        assert_eq!(bench.alarm.silent_so_far(at(2_000)), at(240));
+        // A pause in somebody's speech is no loss, and one of the recording neither.
+        assert_eq!(bench.silent(2_000..2_019), [] as [u64; 0]);
+        assert_eq!(bench.alarm.silent_so_far(at(2_019)), at(240));
+        bench.silent(2_019..2_050);
+        bench.alarm.pause(at(2_050));
+        assert_eq!(bench.alarm.silent_so_far(at(3_000)), at(290));
     }
 
     #[test]
@@ -507,16 +631,16 @@ mod tests {
             code: code.to_owned(),
             message: String::new(),
         };
-        let ended = |seconds| RecordingEvent::WarningEnded {
+        let ended = || RecordingEvent::WarningEnded {
             code: MIC_SILENT_CODE.to_owned(),
             message: String::new(),
-            seconds,
         };
         let known = || RecordingEvent::WarningChanged {
             code: MIC_SILENT_CODE.to_owned(),
             message: String::new(),
             quiet: true,
         };
+        let counted = |seconds| RecordingEvent::SilentSoFar { seconds };
         let lost = |events: &[(u64, RecordingEvent)]| {
             let mut time = SilentTime::default();
             for (at, event) in events {
@@ -524,31 +648,23 @@ mod tests {
             }
             time.seconds(300_000)
         };
-        assert_eq!(lost(&[(5, warning("micStalled")), (9, ended(None))]), None);
-        // Said again and again, it is one silence, and its recorder knows when it began.
-        let said = || (3, warning(MIC_SILENT_CODE));
+        assert_eq!(lost(&[(5, warning("micStalled")), (9, ended())]), None);
+        // Its recorder counts, from the first zero on.
+        let silent = || [(3, counted(3.0)), (3, warning(MIC_SILENT_CODE))];
+        let then = |more: &[(u64, RecordingEvent)]| lost(&[&silent(), more].concat());
+        assert_eq!(then(&[(200, counted(200.4)), (200, ended())]), Some(201));
+        assert_eq!(then(&[(200, known()), (210, ended())]), Some(3));
+        // One that is stopped says the count after it, one that dies says none.
+        assert_eq!(then(&[(63, RecordingEvent::Stopping)]), Some(63));
         assert_eq!(
-            lost(&[
-                said(),
-                (9, known()),
-                (123, warning(NOTHING_HEARD_CODE)),
-                (200, ended(Some(200.4)))
-            ]),
-            Some(201)
+            then(&[(63, RecordingEvent::Stopping), (63, counted(62.5))]),
+            Some(63)
         );
-        assert_eq!(lost(&[said(), (10, ended(None))]), Some(7));
-        assert_eq!(lost(&[said(), (63, RecordingEvent::Stopping)]), Some(60));
-        // A recorder that died said no end of it.
-        assert_eq!(lost(&[said()]), Some(297));
-        // What a person knows of is lost all the same.
+        assert_eq!(then(&[]), Some(300));
+        // Nobody was told of these.
         assert_eq!(
-            lost(&[
-                said(),
-                (13, RecordingEvent::Paused),
-                (50, known()),
-                (55, RecordingEvent::Stopping)
-            ]),
-            Some(15)
+            lost(&[(200, RecordingEvent::Stopping), (200, counted(90.0))]),
+            Some(90)
         );
     }
 }

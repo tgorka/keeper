@@ -155,7 +155,7 @@ final class MicSilenceTests: XCTestCase {
             said += raised(&alarm, from: from, to: from + 59, isCancelled: true)
             _ = sound(&alarm, at: from + 59)
         }
-        XCTAssertEqual(said, [21], "once, and no more")
+        XCTAssertEqual(said, [21, 81], "and no more: the first may have been a loss")
         // One that goes on for longer than any before it is news.
         XCTAssertEqual(raised(&alarm, from: 601, to: 800, isCancelled: true).count, 1)
         // Another microphone has shown nothing of itself.
@@ -164,12 +164,59 @@ final class MicSilenceTests: XCTestCase {
         XCTAssertEqual(raised(&alarm, from: 801, to: 820), [809])
     }
 
-    func testNobodyIsKeptWaitingForLongerThanFiveMinutes() {
+    func testOneWordOfThePersonIsEnoughToLearnFrom() {
+        var alarm = opened()
+        XCTAssertNil(sound(&alarm, at: 0))
+        XCTAssertEqual(raised(&alarm, from: 1, to: 60, isCancelled: true), [21])
+        XCTAssertNotNil(alarm.quiet())
+        XCTAssertNotNil(sound(&alarm, at: 60))
+        XCTAssertEqual(raised(&alarm, from: 61, to: 119, isCancelled: true), [])
+    }
+
+    func testNobodyIsKeptWaitingForLongerThanTwoMinutes() {
         var alarm = opened()
         XCTAssertEqual(raised(&alarm, from: 0, to: 100), [3])
         XCTAssertNotNil(alarm.quiet())
         XCTAssertNotNil(sound(&alarm, at: 3_600))
-        XCTAssertEqual(raised(&alarm, from: 3_601, to: 4_000), [3_901])
+        XCTAssertEqual(raised(&alarm, from: 3_601, to: 3_800), [3_721])
+    }
+
+    func testALossThatThePersonMendedTeachesNothing() {
+        // Muted from the start, they hear of it, unmute, and lose it again much later.
+        var alarm = opened()
+        XCTAssertEqual(raised(&alarm, from: 0, to: 150), [3, 123])
+        XCTAssertNotNil(sound(&alarm, at: 150))
+        XCTAssertEqual(raised(&alarm, from: 2_400, to: 2_420), [2_408])
+    }
+
+    func testSingleWordsAddUp() {
+        var alarm = opened()
+        XCTAssertEqual(raised(&alarm, from: 0, to: 10), [3])
+        var ended: Double?
+        for tenth in 0..<100 where ended == nil {
+            let now = 10 + Double(tenth) / 10
+            let said = alarm.hear(
+                isSilent: tenth % 10 >= 4, now: now, mayWarn: true, isCancelled: false)
+            if case .ended = said { ended = now }
+        }
+        XCTAssertLessThan(try XCTUnwrap(ended), 13, "four tenths of each second are a voice")
+    }
+
+    func testTheSilentTimeCountsFromItsFirstZeroAndWhatNobodyWasToldOf() {
+        var alarm = opened()
+        XCTAssertEqual(raised(&alarm, from: 0, to: 150), [3, 123])
+        XCTAssertEqual(alarm.silentSoFar(now: 150), 150)
+        XCTAssertNotNil(alarm.quiet())
+        XCTAssertNotNil(sound(&alarm, at: 150))
+        XCTAssertEqual(alarm.silentSoFar(now: 1_000), 150)
+        // It is waited for now, and stops before anybody is told.
+        XCTAssertEqual(raised(&alarm, from: 1_000, to: 1_090.5), [])
+        XCTAssertEqual(alarm.silentSoFar(now: 1_090), 240)
+        XCTAssertNil(sound(&alarm, at: 1_090))
+        XCTAssertEqual(alarm.silentSoFar(now: 2_000), 240)
+        // A pause in somebody's speech is no loss.
+        XCTAssertEqual(raised(&alarm, from: 2_000, to: 2_019), [])
+        XCTAssertEqual(alarm.silentSoFar(now: 2_019), 240)
     }
 
     func testNobodyCanKnowOfASilenceThatWasNotSaid() {
@@ -245,7 +292,7 @@ final class MicSilenceTests: XCTestCase {
 
     // MARK: - the lid, and the sound
 
-    func testAHeadsetInTheSocketIsNotTheLaptopsOwnMicrophone() {
+    func testAHeadsetInTheJackIsNotTheLaptopsOwnMicrophone() {
         let inner = Lid.internalMicrophone
         let headset = Lid.externalMicrophone
         XCTAssertEqual(inner, 0x696D_6963)

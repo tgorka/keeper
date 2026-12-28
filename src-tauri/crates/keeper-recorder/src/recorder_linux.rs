@@ -1036,8 +1036,13 @@ struct Session {
 
 impl Session {
     fn tell(&mut self, event: RecordingEvent) {
-        if event == RecordingEvent::Paused {
-            self.alarm.pause();
+        if matches!(
+            event,
+            RecordingEvent::Paused | RecordingEvent::Stopping | RecordingEvent::Failed { .. }
+        ) {
+            let now = self.began.elapsed();
+            self.alarm.pause(now);
+            self.tell_silent_so_far(now);
         }
         (self.tell)(event);
     }
@@ -1048,7 +1053,7 @@ impl Session {
             return;
         };
         let now = self.began.elapsed();
-        let by = now.saturating_sub(run.epoch.elapsed());
+        let by = run.epoch.saturating_duration_since(self.began);
         let computer = run.computer.as_ref().map(|ear| ear.heard(by));
         let voice = run.voice.heard(by);
         let said = self
@@ -1056,6 +1061,15 @@ impl Session {
             .look(now, &microphone.id, &voice, computer.as_ref());
         if let Some(said) = said {
             self.tell_silence(said, &microphone.name, computer.is_some());
+        }
+    }
+
+    /// What the finished recording says of itself: with each word of the alarm, and as the
+    /// recording stops or stands.
+    fn tell_silent_so_far(&mut self, now: Duration) {
+        let seconds = self.alarm.silent_so_far(now).as_secs_f64();
+        if seconds > 0.0 {
+            (self.tell)(RecordingEvent::SilentSoFar { seconds });
         }
     }
 
@@ -1075,13 +1089,18 @@ impl Session {
                  again with another microphone"
             )
         };
+        self.tell_silent_so_far(self.began.elapsed());
         match said {
             Said::Raised(loss) => self.warn(loss.code(), what(loss)),
-            Said::Changed { loss, is_known } => self.tell(RecordingEvent::WarningChanged {
-                code: loss.code().to_owned(),
-                message: what(loss),
-                quiet: is_known,
-            }),
+            Said::Changed { loss, is_known } => {
+                let (code, message) = (loss.code(), what(loss));
+                tracing::warn!(target: "keeper::recording", code, is_known, "it goes on: {message}");
+                self.tell(RecordingEvent::WarningChanged {
+                    code: code.to_owned(),
+                    message,
+                    quiet: is_known,
+                });
+            }
             Said::Ended { seconds } => {
                 let message = format!(
                     "“{name}” sends sound again. Your voice is missing from {}",
@@ -1091,7 +1110,6 @@ impl Session {
                 self.tell(RecordingEvent::WarningEnded {
                     code: MIC_SILENT_CODE.to_owned(),
                     message,
-                    seconds: Some(seconds),
                 });
             }
         }

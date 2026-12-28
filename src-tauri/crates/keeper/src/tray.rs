@@ -1148,7 +1148,7 @@ fn render_recording(
 /// macOS may keep every notification back while the screen is recorded. The menu bar stays,
 /// and a template glyph has no colour to warn with, so it is words that say it.
 fn alarm_title(snapshot: &RecordingStatusVm) -> Option<&'static str> {
-    let alarm = snapshot.alarm.filter(|alarm| !alarm.quiet)?;
+    let alarm = snapshot.alarm.as_ref().filter(|alarm| !alarm.quiet)?;
     Some(match alarm.kind {
         RecordingAlarmKind::MicSilent => "Microphone silent",
         RecordingAlarmKind::NothingHeard => "No sound recorded",
@@ -1344,8 +1344,19 @@ fn status_line(snapshot: &RecordingStatusVm) -> String {
     // about a recording that is already safely on this disk. Two markers on one
     // line would read as one louder problem rather than two, so the more urgent
     // one takes the line.
+    //
+    // Among those, what is being lost right now comes first until the person knows of it,
+    // and what they know of comes last.
+    let alarm = snapshot.alarm.as_ref();
+    let lost = |quiet| {
+        alarm
+            .filter(|one| one.quiet == quiet)
+            .map(|one| one.message.as_str())
+    };
     match (
-        snapshot.warning.as_deref(),
+        lost(false)
+            .or(snapshot.warning.as_deref())
+            .or_else(|| lost(true)),
         durability_warning(&snapshot.durability),
     ) {
         (Some(message), _) => format_warning_line(&base, message),
@@ -1933,6 +1944,7 @@ mod tests {
         ] {
             let alarm = |quiet| RecordingAlarmVm {
                 kind,
+                message: "“Mic” sends no sound".to_owned(),
                 since_epoch_ms: 1,
                 quiet,
             };
@@ -1961,6 +1973,22 @@ mod tests {
             "⚠ Starting… — microphone disconnected — no microphone input"
         );
         assert!(snapshot.state.is_live(), "mic loss is still live/present");
+
+        // What is being lost now comes before it, until the person knows of that.
+        for (quiet, said) in [
+            (false, "“Mic” sends no sound"),
+            (true, "no microphone input"),
+        ] {
+            snapshot.alarm = Some(RecordingAlarmVm {
+                kind: RecordingAlarmKind::MicSilent,
+                message: "“Mic” sends no sound".to_owned(),
+                since_epoch_ms: 1,
+                quiet,
+            });
+            assert!(status_line(&snapshot).ends_with(said));
+        }
+        snapshot.warning = None;
+        assert!(status_line(&snapshot).ends_with("“Mic” sends no sound"));
     }
 
     /// A paused session is live and its line stands still: what is recorded, not how

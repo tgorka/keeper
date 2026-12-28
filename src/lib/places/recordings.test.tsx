@@ -484,8 +484,7 @@ describe("what Recordings says", () => {
       here({
         status: status({
           ...LIVE,
-          warning,
-          alarm: { kind, sinceEpochMs: NOW - 5_000, quiet },
+          alarm: { kind, message: warning, sinceEpochMs: NOW - 5_000, quiet },
         }),
       });
     const place = silent("micSilent", false);

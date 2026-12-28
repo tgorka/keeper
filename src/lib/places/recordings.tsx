@@ -629,18 +629,20 @@ function session(
     // What went wrong comes first, and where it goes after it: the strip on a folder's stone shows
     // the lead alone.
     lead:
-      alarm !== null && status.warning !== null
-        ? sentence(status.warning)
-        : warning === null
-          ? whither
-          : sentence(warning.text),
+      alarm !== null
+        ? sentence(alarm.message)
+        : warning !== null
+          ? sentence(warning.text)
+          : status.alarm !== undefined
+            ? sentence(status.alarm.message)
+            : whither,
     level: paused ? null : level,
     acts: [
       ...quiet,
       ...(canPause ? [{ ...flagAct, label: paused ? "Go on" : "Pause" }, finish] : [finish]),
     ],
     note:
-      warning !== null || alarm !== null
+      warning !== null || status.alarm !== undefined
         ? whither
         : clock !== undefined && !clock.canPause
           ? "A recording cannot be paused on this device yet."

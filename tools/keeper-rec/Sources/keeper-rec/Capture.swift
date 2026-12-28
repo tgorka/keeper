@@ -63,7 +63,8 @@
 // `{"event":"segmentClosed",…}`, the non-fatal
 // `{"event":"warning","code":…,"message":…}` (Story 19.4 — mic loss never
 // aborts the session), what became of a silent microphone's
-// (`warningChanged` with `quiet`, `warningEnded` with `seconds`; MicSilence.swift),
+// (`warningChanged` with `quiet`, `warningEnded`, `silentSoFar` with `seconds`;
+// MicSilence.swift),
 // and `{"event":"error","message":"…"}` — the host's
 // parser drops unknown extras, so event lines may carry a `path`.
 
@@ -1397,6 +1398,7 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
             isSilent: isSilent, now: now, mayWarn: sessionStarted && isAnnounced,
             isCancelled: echoCancellationActive, lastComputerSound: lastComputerSoundUptime,
             isLidClosed: isMicOff)
+        if said != nil { tellSilentSoFar() }
         switch said {
         case .raised(let loss):
             emitLog(
@@ -1416,11 +1418,17 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
                 "code": MicSilence.code,
                 "message": MicSilence.endedMessage(
                     deviceName: activeMicDeviceName, seconds: seconds),
-                "seconds": seconds,
             ])
         case nil:
             break
         }
+    }
+
+    /// What the finished recording says of itself: with each word of the alarm, so
+    /// that the host knows it should this process die, and as the recording stops.
+    private func tellSilentSoFar() {
+        let seconds = micSilence.silentSoFar(now: ProcessInfo.processInfo.systemUptime)
+        if seconds > 0 { emitEvent(["event": "silentSoFar", "seconds": seconds]) }
     }
 
     /// The alarm as the wire has it: what is lost, and what helps.
@@ -2232,6 +2240,7 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
         // same serial queue, so both stop paths — with an SCStream and without
         // one — see `stopping` set before anything finalizes.
         mediaQueue.async {
+            self.tellSilentSoFar()
             self.stopping = true
             // Story 19.4: the silence-fill has nothing more to pad.
             self.silenceTimer?.cancel()

@@ -247,10 +247,13 @@ export function ActiveRecordingBanner({
   // The sticky, non-dismissible session warning (Story 19.4): amber left
   // edge + a persistent warning line. `held` is the app's amber token (the
   // same one the denied-permission captions use).
-  const warning = status.warning;
-  // What is being lost right now, until the person says that they know.
+  // What is being lost right now is red, until the person says that they know, and has a
+  // sentence of its own: another warning stands under it.
   const alarm = status.alarm !== undefined && !status.alarm.quiet ? status.alarm : null;
-  const goesOnWithout = status.alarm?.quiet === true;
+  const warnings = [
+    ...(status.alarm?.quiet === true ? [`${BANNER_QUIETED} ${status.alarm.message}`] : []),
+    ...(status.warning === null ? [] : [status.warning]),
+  ];
 
   // Story 41.6: the durability line. `status.durability` is the session's
   // never-regressing floor, computed in Rust from the ledger and the engine —
@@ -273,7 +276,7 @@ export function ActiveRecordingBanner({
       data-slot="active-recording-banner"
       className={cn(
         "shrink-0 border-l-[3px] bg-card px-6 py-3",
-        warning === null || alarm !== null ? "border-recording-red" : "border-held",
+        warnings.length === 0 || alarm !== null ? "border-recording-red" : "border-held",
       )}
     >
       {/* Assertive announcement of state + segment only (never the per-second
@@ -317,7 +320,7 @@ export function ActiveRecordingBanner({
             {/* Announced once: the sentence is the recorder's and stands while it repeats. */}
             <p role="alert" className="min-w-0 text-sm">
               <span className="block font-semibold">{BANNER_ALARM_TITLES[alarm.kind]}</span>
-              {warning !== null && <span className="text-muted-foreground">{warning}</span>}
+              <span className="text-muted-foreground">{alarm.message}</span>
             </p>
           </div>
           <Button type="button" variant="outline" onClick={onQuietAlarm}>
@@ -325,8 +328,9 @@ export function ActiveRecordingBanner({
           </Button>
         </div>
       )}
-      {warning !== null && alarm === null && (
+      {warnings.map((warning) => (
         <p
+          key={warning}
           role="alert"
           data-testid="recording-warning"
           className="mt-1.5 flex items-center gap-1.5 text-held text-xs"
@@ -336,9 +340,9 @@ export function ActiveRecordingBanner({
               note. The icon is the shape; the `sr-only` word is the state. */}
           <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" />
           <span className="sr-only">Warning</span>
-          {goesOnWithout ? `${BANNER_QUIETED} ${warning}` : warning}
+          {warning}
         </p>
-      )}
+      ))}
 
       {/* The durability line: quiet by design — muted, small, and outside every
           live region. It changes as segments commit and push, and announcing

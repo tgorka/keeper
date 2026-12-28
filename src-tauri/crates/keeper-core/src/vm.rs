@@ -3431,11 +3431,14 @@ pub enum RecordingAlarmKind {
 }
 
 /// A loss that is going on, as long as it goes on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RecordingAlarmVm {
     pub kind: RecordingAlarmKind,
+    /// The recorder's sentence: what is lost, and what helps. Its own, so that no other
+    /// warning of the session takes its place, and gone with it.
+    pub message: String,
     /// When it was said first (Unix epoch ms).
     #[ts(type = "number")]
     pub since_epoch_ms: u64,
@@ -3489,7 +3492,7 @@ pub struct RecordingStatusVm {
     pub warning: Option<String>,
     /// What this recording is losing right now, while it lasts: said again and again,
     /// by a sound and in red, until the sound is back or the person says that it may be
-    /// so. `None` while nothing is lost. [`Self::warning`] carries the sentence.
+    /// so. `None` while nothing is lost. [`Self::warning`] stands beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub alarm: Option<RecordingAlarmVm>,

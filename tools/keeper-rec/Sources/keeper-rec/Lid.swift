@@ -53,7 +53,7 @@ enum Lid {
 }
 
 extension AVCaptureDevice {
-    /// The microphone in the laptop itself. A headset in the headphone socket is
+    /// The microphone in the laptop itself. A headset in the headphone jack is
     /// "built in" to the system as well, and a closed lid does nothing to it: what
     /// the input listens to tells the two apart.
     var isLaptopsOwn: Bool {

@@ -191,10 +191,12 @@ loudly, and says it again:
   (RNNoise, Easy Effects), and for any on Linux that was heard before. A
   microphone that went away and that no other one took the place of counts as
   silent too.
-- **A microphone is learned.** One whose silence ended by itself is waited for
-  twice as long the next time, up to five minutes: a noise gate, or somebody who
-  mutes themselves while others speak, is no reason to call them at every pause.
-  Not where it was the lid, which is always said at once.
+- **A microphone is learned.** Once you have pressed *Record without microphone*
+  and it is heard again, or the second time that a silence ends, it is waited for
+  twice as long as that silence was, up to two minutes: a noise gate, or somebody
+  who mutes themselves while others speak, is no reason to call them at every
+  pause. The first silence teaches nothing, since you may have mended it. Nor does
+  the lid, which is always said at once.
 - **How.** A sound, a notification, the menu bar (another glyph, with *Microphone
   silent* beside it) and a red block in the recording's banner. macOS may keep
   notifications back while the screen is recorded, so the notification is never
@@ -204,8 +206,8 @@ loudly, and says it again:
 - **Again every two minutes**, until the microphone is heard, or you press
   **Record without microphone** in the banner, on the map or in the menu bar. Then
   the banner goes back to an amber line, and it is quiet until the microphone was
-  heard and is lost again, over a pause too. Heard is half a second of sound: a
-  click ends nothing.
+  heard and is lost again, over a pause too. Heard is half a second of sound, in
+  one or in single words: a click ends nothing.
 - **No sound at all.** When the computer has played nothing since either, or is
   not recorded, it says *No sound is being recorded*. Once the computer plays, the
   banner and the menu bar say that only the voice is missing, and call nobody
@@ -213,14 +215,16 @@ loudly, and says it again:
 - **Before the start.** With the lid closed and the laptop's own microphone
   chosen, or being the system default, the Recording view says so under the
   picker, and *Start* and *Restart* ask first, there and in a note: open the lid,
-  choose another microphone, or record without one. On the map the choices before
-  *Start* say it. A headset in the headphone socket is not the laptop's own
-  microphone. A start from the menu bar or by a hotkey is not held up by a
-  question nobody may see: it records, and the alarm comes at once.
+  choose another microphone, or record without one. The question sees the lid
+  open. On the map the choices before *Start* say it. A headset in the headphone
+  jack is not the laptop's own microphone. A start from the menu bar or by a
+  hotkey is not held up by a question nobody may see: it records, and the alarm
+  comes at once.
 - **Afterwards.** The finished recording says for how long the microphone sent no
-  sound, on its card and in its manifest (`microphoneSilentSeconds`). It is
-  written once, at the end, like the rest of the manifest: a recording that keeper
-  itself did not live to close does not say it.
+  sound, on its card and in its manifest (`microphoneSilentSeconds`): from the
+  first zero of each silence that was said, and of any that lasted twenty
+  seconds. It is written once, at the end, like the rest of the manifest: a
+  recording that keeper itself did not live to close does not say it.
 
 keeper never changes the microphone on its own, and a recording keeps the one it
 began with: choosing another in System Settings helps the next one, so the way

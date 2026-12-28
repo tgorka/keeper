@@ -939,10 +939,11 @@ mod tests {
     #[tokio::test]
     async fn a_person_who_knows_is_heard_by_the_sidecar() {
         let place = tempfile::tempdir().expect("place");
-        let script = "#!/bin/sh\nread start\necho '{\"event\":\"state\",\"state\":\"preflight\"}'\n\
+        let script =
+            "#!/bin/sh\nread start\necho '{\"event\":\"state\",\"state\":\"preflight\"}'\n\
              echo '{\"event\":\"state\",\"state\":\"recording\"}'\nn=0\nwhile read line; do\n\
              case \"$line\" in *quietMicAlarm*) n=$((n+1)); echo \
-             \"{\\\"event\\\":\\\"warningEnded\\\",\\\"code\\\":\\\"micSilent\\\",\\\"message\\\":\\\"$n\\\",\\\"seconds\\\":$n}\";;\n\
+             \"{\\\"event\\\":\\\"silentSoFar\\\",\\\"seconds\\\":$n}\";;\n\
              *stop*) exit 0;; esac\ndone\n";
         let sidecar = FakeSidecar::write("knows", script);
         let quiet = QuietAlarm::default();
@@ -958,23 +959,23 @@ mod tests {
             Box::new(move |event| drop(tell.send(event))),
         );
         let person = async move {
-            let mut ended = Vec::new();
-            while ended.len() < 2 {
+            let mut answers = Vec::new();
+            while answers.len() < 2 {
                 match told.recv().await.expect("a word") {
                     RecordingEvent::CaptureStarted => quiet.ask(),
-                    RecordingEvent::WarningEnded { seconds, .. } => {
-                        ended.push(seconds);
+                    RecordingEvent::SilentSoFar { seconds } => {
+                        answers.push(seconds);
                         quiet.ask();
                     }
                     _ => {}
                 }
             }
             let _ = stop.send(());
-            ended
+            answers
         };
-        let (session, ended) = tokio::join!(session, person);
+        let (session, answers) = tokio::join!(session, person);
         session.expect("ended");
-        assert_eq!(ended, [Some(1.0), Some(2.0)]);
+        assert_eq!(answers, [1.0, 2.0]);
     }
 
     #[cfg(unix)]

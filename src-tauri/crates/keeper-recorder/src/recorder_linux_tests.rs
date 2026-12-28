@@ -311,6 +311,15 @@ impl Live {
             .await;
     }
 
+    /// Until the recorder has said it so many times.
+    async fn until_said(&self, what: &str, times: usize, is_it: fn(&RecordingEvent) -> bool) {
+        self.until_so(what, |live| {
+            let kept = live.kept.lock().expect("kept");
+            kept.events.iter().filter(|event| is_it(event)).count() >= times
+        })
+        .await;
+    }
+
     async fn until_so(&self, what: &str, so: impl Fn(&Self) -> bool) {
         let from = Instant::now();
         while !so(self) {
@@ -655,6 +664,38 @@ async fn a_microphone_that_stops_sending_is_opened_again() {
     done.agree_on(1.0 + ran);
 }
 
+/// A microphone that is muted, and the switch that unmutes it.
+fn muted_room() -> (Room, Arc<AtomicBool>) {
+    let is_muted = Arc::new(AtomicBool::new(true));
+    let room = Room {
+        is_muted: Some(Arc::clone(&is_muted)),
+        ..Room::default()
+    };
+    (room, is_muted)
+}
+
+/// The answer of the recorder to a person who knows.
+fn is_known(event: &RecordingEvent) -> bool {
+    matches!(event, RecordingEvent::WarningChanged { quiet: true, .. })
+}
+
+fn is_alarm(event: &RecordingEvent) -> bool {
+    matches!(event, RecordingEvent::Warning { .. })
+}
+
+fn is_over(event: &RecordingEvent) -> bool {
+    matches!(event, RecordingEvent::WarningEnded { .. })
+}
+
+/// What the recorder counted at last.
+fn silent_seconds(events: &[RecordingEvent]) -> f64 {
+    let said = events.iter().rev().find_map(|event| match event {
+        RecordingEvent::SilentSoFar { seconds } => Some(*seconds),
+        _ => None,
+    });
+    said.expect("a count")
+}
+
 /// A muted microphone sends zeros without an end, and no sound server says that it is one.
 /// The person is told after three seconds, by what is lost: their voice, or every sound.
 /// A person who then speaks is told that they are heard.
@@ -663,43 +704,30 @@ async fn a_microphone_that_sends_only_zeros_is_said_out_loud() {
     let Some(format) = format_here() else { return };
     let heard = |computer, computer_is_quiet| async move {
         let place = tempfile::tempdir().expect("place");
-        let is_muted = Arc::new(AtomicBool::new(true));
+        let (room, is_muted) = muted_room();
         let room = Room {
-            is_muted: Some(Arc::clone(&is_muted)),
             computer_is_quiet,
-            ..Room::default()
+            ..room
         };
         let mut params = params(&place.path().join("s"), format);
         params.system_audio = computer;
         let from = Instant::now();
         let live = Live::start(room, params, format);
-        live.until_so("a warning", |live| live.warning().is_some())
-            .await;
+        live.until_said("an alarm", 1, is_alarm).await;
         assert!(from.elapsed() >= crate::silence::FROM_THE_START);
         assert_eq!(live.state(), SessionState::Recording, "it records on");
         // The person knows, and the recorder says that it heard them.
         live.quiet.ask();
-        live.until_so("an answer", |live| {
-            let kept = live.kept.lock().expect("kept");
-            kept.events
-                .iter()
-                .any(|event| matches!(event, RecordingEvent::WarningChanged { quiet: true, .. }))
-        })
-        .await;
+        live.until_said("an answer", 1, is_known).await;
         is_muted.store(false, Ordering::SeqCst);
-        let ended = |event: &RecordingEvent| matches!(event, RecordingEvent::WarningEnded { .. });
-        live.until_so("an end", |live| {
-            live.kept.lock().expect("kept").events.iter().any(ended)
-        })
-        .await;
+        live.until_said("an end", 1, is_over).await;
         let done = live.finish().await;
         assert_eq!(done.state, SessionState::Finalized);
+        let silent = silent_seconds(&done.events);
+        assert!((3.0..15.0).contains(&silent), "{silent}");
         let said = done.events.iter().filter_map(|event| match event {
             RecordingEvent::Warning { code, .. } => Some(code.clone()),
-            RecordingEvent::WarningEnded { code, seconds, .. } => {
-                assert!(seconds.is_some_and(|seconds| (3.0..10.0).contains(&seconds)));
-                Some(format!("{code} ended"))
-            }
+            RecordingEvent::WarningEnded { code, .. } => Some(format!("{code} ended")),
             _ => None,
         });
         said.collect::<Vec<_>>()
@@ -709,6 +737,38 @@ async fn a_microphone_that_sends_only_zeros_is_said_out_loud() {
     assert_eq!(alone, ["nothingHeard", "micSilent ended"]);
     assert_eq!(beside, ["micSilent", "micSilent ended"]);
     assert_eq!(both, ["nothingHeard", "micSilent ended"]);
+}
+
+/// Nothing is heard in a pause, so what the person said of the silence holds after it: it is
+/// shown again, once it is three seconds of the new run, and nobody is called.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_person_knows_of_a_silence_holds_over_a_pause() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let (room, is_muted) = muted_room();
+    let live = Live::start(room, params(&place.path().join("s"), format), format);
+    live.until_said("an alarm", 1, is_alarm).await;
+    live.quiet.ask();
+    live.until_said("an answer", 1, is_known).await;
+    live.control.pause().await.expect("paused");
+    let before = silent_seconds(&live.kept.lock().expect("kept").events);
+    assert!((3.0..15.0).contains(&before), "{before}");
+    seconds(2.0).await;
+    live.control.resume().await.expect("goes on");
+    let from = Instant::now();
+    live.until_said("the same", 2, is_known).await;
+    // Its microphone may have been open for a moment before this was answered.
+    assert!(
+        from.elapsed() >= Duration::from_millis(2_500),
+        "{:?}",
+        from.elapsed()
+    );
+    is_muted.store(false, Ordering::SeqCst);
+    live.until_said("an end", 1, is_over).await;
+    let done = live.finish().await;
+    assert_eq!(done.events.iter().filter(|one| is_alarm(one)).count(), 1);
+    let silent = silent_seconds(&done.events) - before;
+    assert!((3.0..15.0).contains(&silent), "without the pause: {silent}");
 }
 
 /// And one whose thread hangs passes nothing on, not even the end: what it gave until then

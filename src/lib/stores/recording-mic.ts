@@ -95,17 +95,25 @@ export function isMicSelectionAvailable(
   return sources.microphones.some((mic) => mic.id === deviceId);
 }
 
+/** Microphones as they are listed, for the Recording view and for the map. */
+type Microphones = Pick<RecordingSourcesVm, "microphones">;
+
+/** The microphone a start would take now: the picked one, or the system's default, if it is named. */
+export function microphoneTaken(deviceId: string | null, sources: Microphones | null) {
+  return sources?.microphones.find((mic) =>
+    deviceId === null ? mic.isDefault === true : mic.id === deviceId,
+  );
+}
+
 /**
- * The name of the microphone a start would take now, where it hears nothing: the picked one, or
- * the system's default, under a closed lid. `null` where it hears, and where nobody says.
+ * The name of the microphone a start would take now, where it hears nothing, under a closed lid.
+ * `null` where it hears, and where nobody says.
  */
 export function microphoneThatIsOff(
   deviceId: string | null,
-  sources: RecordingSourcesVm | null,
+  sources: Microphones | null,
 ): string | null {
-  const taken = sources?.microphones.find((mic) =>
-    deviceId === null ? mic.isDefault === true : mic.id === deviceId,
-  );
+  const taken = microphoneTaken(deviceId, sources);
   return taken?.isOff === true ? taken.name : null;
 }
 

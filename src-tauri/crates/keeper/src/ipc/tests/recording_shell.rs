@@ -1173,13 +1173,15 @@ fn a_finished_recording_says_how_long_the_microphone_was_silent() {
         let (mut sink, _) = mic_loss_sink(&folder);
         sink.handle(RecordingEvent::PreflightStarted);
         sink.handle(RecordingEvent::CaptureStarted);
-        for _ in 0..warnings {
+        for times in 0..warnings {
+            sink.handle(RecordingEvent::SilentSoFar {
+                seconds: f64::from(times) * 40.5,
+            });
             sink.handle(warning("micSilent"));
         }
         sink.handle(RecordingEvent::WarningEnded {
             code: "micSilent".to_owned(),
             message: "it sends sound again".to_owned(),
-            seconds: Some(40.5),
         });
         sink.handle(RecordingEvent::Stopping);
         sink.handle(RecordingEvent::Finalized);
@@ -1212,12 +1214,16 @@ async fn a_person_who_knows_quiets_the_live_recording() {
     let status = Arc::clone(&slot_lock(&slot).as_ref().expect("a run").status);
     status_lock(&status).alarm = Some(keeper_core::vm::RecordingAlarmVm {
         kind: keeper_core::vm::RecordingAlarmKind::MicSilent,
+        message: "it sends no sound".to_owned(),
         since_epoch_ms: 1,
         quiet: false,
     });
     crate::ipc::quiet_alarm(&slot);
     assert!(asked().await);
-    assert!(status_lock(&status).alarm.expect("an alarm").quiet);
+    assert!(status_lock(&status)
+        .alarm
+        .as_ref()
+        .is_some_and(|alarm| alarm.quiet));
     crate::ipc::quiet_alarm(&Mutex::new(None));
 }
 

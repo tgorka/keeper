@@ -32,6 +32,8 @@ vi.mock("@/lib/ipc/client", () => ({
       cameras: [],
     }),
   ),
+  // A recording of sound alone asks here which microphones there are, where nothing lists them.
+  recordingAudioSetup: vi.fn(() => Promise.resolve({ sources: [] })),
   // Story 42.5: the "Next session" card's Tags field completes over the one
   // tag vocabulary, so mounting the pane now reads it. An empty vocabulary is
   // this suite's world — nothing here is about completion.
@@ -166,6 +168,7 @@ import {
   openMicrophoneSettings,
   openScreenRecordingSettings,
   recordingAcknowledge,
+  recordingAudioSetup,
   recordingPermission,
   recordingRetitle,
   recordingSessionSummary,
@@ -179,8 +182,15 @@ import {
   requestScreenRecordingPermission,
   revealPath,
 } from "@/lib/ipc/client";
+import type { RecordingAudioSourceVm } from "@/lib/ipc/gen/RecordingAudioSourceVm";
 import type { RecordingDeviceVm } from "@/lib/ipc/gen/RecordingDeviceVm";
-import { LID_ANYWAY_LABEL, LID_TITLE, lidSentence } from "@/lib/recording-lid";
+import {
+  LID_ANYWAY_LABEL,
+  LID_READY_LABEL,
+  LID_READY_TITLE,
+  LID_TITLE,
+  lidSentence,
+} from "@/lib/recording-lid";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { notesFiltersStore, resetNotesFiltersStoreForTest } from "@/lib/stores/notes-filters";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
@@ -197,6 +207,7 @@ import {
   setMicEnabled,
 } from "@/lib/stores/recording-mic";
 import {
+  recordingSourceStore,
   recordingSources,
   resetRecordingSourceForTest,
   selectRecordingTarget,
@@ -543,6 +554,62 @@ describe("RecordingPane", () => {
     await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
     const [target, system, microphone] = mockStart.mock.calls[0];
     expect([target, system, microphone]).toEqual([{ kind: "audioOnly" }, false, true]);
+  });
+
+  it("sees that the lid is opened while it asks", async () => {
+    const press = await withMicrophones([OWN]);
+    press();
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(LID_TITLE);
+    act(() => {
+      const sources = recordingSources();
+      if (sources === null) throw new Error("no sources");
+      recordingSourceStore
+        .getState()
+        .setSources({ ...sources, microphones: [{ ...OWN, isOff: false }] });
+    });
+    expect(screen.getByRole("alertdialog")).toHaveTextContent(LID_READY_TITLE);
+    expect(mockStart).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: LID_READY_LABEL, hidden: false }));
+    await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
+    expect(mockStart.mock.calls[0][2]).toBe(true);
+  });
+
+  it("asks where nothing lists the microphones: a recording of sound needs no other grant", async () => {
+    mockFetch.mockResolvedValue({ ...DENIED, microphone: "granted" });
+    mockStart.mockResolvedValue({ ...IDLE_RECORDING_STATUS, sessionId: "one", linked: false });
+    const setup = vi.mocked(recordingAudioSetup);
+    const answer = (sources: RecordingAudioSourceVm[]) => ({
+      available: true,
+      sentence: null,
+      systemAudio: true,
+      sources,
+      destinations: [],
+      lastProfileId: null,
+    });
+    setup.mockResolvedValueOnce(answer([OWN]));
+    render(<RecordingPane />);
+    act(() => {
+      selectRecordingTarget({ kind: "audioOnly" });
+      setSystemAudioEnabled(false);
+    });
+    const start = () =>
+      fireEvent.click(screen.getByRole("button", { name: START_RECORDING_LABEL }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: START_RECORDING_LABEL })).toBeEnabled(),
+    );
+    expect(recordingSources()).toBeNull();
+    // Two presses are one start.
+    start();
+    start();
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(LID_TITLE);
+    fireEvent.click(screen.getByRole("button", { name: "Not yet" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(setup).toHaveBeenCalledTimes(1);
+    expect(mockStart).not.toHaveBeenCalled();
+    // Nobody is held up by a list that cannot be read.
+    setup.mockRejectedValueOnce(new Error("keeper's recorder does not answer"));
+    start();
+    await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
   });
 
   it("asks before Restart too", async () => {
