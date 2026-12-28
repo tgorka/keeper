@@ -57,7 +57,8 @@
   border: 1px solid var(--places-line);
   border-radius: 12px;
   padding: 14px 16px;
-  background: color-mix(in srgb, var(--river-pill) 94%, black);
+  /* Solid: the sentence that says why there is no stone stands under it. */
+  background: color-mix(in srgb, var(--river-jade-deep) 22%, black);
   color: var(--places-ink);
 }
 
