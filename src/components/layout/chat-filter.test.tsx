@@ -147,6 +147,9 @@ describe("the filter of Chats", () => {
       await screen.findByRole("menuitemcheckbox", { name: `Filter inbox to ${bob.userId}` }),
     );
     expect(chats()).toEqual(["Tides"]);
+    // The menu gives the focus back to its row as it goes.
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await act(() => new Promise((done) => setTimeout(done, 20)));
     expect(chips()).toEqual([`Clear ${bob.userId} filter`, "Clear Telegram filter"]);
     const groups = await open();
     const on = (name: string) => groups.getByRole("button", { name, pressed: true });
