@@ -22,9 +22,11 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     // Global DND toggle (Story 10.2): default off, capture the set call.
     dndGetGlobal: vi.fn(() => Promise.resolve(false)),
     dndSetGlobal: vi.fn(() => Promise.resolve()),
+    incognitoGetAccount: vi.fn(() => Promise.resolve(null)),
   };
 });
 
+import { AccountDialogs } from "@/components/account/account-dialogs";
 import { SHARE_QR_ALT, SHARE_SHEET_TITLE } from "@/components/account/account-share-sheet";
 import {
   CHANGE_KEEPER_ACCOUNT_TITLE,
@@ -33,15 +35,15 @@ import {
   KEEPER_ACCOUNT_TITLE,
   KeeperAccountDialog,
 } from "@/components/account/keeper-account-dialog";
+import { AccountFooter } from "@/components/layout/account-footer";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import {
-  AccountFooter,
   ADD_KEEPER_ACCOUNT_LABEL,
   ADD_MATRIX_ACCOUNT_LABEL,
   CHANGE_KEEPER_ACCOUNT_LABEL,
   SHARE_KEEPER_ACCOUNT_LABEL,
-} from "@/components/layout/account-footer";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { dndGetGlobal, dndSetGlobal } from "@/lib/ipc/client";
+} from "@/lib/account-acts";
+import { dndGetGlobal, dndSetGlobal, incognitoGetAccount } from "@/lib/ipc/client";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
@@ -75,8 +77,9 @@ function renderFooter(collapsed = false) {
   return render(
     <TooltipProvider>
       <AccountFooter collapsed={collapsed} />
-      {/* Mounted at the app root in the app; here beside the footer that opens it. */}
+      {/* Mounted at the app root and by the shell in the app; here beside the footer that opens them. */}
       <KeeperAccountDialog />
+      <AccountDialogs />
     </TooltipProvider>,
   );
 }
@@ -517,6 +520,18 @@ describe("AccountFooter", () => {
     expect(
       await screen.findByRole("menuitemcheckbox", { name: `Filter inbox to ${alice.userId}` }),
     ).toBeInTheDocument();
+  });
+
+  it("says of an account's own incognito that it could not be read, and nothing where it was", async () => {
+    vi.mocked(incognitoGetAccount).mockRejectedValueOnce(new Error("no answer"));
+    accountsStore.getState().hydrateAll([alice, bob]);
+    renderFooter();
+    await openRowMenu(alice.userId);
+    expect(await screen.findByRole("menuitem", { name: "Incognito, not read" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await openRowMenu(bob.userId);
+    expect(await screen.findByRole("menuitem", { name: "Incognito" })).toBeVisible();
   });
 
   // ── Global Do-Not-Disturb toggle (Story 10.2) ──────────────────────────────

@@ -1,4 +1,5 @@
 import { lazy, type MouseEvent, Suspense, useCallback, useEffect, useState } from "react";
+import { AccountDialogs } from "@/components/account/account-dialogs";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatsRoom } from "@/components/layout/chats-room";
 import { PanelStrip } from "@/components/layout/panel-strip";
@@ -508,6 +509,7 @@ export function AppShell() {
         </div>
       </div>
 
+      <AccountDialogs />
       {verificationMounted && (
         <Suspense fallback={null}>
           <LazyDeviceVerificationDialog />

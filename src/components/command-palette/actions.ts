@@ -42,7 +42,6 @@ import {
   incognitoGet,
   incognitoGetGlobal,
   incognitoSetChat,
-  incognitoSetGlobal,
   markRoomRead,
   markRoomUnread,
   pinRoom,
@@ -58,7 +57,7 @@ import { openThing } from "@/lib/places/go-there";
 import { stopRecording } from "@/lib/recording-control";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { exportStore } from "@/lib/stores/export";
-import { incognitoStore } from "@/lib/stores/incognito";
+import { turnIncognitoDefault } from "@/lib/stores/incognito";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { notesFiltersStore } from "@/lib/stores/notes-filters";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
@@ -182,13 +181,8 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   "start-export": () =>
     exportStore.getState().open({ scope: "everything", accountId: null, roomId: null }),
   "add-account": () => addAccountStore.getState().openAddAccount(),
-  "toggle-incognito-global": async () => {
-    const current = await incognitoGetGlobal();
-    await incognitoSetGlobal(!current);
-    // As the switch in Settings does: whatever shows it follows.
-    incognitoStore.getState().applyGlobal(!current);
-    incognitoStore.getState().bumpPolicyVersion();
-  },
+  // The switch of Settings and of Options: whatever shows it says what is kept then.
+  "toggle-incognito-global": async () => turnIncognitoDefault(!(await incognitoGetGlobal())),
   // The non-gesture twin of pull-to-refresh (Story 13.6): resume every live
   // account's sync loop through the single Rust `sync_now` entry.
   "sync-now": () => syncNow(),

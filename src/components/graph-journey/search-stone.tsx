@@ -811,6 +811,8 @@ export interface FoundOpenHost {
     leafPath?: readonly GraphRiverNodeVm[],
     mode?: FileOpenMode,
   ): void;
+  /** Says on its row that the press was heard, until what is handed back is called. */
+  hears(id: string): () => void;
   setRefusal(sentence: string | null): void;
 }
 
@@ -828,7 +830,10 @@ export function openFoundHit(hit: SearchHit, host: FoundOpenHost): void {
     host.pickFound(hit.id);
     const title = hitTitle(hit);
     const refused = `keeper could not open ${title} here.`;
-    void host.shell?.openLink?.(hit.file.link).then(
+    const opening = host.shell?.openLink?.(hit.file.link);
+    if (opening === undefined) return;
+    // It is looked for in the drives first, folder by folder.
+    void opening.finally(host.hears(hit.id)).then(
       (opened) => host.setRefusal(opened ? null : refused),
       (error: unknown) => {
         logFoundOpen(error);

@@ -23,12 +23,11 @@
  */
 
 import {
-  characters,
   MAX_FILTERS,
-  MAX_TEXT,
   normaliseTag,
   parsePropertyFilter,
 } from "@/components/graph-journey/find-rules";
+import { characters, MAX_TEXT } from "@/components/graph-journey/find-words";
 import type {
   GraphEditInput,
   GraphEditVm,
