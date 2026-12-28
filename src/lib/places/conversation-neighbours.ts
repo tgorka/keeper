@@ -314,7 +314,10 @@ export function subscribeLocalObservation(listener: () => void): () => void {
 /** Current monotonic revision of completed local observations (does not touch shelf revision). */
 export const getLocalObservationRevision = (): number => localObservationRevision;
 
-/** Rises when a valid local `companion.neighbours` publication finishes for the same generation. */
+/**
+ * Rises when a local `companion.neighbours` reading of the same generation ends with something learnt: it
+ * was published, or was busy, which may have told what the conversation is about.
+ */
 export function useLocalObservationRevision(): number {
   return useSyncExternalStore(subscribeLocalObservation, getLocalObservationRevision);
 }
@@ -1011,6 +1014,8 @@ function createManagedRunner(owner: OwnerRecord): {
         runner.inFlight = false;
         const stillSameGeneration = capturedEnv === envVersion && capturedEpoch === connectionEpoch;
         if (!stillSameGeneration) return;
+        // The agent stepped on in the middle: the links are read again, but what the message names is known.
+        if (isBusyRefusal(raw)) notifyLocalObservation();
         const isCurrent = runner.live && currentRunner === runner;
         const isHandoff = !runner.live && handoff?.runner === runner;
         if (!isCurrent && !isHandoff) return;
