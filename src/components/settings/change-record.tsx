@@ -83,7 +83,9 @@ function OperationValue({ kind, value, isOpen }: OperationValueProps) {
 
   return (
     <li className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
-      <span className="text-muted-foreground">{value.field}:</span>
+      <span className="text-muted-foreground">
+        <bdi>{quoted(value.field)}</bdi>:
+      </span>
       {value.generated && !isGeneratedSummary ? (
         <span className="rounded bg-muted px-1 text-meta text-muted-foreground">generated</span>
       ) : null}
@@ -144,7 +146,9 @@ function OperationItem({ operation, isOpen }: { operation: WireOperationVm; isOp
   return (
     <li data-testid="wire-op" className="space-y-1 rounded border border-border/60 p-2">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-        <span className="font-medium">{operation.kind}</span>
+        <span className="font-medium">
+          <bdi>{quoted(operation.kind)}</bdi>
+        </span>
         {names.map(({ key, item: name }) => (
           <span key={key}>
             <NameOf name={name} />
@@ -218,7 +222,7 @@ export function OperationsRecord({ proposal }: { proposal: WireProposalVm }) {
         <ul className="flex flex-wrap gap-2 text-xs text-muted-foreground">
           {proposal.counts.map((entry) => (
             <li key={entry.kind}>
-              {entry.count} × {entry.kind}
+              <bdi>{`${entry.count} × ${quoted(entry.kind)}`}</bdi>
             </li>
           ))}
         </ul>

@@ -1049,6 +1049,20 @@ describe("LocalApiSection", () => {
     expect(screen.getByText(WIRE_PROPOSALS_EMPTY)).toBeTruthy();
   });
 
+  it("clears a stale listFailed alert when the socket is switched off", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [], failed: "too_large" });
+    expect(screen.getByRole("alert")).toHaveTextContent(`${WIRE_PROPOSALS_NOT_READ} too_large`);
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ enabled: false }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_SWITCH }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    // Turning the socket back on starts fresh with no stale error before the new stream answers.
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ enabled: true }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_SWITCH }));
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("leads to the stone where each is said in plain words", async () => {
     await renderEnabledAndWaitForSubscription();
     emit({ entries: [makeProposal()] });

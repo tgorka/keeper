@@ -23,6 +23,17 @@ describe("between quotation marks", () => {
     ],
     ["a joiner that joins nothing", "pay\u200Dpal", "pay[U+200D]pal"],
     ["a title of spaces alone", " \u00A0", "[U+0020][U+00A0]"],
+    [
+      "variation selectors off emoji and a joiner after one",
+      "Notes\uFE0F\u200D\u{E0100}\u180B",
+      "Notes[U+FE0F][U+200D][U+E0100][U+180B]",
+    ],
+    ["a bare variation selector", "\uFE0F", "[U+FE0F]"],
+    [
+      "non-ASCII space separators",
+      "My\u00A0Notes\u200Ahere\u3000",
+      "My[U+00A0]Notes[U+200A]here[U+3000]",
+    ],
   ])("shows %s", (_what, text, says) => expect(quoted(text)).toBe(says));
 
   it("leaves writing alone: other scripts, pictures and marks of speech", () => {
@@ -32,6 +43,9 @@ describe("between quotation marks", () => {
       "क्\u200Dष",
       "👩\u200D👧",
       "👩🏽\u200D🚀",
+      "❤\uFE0F",
+      "❤\uFE0F\u200D🔥",
+      "My Notes",
       'it’s 5" wide',
       "שלום",
     ])

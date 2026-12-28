@@ -267,6 +267,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
   useEffect(() => {
     if (isReduced || !open || !enabled || locked) {
       setProposals([]);
+      setListFailed(null);
       return;
     }
     let active = true;

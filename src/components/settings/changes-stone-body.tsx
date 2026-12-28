@@ -25,6 +25,7 @@ import {
   changeSaid,
   type Line,
   moment,
+  ruleTextsUnknown,
   type Side,
   spoken,
   TOO_LARGE,
@@ -101,15 +102,24 @@ function goOn(from: WireProposalVm, decision: Decision, came: NonNullable<Came>)
   const isHere = changesDrill.store.getState().at === from.proposalId;
   if (!isHere && document.querySelector(`[data-place-stone="${CHANGES_PLACE_ID}"]`) === null)
     return;
+  const entries = proposalsSignal.get().value?.entries ?? [];
+  const current = entries.find(({ proposalId }) => proposalId === from.proposalId);
+  // Only this exact revision's card (with `DecideChange` still drawn) shows its own refusal or pending line.
+  const showsCard =
+    isHere &&
+    current !== undefined &&
+    keyOf(current) === keyOf(from) &&
+    (current.status === "open" || current.status === "expired");
   const name = spoken(changeSaid(from).head);
   const state = proposedChangesStore.getState();
   if (came === "decided") sayDecided(`${SAID[decision]}: ${name}`);
-  else if (!isHere) {
+  else if (!showsCard) {
     const why = came === "refused" ? state.refused[keyOf(from)] : NOT_CONFIRMED;
-    sayDecided(`${name}: ${why}`, keyOf(from));
+    const whileOpen =
+      current !== undefined && keyOf(current) === keyOf(from) && current.status === "open";
+    sayDecided(`${name}: ${why}`, came === "coming" ? { key: keyOf(from), whileOpen } : undefined);
   }
   if (!isHere || came !== "decided") return;
-  const entries = proposalsSignal.get().value?.entries ?? [];
   const at = entries.findIndex(({ proposalId }) => proposalId === from.proposalId);
   const isNext = (one: WireProposalVm) => waits(one, state) && !isAnswered(one, state);
   const before = entries.slice(0, Math.max(0, at)).reverse();
@@ -235,7 +245,12 @@ function WhyNot({ proposal }: { proposal: WireProposalVm }) {
   const changed = operations.map(whyRefused).find((why) => why !== null);
   const why = leftOut
     ? TOO_LARGE
-    : (changed ?? (notNamed(proposal) ? NOT_NAMED : approvable ? null : CANNOT_BE_READ));
+    : (changed ??
+      (notNamed(proposal)
+        ? NOT_NAMED
+        : !approvable || ruleTextsUnknown(proposal)
+          ? CANNOT_BE_READ
+          : null));
   return why === null ? null : (
     <p role="status" className="text-held">
       {why}
@@ -272,16 +287,18 @@ function SideOf({ label, side }: { label: string; side: Side }) {
   return (
     <figure className="flex flex-col gap-0.5">
       <figcaption className="text-muted-foreground text-xs">{label}</figcaption>
-      {side.is === "text" ? (
+      {side.is === "text" && side.text !== "" ? (
         <blockquote
           data-slot="change-text"
           className="isolate overflow-hidden whitespace-pre-wrap rounded-md border border-border bg-background px-3 py-2 [overflow-wrap:anywhere] [unicode-bidi:plaintext]"
         >
-          {side.text === "" ? "An empty text" : framed(side.text)}
+          {framed(side.text)}
         </blockquote>
       ) : (
         <p>
-          {side.is === "taken" ? (
+          {side.is === "text" ? (
+            "An empty text"
+          ) : side.is === "taken" ? (
             <>
               The text of <Says words={side.from} />
             </>

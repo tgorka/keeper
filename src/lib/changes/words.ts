@@ -16,6 +16,7 @@ import type { WireGatedBy } from "@/lib/ipc/gen/WireGatedBy";
 import type { WireNameVm } from "@/lib/ipc/gen/WireNameVm";
 import type { WireOperationVm } from "@/lib/ipc/gen/WireOperationVm";
 import type { WireProposalVm } from "@/lib/ipc/gen/WireProposalVm";
+import type { WireRulesHere } from "@/lib/ipc/gen/WireRulesHere";
 import type { WireValueVm } from "@/lib/ipc/gen/WireValueVm";
 
 /** Not keeper's words: drawn as a quotation, with its own direction of writing. */
@@ -69,10 +70,14 @@ export const MERGES =
 /** What the server sends to no agent (`nixi-rules.ts` of keeper-hq): a rule has exactly one text, and that is its own. */
 export const TWO_TEXTS =
   "This rule would have more than one text. Agents are given no such rule, so none of its texts counts any more.";
+export const RULE_TEXTS_NOT_KNOWN =
+  "keeper cannot tell here whether this rule already has a text. If it does, adding another makes agents ignore the rule.";
 export const TAKEN_TEXT =
   "The text of this rule would stand in a file. Agents are given no such rule, so it no longer counts.";
 export const ENDS_RULES =
   "Rules for agents are written for this place. After this they no longer count here.";
+export const STARTS_RULES =
+  "Rules for agents are written for this place. After this they count here again.";
 export const MOVES_RULES =
   "Rules for agents count in one of these places. This changes which rules count for what is moved.";
 export const TOLD_TO_AGENTS =
@@ -85,7 +90,7 @@ export const KIND_NOT_KNOWN =
 export const KIND_OF_CHANGE_NOT_KNOWN =
   "keeper has no words for a part of this change. It stands below as the program sent it.";
 export const TOO_LARGE =
-  "The list has no room for this change now, so keeper cannot show it and you cannot approve it. Decide others first: it is shown as soon as there is room. You can also reject it.";
+  "The list has no room for this change now, so keeper cannot show it and you cannot approve it. If other changes are waiting, deciding them first may make room; if this one alone is too large, it can only be rejected.";
 /** Why a change sent under `Apply as mine` waits all the same, by the gate that kept it. */
 export const KEPT_BY = {
   rules:
@@ -798,11 +803,13 @@ const everyName = ({ names, edges }: WireOperationVm): WireNameVm[] => [
  * The operations with every name that another thing on the card shares told apart: by the folder each lies in, where that is known
  * and differs, else by the id. A merge is mostly of two things of one name. What is compared is what a person sees.
  */
+const norm = (text: string): string => quoted(text).normalize("NFC");
+
 function toldApart(operations: readonly WireOperationVm[]): WireOperationVm[] {
   const folders = new Map<string, Map<string, string | undefined>>();
   const see = (title: string | null, id: string, folder?: string) => {
     if (title === null) return;
-    const seen = quoted(title);
+    const seen = norm(title);
     folders.set(seen, (folders.get(seen) ?? new Map()).set(id, folder));
   };
   const titleMade = ({ kind, values }: WireOperationVm) => {
@@ -817,10 +824,12 @@ function toldApart(operations: readonly WireOperationVm[]): WireOperationVm[] {
     if (op.creates !== undefined) see(titleMade(op), op.creates);
   }
   const apart = (title: string | null, id: string): { apart?: Words } => {
-    const same = title === null ? undefined : folders.get(quoted(title));
+    const same = title === null ? undefined : folders.get(norm(title));
     if (same === undefined || same.size < 2 || !same.has(id)) return {};
     const all = [...same.values()];
-    const tells = all.every((one) => one !== undefined) && new Set(all).size === all.length;
+    const tells =
+      all.every((one) => one !== undefined) &&
+      new Set(all.map((one) => norm(one))).size === all.length;
     return { apart: tells ? [" (in ", q(same.get(id) ?? ""), ")"] : [" (", q(id), ")"] };
   };
   const tell = (name: WireNameVm): Told => ({ ...name, ...apart(name.title, name.id) });
@@ -856,6 +865,10 @@ export const FILES_FOR_AGENTS: readonly string[] = [
   "MEMORY.md",
 ];
 
+const hasOwn = (rules: WireRulesHere | undefined): boolean => rules === "own" || rules === "both";
+const hasAbove = (rules: WireRulesHere | undefined): boolean =>
+  rules === "above" || rules === "both";
+
 /** What the operations on files change of what agents are told, and of who may read them. */
 function fileWeight(operations: readonly WireOperationVm[]): string[] {
   const names = operations.flatMap((op) => [op.names[0]?.title, new Op(op).text("name")]);
@@ -864,9 +877,9 @@ function fileWeight(operations: readonly WireOperationVm[]): string[] {
   );
   const moves = operations.some(
     ({ kind, names: [what, into] }) =>
-      kind === "move" && (what?.rules === "above" || (into?.rules ?? "none") !== "none"),
+      kind === "move" && (hasAbove(what?.rules) || (into?.rules ?? "none") !== "none"),
   );
-  const ends = operations.some(({ kind, names }) => kind === "delete" && names[0]?.rules === "own");
+  const ends = operations.some(({ kind, names }) => kind === "delete" && hasOwn(names[0]?.rules));
   return [
     ...(isTold ? [TOLD_TO_AGENTS] : []),
     ...(ends ? [ENDS_RULES] : []),
@@ -874,10 +887,26 @@ function fileWeight(operations: readonly WireOperationVm[]): string[] {
   ];
 }
 
+/** Whether a change adds a text to an existing rule whose present texts are not known here. */
+export function ruleTextsUnknown(proposal: Pick<WireProposalVm, "module" | "operations">): boolean {
+  if (isFiles(proposal)) return false;
+  const made = new Set(proposal.operations.map(({ creates }) => creates));
+  return proposal.operations.some(
+    (op) =>
+      op.kind === "create_content" &&
+      op.names[0]?.kind === "Guidance" &&
+      !made.has(op.names[0].id) &&
+      textsThere(op) === null,
+  );
+}
+
 /** Whether a rule would have a text that agents are not given: beside another, or one that stands in a file. */
-function ruleTexts(operations: readonly WireOperationVm[]): string[] {
+function ruleTexts(
+  operations: readonly WireOperationVm[],
+  made: ReadonlySet<string | undefined>,
+): string[] {
   const added = new Map<string, number>();
-  let [two, taken] = [false, false];
+  let [two, unknown, taken] = [false, false, false];
   for (const op of operations) {
     const isNew = op.kind === "create_content";
     if (!isNew && op.kind !== "update_content") continue;
@@ -885,18 +914,24 @@ function ruleTexts(operations: readonly WireOperationVm[]): string[] {
     if (owner?.kind !== "Guidance") continue;
     if (takenFrom(new Op(op).will("body")) !== null) taken = true;
     if (!isNew) continue;
-    const texts = (added.get(owner.id) ?? textsThere(op)?.length ?? 0) + 1;
+    const already = made.has(owner.id) ? 0 : textsThere(op)?.length;
+    if (already === undefined) unknown = true;
+    const texts = (added.get(owner.id) ?? already ?? 0) + 1;
     added.set(owner.id, texts);
     if (texts > 1) two = true;
   }
-  return [...(two ? [TWO_TEXTS] : []), ...(taken ? [TAKEN_TEXT] : [])];
+  return [
+    ...(two ? [TWO_TEXTS] : unknown ? [RULE_TEXTS_NOT_KNOWN] : []),
+    ...(taken ? [TAKEN_TEXT] : []),
+  ];
 }
 
-/** Whether rules stop counting in a place, or others count for what goes elsewhere. */
+/** Whether rules stop or start counting in a place, or others count for what goes elsewhere. */
 function placeRules(operations: readonly WireOperationVm[]): string[] {
-  let [ends, moves] = [false, false];
+  let [ends, starts, moves] = [false, false, false];
   for (const { kind, names, edges } of operations) {
-    if (kind === "archive_node" && names[0]?.rules === "own") ends = true;
+    if (kind === "archive_node" && hasOwn(names[0]?.rules)) ends = true;
+    if (kind === "unarchive_node" && hasOwn(names[0]?.rules)) starts = true;
     if (kind === "merge_nodes" && names.some(({ rules }) => (rules ?? "none") !== "none"))
       moves = true;
     const isTie = ["create_edge", "archive_edge", "unarchive_edge"].includes(kind);
@@ -906,11 +941,16 @@ function placeRules(operations: readonly WireOperationVm[]): string[] {
     )
       moves = true;
   }
-  return [...(ends ? [ENDS_RULES] : []), ...(moves ? [MOVES_RULES] : [])];
+  return [
+    ...(ends ? [ENDS_RULES] : []),
+    ...(starts ? [STARTS_RULES] : []),
+    ...(moves ? [MOVES_RULES] : []),
+  ];
 }
 
 /** What the operations of the graph touch that is no ordinary thing. */
 function weight(operations: readonly WireOperationVm[]): string[] {
+  const made = new Set(operations.map(({ creates }) => creates));
   const kinds = new Set<unknown>();
   let [ends, verifies, unknown] = [false, false, false];
   for (const op of operations) {
@@ -941,7 +981,7 @@ function weight(operations: readonly WireOperationVm[]): string[] {
   }
   return [
     ...(kinds.has("Guidance") ? [TOUCHES_RULES] : []),
-    ...ruleTexts(operations),
+    ...ruleTexts(operations, made),
     ...placeRules(operations),
     ...(kinds.has("Vocabulary") ? [TOUCHES_VOCABULARY] : []),
     ...(ends ? [ENDS_VERIFIED] : []),

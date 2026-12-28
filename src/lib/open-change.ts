@@ -5,14 +5,17 @@
 import { openSetting } from "@/lib/open-setting";
 import { landOnRiverNow } from "@/lib/places/requested-place";
 import { CHANGES_PLACE_ID, changesDrill } from "@/lib/stores/changes-stone";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 /** Go to the change `id`; `null`: to all that wait. */
 export function openChange(id: string | null): void {
   const landed = landOnRiverNow(CHANGES_PLACE_ID, {
     own: true,
     onArrive: () => {
-      if (id !== null) changesDrill.open(id, id);
+      if (id === null) changesDrill.leave();
+      else changesDrill.open(id, id);
     },
   });
-  if (!landed) openSetting("local-api");
+  if (landed) settingsUiStore.getState().setSettingsOpen(false);
+  else openSetting("local-api");
 }

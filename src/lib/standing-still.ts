@@ -30,12 +30,21 @@ import { type Click, followPresses, heldSince, meantForAnother, RIPE_MS } from "
 const LOOK_MS = 250;
 
 /** What takes a stone out of reach while something else stands over it: it stays where it stood, and nobody sees it. */
-const COVERED = '[inert], [aria-hidden="true"], [data-covered]';
-const COVERS = ["inert", "aria-hidden", "data-covered"];
+const COVERED = '[inert], [aria-hidden="true"], [data-covered], [data-sunk], [data-listing]';
+const COVERS = ["inert", "aria-hidden", "data-covered", "data-sunk", "data-listing"];
+
+/** Whether an active menu (`Options`, right-click, history) is open over the page. */
+function hasActiveMenu(): boolean {
+  for (const menu of document.querySelectorAll('[role="menu"]')) {
+    if (menu.closest(COVERED) === null) return true;
+  }
+  return false;
+}
 
 /** Where a card stands and how large it is, in whole pixels: what nobody sees is no movement. `null`: nobody sees the card. */
 function placeOf(card: Element): string | null {
-  if (document.visibilityState === "hidden" || card.closest(COVERED) !== null) return null;
+  if (document.visibilityState === "hidden" || card.closest(COVERED) !== null || hasActiveMenu())
+    return null;
   const { left, top, width, height } = card.getBoundingClientRect();
   return [left, top, width, height].map(Math.round).join(" ");
 }
@@ -52,12 +61,13 @@ const NOWHERE: Seen = { place: null, standsMs: null, readyMs: null };
 
 /** What of it was in sight so far, of a card so wide and so long. */
 interface Read {
-  size: string;
+  width: number;
+  end: number;
   spans: readonly Span[];
   /** The first part that was not, in pixels from its top; `null`: all of it was. */
   unseen: number | null;
 }
-const UNREAD: Read = { size: "", spans: [], unseen: 0 };
+const UNREAD: Read = { width: 0, end: 0, spans: [], unseen: 0 };
 
 /** What a press is worth: it counts, or the next part to read was brought into sight for it; `null`: nothing. */
 export type Heard = "counts" | "rest" | null;
@@ -104,12 +114,27 @@ export function useStandsStill(
       };
       const { top, width } = card.current.getBoundingClientRect();
       const end = buttons.current.getBoundingClientRect().top - top;
-      // Drawn anew at another width the same words stand elsewhere. What was all read stays read.
-      const size = `${Math.round(width)} ${Math.round(end)}`;
+      const roundedWidth = Math.round(width);
+      const roundedEnd = Math.round(end);
+      // Expanding content above the buttons at the same width (e.g. `Show all` in Settings) adds unread lines;
+      // reflowing at another width after it was all read keeps it read.
+      if (
+        read.current.unseen === null &&
+        read.current.width === roundedWidth &&
+        roundedEnd > read.current.end + 2
+      ) {
+        read.current = UNREAD;
+      }
       const span = spanInSight(card.current, cuts.current);
       if (read.current.unseen !== null && span !== null && now >= holdReadUntil.current) {
-        const spans = joined(read.current.size === size ? read.current.spans : [], span);
-        read.current = { size, spans, unseen: firstUnseen(spans, end) };
+        const sameSize = read.current.width === roundedWidth && read.current.end === roundedEnd;
+        const spans = joined(sameSize ? read.current.spans : [], span);
+        read.current = {
+          width: roundedWidth,
+          end: roundedEnd,
+          spans,
+          unseen: firstUnseen(spans, end),
+        };
       }
     }
     const { readyMs } = seen.current;
@@ -149,11 +174,59 @@ export function useStandsStill(
       watch();
     };
     resize();
-    const resized = new ResizeObserver(watch);
+    const resized = new ResizeObserver(resize);
     if (card.current !== null) resized.observe(card.current);
-    // Something may come over it and go again between two looks.
-    const covered = new MutationObserver(watch);
-    covered.observe(document, { subtree: true, attributes: true, attributeFilter: COVERS });
+    // Something may come over it and go again between two looks, including a menu mounted anywhere in the document.
+    const hasMenuNode = (nodes: NodeList): boolean => {
+      for (const node of nodes) {
+        if (
+          node instanceof Element &&
+          (node.matches('[role="menu"]') || node.querySelector('[role="menu"]') !== null)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const covered = new MutationObserver((records) => {
+      if (
+        records.some(
+          (record) =>
+            record.type === "attributes" ||
+            hasMenuNode(record.addedNodes) ||
+            hasMenuNode(record.removedNodes),
+        )
+      ) {
+        watch();
+      }
+    });
+    covered.observe(document, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: COVERS,
+      childList: true,
+    });
+    let downCovered = false;
+    const onDown = (event: Event) => {
+      watch();
+      if (event.type === "pointerdown") downCovered = seen.current.place === null;
+      else if (seen.current.place === null) downCovered = true;
+    };
+    const onUp = () => {
+      if (!downCovered) return;
+      downCovered = false;
+      seen.current = NOWHERE;
+      watch();
+    };
+    const clearDown = () => {
+      downCovered = false;
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("mouseup", onUp, true);
+    window.addEventListener("pointercancel", clearDown, true);
+    window.addEventListener("blur", clearDown);
     window.addEventListener("scroll", watch, true);
     window.addEventListener("resize", resize);
     document.addEventListener("visibilitychange", watch);
@@ -162,6 +235,12 @@ export function useStandsStill(
       clearTimeout(timer);
       resized.disconnect();
       covered.disconnect();
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("mouseup", onUp, true);
+      window.removeEventListener("pointercancel", clearDown, true);
+      window.removeEventListener("blur", clearDown);
       window.removeEventListener("scroll", watch, true);
       window.removeEventListener("resize", resize);
       document.removeEventListener("visibilitychange", watch);

@@ -19,9 +19,14 @@ vi.mock("@/lib/open-setting", () => ({ openSetting: vi.fn(), openProposedTexts: 
 
 import { PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { NOT_SHOWN, WIRE_CHANGED_SINCE_PROPOSED } from "@/components/settings/change-record";
-import { GONE, NOT_NAMED, STANDS } from "@/components/settings/changes-stone-body";
+import { CANNOT_BE_READ, GONE, NOT_NAMED, STANDS } from "@/components/settings/changes-stone-body";
 import { DECIDED, READ_FIRST } from "@/components/settings/decide-change";
-import { KIND_NOT_KNOWN, TOO_LARGE, TOUCHES_RULES } from "@/lib/changes/words";
+import {
+  KIND_NOT_KNOWN,
+  RULE_TEXTS_NOT_KNOWN,
+  TOO_LARGE,
+  TOUCHES_RULES,
+} from "@/lib/changes/words";
 import {
   proposedTextFolders,
   type WireDecisionVm,
@@ -44,6 +49,7 @@ import {
   NO_NEWS,
   NOT_CONFIRMED,
   NOT_SENT,
+  proposedChangesStore,
   resetChangesForTest,
   SENDING,
   UNREACHED,
@@ -234,13 +240,71 @@ describe("the list", () => {
       unread: [],
     });
     await show(change("p1"));
-    await waitFor(() => expect(rows()).toContain("20 texts wait for you in Trips"));
+    await waitFor(() => expect(rows()).toContain("20 texts wait for you in “Trips”"));
+    expect(place()?.face.rows.find((r) => r.id === "texts:s f")?.title).toBe(
+      "20 texts wait for you in “\u2068Trips\u2069”",
+    );
     // What is counted is a change; the folders are decided there, and counted by themselves.
     expect(place()?.reading.text).toBe("1 change to decide, texts in 1 folder");
     say();
     expect(place()?.reading.text).toBe("Texts in 1 folder to decide");
     fireEvent.click(document.querySelector('[data-place-row="texts:s f"]') as HTMLElement);
     expect(openProposedTexts).toHaveBeenCalledWith(expect.objectContaining({ folder: "f" }));
+  });
+
+  it("quotes and isolates a proposed-texts folder title, and marks rule silencing or reactivation in rows", async () => {
+    vi.mocked(proposedTextFolders).mockResolvedValue({
+      folders: [
+        {
+          server: "s",
+          domain: "tgdrive",
+          id: "f-bidi",
+          title: "Trips”\u202E",
+          link: "keeper://d/tgdrive/node/f-bidi",
+          count: 2,
+          newest: "n",
+          newestAtMs: 1,
+        },
+      ] as never,
+      elsewhere: 0,
+      unread: [],
+    });
+    const rule = { id: "r1", title: "Rules", kind: "Guidance" };
+    const two = change("p-two", {
+      operations: [
+        {
+          kind: "create_content",
+          names: [rule],
+          values: [
+            {
+              field: "body",
+              old: JSON.stringify([{ inline_text: "Existing" }]),
+              new: JSON.stringify({ inline_text: "Second" }),
+              generated: false,
+            },
+          ],
+          changedSinceProposed: false,
+        },
+      ],
+    });
+    const reactivated = change("p-unarch", {
+      operations: [
+        {
+          kind: "unarchive_node",
+          names: [{ id: "n1", title: "Home", kind: "Collection", rules: "own" }],
+          values: [],
+          changedSinceProposed: false,
+        },
+      ],
+    });
+    await show(two, reactivated);
+    await waitFor(() => expect(rows()).toContain("2 texts wait for you in “Trips’[U+202E]”"));
+    expect(place()?.face.rows.find((r) => r.id === "texts:s f-bidi")?.title).toBe(
+      "2 texts wait for you in “\u2068Trips’[U+202E]\u2069”",
+    );
+    const details = (id: string) => place()?.face.rows.find((r) => r.id === id)?.detail ?? "";
+    expect(details("p-two")).toContain("Silences a rule for agents");
+    expect(details("p-unarch")).toContain("Rules count again");
   });
 
   it("says that the list could not be read, keeps what was read last, and asks again when told to", async () => {
@@ -619,11 +683,12 @@ describe("one change, whole on the stone", () => {
     expect(changesDrill.store.getState().at).toBe("p2");
     const said = `Rename the folder “Quay” to “North quay”: ${says}`;
     expect(plain(document.body.textContent)).toContain(said);
-    // For as long as that one waits, and no longer.
+    // An unconfirmed word ends once the change no longer waits; a refusal stays to be read (Hand #2b).
     say(change("p1"), change("p2", { operations: [archive("Tides")] }), change("p3"));
     expect(plain(document.body.textContent)).toContain(said);
     say(change("p1", { status: "approved" }), change("p2", { operations: [archive("Tides")] }));
-    expect(plain(document.body.textContent)).not.toContain(says);
+    if (came.ok) expect(plain(document.body.textContent)).not.toContain(says);
+    else expect(plain(document.body.textContent)).toContain(said);
   });
 
   it("does not greet with an answer that came after the person left the stone", async () => {
@@ -768,6 +833,162 @@ describe("a card longer than what shows of it", () => {
     long(-300);
     await calmly("Approve");
     expect(sent()).toEqual([["p1", "1", "approve"]]);
+  });
+
+  it("does not re-show Read the rest first unprompted when the proposal updates in place", async () => {
+    const rects = long(-300);
+    await show(change("p1"));
+    const card = await open("p1");
+    await waitFor(() => expect(button("Reject")).not.toHaveAttribute("aria-disabled"), {
+      timeout: 3_000,
+    });
+    fireEvent.click(button("Approve"));
+    expect(card.getByRole("alert")).toHaveTextContent(READ_FIRST);
+    rects.mockRestore();
+    long(0);
+    await waitFor(() => expect(card.queryByText(READ_FIRST)).toBeNull(), { timeout: 3_000 });
+    // In-place update in the same revision resets whole to false, but must not pop READ_FIRST back up.
+    say(change("p1", { eventTimeMs: 123_456 }));
+    await act(async () => {});
+    expect(card.queryByText(READ_FIRST)).toBeNull();
+  });
+});
+
+describe("second review mends on the stone", () => {
+  it("disables Approve for create_content on an existing rule without old texts and for an edge without endpoints", async () => {
+    const rule = { id: "r1", title: "Rules", kind: "Guidance" };
+    const noOld = change("p-rule", {
+      operations: [
+        {
+          kind: "create_content",
+          names: [rule],
+          values: [
+            {
+              field: "body",
+              old: null,
+              new: JSON.stringify({ inline_text: "Hi" }),
+              generated: false,
+            },
+          ],
+          changedSinceProposed: false,
+        },
+      ],
+    });
+    const noEdges = change("p-edge", {
+      operations: [
+        {
+          kind: "archive_edge",
+          names: [{ id: "e1", title: "contains edge" }],
+          values: [],
+          changedSinceProposed: false,
+        },
+      ],
+    });
+    await show(noOld, noEdges);
+    const ruleCard = await open("p-rule");
+    expect(ruleCard.getByText(RULE_TEXTS_NOT_KNOWN)).toBeInTheDocument();
+    expect(ruleCard.getByText(CANNOT_BE_READ)).toBeInTheDocument();
+    expect(button("Approve")).toBeDisabled();
+
+    act(() => changesDrill.back());
+    const edgeCard = await open("p-edge");
+    expect(edgeCard.getByText(NOT_NAMED)).toBeInTheDocument();
+    expect(button("Approve")).toBeDisabled();
+  });
+
+  it("renders an empty text outside blockquote and escapes kind/field in the folded record", async () => {
+    const p = change("p-empty", {
+      operations: [
+        {
+          kind: "update_node",
+          names: [{ id: "n1", title: "Quay", kind: "Collection" }],
+          values: [
+            {
+              field: "description",
+              old: JSON.stringify("An empty text"),
+              new: JSON.stringify(""),
+              generated: false,
+            },
+            { field: "bad\u202Efield", old: null, new: JSON.stringify(1), generated: false },
+          ],
+          changedSinceProposed: false,
+        },
+        {
+          kind: "odd\u202Eop",
+          names: [],
+          values: [],
+          changedSinceProposed: false,
+        },
+      ],
+      counts: [{ kind: "odd\u202Ekind", count: 1 }],
+    });
+    await show(p);
+    await open("p-empty");
+    const article = screen.getByRole("article");
+    const quotes = [...article.querySelectorAll("blockquote")];
+    // Literal "An empty text" is in blockquote (alongside the unknown member's "1"); empty string "" is rendered as a plain <p> outside blockquote.
+    expect(quotes.map((el) => el.textContent)).toEqual(["An empty text", "1"]);
+    const emptyP = [...article.querySelectorAll("p")].find(
+      (el) => el.textContent === "An empty text",
+    );
+    expect(emptyP).toBeDefined();
+    // Folded record quotes & isolates field, operation kind, and count kind (no raw bidi control).
+    const details = article.querySelector("details");
+    expect(details?.textContent).toContain("bad[U+202E]field");
+    expect(details?.textContent).toContain("odd[U+202E]op");
+    expect(details?.textContent).toContain("odd[U+202E]kind");
+    expect(details?.textContent).not.toContain("\u202E");
+  });
+
+  it("keeps refusal visible when p1/1 moves to p1/2 in flight, and does not erase refusal on stream push", async () => {
+    let answer: (one: WireDecisionVm) => void = () => {};
+    vi.mocked(wireProposalDecide).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await show(change("p1", { revision: "1" }), change("p2", { operations: [archive("Tides")] }));
+    await open("p1");
+    await calmly("Approve");
+    // Stream pushes revision 2 while rev 1's decision is in flight.
+    say(change("p1", { revision: "2" }), change("p2", { operations: [archive("Tides")] }));
+    await act(async () => answer({ ok: false, sentence: "proposal_stale" }));
+    expect(
+      document.querySelector("[data-changes-stone-body] [role=status]")?.textContent,
+    ).toContain(CHANGED_NOTHING);
+    // Refusal shown on p2 is not wiped when p1 leaves open in the next stream push.
+    let answer2: (one: WireDecisionVm) => void = () => {};
+    vi.mocked(wireProposalDecide).mockReturnValue(new Promise((resolve) => (answer2 = resolve)));
+    await calmly("Approve");
+    act(() => changesDrill.open("p2", "p2"));
+    await act(async () => answer2({ ok: false, sentence: "proposal_stale" }));
+    say(
+      change("p1", { revision: "2", status: "expired", approvable: false }),
+      change("p2", { operations: [archive("Tides")] }),
+    );
+    expect(
+      document.querySelector("[data-changes-stone-body] [role=status]")?.textContent,
+    ).toContain(CHANGED_NOTHING);
+  });
+
+  it("clears the stone's unconfirmed banner once the 30 s timer flips it to silent", async () => {
+    let answer: (one: WireDecisionVm) => void = () => {};
+    vi.mocked(wireProposalDecide).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await show(change("p1"), change("p2", { operations: [archive("Tides")] }));
+    await open("p1");
+    await calmly("Approve");
+    act(() => changesDrill.open("p2", "p2"));
+    await act(async () => answer({ ok: true, sentence: "pending" }));
+    expect(
+      document.querySelector("[data-changes-stone-body] [role=status]")?.textContent,
+    ).toContain(NOT_CONFIRMED);
+    // Simulate the 30 s NEWS_MS timeout flipping confirmed from "coming" to "silent".
+    act(() =>
+      proposedChangesStore.setState(({ decided }) => ({
+        decided: { ...decided, "p1/1": { decision: "approve", confirmed: "silent" } },
+      })),
+    );
+    await waitFor(() =>
+      expect(document.querySelector("[data-changes-stone-body] [role=status]")?.textContent).toBe(
+        "",
+      ),
+    );
   });
 });
 

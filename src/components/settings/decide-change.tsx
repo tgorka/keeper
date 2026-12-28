@@ -45,16 +45,19 @@ export function DecideChange({ proposal, card, onAnswer }: DecideChangeProps) {
   const refused = useProposedChanges((state) => state.refused[key]);
   const isTold = useProposedChanges((state) => isAnswered(proposal, state));
   const buttons = useRef<HTMLDivElement>(null);
-  // How often somebody pressed before they had read it all: each time it is said anew.
-  const [early, setEarly] = useState(0);
   // Whatever of it changes, the person wants another look: each member of it is somewhere on the card.
   const says = useMemo(() => JSON.stringify(proposal), [proposal]);
+  // How often somebody pressed before they had read it all: resets if the card's text changes in place.
+  const [early, setEarly] = useState(() => ({ says, times: 0 }));
+  const earlyTimes = early.says === says ? early.times : 0;
   const still = useStandsStill(card, buttons, says);
 
   const decide = async (decision: Decision, event: MouseEvent) => {
     if (sending !== null || isTold) return;
     const heard = still.hears(event.nativeEvent, decision === "approve");
-    if (heard === "rest") setEarly((times) => times + 1);
+    if (heard === "rest") {
+      setEarly((prev) => ({ says, times: (prev.says === says ? prev.times : 0) + 1 }));
+    }
     if (heard !== "counts") return;
     const came = await decideChange(proposal, decision);
     if (came !== null) onAnswer?.(decision, came);
@@ -94,9 +97,9 @@ export function DecideChange({ proposal, card, onAnswer }: DecideChangeProps) {
         {button("approve", "Approve", canApprove(proposal))}
         {button("reject", "Reject", canReject(proposal))}
       </div>
-      {early > 0 && !still.whole && (
+      {earlyTimes > 0 && !still.whole && (
         <p
-          key={early}
+          key={earlyTimes}
           role="alert"
           data-over-card=""
           className="sticky bottom-0 rounded-md border border-border bg-popover px-3 py-1.5 text-popover-foreground text-sm"

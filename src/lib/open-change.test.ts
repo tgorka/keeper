@@ -19,6 +19,7 @@ import { changesDrill } from "@/lib/stores/changes-stone";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 const PLACES = new Map([["changes", { id: "changes", title: "Changes" } as PlaceVm]]);
 const open = () => changesDrill.store.getState().at;
@@ -37,22 +38,27 @@ beforeEach(() => {
   homeStore.setState({ home: null, settled: true });
   riverFailureStore.getState().setFailed(false);
   primaryViewStore.setState({ view: "inbox" });
+  settingsUiStore.getState().setSettingsOpen(false);
 });
 afterEach(() => {
   cleanup();
   resetRequestedPlaceForTest();
   changesDrill.leave();
   riverFailureStore.getState().setFailed(false);
+  settingsUiStore.getState().setSettingsOpen(false);
 });
 
-it("opens the one change on its stone, and the list where several wait", async () => {
+it("opens the one change on its stone, resets a drilled change on null, and closes SettingsDialog", async () => {
   const goPlace = vi.fn(async () => true);
   renderHook(() => useRequestedPlace(PLACES, goPlace, false));
+  await follow("p1");
+  expect(open()).toBe("p1");
+  // Opening the list (`null`) from SettingsDialog resets the prior drill and closes the modal.
+  settingsUiStore.getState().setSettingsOpen(true);
   await follow(null);
   expect(goPlace).toHaveBeenCalledWith("changes", { own: true });
   expect(open()).toBeNull();
-  await follow("p1");
-  expect(open()).toBe("p1");
+  expect(settingsUiStore.getState().settingsOpen).toBe(false);
   expect(openSetting).not.toHaveBeenCalled();
   expect(wireProposalDecide).not.toHaveBeenCalled();
 });

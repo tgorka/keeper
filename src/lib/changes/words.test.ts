@@ -26,6 +26,9 @@ import {
   MOVES_RULES,
   operationLines,
   owns,
+  RULE_TEXTS_NOT_KNOWN,
+  ruleTextsUnknown,
+  STARTS_RULES,
   spoken,
   TAKEN_TEXT,
   TOLD_TO_AGENTS,
@@ -644,6 +647,100 @@ describe("what the first review found", () => {
   it("4: says of one there is no room for that it is so, and what makes room", () => {
     const said = changeSaid(change([], { leftOut: true, approvable: false }));
     expect(text(said.head)).toBe("A change the list has no room to show now");
-    expect(TOO_LARGE).toContain("Decide others first");
+    expect(TOO_LARGE).toContain("deciding them first");
+    expect(TOO_LARGE).toContain("too large");
+  });
+});
+
+describe("what the second review found", () => {
+  const rule = name("Rules of Quay", "Guidance");
+  const inline = (body: string) => ({ inline_text: body });
+
+  it("1: warns and marks ruleTextsUnknown when create_content on an existing rule has no old texts", () => {
+    const existing = change([op("create_content", [rule], { body: inline("Greet.") })]);
+    expect(changeSaid(existing).first).toContain(RULE_TEXTS_NOT_KNOWN);
+    expect(ruleTextsUnknown(existing)).toBe(true);
+    // A rule created in the same change has no prior texts to miss.
+    const fresh = change([
+      op("create_node", [], { kind: "Guidance", title: "New rule" }, { creates: "id-new" }),
+      op("create_content", [name("New rule", "Guidance", { id: "id-new" })], {
+        body: inline("Greet."),
+      }),
+    ]);
+    expect(changeSaid(fresh).first).not.toContain(RULE_TEXTS_NOT_KNOWN);
+    expect(ruleTextsUnknown(fresh)).toBe(false);
+    // Two create_content ops on an existing rule still warn TWO_TEXTS even when old is missing.
+    const two = change([
+      op("create_content", [rule], { body: inline("One") }),
+      op("create_content", [rule], { body: inline("Two") }),
+    ]);
+    expect(changeSaid(two).first).toContain(TWO_TEXTS);
+  });
+
+  it("2: disambiguates when parent folders quote alike or titles differ only by NFC/NFD", () => {
+    const merge = (into: WireNameVm, gone: WireNameVm) =>
+      sentences(
+        change([
+          op("merge_nodes", [into, gone], {
+            absorbed: [{ id: gone.id }],
+            edges: [],
+            target_revision: "1",
+          }),
+        ]),
+      )[0];
+    // Folders "Home”" and "Home’" both quote to "Home’", so toldApart falls back to ids.
+    const alike = merge(
+      name("Notes", "Collection", { id: "id-a", folder: "Home”" }),
+      name("Notes", "Collection", { id: "id-b", folder: "Home’" }),
+    );
+    expect(alike).toContain("“id-a”");
+    expect(alike).toContain("“id-b”");
+    // Folders "Home\n1" and "Home↵1" also quote alike.
+    const lineAlike = merge(
+      name("Notes", "Collection", { id: "id-c", folder: "Home\n1" }),
+      name("Notes", "Collection", { id: "id-d", folder: "Home↵1" }),
+    );
+    expect(lineAlike).toContain("“id-c”");
+    expect(lineAlike).toContain("“id-d”");
+    // NFD "Cafe\u0301" vs NFC "Café" collide under NFC normalization and are told apart.
+    const nfc = merge(
+      name("Cafe\u0301", "Collection", { id: "id-nfd", folder: "Home" }),
+      name("Café", "Collection", { id: "id-nfc", folder: "Archive" }),
+    );
+    expect(nfc).toContain("(in “Home”)");
+    expect(nfc).toContain("(in “Archive”)");
+  });
+
+  it("6: moving or deleting a folder with both own and parent rules warns", () => {
+    const fileOps = (kind: string, rules: "own" | "above" | "both" | "none") =>
+      changeSaid(
+        change(
+          [
+            op(
+              kind,
+              [name("Projects", "dir", { rules }), name("Archive", "dir", { rules: "none" })],
+              { name: "Projects" },
+            ),
+          ],
+          { module: "files" },
+        ),
+      ).first;
+    expect(fileOps("move", "both")).toContain(MOVES_RULES);
+    expect(fileOps("delete", "both")).toContain(ENDS_RULES);
+  });
+
+  it("7: unarchiving a folder with active rules warns that rules count again", () => {
+    expect(
+      changeSaid(change([op("unarchive_node", [name("Home", "Collection", { rules: "own" })])]))
+        .first,
+    ).toEqual([STARTS_RULES]);
+    expect(
+      changeSaid(change([op("unarchive_node", [name("Home", "Collection", { rules: "both" })])]))
+        .first,
+    ).toEqual([STARTS_RULES]);
+    expect(
+      changeSaid(change([op("unarchive_node", [name("Home", "Collection", { rules: "above" })])]))
+        .first,
+    ).toEqual([]);
   });
 });

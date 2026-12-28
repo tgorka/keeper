@@ -13,7 +13,15 @@ const BUTTONS = 36;
 let still: Still;
 let visibility: DocumentVisibilityState = "visible";
 
-function Card({ says, clock }: { says: string; clock?: number }) {
+function Card({
+  says,
+  clock,
+  overCard = false,
+}: {
+  says: string;
+  clock?: number;
+  overCard?: boolean;
+}) {
   const card = useRef<HTMLElement>(null);
   const buttons = useRef<HTMLDivElement>(null);
   still = useStandsStill(card, buttons, says);
@@ -24,6 +32,7 @@ function Card({ says, clock }: { says: string; clock?: number }) {
         <div ref={buttons} data-buttons="">
           <button type="button">Approve</button>
         </div>
+        {overCard && <p data-over-card="">Read the rest first.</p>}
       </article>
     </div>
   );
@@ -42,6 +51,8 @@ function scrolls(box: HTMLElement | null) {
 }
 const scroller = () => document.querySelector("[data-view]") as HTMLElement;
 const rectOf = (element: Element) => {
+  if (element.matches("[data-over-card]"))
+    return { left: 0, top: view - 40, width: 400, height: 40 };
   if (element.matches("[data-view]")) return { left: 0, top: 0, width: 420, height: view };
   const card = { ...place, top: place.top - (scroller()?.scrollTop ?? 0) };
   if (element.closest("[data-buttons]") === null) return card;
@@ -188,6 +199,8 @@ describe("a card nobody sees", () => {
     ["a list or an open file", "inert", ""],
     ["a dialog", "aria-hidden", "true"],
     ["a view of keeper's", "data-covered", ""],
+    ["an unfolded search", "data-sunk", ""],
+    ["the places list", "data-listing", ""],
   ])("does not stand under %s, and its moment begins when that goes", async (_what, name, value) => {
     const { container } = render(<Card says="a" />);
     await pass(2_000);
@@ -199,6 +212,64 @@ describe("a card nobody sees", () => {
     expect([still.ready, click()]).toEqual([false, false]);
     await pass(100);
     expect([still.ready, click()]).toEqual([true, true]);
+  });
+
+  it("does not mark a card read while sunk behind Search, nor approve on a click that closes an open menu", async () => {
+    const { container, rerender } = render(<Card says="a" />);
+    await pass(2_000);
+    // Card updated while sunk behind Search must not count as read unseen.
+    act(() => container.setAttribute("data-sunk", ""));
+    rerender(<Card says="b" />);
+    await pass(2_000);
+    expect([still.ready, still.whole]).toEqual([false, false]);
+    act(() => container.removeAttribute("data-sunk"));
+    await pass(RIPE_MS + 50);
+    expect([still.ready, still.whole, click()]).toEqual([true, true, true]);
+
+    // An open Options / right-click menu (`[role="menu"]`) closes on mousedown; that click must not approve.
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    document.body.appendChild(menu);
+    // Dismisses immediately on mousedown, as RiverContextMenu does, before click runs (even within 10 ms).
+    act(() => {
+      window.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      menu.remove();
+    });
+    expect(click()).toBe(false);
+    await pass(RIPE_MS - 50);
+    expect([still.ready, click()]).toEqual([false, false]);
+    await pass(100);
+    expect([still.ready, click()]).toEqual([true, true]);
+
+    // Even a slow (>500 ms) press that began while the menu was open and closed it on mousedown must not approve on release.
+    const slowMenu = document.createElement("div");
+    slowMenu.setAttribute("role", "menu");
+    document.body.appendChild(slowMenu);
+    act(() => {
+      window.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      slowMenu.remove();
+    });
+    await pass(RIPE_MS + 100);
+    act(() => {
+      window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(click()).toBe(false);
+    await pass(RIPE_MS + 50);
+    expect(click()).toBe(true);
+
+    // A menu inside an inert layer does not block the active card.
+    const hiddenLayer = document.createElement("div");
+    hiddenLayer.setAttribute("inert", "");
+    const inertMenu = document.createElement("div");
+    inertMenu.setAttribute("role", "menu");
+    hiddenLayer.appendChild(inertMenu);
+    document.body.appendChild(hiddenLayer);
+    await pass(LOOK_AGAIN);
+    expect(click()).toBe(true);
+    hiddenLayer.remove();
   });
 
   it("begins anew also where something was over it only between two looks", async () => {
@@ -382,6 +453,84 @@ describe("a card longer than what shows of it", () => {
     await pass(1_000);
     expect(still.whole).toBe(false);
   });
+
+  it("clips seen text above a sticky [data-over-card] alert until scrolled past it", async () => {
+    // Card has 500px total (end at 464px); view is 300px, and [data-over-card] hides bottom 40px (260..300).
+    place = { ...place, height: 500 };
+    render(<Card says="a" overCard />);
+    await pass(1_000);
+    // Initial visible above over-card: [0, 260]. Scrolling to 200 shows [200, 460] above over-card,
+    // leaving 460..464 still behind [data-over-card].
+    await scroll(200);
+    await pass(500);
+    expect(still.whole).toBe(false);
+    // Grow slightly so scrollTop can move 20px more, lifting 464 above the alert.
+    place = { ...place, height: 540 };
+    await scroll(240);
+    await pass(500);
+    expect(still.whole).toBe(false);
+    // Now remove over-card (or scroll further past end): once every pixel above buttons is above over-card, whole is true.
+    place = { ...place, height: 500 };
+    await scroll(0);
+    const { rerender } = render(<Card says="b" overCard />);
+    await pass(1_000);
+    // Without over-card, [0, 300] + [200, 500] covers 464; WITH over-card at top=260, [0, 260] + [200, 460] stops at 460 < 464.
+    await scroll(200);
+    await pass(500);
+    expect(still.whole).toBe(false);
+    rerender(<Card says="b" overCard={false} />);
+    await pass(500);
+    expect(still.whole).toBe(true);
+  });
+
+  it("resets whole when content above buttons expands at the same width (e.g. Show all)", async () => {
+    place = { ...place, height: 280 };
+    render(<Card says="a" />);
+    await pass(1_000);
+    expect(still.whole).toBe(true);
+    // Expanding content at the same width adds unread pixels below.
+    place = { ...place, height: 900 };
+    await pass(LOOK_AGAIN);
+    expect(still.whole).toBe(false);
+  });
+});
+
+it("refreshes scroll cuts on ResizeObserver when a container changes overflow", async () => {
+  let onResize: ResizeObserverCallback = () => {};
+  vi.spyOn(ResizeObserver.prototype, "observe").mockImplementation(function (this: ResizeObserver) {
+    // Capture callback via subclass/constructor spy below.
+  });
+  const OrigRO = globalThis.ResizeObserver;
+  class SpyRO {
+    constructor(cb: ResizeObserverCallback) {
+      onResize = cb;
+    }
+    observe() {}
+    disconnect() {}
+    unobserve() {}
+  }
+  globalThis.ResizeObserver = SpyRO as unknown as typeof ResizeObserver;
+  try {
+    place = { ...place, height: 1_000 };
+    render(<Card says="a" />);
+    const box = scroller();
+    box.style.overflowY = "visible";
+    act(() => onResize([], {} as ResizeObserver));
+    await pass(RIPE_MS + 50);
+    // With overflowY visible (not cutting), buttons at 964 still lie outside window.innerHeight (768),
+    // while inside a shorter box switching back to overflowY auto re-captures the cut at view=300.
+    view = 300;
+    place = { ...place, height: 500 };
+    act(() => onResize([], {} as ResizeObserver));
+    await pass(RIPE_MS + 50);
+    expect(still.ready).toBe(true);
+    box.style.overflowY = "auto";
+    act(() => onResize([], {} as ResizeObserver));
+    await pass(LOOK_AGAIN);
+    expect(still.ready).toBe(false);
+  } finally {
+    globalThis.ResizeObserver = OrigRO;
+  }
 });
 
 it("watches the size of a card that is drawn around whoever asks", async () => {

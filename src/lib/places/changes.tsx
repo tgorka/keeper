@@ -19,10 +19,14 @@ import {
   MERGES,
   MOVES_RULES,
   owns,
+  RULE_TEXTS_NOT_KNOWN,
+  STARTS_RULES,
   spoken,
+  TAKEN_TEXT,
   TOLD_TO_AGENTS,
   TOUCHES_RULES,
   TOUCHES_VOCABULARY,
+  TWO_TEXTS,
 } from "@/lib/changes/words";
 import { countLabel } from "@/lib/count-label";
 import type { WireProposalsVm, WireProposalVm } from "@/lib/ipc/client";
@@ -96,11 +100,15 @@ function answered(proposal: WireProposalVm, answers: ProposedChangesState): stri
 /** What weighs, in the few words a row has. */
 const WEIGHS: readonly (readonly [string, string])[] = [
   [TOUCHES_RULES, "Changes rules for agents"],
+  [TWO_TEXTS, "Silences a rule for agents"],
+  [TAKEN_TEXT, "Silences a rule for agents"],
+  [RULE_TEXTS_NOT_KNOWN, "May silence a rule for agents"],
   [TOUCHES_VOCABULARY, "Changes the vocabulary"],
   [ENDS_VERIFIED, "Ends a verification"],
   [ENDS_PRIVATE, "May end that it is private"],
   [TOLD_TO_AGENTS, "Changes what agents are told"],
   [ENDS_RULES, "Rules stop counting"],
+  [STARTS_RULES, "Rules count again"],
   [MOVES_RULES, "Changes which rules count"],
   [DELETES, "Cannot be undone here"],
   [MERGES, "Cannot be undone here"],
@@ -153,7 +161,7 @@ export function changeRows(
     ...(state.texts.value?.folders ?? []).map(
       ({ id, server, domain, link, title, count, newestAtMs }): PlaceRow => ({
         id: `texts:${server} ${id}`,
-        title: `${textsWait(count)} in ${title}`,
+        title: spoken([`${textsWait(count)} in `, { quote: title }]),
         detail: "A model wrote them. They are decided on their folder",
         icon: "file",
         tone: "warn",
@@ -275,12 +283,17 @@ export function ChangesPlace() {
   const { at: open, returnTo } = useDrill(changesDrill);
   const last = useStore(lastDecidedStore, ({ says }) => says);
   const coming = useComing();
-  // Said of a change that waited all the same: once it does no more, that is over.
+  // Said of an unconfirmed answer: once its change no longer waits, or 30 s pass with no news, that word is over.
   useEffect(() => {
     const { of } = lastDecidedStore.getState();
-    const waits = (one: WireProposalVm) => one.status === "open" && keyOf(one) === of;
-    if (of !== undefined && !proposals.value?.entries.some(waits)) sayDecided(null);
-  }, [proposals]);
+    if (of === undefined) return;
+    const stillOpen =
+      !of.whileOpen ||
+      (proposals.value?.entries.some((one) => one.status === "open" && keyOf(one) === of.key) ??
+        false);
+    const stillComing = answers.decided[of.key]?.confirmed === "coming";
+    if (!stillOpen || !stillComing) sayDecided(null);
+  }, [proposals, answers.decided]);
   // The place goes with its last change, but not from under a person.
   const [left, setLeft] = useState(0);
   const here = useMemo<ChangesGo>(

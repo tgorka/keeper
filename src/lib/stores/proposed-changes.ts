@@ -9,7 +9,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { read, takenFrom } from "@/lib/changes/words";
+import { read, ruleTextsUnknown, takenFrom } from "@/lib/changes/words";
 import { logFailure } from "@/lib/failure";
 import { type WireProposalsVm, type WireProposalVm, wireProposalDecide } from "@/lib/ipc/client";
 
@@ -68,10 +68,13 @@ export const changedSince = ({ operations }: Pick<WireProposalVm, "operations">)
   operations.some(({ changedSinceProposed }) => changedSinceProposed);
 
 /**
- * What the change is about and this device cannot name: also an end of a tie and the file a text would be taken from, which
- * `approvable` does not ask.
+ * What the change is about and this device cannot name: also an end of a tie (or an edge operation without its endpoints) and the
+ * file a text would be taken from, which `approvable` does not ask.
  */
 export const notNamed = ({ operations, handIn }: WireProposalVm): boolean =>
+  operations.some(
+    ({ kind, edges }) => kind.endsWith("_edge") && (edges === undefined || edges.length === 0),
+  ) ||
   [
     ...operations.flatMap(({ names, edges = [] }) => [
       ...names,
@@ -91,7 +94,8 @@ export const canApprove = (proposal: WireProposalVm): boolean =>
   proposal.approvable &&
   proposal.leftOut !== true &&
   !changedSince(proposal) &&
-  !notNamed(proposal);
+  !notNamed(proposal) &&
+  !ruleTextsUnknown(proposal);
 export const canReject = ({ status }: Pick<WireProposalVm, "status">): boolean =>
   status === "open" || status === "expired";
 
