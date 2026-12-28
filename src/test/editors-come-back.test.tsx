@@ -13,11 +13,13 @@ import { RulesDialog } from "@/components/graph-journey/rules-dialog";
 import { TopicDialog } from "@/components/graph-journey/topic-dialog";
 import type { TopicAsk } from "@/components/graph-journey/topics";
 import { CreateRoomForm } from "@/components/rooms/create-room-form";
+import { PromotePanel } from "@/components/sessions/promote-panel";
 import { TranscriptViewer } from "@/components/transcription/transcript-viewer";
 import { resetCoreClientForTest } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import * as ipc from "@/lib/ipc/client";
 import { leaveKeepingDrafts, overtaken } from "@/lib/kept-drafts";
+import { installMockShell, stagePromoteFixture } from "../../dev/mock-shell";
 import { TRANSCRIPT_FIXTURE } from "../../dev/transcription-fixture";
 import { begins, core, ends, kept, Page, pauses, settled, type } from "./answer-rig";
 
@@ -38,6 +40,7 @@ vi.mock("sonner", () => ({
 }));
 
 const WORDS = "Typed before the link";
+const ROOT = "p1";
 const drive = (domain: string) => ({ server: "s", domain, mark: null }) as unknown as DomainVm;
 const box = (name: string) => screen.getByRole("textbox", { name });
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
@@ -164,6 +167,32 @@ describe("in the place it was typed for", () => {
     await then(<p />);
     await then(mine);
     expect(box(name)).toHaveValue(WORDS);
+  });
+
+  it("does not bring a promoted note's file name into another session's", async () => {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    installMockShell();
+    const panel = (sessionId: string) => {
+      const { files } = stagePromoteFixture(ROOT, "01J8SESSIONAAAAAAAAAAAAAAA");
+      stagePromoteFixture(ROOT, sessionId, (session) =>
+        Object.assign(session, { files, table: true }),
+      );
+      return <PromotePanel key={sessionId} rootId={ROOT} sessionId={sessionId} />;
+    };
+    const name = async () => {
+      fireEvent.click(
+        (await screen.findAllByRole("button", { name: "Promote artifact to notes…" })).at(
+          -1,
+        ) as HTMLElement,
+      );
+      return await screen.findByLabelText("Note filename");
+    };
+    const then = await comesBack(panel("s1"), name);
+    await then(panel("s2"));
+    expect(await name()).not.toHaveValue(WORDS);
+    await then(<p />);
+    await then(panel("s1"));
+    expect(await name()).toHaveValue(WORDS);
   });
 
   it("goes along where the person chooses another drive in the form itself", async () => {

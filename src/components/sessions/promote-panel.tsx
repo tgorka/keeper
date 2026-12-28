@@ -88,6 +88,7 @@ function Reason({ children }: { children: string }) {
 /** Browses folders beneath the Rust-offered destination; Rust composes the target. */
 function VaultDestination({
   rootId,
+  source,
   destination,
   busy,
   isGivenUp,
@@ -95,6 +96,8 @@ function VaultDestination({
   onCancel,
 }: {
   rootId: string;
+  /** What is promoted, as nothing else is called: its session, and which file or card of it. */
+  source: string;
   destination: DestinationVm;
   busy: boolean;
   /** Set as the button that opened this closes it again. */
@@ -112,7 +115,7 @@ function VaultDestination({
   const [name, setName] = useState(destination.name);
   const kept = useKeptField(
     {
-      of: JSON.stringify(["promoted note", rootId, destination.folder, destination.name]),
+      of: JSON.stringify(["promoted note", rootId, source, destination.folder, destination.name]),
       name: `File name of a promoted note, instead of ${destination.name}`,
       text: name,
       base: destination.name,
@@ -624,6 +627,7 @@ function KnowledgeCard({
           {picking && note.consented && !destination.fixed && (
             <VaultDestination
               rootId={rootId}
+              source={JSON.stringify([sessionId, path])}
               destination={destination}
               busy={busy}
               isGivenUp={isGivenUp}
@@ -791,6 +795,7 @@ function ArtifactOffer({
       {open && destination && !destination.fixed && (
         <VaultDestination
           rootId={rootId}
+          source={JSON.stringify([sessionId, offer.path])}
           destination={destination}
           busy={busy}
           onCancel={() => {
