@@ -59,6 +59,7 @@ use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_oidc::attempt::{Attempts, Run};
 use keeper_oidc::oauth::OAuthFlowRegistry;
 use keeper_oidc::oidc;
+use keeper_settings::preview_screen::AccountPreviewVm;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
@@ -4742,8 +4743,7 @@ pub(crate) async fn check_opt_in_context_for_test(
 /// whose `account_gen` or identity changed while waiting for the gate, and
 /// derive `machine` and `subject` strictly after validating current identity
 /// under `RUNTIME.gate` (P0 #3) using no-follow descriptor verification (P1 #5).
-#[tauri::command]
-pub async fn account_settings_preview_opt_in(
+async fn account_settings_preview_opt_in(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<keeper_settings::live_preview::OptInAnswer, IpcError> {
@@ -5083,8 +5083,7 @@ async fn run_embedded_preview_opt_in_holding_runtime_gate_at(
 /// embedded/mobile mode) the shell's own already-open `Replica`. Performs
 /// **zero** file copies, **zero** local mutations, and applies **zero**
 /// `settings_values`.
-#[tauri::command]
-pub async fn account_settings_preview(
+async fn account_settings_preview(
     state: State<'_, AppState>,
     policy: Option<keeper_settings::policy::FirstSyncPolicy>,
     redaction: Option<keeper_settings::policy::RedactionMode>,
@@ -5648,6 +5647,51 @@ pub async fn account_settings_preview(
     })
     .await
     .map_err(|error| refusal(format!("account settings preview failed: {error}")))?
+}
+
+/// The settings preview as Settings › Account shows it
+/// ([`keeper_settings::preview_screen`]): what this device has beside what the account has.
+/// On the owner's own screen, so addresses are readable; keys and passwords never are.
+#[tauri::command]
+pub async fn account_preview(state: State<'_, AppState>) -> Result<AccountPreviewVm, IpcError> {
+    use keeper_settings::preview_screen::{screen, Here};
+    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    let redaction = Some(keeper_settings::policy::RedactionMode::OwnerScreen);
+    let answer = account_settings_preview(state, None, redaction).await?;
+    let synced = crate::hq_ipc::service().is_some_and(|hq| settings_sync_here(&hq));
+    let here = match descriptor() {
+        Some(d)
+            if synced
+                && signed_in()
+                && has_server(&data_dir)
+                && crate::account_move::has_moved(&data_dir, &d.id) =>
+        {
+            Here::InStep
+        }
+        _ if synced => Here::SoonInStep,
+        _ => Here::Previewed,
+    };
+    let transcribes = crate::transcribe_ipc::transcription_supported();
+    Ok(screen(&answer, here, transcribes))
+}
+
+/// The person's own yes to the preview, or their taking it back: only their press on the
+/// switch comes here. What it answers is what is kept: where the press was refused, or did
+/// not do all of it, `problem` says so beside the switch as it stands.
+#[tauri::command]
+pub async fn account_preview_set(
+    state: State<'_, AppState>,
+    on: bool,
+) -> Result<AccountPreviewVm, IpcError> {
+    let said = account_settings_preview_opt_in(state.clone(), on).await;
+    match (said, account_preview(state).await) {
+        (Ok(_), shown) => shown,
+        (Err(refused), Ok(shown)) => Ok(AccountPreviewVm {
+            problem: Some(refused.message),
+            ..shown
+        }),
+        (Err(refused), Err(_)) => Err(refused),
+    }
 }
 
 #[cfg(test)]

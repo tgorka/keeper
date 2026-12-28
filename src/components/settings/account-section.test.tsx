@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", () => ({
@@ -16,6 +16,9 @@ vi.mock("@/lib/ipc/client", () => ({
   voiceWakeSet: vi.fn(),
   voiceAvailability: vi.fn(),
   cancelOidc: vi.fn(),
+  // Its own test has the preview; here it only stands in its place.
+  accountPreview: vi.fn(() => new Promise(() => {})),
+  accountPreviewSet: vi.fn(),
 }));
 
 import { SETUP_LINK_LABEL } from "@/components/account/account-setup-sheet";
@@ -35,6 +38,7 @@ import {
 import type { AccountRestoreVm, OrgAccountVm, VoiceWakeVm } from "@/lib/ipc/client";
 import {
   accountForget,
+  accountPreview,
   accountSignIn,
   accountSignOut,
   accountState,
@@ -589,5 +593,25 @@ describe("AccountSection after this device moved its settings (story 121.2)", ()
     accountStore.getState().setVm(accountVm({}));
     render(<AccountSection open />);
     expect(screen.queryByText(/live in your domain/)).not.toBeInTheDocument();
+  });
+
+  it("has the preview only while somebody is signed in, and a new one for each person", async () => {
+    const preview = vi.mocked(accountPreview);
+    const signedIn = accountVm({ state: "ready" });
+    accountStore.setState({ vm: signedIn });
+    mockState.mockResolvedValue(signedIn);
+    render(<AccountSection open />);
+    await waitFor(() => expect(preview).toHaveBeenCalledTimes(1));
+
+    const identity = signedIn.identity;
+    if (identity === null) throw new Error("the fixture has nobody");
+    act(() =>
+      accountStore.setState({ vm: { ...signedIn, identity: { ...identity, login: "ben" } } }),
+    );
+    await waitFor(() => expect(preview).toHaveBeenCalledTimes(2));
+
+    act(() => accountStore.setState({ vm: { ...signedIn, state: "needsSignIn" } }));
+    act(() => accountStore.setState({ vm: { ...signedIn, state: "signedOut", identity: null } }));
+    expect(preview).toHaveBeenCalledTimes(2);
   });
 });
