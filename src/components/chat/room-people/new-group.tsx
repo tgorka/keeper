@@ -46,14 +46,15 @@ export function NewGroup({
   const [name, setName] = useState("");
   const [people, setPeople] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const keptName = useKeptField(
-    { of: "new group name", name: "New group: its name", text: name, account: accountId },
-    setName,
-  );
-  const keptPeople = useKeptField(
-    { of: "new group people", name: "New group: its people", text: people, account: accountId },
-    setPeople,
-  );
+  const kept = (what: string, text: string) => ({
+    of: JSON.stringify(["new group", accountId, what]),
+    goesAlong: true,
+    name: `New group: its ${what}`,
+    text,
+    account: accountId,
+  });
+  const keptName = useKeptField(kept("name", name), setName);
+  const keptPeople = useKeptField(kept("people", people), setPeople);
   const ready = name.trim() !== "" && typed(people).length > 0 && accountId !== "";
 
   const make = async () => {

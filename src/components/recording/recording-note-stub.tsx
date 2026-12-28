@@ -56,6 +56,7 @@ import { useUnkeptFile } from "@/lib/close-edits";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { KEPT } from "@/lib/field-marks";
+import { typedOn } from "@/lib/hand-over";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
 import {
   recordingNoteStub,
@@ -579,6 +580,7 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
         value={draft}
         onChange={(event) => {
           touched.current = true;
+          typedOn();
           editVersion.current += 1;
           void heldRef.current?.turn;
           const next = event.target.value;

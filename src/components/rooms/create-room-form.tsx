@@ -69,9 +69,11 @@ export function CreateRoomForm({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const where = `New room in ${target?.domain ?? "keeper"}`;
+  const kept = ["new room", target?.server, target?.domain, entryId];
   const keptTitle = useKeptField(
     {
-      of: JSON.stringify(["new room", entryId, "title"]),
+      of: JSON.stringify([...kept, "title"]),
+      goesAlong: true,
       name: `${where}: title`,
       text: title,
       base: untitled,
@@ -80,7 +82,8 @@ export function CreateRoomForm({
   );
   const keptMessage = useKeptField(
     {
-      of: JSON.stringify(["new room", entryId, "message"]),
+      of: JSON.stringify([...kept, "message"]),
+      goesAlong: true,
       name: `${where}: opening message`,
       text: openingMessage,
     },

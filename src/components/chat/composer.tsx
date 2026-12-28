@@ -773,7 +773,7 @@ export function Composer({
   /** The message that is edited, or was last: the words of another one are other words. */
   const edited = useRef(editTargetKey);
   if (editTargetKey !== null) edited.current = editTargetKey;
-  useKeptField({
+  const keptEdit = useKeptField({
     of: JSON.stringify(["edited message", accountId, roomId, edited.current]),
     name: `Edited message, ${chat}`,
     account: accountId,
@@ -1124,6 +1124,7 @@ export function Composer({
         }
         // Clear only on success so a failed enqueue keeps the user's text.
         if (wasEdit) {
+          keptEdit.settle();
           // Editing an existing message leaves the persistent draft untouched: restore
           // the pre-edit composer text (the real draft) and keep the stored row/marker.
           setDraft(preEditDraft.current);

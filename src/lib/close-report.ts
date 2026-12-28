@@ -4,7 +4,8 @@
  *
  * One report is under way at a time, so none overtakes another. A file that joins or leaves is told at
  * once; words are told after a pause in the typing, and while it goes on without one every
- * {@link WORDS_AT_LEAST_MS}. What the disk does not take is said to the person and tried again.
+ * {@link WORDS_AT_LEAST_MS}. Those that only their editor has are handed over just before (`hand-over.ts`).
+ * What the disk does not take is said to the person and tried again.
  *
  * No answer is waited for longer than {@link ANSWERED_WITHIN_MS}: one that never comes holds up nothing
  * that is typed after it. What it was asked with is sent again, by the same id and version, which Rust
@@ -15,7 +16,6 @@ import { editCounts, followEdits } from "@/lib/close-edits";
 import {
   chatDraftRevision,
   draftsWritten,
-  type FlushReason,
   failedChatDrafts,
   followFailedChatDrafts,
   hasActiveChatWrites,
@@ -23,6 +23,7 @@ import {
   writeAllNow,
 } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
+import { followTyping, handOver } from "@/lib/hand-over";
 import {
   journeyClose,
   windowClaimText,
@@ -57,8 +58,6 @@ export const WORDS_AT_LEAST_MS = 1_500;
 export const ANSWERED_WITHIN_MS = 5_000;
 /** Bound for an immediate shutdown flush, inside Rust's 3 s `WRITTEN_WITHIN`. */
 export const STOP_ANSWERED_WITHIN_MS = 2_000;
-/** How long the page may take for its answer, by why it is asked. */
-const stopAnsweredWithin = (_reason: FlushReason): number => STOP_ANSWERED_WITHIN_MS;
 const AGAIN_MS = 250;
 const AGAIN_LATER_MS = 5_000;
 const KEPT_TOAST = "kept-text";
@@ -275,7 +274,7 @@ export function startCloseReport(): CloseReport {
     // deadline inside Rust's 3 s `WRITTEN_WITHIN`. Starting `writeAllNow(reason)` first invokes
     // every registered writer synchronously up to its first `await`, so dirty notes and recording
     // notes rescue synchronously BEFORE `flushTexts` snapshots `untold()`.
-    const deadline = Date.now() + stopAnsweredWithin(reason);
+    const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
     const remainingMs = () => Math.max(0, deadline - Date.now());
     const runBoundedWriting = () => {
       const writing = writeAllNow(reason).then(async (all) => (await draftsWritten()) && all);
@@ -658,6 +657,22 @@ export function startCloseReport(): CloseReport {
     });
   });
 
+  // By a clock of their own: a report of something else in between ends the pause above, and has none of these words.
+  let typing: ReturnType<typeof setTimeout> | undefined;
+  let typingOn: ReturnType<typeof setTimeout> | undefined;
+  const typed = () => {
+    clearTimeout(typing);
+    clearTimeout(typingOn);
+    typingOn = undefined;
+    handOver();
+    tellSoon();
+  };
+  const unfollowTyping = followTyping(() => {
+    clearTimeout(typing);
+    typing = setTimeout(typed, WORDS_AFTER_MS);
+    typingOn ??= setTimeout(typed, WORDS_AT_LEAST_MS);
+  });
+
   return {
     tell,
     flushNow,
@@ -692,8 +707,9 @@ export function startCloseReport(): CloseReport {
       await windowUnclaimText(await number(), turn, id, claimToken),
     stop: () => {
       stopped = true;
-      for (const timer of [pause, latest, retry, again]) clearTimeout(timer);
+      for (const timer of [pause, latest, retry, again, typing, typingOn]) clearTimeout(timer);
       unfollow();
+      unfollowTyping();
       unfollowChatFailures();
     },
   };
@@ -794,9 +810,13 @@ export async function unclaimText(text: KeptTextVm, turn: Turn, claimToken: numb
   await here?.unclaim(text, turn, claimToken);
 }
 
-/** Tell everything now, before this window goes; a Rust that does not answer holds it no longer than `within`. */
+/**
+ * Tell everything now, also what only its editor has, before this window goes or the person is taken from it; a Rust that does not
+ * answer holds it no longer than `within`.
+ */
 export async function tellBeforeClosing(within = 2_000): Promise<void> {
   if (here === null) return;
+  handOver();
   await Promise.race([
     here.flushNow(within).catch(logFailure("closeReport.closing")),
     new Promise((done) => setTimeout(done, within)),

@@ -290,9 +290,11 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
   const [ownTag, setOwnTag] = useState<string | null>(null);
   const [ownNumber, setOwnNumber] = useState<string | null>(null);
   const { node } = frame.ask;
+  const kept = ["new topic", driveKey(offer.drive), offer.id];
   const keptTitle = useKeptField(
     {
-      of: JSON.stringify(["new topic", node.id, "name"]),
+      of: JSON.stringify([...kept, "name"]),
+      goesAlong: true,
       name: `New topic in ${node.title}: its name`,
       text: title,
     },
@@ -300,7 +302,8 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
   );
   const keptDescription = useKeptField(
     {
-      of: JSON.stringify(["new topic", node.id, "sentence"]),
+      of: JSON.stringify([...kept, "sentence"]),
+      goesAlong: true,
       name: `New topic in ${node.title}: what it is about`,
       text: description,
     },

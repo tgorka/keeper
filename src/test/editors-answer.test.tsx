@@ -36,13 +36,16 @@ import { TRANSCRIPT_FIXTURE } from "../../dev/transcription-fixture";
 import {
   ANA,
   asked,
+  at,
   BO,
   begins,
   core,
   ends,
   keeper,
   kept,
+  MOMENTS,
   Page,
+  pauses,
   settled,
   type,
 } from "./answer-rig";
@@ -447,7 +450,7 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     expect(kept()).toEqual([]);
     type(it, typed);
     await settled();
-    // While the person types nothing is written.
+    // At the key nothing is written.
     expect(kept()).toEqual([]);
     expect(await asked(kind)).toBe(true);
     expect(kept()).toEqual([[name, text]]);
@@ -470,15 +473,39 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     expect(kept()).toEqual([[name, text]]);
   });
 
-  it("leaves nothing here once it was saved, sent or given up after a lock", async () => {
+  it("is on this device soon after the person pauses, though nobody asks, and once for each pause", async () => {
+    const it = await open();
+    await pauses();
+    vi.mocked(ipc.windowReportEdits).mockClear();
+    type(it, typed.slice(0, -1));
+    await pauses(300);
+    type(it, typed);
+    await pauses(300);
+    const written = () =>
+      vi
+        .mocked(ipc.windowReportEdits)
+        .mock.calls.flatMap(([{ texts }]) => texts.map(({ text }) => text));
+    expect(written()).toEqual([]);
+    await pauses(150);
+    expect(kept()).toEqual([[name, text]]);
+    await pauses(5_000);
+    expect(written()).toEqual([text]);
+    // Who does not pause is not kept waiting for long.
+    for (const more of ["1", "2", "3", "4", "5"]) {
+      type(it, `${typed}${more}`);
+      await pauses(320);
+    }
+    expect(kept()[0][1]).not.toBe(text);
+  });
+
+  it.each(
+    MOMENTS,
+  )("leaves nothing here once it was saved, sent or given up, %s", async (moment) => {
     const it = await open();
     type(it, typed);
-    await asked("locking");
-    expect(kept()).toEqual([[name, text]]);
-    end(it);
-    await settled();
-    await asked("locking");
+    const offered = await at(moment, () => end(it));
     expect(kept()).toEqual([]);
+    expect(offered).toEqual([]);
   });
 
   it("is there for whoever typed it after a restart, and for nobody else", async () => {

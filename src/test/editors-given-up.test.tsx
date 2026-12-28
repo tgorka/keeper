@@ -1,6 +1,6 @@
 /**
- * Every way out of a form that says "I do not want this any more": also where keeper asked before and the person stayed, nothing of it
- * is offered to them again. A way out that says no such thing leaves it among the unsaved texts.
+ * Every way out of a form that says "I do not want this any more": nothing of it is offered to the person again, however far what they
+ * typed was on its way to the disk. A way out that says no such thing leaves it among the unsaved texts.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, useState } from "react";
@@ -30,7 +30,7 @@ import { restForTest } from "@/lib/stores/proposed-drafts";
 import { draftFixture, draftsFake } from "../../dev/messenger/drafts";
 import { installMockShell, stagePromoteFixture } from "../../dev/mock-shell";
 import { TRANSCRIPT_FIXTURE } from "../../dev/transcription-fixture";
-import { asked, begins, core, ends, kept, Page, settled, type } from "./answer-rig";
+import { asked, at, begins, core, ends, kept, MOMENTS, Page, settled, type } from "./answer-rig";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof ipc>()),
@@ -365,19 +365,19 @@ afterEach(async () => {
 });
 
 describe.each(EXITS)("$form, left by $exit", ({ draw, field, leave, stays = false }) => {
-  it("is not offered again", async () => {
+  it.each(MOMENTS)("is not offered again, %s", async (moment) => {
     render(<Page>{draw()}</Page>);
     await settled();
     const it = await field();
     type(it, WORDS);
     await settled();
-    // keeper was about to quit, and the person stayed.
-    expect(await asked("quitting")).toBe(true);
-    expect(kept()).toHaveLength(1);
-    for (const step of [leave].flat()) {
-      await act(async () => void (await step(it)));
-      await settled();
-    }
+    const offered = await at(moment, async () => {
+      for (const step of [leave].flat()) {
+        await act(async () => void (await step(it)));
+        await settled();
+      }
+    });
+    expect(offered).toEqual([]);
     if (stays) expect(it).not.toHaveValue(WORDS);
     else expect(it).not.toBeInTheDocument();
     expect(kept()).toEqual([]);
