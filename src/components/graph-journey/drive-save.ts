@@ -68,6 +68,13 @@ export function actionErrorSentence(error: unknown, fallback: string): string {
   return fallback;
 }
 
+/** What a new file is refused with whose name one has that waits on this device: no list of the drive has it. */
+export function nameWaits(error: unknown, name: string): unknown {
+  return isCoreError(error) && error.reason === "files.exists"
+    ? new Error(`“${name}” waits on this device to be sent already. Give this one another name.`)
+    : error;
+}
+
 /** Encode a UTF-8 string into standard padded base64. */
 export const utf8ToBase64 = (text: string): string => toBase64(new TextEncoder().encode(text));
 

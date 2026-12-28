@@ -156,9 +156,12 @@ pub struct PutReport {
 /// What a change relies on. It is refused rather than made over anything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relies<'a> {
-    /// Whatever is there now; but words a person typed that still wait here
-    /// ([`Files::put_relying`]) are not passed.
+    /// Whatever is there now.
     Nothing,
+    /// The caller did not say what these bytes were made from: whatever the drive
+    /// has now, but what waits here is not passed in silence
+    /// ([`Files::passes_nothing`]).
+    Unsaid,
     /// The file is still at this revision, and nothing newer of it waits here.
     On(&'a str),
     /// The newest bytes this device has of the file have this content: those
@@ -375,6 +378,10 @@ impl Files {
             return Ok(None);
         }
         let written = written && !program;
+        let relies = match relies {
+            Relies::Nothing => Relies::Unsaid,
+            other => other,
+        };
         self.put_planned_relying(file, drive, op, None, written, progress, &|| true, relies)
             .map(Some)
     }
@@ -401,7 +408,7 @@ impl Files {
         waiting: &[Pending],
     ) -> Result<(), FilesError> {
         match (relies, op) {
-            (Relies::Nothing, _) => Ok(()),
+            (Relies::Nothing | Relies::Unsaid, _) => Ok(()),
             (Relies::On(expected), PendingOp::Replace { entry_id, .. }) => {
                 let revision = self.revision_of(entry_id)?;
                 let has_waiting = waiting.iter().any(|earlier| earlier.entry_id() == entry_id);
@@ -443,6 +450,44 @@ impl Files {
                 }
             }
         }
+    }
+
+    /// Refuse `put`, sent `from` a file by somebody who did not say what it was
+    /// made from, where it would pass something that waits here and that it does
+    /// not have. Words a person typed are not passed ([`FilesError::Changed`]), and
+    /// theirs (`typed`) pass nobody's. A new file takes no name that a waiting one
+    /// has ([`FilesError::Exists`]): that one would be dropped for it, and no list
+    /// of the drive has shown it. What can never be sent any more is passed.
+    fn passes_nothing(
+        &self,
+        put: &Pending,
+        from: Option<&Path>,
+        typed: bool,
+        waiting: &[Pending],
+    ) -> Result<(), FilesError> {
+        let is_new = matches!(put.op, PendingOp::Create { .. });
+        let earlier = if is_new {
+            let mut earlier = waiting.iter().rev();
+            earlier.find(|earlier| same_place(&earlier.op, &put.op))
+        } else {
+            crate::unsent::newest(waiting, put.entry_id())
+                .filter(|earlier| typed || earlier.written)
+        };
+        let Some(earlier) = earlier else {
+            return Ok(());
+        };
+        if has_all_of(put, from, earlier) || self.is_lost(earlier)? {
+            return Ok(());
+        }
+        let id = earlier.entry_id();
+        if is_new {
+            return Err(FilesError::Exists(id.to_owned()));
+        }
+        Err(FilesError::Changed {
+            entry_id: id.to_owned(),
+            revision: self.revision_of(id)?,
+            waiting: true,
+        })
     }
 
     /// The revision a change of `entry_id` replaces that was made from the bytes
@@ -756,27 +801,24 @@ impl Files {
             {
                 *expected_revision = self.made_over(entry_id, content_id, waiting)?;
             }
-            // Words a person typed are not passed in silence, and none pass others so: whoever
-            // did not say what these bytes were made from is asked to look at what waits.
-            if relies == Relies::Nothing && !in_folder {
-                let id = pending.entry_id();
-                if let Some(earlier) = crate::unsent::newest(waiting, id) {
-                    let passes = (typed || earlier.written)
-                        && !takes_in(&pending, from.as_deref(), earlier, relies);
-                    if passes && !self.is_lost(earlier)? {
-                        return Err(FilesError::Changed {
-                            entry_id: id.to_owned(),
-                            revision: self.revision_of(id)?,
-                            waiting: true,
-                        });
-                    }
-                }
+            if relies == Relies::Unsaid && !in_folder {
+                self.passes_nothing(&pending, from.as_deref(), typed, waiting)?;
             }
+            let is_cached = |put: &Pending| {
+                let cached = self.cache.path(&put.content_id);
+                cached.is_ok_and(|cached| put.body == Some(PendingBody::Source(cached)))
+            };
             let mut coalesced = Vec::new();
             waiting.retain(|earlier| {
                 if !matches!(earlier.body, Some(PendingBody::Source(_)))
                     || !same_place(&earlier.op, &pending.op)
-                    || !takes_in(&pending, from.as_deref(), earlier, relies)
+                    || !takes_in(
+                        &pending,
+                        from.as_deref(),
+                        earlier,
+                        relies,
+                        is_cached(earlier),
+                    )
                 {
                     return true;
                 }
@@ -815,7 +857,7 @@ impl Files {
             crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
         // What was made from bytes that waited has them too: whatever comes, it is kept.
         let relies = match relies {
-            Relies::Bytes(_) => Relies::Nothing,
+            Relies::Bytes(_) | Relies::Unsaid => Relies::Nothing,
             other => other,
         };
         let report = self.commit(pending, may_go, relies);
@@ -2793,19 +2835,31 @@ pub(crate) fn place(op: &PendingOp) -> (&str, &str) {
     }
 }
 
-/// Whether `later`, sent `from` a file and relying on what its caller read, has
-/// all of what the unsent put `earlier` of the same place was to send: it was made
-/// from those very bytes, or its file is the very one, saved once more. A new file
-/// is opened by nobody before the drive has it, and one name takes one put.
-fn takes_in(later: &Pending, from: Option<&Path>, earlier: &Pending, relies: Relies<'_>) -> bool {
+/// Whether the unsent put `earlier` of the same place gives way to `later`, sent
+/// `from` a file and relying on what its caller read: `later` has all of it, or
+/// was made from it and it stays on this device all the same (`is_kept`). What only
+/// the drive's folder has goes first instead, or that file would stand there for
+/// good as an edit nobody sent. One name takes one new file.
+fn takes_in(
+    later: &Pending,
+    from: Option<&Path>,
+    earlier: &Pending,
+    relies: Relies<'_>,
+    is_kept: bool,
+) -> bool {
+    (is_kept && relies == Relies::Bytes(&earlier.content_id))
+        || has_all_of(later, from, earlier)
+        || matches!(later.op, PendingOp::Create { .. })
+}
+
+/// Whether nothing of `earlier` is left that `later` has not: they are the same
+/// bytes, or `later` comes `from` the very file, saved once more.
+fn has_all_of(later: &Pending, from: Option<&Path>, earlier: &Pending) -> bool {
     let source = match &earlier.body {
         Some(PendingBody::Source(file)) => Some(file.as_path()),
         _ => None,
     };
-    relies == Relies::Bytes(&earlier.content_id)
-        || later.content_id == earlier.content_id
-        || (from.is_some() && from == source)
-        || matches!(later.op, PendingOp::Create { .. })
+    later.content_id == earlier.content_id || (from.is_some() && from == source)
 }
 
 /// Whether two puts write the same place over the same state of it: new bytes

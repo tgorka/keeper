@@ -35,6 +35,7 @@ import {
   graphStep,
   INLINE_PUT_MAX_BYTES,
   isRecord,
+  nameWaits,
   placeOnMap,
   type SavedDocument,
   type SaveFileResult,
@@ -387,12 +388,11 @@ async function putNew(
     );
   }
   const path = joinDrivePath(folder.path, name);
-  const answer: unknown = await client.call("files.put", {
-    target,
-    drive: folder.drive,
-    path,
-    content: toBase64(bytes),
-  });
+  const answer: unknown = await client
+    .call("files.put", { target, drive: folder.drive, path, content: toBase64(bytes) })
+    .catch((error: unknown) => {
+      throw nameWaits(error, name);
+    });
   const outcome =
     isRecord(answer) && typeof answer.outcome === "string" ? answer.outcome : "accepted";
   if (outcome === "refused" || outcome === "dropped") {

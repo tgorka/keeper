@@ -35,6 +35,7 @@ import {
   utf8ToBase64,
   withKeptExtension,
 } from "./drive-actions";
+import { actionErrorSentence, nameWaits } from "./drive-save";
 import {
   addAddressToInbox,
   finalizeUploadedPaths,
@@ -116,6 +117,20 @@ describe("drive-actions helpers", () => {
     expect(() => normalizeSingleName("bad\uFFFDname")).toThrow();
     expect(() => normalizeSingleName("a".repeat(256))).toThrow();
   });
+});
+
+it("names the file that waits, where a new one is to get its name", () => {
+  const taken = {
+    code: "CONFLICT",
+    reason: "files.exists",
+    message: "there: 01X",
+    retryable: false,
+  };
+  expect(actionErrorSentence(nameWaits(taken, "a.md"), "")).toBe(
+    "“a.md” waits on this device to be sent already. Give this one another name.",
+  );
+  const other = { ...taken, reason: "files.changed" };
+  expect(nameWaits(other, "a.md")).toBe(other);
 });
 
 describe("drive-actions operations", () => {

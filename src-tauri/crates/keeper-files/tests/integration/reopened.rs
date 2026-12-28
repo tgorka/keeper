@@ -10,6 +10,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use keeper_accounts_api::Role;
 use keeper_files::module::{answer, put};
+use keeper_files::readonly::Writes;
 use keeper_files::writeback::WriteBack;
 use keeper_files::{Files, Layout, Relies, Target, PHONE_FETCH_BUDGET_BYTES};
 use keeper_files_api::rows::Lifecycle;
@@ -52,6 +53,8 @@ however_it_waits!(
     a_file_saved_in_the_folder_opens_from_the_map_as_it_is,
     a_save_from_the_map_is_not_dropped_for_one_in_the_folder,
     a_programs_put_does_not_drop_the_persons_waiting_save,
+    a_new_file_made_again_does_not_drop_the_first,
+    a_new_file_saved_twice_in_the_folder_arrives_whole,
 );
 
 struct Device {
@@ -172,7 +175,7 @@ impl Device {
     }
 
     /// The app was closed and is opened again over the same state.
-    fn closed_and_opened(self, world: &World) -> Self {
+    fn closed_and_opened(self, world: &World, how: Stands) -> Self {
         let Self {
             replica,
             files,
@@ -181,7 +184,10 @@ impl Device {
             knobs,
         } = self;
         drop(files);
+        // Where the store is this stand-in says only while it is reached.
+        world.store.set_reachable(true);
         let files = open(world, &replica, &state, &knobs);
+        world.store.set_reachable(how != Stands::Away);
         Self {
             replica,
             files,
@@ -328,7 +334,16 @@ fn a_file_saved_in_the_folder_opens_from_the_map_as_it_is(how: Stands) {
         both,
         "{how:?}"
     );
-    assert_eq!(live_files(&world), 1, "{how:?}: one file, and no copy");
+    // A put refused for good gives way to one made from it. That the folder's bytes are in that one
+    // nobody can tell any more, so they are kept beside it.
+    let files = if how == Stands::Refused { 2 } else { 1 };
+    assert_eq!(
+        live_files(&world),
+        files,
+        "{how:?}: {:?}",
+        world.live_copies()
+    );
+    assert!(is_kept(&world, &first), "{how:?}: each save is a version");
     let here = fs::read_to_string(dev.path("a.md")).expect("the folder");
     assert_eq!(here, both, "{how:?}: in the folder too");
 }
@@ -394,6 +409,78 @@ fn a_programs_put_does_not_drop_the_persons_waiting_save(how: Stands) {
     assert!(late.is_err() || is_kept(&world, "a program's\n"), "{how:?}");
 }
 
+/// The live file `name`, with what the server has in it.
+fn named(world: &World, name: &str, texts: &[&str]) -> String {
+    let entries = world.server.entries();
+    let found = entries
+        .iter()
+        .find(|entry| entry.lifecycle == Lifecycle::Live && entry.name == name);
+    on_the_server(world, texts, &found.expect("it arrived").id)
+}
+
+/// A new file that is not sent has no entry anybody could open it by, and its folder says that it
+/// waits. Made again under its name, by somebody whom no list told of it, it is refused and stays.
+fn a_new_file_made_again_does_not_drop_the_first(how: Stands) {
+    let world = World::new();
+    let dev = device(&world, false);
+    dev.stands(&world, how);
+    let made = |dev: &Device, text: &str| {
+        let input = json!({
+            "target": {"server": SERVER_URL, "domain": DOMAIN},
+            "drive": DRIVE,
+            "path": "new.md",
+            "content": base64::engine::general_purpose::STANDARD.encode(text),
+        });
+        put(&dev.files, &serde_json::from_value(input).expect("input"))
+            .map_err(|error| error.reason)
+    };
+    let first = made(&dev, "the first\n").expect("kept");
+    assert_ne!(first["outcome"], "accepted", "{how:?}");
+    let dev = dev.closed_and_opened(&world, how);
+    let id = first["entry_id"].as_str().expect("an entry");
+    let opened = dev.files.get_at(&entry(id), None, &mut |_| {});
+    assert!(opened.is_err(), "{how:?}: {opened:?}");
+    let listing = dev
+        .files
+        .read_only_listing(Some(Writes::Open), DRIVE, "")
+        .expect("listed");
+    let queued = listing.queued.expect("it waits");
+    assert!(queued.contains("new.md"), "{how:?}: {queued}");
+
+    let again = made(&dev, "another\n");
+    dev.back(&world);
+    assert!(is_kept(&world, "the first\n"), "{how:?}: the first is gone");
+    assert_eq!(again, Err("files.exists".to_owned()), "{how:?}: in silence");
+    assert_eq!(live_files(&world), 1, "{how:?}");
+}
+
+/// In the drive's folder a new file is there to be opened, with its text. Saved a second time it
+/// arrives as one file with both.
+fn a_new_file_saved_twice_in_the_folder_arrives_whole(how: Stands) {
+    let world = World::new();
+    let dev = device(&world, true);
+    dev.pass();
+    dev.stands(&world, how);
+    fs::write(dev.path("new.md"), "the first\n").expect("saved");
+    dev.pass();
+    let dev = dev.closed_and_opened(&world, how);
+    let shown = fs::read_to_string(dev.path("new.md")).expect("it opens");
+    assert_eq!(shown, "the first\n");
+    let both = format!("{shown}and more\n");
+    fs::write(dev.path("new.md"), &both).expect("saved again");
+    dev.pass();
+    for _ in 0..3 {
+        dev.back(&world);
+        dev.pass();
+    }
+    assert_eq!(
+        named(&world, "new.md", &["the first\n", &both]),
+        both,
+        "{how:?}"
+    );
+    assert_eq!(live_files(&world), 1, "{how:?}: {:?}", world.live_copies());
+}
+
 /// A phone: no folder, no write-back, its budget, and one round when it is opened again. It was closed
 /// after each save.
 #[test]
@@ -409,7 +496,7 @@ fn a_phone_that_was_closed_between_two_saves_sends_both() {
             let read = dev.got(&id);
             text = format!("{}{more}", dev.opened(&id));
             dev.saves(&id, &text, &read).expect("kept");
-            dev = dev.closed_and_opened(&world);
+            dev = dev.closed_and_opened(&world, how);
             assert_eq!(dev.opened(&id), text, "{how:?}");
         }
         world.server.mend_validator();
