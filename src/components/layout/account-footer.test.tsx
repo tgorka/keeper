@@ -377,6 +377,14 @@ describe("AccountFooter", () => {
     return await screen.findByRole("alertdialog");
   }
 
+  it("says that what was typed and not sent goes with the archive", async () => {
+    accountsStore.getState().hydrateAll([alice]);
+    renderFooter();
+    const dialog = await openSignOutDialog(alice.userId);
+    fireEvent.click(within(dialog).getByRole("button", { name: /delete this Account's archive/ }));
+    expect(dialog).toHaveTextContent("What you typed and have not sent goes with it.");
+  });
+
   it("the default dialog states the unsynced-content caveat", async () => {
     accountsStore.getState().hydrateAll([alice]);
     renderFooter();
@@ -386,6 +394,12 @@ describe("AccountFooter", () => {
         /never synced and decrypted before you sign out is not recoverable/i,
       ),
     ).toBeInTheDocument();
+    // What goes: `registry.rs`, `delete_account_drops_its_drafts` and `…_its_outbox_rows`. What stays: `kept-accounts.test.tsx`.
+    expect(dialog).toHaveTextContent(
+      "Drafts in its chats and messages that have not gone out yet are deleted from this device. " +
+        "Other text you typed and have not sent, such as an answer in a thread or an edited message, stays on it, " +
+        "and only this account sees it when you sign in again.",
+    );
   });
 
   it("arming the destructive path reveals the identity field and gates confirm on exact trimmed identity", async () => {

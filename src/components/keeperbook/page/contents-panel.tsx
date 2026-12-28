@@ -1,5 +1,6 @@
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
+import { savedWhen } from "@/lib/field-marks";
 import { plainWords } from "@/lib/keeperbook/sanitize";
 import type { ImageElement, PageDoc, PageElement, PageModel } from "@/lib/keeperbook/types";
 import { ChromeButton } from "./chrome-button";
@@ -268,6 +269,7 @@ function Description({
   return (
     <div className="w-full">
       <Input
+        {...savedWhen(draft === null)}
         aria-label="Picture description"
         aria-describedby={theirs === null ? undefined : id}
         placeholder="Picture description"

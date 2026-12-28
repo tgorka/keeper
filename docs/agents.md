@@ -220,10 +220,11 @@ signing in, with no code (`keeper-hq-client/src/signin.rs`):
   the server's seven-day window (`signin::Bound::due_at_ms`), with a freshly minted token. A
   signed-out account does not attest; the credential lapses, and the next sign-in adopts it back.
   Somebody signing in while the renewal waits has it made at once.
-  Attesting stops only on an answer about the device itself: the server no longer knows it (401
-  `hq.device_unknown`: discovery then marks it removed), it never came from a sign-in (409
+  Attesting stops only on an answer about the device itself: it never came from a sign-in (409
   `hq.attest.not_enrolled`: an enrolment adopts it), or it is another person's (403
-  `hq.attest.other_person`). Anything else — a refused sign-in token (`hq.signin.stale`,
+  `hq.attest.other_person`). A server that does not know it (401 `hq.device_unknown`) has discovery
+  ask the same at once, which stops the device where it hears so too; attesting begins anew when an
+  answer knows the device again. Anything else — a refused sign-in token (`hq.signin.stale`,
   `.replayed`, …), a person, app or role an administrator can restore (`hq.not_a_person`,
   `hq.signin.client`, `hq.signin.role`), a 403 that is not keeper-hq's (a proxy's page), an
   unreachable server — is tried again after ten minutes, doubling at each one in a row up to six
@@ -249,8 +250,11 @@ open; a refused one is retried on a growing backoff (`hq/mod.rs:15-23`).
 
 **Devices.** The *Devices* list shows the person's devices from every replica's `clients` rows.
 **Remove** revokes one on every database (`POST /clients/{id}/revoke`, `hq/mod.rs:1174`). A
-device the server removed stays removed across restarts until it is paired again, and its copies
-stay readable until the person removes them. **Remove this server's copies** deletes that server's replicas, then
+device the server answers 401 does not sync, across restarts too, and its copies stay on it until
+the person removes them. That answer alone does not say that somebody removed the device: a proxy
+or another server at the same address says it as well. So keeper asks again after a second and
+then ever less often, every ten minutes at the most, and the first good answer lets the device go
+on where it stopped. **Remove this server's copies** deletes that server's replicas, then
 its pairing from the keychain; what waits in the local replica stays (`hq/mod.rs:1201`). A copy
 that cannot be deleted is named, and the pairing is kept with it.
 

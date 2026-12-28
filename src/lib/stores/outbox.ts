@@ -15,9 +15,12 @@
 import { useEffect, useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { sayFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
+import { accountLeft } from "@/lib/kept-between";
+import { keptTextsStore } from "@/lib/kept-texts";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { replyPreviewOf } from "@/lib/stores/composer";
 import { type ConversationStores, useConversationStores } from "@/lib/stores/conversation-stores";
@@ -136,6 +139,7 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
     for (const key of [...waiting.keys()].filter(its)) {
       waiting.delete(key);
     }
+    accountLeft(accountId);
     set((state) => {
       const rooms = new Map([...state.rooms].filter(([key]) => !its(key)));
       return rooms.size === state.rooms.size ? state : { rooms };
@@ -168,7 +172,23 @@ const signedOut = new Set<string>();
 interface GivenBack {
   line: string;
   rest?: (stores: RestoreStores) => void;
+  /** Whether it was typed here and never sent, and no Undo gave it back. */
+  isTyped?: boolean;
+  /** How many files wait with it. */
+  files?: number;
 }
+
+// The files are in this page alone; what was written waits in `kept-between.ts` as well.
+writesWhenAsked(() => [...waiting.values()].flat().every(({ files = 0 }) => files === 0));
+keptTextsStore.subscribe((now, before) => {
+  if (now.editors === before.editors) return;
+  // Somebody else works here: what was typed before them is kept for whoever typed it, and waits for nobody.
+  for (const [key, given] of waiting) {
+    const others = given.filter(({ isTyped }) => isTyped !== true);
+    if (others.length === 0) waiting.delete(key);
+    else waiting.set(key, others);
+  }
+});
 
 /** Each open thread's word whether something stands there that is not sent. */
 const threads = new Set<() => boolean>();
@@ -355,6 +375,7 @@ export function giveBackFiles(
 ): void {
   giveBack(accountId, roomId, thread, stores, {
     line: "",
+    files: files.length,
     rest: (shown) => shown.attachments.getState().addMany(files),
   });
 }
@@ -377,7 +398,8 @@ export function keepUnsent(
   }
   const key = placeKey(accountId, roomId, thread);
   const rest = (shown: RestoreStores) => shown.attachments.getState().addMany(files);
-  waiting.set(key, [...(waiting.get(key) ?? []), { line: text, rest }]);
+  const given = { line: text, rest, isTyped: true, files: files.length };
+  waiting.set(key, [...(waiting.get(key) ?? []), given]);
 }
 
 /**

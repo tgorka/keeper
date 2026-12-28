@@ -15,6 +15,7 @@
 import { RecordingMetaFieldSet } from "@/components/recording/recording-meta-fields";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { KEPT } from "@/lib/field-marks";
 import { useRecordingMeta } from "@/lib/stores/recording-meta";
 
 /** The card's heading (recording voice: sentence case). */
@@ -49,7 +50,7 @@ export function RecordingMetaCard() {
           )}
         </div>
       </CardHeader>
-      <CardContent className="flex flex-col gap-3">
+      <CardContent {...KEPT} className="flex flex-col gap-3">
         <RecordingMetaFieldSet fields={fields} onChange={setFields} idPrefix={META_FIELD_PREFIX} />
         <p className="text-muted-foreground text-xs">{META_LOCAL_NOTE}</p>
       </CardContent>

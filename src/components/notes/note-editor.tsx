@@ -66,6 +66,7 @@ import type { MarkdownPreview } from "@/components/viewers/markdown-preview";
 import { type ViewMode, viewModeCookie, viewModeFor } from "@/components/viewers/view-mode";
 import { useNotesBody } from "@/hooks/use-notes-body";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import {
   mediaBlockCheck,
   mediaBlockFindMarker,
@@ -841,7 +842,7 @@ export function NoteEditor({
             view.EditorView.contentAttributes.of({ "aria-label": "Note" }),
             // CodeMirror's own defaults today; stated so a change of them
             // cannot bring back a capital or a correction (Story 101.3).
-            view.EditorView.contentAttributes.of(NO_TEXT_SUBSTITUTION_ATTRIBUTES),
+            view.EditorView.contentAttributes.of({ ...NO_TEXT_SUBSTITUTION_ATTRIBUTES, ...KEPT }),
             commands.history(),
             // In-document find (FR-267). `⌘F` is claimed app-wide by the
             // shortcut hook, which stands down when an editor has focus — so

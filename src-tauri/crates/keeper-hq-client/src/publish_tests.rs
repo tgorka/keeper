@@ -390,7 +390,7 @@ async fn a_removed_device_is_told_that_it_was_removed() {
     hq.apply_discovery(generation(&hq), Err(RouteError::Unauthorized))
         .await
         .expect("applies");
-    let removed = "Not published. This device was removed from the server and no longer syncs.";
+    let removed = "Not published. The server does not recognise this device, so nothing syncs.";
     let asked = hq.settings_publication("own", &at("settings/crew-card.toml"), CARD);
     assert_eq!(sentence(asked), removed);
     let said = save(&hq, "settings/crew-card.toml", "version = 1\norder = 3\n");

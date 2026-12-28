@@ -62,6 +62,7 @@ import { FormatToolbar } from "@/components/notes/format-toolbar";
 import { readFrontmatter } from "@/components/notes/properties-panel";
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useWindowedRows } from "@/components/ui/window-list";
+import { KEPT } from "@/lib/field-marks";
 import { notesCsvSetCell } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES, withoutTextSubstitution } from "@/lib/text-entry";
 import { cn } from "@/lib/utils";
@@ -696,6 +697,7 @@ function HtmlPane({
     <div className="flex h-full min-h-0 flex-col">
       {aligned || readOnly ? null : <Notice>{NOT_EDITABLE_HERE}</Notice>}
       <div
+        {...KEPT}
         ref={hostRef}
         data-testid={HTML_PANE_TESTID}
         className="keeper-html-page min-h-0 flex-1 overflow-auto px-3 py-2 text-sm"

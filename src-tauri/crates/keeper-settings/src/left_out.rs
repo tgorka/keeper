@@ -478,7 +478,7 @@ fn sentence(why: &NotPublished) -> &'static str {
              that has none of its own."
         }
         NotPublished::DeviceRemoved => {
-            "This device was removed from the server, so nothing can be changed here."
+            "The server does not recognise this device, so nothing can be changed here."
         }
         NotPublished::NamesDrive => {
             "Not saved. The line names a drive, and shared settings may not."

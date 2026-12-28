@@ -199,17 +199,17 @@ describe("the person's devices", () => {
     expect(vm.face.note).toBe(`Read 4 seconds ago. Your other devices are not known: ${why}.`);
   });
 
-  it("are as last known once this one was removed", () => {
+  it("are as last known while the server does not recognise this one", () => {
     const removed = { phase: "removed" as const };
     const vm = vmOf(READ, AT, heard([TABLET, { ...HERE, revoked: true }], removed));
     expect(listed(vm)).toEqual([
       ["laptop", "This device, Removed"],
       ["Tablet", "Shares no figures"],
     ]);
-    const why = "this device was removed from your agents server";
+    const why = "your agents server does not recognise this device";
     expect(vm.face.note).toContain(`The others as last known: ${why}.`);
     expect(listed(vmOf(READ, AT, heard([], removed)))).toEqual([
-      ["laptop", "This device, Removed"],
+      ["laptop", "This device, Not recognised by your agents server"],
     ]);
   });
 
