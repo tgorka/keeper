@@ -110,6 +110,10 @@ pub async fn app_lifecycle_changed(
             // Beside `RunEvent::Resumed`; whichever comes first, twice is once.
             #[cfg(not(desktop))]
             crate::phone_core::resumed();
+            // Before the button can be pressed: nothing that was refused while keeper was away is
+            // refused any more.
+            #[cfg(target_os = "ios")]
+            crate::voice_ipc::seen(keeper_recordings::voice::away::Screen::Front);
             // Take-not-read: the pause instant is consumed by exactly one resume.
             let paused_at = slot_take(&state.paused_at);
             #[cfg(not(desktop))]
@@ -162,10 +166,8 @@ pub async fn app_lifecycle_changed(
 fn came_back(app: &tauri::AppHandle) {
     #[cfg(target_os = "ios")]
     {
-        crate::voice_away::look();
         // A refusal may have cleared meanwhile: the microphone was allowed, or a call ended.
         crate::voice_ipc::voice_rearm();
-        crate::voice_island::resumed();
         crate::voice_notify::resumed();
     }
     crate::files_phone::phone_files_all(app, "foreground");

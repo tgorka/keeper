@@ -78,7 +78,9 @@ use keeper_core::registry;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceStateVm, VoiceUnavailableVm, VoiceWakeVm};
 use keeper_hq_client::sessions::AgentSessionRef;
 use keeper_hq_client::spoken::{HeardMark, HEARD_MARK_WAIT};
-use keeper_recordings::voice::away::{Away, Moment, Screen, AWAY_TOO_LONG};
+#[cfg(any(test, target_os = "ios"))]
+use keeper_recordings::voice::away::Screen;
+use keeper_recordings::voice::away::{Away, Moment, AWAY_TOO_LONG};
 use keeper_recordings::voice::end_of_turn::Heard;
 use keeper_recordings::voice::events::VoiceEventKind;
 use keeper_recordings::voice::speech::Sentence;
@@ -1199,9 +1201,13 @@ pub fn watched() -> bool {
 }
 
 /// The system says where keeper is. Away for too long, a question that is still being heard ends here, as
-/// a room that talks on would never end it. Back again, the phrase is armed as its switch says.
+/// a room that talks on would never end it. Back again, the phrase is armed as its switch says. Voice
+/// that nobody has used yet has nothing to end.
 #[cfg(any(test, target_os = "ios"))]
 pub fn seen(screen: Screen) {
+    if VOICE.get().is_none() {
+        return;
+    }
     let mut voice = voice();
     let was_away = voice.away.is_away();
     voice.away.seen(screen, now());
@@ -1776,7 +1782,7 @@ mod tests {
         assert_eq!(voice().turn.state(), &TurnState::Failed { reason });
         assert!(!open());
 
-        // Back on the screen the button works at once, with no phrase switched on.
+        // Back on the screen the button works at once.
         seen(Screen::Front);
         transition(TurnEvent::WakeMatched);
         transition(TurnEvent::FinalHeard("what time is it".to_owned()));

@@ -759,7 +759,7 @@ to finish with the screen locked; the second through fourth by Story 119.5 for
 
 On the first item, the canonical in-app wording spells out the sync consequence and its
 two exceptions (`NO_BACKGROUND_SYNC_SENTENCE`,
-`src/components/settings/no-background-sync-disclosure.tsx`): "On iPhone, keeper syncs and notifies about messages only while open. Close it and messages wait on your homeserver until you return — nothing is lost. Two things still reach you while it is closed. With a build signed by your own paid Apple team and a push gateway you run, set in Settings › Notifications, your agents' approval requests and your own agent's answers arrive as notifications, read on this phone. Nothing else shows, and only ids pass through your gateway and Apple, never words. And a voice session you left listening keeps listening with keeper behind other apps or the screen locked, and posts what it heard and answered as a local banner from this phone." The app-icon badge
+`src/components/settings/no-background-sync-disclosure.tsx`): "On iPhone, keeper syncs and notifies about messages only while open. Close it and messages wait on your homeserver until you return — nothing is lost. Two things still reach you while it is closed. With a build signed by your own paid Apple team and a push gateway you run, set in Settings › Notifications, your agents' approval requests and your own agent's answers arrive as notifications, read on this phone. Nothing else shows, and only ids pass through your gateway and Apple, never words. And a voice session you left listening keeps listening for 15 minutes with keeper behind other apps or the screen locked, and posts what it heard and answered as a local banner from this phone." The app-icon badge
 follows the same honesty: "The app-icon badge is not a live count while keeper is closed; it
 reflects what keeper knew when it was last open."
 
@@ -968,7 +968,7 @@ Apple ends every Live Activity at eight hours, so Rust ends and re-requests it a
 **7 h 45 m** (`keeper_core::voice::island::RENEW_AFTER`, `island.rs:43`) while still
 armed; a request the system refuses because keeper is in the background (start is
 foreground-only, Apple's rule) is recorded once in the phone's record as `island:refused`
-and tried again on `lifecycle::came_back`, never looped. When listening fails the card ends
+and tried again when keeper is active again, never looped. When listening fails the card ends
 with "Stopped — <reason>" and stays 30 s (`FAILURE_LINGER`, `island.rs:38`) so the reason
 can be read from the Lock Screen. Every update is local:
 `Activity.request(…, pushType: nil)`, no APNs, no push entitlement, no token; the

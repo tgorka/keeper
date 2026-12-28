@@ -735,14 +735,22 @@ impl Turn {
             ) if stop.matches(t) => TurnEvent::StopHeard,
             _ => event,
         };
+        // Shut, the answer is read on whatever is said over it, and one that was paused already goes on
+        // at the next word of it: a room that talks on would hold it for ever.
         let shut = self.shut.is_some();
-        let spoken_over = matches!(
-            event,
-            TurnEvent::SpeechDetected(_) | TurnEvent::FinalHeard(_)
-        );
-        if shut && spoken_over && matches!(self.state, TurnState::Speaking) {
-            return Vec::new();
-        }
+        let event = match (&self.state, event) {
+            (TurnState::Speaking, TurnEvent::SpeechDetected(_) | TurnEvent::FinalHeard(_))
+                if shut =>
+            {
+                return Vec::new();
+            }
+            (TurnState::Paused { .. }, TurnEvent::SpeechDetected(_) | TurnEvent::FinalHeard(_))
+                if shut =>
+            {
+                TurnEvent::Resolved(backchannel::Utterance::FalseOnset)
+            }
+            (_, event) => event,
+        };
         // AD-411, pausing: the utterance is decided here, in the language
         // recognition runs in, and the table is handed the verdict.
         let event = match (&self.state, event) {

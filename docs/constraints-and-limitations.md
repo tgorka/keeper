@@ -922,7 +922,7 @@ What the design does not cover, and what is done about it:
   platform `cfg` and no `tauri`; the bridge only carries it. Every call is local
   (`pushType: nil`; the app's APNs entitlement and App Group are push's, never the island's —
   `docs/egress.md`, *The phone's record and the island add no egress*), and a request the system refuses (in the background, on a free
-  team) is recorded once in the ring as `island:refused` and retried on `lifecycle::came_back`
+  team) is recorded once in the ring as `island:refused` and retried when keeper is active again
   rather than looped. **Not yet compiled anywhere**: the Swift, the extension target and
   the link are proven only by the Mac gate and the kalypso install (DW-222).
 - The island's colours are Swift literals the design gate cannot see (Epic 65, Story 65.5):

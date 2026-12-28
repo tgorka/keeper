@@ -1240,7 +1240,12 @@ impl Worker {
                 // nothing, on the same path an interruption takes.
                 crate::voice_log::record(VoiceEventKind::MediaReset, None);
                 self.synthesizer = None;
+                let spoke = self.speaking_since.is_some();
                 self.speech_over();
+                if spoke {
+                    // As at an interruption: the answer is gone, and nothing else would end its turn.
+                    (self.sink)(TurnEvent::Silence);
+                }
                 if self.wanted.is_some() {
                     self.failed_resumes = 0;
                     self.resume();

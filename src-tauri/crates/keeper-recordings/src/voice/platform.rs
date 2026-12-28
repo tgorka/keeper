@@ -220,4 +220,17 @@ mod tests {
             keeper_core::disclosure::ANDROID_VOICE_LIMITS
         );
     }
+
+    #[test]
+    fn an_iphones_sentences_name_the_time_it_listens_without_keeper() {
+        let time = format!(
+            "{} minutes",
+            super::super::away::LISTENS_AWAY.as_secs() / 60
+        );
+        for sentence in [VoicePlatform::IOS.limits, super::super::away::AWAY_TOO_LONG] {
+            assert!(sentence.contains(&time), "{sentence}");
+        }
+        let lines = keeper_core::disclosure::IPHONE_LINES;
+        assert_eq!(lines.iter().filter(|line| line.contains(&time)).count(), 2);
+    }
 }

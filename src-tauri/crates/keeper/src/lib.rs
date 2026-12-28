@@ -1568,7 +1568,7 @@ pub fn run_with(mode: Mode) {
 
             // A phone runs no watcher (Epic 66, AD-198, NFR-57): it refreshes
             // its `keeper-files` drives once here, on open, again on
-            // `RunEvent::Resumed` below — a battery is not a wall socket.
+            // the way back to the screen (`lifecycle`) — a battery is not a wall socket.
             #[cfg(target_os = "ios")]
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 picked_ipc::begin(&data_dir);
@@ -1699,6 +1699,11 @@ pub fn run_with(mode: Mode) {
                 .state::<std::sync::Arc<keeper_telemetry::Telemetry>>()
                 .study_stop();
         }
+        // A Live Activity can be requested only with keeper active (Story 65.5).
+        #[cfg(target_os = "ios")]
+        if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(true)) {
+            voice_island::resumed();
+        }
     });
     let app = builder
         .build(context)
@@ -1748,20 +1753,16 @@ pub fn run_with(mode: Mode) {
         // so this is deliberately coarse — never exact-message routing (deferred to
         // Epic 11).
         //
-        // The phone came back to the foreground (`willEnterForeground` on
-        // iOS; never at launch, which keeps AD-169's "keeper never arms
-        // itself"): if the phrase is switched on and its refusal has
-        // cleared — the microphone allowed under Settings > keeper, a
-        // language downloaded — it is armed again (Epic 65, AD-190).
-        // The desktop's equivalent is the main window's focus, above.
+        // What the runtime sends here on a phone is the start alone, once; the way
+        // back to the screen comes from the page (`lifecycle::came_back`). If the
+        // phrase is switched on and nothing refuses it, it is armed (Epic 65,
+        // AD-190). The desktop's equivalent is the main window's focus, above.
         //
         // On Android the same rule runs from the voice port itself
         // (`voice_android`, 98.4): keeper back in front — and at launch, as
         // the iPhone's first `Resumed` does — re-reads the device, and the
         // facts arriving with keeper in front call `voice_rearm`, so the
         // arm never runs on facts the return has not read yet.
-        // What the runtime sends here on a phone is the start alone: the way back to the
-        // screen comes from the page (`lifecycle::came_back`).
         tauri::RunEvent::Resumed => {
             #[cfg(not(target_os = "android"))]
             voice_ipc::voice_rearm();
@@ -1777,9 +1778,6 @@ pub fn run_with(mode: Mode) {
             // after five minutes without it (D-108).
             #[cfg(not(desktop))]
             phone_core::resumed();
-            // The phone's drives refresh on foreground (Epic 66, NFR-57).
-            #[cfg(not(desktop))]
-            files_phone::phone_files_all(app_handle, "foreground");
         }
         // `RunEvent::Reopen` is an Apple-platform variant (there is no dock on
         // Linux/Windows), so this arm is gated on macOS specifically rather than on

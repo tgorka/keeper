@@ -736,13 +736,26 @@ fn voice_shut_turn_hears_no_phrase_and_sends_no_question() {
         turn.shut(None);
         drive_all(&mut turn, &port, before);
         turn.shut(Some("too long"));
-        assert_eq!(turn.drive(said.clone(), &port), resumes);
+        let more = TurnEvent::SpeechDetected("and the day after".to_owned());
+        assert_eq!(turn.drive(more, &port), resumes);
+        assert_eq!(turn.drive(said.clone(), &port), vec![]);
         assert_eq!(turn.state(), &TurnState::Speaking);
         turn.drive(TurnEvent::Silence, &port);
         assert_eq!(turn.state(), &TurnState::Idle);
         assert!(turn.wake().is_some() && !turn.microphone_open() && !turn.armed());
         assert_eq!(port.calls().last(), Some(&Call::Stop));
     }
+
+    // Paused, and then nothing more said: the pause's end does not make it a question either.
+    turn.shut(None);
+    drive_all(&mut turn, &port, &answering);
+    turn.shut(Some("too long"));
+    assert_eq!(
+        turn.drive(TurnEvent::Silence, &port),
+        vec![Effect::ContinueSpeaking]
+    );
+    turn.drive(TurnEvent::Silence, &port);
+    assert_eq!(turn.state(), &TurnState::Idle);
 
     // The stop phrase still ends it.
     turn.shut(None);
