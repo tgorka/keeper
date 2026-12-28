@@ -780,4 +780,192 @@ describe("a saved panel in the graph, through the window", () => {
     ).toBeInTheDocument();
     expect(drive.sent()).toBe(0);
   });
+
+  it("reopened SaveForm awaiting way.save writes, owes and tells nothing after Ann -> Ben switch, while same person still hears the end", async () => {
+    // 1) Ann -> Ben switch while reopened SaveForm awaits way.save: Ben gets no owed entry, page, node, or notice.
+    world(MARSH);
+    const view = await strip();
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let enteredPut = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && !enteredPut) {
+          enteredPut = true;
+          await putGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await press("Save state");
+    const asked = await form();
+    fireEvent.change(within(asked).getByLabelText("Place"), {
+      target: {
+        value: within(asked).getByRole<HTMLOptionElement>("option", { name: /marsh/i }).value,
+      },
+    });
+    await within(asked).findByText("Reed beds");
+    fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
+    await press("Save state", asked);
+    await waitFor(() => expect(enteredPut).toBe(true));
+    // Close SaveForm and reopen it while way.save is still in flight (shows "Saving…").
+    const bar = screen.getByRole("group", { name: "This panel’s state" });
+    await press("Save state", bar);
+    await press("Save state", bar);
+    await screen.findByText("Saving…");
+    // Ben signs in before way.save finishes.
+    act(() => setPrincipalForTest("ben"));
+    releasePut();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const entry = Object.keys(drive.states("marshwatch"))[0];
+    expect(entry).toBeDefined();
+    const entryId = drive.idAt("marshwatch", entry ?? "") ?? "";
+    expect(Object.keys(drive.files("marshwatch")).some((path) => path.endsWith(".panel.md"))).toBe(
+      false,
+    );
+    expect(nodeOf("Dawn")).toBeUndefined();
+    expect(screen.queryByText(/“Dawn” is saved on Marsh watch\./)).toBeNull();
+    const { owedOf } = await import("@/lib/stores/a2ui/nodes-owed");
+    expect(owedOf(entryId)).toBeUndefined();
+    act(() => setPrincipalForTest("ann"));
+    expect(owedOf(entryId)).toBeDefined();
+    view.unmount();
+
+    // 2) Same person (Ann) reopening SaveForm while way.save is pending still hears the end and gets page + nodes.
+    setPrincipalForTest("ann");
+    resetPanelsStoreForTest();
+    forgetFoldersForTest();
+    forgetSavesForTest();
+    forgetSaidForTest();
+    forgetQueuedNodesForTest();
+    forgetFollowUpsForTest();
+    writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+    world(MARSH);
+    let releaseSame!: () => void;
+    const sameGate = new Promise<void>((resolve) => {
+      releaseSame = resolve;
+    });
+    let enteredSame = false;
+    const origSame = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && !enteredSame) {
+          enteredSame = true;
+          await sameGate;
+        }
+        return origSame(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await strip();
+    await press("Save state");
+    const askedSame = await form();
+    fireEvent.change(within(askedSame).getByLabelText("Place"), {
+      target: {
+        value: within(askedSame).getByRole<HTMLOptionElement>("option", { name: /marsh/i }).value,
+      },
+    });
+    await within(askedSame).findByText("Reed beds");
+    fireEvent.change(within(askedSame).getByLabelText("State name"), {
+      target: { value: "Noon" },
+    });
+    await press("Save state", askedSame);
+    await waitFor(() => expect(enteredSame).toBe(true));
+    const barSame = screen.getByRole("group", { name: "This panel’s state" });
+    await press("Save state", barSame);
+    await press("Save state", barSame);
+    await screen.findByText("Saving…");
+    releaseSame();
+    expect(await screen.findByText(/“Noon” is saved on Marsh watch\./)).toBeInTheDocument();
+    await waitFor(() => expect(nodeOf("Noon")).toBeDefined());
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+  });
+
+  it("lookFor on a reopened OpenSave shows, tells and owes nothing if another person signs in while askAgain is awaiting", async () => {
+    world(MARSH);
+    await strip();
+    // Create an unanswered OpenSave under Ann.
+    drive.nextPut("silent");
+    await press("Save state");
+    const firstAsk = await form();
+    fireEvent.change(within(firstAsk).getByLabelText("Place"), {
+      target: {
+        value: within(firstAsk).getByRole<HTMLOptionElement>("option", { name: /marsh/i }).value,
+      },
+    });
+    await within(firstAsk).findByText("Reed beds");
+    fireEvent.change(within(firstAsk).getByLabelText("State name"), {
+      target: { value: "SecretDawn" },
+    });
+    await press("Save state", firstAsk);
+    await screen.findByText(/Did “SecretDawn” reach Marsh watch\?/);
+    drive.setSilent(false);
+    // Close SaveForm, then gate files.ls so lookFor pauses inside askAgain when SaveForm reopens.
+    await press("Save state");
+    let releaseLs!: () => void;
+    const lsGate = new Promise<void>((resolve) => {
+      releaseLs = resolve;
+    });
+    let enteredLs = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls" && !enteredLs) {
+          enteredLs = true;
+          await lsGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await press("Save state");
+    await waitFor(() => expect(enteredLs).toBe(true));
+    // Ben signs in before askAgain resolves (returns "unknown"): Ben must NOT see Ann's <SaveOpen> dialog.
+    act(() => setPrincipalForTest("ben"));
+    releaseLs();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.queryByText(/Did “SecretDawn” reach Marsh watch\?/)).toBeNull();
+    expect(screen.queryByText(/“SecretDawn” is saved on Marsh watch\./)).toBeNull();
+    expect(Object.keys(drive.files("marshwatch")).some((path) => path.endsWith(".panel.md"))).toBe(
+      false,
+    );
+    expect(nodeOf("SecretDawn")).toBeUndefined();
+    expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
+
+    // Also when askAgain finds the file saved after Ann -> Ben switch: Ben gets no notice, page, node, or owed entry.
+    act(() => setPrincipalForTest("ann"));
+    drive.flush();
+    await press("Save state");
+    let releaseLs2!: () => void;
+    const lsGate2 = new Promise<void>((resolve) => {
+      releaseLs2 = resolve;
+    });
+    let enteredLs2 = false;
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls" && !enteredLs2) {
+          enteredLs2 = true;
+          await lsGate2;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await press("Save state");
+    await waitFor(() => expect(enteredLs2).toBe(true));
+    act(() => setPrincipalForTest("ben"));
+    releaseLs2();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.queryByText(/“SecretDawn” is saved on Marsh watch\./)).toBeNull();
+    expect(Object.keys(drive.files("marshwatch")).some((path) => path.endsWith(".panel.md"))).toBe(
+      false,
+    );
+    expect(nodeOf("SecretDawn")).toBeUndefined();
+    expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
+  });
 });
