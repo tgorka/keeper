@@ -28,10 +28,16 @@ function linksIn(components: unknown): string[] {
 /** `file`, whose text was just read, is held under `key`; what is no object says nothing. */
 export function heardState(key: string, file: unknown): void {
   const { panel_id, title, tags, origin, components } = isBag(file) ? file : {};
-  const { agent, t3_thread } = isBag(origin) ? origin : {};
+  const { agent, t3_thread, t3_environment } = isBag(origin) ? origin : {};
   const nodes = linksIn(components);
   said.delete(key);
-  said.set(key, { panel_id, title, tags, origin: { agent, t3_thread }, components: [{ nodes }] });
+  said.set(key, {
+    panel_id,
+    title,
+    tags,
+    origin: { agent, t3_thread, t3_environment },
+    components: [{ nodes }],
+  });
   const [oldest] = said.keys();
   if (said.size > MOST && oldest !== undefined) said.delete(oldest);
 }

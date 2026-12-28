@@ -151,17 +151,21 @@ export function usePanelStates(
   revision: number,
 ): PanelStates & { reload: () => Promise<PanelStates> } {
   const [states, setStates] = useState<PanelStates>(NOTHING_YET);
-  // The last reading of each part counts, whichever answers first.
+  // The last reading of each part counts, whichever answers first; nothing runs after unmount.
   const asked = useRef({ device: 0, drives: 0 });
+  const mounted = useRef(false);
   const name = useRef(title);
   name.current = title;
   const { readDevice, reload } = useMemo(() => {
-    const tell = (part: Partial<PanelStates>) =>
+    const tell = (part: Partial<PanelStates>) => {
+      if (!mounted.current) return;
       setStates((was) => {
         const next = { ...was, ...part };
         return { ...next, count: countOf(next) };
       });
+    };
     const readDevice = async (): Promise<Pick<PanelStates, "panelId" | "device">> => {
+      if (!mounted.current) return { panelId: null, device: null };
       asked.current.device += 1;
       const mine = asked.current.device;
       let read: Pick<PanelStates, "panelId" | "device">;
@@ -172,13 +176,15 @@ export function usePanelStates(
         logSaved("a2ui.kept_list", error);
         read = { panelId: null, device: "failed" };
       }
-      if (mine === asked.current.device) tell(read);
+      if (mounted.current && mine === asked.current.device) tell(read);
       return read;
     };
     const reload = async (): Promise<PanelStates> => {
+      if (!mounted.current) return NOTHING_YET;
       asked.current.drives += 1;
       const mine = asked.current.drives;
       const here = await readDevice();
+      if (!mounted.current) return NOTHING_YET;
       let there: Pick<PanelStates, "drives" | "drivesFailed">;
       try {
         const client = coreClient();
@@ -193,10 +199,12 @@ export function usePanelStates(
         logSaved("a2ui.saved_places", error);
         there = { drives: [], drivesFailed: true };
       }
-      if (mine === asked.current.drives) {
+      if (mounted.current && mine === asked.current.drives) {
         tell(there);
         void followUp(coreClient(), there.drives ?? [])
-          .then((done) => (done && mine === asked.current.drives ? reload() : undefined))
+          .then((done) =>
+            done && mounted.current && mine === asked.current.drives ? reload() : undefined,
+          )
           .catch((error: unknown) => logSaved("a2ui.nodes", error));
       }
       const read = { ...here, ...there };
@@ -205,12 +213,14 @@ export function usePanelStates(
     return { readDevice, reload };
   }, [surfaceId]);
   useEffect(() => {
+    mounted.current = true;
     void reload();
     const stop = onPrincipal((who) => {
-      if (who !== null) void reload();
+      if (mounted.current && who !== null) void reload();
     });
     const mine = asked.current;
     return () => {
+      mounted.current = false;
       stop();
       mine.device += 1;
       mine.drives += 1;

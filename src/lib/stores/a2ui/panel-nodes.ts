@@ -46,6 +46,16 @@ type Core = Pick<CoreClient, "call">;
 
 const ID = /^[A-Za-z0-9-]{1,64}$/;
 
+/** Positive integer part number from a saved conversation's `okf:extra.part`; `null` if missing or invalid. */
+function partOf(value: unknown): number | null {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) return value;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isInteger(parsed) && parsed >= 1 ? parsed : null;
+  }
+  return null;
+}
+
 function graphOf(core: Core, { server, domain }: DrivePlace, still: () => boolean = () => true) {
   const target = { server, domain };
   /** What an edit came to; `null` where the graph, or its server, said no. */
@@ -65,15 +75,16 @@ function graphOf(core: Core, { server, domain }: DrivePlace, still: () => boolea
   };
   return {
     edit,
-    /** The nodes `node` leads to by itself. */
+    /** The nodes `node` leads to by `okf:links_to`. */
     async leadsTo(node: string): Promise<ReadonlySet<unknown>> {
+      if (!ID.test(node)) return new Set();
       const found = await rows(
-        `MATCH (a)-[:links_to]->(b) WHERE a.id = '${node}' RETURN DISTINCT b.id`,
+        `MATCH (a)-[:\`okf:links_to\`]->(b) WHERE a.id = '${node}' RETURN DISTINCT b.id`,
       );
       return new Set(found.map(([id]) => id));
     },
     /** The node of the file a conversation is saved in, its first part; `null` where that is not one alone. */
-    async conversation(thread: string): Promise<string | null> {
+    async conversation(thread: string, environment: string | null): Promise<string | null> {
       // What an agent said of itself may be anything; an id is this.
       if (!/^[A-Za-z0-9._~:%-]{1,512}$/.test(thread)) return null;
       const found = await rows(
@@ -82,11 +93,19 @@ function graphOf(core: Core, { server, domain }: DrivePlace, still: () => boolea
           "RETURN f.id, f.`okf:extra`.part, f.`okf:extra`.t3_environment",
         ].join(" "),
       );
-      const parts = new Set(found.map(([, part]) => String(part)));
-      const places = new Set(found.map(([, , environment]) => String(environment)));
-      if (parts.size !== found.length || places.size > 1) return null;
-      const first = [...found].sort((a, b) => Number(a[1]) - Number(b[1]))[0]?.[0];
-      return typeof first === "string" ? first : null;
+      const matching = found.flatMap(([id, rawPart, rawEnv]) => {
+        const part = partOf(rawPart);
+        const env = typeof rawEnv === "string" && rawEnv.trim() !== "" ? rawEnv.trim() : null;
+        if (typeof id !== "string" || part === null) return [];
+        if (environment !== null && env !== environment) return [];
+        return [{ id, part, env }];
+      });
+      if (matching.length === 0) return null;
+      const parts = new Set(matching.map((one) => one.part));
+      const places = new Set(matching.map((one) => one.env ?? ""));
+      if (parts.size !== matching.length || places.size > 1) return null;
+      matching.sort((a, b) => a.part - b.part);
+      return matching[0]?.id ?? null;
     },
     async told(node: string) {
       try {
@@ -234,17 +253,34 @@ async function nodeFor(
   return { id, active: true };
 }
 
-/** Ties `node` to each of `about` it does not lead to yet. One the graph refuses is let go: that node may be gone. */
-async function tie(graph: Graph, node: string, about: readonly string[]): Promise<void> {
+/**
+ * Ties `node` to each of `about` it does not lead to yet. A target that is gone, archived or merged is let go;
+ * a refusal that may pass (target still active) returns `false` so the edge stays owed.
+ */
+async function tie(graph: Graph, node: string, about: readonly string[]): Promise<boolean> {
   const wanted = about.filter((id) => ID.test(id) && id !== node).slice(0, ABOUT_MAX);
-  if (wanted.length === 0) return;
+  if (wanted.length === 0) return true;
   const there = await graph.leadsTo(node);
+  let settled = true;
   for (const id of wanted) {
     if (there.has(id)) continue;
     const target = { kind: "existing", id } as const;
     const relation = "okf:links_to";
-    await graph.edit({ kind: "connect", node_id: node, relation, outgoing: true, target });
+    const done = await graph.edit({
+      kind: "connect",
+      node_id: node,
+      relation,
+      outgoing: true,
+      target,
+    });
+    if (done !== null) continue;
+    // Target missing, archived or merged: let the edge go. Target still active: refusal may pass, keep owed.
+    const seen = await graph.told(id);
+    if (seen === null || seen.lifecycle !== "active") continue;
+    if ((await graph.leadsTo(node)).has(id)) continue;
+    settled = false;
   }
+  return settled;
 }
 
 // ── The page and the nodes ──────────────────────────────────────────────────────────────────────
@@ -270,13 +306,19 @@ const byAge = (a: FileEntry, b: FileEntry) => (a.name === b.name ? 0 : a.name < 
 /** How often the page is written again where another device did so first. */
 const TRIES = 3;
 
-/** Writes the page where it does not say already what is so; `false`: somebody made it their own, and it stays. */
+type PageOutcome = "written" | "person" | "pending";
+
+/**
+ * Writes the page where it does not say already what is so.
+ * `"person"`: somebody made it their own and it stays (counts as there).
+ * `"pending"`: the put is waiting or became a conflict copy (not settled yet).
+ */
 async function writePage(
   files: StateFiles,
   graph: Graph,
   place: DrivePlace,
   folder: string,
-): Promise<boolean> {
+): Promise<PageOutcome> {
   const { drive, domain } = place;
   const called = folder.slice(folder.lastIndexOf("/") + 1);
   const path = `${folder}/${pageName(called)}`;
@@ -285,31 +327,33 @@ async function writePage(
     const saved = listed.filter(({ dir, name }) => !dir && isSavedPanel(name)).sort(byAge);
     const there = listed.find((one) => !one.dir && fold(one.path) === fold(path));
     const old = there === undefined ? null : await textOf(files, there.id);
-    if (old === null && saved.length === 0) return true;
-    if (old !== null && !(await isKeepers(old))) return false;
+    if (old === null && saved.length === 0) return "written";
+    if (old !== null && !(await isKeepers(old))) return "person";
     const states: PageState[] = [];
     for (const entry of saved) {
       const { name, at } = readFileName(entry.name);
       states.push({ file: entry.name, name, at, read: await readOf(files, place, entry) });
     }
-    const thread = states.find(({ read }) => read?.thread)?.read?.thread ?? null;
+    const originState = states.find(({ read }) => read?.thread)?.read ?? null;
     // Only a file on the person's own drive names its conversation, and only where that drive has a graph.
     const conversation =
-      thread === null || !place.own || !place.hasGraph
+      originState?.thread == null || !place.own || !place.hasGraph
         ? null
-        : await graph.conversation(thread).catch((error: unknown) => {
-            logSaved("a2ui.page_conversation", error);
-            return null;
-          });
+        : await graph
+            .conversation(originState.thread, originState.environment)
+            .catch((error: unknown) => {
+              logSaved("a2ui.page_conversation", error);
+              return null;
+            });
     const facts = { domain, title: shownName(called), states, conversation, before: old };
     const text = await pageText(facts, new Date());
-    if (old !== null && samePage(old, text)) return true;
+    if (old !== null && samePage(old, text)) return "written";
     const at =
       there === undefined ? { drive, path } : { entry: there.id, expected: there.revision };
     try {
       // keeper's words and an agent's: not the person's own writing.
-      await files.put(at, new TextEncoder().encode(text), { written: false });
-      return true;
+      const end = await files.put(at, new TextEncoder().encode(text), { written: false });
+      return end.kind === "saved" ? "written" : "pending";
     } catch (error: unknown) {
       const { kind } = refusalOf(error);
       if (again >= TRIES || (kind !== "changed" && kind !== "exists")) throw error;
@@ -336,7 +380,7 @@ async function followOnce(
   const { drive } = place;
   const graph = graphOf(core, place, owner.still);
   const page = await writePage(files, graph, place, folder).then(
-    () => true,
+    (outcome) => outcome !== "pending",
     (error: unknown) => {
       logSaved("a2ui.page", error);
       return false;
@@ -383,9 +427,13 @@ async function followOnce(
         continue;
       }
       const { about } = owedOf(entry.id) ?? { about: [] };
-      if (node.active) await tie(graph, node.id, about);
-      if (pageNode?.active) await tie(graph, pageNode.id, about);
-      // Owed until both the page (including one left alone as the person's own) and its node stand whole.
+      const stateTied = !node.active || (await tie(graph, node.id, about));
+      const pageTied = !pageNode?.active || (await tie(graph, pageNode.id, about));
+      if (!stateTied || !pageTied) {
+        nodes = false;
+        continue;
+      }
+      // Owed until the page (including one left alone as the person's own), its node and every edge stand whole.
       if (owner.still() && page && pageNode !== null) paid(entry.id);
     }
     return { page, nodes };
@@ -395,8 +443,18 @@ async function followOnce(
   }
 }
 
-/** One folder at a time, whoever asks: a save, a removal, or an opened list. */
+/** One folder at a time, whoever asks: a save, a rename, a removal, an `Undo` or an opened list. */
 const running = new Map<string, Promise<unknown>>();
+
+function inFolder<T>(place: DrivePlace, folder: string, run: () => Promise<T>): Promise<T> {
+  const key = `${placeKey(place)} ${fold(folder)}`;
+  const mine = (running.get(key) ?? Promise.resolve()).then(run, run);
+  running.set(key, mine);
+  void mine.finally(() => {
+    if (running.get(key) === mine) running.delete(key);
+  });
+  return mine;
+}
 
 /**
  * Writes the page of `folder` and makes the nodes that are missing. `asked`: states whose nodes are wanted whatever
@@ -409,40 +467,67 @@ export function panelFollows(
   asked: readonly string[] = [],
   files: StateFiles = pageFiles(core, { server: place.server, domain: place.domain }),
 ): Promise<Followed> {
-  const key = `${placeKey(place)} ${fold(folder)}`;
-  const mine = (running.get(key) ?? Promise.resolve()).then(() =>
-    followOnce(core, files, place, folder, asked),
-  );
-  running.set(key, mine);
-  void mine.finally(() => {
-    if (running.get(key) === mine) running.delete(key);
-  });
-  return mine;
+  return inFolder(place, folder, () => followOnce(core, files, place, folder, asked));
 }
 
-/** Of a state's node: what a new name or a removal of its file changes. `false`: the graph did not take it. */
+async function applyNodeChange(
+  core: Core,
+  place: DrivePlace,
+  node: string | null,
+  to: { readonly title: string } | "gone",
+  entryId?: string,
+  folder?: string,
+): Promise<boolean> {
+  let id = node;
+  if (id === null && entryId !== undefined) {
+    id = knownNodeOf(place, entryId);
+    if (id === null && folder !== undefined) {
+      const listed =
+        (await pageFiles(core, { server: place.server, domain: place.domain }).list({
+          drive: place.drive,
+          path: folder,
+        })) ?? [];
+      const found = listed.find((one) => one.id === entryId)?.node;
+      if (found?.lifecycle === "active") {
+        rememberNode(place, entryId, found.id);
+        id = found.id;
+      }
+    }
+  }
+  if (id === null) return true;
+  const graph = graphOf(core, place);
+  const edit: GraphEditVm =
+    to === "gone"
+      ? { kind: "archive_node", node_id: id }
+      : { kind: "set_title", node_id: id, title: to.title };
+  if ((await graph.edit(edit)) !== null) return true;
+  // Real Rust refuses set_title when the node already holds that title: not a failure.
+  if (to !== "gone") {
+    const seen = await graph.told(id);
+    if (seen !== null && seen.title === to.title.trim()) return true;
+  }
+  return false;
+}
+
+/**
+ * Of a state's node: what a new name or a removal of its file changes. `false`: the graph did not take it.
+ * When `at` names the folder, serializes with `panelFollows` for that folder and resolves a late-arriving node.
+ */
 export async function nodeChanged(
   core: Core,
   place: DrivePlace,
-  node: string,
+  node: string | null,
   to: { readonly title: string } | "gone",
+  at?: { readonly folder: string; readonly entryId?: string },
 ): Promise<boolean> {
   if (!place.writable || !place.hasGraph) return false;
-  try {
-    const graph = graphOf(core, place);
-    const edit: GraphEditVm =
-      to === "gone"
-        ? { kind: "archive_node", node_id: node }
-        : { kind: "set_title", node_id: node, title: to.title };
-    if ((await graph.edit(edit)) !== null) return true;
-    // Real Rust refuses set_title when the node already holds that title: not a failure.
-    if (to !== "gone") {
-      const seen = await graph.told(node);
-      if (seen !== null && seen.title === to.title.trim()) return true;
+  const run = async () => {
+    try {
+      return await applyNodeChange(core, place, node, to, at?.entryId, at?.folder);
+    } catch (error: unknown) {
+      logSaved("a2ui.node_changed", error);
+      return false;
     }
-    return false;
-  } catch (error: unknown) {
-    logSaved("a2ui.node_changed", error);
-    return false;
-  }
+  };
+  return at === undefined ? run() : inFolder(place, at.folder, run);
 }

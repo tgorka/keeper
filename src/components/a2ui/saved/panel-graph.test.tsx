@@ -433,4 +433,71 @@ describe("a saved panel in the graph, through the window", () => {
     expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
     expect(graphCalls).toEqual([]);
   });
+
+  it("announces named nodes inside aria-live and references them from Place aria-describedby", async () => {
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    const reeds = await within(asked).findByText("Reed beds");
+    const live = reeds.closest('[aria-live="polite"]');
+    expect(live).not.toBeNull();
+    const select = within(asked).getByLabelText("Place");
+    const nodesBox = reeds.closest("div[id]");
+    expect(nodesBox?.id).toBeTruthy();
+    expect(select.getAttribute("aria-describedby")?.split(/\s+/)).toContain(nodesBox?.id);
+  });
+
+  it("does not trigger a post-unmount reload after follow-up finishes", async () => {
+    const view = await strip();
+    graph.setMood("refuse");
+    await save("Dawn");
+    view.unmount();
+    forgetSaidForTest();
+    forgetFollowUpsForTest();
+    forgetSavesForTest();
+    graph.setMood("well");
+    let releaseEdit!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseEdit = resolve;
+    });
+    let lsAfterUnmount = 0;
+    let unmounted = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls" && unmounted) lsAfterUnmount += 1;
+        if (op === "graph.edit") await gate;
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    const second = await strip();
+    // Let followUp enter graph.edit, then unmount before it finishes.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    unmounted = true;
+    second.unmount();
+    lsAfterUnmount = 0;
+    releaseEdit();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(lsAfterUnmount).toBe(0);
+  });
+
+  it("writes the owed-node cookie before rememberPlace runs", async () => {
+    await strip();
+    graph.setMood("refuse");
+    let sawOwedAtRemember: boolean | null = null;
+    const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const spy = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (alg, data) => {
+      if (drive.sent() > 0 && sawOwedAtRemember === null) {
+        sawOwedAtRemember = document.cookie.includes("keeper_a2ui_nodes_owed=");
+      }
+      return origDigest(alg, data);
+    });
+    try {
+      await save("Dawn");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sawOwedAtRemember).toBe(true);
+  });
 });

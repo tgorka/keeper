@@ -35,6 +35,8 @@ export interface StateRead {
   readonly agent: string | null;
   /** The conversation it was drawn in, where the file names it. */
   readonly thread: string | null;
+  /** The T3 environment of that conversation, where the file names it. */
+  readonly environment: string | null;
 }
 
 export interface PageState {
@@ -103,6 +105,7 @@ export function stateRead(file: unknown, domain: string): StateRead | null {
     title: lineIn(file, "title"),
     agent: lineIn(file.origin, "agent"),
     thread: lineIn(file.origin, "t3_thread"),
+    environment: lineIn(file.origin, "t3_environment"),
   };
 }
 

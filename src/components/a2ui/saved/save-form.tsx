@@ -384,6 +384,11 @@ export function SaveForm({
       text,
       about: named.map((one) => one.id).filter((nodeId) => inFile.has(nodeId)),
     });
+    // Record owed node before remembering the place so closing immediately after save does not lose it.
+    if (now.same.hasGraph && save.kind !== "unknown") {
+      const entry = save.kind === "saved" ? save.state.id : save.entry;
+      if (entry !== null) oweNode(entry, save.about);
+    }
     // It was sent: what fails from here on is no failure of the save.
     await rememberPlace(now.same).catch((error: unknown) => logSaved("a2ui.save_place", error));
     return save;
@@ -509,7 +514,7 @@ export function SaveForm({
             id={`${id}-place`}
             className={SELECT_CLASS}
             value={chosen}
-            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin ${id}-graph`}
+            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin ${id}-graph ${id}-nodes`}
             onChange={(event) => changed(setChosen)(event.target.value)}
           >
             {chosen === "" && (
@@ -534,8 +539,8 @@ export function SaveForm({
             </p>
             {drawnBy !== null && <p id={`${id}-origin`}>{drawnBy}</p>}
             {place !== null && <p id={`${id}-graph`}>{graphSentence(place)}</p>}
+            <NamedNodes id={`${id}-nodes`} nodes={named} />
           </div>
-          <NamedNodes nodes={named} />
         </div>
         {place !== null && (
           <>

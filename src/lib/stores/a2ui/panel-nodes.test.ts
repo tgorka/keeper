@@ -493,4 +493,114 @@ describe("what follows a saved panel (D-125)", () => {
     expect(cookie()).toBe("");
     expect(await follow()).toEqual({ page: true, nodes: true });
   });
+
+  it("qualifies okf:links_to, matches t3_environment, and ignores invalid part numbers", async () => {
+    const { graph, save, page } = begin();
+    graph.setAmbiguousLinks(true);
+    const target = graph.add({ id: node(1) }).id;
+    // Two environments share the same thread id, plus a row with a non-numeric part.
+    graph.setConversation("thread-42", [
+      [node(7), 1, "env-a"],
+      [node(8), 1, "env-b"],
+      [node(9), "bad", "env-a"],
+    ]);
+    const { followed } = await save(
+      "First sweep",
+      { origin: { agent: "Sedge", t3_thread: "thread-42", t3_environment: "env-a" } },
+      [target],
+    );
+    expect(followed).toEqual({ page: true, nodes: true });
+    expect(page()).toContain(`sources:\n  - "keeper://d/harbor/node/${node(7)}"`);
+    expect(page()).not.toContain(node(8));
+
+    // A mismatched environment links no conversation.
+    const other = begin();
+    other.graph.setConversation("thread-42", [[node(7), 1, "env-a"]]);
+    await other.save("First sweep", {
+      origin: { agent: "Sedge", t3_thread: "thread-42", t3_environment: "env-b" },
+    });
+    expect(other.page()).not.toContain("sources:");
+  });
+
+  it("treats waiting and conflict_copy page puts as pending and keeps the state owed", async () => {
+    for (const outcome of ["proposed", "copy"] as const) {
+      const { drive, follow } = begin();
+      const entry = drive.write("harbor", `${FOLDER}/2026-06-18-0612-First.panel.json`, text());
+      oweNode(entry, []);
+      drive.nextPut(outcome);
+      const end = await follow([entry]);
+      expect(end.page, outcome).toBe(false);
+      expect(owedOf(entry), outcome).toBeDefined();
+    }
+    // Offline revisioned page put queues as waiting (not done) and keeps owed until flush + retry.
+    const { drive, graph, save, follow } = begin();
+    await save("First");
+    graph.settle();
+    const second = drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0613-Second.panel.json`,
+      text({}, 2),
+    );
+    oweNode(second, []);
+    drive.setOffline(true);
+    const offline = await follow([second]);
+    expect(offline.page).toBe(false);
+    expect(owedOf(second)).toBeDefined();
+    drive.setOffline(false);
+    drive.flush();
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(owedOf(second)).toBeUndefined();
+  });
+
+  it("leaves an archived page node archived on the next save without stranding owed states", async () => {
+    const { graph, place, save } = begin();
+    await save("First sweep");
+    graph.settle();
+    const pageNode = graph.nodeAt(PAGE);
+    if (!pageNode) throw new Error("missing page node");
+    expect(await nodeChanged(graph.client, place, pageNode.id, "gone")).toBe(true);
+    graph.settle();
+    expect(pageNode.active).toBe(false);
+    const { state, followed } = await save("Second sweep");
+    expect(followed).toEqual({ page: true, nodes: true });
+    expect(pageNode.active).toBe(false);
+    expect(graph.nodeAt(state.path)?.active).toBe(true);
+    expect(cookie()).toBe("");
+  });
+
+  it("keeps an edge owed on a transient connect refusal while letting gone or archived targets go", async () => {
+    const { graph, save, follow } = begin();
+    const live = graph.add({ id: node(1) }).id;
+    const archived = graph.add({ id: node(2), active: false }).id;
+    graph.setMood("refuse_connect");
+    const { state, followed } = await save("First sweep", {}, [live, archived, node(9)]);
+    expect(followed).toEqual({ page: true, nodes: false });
+    expect(owedOf(state.id)?.about).toEqual([live, archived, node(9)]);
+    graph.setMood("well");
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(graph.links.filter(([, to]) => to === live)).toHaveLength(2);
+    expect(graph.links.some(([, to]) => to === archived || to === node(9))).toBe(false);
+    expect(cookie()).toBe("");
+  });
+
+  it("serializes nodeChanged with panelFollows for the same folder", async () => {
+    const { drive, graph, place, files } = begin();
+    const path = `${FOLDER}/2026-06-18-0614-Ordered.panel.json`;
+    const entry = drive.write("harbor", path, text());
+    oweNode(entry, []);
+    // Start panelFollows and immediately queue nodeChanged with node=null for the same folder.
+    const [followed, renamed] = await Promise.all([
+      panelFollows(graph.client, place, FOLDER, [entry], files),
+      nodeChanged(
+        graph.client,
+        place,
+        null,
+        { title: "Renamed" },
+        { folder: FOLDER, entryId: entry },
+      ),
+    ]);
+    expect(followed).toEqual({ page: true, nodes: true });
+    expect(renamed).toBe(true);
+    expect(graph.nodeAt(path)?.title).toBe("Renamed");
+  });
 });

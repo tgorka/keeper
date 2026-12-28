@@ -71,10 +71,10 @@ export function graphSentence({
     : `${page}. Everybody with access to ${label} sees both in its graph too.`;
 }
 
-export function NamedNodes({ nodes }: { nodes: readonly NamedNode[] }) {
+export function NamedNodes({ id, nodes }: { id?: string; nodes: readonly NamedNode[] }) {
   if (nodes.length === 0) return null;
   return (
-    <div className="flex min-w-0 flex-col gap-1 text-sm text-muted-foreground">
+    <div id={id} className="flex min-w-0 flex-col gap-1 text-sm text-muted-foreground">
       <p>In the graph they are tied to what the panel names:</p>
       <ul className="flex min-w-0 flex-col gap-0.5 pl-4">
         {nodes.map(({ id, title }) => (
