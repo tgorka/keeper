@@ -13,6 +13,8 @@
 import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { type EntryPlace, openOnItsStone, stillHere, withNode } from "@/lib/open-entry";
+import { canLandOnRiverNow, forgetNodeRequestOf } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { inClient } from "@/lib/stores/companion-inside";
 import { type FilesTarget, filesTargetStore } from "@/lib/stores/files-target";
@@ -85,6 +87,8 @@ export function isUserTyping(active: Element | null = document.activeElement): b
   return false;
 }
 
+const penDown = (): boolean => mountedRiver()?.penDown() === true;
+
 /** Fixed label for who showed this, strictly from keeper's `WindowShowBy`. */
 export function agentShowByLabel(by: WindowShowBy): string {
   switch (by) {
@@ -154,38 +158,77 @@ function switchViewKeepingDrafts(view: PrimaryView, onCommit?: () => void): void
 /** Monotonic token invalidating in-flight `findInDrives` lookups superseded by a newer apply/Back/dismiss. */
 let pendingApplyToken = 0;
 
+/** The show asked for last, however far it came; a file's `may` tells what is its own of the map's requests. */
+let coming: { seq: number; may?: () => boolean } | null = null;
+
+/** Where a show that stopped on the way left them: whether they are there still. */
+let stopped: (() => boolean) | null = null;
+
+/** The file of an earlier show is not wanted any more; what the person asked for goes on. */
+function giveUpComing(): void {
+  if (coming?.may !== undefined) forgetNodeRequestOf(coming.may);
+  coming = null;
+}
+
+/** What waits already, where it came after `event`: the one that is late does not take its place. */
+const newer = (waiting: WindowShowEvent | null, event: WindowShowEvent): WindowShowEvent | null =>
+  waiting !== null && waiting.seq > event.seq ? waiting : null;
+
 function openPathTarget(
   event: Extract<WindowShowEvent, { kind: "path" }>,
   commitActive: () => void,
   token: number,
+  wait: (onTheWay: boolean) => void,
 ): void {
-  if (!canShowView("files")) {
-    return;
-  }
-  if (event.drive !== undefined && event.folder !== undefined && event.entryId !== undefined) {
-    const place: Omit<FilesTarget, "seq"> = {
-      domain: event.domain,
-      drive: event.drive,
-      folder: event.folder,
-      entryId: event.entryId,
-      // It was asked for itself: a file opens, as one a link leads to does.
-      open: true,
-    };
-    switchViewKeepingDrafts("files", () => {
-      if (token !== pendingApplyToken) return;
-      commitActive();
-      filesTargetStore.getState().show(place);
-    });
-    return;
-  }
-  void findInDrives(event.domain, event.path)
-    .then((place) => {
-      if (place === null || token !== pendingApplyToken) return;
+  const { domain, drive, folder, entryId } = event;
+  const known =
+    drive !== undefined && folder !== undefined && entryId !== undefined
+      ? { domain, drive, folder, entryId }
+      : null;
+  const still = stillHere();
+  const typing = isUserTyping();
+  // It takes a while to find the file and to go there: whoever begins to write meanwhile is asked first.
+  const may = () => {
+    if (token !== pendingApplyToken) return false;
+    if ((typing || !isUserTyping()) && !penDown()) return true;
+    // It may have led them out of a room and to the folder already.
+    wait(true);
+    return false;
+  };
+  coming = { seq: event.seq, may };
+  /** It was asked for itself: a file opens, as one a link leads to does. */
+  const show = ({ node, ...target }: EntryPlace) => {
+    if (token !== pendingApplyToken) return;
+    if (!still()) {
+      wait(false);
+      return;
+    }
+    if (!may()) return;
+    const files = canShowView("files");
+    const inFiles = () => {
+      if (token !== pendingApplyToken || !files) return;
       switchViewKeepingDrafts("files", () => {
         if (token !== pendingApplyToken) return;
         commitActive();
-        filesTargetStore.getState().show({ ...place, open: true });
+        filesTargetStore.getState().show({ ...target, open: true });
       });
+    };
+    const asked = openOnItsStone(
+      { ...target, node },
+      files ? inFiles : undefined,
+      commitActive,
+      may,
+    );
+    if (!asked) inFiles();
+  };
+  if (known !== null && !canLandOnRiverNow()) {
+    show({ ...known, node: null });
+    return;
+  }
+  // Rust may name the place, never the node: that is in the listing of the folder.
+  void (known !== null ? withNode(known) : findInDrives(domain, event.path))
+    .then((place) => {
+      if (place !== null) show(place);
     })
     .catch(logFailure("window.show.path"));
 }
@@ -204,7 +247,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     }
     set({ seenSeq: event.seq });
     // Never interrupt somebody typing, and never jump forward past the foreground rate limit.
-    if (!event.bringForward || isUserTyping() || inClient()) {
+    if (!event.bringForward || isUserTyping() || penDown() || inClient()) {
       set({ waiting: event });
       return;
     }
@@ -214,23 +257,34 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
   apply(event) {
     const token = ++pendingApplyToken;
     const state = get();
-    // Keep the person's ORIGINAL place from before the first agent show in a row.
-    const returnTo: AgentShowReturnTo = state.returnTo ?? {
+    // Keep the person's ORIGINAL place from before the first agent show in a row. One kept for a show
+    // that stopped counts no more once they went on from there by themselves.
+    const kept = state.active !== null || stopped?.() ? state.returnTo : null;
+    giveUpComing();
+    coming = { seq: event.seq };
+    const returnTo: AgentShowReturnTo = kept ?? {
       view: primaryViewStore.getState().view,
       filesTarget: filesTargetStore.getState().target,
       river: mountedRiver()?.snapshot() ?? null,
     };
     const commitActive = () => {
       if (token !== pendingApplyToken) return;
-      set({
+      set(({ waiting }) => ({
         active: event,
-        waiting: null,
+        waiting: newer(waiting, event),
         returnTo,
         pendingRiverRestore: null,
-      });
+      }));
     };
     if (event.kind === "path") {
-      openPathTarget(event, commitActive, token);
+      openPathTarget(event, commitActive, token, (onTheWay) => {
+        if (onTheWay) stopped = stillHere();
+        set(({ waiting }) => ({
+          waiting: newer(waiting, event) ?? event,
+          // Where they were before it is where Back leads once they let it be shown.
+          ...(onTheWay ? { returnTo } : {}),
+        }));
+      });
     } else if (canShowView(RIVER_VIEW)) {
       switchViewKeepingDrafts(RIVER_VIEW, commitActive);
     } else if (!hasViewDoor() && mountedRiver() !== null) {
@@ -240,35 +294,50 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
 
   goBack() {
     const token = ++pendingApplyToken;
+    giveUpComing();
     const { returnTo } = get();
     if (returnTo === null) {
       set({ active: null, waiting: null });
       return;
     }
-    const targetView = returnTo.view;
-    const riverSnap = returnTo.river;
-    const filesSnap = returnTo.filesTarget;
-    switchViewKeepingDrafts(targetView, () => {
+    const { view: targetView, river: riverSnap, filesTarget: filesSnap } = returnTo;
+    const go = () => {
       if (token !== pendingApplyToken) return;
-      set({
-        active: null,
-        waiting: null,
-        returnTo: null,
-        pendingRiverRestore: mountedRiver() === null ? riverSnap : null,
+      switchViewKeepingDrafts(targetView, () => {
+        if (token !== pendingApplyToken) return;
+        const host = mountedRiver();
+        set({
+          active: null,
+          waiting: null,
+          returnTo: null,
+          pendingRiverRestore: host === null ? riverSnap : null,
+        });
+        if (targetView === "files" && filesSnap !== null) {
+          filesTargetStore.getState().show(filesSnap);
+        }
+        if (riverSnap !== null) host?.restore(riverSnap);
       });
-      if (targetView === "files" && filesSnap !== null) {
-        filesTargetStore.getState().show(filesSnap);
-      }
-      if (riverSnap !== null) mountedRiver()?.restore(riverSnap);
-    });
+    };
+    // The file the agent showed is asked while it can be seen, before a room comes over it.
+    const host = primaryViewStore.getState().view === RIVER_VIEW ? mountedRiver() : null;
+    if (host !== null && riverSnap !== null) host.leave(riverSnap, go);
+    else go();
   },
 
   dismissWaiting() {
-    set({ waiting: null });
+    const { waiting, active } = get();
+    // One they let be shown, and is on its way, keeps its sign until it is there.
+    if (waiting !== null && waiting.seq === coming?.seq) {
+      pendingApplyToken += 1;
+      giveUpComing();
+    }
+    set(active === null ? { waiting: null, returnTo: null } : { waiting: null });
   },
 
   dismissActive() {
-    pendingApplyToken += 1;
+    // The next show, on its way already, is not the one they are done with; it knows where Back leads.
+    const { active } = get();
+    if (active === null || coming === null || coming.seq === active.seq) pendingApplyToken += 1;
     set({ active: null, returnTo: null });
   },
 
@@ -290,6 +359,8 @@ providePendingRiverRestore(() => agentShowStore.getState().takePendingRiverResto
 /** Reset store state between tests. */
 export function resetAgentShowForTest(): void {
   pendingApplyToken += 1;
+  coming = null;
+  stopped = null;
   agentShowStore.setState({
     waiting: null,
     active: null,

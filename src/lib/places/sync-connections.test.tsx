@@ -72,7 +72,7 @@ describe("a drive's connections under Sync (E11-REQ-25)", () => {
     expect(vm.face.acts.map(({ id }) => id)).toEqual(["now"]);
   });
 
-  it("list two conflicts and what was skipped, and each conflict leads to its file", () => {
+  it("list two conflicts and what was skipped, and each conflict leads to its file", async () => {
     const at = { drive: "main", folder: "files/code/app", entryId: "e1" };
     const changed = { kind: "changed_here", why: "Changed here, so the runner leaves it" };
     const vm = vmOf(
@@ -106,10 +106,13 @@ describe("a drive's connections under Sync (E11-REQ-25)", () => {
     ]);
     expect(vm.reading).toMatchObject({ tone: "warn", text: "2 conflicts" });
     const [inFiles, onTheMap] = vm.face.rows.filter(({ icon }) => icon === "conflict");
-    expect(onTheMap.target).toEqual({ to: "node", link: "keeper://d/alpha/node/n2" });
+    expect(onTheMap.target).toEqual({ to: "file", link: "keeper://d/alpha/node/n2" });
     if (inFiles.target?.to !== "elsewhere") throw new Error("it leads to Files");
     inFiles.target.run();
-    expect(filesTargetStore.getState().target).toMatchObject({ domain: "alpha", ...at });
+    // Its folder is asked for the node first; here nothing answers, so Files has it.
+    await vi.waitFor(() =>
+      expect(filesTargetStore.getState().target).toMatchObject({ domain: "alpha", ...at }),
+    );
   });
 
   it("list every conflict, which waits for the person, and the first twenty of what was not brought", () => {

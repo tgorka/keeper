@@ -14,6 +14,7 @@ const device = vi.hoisted(() => ({
   searchRecordings: vi.fn(),
   recordingDestinationProfiles: vi.fn(),
   recordingsInDrives: vi.fn(),
+  recordingsSorted: vi.fn(),
   listenRecordingsReconciled: vi.fn(async () => () => {}),
   listenRecordingRemoved: vi.fn(async () => () => {}),
   recordingsReconcileNow: vi.fn(async () => true),
@@ -385,6 +386,181 @@ describe("where the two do not agree", () => {
     );
     await vi.waitFor(() => expect(latest).toMatchObject({ total: 165 }));
     expect(device.recordingsReconcileNow).not.toHaveBeenCalled();
+    follow.stop();
+  });
+
+  it("lists one kind as the drives say it, and what the index alone has only where silence is hidden", () => {
+    const talk = "2026-12-22 1403 talk";
+    const quiet = "2026-12-22 1503 quiet";
+    const unsent = "2026-12-22 1603 unsent";
+    const index = {
+      rows: [unsent, quiet, talk].map((name) => ({
+        ...hit("alpha", name),
+        profileId: "files-alpha",
+      })),
+      total: 3,
+      inDrive: new Map([["files-alpha", 3]]),
+    };
+    const elsewhere = { ...hit("gamma", "2026-12-22 1703 plain"), profileId: null };
+    const asked = (only: "conversation" | "spoken", names: string[]) =>
+      joined(
+        { ...index, rows: [elsewhere, ...index.rows], total: 4 },
+        [
+          drive(
+            "alpha",
+            names.map((name) => row(name, { here: true })),
+            { sorted: true, leftOut: [{ folder: `${KEPT}/2026/${quiet}` }], ofAll: 2 },
+          ),
+        ],
+        PROFILES,
+        only,
+      );
+    const named = ({ saved }: ReturnType<typeof joined>) =>
+      saved.rows.map(({ relativePath }) => relativePath.slice(5));
+
+    const talks = asked("conversation", [talk]);
+    expect(named(talks)).toEqual([talk]);
+    // Of all there are the two in the drive, the one not sent yet and the one in no drive.
+    expect(talks.saved).toMatchObject({ total: 1, all: 4, sorted: true });
+    // What plays it is still the index's to say.
+    expect(talks.saved.rows[0]).toMatchObject({ durationMs: 2_880_000, elsewhere: false });
+    expect(talks.doubtful).toEqual([]);
+
+    const spoken = asked("spoken", [talk]);
+    expect(named(spoken)).toEqual(["2026-12-22 1703 plain", unsent, talk]);
+    expect(spoken.saved).toMatchObject({ total: 3, all: 4 });
+
+    // The drives alone know kinds: without them nothing is of one and nothing is silent, and that is said.
+    const none = joined(index, null, PROFILES, "conversation");
+    expect(none.saved).toMatchObject({ rows: [], total: 0, all: 3 });
+    expect(none.saved.unread).toContain("could not be read");
+    const unasked = joined(index, null, PROFILES, "spoken");
+    expect(unasked.saved).toMatchObject({ total: 3, all: 3 });
+    expect(unasked.saved.rows).toHaveLength(3);
+  });
+
+  it("hides a silent one the index took from another folder, and counts what lies in no drive past its page", () => {
+    const heard = "2026-12-22 1403 heard";
+    const copy = "2026-12-22 1403 heard (2)";
+    const taken = { ...hit("alpha", copy), sessionId: "outside.heard", profileId: "files-alpha" };
+    const plain = { ...hit("gamma", "2026-12-22 1703 plain"), profileId: null };
+    const { saved } = joined(
+      // 120 lie in plain folders, of which the index's page lists one.
+      { rows: [plain, taken], total: 121, inDrive: new Map([["files-alpha", 1]]) },
+      [
+        drive("alpha", [], {
+          sorted: true,
+          leftOut: [{ folder: `${KEPT}/2026/${heard}`, sessionId: "outside.heard" }],
+          ofAll: 1,
+        }),
+      ],
+      PROFILES,
+      "spoken",
+    );
+    expect(saved.rows.map(({ relativePath }) => relativePath)).toEqual([
+      "2026/2026-12-22 1703 plain",
+    ]);
+    expect(saved).toMatchObject({ total: 120, all: 121 });
+  });
+
+  it("counts what the index has of a drive that is behind, also where silence is hidden", () => {
+    const rows = [{ ...hit("alpha", "2026-12-22 1403 one"), profileId: "files-alpha" }];
+    const index = { rows, total: 120, inDrive: new Map([["files-alpha", 120]]) };
+    const behind = drive("alpha", [], { unread: true, ofAll: 0, leftOut: [] });
+    const { saved } = joined(index, [behind], PROFILES, "spoken");
+    expect(saved).toMatchObject({ total: 120, all: 120 });
+  });
+
+  it("asks the index for its newest without the silent ones, as the drives call them now, and counts all", async () => {
+    device.recordingDestinationProfiles.mockResolvedValue(PROFILES);
+    device.recordingsInDrives.mockResolvedValue([drive("alpha", [], { sorted: true })]);
+    const told = (...names: string[]) => ({
+      sorted: true,
+      stay: false,
+      drives: [
+        {
+          profileId: PROFILES[0].id,
+          recordings: names.map((name) => ({ folder: `${KEPT}/2026/${name}` })),
+        },
+      ],
+      unread: false,
+    });
+    device.recordingsSorted.mockResolvedValue(told("quiet"));
+    type Asked = { folders?: { of: string[] }; profileId: string | null; limit: number };
+    const asked: Asked[] = [];
+    device.searchRecordings.mockImplementation(async (filter: Asked) => {
+      asked.push(filter);
+      return { rows: [], total: filter.folders === undefined && filter.profileId === null ? 7 : 0 };
+    });
+    calendar.readMeetings.mockResolvedValue([]);
+    let latest: unknown = null;
+    const follow = followSaved(
+      () => {},
+      (next) => {
+        latest = next(latest as never);
+      },
+    );
+    await vi.waitFor(() => expect(latest).toMatchObject({ total: 7 }));
+    expect(asked.some(({ folders }) => folders !== undefined)).toBe(false);
+
+    const narrowed = () =>
+      asked.flatMap(({ folders }) => (folders === undefined ? [] : [folders.of]));
+    follow.only("spoken");
+    // How many there are is said of all of them.
+    await vi.waitFor(() => expect(latest).toMatchObject({ only: "spoken", all: 7 }));
+    expect(narrowed()[0]).toEqual([`${PROFILES[0].id}/2026/quiet`]);
+    // One more is silent by now, and nothing told the index.
+    device.recordingsSorted.mockResolvedValue(told("quiet", "later"));
+    follow.only(undefined);
+    follow.only("spoken");
+    await vi.waitFor(() => expect(narrowed().slice(-1)[0]).toHaveLength(2));
+    follow.only(undefined);
+    await vi.waitFor(() => expect(latest).not.toHaveProperty("only"));
+    follow.stop();
+  });
+
+  it("counts of every kind also where a drive has half arrived and most of it is silent", () => {
+    // 1000 in the index, 400 of them silent; of the drive 500 rows are here, 200 of those silent.
+    const rows = [{ ...hit("alpha", "2026-12-22 1403 one"), profileId: "files-alpha" }];
+    const index = { rows, total: 1000, inDrive: new Map([["files-alpha", 1000]]) };
+    const half = drive("alpha", [], { unread: true, total: 300, ofAll: 500, leftOut: [] });
+    expect(joined(index, [half], PROFILES, "spoken").saved).toMatchObject({
+      all: 1000,
+      total: 800,
+    });
+  });
+
+  it("asks for a kind at once, and goes on saying how many there are of all", async () => {
+    device.recordingDestinationProfiles.mockResolvedValue(PROFILES);
+    const [talk, quiet] = ["2026-12-22 1403 talk", "2026-12-22 1503 quiet"];
+    device.recordingsInDrives.mockImplementation(async (only?: string) => [
+      drive(
+        "alpha",
+        (only === undefined ? [quiet, talk] : [talk]).map((name) => row(name)),
+        {
+          sorted: true,
+          ...(only === undefined ? {} : { ofAll: 2, leftOut: [] }),
+        },
+      ),
+    ]);
+    calendar.readMeetings.mockResolvedValue([]);
+    let latest: unknown = null;
+    const follow = followSaved(
+      () => {},
+      (next) => {
+        latest = next(latest as never);
+      },
+    );
+    await vi.waitFor(() => expect(latest).toMatchObject({ total: 2 }));
+    expect(latest).not.toHaveProperty("only");
+    follow.only("conversation");
+    await vi.waitFor(() =>
+      expect(latest).toMatchObject({ total: 1, only: "conversation", all: 2, sorted: true }),
+    );
+    expect(device.recordingsInDrives).toHaveBeenLastCalledWith("conversation");
+    follow.only(undefined);
+    await vi.waitFor(() => expect(latest).toMatchObject({ total: 2 }));
+    expect(latest).not.toHaveProperty("only");
     follow.stop();
   });
 

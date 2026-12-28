@@ -2,7 +2,7 @@
 id: D-118
 title: "keeper's local data may be closed at rest with the owner's key"
 date: "2026-12-26"
-status: decided
+status: deferred
 story: "encryption-at-rest E01 S1"
 amends: ["D-21", "D-39", "D-43", "D-70"]
 ---
@@ -58,3 +58,12 @@ for byte unchanged by default.
   remains queued safely.
 - **Status / owner:** decided with the owner's encryption-at-rest architecture rulings (2026-12-25);
   every piece lands switched off by default until per-device rollout is approved by the owner.
+- **Deferred (the owner, 2026-12-27).** The devices keeper runs on encrypt their own storage and lock
+  their own screens, so keeper adds neither a lock nor an encryption of its own for now. What is
+  merged **sleeps**: `keeper-vault`, `keeper-sealed`, `keeper-key` with its unit, the unlock window,
+  `keeper-migrate` and the hook of `keeper-keyed`. No setting switches it on, no process of it runs,
+  no file of it is made, and databases stay plain. Leave it off and as it is: do not build on it, do
+  not remove it piece by piece, and ask the owner before either. **At work for everybody** and no part
+  of the sleep: SQLite is SQLCipher's build without a key (its vendored copy still has to be kept up
+  to date, `tools/libsqlite3-sys/VENDORED.md`), a new store is still named in `STORES`, a search
+  leaves no plain temporary file, and unsaved text is kept (`unsaved-files/`).

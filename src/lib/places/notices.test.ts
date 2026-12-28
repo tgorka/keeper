@@ -148,12 +148,20 @@ describe("what each cause says, and where it leads", () => {
       value: { folders, elsewhere: 0, unread: [] },
       failed: null,
     });
-    const [notice, other] = of({ texts: texts(folder("study"), folder("logs", { count: 1 })) });
+    const study = folder("study");
+    const [notice, other] = of({ texts: texts(study, folder("logs", { count: 1 })) });
     expect(notice).toMatchObject({
       title: "20 texts wait for you in study",
       tone: "warn",
-      domain: "neuradrive",
-      lead: { to: "texts", folder: "study" },
+      domain: study.domain,
+      lead: {
+        to: "texts",
+        folder: study.id,
+        domain: study.domain,
+        server: study.server,
+        link: study.link,
+        title: study.title,
+      },
     });
     expect(other.title).toBe("1 text waits for you in logs");
     // Seen until a newer one is proposed there.
@@ -196,7 +204,7 @@ describe("what each cause says, and where it leads", () => {
     expect(of({ sync: { ...conflicted(COPY), originals } })[0]).toMatchObject({
       title: "Two versions of Harbor project brief",
       covers: [`sync:conflict:neuradrive:${COPY}`],
-      lead: { to: "node", link },
+      lead: { to: "file", link },
       atMs: Date.UTC(2026, 11, 22, 8),
     });
   });
@@ -287,12 +295,26 @@ describe("what each cause says, and where it leads", () => {
     const notices = of({
       failures: [
         { surface: "push", operation: "pushRegistration", account: null, sentence: "Refused." },
+        {
+          surface: "voice",
+          operation: "voiceSyncedSettings",
+          account: null,
+          sentence: "Could not apply voice settings.",
+        },
+        {
+          surface: "voice",
+          operation: "voiceRearm",
+          account: null,
+          sentence: "Microphone stopped.",
+        },
       ],
       faults: [{ domain: "makidrive", key: "keeper/home.toml", sentence: "Line 3 is not TOML." }],
     });
-    expect(said(notices)).toEqual([
-      "Push does not reach this device",
-      "A setting of makidrive was not applied",
+    expect(notices.map(({ title, lead }) => [title, lead])).toEqual([
+      ["Push does not reach this device", { to: "section", section: "notifications" }],
+      ["Your voice settings were not applied", { to: "section", section: "voice" }],
+      ["keeper does not listen for its phrase", { to: "section", section: "voice" }],
+      ["A setting of makidrive was not applied", { to: "place", id: "settings" }],
     ]);
   });
 

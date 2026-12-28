@@ -1,3 +1,4 @@
+import { askGraph } from "@/lib/ask-graph";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import type { Atlas } from "./atlas";
 
@@ -11,7 +12,7 @@ export async function readLinks(
   query: string,
   params: Record<string, string | string[]>,
 ) {
-  const result = await atlas.client.call("graph.cypher", {
+  const result = await askGraph(atlas.client, {
     target: { domain, server },
     query,
     params: JSON.stringify(params),

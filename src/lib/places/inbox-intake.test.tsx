@@ -447,3 +447,177 @@ describe("InboxPlace picker and address intake (Story 4.1)", () => {
     expect(primaryViewStore.getState().view).toBe("settings");
   });
 });
+
+describe("taking an upload into the inbox back", () => {
+  const PLAN = {
+    domain: "alpha",
+    drive: "main",
+    folder: "inbox/new",
+    items: [{ target: "inbox/new/a.txt", size: 10, collides: false, refusal: null }],
+    files: 1,
+    folders: 0,
+    bytes: 10,
+    collisions: 0,
+    refused: 0,
+    refusal: null,
+    summary: "1 file, 10 bytes, into “new”.",
+    question: null,
+    choices: [],
+  };
+  const RUN = {
+    folders: [],
+    outcomes: [{ target: "inbox/new/a.txt", kind: "sent", sentence: "Sent.", entryId: "e-a" }],
+    sent: 1,
+    waiting: 0,
+    unconfirmed: 0,
+    refused: 0,
+    skipped: 0,
+    cancelled: false,
+    summary: "1 file sent.",
+  };
+  /** An answer that comes when the test says so. */
+  function later<T>() {
+    let come: (value: T) => void = () => {};
+    const promise = new Promise<T>((done) => {
+      come = done;
+    });
+    return { promise, come };
+  }
+  const face = () => inboxPlace()?.face;
+  const press = (id: string) =>
+    act(
+      async () =>
+        void face()
+          ?.acts.find((a) => a.id === id)
+          ?.run(),
+    );
+  async function shown(at: NodeAt[]) {
+    mocks.openDialog.mockResolvedValue(["/tmp/a.txt"]);
+    render(<InboxPlace at={at} />);
+    await waitFor(() => expect(face()?.acts[0]?.id).toBe("add-files"));
+    await press("add-files");
+  }
+
+  it.each([
+    ["one drive", [ALPHA]],
+    ["a drive that was chosen", [ALPHA, BETA]],
+  ])("sends nothing when it is cancelled while keeper looks at it, with %s", async (_, at) => {
+    const plan = later<typeof PLAN>();
+    mocks.uploadPlan.mockReturnValue(plan.promise);
+    await shown(at);
+    if (at.length > 1) {
+      act(() => face()?.choices?.[0].choose("alpha"));
+      await press("continue");
+    }
+    expect(mocks.uploadPlan).toHaveBeenCalledTimes(1);
+    expect(face()?.lead).toBe("Looking at what you picked…");
+    act(() => face()?.cancel?.());
+    await act(async () => plan.come(PLAN));
+    expect(mocks.uploadRun).not.toHaveBeenCalled();
+    expect(face()?.acts[0]?.id).toBe("add-files");
+  });
+
+  it("does not take the next question away when an old plan comes late", async () => {
+    const plan = later<typeof PLAN>();
+    mocks.uploadPlan.mockReturnValue(plan.promise);
+    await shown([ALPHA]);
+    act(() => face()?.cancel?.());
+    await press("add-address");
+    await act(async () => plan.come({ ...PLAN, refusal: "Read only." } as never));
+    expect(face()?.fields?.[0]).toBeDefined();
+  });
+
+  it("says that it is stopping, and what went though it was the last file", async () => {
+    const run = later<typeof RUN>();
+    mocks.uploadPlan.mockResolvedValue(PLAN);
+    mocks.uploadCancel.mockResolvedValue(undefined);
+    mocks.uploadRun.mockReturnValue(run.promise);
+    await shown([ALPHA]);
+    await press("stop-upload");
+    expect(mocks.uploadCancel).toHaveBeenCalledTimes(1);
+    expect(face()?.lead).toMatch(/^Stopping after this file\./);
+    await act(async () => run.come(RUN));
+    expect(face()).toMatchObject({ lead: "1 file sent.", done: true });
+  });
+
+  it("lets the same act be pressed again as soon as it was cancelled", async () => {
+    mocks.uploadPlan.mockReturnValue(later<typeof PLAN>().promise);
+    mocks.openDialog.mockResolvedValue(["/tmp/a.txt"]);
+    render(<InboxPlace at={[ALPHA]} />);
+    await waitFor(() => expect(face()?.acts[0]?.id).toBe("add-files"));
+    const ended = vi.fn();
+    await act(async () => void Promise.resolve(face()?.acts[0].run()).then(ended));
+    expect(ended).not.toHaveBeenCalled();
+    await act(async () => face()?.cancel?.());
+    expect(ended).toHaveBeenCalledWith(null);
+  });
+
+  it("can be asked to stop again when the stop did not arrive", async () => {
+    mocks.uploadPlan.mockResolvedValue(PLAN);
+    mocks.uploadCancel.mockRejectedValue(new Error("no"));
+    mocks.uploadRun.mockReturnValue(later<typeof RUN>().promise);
+    await shown([ALPHA]);
+    let said: unknown;
+    await act(async () => {
+      said = await face()?.acts[0].run();
+    });
+    expect(said).toBe("The stop did not arrive, so it goes on. Press it again.");
+    expect(face()?.lead).toBe(PLAN.summary);
+    expect(face()?.acts[0].off).toBeNull();
+  });
+
+  /** The graph's own change waits until the test lets it go. */
+  function holdTheMap(op: string) {
+    const wait = later<void>();
+    const answer = mocks.call.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+    mocks.call.mockImplementation(async (called: string, input: Record<string, unknown>) => {
+      if (called === op) await wait.promise;
+      return answer(called, input);
+    });
+    return wait;
+  }
+
+  it("says what went when it is stopped while the files are put on the map", async () => {
+    mocks.uploadPlan.mockResolvedValue(PLAN);
+    mocks.uploadCancel.mockResolvedValue(undefined);
+    mocks.uploadRun.mockResolvedValue(RUN);
+    const wait = holdTheMap("graph.edit");
+    await shown([ALPHA]);
+    await press("stop-upload");
+    await act(async () => wait.come());
+    await waitFor(() => expect(face()).toMatchObject({ lead: "1 file sent.", done: true }));
+  });
+
+  it.each([
+    ["before", "graph.find"],
+    ["while", "graph.edit"],
+  ])("adds no address cancelled %s it goes out, or says that it went", async (when, held) => {
+    render(<InboxPlace at={[ALPHA]} />);
+    await waitFor(() => expect(face()?.acts.some((a) => a.id === "add-address")).toBe(true));
+    await press("add-address");
+    act(() => face()?.fields?.[0].change("https://example.org/spec"));
+    act(() => face()?.fields?.[1].change("The spec"));
+    mocks.call.mockClear();
+    const wait = holdTheMap(held);
+    let said: unknown;
+    let adding: Promise<void> = Promise.resolve();
+    await act(async () => {
+      const add = face()?.acts.find((a) => a.id === "add-address-submit");
+      adding = Promise.resolve(add?.run()).then((sentence) => {
+        said = sentence;
+      });
+    });
+    await waitFor(() => expect(mocks.call.mock.calls.some(([op]) => op === held)).toBe(true));
+    act(() => face()?.cancel?.());
+    await act(async () => {
+      wait.come();
+      await adding;
+    });
+    if (when === "before") {
+      expect(said).toBeNull();
+      expect(mocks.call.mock.calls.some(([op]) => op === "graph.edit")).toBe(false);
+      return;
+    }
+    expect(said).toBe("“The spec” had already been sent when you cancelled. Added.");
+  });
+});
