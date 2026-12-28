@@ -263,6 +263,8 @@ export interface PlaceChoice {
     /** Why it cannot be chosen now. */
     off?: string | null;
   }[];
+  /** It says which of the `rows` are listed and nothing else: where they do not stand, neither does it. */
+  narrows?: boolean;
   choose(id: string): void;
 }
 

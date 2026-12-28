@@ -23,7 +23,7 @@ use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
 use keeper_files::organise::OrganiseError;
 use keeper_files::readonly::{Writes, DEFAULT_READ_ONLY_PAGE_LIMIT};
-use keeper_files::recordings::{self, RecordingsInDriveVm};
+use keeper_files::recordings::{self, RecordingsInDriveVm, RecordingsOf};
 use keeper_files::sync_view::{self, LinkFacts, SyncLink};
 use keeper_files::{Files, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
@@ -127,6 +127,7 @@ pub const COMMANDS: &[&str] = &[
     "logs_sent",
     "log_fetch",
     "recordings_in_drives",
+    "recordings_sorted",
     "arrivals_read",
     "arrivals_say",
     "files_readonly_get",
@@ -229,6 +230,9 @@ macro_rules! args {
 }
 
 args!(NoArgs {});
+args!(RecordingsAsked {
+    only: Option<RecordingsOf>,
+});
 args!(ArrivalsSay {
     device: String,
     drive: String,
@@ -1259,8 +1263,17 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             .await
         }
         "recordings_in_drives" => {
-            read_args::<NoArgs>(args)?;
-            blocking_with(host, move |hq| Ok(recordings_in_drives(&hq))).await
+            let RecordingsAsked { only } = read_args(args)?;
+            blocking_with(host, move |hq| Ok(recordings_in_drives(&hq, only))).await
+        }
+        "recordings_sorted" => {
+            let RecordingsAsked { only } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                let domains = domains_with_drives(&hq);
+                let open = |domain: &str| read_here(&hq, domain);
+                Ok(recordings::sorted_in_domains(&domains, only, open))
+            })
+            .await
         }
         "files_readonly_get" => {
             let EntryGet {
@@ -1805,16 +1818,20 @@ fn readonly_roots(hq: &Hq) -> Vec<keeper_files::readonly::ReadOnlyRootVm> {
 }
 
 /// The recordings of every held drive (`files_readonly_ipc::recordings_in_drives`).
-fn recordings_in_drives(hq: &Hq) -> Vec<RecordingsInDriveVm> {
-    let domains: Vec<String> = hq
-        .domains()
+fn recordings_in_drives(hq: &Hq, only: Option<RecordingsOf>) -> Vec<RecordingsInDriveVm> {
+    recordings::in_domains(&domains_with_drives(hq), only, |domain| {
+        read_here(hq, domain)
+    })
+}
+
+fn domains_with_drives(hq: &Hq) -> Vec<String> {
+    hq.domains()
         .borrow()
         .domains
         .iter()
         .filter(|entry| entry.files_writes.is_some())
         .map(|entry| entry.name.clone())
-        .collect();
-    recordings::in_domains(&domains, |domain| read_here(hq, domain))
+        .collect()
 }
 
 /// `domain` to be read from its rows alone. Before the server was reached they are on

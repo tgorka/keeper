@@ -789,6 +789,8 @@ export type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
 export type { RecordingStartedVm } from "./gen/RecordingStartedVm";
 export type { RecordingStatusVm } from "./gen/RecordingStatusVm";
 export type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
+export type { RecordingsOf } from "./gen/RecordingsOf";
+export type { RecordingsSortedVm } from "./gen/RecordingsSortedVm";
 export type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 export type { RecordingUiState } from "./gen/RecordingUiState";
 export type { ReleaseCheckOutcome } from "./gen/ReleaseCheckOutcome";
@@ -1032,6 +1034,8 @@ import type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
 import type { RecordingStartedVm } from "./gen/RecordingStartedVm";
 import type { RecordingStatusVm } from "./gen/RecordingStatusVm";
 import type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
+import type { RecordingsOf } from "./gen/RecordingsOf";
+import type { RecordingsSortedVm } from "./gen/RecordingsSortedVm";
 import type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 import type { RemoteDraftVm } from "./gen/RemoteDraftVm";
 import type { ReportEditsVm } from "./gen/ReportEditsVm";
@@ -5237,9 +5241,20 @@ export async function filesReadonlyRoots(): Promise<ReadOnlyRootVm[]> {
 /**
  * The recordings of every drive on this device, a page of the newest of each, from the drives' rows:
  * one made elsewhere is among them before its files are here. A drive that could not be read says so.
+ * `only` those of a kind, as their nodes say: the newest of that kind, however many others are newer.
  */
-export async function recordingsInDrives(): Promise<RecordingsInDriveVm[]> {
-  return await invoke<RecordingsInDriveVm[]>("recordings_in_drives");
+export async function recordingsInDrives(only?: RecordingsOf): Promise<RecordingsInDriveVm[]> {
+  return only === undefined
+    ? await invoke<RecordingsInDriveVm[]>("recordings_in_drives")
+    : await invoke<RecordingsInDriveVm[]>("recordings_in_drives", { only });
+}
+
+/**
+ * What kinds the drives' rows sort the recordings here into, and `only` which of them are of one: for the
+ * archive on this disk, which is searched by folder and knows no kinds.
+ */
+export async function recordingsSorted(only?: RecordingsOf): Promise<RecordingsSortedVm> {
+  return await invoke<RecordingsSortedVm>("recordings_sorted", { only: only ?? null });
 }
 
 /** One folder of a read-only root; `path` is the drive-relative path Rust listed. */
