@@ -306,16 +306,6 @@ it("stays as it is when it is asked for again, also from under an answer", async
 
   const search = screen.getByRole("searchbox");
   fireEvent.focus(search);
-  fireEvent.change(search, { target: { value: "Winter" } });
-  await waitFor(() => expect(box()).toHaveAttribute("inert"));
-  // On its way still, the answer does not come over what they asked for meanwhile.
-  const under = ask();
-  await waitFor(() => expect(under).toHaveBeenCalledOnce());
-  await waitFor(() => expect(box()).not.toHaveAttribute("inert"));
-  await settle(1000);
-  expect(box()).not.toHaveAttribute("inert");
-
-  fireEvent.focus(search);
   fireEvent.change(search, { target: { value: "Harbor" } });
   await waitFor(() => expect(document.querySelector("[data-search-answer]")).not.toBeNull());
   fireEvent.blur(search);
@@ -328,6 +318,42 @@ it("stays as it is when it is asked for again, also from under an answer", async
   expect(question()).toBeNull();
   expect(editor()).toBe(was);
   expect(box()).toHaveTextContent("Mine.");
+});
+
+const searches = () => calls("graph.search").length;
+it.each<[string, (search: HTMLElement) => unknown, number]>([
+  ["the bar holds the words back until they pause", () => {}, 0],
+  [
+    "the bar has handed them on as the focus left it",
+    (search) =>
+      fireEvent.blur(search, { relatedTarget: screen.getByRole("button", { name: "Options" }) }),
+    0,
+  ],
+  ["the answer is on its way", () => waitFor(() => expect(searches()).toBe(1)), 1],
+])("lies under no answer that comes later: %s", async (_, until, asked) => {
+  await onTheMap();
+  const call = transport.call.bind(transport);
+  let answers = () => {};
+  const held = new Promise<void>((done) => {
+    answers = done;
+  });
+  vi.spyOn(transport, "call").mockImplementation(async (operation, ...rest) => {
+    const answer = await call(operation, ...rest);
+    if (operation === "graph.search") await held;
+    return answer;
+  });
+  const search = screen.getByRole("searchbox");
+  fireEvent.focus(search);
+  fireEvent.change(search, { target: { value: "Winter" } });
+  await until(search);
+  ask();
+  await text("e-plan");
+  answers();
+  // Longer than the bar and the search wait for a pause together.
+  await settle(1000);
+  expect(box()).not.toHaveAttribute("inert");
+  expect(document.querySelector("[data-search-answer]")).toBeNull();
+  expect(searches()).toBe(asked);
 });
 
 it("steps between files of both kinds by Back and Forward", async () => {

@@ -3486,6 +3486,7 @@ export default function RiverView({
     selection,
     searching,
     searchQuestion: search.question,
+    unfolded: search.unfolded,
     foldSearch: search.fold,
     answering,
     openLeaf,

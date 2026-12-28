@@ -26,6 +26,10 @@ export interface FollowOnMap {
     answering: SearchQuestion | null;
     /** An answer stands or is on its way. */
     searching: boolean;
+    /** They write in the search bar. */
+    unfolded: boolean;
+    /** What the bar has handed on, which is not asked before they pause. */
+    searchQuestion: SearchQuestion;
     /** The way out of the open file. */
     door: { readonly current: FileDoor | null };
     endSearch(): void;
@@ -102,6 +106,10 @@ function followMade(
   });
 }
 
+/** An answer is on its way, or words are written that are not asked yet. A query waits until it is run. */
+const willAnswer = ({ searching, unfolded, searchQuestion }: FollowOnMap["now"]["current"]) =>
+  searching || unfolded || (searchQuestion.how !== "cypher" && searchQuestion.text !== "");
+
 const isOpenNow = (file: BareFile): boolean => {
   const { openLeaf } = leafDraftsStore.getState();
   return openLeaf !== null && isSameLeaf(openLeaf, bareLeaf(file));
@@ -133,12 +141,12 @@ async function follow(
   }
   const asked = here ? walk.press() : walk.ticket();
   const put = () => {
-    const { openLeaf, filed, answering, searching, endSearch, foldSearch } = now.current;
+    const { openLeaf, filed, answering, endSearch, foldSearch } = now.current;
     // What stands over the map, as a room's chat, would lie over the file, and so would the bar and an
     // answer that comes only now.
     on.setOpened(null);
     foldSearch();
-    if (answering === null && searching) endSearch();
+    if (answering === null && willAnswer(now.current)) endSearch();
     if (isOpen && filed) return;
     const step = map.current?.querySelector("[data-writing]") != null;
     if (step) walk.leave();
