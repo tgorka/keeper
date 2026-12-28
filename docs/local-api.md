@@ -41,6 +41,8 @@ One JSON object per line, ended by `\n`. Each side's first line is `hello`:
 {"type":"hello","wire":"keeper.wire.v1","app_version":"0.12.0","catalogue_digest":"…","max_line_bytes":4194304,"max_in_flight":64}
 ```
 
+A client that T3 started in a conversation may say so with `"t3_thread":"<its id>"` in its `hello` (at most 512 ASCII letters, digits and `-._~:%`, a letter or a digit first). keeper shows it at a panel drawn over that connection as what T3 told, and nothing else reads it: it proves nothing, no answer depends on it, and one of another shape is passed over. `keeper-cli mcp` reads it from `T3CODE_THREAD_ID`, the one variable of T3's that passes when the program clears its environment, and only where it has that shape.
+
 Then the client sends `call`, `watch`, `describe` or `cancel`, each naming its call by a `call_id` (a ULID, upper case), many at once on one connection:
 
 ```json
@@ -1072,6 +1074,12 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   stored locally in `a2ui.db` partitioned by the daemon's authoritative signed-in account with a required Rust-issued `turn`
   token bound to account and panel document epoch, never replicated and never holding secret-marked fields) are the person's
   alone, in keeper's window: to every door they are unknown operations.
+  You may say who you are with `origin` of `a2ui.surface_upsert`: `agent`, the name you go by (at most `a2uiOriginNameMaxBytes`), and the T3 conversation
+  you draw in, `t3_thread` with its `t3_environment`, by their ids. The person reads it at the panel as what you say, never as confirmed. Where your connection
+  was started by T3 its conversation counts and yours does not. What was told first stays, and a later upsert fills only what nobody said. It gives no right and
+  no answer of keeper's depends on it; one that names nothing is refused with `INVALID_ARGUMENT` (`a2ui_origin`). It stays on that computer, but for the
+  text of a saved state. No batch you follow carries it, and of another panel you never read it. In the text of your own panel stands what you said or were
+  told of, without the environment keeper added itself, and nothing where the person put a saved state in its place, until you draw it anew with a `state` of your own: what that says is not yours.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
   (`a2uiKeptTtlMs`), for the person alone.
   A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused

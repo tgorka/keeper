@@ -193,7 +193,8 @@ export function startA2uiSurfaces(): void {
           hqSubscriptionId = sid;
         }
       },
-      () => undefined,
+      // Another person is not heard of here then: Rust alone refuses what this window still sends for the former one.
+      logFailure("a2ui.hq_status"),
     );
   } catch {
     // Ignore when running outside the shell IPC runtime (e.g., unit tests).

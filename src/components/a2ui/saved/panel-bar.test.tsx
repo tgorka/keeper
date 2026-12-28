@@ -554,6 +554,29 @@ describe("a save that does not end well", () => {
     ).toBeVisible();
   });
 
+  it("says that its name is taken where another file has it, and offers another save", async () => {
+    await strip();
+    drive.nextPut("silent");
+    await saveNamed("At sunrise");
+    await screen.findByRole("alert");
+    drive.setSilent(false);
+    const [path = ""] = drive.waiting();
+    drive.write("harbor", path, "somebody else's");
+    const before = puts();
+    await press("Send again");
+    expect(
+      await screen.findByText(
+        /^Another file has this name on Harbor, so it cannot be sent again\./,
+      ),
+    ).toHaveTextContent("Save another instead.");
+    expect(screen.getByRole("alert")).toHaveTextContent(UNKNOWN);
+    expect(screen.queryByText(/It is sent under the same name/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    expect(puts()).toBe(before);
+    await press("Save another");
+    expect(await form()).toBeInTheDocument();
+  });
+
   it("only looks for it where its readers changed since", async () => {
     await strip();
     drive.nextPut("silent");
@@ -633,6 +656,7 @@ describe("what makes room for what", () => {
         state: birds(hour, 1, 8),
         restored: false,
         unheard: false,
+        origins: {},
       };
       store.saved.keep(BIRDS_ID, surface, "replaced");
     }
@@ -896,6 +920,20 @@ describe("restoring", () => {
     expect(await screen.findByText("Your previous state is back.")).toBeVisible();
     expect(state()).toEqual(birds(7, 1, 8));
     await waitFor(() => expect(screen.getByLabelText("Field note")).toHaveValue(NOTE));
+  });
+
+  it("says at the panel whose word stands there: the saved state's, and T3's again after Undo", async () => {
+    const origin = { told_by: "t3", t3_thread: "thread-1", agent: "Sedge" } as const;
+    store.agent.upsert(BIRDS_ID, { components: BIRDS_COMPONENTS, state: birds(2, 1, 8), origin });
+    await begin();
+    const line = () => document.querySelector("[data-panel-origin]")?.textContent;
+    const fromT3 = "T3 says it is from a conversation in T3. The agent says it is “Sedge”";
+    await waitFor(() => expect(line()).toBe(fromT3));
+    await press("Restore here");
+    const saved = "The saved state says it is from a conversation in T3, by “Sedge”";
+    await waitFor(() => expect(line()).toBe(saved));
+    await press("Undo restore");
+    await waitFor(() => expect(line()).toBe(fromT3));
   });
 
   it("here is refused, and nothing replaced, where what was typed cannot be put by", async () => {

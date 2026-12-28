@@ -32,6 +32,7 @@ export function onItsWay({ name, place, proposed, queued, refused }: Waiting): s
 export function SaveOpen({
   open,
   kept,
+  taken,
   why,
   failed,
   busy,
@@ -44,6 +45,8 @@ export function SaveOpen({
   open: OpenSave;
   /** The person kept a state on this device since. */
   kept: boolean;
+  /** Another file has its name on the drive: it cannot be sent again. */
+  taken: boolean;
   /** Why keeper only looked for it at the last press. */
   why: string | null;
   /** Why it could not be kept on this device. */
@@ -67,11 +70,19 @@ export function SaveOpen({
           {notKnown(open)}
         </p>
         {why !== null && <p className="min-w-0 break-words text-sm text-muted-foreground">{why}</p>}
-        <p className="text-sm text-muted-foreground">
-          {kept
-            ? "You kept a state of this panel on this device since."
-            : "It is sent under the same name, so that it is not there twice."}
-        </p>
+        {taken && (
+          <p className="min-w-0 break-words text-sm">
+            Another file has this name on {open.place.label}, so it cannot be sent again.{" "}
+            {!kept && "Save another instead."}
+          </p>
+        )}
+        {(kept || !taken) && (
+          <p className="text-sm text-muted-foreground">
+            {kept
+              ? "You kept a state of this panel on this device since."
+              : "It is sent under the same name, so that it is not there twice."}
+          </p>
+        )}
       </div>
       <footer className="flex shrink-0 flex-col gap-2 border-t border-border p-3">
         {failed !== null && (
@@ -82,30 +93,40 @@ export function SaveOpen({
         <div className="flex flex-wrap justify-end gap-2">
           {kept ? (
             <>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy}
-                aria-busy={busy}
-                onClick={onSend}
-              >
-                Send again
-              </Button>
+              {!taken && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  aria-busy={busy}
+                  onClick={onSend}
+                >
+                  Send again
+                </Button>
+              )}
               <Button type="button" disabled={busy} onClick={onLetBe}>
                 Let it be
               </Button>
             </>
           ) : (
             <>
-              <Button type="button" variant="outline" disabled={busy} onClick={onAnother}>
-                Save another
-              </Button>
+              {!taken && (
+                <Button type="button" variant="outline" disabled={busy} onClick={onAnother}>
+                  Save another
+                </Button>
+              )}
               <Button type="button" variant="outline" disabled={busy} onClick={onKeep}>
                 Keep on this device
               </Button>
-              <Button type="button" disabled={busy} aria-busy={busy} onClick={onSend}>
-                Send again
-              </Button>
+              {taken ? (
+                <Button type="button" disabled={busy} onClick={onAnother}>
+                  Save another
+                </Button>
+              ) : (
+                <Button type="button" disabled={busy} aria-busy={busy} onClick={onSend}>
+                  Send again
+                </Button>
+              )}
             </>
           )}
         </div>

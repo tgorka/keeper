@@ -17,6 +17,8 @@
 //!   again from one, beside the others or in its own place (`store/saved.rs`),
 //!   and the last state of one that goes is kept on the device for a while
 //!   (`store/kept.rs`, D-125).
+//! - Who drew a panel is kept as it was told, by T3's environment or by the
+//!   agent, on this device alone (`origin.rs`, A2UI/AD-19).
 //! - [`compose`] picks the backend from the device's settings, read by the
 //!   composition root ([`SyncSettings`], [`SyncLink`]).
 //!
@@ -31,6 +33,7 @@ mod compose;
 mod error;
 #[cfg(feature = "module")]
 mod module;
+mod origin;
 mod sqlite;
 mod store;
 mod syncular;
@@ -48,7 +51,8 @@ pub use error::{A2uiError, Code};
 pub use keeper_a2ui_api::{OwnerProvider, OwnerSnapshot, TypedOwner};
 #[cfg(feature = "module")]
 pub use module::{
-    A2uiModule, FAILED_REASON, NOT_OPEN_REASON, SAVED_STATES_ACTION, SAVE_STATE_ACTION,
+    A2uiModule, T3Environment, FAILED_REASON, NOT_OPEN_REASON, SAVED_STATES_ACTION,
+    SAVE_STATE_ACTION,
 };
 pub use sqlite::LocalSqliteBackend;
 pub use store::{Caller, Store, Watch, WATCH_CAPACITY};

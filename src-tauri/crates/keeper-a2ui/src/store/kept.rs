@@ -60,6 +60,7 @@ fn kept_as(
         why,
         kept_at_ms: now,
         wire_authored: row.wire_authored,
+        origins: row.origins.clone(),
         content,
         undo_target: None,
     })
@@ -174,7 +175,7 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
             slot: definition.slot,
             components: definition.components,
             state,
-            origin: None,
+            origin: kept.origins.shown().cloned(),
             typed,
             digest: None,
         });
@@ -232,6 +233,7 @@ pub(super) fn whole_of(state: &KeptState) -> KeptWhole {
         definition,
         state: json,
         blobs,
+        origins: state.origins.clone(),
         typed: None,
         undo_target: state.undo_target,
     }

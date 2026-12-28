@@ -1069,3 +1069,78 @@ async fn wire_state_export_cannot_read_private_restored_panel_or_set_tags() {
         .expect_err("restored panel must not be reachable over wire");
     assert_eq!(err.code, ErrorCode::NotFound);
 }
+
+/// A2UI/AD-19: the conversation the connection was told of reaches the store
+/// with the environment the composition knows, asked for that alone; the
+/// person's own dispatcher tells none; and the operation takes the agent's own
+/// word, refusing one it has no field for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connections_conversation_is_told_to_the_store() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = store(dir.path());
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let module = A2uiModule::new(Arc::clone(&store)).with_t3_environment(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some("environment-1".to_owned())
+    }));
+    let modules: Vec<Arc<dyn Module>> = vec![app_module(), Arc::new(module)];
+    let (runtime, local) = Runtime::build(info(), modules).expect("starts");
+    let host = Arc::new(Host::default());
+    host.surfaces.store(true, Ordering::SeqCst);
+    let wire = runtime.wire_dispatcher(host);
+    let told = wire.from_t3(Some(Arc::from("thread-1")));
+
+    let drawn = |id: &str| {
+        let mut input = upsert(id);
+        input["origin"] = json!({"agent": "Sedge", "t3_thread": "made-up"});
+        input
+    };
+    let draw = |wire: &WireDispatcher, id: &'static str| {
+        let (wire, input) = (wire.clone(), drawn(id));
+        async move {
+            let answer = wire.call(Door::Mcp, id, "a2ui.surface_upsert", input);
+            answer.await.expect("drawn")
+        }
+    };
+    draw(&told, "from_t3").await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    draw(&wire, "by_agent").await;
+    local
+        .call("a2ui.surface_upsert", drawn("by_person"))
+        .await
+        .expect("drawn");
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "no conversation, no question"
+    );
+
+    let mut opening = local.watch("a2ui.state_watch", json!({}));
+    let mut origins = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let batch = next(&mut opening).await.expect("a batch").expect("whole");
+        let id = batch["surfaceId"].as_str().expect("an id").to_owned();
+        origins.insert(id, batch["origin"].clone());
+    }
+    let by_agent = json!({"told_by": "agent", "agent": "Sedge", "t3_thread": "made-up"});
+    assert_eq!(origins["by_agent"], by_agent);
+    assert_eq!(origins["by_person"], by_agent);
+    assert_eq!(
+        origins["from_t3"],
+        json!({
+            "told_by": "t3",
+            "agent": "Sedge",
+            "t3_environment": "environment-1",
+            "t3_thread": "thread-1",
+        })
+    );
+
+    let mut more = drawn("more");
+    more["origin"]["told_by"] = json!("t3");
+    let refused = told
+        .call(Door::Mcp, "more", "a2ui.surface_upsert", more)
+        .await
+        .expect_err("who told it is not the agent's to say");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+}

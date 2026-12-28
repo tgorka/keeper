@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::origin::A2uiPanelOrigin;
+
 /// The format this keeper writes, and the highest it draws.
 pub const FORMAT: u64 = 1;
 
@@ -60,9 +62,11 @@ pub struct SavedPanel {
     pub components: Vec<Map<String, Value>>,
     /// The whole `/state`.
     pub state: Map<String, Value>,
-    /// Who drew the panel, as it was told. keeper writes none yet.
+    /// Who drew the panel, as it was told; absent, that is not known. A file's
+    /// is what the file says: what no origin has is left out of it as it is
+    /// read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<Map<String, Value>>,
+    pub origin: Option<A2uiPanelOrigin>,
     /// What the person had typed and not sent, keyed by `/draft/...` pointers;
     /// written only when the person chooses to include it, never including
     /// secret fields.
@@ -189,7 +193,12 @@ mod tests {
             slot: Some("graph/place/v1".to_owned()),
             components: Vec::new(),
             state: Map::new(),
-            origin: Some(Map::new()),
+            origin: Some(A2uiPanelOrigin {
+                told_by: crate::A2uiToldBy::Agent,
+                agent: Some("Sedge".to_owned()),
+                t3_environment: None,
+                t3_thread: None,
+            }),
             typed: Some(Map::new()),
             digest: Some("0".repeat(64)),
         };

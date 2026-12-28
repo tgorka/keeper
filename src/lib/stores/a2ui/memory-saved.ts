@@ -14,6 +14,7 @@ import type {
   StateCheckOutput,
   ValueDifference,
 } from "@/lib/core/gen/modules/a2ui";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import { formatPointer } from "@/lib/stores/a2ui-pointer";
 import { A2UI_KNOWN_CATALOG_IDS, type A2uiCalls } from "@/lib/stores/a2ui-transport";
 
@@ -30,7 +31,18 @@ export interface SavableSurface {
   restored: boolean;
   /** No agent holds a token of it here. */
   unheard: boolean;
+  origins: Origins;
 }
+
+/** Who drew it (A2UI/AD-19), as `keeper-a2ui`'s `PanelOrigins`: what was told of the panel, and what a saved state says. */
+export interface Origins {
+  own?: A2uiPanelOrigin;
+  /** There where the panel was drawn from a saved state, whatever that one says. */
+  saved?: { word?: A2uiPanelOrigin };
+}
+
+/** What the window is shown of it. */
+export const shownOrigin = ({ own, saved }: Origins) => (saved === undefined ? own : saved.word);
 
 /** What the stand-in lends its saved half. */
 export interface SavedHost {
@@ -43,7 +55,7 @@ export interface SavedHost {
   typed(surfaceId: string): Record<string, unknown>;
   setTyped(surfaceId: string, typed: Record<string, unknown>): void;
   /** Draws `saved` as `surfaceId`, a new document; answers its revision. */
-  draw(surfaceId: string, saved: SavedPanel, beside: boolean): number;
+  draw(surfaceId: string, saved: SavedPanel, beside: boolean, origins: Origins): number;
 }
 
 interface Kept {
@@ -51,6 +63,8 @@ interface Kept {
   surfaceId: string;
   why: KeptWhy;
   saved: SavedPanel;
+  /** As the store itself remembers it, which a file cannot say. */
+  origins: Origins;
   /** What of it is lost, where it was damaged. */
   damaged: boolean;
 }
@@ -145,6 +159,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
 
   const savedOf = (surfaceId: string, surface: SavableSurface): SavedPanel => {
     const typed = host.typed(surfaceId);
+    const origin = shownOrigin(surface.origins);
     return {
       format: 1,
       panel_id: surface.panelId,
@@ -154,6 +169,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       ...(surface.slot === undefined ? {} : { slot: surface.slot }),
       components: copy(surface.components),
       state: copy(surface.state) as Record<string, unknown>,
+      ...(origin === undefined ? {} : { origin: copy(origin) }),
       ...(Object.keys(typed).length === 0 ? {} : { typed: copy(typed) }),
     };
   };
@@ -163,7 +179,11 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       forget = false;
       return id;
     }
-    kept = [{ id, surfaceId, why, saved: savedOf(surfaceId, surface), damaged: false }, ...kept];
+    const { origins } = surface;
+    kept = [
+      { id, surfaceId, why, saved: savedOf(surfaceId, surface), origins, damaged: false },
+      ...kept,
+    ];
     letGo(surface.panelId, WEIGHT[why] > 0 ? id : null);
     return id;
   };
@@ -251,6 +271,14 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       kept: null,
     };
   };
+  const wordOf = (saved: SavedPanel): Origins => ({
+    saved: { word: (saved.origin ?? undefined) as A2uiPanelOrigin | undefined },
+  });
+  /** As `keeper-a2ui`'s `put_here`: what keeper kept is what it was, also where nobody had told of it. */
+  const putBack = (was: Origins, own: A2uiPanelOrigin | undefined): Origins => ({
+    own: was.own ?? own,
+    saved: was.saved ?? (was.own === undefined && own !== undefined ? {} : undefined),
+  });
   const live = (surfaceId: string): SavableSurface => {
     const surface = host.surfaces.get(surfaceId);
     if (surface === undefined) throw host.refuse("NOT_FOUND", "a2ui_unknown_surface");
@@ -310,7 +338,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       }
       if (typeof input.here !== "string") {
         const surface_id = `restored_${next()}`;
-        const revision = host.draw(surface_id, saved, true);
+        const revision = host.draw(surface_id, saved, true, wordOf(saved));
         host.setTyped(surface_id, saved.typed ?? {});
         return { surface_id, revision, changed };
       }
@@ -328,7 +356,12 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       }
       // What keeper kept by itself is live again; what the person put there stays.
       if (from !== null && from.why !== "saved") kept = kept.filter((one) => one !== from);
-      const revision = host.draw(surface_id, saved, false);
+      const own = present?.origins.own;
+      const origins =
+        from === null || present?.restored === true
+          ? { ...wordOf(saved), own }
+          : putBack(from.origins, own);
+      const revision = host.draw(surface_id, saved, false, origins);
       host.setTyped(surface_id, saved.typed ?? {});
       return { surface_id, revision, changed, ...(undo === null ? {} : { undo }) };
     },

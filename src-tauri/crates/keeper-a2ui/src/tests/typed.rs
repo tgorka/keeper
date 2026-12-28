@@ -88,6 +88,7 @@ fn form_upsert(surface_id: &str) -> SurfaceUpsertInput {
         state: Some(object(json!({"title": "Ferry at seven"}))),
         send_data_model: None,
         slot: None,
+        origin: None,
     }
 }
 
@@ -1498,6 +1499,54 @@ fn person_dismiss_carries_typed_to_kept_and_clears_live_typed() {
         live.typed.is_empty(),
         "redrawn surface must not inherit old dismissed typed text"
     );
+}
+
+/// The step to v9 (Story 2.2) touches nothing a person typed: what a store of v8
+/// holds of it, on a live panel and with a kept state, is there afterwards, and who
+/// drew either panel is not known.
+#[test]
+fn schema_v8_opens_as_v9_with_every_typed_text() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open");
+    let words = |id: &str| object(json!({"/draft/name": format!("typed on {id}")}));
+    for id in ["live_v8", "gone_v8"] {
+        store
+            .surface_upsert(Caller::Person, form_upsert(id))
+            .expect("drawn");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: id.to_owned(),
+                typed: words(id),
+                turn: turn_for(&store, id),
+            })
+            .expect("typed");
+    }
+    let gone = SurfaceInput {
+        surface_id: "gone_v8".to_owned(),
+        owner_token: None,
+    };
+    store
+        .surface_delete(Caller::Person, gone)
+        .expect("dismissed");
+    drop(store);
+
+    crate::sqlite::back_to(8, dir.path());
+    let store = Store::open_local(dir.path(), clock).expect("the step to v9");
+    let live = store.typed_get(TypedGetInput {
+        surface_id: "live_v8".to_owned(),
+    });
+    assert_eq!(live.expect("read").typed, words("live_v8"));
+    let list = store.kept_list(&KeptListInput::default()).expect("a list");
+    assert_eq!((list.kept.len(), list.typed_dropped), (1, 0));
+    assert!(list.kept[0].has_typed);
+    let checked = store.state_check(&StateCheckInput {
+        text: None,
+        kept_id: Some(list.kept[0].kept_id.clone()),
+    });
+    let saved = checked.expect("an answer").saved.expect("read");
+    assert_eq!(saved.typed, Some(words("gone_v8")));
+    assert_eq!(saved.origin, None);
 }
 
 /// Schema v7 -> v8 migration preserves existing surfaces & kept states and
@@ -4542,6 +4591,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: Some(Map::new()),
                 },
@@ -4570,6 +4620,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: None,
                 },
@@ -4671,6 +4722,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: None,
                 },
