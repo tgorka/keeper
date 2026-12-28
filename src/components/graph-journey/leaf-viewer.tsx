@@ -63,6 +63,7 @@ import { useSettingsPublication } from "@/hooks/use-settings-publication";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { holdsClose } from "@/lib/hold-close";
 import {
   companionOpen,
   connectionKeep,
@@ -73,7 +74,6 @@ import {
   filesReadonlyGet,
   filesReadonlyText,
   filesRename,
-  journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
@@ -1488,7 +1488,7 @@ export function LeafViewer({
     const held = dirty || unkept;
     if (shut === undefined || !held || !("__TAURI_INTERNALS__" in window)) return;
     const nav: PendingNav = standalone ? { kind: "close" } : { kind: "shut" };
-    journeyHoldClose(() => {
+    return holdsClose(() => {
       const s = liveSessionRef.current;
       if (s !== null) {
         void s.flushNow().finally(() => {
@@ -1500,10 +1500,7 @@ export function LeafViewer({
       } else {
         askViewer(shut);
       }
-    }).catch(logLeafFailure);
-    return () => {
-      journeyHoldClose(null).catch(logLeafFailure);
-    };
+    });
   }, [standalone, dirty, unkept, shut, setPendingNav, askViewer]);
 
   // The frame asks at every way off the file. With nothing unsaved the answer is at once yes; what is

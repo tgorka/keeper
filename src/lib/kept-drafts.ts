@@ -14,7 +14,9 @@
  */
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
+import { toast } from "sonner";
 import { keptDraftsChanged } from "./close-edits";
+import { handsOver, typedOn } from "./hand-over";
 import { followEnds, isEnded } from "./kept-accounts";
 import { HeldWords, markPreAnswerEdit, type Turn, turnNow } from "./kept-texts";
 import { saysWhatItHolds } from "./not-on-disk";
@@ -136,8 +138,9 @@ const domainFor = (kind?: Unsaved["kind"]) =>
 /**
  * Keeps what `unsaved` answers when the editor goes away: while the person is taken elsewhere, or
  * with `always` however it goes, or `"never"`: such an editor is asked only while it stands. Returns
- * `bind()` to lock this editor's turn synchronously on the first dirty edit so a pre-answer identity
- * transition can never misattribute words typed early.
+ * `bind()`, for every edit: it locks this editor's turn synchronously on the first one so a pre-answer
+ * identity transition can never misattribute words typed early, and says that there is something to
+ * hand over ({@link typedOn}).
  */
 function nextMountedVersion(entry: MountedDraft, text: string, explicit?: number): number {
   if (explicit !== undefined) return explicit;
@@ -165,6 +168,7 @@ export function useKeptDraft(
   const bind = useCallback(() => {
     markPreAnswerEdit();
     void words.current?.turn;
+    typedOn();
   }, []);
   useLayoutEffect(() => {
     const owned = words.current;
@@ -361,6 +365,27 @@ export function settleDraft(words: HeldWords, version: number): void {
   if (removed) keptDraftsChanged(kept.values());
 }
 
+/**
+ * Whether `now`, what stands where `kept` was typed, is not what it was typed over: somebody changed it meanwhile. Theirs is newer and
+ * stands. What was typed goes back over it by nobody's hand: it waits among the unsaved texts, and the person is told.
+ */
+export function isOvertaken(kept: KeptDraft, now: string): boolean {
+  if ((kept.base ?? "") === now) return false;
+  if (kept.text === now) {
+    settleDraft(kept.words, kept.version);
+  } else {
+    kept.words.rescue(kept.text, kept.version, false, kept.base);
+    toast.info(overtaken(kept.name ?? defaultNameFor(kept.kind)), {
+      id: `overtaken ${kept.key}`,
+      duration: 20_000,
+    });
+  }
+  return true;
+}
+/** What the person reads then. */
+export const overtaken = (name: string): string =>
+  `${name} changed while you were away: the newer text stands there, and yours is kept under “Unsaved text”.`;
+
 /** Discard one exact draft object shown in the recovery dialog. */
 export function discardDraft(draft: KeptDraft): void {
   draft.words.saved(draft.version);
@@ -369,6 +394,7 @@ export function discardDraft(draft: KeptDraft): void {
   }
 }
 
+handsOver(rescueAllKeptDrafts);
 followEnds(() => {
   for (const draft of [...kept.values()]) if (isEnded(draft.words.nodeId)) discardDraft(draft);
 });

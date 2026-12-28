@@ -43,6 +43,8 @@ interface Written {
   error: string | null;
 }
 const UNREAD: Written = { read: null, typed: null, error: null };
+/** What is written there; `null` until it was read. */
+const baseOf = ({ read }: Written) => (read === null ? null : (read.written?.text ?? ""));
 
 function Asked({
   request,
@@ -80,11 +82,10 @@ function Asked({
   const isGivenUp = useRef(false);
 
   const { read, typed, error } = all[at];
-  const before = read?.written?.text ?? "";
+  const before = baseOf(all[at]) ?? "";
   const text = typed ?? before;
   const changed = read !== null && text !== before && (text.trim() !== "" || before !== "");
-  const isUnsaved = (one: Written) =>
-    one.typed !== null && one.typed !== (one.read?.written?.text ?? "");
+  const isUnsaved = (one: Written) => one.typed !== null && one.typed !== (baseOf(one) ?? "");
   const unsaved = all.some(isUnsaved);
   const keyOf = ({ drive, id }: Place) => JSON.stringify(["rules", driveKey(drive), id]);
   useUnkeptFile(unsaved, keyOf(places[Math.max(0, all.findIndex(isUnsaved))]), "rules");
@@ -216,7 +217,7 @@ function Asked({
               of={keyOf(place)}
               name={`Rules of “${title}” in ${place.drive.domain}`}
               text={all[index].typed}
-              base={all[index].read?.written?.text ?? ""}
+              base={baseOf(all[index])}
               putBack={(typed) => put(index, { typed })}
             />
           ))}

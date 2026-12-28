@@ -532,6 +532,7 @@ export function TranscriptViewer({
     const mine = generation.current;
     return act(async () => {
       const result = await transcriptEditUtterance(path, id, draft);
+      keptLine.settle();
       if (generation.current === mine && result.transcript.path === path) {
         setSuggestions(result.suggestions);
         setEditing(null);

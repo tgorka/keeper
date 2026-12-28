@@ -1,8 +1,9 @@
 /**
- * Texts that a store of this page holds, whether an editor shows them or not. As those of an editor they are on this device once
- * keeper quits or locks, among the unsaved texts of whoever typed them (`kept-texts.ts`), and nothing is written before.
+ * Texts that a store of this page holds, whether an editor shows them or not. As those of an editor they are on this device soon after
+ * the person pauses, and before the window goes (`hand-over.ts`): among the unsaved texts of whoever typed them (`kept-texts.ts`).
  */
 import { workBegan, writesWhenAsked } from "@/lib/draft-writes";
+import { handsOver, typedOn } from "@/lib/hand-over";
 import { ofAccounts } from "@/lib/kept-accounts";
 import { HeldWords, keptTextsStore, TYPED } from "@/lib/kept-texts";
 
@@ -35,13 +36,13 @@ export function keepsTextsOf(forget: () => void): StoreTexts {
     if (accounts !== undefined && accounts.length > 0) words.nodeId = ofAccounts(accounts);
     words.rescue(text, version, isHere, base);
   };
-  writesWhenAsked(
-    () => {
-      for (const one of held.values()) rescue(one, true);
-    },
-    () =>
-      [...held].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
+  const give = () => {
+    for (const one of held.values()) rescue(one, true);
+  };
+  writesWhenAsked(give, () =>
+    [...held].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
   );
+  handsOver(give);
   keptTextsStore.subscribe((now, before) => {
     if (now.editors === before.editors || held.size === 0) return;
     for (const one of held.values()) rescue(one, false);
@@ -65,6 +66,7 @@ export function keepsTextsOf(forget: () => void): StoreTexts {
         void words.turn;
         held.set(one.of, { ...one, words, version: (last?.version ?? 0) + 1 });
         workBegan();
+        typedOn();
       }
     },
     leave: (of) => {

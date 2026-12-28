@@ -1,5 +1,5 @@
 /**
- * Who answers for what a person types, when keeper quits or locks (`draft-writes.ts`). A field says it by a mark, on itself or on
+ * Who answers for what a person types, when keeper quits (`draft-writes.ts`). A field says it by a mark, on itself or on
  * what it stands in (`field-marks.ts`). What is typed into one that says nothing is in this page alone: while it stands there keeper
  * does not say that all is kept.
  *

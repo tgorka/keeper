@@ -1,5 +1,5 @@
 /**
- * What is typed and not saved, in each place a person can type it, as keeper quits or locks: it is on this device, the page says
+ * What is typed and not saved, in each place a person can type it, as keeper quits: it is on this device, the page says
  * so only then, and it is offered to nobody else (E02-REQ-28, E02-REQ-29, INV-1).
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -25,7 +25,7 @@ import { editCounts } from "@/lib/close-edits";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
 import * as ipc from "@/lib/ipc/client";
-import { keptTextsStore, resetKeptTextsForTest } from "@/lib/kept-texts";
+import { holdFile, keptTextsStore, resetKeptTextsForTest } from "@/lib/kept-texts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { attachmentsStore } from "@/lib/stores/attachments";
 import { keepUnsent } from "@/lib/stores/outbox";
@@ -37,6 +37,7 @@ import { TRANSCRIPT_FIXTURE } from "../../dev/transcription-fixture";
 import {
   ANA,
   asked,
+  at,
   BO,
   begins,
   core,
@@ -44,7 +45,9 @@ import {
   ends,
   keeper,
   kept,
+  MOMENTS,
   Page,
+  pauses,
   settled,
   type,
 } from "./answer-rig";
@@ -458,12 +461,12 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     expect(kept()).toEqual([]);
     type(it, typed);
     await settled();
-    // While the person types nothing is written.
+    // At the key nothing is written.
     expect(kept()).toEqual([]);
     expect(await asked(kind)).toBe(true);
     expect(kept()).toEqual([[name, text]]);
     expect(it).toHaveValue(typed);
-    // Of the same text there is one, whatever is typed on after a lock.
+    // Of the same text there is one, whatever is typed on after it.
     type(it, `${typed}!`);
     expect(await asked(kind)).toBe(true);
     expect(kept()).toEqual([[name, `${text}!`]]);
@@ -496,23 +499,47 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     const it = await open();
     type(it, typed);
     keeper.isFull = true;
-    expect(await asked("locking")).toBe(false);
+    expect(await asked("quitting")).toBe(false);
     expect(kept()).toEqual([]);
     expect(it).toHaveValue(typed);
     keeper.isFull = false;
-    expect(await asked("locking")).toBe(true);
+    expect(await asked("quitting")).toBe(true);
     expect(kept()).toEqual([[name, text]]);
   });
 
-  it("leaves nothing here once it was saved, sent or given up after a lock", async () => {
+  it("is on this device soon after the person pauses, though nobody asks, and once for each pause", async () => {
+    const it = await open();
+    await pauses();
+    vi.mocked(ipc.windowReportEdits).mockClear();
+    type(it, typed.slice(0, -1));
+    await pauses(300);
+    type(it, typed);
+    await pauses(300);
+    const written = () =>
+      vi
+        .mocked(ipc.windowReportEdits)
+        .mock.calls.flatMap(([{ texts }]) => texts.map(({ text }) => text));
+    expect(written()).toEqual([]);
+    await pauses(150);
+    expect(kept()).toEqual([[name, text]]);
+    await pauses(5_000);
+    expect(written()).toEqual([text]);
+    // Who does not pause is not kept waiting for long.
+    for (const more of ["1", "2", "3", "4", "5"]) {
+      type(it, `${typed}${more}`);
+      await pauses(320);
+    }
+    expect(kept()[0][1]).not.toBe(text);
+  });
+
+  it.each(
+    MOMENTS,
+  )("leaves nothing here once it was saved, sent or given up, %s", async (moment) => {
     const it = await open();
     type(it, typed);
-    await asked("locking");
-    expect(kept()).toEqual([[name, text]]);
-    end(it);
-    await settled();
-    await asked("locking");
+    const offered = await at(moment, () => end(it));
     expect(kept()).toEqual([]);
+    expect(offered).toEqual([]);
   });
 
   it("is there for whoever typed it after a restart, and for nobody else", async () => {
@@ -541,7 +568,7 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     keeper.turn = BO;
     await act(async () => keeper.say({ kind: "look", turn: BO }));
     await settled();
-    expect(await asked("locking")).toBe(true);
+    expect(await asked("quitting")).toBe(true);
     expect(kept()).toEqual([]);
     expect(keptTextsStore.getState().offers).toEqual([]);
     keeper.turn = ANA;
@@ -581,7 +608,22 @@ it("hears of a field that nobody registered though it is typed in only while the
     type(screen.getByRole("textbox", { name: "Stray" }), "late");
     return { confirmedIds: texts.map(({ id }) => id), failed: [], removalError: null };
   });
-  expect(await asked("locking")).toBe(false);
+  expect(await asked("quitting")).toBe(false);
+});
+
+it("is written after its own pause, whatever else keeper is told meanwhile", async () => {
+  render(<Page>{composer({ pending: { mode: "edit", targetKey: "k" } as never })}</Page>);
+  await settled();
+  type(screen.getByRole("textbox", { name: "Message" }), WORDS);
+  await pauses(200);
+  const file = holdFile("harbor", "f1", "f1", "plan.md");
+  file.wrote = true;
+  act(() => file.write("Of a file", ""));
+  await pauses(100);
+  expect(kept()).toEqual([["plan.md", "Of a file"]]);
+  await pauses(200);
+  expect(kept()).toHaveLength(2);
+  act(() => file.discard());
 });
 
 it("keeps what was written in a thread and closed, by the name of its chat", async () => {
@@ -600,13 +642,13 @@ describe("files that are not sent", () => {
   it("are not called kept while they are in this page alone", async () => {
     render(<Page>{composer({ onSendAttachments: vi.fn() })}</Page>);
     await settled();
-    expect(await asked("locking")).toBe(true);
+    expect(await asked("quitting")).toBe(true);
     act(() => attachmentsStore.getState().add(photo));
-    expect(await asked("locking")).toBe(false);
+    expect(await asked("quitting")).toBe(false);
     act(() => attachmentsStore.getState().remove("p"));
-    expect(await asked("locking")).toBe(true);
+    expect(await asked("quitting")).toBe(true);
     act(() => attachmentsStore.getState().reads(1));
-    expect(await asked("locking")).toBe(false);
+    expect(await asked("quitting")).toBe(false);
     act(() => attachmentsStore.getState().reads(-1));
     act(() => keepUnsent("a", "!r", "t", "", [photo]));
     expect(await asked("quitting")).toBe(false);
@@ -621,6 +663,6 @@ describe("files that are not sent", () => {
     });
     type(screen.getByRole("textbox", { name: "Message" }), "with a photo");
     act(() => recordingMetaStore.getState().setFields({ title: WORDS }));
-    expect(await asked("locking")).toBe(false);
+    expect(await asked("quitting")).toBe(false);
   });
 });

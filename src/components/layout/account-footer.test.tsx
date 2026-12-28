@@ -383,6 +383,9 @@ describe("AccountFooter", () => {
         /never synced and decrypted before you sign out is not recoverable/i,
       ),
     ).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(
+      "What you typed and have not sent stays on this device too, and only this account sees it when you sign in again.",
+    );
   });
 
   it("arming the destructive path reveals the identity field and gates confirm on exact trimmed identity", async () => {

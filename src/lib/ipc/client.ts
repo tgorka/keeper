@@ -11,6 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isCoreError } from "@/lib/core/error";
 import { binaryBody } from "./binary-body";
+import type { AccountPreviewVm } from "./gen/AccountPreviewVm";
 import type { AgentCommandResultVm } from "./gen/AgentCommandResultVm";
 import type { AgentSettingsChange } from "./gen/AgentSettingsChange";
 import type { AgentSettingsChangedVm } from "./gen/AgentSettingsChangedVm";
@@ -411,6 +412,9 @@ export function telemetryRemoteConfig(): Promise<TelemetryRemoteConfigVm> {
 export type { AccountDeviceVm } from "./gen/AccountDeviceVm";
 export type { AccountIdentityVm } from "./gen/AccountIdentityVm";
 export type { AccountOffersVm } from "./gen/AccountOffersVm";
+export type { AccountPreviewDriveVm } from "./gen/AccountPreviewDriveVm";
+export type { AccountPreviewRowVm } from "./gen/AccountPreviewRowVm";
+export type { AccountPreviewVm } from "./gen/AccountPreviewVm";
 export type { AccountRestoreVm } from "./gen/AccountRestoreVm";
 export type { AccountSetupVm } from "./gen/AccountSetupVm";
 export type { AccountShareVm } from "./gen/AccountShareVm";
@@ -8142,6 +8146,22 @@ export async function accountSignOut(): Promise<OrgAccountVm> {
  */
 export async function accountForget(): Promise<OrgAccountVm> {
   return await invoke<OrgAccountVm>("account_forget");
+}
+
+/**
+ * What this device has of the settings beside what the account has, in Rust's words. While the
+ * preview is off it says only what the switch does.
+ */
+export async function accountPreview(): Promise<AccountPreviewVm> {
+  return await invoke<AccountPreviewVm>("account_preview");
+}
+
+/**
+ * The person's own yes to {@link accountPreview}, or their taking it back. Only their press on the
+ * switch may call this: no link, command or agent's surface.
+ */
+export async function accountPreviewSet(on: boolean): Promise<AccountPreviewVm> {
+  return await invoke<AccountPreviewVm>("account_preview_set", { on });
 }
 
 /**

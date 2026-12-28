@@ -27,18 +27,18 @@ it.each([
   ["a number", <input key="f" data-testid="field" type="number" />],
 ])("does not call %s kept that nobody answers for", async (_, drawn) => {
   render(drawn);
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
   type("12");
   expect(await writeAllNow("lock")).toBe(false);
   expect(await writeAllNow("quit")).toBe(false);
   // As it was before: nothing is lost with it.
   type("");
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
   type("13");
-  expect(await writeAllNow("lock")).toBe(false);
+  expect(await writeAllNow("quit")).toBe(false);
   // The person left it with its form.
   cleanup();
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
 });
 
 it("knows what is typed into a text that is no field", async () => {
@@ -50,7 +50,7 @@ it("knows what is typed into a text that is no field", async () => {
   fireEvent.focusIn(field());
   field().textContent = "as it is";
   fireEvent.input(field());
-  expect(await writeAllNow("lock")).toBe(false);
+  expect(await writeAllNow("quit")).toBe(false);
 });
 
 it.each([
@@ -64,7 +64,7 @@ it.each([
     </div>,
   );
   type("typed");
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
 });
 
 it.each([
@@ -74,7 +74,7 @@ it.each([
 ])("takes %o for a question", async (props) => {
   render(<input data-testid="field" {...props} />);
   type("typed");
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
 });
 
 it("never looks at a password, nor at a key that is drawn as a text", async () => {
@@ -88,7 +88,7 @@ it("never looks at a password, nor at a key that is drawn as a text", async () =
     fireEvent.input(at);
     fireEvent.focusOut(at);
   }
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
   expect(looked).not.toHaveBeenCalled();
   expect(SECRET["data-typed"]).toBe("secret");
   document.body.innerHTML = "";
@@ -99,9 +99,9 @@ it("goes by its form where the field shows on what was saved", async () => {
   const { rerender } = render(drawn(true));
   type("typed");
   rerender(drawn(false));
-  expect(await writeAllNow("lock")).toBe(false);
+  expect(await writeAllNow("quit")).toBe(false);
   rerender(drawn(true));
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
 });
 
 it("does not forget a field whose save fails only after keeper asked", async () => {
@@ -149,11 +149,11 @@ it("counts the fields nobody answers for, as often as it is asked, and forgets n
 it("counts what is saved on leaving only until the person leaves", async () => {
   render(<input data-testid="field" {...SAVED_ON_LEAVING} />);
   type("typed");
-  expect(await writeAllNow("lock")).toBe(false);
+  expect(await writeAllNow("quit")).toBe(false);
   fireEvent.focusOut(field());
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
   type("typed on");
-  expect(await writeAllNow("lock")).toBe(false);
+  expect(await writeAllNow("quit")).toBe(false);
 });
 
 it("takes an editor's mark for its own words, and not for those of a form drawn in it", async () => {
@@ -163,9 +163,9 @@ it("takes an editor's mark for its own words, and not for those of a form drawn 
     </div>,
   );
   fireEvent.input(screen.getByTestId("editor"));
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
   type("typed");
-  expect(await writeAllNow("lock")).toBe(false);
+  expect(await writeAllNow("quit")).toBe(false);
 });
 
 it("sees through a page that stands in a shadow", async () => {
@@ -182,9 +182,9 @@ it("sees through a page that stands in a shadow", async () => {
     words.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
   };
   typeIn("kept");
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
   typeIn("bare");
-  expect(await writeAllNow("lock")).toBe(false);
+  expect(await writeAllNow("quit")).toBe(false);
 });
 
 it("has whoever asks just now ask again, and once for as long as nobody asked", async () => {
@@ -196,7 +196,7 @@ it("has whoever asks just now ask again, and once for as long as nobody asked", 
   type("abc");
   expect(chatDraftRevision()).toBe(before + 1);
   type("");
-  await writeAllNow("lock");
+  await writeAllNow("quit");
   type("a");
   expect(chatDraftRevision()).toBe(before + 2);
 });

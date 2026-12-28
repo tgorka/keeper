@@ -42,6 +42,7 @@ import {
   followDraftsPurge,
   hasKeptDraftForKey,
   isHeldInDrafts,
+  isOvertaken,
   settleDraft,
   takeDraft,
   useKeptDraft,
@@ -628,8 +629,14 @@ function NodeHeader({
   useEffect(() => {
     const titleAccepted = acceptedBaselineFor("title");
     const descAccepted = acceptedBaselineFor("description");
-    const aTitle = takeDraft(draftKey("title"), openingToken.current);
-    const aDescription = takeDraft(draftKey("description"), openingToken.current);
+    const nextTitle = titleAccepted?.value ?? node.title;
+    const nextDesc = descAccepted?.value ?? node.description ?? "";
+    const take = (field: NodeField, now: string) => {
+      const kept = takeDraft(draftKey(field), openingToken.current);
+      return kept === null || isOvertaken(kept, now) ? null : kept;
+    };
+    const aTitle = take("title", nextTitle);
+    const aDescription = take("description", nextDesc);
     const titleHasLocalDraft =
       draftWords.current.title !== null && draftWords.current.title.version > 0;
     const descHasLocalDraft =
@@ -640,7 +647,6 @@ function NodeHeader({
       latestTextRef.current.title = aTitle.text;
       setTitle(aTitle.text);
     } else if (!titleHasLocalDraft) {
-      const nextTitle = titleAccepted?.value ?? node.title;
       latestTextRef.current.title = nextTitle;
       setTitle(nextTitle);
     }
@@ -653,7 +659,6 @@ function NodeHeader({
       latestTextRef.current.description = aDescription.text;
       setDescription(aDescription.text);
     } else if (!descHasLocalDraft) {
-      const nextDesc = descAccepted?.value ?? node.description ?? "";
       latestTextRef.current.description = nextDesc;
       setDescription(nextDesc);
     }

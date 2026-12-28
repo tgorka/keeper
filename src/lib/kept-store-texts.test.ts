@@ -24,7 +24,7 @@ it("keeps what stands there when keeper asks, and nothing before", async () => {
   tell.now([one("a", "x")]);
   tell.now([one("a", "xy"), one("b", "z")]);
   expect(told()).toEqual([]);
-  expect(await writeAllNow("lock")).toBe(true);
+  expect(await writeAllNow("quit")).toBe(true);
   expect(told()).toEqual([[ANA, ["xy", "z"], 0]]);
   expect(untold()[0].texts[0]).toMatchObject({ name: "Text a", entryId: "a", baseText: "was" });
   tell.now([one("b", "z")]);
@@ -46,7 +46,7 @@ it("leaves the texts with whoever typed them, and empties the store for the next
   expect(keptTextsStore.getState().offers).toEqual([]);
   tell.now([]);
   tell.now([one("a", "Bo's")]);
-  await writeAllNow("lock");
+  await writeAllNow("quit");
   expect(told()).toEqual([
     [ANA, ["Ana's"], 0],
     [BO, ["Bo's"], 0],
@@ -64,6 +64,6 @@ it("lets go of a text that only leaves the store, and says nothing against it", 
 it("says of a text whose account it is, by the name that stays", async () => {
   nameAccount("01A", "@ana:h");
   tell.now([{ ...one("a", "x"), accounts: ["01A", "01B"] }]);
-  await writeAllNow("lock");
+  await writeAllNow("quit");
   expect(untold()[0].texts[0].nodeId).toBe("matrix:01B @ana:h");
 });

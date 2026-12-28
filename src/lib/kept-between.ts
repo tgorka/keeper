@@ -4,6 +4,7 @@
  * by its editor again under the same id.
  */
 import { writesWhenAsked } from "@/lib/draft-writes";
+import { handsOver, typedOn } from "@/lib/hand-over";
 import { type HeldWords, keptTextsStore, turnNow } from "@/lib/kept-texts";
 
 /** The value that has a text's words, and what they are. */
@@ -30,7 +31,10 @@ function loosen({ words, text, version }: Held) {
 export function goesOn(of: string, held: Held, accountId: string): void {
   // Nor does it come back for the next person who works here.
   if (left.has(accountId) || held.words.turn !== turnNow()) loosen(held);
-  else between.set(of, { ...held, accountId });
+  else {
+    between.set(of, { ...held, accountId });
+    typedOn();
+  }
 }
 
 /** The editor of `of` is there again: what it had, if it had anything. */
@@ -56,13 +60,13 @@ export function accountLeft(accountId: string): void {
   }
 }
 
-writesWhenAsked(
-  () => {
-    for (const { words, text, version } of between.values()) words.rescue(text, version, true);
-  },
-  () =>
-    [...between].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
+const give = () => {
+  for (const { words, text, version } of between.values()) words.rescue(text, version, true);
+};
+writesWhenAsked(give, () =>
+  [...between].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
 );
+handsOver(give);
 keptTextsStore.subscribe((now, before) => {
   // Somebody else works here: none of it comes back to them.
   if (now.editors === before.editors) return;

@@ -1,6 +1,7 @@
 /** One text of a form: which value has it, and when it is over. What an editor makes of it: `src/test/editors-answer.test.tsx`. */
 import { act, cleanup, render } from "@testing-library/react";
 import { StrictMode } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   GivenUp,
@@ -10,9 +11,14 @@ import {
   useKeptField,
 } from "@/hooks/use-kept-field";
 import { resetDraftWritesForTest, writeAllNow } from "@/lib/draft-writes";
+import { anyWords, followTyping, handOver } from "@/lib/hand-over";
 import { accountLeft, resetKeptBetweenForTest, wasSent } from "@/lib/kept-between";
-import { leaveKeepingDrafts, rescueAllKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
+import { leaveKeepingDrafts, overtaken, rescueAllKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
 import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
+
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { error: vi.fn(), info: vi.fn(), dismiss: vi.fn() }),
+}));
 
 const [ANA, BO] = [3, 4];
 let kept: KeptField;
@@ -31,6 +37,7 @@ beforeEach(() => {
   resetKeptTextsForTest();
   resetKeptBetweenForTest();
   putBack.mockClear();
+  vi.mocked(toast.info).mockClear();
   setOffers({ turn: ANA, texts: [] });
 });
 afterEach(() => {
@@ -87,15 +94,117 @@ it("is over where the form hears only after it went that it was sent, and is kep
   expect(told()).toEqual([[ANA, [], 2]]);
 });
 
-it("waits with the others where its form goes in any other way, if it was asked for", () => {
-  const first = render(<Field text="never asked for" />);
-  first.unmount();
-  expect(told()).toEqual([]);
-  const { unmount } = render(<Field text="typed" />);
-  rescueAllKeptDrafts();
+it("waits with the others where its form goes in any other way, as it was typed last", () => {
+  const { rerender, unmount } = render(<Field text="typed" />);
+  handOver();
   expect(offers()).toEqual([]);
+  rerender(<Field text="typed on" />);
   unmount();
-  expect(offers()).toEqual(["typed"]);
+  expect(offers()).toEqual(["typed on"]);
+  render(<Field text="was" base="was" />).unmount();
+  expect(offers()).toEqual(["typed on"]);
+});
+
+it("says at each change that there is something to hand over, and writes nothing itself", () => {
+  const heard = vi.fn();
+  const stop = followTyping(heard);
+  const { rerender, unmount } = render(<Field text="was" base="was" />);
+  expect([heard.mock.calls.length, anyWords()]).toEqual([0, false]);
+  rerender(<Field text="was, a" base="was" />);
+  rerender(<Field text="was, ab" base="was" />);
+  rerender(<Field text="was, ab" base="was" />);
+  expect([heard.mock.calls.length, anyWords()]).toEqual([2, true]);
+  expect(told()).toEqual([]);
+  rerender(<Field text="was" base="was" />);
+  expect([heard.mock.calls.length, anyWords()]).toEqual([2, false]);
+  unmount();
+  stop();
+});
+
+it("is nothing to keep where it is blanks alone, but for a text that was emptied", () => {
+  const { rerender, unmount } = render(<Field text="a" />);
+  handOver();
+  rerender(<Field text="  " />);
+  expect(told()).toEqual([[ANA, [], 1]]);
+  unmount();
+  expect(offers()).toEqual([]);
+  render(<Field text="" base="was" />).unmount();
+  expect(offers()).toEqual([""]);
+});
+
+it("is not handed over again once it was settled, though it stands in the field still", () => {
+  render(<Field text="sent" />);
+  handOver();
+  act(() => kept.settle());
+  // Before React draws the form anew, or takes it down.
+  handOver();
+  expect(told()).toEqual([[ANA, [], 1]]);
+  cleanup();
+  handOver();
+  expect(told()).toEqual([[ANA, [], 1]]);
+  expect(offers()).toEqual([]);
+});
+
+it("ends what a save was asked for, also where the field is of something else by then", () => {
+  const { rerender } = render(<Field of="first" text="saved" />);
+  const { settle } = kept;
+  handOver();
+  rerender(<Field of="second" text="typed" />);
+  expect(offers()).toEqual(["saved"]);
+  act(settle);
+  expect(offers()).toEqual([]);
+  handOver();
+  expect(told()).toEqual([[ANA, ["typed"], 1]]);
+});
+
+it("goes along where the person chooses in the form what it belongs to, and comes back there alone", () => {
+  const drawn = (of: string, text: string) => <Field of={of} text={text} goesAlong />;
+  const { rerender } = render(drawn("harbor", "typed"));
+  handOver();
+  const [{ id }] = untold()[0].texts;
+  rerender(drawn("wharf", "typed"));
+  rerender(drawn("wharf", "typed on"));
+  handOver();
+  expect(untold()[0].texts).toMatchObject([{ id, entryId: "wharf", text: "typed on" }]);
+  expect(offers()).toEqual([]);
+  act(() => leaveKeepingDrafts(() => rerender(<p>elsewhere</p>)));
+  rerender(drawn("harbor", ""));
+  expect(putBack).not.toHaveBeenCalled();
+  rerender(<p>elsewhere</p>);
+  rerender(drawn("wharf", ""));
+  expect(putBack).toHaveBeenCalledExactlyOnceWith("typed on");
+});
+
+describe("where somebody changed meanwhile what it was typed over", () => {
+  const elsewhere = <p>elsewhere</p>;
+  const comesTo = (base: string | null, typed = "typed") => {
+    const all = render(<Field text={typed} base="was" />);
+    act(() => leaveKeepingDrafts(() => all.rerender(elsewhere)));
+    all.rerender(<Field text={base} base={base} />);
+    return all;
+  };
+
+  it("does not come back over the newer text: it waits with the others, and the person is told", () => {
+    comesTo("newer");
+    expect(putBack).not.toHaveBeenCalled();
+    expect(offers()).toEqual(["typed"]);
+    expect(toast.info).toHaveBeenCalledExactlyOnceWith(overtaken("A form"), expect.anything());
+  });
+
+  it("comes back where nobody did, once that is known", () => {
+    const { rerender } = comesTo(null);
+    expect(putBack).not.toHaveBeenCalled();
+    rerender(<Field text="was" base="was" />);
+    expect(putBack).toHaveBeenCalledExactlyOnceWith("typed");
+    expect([offers(), vi.mocked(toast.info).mock.calls]).toEqual([[], []]);
+  });
+
+  it("is over where what stands there now is just what was typed", () => {
+    comesTo("typed");
+    expect(putBack).not.toHaveBeenCalled();
+    expect(told()).toEqual([[ANA, [], 1]]);
+    expect(toast.info).not.toHaveBeenCalled();
+  });
 });
 
 it("comes back into its form after a link led away, also where React draws it twice", () => {
@@ -131,7 +240,7 @@ describe("an editor that comes back", () => {
     act(() => leaveKeepingDrafts(() => rerender(elsewhere)));
     // Its copy stays while nobody shows it, offered to nobody, and what is newer is asked for as well.
     expect(told()).toEqual([[ANA, ["typed"], 0]]);
-    await writeAllNow("lock");
+    await writeAllNow("quit");
     expect(untold()[0].texts).toMatchObject([{ id, text: "typed on" }]);
     expect(offers()).toEqual([]);
     rerender(drawn(""));
@@ -146,7 +255,7 @@ describe("an editor that comes back", () => {
   it("is over where it was sent after the editor had gone", async () => {
     const { rerender } = render(drawn("typed"));
     rerender(elsewhere);
-    await writeAllNow("lock");
+    await writeAllNow("quit");
     expect(told()).toEqual([[ANA, ["typed"], 0]]);
     act(() => wasSent("form"));
     expect(told()).toEqual([[ANA, [], 1]]);

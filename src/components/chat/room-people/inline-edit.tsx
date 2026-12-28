@@ -85,6 +85,7 @@ export function InlineEdit({
     setError(null);
     try {
       await save(text);
+      kept.settle();
       close();
     } catch (raw) {
       setError(plain(syncErrorMessage(raw, `The ${label.toLowerCase()} was not changed.`)));
