@@ -5776,10 +5776,24 @@ fn typed_text_waits_until_it_is_known_whose_it_is() {
         })
         .expect("a click needs no owner of what is typed");
 
+    // Ana had typed on this panel before: the empty form read above is not what is there,
+    // and keeping goes over the whole of it.
     let ana = TypedOwner::paired("https://hq.example", "ana");
+    let earlier = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("open");
+    earlier
+        .execute(
+            "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, updated_at_ms)
+             VALUES ('booking', ?1, ?2, ?3, 22, 1)",
+            (&ana.server, &ana.person, r#"{"/draft/note":"window seat"}"#),
+        )
+        .expect("ana's earlier text");
+    drop(earlier);
     owner.set(ana.clone());
-    keep(first.turn).expect("the turn stayed good for the first known person");
-    assert_eq!(get().expect("read").turn, first.turn);
+    unknown(keep(first.turn).expect_err("they have not read what is there"));
+    let read = get().expect("read");
+    assert_eq!(read.typed, object(json!({"/draft/note": "window seat"})));
+    assert_eq!(read.turn, first.turn, "the turn stayed good for them");
+    keep(first.turn).expect("read since");
     assert!(raw_disk_contains(dir.path(), TYPED));
     let with_typed = export().expect("export").text;
 

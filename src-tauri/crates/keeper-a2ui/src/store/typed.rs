@@ -17,7 +17,7 @@ use keeper_a2ui_api::{reason, Change, TypedOwner};
 use serde_json::{Map, Value};
 
 use super::saved::{keys_in_order, parse_kept_typed};
-use super::{components_of, known, traced, Key, Store};
+use super::{components_of, traced, Key, Store};
 use crate::error::A2uiError;
 use crate::validate;
 
@@ -58,8 +58,10 @@ impl Store {
     /// stale `input.turn` token not matching the current owner snapshot and
     /// live surface document epoch is refused with `CONFLICT`
     /// (`a2ui_typed_owner_changed`) and writes nothing. While nobody can say who
-    /// is signed in it is refused with `UNAVAILABLE`
-    /// (`a2ui_typed_owner_unknown`): a row has to be somebody's.
+    /// is signed in, and until the first known person's text was read with a turn
+    /// given out before, it is refused with `UNAVAILABLE`
+    /// (`a2ui_typed_owner_unknown`): a row has to be somebody's, and it replaces
+    /// what they had.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -75,8 +77,8 @@ impl Store {
                 let inner = self.write()?;
                 let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
                 let live_epoch = live.row.epoch;
-                let owner =
-                    known(self.verify_typed_turn(&input.surface_id, live_epoch, input.turn)?)?;
+                let owner = self.verify_typed_turn(&input.surface_id, live_epoch, input.turn)?;
+                let owner = self.may_keep_typed(&input.surface_id, live_epoch, owner)?;
                 let secrets = validate::secret_draft_paths(components_of(live));
                 let mut typed = input.typed;
                 validate::strip_secret_typed(&mut typed, &secrets);
@@ -149,6 +151,9 @@ impl Store {
         let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
         let (owner, turn) = self.issue_typed_turn(&input.surface_id, live.row.epoch)?;
         let typed = self.live_typed_for(&input.surface_id, &owner, components_of(live))?;
+        if owner.is_known() {
+            self.typed_was_read(&input.surface_id, live.row.epoch)?;
+        }
         Ok(TypedGetOutput {
             surface_id: input.surface_id,
             typed,

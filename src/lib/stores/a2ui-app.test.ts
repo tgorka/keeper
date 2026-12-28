@@ -824,6 +824,7 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
       });
       const base = createMemoryA2uiTransport();
       base.seedTyped("early_panel", { "/draft/note": "of nobody" }, "local");
+      base.seedTyped("early_panel", { "/draft/other": "of ana, before" }, "ana");
       base.setOwnerUnknownYet();
       base.agent.upsert("early_panel", { components: FORM });
       resetA2uiAppForTest(base.transport);
@@ -840,8 +841,12 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(page.said(41)).toBe(false);
 
-      // The same phase, server and device: only whose it is was read at last.
+      // The same phase, server and device: only whose it is was read at last. A save that comes before
+      // the window hears of it does not go over what ana had.
       base.setOwner("ana");
+      a2uiApp().rememberDraft("early_panel", { note: "typed at once" });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(base.peekTyped("early_panel", "ana")).toEqual({ "/draft/other": "of ana, before" });
       deliver({
         ...status,
         holder: {
@@ -852,8 +857,14 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
         },
       });
       await vi.advanceTimersByTimeAsync(2_100);
-      expect(a2uiApp().draft("early_panel")).toEqual({ note: "typed at once" });
-      expect(base.peekTyped("early_panel", "ana")).toEqual({ "/draft/note": "typed at once" });
+      expect(a2uiApp().draft("early_panel")).toEqual({
+        note: "typed at once",
+        other: "of ana, before",
+      });
+      expect(base.peekTyped("early_panel", "ana")).toEqual({
+        "/draft/note": "typed at once",
+        "/draft/other": "of ana, before",
+      });
       expect(base.peekTyped("early_panel", "local")).toEqual({ "/draft/note": "of nobody" });
       page.quits(42);
       await vi.advanceTimersByTimeAsync(0);
@@ -862,6 +873,32 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("lets a person dismiss a panel they typed into while it is not known who is signed in, and not under a lock", async () => {
+    const base = createMemoryA2uiTransport();
+    base.setOwnerUnknownYet();
+    base.agent.upsert("no_store", { components: FORM });
+    base.agent.upsert("shut", { components: FORM });
+    resetA2uiAppForTest(base.transport);
+    startA2uiSurfaces();
+    await Promise.resolve();
+    await Promise.resolve();
+    a2uiApp().rememberDraft("no_store", { note: "words" });
+    expect(await dismissA2uiSurface("no_store")).toBe(true);
+    expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(true);
+
+    // Known and saved once; a lock after that is a lock.
+    base.setOwner("ana");
+    a2uiApp().invalidateAccount();
+    await Promise.resolve();
+    await Promise.resolve();
+    a2uiApp().rememberDraft("shut", { note: "saved" });
+    expect(await a2uiApp().flushTyped("shut")).toBe(true);
+    a2uiApp().rememberDraft("shut", { note: "words" });
+    base.setLocked(true);
+    expect(await dismissA2uiSurface("shut")).toBe(false);
+    expect(a2uiApp().draft("shut")).toEqual({ note: "words" });
   });
 
   it("revalidates hidden scoped intents on unbound dismiss and does not say that all is written when unscoped edits are discarded (R806, R818)", async () => {

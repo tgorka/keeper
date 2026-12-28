@@ -211,6 +211,7 @@ export function createMemoryA2uiTransport(
   let nextEpoch = 1;
   let locked = false;
   let ownerUnknown = false;
+  const unread = new Set<string>();
   const typedByOwner = new Map<string, Map<string, Record<string, unknown>>>();
   const issuedTurns = new Map<string, number>();
 
@@ -434,7 +435,8 @@ export function createMemoryA2uiTransport(
       ) {
         throw ownerChangedError();
       }
-      if (ownerUnknown) {
+      // Keeping goes over the whole of what is there, so the first known owner has to read it first.
+      if (ownerUnknown || unread.has(input.surface_id)) {
         throw ownerUnknownError();
       }
       const map = ownerTyped(currentOwner);
@@ -461,6 +463,7 @@ export function createMemoryA2uiTransport(
         throw lockedError();
       }
       const heldTyped = ownerTyped(currentOwner).get(input.surface_id);
+      if (!ownerUnknown) unread.delete(input.surface_id);
       return {
         surface_id: input.surface_id,
         typed:
@@ -573,7 +576,10 @@ export function createMemoryA2uiTransport(
         currentOwner = ownerKey;
         issuedTurns.clear();
         for (const [id, epoch, turn] of given) {
-          if (turn !== undefined) issuedTurns.set(turnKey(id, epoch), turn);
+          if (turn !== undefined) {
+            issuedTurns.set(turnKey(id, epoch), turn);
+            unread.add(id);
+          }
         }
         return;
       }

@@ -189,6 +189,11 @@ export interface A2uiMirror {
   /** Monotonic generation of the latest programmatic `/draft` hydration or reset for `surfaceId`. */
   draftGeneration(surfaceId: string): number;
   draft(surfaceId: string): unknown;
+  /**
+   * Whether the last answer was a refusal because this device does not know who is signed in. That may last
+   * for as long as its secret store does not answer, and so is no reason to hold a person up.
+   */
+  typedOwnerUnknown(): boolean;
   /** Whether `surfaceId` has unsent or in-flight typed persistence waiting to be confirmed. */
   hasPendingTyped(surfaceId: string): boolean;
   /**
@@ -1646,6 +1651,7 @@ export function createA2uiMirror(
   let globalDiscardSeq = 0;
   let currentSweepId = 0;
   let globalReadSeq = 0;
+  let ownerUnknown = false;
   const recentDiscards: DiscardRecord[] = [];
   let stop: (() => void) | null = null;
   let disposed = false;
@@ -3286,6 +3292,7 @@ export function createA2uiMirror(
             return;
           }
           if (isUnavailableError(error)) {
+            ownerUnknown = isOwnerUnknownError(error);
             // Suppress ONLY when demonstrably newer confirmed evidence arrived AFTER this request
             // was dispatched (R914); never let an earlier save reply hide a later lock rejection.
             if (state.lastConfirmedObservationSeq > tracker.requestSeq) {
@@ -4104,6 +4111,7 @@ export function createA2uiMirror(
               let answer: { surface_id: string; turn: number; erasure_pending?: boolean };
               try {
                 answer = await transport.call("a2ui.typed_keep", input);
+                ownerUnknown = false;
               } finally {
                 state.settledWriteSeq += 1;
                 state.lastSettledWriteTurn = sendTurn;
@@ -4232,6 +4240,7 @@ export function createA2uiMirror(
                 return false;
               }
               state.lastFailedWriteVersion = writeVersion;
+              ownerUnknown = isOwnerUnknownError(error);
               if (isLockedError(error) || isOwnerUnknownError(error)) {
                 // Preserve in-memory `/draft` text intact while locked; keep dirty and report unconfirmed.
                 return false;
@@ -6006,6 +6015,7 @@ export function createA2uiMirror(
       return jsonClone(drafts.get(surfaceId));
     },
     hasPendingTyped,
+    typedOwnerUnknown: () => ownerUnknown,
     invalidateAccount() {
       revalidateSiblings(null);
     },

@@ -279,7 +279,9 @@ export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
   const target: PanelTargetVm = { kind: A2UI_PANEL_KIND, surfaceId };
   if (mirror?.hasPendingTyped(surfaceId)) {
     const flushed = await mirror.flushTyped(surfaceId);
-    if (!flushed) {
+    // Where it is not known who is signed in nothing can be kept, maybe for as long as keeper runs. The
+    // person says that the panel may go, and it goes with what they typed, as it did before it was kept.
+    if (!flushed && !mirror.typedOwnerUnknown()) {
       // AD-18: never log typed text; keep the panel mounted and `/draft` intact on unconfirmed flush.
       logFailure("a2ui.dismiss")(new Error("a2ui.typed_keep did not confirm before dismiss"));
       return false;

@@ -9,7 +9,7 @@
 //! module's facade (feature `module`) reaches them, behind the `Present`
 //! (or, for `action_emit`, `Decide`) witness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -454,6 +454,9 @@ struct OwnerTracker {
     last: Option<OwnerSnapshot>,
     last_issued: u64,
     surface_turns: BTreeMap<(String, u64), u64>,
+    /// Those of them that were read with before anybody was known: the reader saw an
+    /// empty form, and may keep nothing until they have read what is there.
+    unread: BTreeSet<(String, u64)>,
     /// Whether it was ever said whose this device is, since the store opened.
     ever_known: bool,
 }
@@ -465,6 +468,7 @@ impl OwnerTracker {
             last: None,
             last_issued: 0,
             surface_turns: BTreeMap::new(),
+            unread: BTreeSet::new(),
             ever_known: false,
         }
     }
@@ -480,6 +484,7 @@ impl OwnerTracker {
             // is known first is who typed meanwhile: those turns stay good.
             if self.ever_known {
                 self.surface_turns.clear();
+                self.unread.clear();
             }
             self.ever_known |= now.owner.is_known();
             self.last = Some(now.clone());
@@ -526,6 +531,9 @@ impl OwnerTracker {
         } else {
             let fresh = self.mint_turn()?;
             self.last_issued = fresh;
+            if !owner.is_known() {
+                self.unread.insert(key.clone());
+            }
             self.surface_turns.insert(key, fresh);
             fresh
         };
@@ -550,7 +558,22 @@ impl OwnerTracker {
         }
     }
 
+    /// The known owner has been told what is kept of the surface.
+    fn read(&mut self, surface_id: &str, surface_epoch: u64) {
+        self.unread.remove(&(surface_id.to_owned(), surface_epoch));
+    }
+
+    /// Whether a turn of the surface may keep anything: what is kept replaces the
+    /// whole of what was there, so whoever keeps has to have read it.
+    fn has_read(&self, surface_id: &str, surface_epoch: u64) -> bool {
+        !self
+            .unread
+            .contains(&(surface_id.to_owned(), surface_epoch))
+    }
+
     fn prune_surface(&mut self, surface_id: &str, keep_epoch: Option<u64>) {
+        self.unread
+            .retain(|(id, epoch)| id != surface_id || keep_epoch == Some(*epoch));
         self.surface_turns
             .retain(|(id, epoch), _| id != surface_id || keep_epoch == Some(*epoch));
     }
@@ -1121,6 +1144,37 @@ impl Store {
         self.issue_typed_turn(surface_id, surface_epoch)
             .ok()
             .map(|(_, turn)| turn)
+    }
+
+    /// `typed_get` has given the known owner what is kept of the surface.
+    pub(super) fn typed_was_read(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+    ) -> Result<(), A2uiError> {
+        let mut tracker = self.owner.lock().map_err(|_| poisoned())?;
+        tracker.read(surface_id, surface_epoch);
+        Ok(())
+    }
+
+    /// `owner`, where they may keep typed text on the surface now: they are known,
+    /// and what was kept before was read since they are.
+    pub(super) fn may_keep_typed(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+        owner: TypedOwner,
+    ) -> Result<TypedOwner, A2uiError> {
+        let owner = known(owner)?;
+        let tracker = self.owner.lock().map_err(|_| poisoned())?;
+        if tracker.has_read(surface_id, surface_epoch) {
+            Ok(owner)
+        } else {
+            Err(A2uiError::refuse(
+                reason::TYPED_OWNER_UNKNOWN,
+                "it is known since a moment ago who is signed in; read typed text again before writing",
+            ))
+        }
     }
 
     /// Verify that `presented` is the active Rust-issued turn token for the
