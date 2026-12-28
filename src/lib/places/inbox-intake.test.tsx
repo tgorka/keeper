@@ -554,8 +554,13 @@ describe("taking an upload into the inbox back", () => {
 
   it("can be asked to stop again when the stop did not arrive", async () => {
     mocks.uploadPlan.mockResolvedValue(PLAN);
-    mocks.uploadCancel.mockRejectedValue(new Error("no"));
-    mocks.uploadRun.mockReturnValue(later<typeof RUN>().promise);
+    mocks.uploadCancel.mockRejectedValueOnce(new Error("no"));
+    mocks.uploadCancel.mockResolvedValue(undefined);
+    let step: (progress: unknown) => void = () => {};
+    mocks.uploadRun.mockImplementation((...args: unknown[]) => {
+      step = args.find((arg) => typeof arg === "function") as typeof step;
+      return later<typeof RUN>().promise;
+    });
     await shown([ALPHA]);
     let said: unknown;
     await act(async () => {
@@ -567,6 +572,12 @@ describe("taking an upload into the inbox back", () => {
       `The stop did not arrive, so it goes on. Press it again. ${PLAN.summary}`,
     );
     expect(face()?.acts[0].off).toBeNull();
+    // It stays said while the upload goes on, until it is pressed again.
+    act(() => step({ sentence: "Sending a.txt.", done: 5, total: 10 }));
+    expect(face()?.lead).toMatch(/^The stop did not arrive.*Sending a\.txt\./);
+    await press("stop-upload");
+    expect(face()?.lead).toMatch(/^Stopping after this file\. Sending a\.txt\./);
+    expect(mocks.uploadCancel).toHaveBeenCalledTimes(2);
   });
 
   /** The graph's own change waits until the test lets it go. */
