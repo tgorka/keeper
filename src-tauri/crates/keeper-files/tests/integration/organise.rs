@@ -454,7 +454,9 @@ fn a_copy_a_put_waits_to_send_stays_until_the_drive_has_it() {
     let domains = std::slice::from_ref(&dev.files);
     let left = picked.settle(picked.left(), domains, &[]);
     assert!(left.len() == 1 && left[0].waits);
-    assert_eq!(told, left);
+    assert_eq!((told.len(), &told[0].path), (1, &left[0].path));
+    // Neither can a person delete it, whom its drive tells that it waits.
+    assert!(told[0].waits && left_vm(&told, None).files.is_empty());
     dev.replica.set_online(true);
     world.store.set_reachable(true);
     let left = picked.settle(left, domains, &[]);

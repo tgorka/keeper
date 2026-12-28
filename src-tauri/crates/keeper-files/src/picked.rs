@@ -707,7 +707,12 @@ impl Files {
             if arrived {
                 picked.let_go(&path);
             } else if waits || all_taken {
-                stay.extend(Left::at(path).map(|copy| Left { waits, ..copy }));
+                let needed = wanted.names(&path);
+                stay.extend(Left::at(path).map(|copy| Left {
+                    waits,
+                    needed,
+                    ..copy
+                }));
             }
         }
         stay
