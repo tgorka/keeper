@@ -37,7 +37,7 @@ import { needing } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
 import { goThere, openThing } from "@/lib/places/go-there";
 import { type LineNow, lineStore } from "@/lib/places/line-now";
-import { besideNeed, type Need, needOf } from "@/lib/places/needs-the-person";
+import { besideNeed, type Need, needName, needOf } from "@/lib/places/needs-the-person";
 import { publishedStore, showAlso, THE_LINE } from "@/lib/places/published";
 import { syncSignal, useSignal } from "@/lib/places/signals";
 import { followPresses, meantForAnother } from "@/lib/presses";
@@ -189,7 +189,7 @@ export function RoomEnd({ onPlaces }: { onPlaces(): void }) {
   return (
     <>
       <div className="needs-line" data-what={now.need?.what}>
-        <Said {...now} />
+        <Said {...now} whole />
       </div>
       <button
         type="button"
@@ -215,7 +215,11 @@ function Said({
   lead,
   leadBeside,
   stop,
-}: Pick<LineNow, "need" | "beside" | "lead" | "leadBeside" | "stop">) {
+  whole = false,
+}: Pick<LineNow, "need" | "beside" | "lead" | "leadBeside" | "stop"> & {
+  /** There is room for a sentence. */
+  whole?: boolean;
+}) {
   const go = useRef<HTMLButtonElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
   const held = useRef<HTMLElement | null>(null);
@@ -244,13 +248,13 @@ function Said({
             ref={go}
             type="button"
             className="needs-go"
-            aria-label={need.text}
-            title={need.long ? `${need.text}\n${WAY[need.what]}` : WAY[need.what]}
+            aria-label={needName(need)}
+            title={need.short === undefined ? WAY[need.what] : `${need.text}\n${WAY[need.what]}`}
             onFocus={onFocus}
             onClick={lead}
           >
             <Icon aria-hidden />
-            <span className="needs-words">{need.text}</span>
+            <span className="needs-words">{(!whole && need.short) || need.text}</span>
             {need.clock !== undefined && <Clock {...need.clock} />}
           </button>
           {need.stop !== undefined && <Stop onFocus={onFocus} onPress={stop} />}

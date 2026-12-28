@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { PlaceReading, PlaceVm } from "@/components/graph-journey/places/contract";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { placesFixture } from "../../../dev/river-places-fixture";
-import { besideNeed, needOf } from "./needs-the-person";
+import { besideNeed, needName, needOf } from "./needs-the-person";
 import { NOT_READ, type SyncRead } from "./sync-state";
 
 const place = placesFixture(0)[0];
@@ -120,7 +120,7 @@ describe("what needs the person", () => {
     expect(needOf({ ...all, account: grant })).toEqual({
       what: "sign-in",
       text: grant.sentence,
-      long: true,
+      short: "Sign in again",
     });
     expect(needOf({ ...all, account: blocked })).toMatchObject({
       what: "blocked",
@@ -147,5 +147,21 @@ describe("what needs the person", () => {
     expect(besideNeed(needOf({ ...now, sync: fine }), true)).toBeNull();
     expect(besideNeed(needOf(now), false)).toBeNull();
     expect(besideNeed(null, false)).toBeNull();
+  });
+
+  it("is called by its sentence, and by what stands on the screen of it", () => {
+    const account = (state: "needsSignIn" | "blocked", sentence: string) =>
+      needOf({ sync: fine, incognito: false, account: { state, sentence } });
+    const name = (...of: Parameters<typeof account>) => {
+      const need = account(...of);
+      return need && needName(need);
+    };
+    expect(name("needsSignIn", "Sign in again to keep your settings in sync.")).toBe(
+      "Sign in again to keep your settings in sync.",
+    );
+    expect(name("blocked", "Your account does not have the keeper role.")).toBe(
+      "Account blocked. Your account does not have the keeper role.",
+    );
+    expect(needName({ what: "incognito", text: "Incognito" })).toBe("Incognito");
   });
 });

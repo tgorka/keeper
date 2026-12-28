@@ -21,8 +21,8 @@ export interface Need {
   what: "recording" | "stands" | AccountNeed | "offline" | "sync" | "incognito";
   /** Words that stand alone. */
   text: string;
-  /** They are a sentence, which a narrow bar cuts short: they are read whole where the pointer rests. */
-  long?: true;
+  /** They are a sentence of the menu's foot, for which the map's bar has no room: what stands of it there. */
+  short?: string;
   clock?: PlaceClock;
   /** Ends the recording and saves it. */
   stop?: PlaceAct;
@@ -52,14 +52,14 @@ export function needOf({
   const accountNeed: Need | null = account && {
     what: ACCOUNT_NEED[account.state],
     text: account.sentence,
-    long: true,
+    short: ACCOUNT_SHORT[account.state],
   };
   // Yesterday's settings do for a day: that is said where there is nothing graver.
   const stale = accountNeed?.what === "account-offline";
   return (
     recordingNeed(recordings) ??
     (stale ? null : accountNeed) ??
-    (chatsOffline === null ? null : { what: "offline", text: chatsOffline, long: true }) ??
+    (chatsOffline === null ? null : { what: "offline", text: chatsOffline, short: "Offline" }) ??
     syncNeed(sync) ??
     accountNeed ??
     (incognito ? INCOGNITO : null)
@@ -71,6 +71,16 @@ const ACCOUNT_NEED = {
   blocked: "blocked",
   offline: "account-offline",
 } as const satisfies Record<string, AccountNeed>;
+
+const ACCOUNT_SHORT = {
+  needsSignIn: "Sign in again",
+  blocked: "Account blocked",
+  offline: "Account offline",
+} as const satisfies Record<keyof typeof ACCOUNT_NEED, string>;
+
+/** What it is called: all it says, and in it what stands on the screen. */
+export const needName = ({ text, short = text }: Need): string =>
+  text.toLowerCase().includes(short.toLowerCase()) ? text : `${short}. ${text}`;
 
 /** What stands beside `need`: incognito, whatever else there is to say. It is never out of sight while it is on. */
 export const besideNeed = (need: Need | null, incognito: boolean): Need | null =>

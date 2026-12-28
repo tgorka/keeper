@@ -235,8 +235,11 @@ describe("the keeper account and Chats", () => {
     expect(said()).toBe(GRANT);
     account("blocked", BLOCKED);
     expect(said()).toBe(BLOCKED);
-    // Cut short by a narrow bar, it is read whole where the pointer rests.
-    expect(line().querySelector(".needs-go")?.getAttribute("title")).toContain(BLOCKED);
+    // The map's bar has room for a word of it, and says all of it to who hears it and where the pointer rests.
+    const shown = line().querySelector(".needs-go") as HTMLElement;
+    expect(shown).toHaveTextContent(/^Account blocked$/);
+    expect(shown).toHaveAccessibleName(`Account blocked. ${BLOCKED}`);
+    expect(shown.title).toContain(BLOCKED);
     account("ready", "Up to date.");
     expect(said()).toBe(OFFLINE_PILL_TEXT);
     chatsAre("online");
@@ -263,6 +266,16 @@ describe("the keeper account and Chats", () => {
     press();
     await waitFor(() => expect(standsOn()).toBe("messages"));
     expect(syncNow).toHaveBeenCalledOnce();
+  });
+
+  it("are read whole in the bar of a room, which has the space, and in Options", async () => {
+    await open();
+    account("blocked", BLOCKED);
+    goToView("files");
+    await screen.findByRole("textbox", { name: "Words" });
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    const inBar = within(roomBox() as HTMLElement);
+    expect(await inBar.findByText(BLOCKED, { selector: ".needs-words" })).toBeInTheDocument();
   });
 
   it("says nothing of Chats on a device that has none", async () => {

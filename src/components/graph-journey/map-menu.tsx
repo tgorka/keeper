@@ -772,8 +772,8 @@ function menuFor({
       {
         kind: "item",
         id: "map-need",
-        label: need.text,
-        title: need.long && need.text,
+        label: need.short ?? need.text,
+        hint: need.short && need.text,
         icon: <PlaceGlyph icon={NEED_ICON[need.what]} className="size-3.5" />,
         onSelect: lead,
       },
