@@ -73,3 +73,5 @@ What keeper does not see:
 - `keeper-cli` with a state of its own knows only what is held in that state.
 
 In a terminal: `keeper-cli files check --drive <drive>` lists it, `--choose theirs|mine|read` with or without `--path` decides.
+It names no private file, and none whose version on the drive this computer has not read, for that one may be private: those are
+on the drive's card in the window alone.

@@ -1116,6 +1116,10 @@ fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
     // What a drive has to check since the computer stopped: here nothing, whatever is chosen.
     let nothing = json!({ "ok": true, "drive": DRIVE, "chosen": 0, "held": null });
     assert_eq!(run_ok(&files, &["check", "--drive", DRIVE]), nothing);
+    // It does not say that there is nothing: what it may not show, it does not know of.
+    let told = held_lines(&nothing);
+    assert!(told.starts_with("Nothing to check that this command may show.\n"));
+    assert!(told.ends_with(HELD_ELSEWHERE), "{told}");
     for choose in ["theirs", "mine", "read"] {
         let args = ["check", "--drive", DRIVE, "--choose", choose];
         assert_eq!(run_ok(&files, &args), nothing);

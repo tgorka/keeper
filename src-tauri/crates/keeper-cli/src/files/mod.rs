@@ -1483,11 +1483,15 @@ fn sentence_with_actors(
     answer["file"].as_str().unwrap_or_default().to_owned()
 }
 
+/// Said with every answer, whatever there is: this command is not told whether something is
+/// left out of it.
+const HELD_ELSEWHERE: &str = "Private files, and files whose version on the drive this computer has not read, are named on the drive's card in keeper's window alone.";
+
 /// What a drive's folder has to check, for a person: how many, then each with its sentence.
 fn held_lines(answer: &Value) -> String {
     let (held, count) = (&answer["held"], |key: &str| answer["held"][key].as_u64());
     let mut lines = vec![match held.is_null() {
-        true => "Nothing to check.".to_owned(),
+        true => "Nothing to check that this command may show.".to_owned(),
         false => format!(
             "{} to check, {} on the way, {} missing, {} fetched again, {} that cannot be read",
             count("toCheck").unwrap_or_default(),
@@ -1506,6 +1510,7 @@ fn held_lines(answer: &Value) -> String {
             line["sentence"].as_str().unwrap_or_default()
         ));
     }
+    lines.push(HELD_ELSEWHERE.to_owned());
     lines.join("\n")
 }
 
