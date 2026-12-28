@@ -95,7 +95,8 @@ pictures you had not sent; a dictation or a download that is going on ends.
   or locking a drive, forgets what was found this way; saved copies stay. **Some conversations could not be checked** means that keeper
   looked at one and could not read all of it, or let an earlier find go to save memory.
 - **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map lay under the conversation all the while and stands as you left it: at the same stone, row, file or search, with the Inspector if that was open. From a conversation on its stone, **Ask about this…** or one opened from a node's Inspector brings that same Inspector back (drive, expansion, and focus) provided the node is still selected and eligible on that drive (with no duplicate domain). Another view opens as it does from anywhere. The agents work on, and the conversation, its scroll and its draft
-  stay: nothing is loaded again. Shift+F11, Companion in `Places` or its flag bring it back.
+  stay: nothing is loaded again. Shift+F11, Companion in `Places` or its flag bring it back; the flag to where you saw it last, on its stone or in the
+  whole window. Where the River has gone meanwhile, Shrink leads to Chats, and its button says so.
 - **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
 - **A narrow window** (below 1316 px) shows the list in the conversation's place while you pick from it.
 - The list is this device's, and that of the machines you linked in T3 Code once you switch those on: see below.
