@@ -61,7 +61,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
             states={states}
             at={at}
             shown={row === null}
-            everyPanel
+            surfaceId={null}
             onOpen={(next) => {
               setAt(rowKey(next));
               setRow(next);

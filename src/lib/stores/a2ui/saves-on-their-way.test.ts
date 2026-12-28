@@ -5,7 +5,12 @@ const person = vi.hoisted(() => ({ now: "wren" as string | null }));
 vi.mock("@/lib/keeperbook/session/principal", () => ({ principalNow: () => person.now }));
 
 import type { OpenSave, SaveEnd } from "@/lib/stores/a2ui/saved-files";
-import { followSave, forgetSavesForTest, saveOnItsWay } from "@/lib/stores/a2ui/saves-on-their-way";
+import {
+  followSave,
+  forgetSavesForTest,
+  saveOnItsWay,
+  savesThatWait,
+} from "@/lib/stores/a2ui/saves-on-their-way";
 
 const open = (name: string) => ({ name }) as OpenSave;
 const unknown = (name: string): SaveEnd => ({ kind: "unknown", open: open(name) });
@@ -48,9 +53,14 @@ describe("a save on its way", () => {
   });
 
   it("is shown to nobody but the person who saved it", async () => {
+    followSave("one", Promise.resolve(waiting));
+    await settled();
     followSave("one", Promise.resolve(unknown("a")));
     await settled();
+    expect(savesThatWait("one")).toEqual([waiting]);
+    expect(savesThatWait("two")).toEqual([]);
     person.now = "teal";
+    expect(savesThatWait("one")).toEqual([]);
     expect(saveOnItsWay("one")).toBeNull();
     person.now = "wren";
     expect(saveOnItsWay("one")).toEqual({ open: open("a") });

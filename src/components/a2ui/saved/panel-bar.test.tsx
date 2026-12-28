@@ -371,11 +371,20 @@ describe("a save that does not end well", () => {
       ),
     ).toBeInTheDocument();
     expect(drive.waiting()).toHaveLength(1);
+    const waits = () =>
+      screen.queryByText((_, one) => {
+        return (
+          one?.tagName === "P" && one.textContent === "At sunrise waits on this device for Harbor."
+        );
+      });
+    expect(waits()).toBeInTheDocument();
+    expect(screen.queryByText(/No saved states yet/)).toBeNull();
     drive.flush();
     expect(files()).toHaveLength(1);
     await press(/^Saved states/);
     await press(/^Saved states/);
     expect(await row("At sunrise")).toBeInTheDocument();
+    expect(waits()).toBeNull();
   });
 
   it("says why where the server refused it, and that it waits", async () => {

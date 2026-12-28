@@ -192,6 +192,7 @@ export type SaveEnd =
   | {
       readonly kind: "waiting";
       readonly place: DrivePlace;
+      readonly path: string;
       readonly name: string;
       readonly proposed: boolean;
       /** The drive's server refused it for now: why. It stays in the queue and is sent again. */
@@ -201,6 +202,10 @@ export type SaveEnd =
   | { readonly kind: "unknown"; readonly open: OpenSave };
 
 const fold = (name: string) => name.normalize("NFC").toLowerCase();
+
+/** Whether the file at `path` is by its name the one sent as `sent`, or a copy a drive laid beside that. */
+export const mayBe = (path: string, sent: string): boolean =>
+  fold(path) === fold(sent) || fold(path).startsWith(fold(sent).replace(/\.json$/, ""));
 
 /** The folder a new panel gets: one of that name nobody else's states lie in. */
 async function freeFolder(files: StateFiles, { place, panelId }: NewState, wanted: string) {
@@ -227,12 +232,10 @@ async function findOwn(
   { place, folder, path, text }: OpenSave,
 ): Promise<FileEntry | "taken" | null> {
   const listed = statesIn((await files.list({ drive: place.drive, path: folder })) ?? []);
-  const own = path.slice(folder.length + 1);
-  const stem = fold(own).replace(/\.panel\.json$/, "");
   let taken = false;
   for (const entry of listed) {
-    const named = fold(entry.name) === fold(own);
-    if (!named && !fold(entry.name).startsWith(`${stem}.panel`)) continue;
+    if (!mayBe(entry.path, path)) continue;
+    const named = fold(entry.path) === fold(path);
     if ((await textOf(files, entry.id)) === text) return entry;
     taken ||= named;
   }
@@ -261,6 +264,7 @@ async function attempt(
   const waiting = (proposed = false, refused: string | null = null): SaveEnd => ({
     kind: "waiting",
     place,
+    path,
     name,
     proposed,
     refused,

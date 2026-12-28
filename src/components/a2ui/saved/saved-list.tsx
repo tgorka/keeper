@@ -7,8 +7,10 @@
  */
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { mayBe } from "@/lib/stores/a2ui/saved-files";
 import { shownName } from "@/lib/stores/a2ui/saved-names";
 import { placeKey } from "@/lib/stores/a2ui/saved-places";
+import { savesThatWait } from "@/lib/stores/a2ui/saves-on-their-way";
 import { cn } from "@/lib/utils";
 import { fullTime, listTime } from "./times";
 import { type PanelStates, rowKey, type SavedRow } from "./use-panel-states";
@@ -19,8 +21,8 @@ export interface SavedListProps {
   readonly at: string | null;
   /** It is on the screen: the focus goes to its row then. */
   readonly shown: boolean;
-  /** Every panel's: a row then names its panel. */
-  readonly everyPanel: boolean;
+  /** The panel's; `null` for every panel's: a row then names its panel. */
+  readonly surfaceId: string | null;
   readonly onOpen: (row: SavedRow) => void;
 }
 
@@ -108,17 +110,22 @@ function Group({ title, count, children }: { title: string; count: number; child
   );
 }
 
-export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListProps) {
+export function SavedList({ states, at, shown, surfaceId, onOpen }: SavedListProps) {
   const { device, drives, drivesFailed, reload } = states;
+  const everyPanel = surfaceId === null;
   const box = useRef<HTMLDivElement>(null);
   const top = useRef<HTMLHeadingElement>(null);
   const kept = device === null || device === "failed" ? [] : device.states;
-  const rows: SavedRow[] = [...(drives ?? []).flatMap((group) => group.states), ...kept];
+  const files = (drives ?? []).flatMap((group) => group.states);
+  const rows: SavedRow[] = [...files, ...kept];
   const keys = rows.map(rowKey);
   const [moved, setMoved] = useState<string | null>(null);
   const wanted = moved ?? at;
   const stop = wanted !== null && keys.includes(wanted) ? wanted : (keys[0] ?? null);
   const reading = device === null || drives === null;
+  const waits = (surfaceId === null ? [] : savesThatWait(surfaceId)).filter(
+    ({ path }) => !files.some((file) => mayBe(file.path, path)),
+  );
 
   const rowOf = (key: string) =>
     [...(box.current?.querySelectorAll<HTMLElement>("[data-saved-row]") ?? [])].find(
@@ -174,6 +181,7 @@ export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListPr
   const none =
     !reading &&
     rows.length === 0 &&
+    waits.length === 0 &&
     device !== "failed" &&
     !drivesFailed &&
     drives.every(({ failed }) => failed === null);
@@ -187,11 +195,17 @@ export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListPr
       <h3 ref={top} tabIndex={-1} className="sr-only">
         Saved states
       </h3>
-      {(drives ?? []).map(({ place, states: files, failed }) =>
-        failed === null && files.length === 0 ? null : (
-          <Group key={placeKey(place)} title={`Saved on ${place.label}`} count={files.length}>
+      {waits.map(({ path, name, place }) => (
+        <p key={path} className="px-3 pb-2 text-sm text-muted-foreground">
+          <bdi className="font-medium text-foreground">{name}</bdi> waits on this device for{" "}
+          {place.label}.
+        </p>
+      ))}
+      {(drives ?? []).map(({ place, states: saved, failed }) =>
+        failed === null && saved.length === 0 ? null : (
+          <Group key={placeKey(place)} title={`Saved on ${place.label}`} count={saved.length}>
             {failed === null ? (
-              shownRows(files)
+              shownRows(saved)
             ) : (
               <Failed onRetry={again}>
                 Couldn’t load the saved states on {place.label}. {failed}
