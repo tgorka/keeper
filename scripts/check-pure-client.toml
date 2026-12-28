@@ -302,6 +302,7 @@ S4 = [
   "setup:tray::apply_recording_state:hq",
   "setup:transcribe_arrivals::tick:account",
   "setup:tray::set_tray_presence:hq",
+  "setup:voice_away::begin:hq",
   "setup:voice_reach::install_deep_link:account",
   "setup:voice_reach::install_deep_link:hq",
   "setup:voice_reach::install_deep_link:refuses",
