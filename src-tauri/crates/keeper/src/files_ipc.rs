@@ -124,6 +124,14 @@ pub(crate) fn wake_write_back(domain: Option<&str>) {
 static WRITE_BACK_CARDS: LazyLock<Mutex<HashMap<String, Cards>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The domains whose last pass failed.
+static FAILED_LOOKS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Mutex::default);
+
+fn failed_looks() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    FAILED_LOOKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn write_back_cards() -> std::sync::MutexGuard<'static, HashMap<String, Cards>> {
     WRITE_BACK_CARDS
         .lock()
@@ -138,9 +146,13 @@ pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> 
 }
 
 /// How many places in the folders of `domain`'s drives have a change that is not sent, as this
-/// process' own write-back found them; `None` before it came to the domain.
+/// process' own write-back found them; `None` before it came to the domain, and after a pass
+/// that failed: the cards are as the one before it found things.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn unsent_in_folders(domain: &str) -> Option<u32> {
+    if failed_looks().contains(domain) {
+        return None;
+    }
     let cards = write_back_cards().get(domain).cloned()?;
     let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
     u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
@@ -598,12 +610,14 @@ fn write_back_domain(
     *last = Some(Instant::now());
     let ran = crate::files_readonly_ipc::open(hq, domain, true)
         .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
+    let mut failed = ran.is_err();
     match ran {
         Ok(_) if wb.wait(Duration::ZERO) => {
             *last = Some(Instant::now());
             if let Err(error) = crate::files_readonly_ipc::open(hq, domain, true)
                 .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()))
             {
+                failed = true;
                 tracing::debug!(%error, "files: a write-back pass did not run");
             }
         }
@@ -611,6 +625,11 @@ fn write_back_domain(
         Err(error) => {
             tracing::debug!(%error, "files: a write-back pass did not run");
         }
+    }
+    if failed {
+        failed_looks().insert(domain.to_owned());
+    } else {
+        failed_looks().remove(domain);
     }
 }
 

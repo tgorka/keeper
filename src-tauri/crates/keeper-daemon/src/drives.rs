@@ -202,8 +202,16 @@ impl Drives {
     }
 
     /// How many places in the folders of `domain`'s drives have a change that is not sent;
-    /// `None` before write-back came to the domain.
+    /// `None` before write-back came to the domain, and after a pass that failed: the cards
+    /// are as the one before it found things.
     pub(crate) fn unsent(&self, domain: &str) -> Option<u32> {
+        let failed = {
+            let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+            said.0.contains_key(&(Pass::WriteBack, domain.to_owned()))
+        };
+        if failed {
+            return None;
+        }
         let cards = self.cards().get(domain).cloned()?;
         let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
         u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
@@ -491,6 +499,7 @@ mod tests {
             settling: vec!["b.txt".to_owned(); settling],
             uploading: None,
             conflicts: vec!["c.txt".to_owned()],
+            undeleted: 0,
         };
         let theirs = card(
             &[WriteBackProblem::NameRefused, WriteBackProblem::HeldDeleted],
@@ -508,6 +517,18 @@ mod tests {
         cards.lock().unwrap().insert("own".to_owned(), own);
         assert_eq!(drives.unsent("alpha"), Some(3));
         assert_eq!(drives.unsent("beta"), None);
+        cards.lock().unwrap().get_mut("own").unwrap().undeleted = 2;
+        assert_eq!(drives.unsent("alpha"), Some(5));
+        drives.note(Pass::Round, "alpha", Err("full"));
+        assert_eq!(drives.unsent("alpha"), Some(5), "not a look at the folders");
+        drives.note(Pass::WriteBack, "alpha", Err("full"));
+        assert_eq!(
+            drives.unsent("alpha"),
+            None,
+            "the cards are of the look before"
+        );
+        drives.note(Pass::WriteBack, "alpha", Ok(()));
+        assert_eq!(drives.unsent("alpha"), Some(5));
     }
 
     #[test]

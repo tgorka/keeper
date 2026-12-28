@@ -247,6 +247,11 @@ pub struct WriteBackVm {
     /// Drive-relative paths of the conflict copies live in the drive, from
     /// the manifest: a copy deleted on any device leaves every device's list.
     pub conflicts: Vec<String>,
+    /// Deletions the last pass could not send, at least. The card has no line for them: only
+    /// whoever asks what this device still owes counts them ([`Self::unsent`]).
+    #[serde(skip)]
+    #[ts(skip)]
+    pub undeleted: usize,
 }
 
 impl WriteBackVm {
@@ -260,6 +265,7 @@ impl WriteBackVm {
             settling: Vec::new(),
             uploading: None,
             conflicts: Vec::new(),
+            undeleted: 0,
         }
     }
 
@@ -268,7 +274,7 @@ impl WriteBackVm {
     #[must_use]
     pub fn unsent(&self) -> usize {
         let named = self.problems.iter().filter(|line| line.problem.is_unsent());
-        named.count() + self.settling.len()
+        named.count() + self.settling.len() + self.undeleted
     }
 }
 
@@ -291,6 +297,9 @@ pub struct DriveWriteBack {
     pub problems: Vec<WriteBackProblemVm>,
     /// Conflict copies live in the drive, by path (119.3).
     pub conflicts: Vec<String>,
+    /// Deletions that were not sent ([`WriteBackVm::undeleted`]).
+    #[serde(skip)]
+    pub undeleted: usize,
 }
 
 /// What one pass did.
@@ -2039,6 +2048,7 @@ impl Files {
             card.problems.clone_from(&scan.report.problems);
             card.settling.clone_from(&scan.report.settling);
             card.conflicts.clone_from(&scan.report.conflicts);
+            card.undeleted = scan.report.undeleted;
             cards.insert(scan.drive.clone(), card);
             report.drives.push(scan.report);
         }
@@ -4095,6 +4105,9 @@ impl Files {
             .collect();
         let wanted: HashSet<Identity> = ids_of.iter().flatten().copied().collect();
         let Some(skipped) = held_where_skipped(scans, &wanted, &mut holding.found) else {
+            for scan in scans.iter_mut() {
+                scan.report.undeleted = scan.vanished.len();
+            }
             return Ok(());
         };
         #[cfg(test)]
@@ -4214,6 +4227,7 @@ impl Files {
                     ops.push((delete_op(&dir), rel, None));
                 }
             }
+            let mut owed = ops.len();
             for batch in ops.chunks(CHANGE_LIMIT) {
                 // Absence licenses a delete only while the folder is still
                 // the one walked: a scan older than the binding is dropped.
@@ -4223,6 +4237,7 @@ impl Files {
                 match self.send_change(batch.iter().map(|(op, _, _)| op.clone()).collect())? {
                     ChangeSent::Accepted => {
                         *stirred = true;
+                        owed -= batch.len();
                         for (op, path, id) in batch {
                             self.local.forget_seen(op.id())?;
                             self.local.delete_row(op.id())?;
@@ -4230,9 +4245,13 @@ impl Files {
                             gone.extend(*id);
                         }
                     }
-                    ChangeSent::Waiting => return Ok(()),
+                    ChangeSent::Waiting => {
+                        scan.report.undeleted = owed;
+                        return Ok(());
+                    }
                     ChangeSent::Failed(error) => {
                         tracing::warn!(%error, "files: a delete was refused");
+                        scan.report.undeleted = owed;
                         return Ok(());
                     }
                 }
