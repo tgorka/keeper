@@ -189,6 +189,7 @@ describe("CodeMirror live controller — remote cursors, IME/Polish, per-client 
         });
         edits.push(s);
       },
+      onComposing: () => {},
       onCursor,
       onBlur,
       onUndo,
@@ -249,6 +250,7 @@ describe("CodeMirror live controller — remote cursors, IME/Polish, per-client 
         });
         edits.push(s);
       },
+      onComposing: () => {},
       onCursor: () => {},
       onBlur: () => {},
       onUndo: () => {},
@@ -301,6 +303,7 @@ describe("RawRenderedView — HTML edited live as source (CV/AD-12)", () => {
         },
       ],
       onEditChange: () => {},
+      onComposing: () => {},
       onCursor: () => {},
       onBlur: () => {},
       onUndo: () => {},

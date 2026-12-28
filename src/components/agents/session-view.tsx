@@ -126,17 +126,15 @@ export function SessionView({
   const sending = useRef(0);
   const whileSending = async <T,>(send: Promise<T>): Promise<T> => {
     sending.current += 1;
+    // In this page alone until it is through, also where this view is closed meanwhile.
+    const isThrough = saysWhatItHolds(() => [{ key: draftKey }]);
     try {
       return await send;
     } finally {
+      isThrough();
       sending.current -= 1;
     }
   };
-  // Nor is it anywhere else until the server has it.
-  useEffect(
-    () => saysWhatItHolds(() => (sending.current > 0 ? [{ key: draftKey }] : [])),
-    [draftKey],
-  );
   const openingToken = useRef({});
   const vmNameRef = useRef<string | undefined>(undefined);
   vmNameRef.current = vm?.displayName || vm?.title || undefined;

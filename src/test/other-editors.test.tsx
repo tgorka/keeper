@@ -30,6 +30,7 @@ import {
   Page,
   pauses,
   settled,
+  total,
   type,
 } from "./answer-rig";
 
@@ -251,6 +252,27 @@ describe.each(EXITS)("$place, after $exit", ({ draw, field, leave, isSavedWhenAs
     expect(kept()).toEqual([]);
     expect(offered).toEqual([]);
   });
+});
+
+it("counts an answer to an agent until it is through, though its view was closed meanwhile", async () => {
+  const { draw, field } = EDITORS[0];
+  const page = render(<Page>{draw()}</Page>);
+  await settled();
+  let arrives = () => {};
+  vi.mocked(ipc.agentSendLine).mockReturnValueOnce(new Promise((ok) => (arrives = ok)));
+  type(await field(), WORDS);
+  fireEvent.keyDown(await field(), { key: "Enter" });
+  await settled();
+  expect(ipc.agentSendLine).toHaveBeenCalledTimes(1);
+  expect(await total(), "on its way").toBe(1);
+  page.rerender(<Page />);
+  await settled();
+  expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+  expect(await total(), "its view is closed").toBe(1);
+  arrives();
+  await settled();
+  await pauses(2_000);
+  expect(await total(), "it is through").toBe(0);
 });
 
 it("writes the person's own draft into the room's as keeper asks, and beside it where that has another text", async () => {

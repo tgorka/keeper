@@ -1431,6 +1431,9 @@ export function LeafViewer({
         if (heldRef.current !== null) heldRef.current.wrote = true;
         bridge.onEditChange(change);
       },
+      onComposing: () => {
+        if (heldRef.current !== null) heldRef.current.wrote = true;
+      },
     };
   }, [liveActive, liveState, liveRoleLost]);
 

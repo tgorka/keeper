@@ -7,6 +7,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { ComponentProps } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { useEditorsKey } from "@/hooks/use-turn";
+import { countNow } from "@/lib/close-edits";
 import { claimText, unclaimText } from "@/lib/close-report";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { ViewNode } from "@/lib/core/gen/operations";
@@ -54,7 +55,7 @@ const FILE = riverLeafText(ENTRY) ?? "";
 const MINE = `${FILE}\n# typed before the stop\n`;
 let joined: unknown[] = [];
 
-function core(live: boolean) {
+function core(live: boolean, message: string | null = null) {
   joined = [];
   const client = {
     async call(operation: string, input: unknown) {
@@ -74,7 +75,7 @@ function core(live: boolean) {
           link_state: "connected",
           peers: [],
           doc_version: 1,
-          message: null,
+          message,
         };
       }
       throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
@@ -131,6 +132,7 @@ const type = (insert: string) =>
   EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement)?.dispatch({
     changes: { from: 0, insert },
   });
+const settled = () => act(async () => void (await new Promise((done) => setTimeout(done))));
 const offer = () => screen.queryByRole("region", { name: "Unsaved text of this file" });
 const button = (name: string) => screen.queryByRole("button", { name });
 
@@ -185,6 +187,28 @@ it("never puts a text into a file that others write in live", async () => {
   fireEvent.click(button("Show the unsaved text") as HTMLElement);
   expect(offer()).toHaveTextContent("typed before the stop");
   expect(untold()).toEqual([]);
+});
+
+it("counts the first word that is composed in a live file from its first letter", async () => {
+  core(true, "Two people are here.");
+  answer(ANA);
+  await open();
+  // It is drawn once the file is live: the editor before that one is another.
+  await screen.findByTestId("live-status-bar");
+  await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+  await settled();
+  const view = EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement);
+  let isComposing = true;
+  Object.defineProperty(view, "composing", { configurable: true, get: () => isComposing });
+  // The live file hears of the word once it is whole, and here its edits never leave the page.
+  act(() => type("za"));
+  expect(countNow()).toEqual({ files: 1, drafts: 0 });
+  isComposing = false;
+  fireEvent.compositionEnd(view?.contentDOM as HTMLElement);
+  await settled();
+  expect(countNow()).toEqual({ files: 1, drafts: 0 });
+  lookAtTexts();
+  expect(of(ANA).texts).toMatchObject([{ text: `za${FILE}` }]);
 });
 
 it("shows a text beside a file that changed since, and lets it go in two steps", async () => {

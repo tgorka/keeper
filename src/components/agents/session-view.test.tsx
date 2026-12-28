@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionView } from "@/components/agents/session-view";
 import { FILE_READ_TIMEOUT_MS } from "@/components/chat/composer";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { countNow } from "@/lib/close-edits";
 import type * as Ipc from "@/lib/ipc/client";
 import type { AgentChildSessionVm, AgentSessionViewVm } from "@/lib/ipc/client";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
@@ -697,6 +698,22 @@ describe("session composer attachments", () => {
       [],
     );
     expect(mock.send).not.toHaveBeenCalled();
+  });
+
+  it("counts a file that is being sent until it is through, though the view was closed meanwhile", async () => {
+    const { unmount } = await draw();
+    expect(countNow().drafts).toBe(0);
+    paste("prices.csv");
+    await screen.findByRole("button", { name: "Remove prices.csv" });
+    let arrives = () => {};
+    mock.commit.mockReturnValueOnce(new Promise<void>((ok) => (arrives = ok)));
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(mock.commit).toHaveBeenCalledOnce());
+    expect(countNow().drafts).toBeGreaterThan(0);
+    unmount();
+    expect(countNow().drafts).toBe(1);
+    await act(async () => arrives());
+    expect(countNow().drafts).toBe(0);
   });
 
   /** A paste of `names` with `text`, each file's read held until `finish(i)` (R1071C-04). */

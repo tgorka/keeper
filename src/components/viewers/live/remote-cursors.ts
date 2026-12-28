@@ -235,6 +235,7 @@ export function createLiveCodeMirrorController(
       const isRemote = update.transactions.some((tr) => tr.annotation(remoteApplyAnnotation));
       if (update.docChanged && !isRemote && bridge.canWrite) {
         if (update.view.composing) {
+          bridge.onComposing();
           pendingCompositionChange =
             pendingCompositionChange === null
               ? update.changes

@@ -41,6 +41,11 @@ export interface LiveEditorBridge {
   readonly peers: readonly LivePeerCursor[];
   /** Report a local CodeMirror `ChangeSet` (used by `CollabDocState` OT bookkeeping). */
   onEditChange(change: ChangeSet): void;
+  /**
+   * The person composes a word, which {@link onEditChange} brings only once it is whole. Called before the editor says that its
+   * text is another one: until then they alone know that the letters are theirs.
+   */
+  onComposing(): void;
   /** Report local cursor/selection in view UTF-16 offsets, or `null` when unfocused. */
   onCursor(anchor: number | null, head: number | null): void;
   /** Flush pending coalesced edits immediately (blur / close / save). */
