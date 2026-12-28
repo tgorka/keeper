@@ -184,6 +184,7 @@ describe("what follows a saved panel (D-125)", () => {
       ...{ target: { server: MEMORY_SERVER, domain: "harbor" } },
       event_id: String((removed as { event_id?: unknown }).event_id),
     });
+    oweNode(state.id, [], { revive: true });
     await follow([state.id]);
     expect(graph.nodeAt(state.path)).toMatchObject({ id, active: true, title: "First sweep" });
     expect(graph.links).toEqual(links);
@@ -533,7 +534,7 @@ describe("what follows a saved panel (D-125)", () => {
       expect(owedOf(entry), outcome).toBeDefined();
     }
     // Offline revisioned page put queues as waiting (not done) and keeps owed until flush + retry.
-    const { drive, graph, save, follow } = begin();
+    const { drive, graph, place, save, puts } = begin();
     await save("First");
     graph.settle();
     const second = drive.write(
@@ -542,13 +543,29 @@ describe("what follows a saved panel (D-125)", () => {
       text({}, 2),
     );
     oweNode(second, []);
+    // Simulate local device cache already holding the page and states offline, so files.put actually queues.
+    const cachedFiles = pageFiles(
+      graph.client,
+      { server: MEMORY_SERVER, domain: "harbor" },
+      {
+        get: async () => undefined,
+        text: drive.shell.filesReadonlyText,
+        bytes: async () => new ArrayBuffer(0),
+      },
+    );
+    const putsBefore = puts();
     drive.setOffline(true);
-    const offline = await follow([second]);
+    const offline = await panelFollows(graph.client, place, FOLDER, [second], cachedFiles);
     expect(offline.page).toBe(false);
+    expect(puts() - putsBefore).toBe(1);
+    expect(drive.waiting()).toContain(PAGE);
     expect(owedOf(second)).toBeDefined();
     drive.setOffline(false);
     drive.flush();
-    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(await panelFollows(graph.client, place, FOLDER, [], cachedFiles)).toEqual({
+      page: true,
+      nodes: true,
+    });
     expect(owedOf(second)).toBeUndefined();
   });
 
@@ -754,7 +771,7 @@ describe("what follows a saved panel (D-125)", () => {
       target: { server: MEMORY_SERVER, domain: "harbor" },
       event_id: String((removed as { event_id?: unknown }).event_id),
     });
-    oweNode(first.id, []);
+    oweNode(first.id, [], { revive: true });
     expect(await follow([first.id])).toEqual({ page: true, nodes: true });
     expect(firstNode.active).toBe(true);
     expect(graph.nodes.filter((one) => one.entry === folderEntry)).toHaveLength(1);
@@ -775,5 +792,117 @@ describe("what follows a saved panel (D-125)", () => {
     expect(await nodeChanged(graph.client, place, id, "gone")).toBe(true);
     // Already gone (NOT_FOUND): archive_node refuses, told() sees null -> returns true.
     expect(await nodeChanged(graph.client, place, "node-does-not-exist", "gone")).toBe(true);
+  });
+
+  it("does not re-propose an unchanged page on follow-up, proposes again when states change, and clears once approved", async () => {
+    const { drive, follow, puts } = begin();
+    const first = drive.write("harbor", `${FOLDER}/2026-06-18-0600-First.panel.json`, text());
+    oweNode(first, []);
+    drive.nextPut("proposed");
+    expect((await follow([first])).page).toBe(false);
+    expect(puts()).toBe(1);
+    // Repeated follow-up while proposal stands and states are unchanged sends no new proposal.
+    expect((await follow()).page).toBe(false);
+    expect(puts()).toBe(1);
+    // Saving a new state changes the page content, so a fresh proposal is sent once.
+    const second = drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0601-Second.panel.json`,
+      text({}, 2),
+    );
+    oweNode(second, []);
+    drive.nextPut("proposed");
+    expect((await follow([second])).page).toBe(false);
+    expect(puts()).toBe(2);
+    expect((await follow()).page).toBe(false);
+    expect(puts()).toBe(2);
+    // Once approved (flushed to the drive), follow-up settles cleanly and clears owed.
+    drive.flush();
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(owedOf(first)).toBeUndefined();
+    expect(owedOf(second)).toBeUndefined();
+  });
+
+  it("keeps a state node archived when its person archives it while save-owed, reviving on Undo alone", async () => {
+    const { graph, place, save, follow } = begin();
+    const target = graph.add({ id: node(1) }).id;
+    graph.setMood("refuse_connect");
+    const { state } = await save("First sweep", {}, [target]);
+    expect(owedOf(state.id)).toMatchObject({ revive: false });
+    const stateNode = graph.nodeAt(state.path);
+    if (!stateNode) throw new Error("missing state node");
+    graph.setMood("well");
+    expect(await nodeChanged(graph.client, place, stateNode.id, "gone")).toBe(true);
+    graph.settle();
+    expect(stateNode.active).toBe(false);
+    // Follow-up sees revive: false and keeps the person-archived state node archived while clearing owed.
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(stateNode.active).toBe(false);
+    expect(owedOf(state.id)).toBeUndefined();
+    // An archived import-created "outside content" node is not treated as untold either.
+    const { isUntold } = await import("@/lib/stores/a2ui/nodes-owed");
+    expect(isUntold({ node: { title: OUTSIDE_TITLE, lifecycle: "archived" } })).toBe(false);
+    expect(isUntold({ node: { title: OUTSIDE_TITLE, lifecycle: "active" } })).toBe(true);
+  });
+
+  it("counts 'They are already connected this way.' as tied even before cypher sees the overlay edge", async () => {
+    const { graph, save } = begin();
+    const target = graph.add({ id: node(1) }).id;
+    // Save 1 creates the page->target edge in the overlay without settling (cypher returns empty).
+    expect((await save("First sweep", {}, [target])).followed).toEqual({ page: true, nodes: true });
+    // Save 2 tries to tie the same pageNode->target before settle(): connect refuses as already connected -> counts as tied.
+    const second = await save("Second sweep", {}, [target]);
+    expect(second.followed).toEqual({ page: true, nodes: true });
+    expect(owedOf(second.state.id)).toBeUndefined();
+  });
+
+  it("does not retry three times on a waiting page put whose local replica revision has not changed", async () => {
+    const { drive, graph, place, save, puts } = begin();
+    graph.setConversation("thread-wait", [[node(7), 1, null]]);
+    await save("First", { origin: { agent: "Sedge", t3_thread: "thread-wait" } });
+    graph.settle();
+    const second = drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0602-Second.panel.json`,
+      text({}, 2),
+    );
+    oweNode(second, []);
+    const cachedReads = {
+      get: async () => undefined,
+      text: drive.shell.filesReadonlyText,
+      bytes: async () => new ArrayBuffer(0),
+    };
+    drive.setOffline(true);
+    const queued = await panelFollows(
+      graph.client,
+      place,
+      FOLDER,
+      [second],
+      pageFiles(graph.client, { server: MEMORY_SERVER, domain: "harbor" }, cachedReads),
+    );
+    expect(queued.page).toBe(false);
+    expect(drive.waiting()).toContain(PAGE);
+    // A second follow while the revisioned page put is still queued offline gets files.changed and stops after 1 attempt.
+    let cypherCalls = 0;
+    const orig = graph.client.call.bind(graph.client);
+    const counted = {
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.cypher") cypherCalls += 1;
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client;
+    const putsBefore = puts();
+    const retry = await panelFollows(
+      counted,
+      place,
+      FOLDER,
+      [],
+      pageFiles(counted, { server: MEMORY_SERVER, domain: "harbor" }, cachedReads),
+    );
+    expect(retry.page).toBe(false);
+    expect(puts() - putsBefore).toBe(1);
+    expect(cypherCalls).toBe(1);
+    expect(owedOf(second)).toBeDefined();
   });
 });

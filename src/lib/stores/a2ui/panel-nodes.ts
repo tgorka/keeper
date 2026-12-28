@@ -28,6 +28,7 @@ import {
   ABOUT_MAX,
   isKeepers,
   type PageState,
+  pageBody,
   pageName,
   pageText,
   samePage,
@@ -73,6 +74,24 @@ function graphOf(core: Core, { server, domain }: DrivePlace, still: () => boolea
     logSaved("a2ui.node_edit", new Error("refused"));
     return null;
   };
+  /** Connects `nodeId` to `to` by `okf:links_to`; "They are already connected this way." counts as tied. */
+  const connect = async (nodeId: string, to: string): Promise<boolean> => {
+    if (!still()) return false;
+    const answer = await core.call("graph.edit", {
+      target,
+      edit: {
+        kind: "connect",
+        node_id: nodeId,
+        relation: "okf:links_to",
+        outgoing: true,
+        target: { kind: "existing", id: to },
+      },
+    });
+    if (!still()) return false;
+    if (answer.ok || answer.sentence === "They are already connected this way.") return true;
+    logSaved("a2ui.node_edit", new Error("refused"));
+    return false;
+  };
   const rows = async (query: string): Promise<readonly (readonly unknown[])[]> => {
     if (!still()) throw new FileRefusal("other", "somebody else is at work");
     const answer = await askGraph(core, { target, query, limit: 1_000 });
@@ -83,6 +102,7 @@ function graphOf(core: Core, { server, domain }: DrivePlace, still: () => boolea
   return {
     still,
     edit,
+    connect,
     /** The nodes `node` leads to by `okf:links_to`. */
     async leadsTo(node: string): Promise<ReadonlySet<unknown>> {
       if (!ID.test(node)) return new Set();
@@ -151,9 +171,20 @@ function rememberNode(place: DrivePlace, entryId: string, nodeId: string): void 
 export const knownNodeOf = (place: DrivePlace, entryId: string): string | null =>
   queuedNodes.get(queuedKey(place, entryId)) ?? null;
 
-/** Test-only: forget locally remembered queued node ids (as after a restart). */
+/** Standing `.panel.md` proposals per `(principal, place, path)` so follow-ups do not re-propose unchanged states. */
+const proposedPages = new Map<string, { readonly revision: string; readonly body: string }>();
+
+function rememberProposal(key: string, revision: string, body: string): void {
+  proposedPages.delete(key);
+  proposedPages.set(key, { revision, body });
+  const [oldest] = proposedPages.keys();
+  if (proposedPages.size > MOST_KNOWN && oldest !== undefined) proposedPages.delete(oldest);
+}
+
+/** Test-only: forget locally remembered queued node ids and standing page proposals (as after a restart). */
 export function forgetQueuedNodesForTest(): void {
   queuedNodes.clear();
+  proposedPages.clear();
 }
 
 const MARK = "okf:integrity";
@@ -276,17 +307,9 @@ async function tie(graph: Graph, node: string, about: readonly string[]): Promis
   for (const id of wanted) {
     if (!graph.still()) return false;
     if (there.has(id)) continue;
-    const target = { kind: "existing", id } as const;
-    const relation = "okf:links_to";
-    const done = await graph.edit({
-      kind: "connect",
-      node_id: node,
-      relation,
-      outgoing: true,
-      target,
-    });
+    const done = await graph.connect(node, id);
     if (!graph.still()) return false;
-    if (done !== null) continue;
+    if (done) continue;
     // Target missing, archived or merged: let the edge go. Target still active: refusal may pass, keep owed.
     const seen = await graph.told(id);
     if (!graph.still()) return false;
@@ -361,16 +384,29 @@ async function writePage(
   const { drive, domain } = place;
   const called = folder.slice(folder.lastIndexOf("/") + 1);
   const path = `${folder}/${pageName(called)}`;
+  const propKey = `${owner.principal ?? ""} ${placeKey(place)} ${fold(path)}`;
+  let prev: { readonly id: string; readonly revision: string } | null = null;
   for (let again = 1; ; again += 1) {
     if (!owner.still()) return "pending";
     const listed = (await files.list({ drive, path: folder })) ?? [];
     if (!owner.still()) return "pending";
     const saved = listed.filter(({ dir, name }) => !dir && isSavedPanel(name)).sort(byAge);
     const there = listed.find((one) => !one.dir && fold(one.path) === fold(path));
+    // If a revisioned put just failed with `changed` and the replica still shows the exact same revision
+    // (e.g. an earlier put is waiting locally in the queue), stop immediately instead of retrying 3 times.
+    if (prev !== null && there?.id === prev.id && there.revision === prev.revision) {
+      return "pending";
+    }
     const old = there === undefined ? null : await textOf(files, there.id);
     if (!owner.still()) return "pending";
-    if (old === null && saved.length === 0) return "written";
-    if (old !== null && !(await isKeepers(old))) return "person";
+    if (old === null && saved.length === 0) {
+      proposedPages.delete(propKey);
+      return "written";
+    }
+    if (old !== null && !(await isKeepers(old))) {
+      proposedPages.delete(propKey);
+      return "person";
+    }
     const states: PageState[] = [];
     for (const entry of saved) {
       if (!owner.still()) return "pending";
@@ -398,13 +434,33 @@ async function writePage(
     const facts = { domain, title: shownName(called), states, conversation, before: old };
     const text = await pageText(facts, new Date());
     if (!owner.still()) return "pending";
-    if (old !== null && samePage(old, text)) return "written";
+    if (old !== null && samePage(old, text)) {
+      proposedPages.delete(propKey);
+      return "written";
+    }
+    const baseRevision = there?.revision ?? "";
+    const body = pageBody(text);
+    const standing = proposedPages.get(propKey);
+    if (standing !== undefined && standing.revision === baseRevision && standing.body === body) {
+      return "pending";
+    }
+    prev = there === undefined ? null : { id: there.id, revision: there.revision };
     const at =
       there === undefined ? { drive, path } : { entry: there.id, expected: there.revision };
     try {
       // keeper's words and an agent's: not the person's own writing.
       const end = await files.put(at, new TextEncoder().encode(text), { written: false });
-      return owner.still() && end.kind === "saved" ? "written" : "pending";
+      if (!owner.still()) return "pending";
+      if (end.kind === "saved") {
+        proposedPages.delete(propKey);
+        return "written";
+      }
+      if (end.kind === "waiting" && end.proposed) {
+        rememberProposal(propKey, baseRevision, body);
+      } else {
+        proposedPages.delete(propKey);
+      }
+      return "pending";
     } catch (error: unknown) {
       if (!owner.still()) return "pending";
       const { kind } = refusalOf(error);
@@ -472,7 +528,7 @@ async function followOnce(
         if (!owner.still()) return { page: false, nodes: false };
         const owed = owedOf(entry.id, owner.principal);
         const existingId = entry.node?.id ?? knownNodeOf(place, entry.id);
-        const revive = asked.includes(entry.id) || owed !== undefined;
+        const revive = owed?.revive === true;
         if (revive && existingId !== null) {
           const seen = await graph.told(existingId);
           if (!owner.still()) return { page: false, nodes: false };
@@ -506,7 +562,7 @@ async function followOnce(
     for (const entry of wanted) {
       if (!owner.still()) return { page: false, nodes: false };
       const owed = owedOf(entry.id, owner.principal);
-      const revive = asked.includes(entry.id) || owed !== undefined;
+      const revive = owed?.revive === true;
       const node = await nodeFor(
         graph,
         files,

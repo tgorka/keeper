@@ -237,4 +237,18 @@ describe("the drive as the save is pressed", () => {
       question: { why: "gone", place: null, ...(none && { none }) },
     });
   });
+
+  it.each([
+    ["gained a graph", false, true],
+    ["lost its graph", true, false],
+  ] as const)("is asked for anew where the drive %s meanwhile", async (_, before, after) => {
+    const drive = over({ ...GROUP, hasGraph: before });
+    const shown = await shownGroup(drive);
+    drive.setDomains([{ ...GROUP, hasGraph: after }]);
+    const anew = await askedAtTheSave(drive.client, shown);
+    expect(anew).toEqual({
+      places: expect.any(Array),
+      question: { why: "graph_changed", place: null },
+    });
+  });
 });

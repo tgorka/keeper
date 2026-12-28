@@ -687,4 +687,23 @@ describe("a saved panel in the graph, through the window", () => {
     const refused = await screen.findByText(/“Dusk” is deleted from Harbor\./);
     expect(refused).toHaveTextContent("The graph still shows it.");
   });
+
+  it("asks anew and sends nothing when a drive gains a graph while the save form stands open", async () => {
+    world({ ...HARBOR, hasGraph: false });
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    expect(asked).toHaveTextContent("Beside it keeper writes a page of this panel.");
+    expect(asked).not.toHaveTextContent(/graph/i);
+    // Drive gains a graph before submit.
+    drive.setDomains([{ ...HARBOR, hasGraph: true }]);
+    fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
+    await press("Save state", asked);
+    expect(
+      await screen.findByText(
+        "Whether Harbor has a graph has changed meanwhile. This state was not saved. Choose again where it goes.",
+      ),
+    ).toBeInTheDocument();
+    expect(drive.sent()).toBe(0);
+  });
 });

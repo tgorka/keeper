@@ -158,7 +158,7 @@ export function rowActs({
     // Where nobody can say whether it is back, the list shows what is read.
     if (outcome.kind !== "not") hide(rowKey(row), false);
     if (outcome.kind === "done") {
-      if (row.place.hasGraph) oweNode(row.id, [], owner.principal);
+      if (row.place.hasGraph) oweNode(row.id, [], { principal: owner.principal, revive: true });
       follow(rowKey(row));
       pageToo(row, owner, row.place.hasGraph ? [row.id] : []);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });

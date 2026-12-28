@@ -202,6 +202,8 @@ export async function isKeepers(text: string): Promise<boolean> {
   return SUM_LINE.exec(text)?.[1] === (await sumOf(text));
 }
 
+/** The page's text without its timestamp line, for comparing whether two generated pages say the same. */
+export const pageBody = (text: string): string => text.replace(AT_LINE, "");
+
 /** Whether two pages of keeper's say the same, whenever they were written. */
-export const samePage = (one: string, other: string): boolean =>
-  one.replace(AT_LINE, "") === other.replace(AT_LINE, "");
+export const samePage = (one: string, other: string): boolean => pageBody(one) === pageBody(other);

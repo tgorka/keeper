@@ -119,6 +119,8 @@ function questionSentence({ why, none }: PlaceQuestion, before = "The drive"): s
       return `Who reads ${before} has changed meanwhile. This state was not saved. Choose again where it goes.`;
     case "not_own":
       return `${before} is no longer your own drive. This state was not saved. Choose again where it goes.`;
+    case "graph_changed":
+      return `Whether ${before} has a graph has changed meanwhile. This state was not saved. Choose again where it goes.`;
     case "gone": {
       const gone = none ? whyNoDrive(none) : `Nothing can be saved to ${before} right now.`;
       return `${gone} This state was not saved. Choose again where it goes.`;
@@ -234,7 +236,9 @@ export function SaveForm({
   /** The panel's page and its nodes, once the file is sent: nobody waits for them, and the row says that they follow. */
   const follows = (end: Exclude<SaveEnd, { kind: "unknown" }>, owner: Owner) => {
     const entry = end.kind === "saved" ? end.state.id : end.entry;
-    if (entry !== null && end.place.hasGraph) oweNode(entry, end.about, owner.principal);
+    if (entry !== null && end.place.hasGraph) {
+      oweNode(entry, end.about, { principal: owner.principal });
+    }
     if (end.kind !== "saved" || !owner.still()) return;
     const { path } = end.state;
     const folder = path.slice(0, path.lastIndexOf("/"));
@@ -284,7 +288,9 @@ export function SaveForm({
             ? `Who reads ${label} has changed since, so keeper sent nothing there.`
             : changed === "not_own"
               ? `${label} is no longer your own drive, so keeper sent nothing there.`
-              : `${none ? whyNoDrive(none) : `Nothing can be saved to ${label} right now.`} keeper sent nothing.`;
+              : changed === "graph_changed"
+                ? `Whether ${label} has a graph has changed since, so keeper sent nothing there.`
+                : `${none ? whyNoDrive(none) : `Nothing can be saved to ${label} right now.`} keeper sent nothing.`;
       }
     } catch (error: unknown) {
       logSaved("a2ui.save_places", error);
@@ -407,7 +413,7 @@ export function SaveForm({
     // Record owed node under whoever initiated the save before remembering the place.
     if (now.same.hasGraph && save.kind !== "unknown") {
       const entry = save.kind === "saved" ? save.state.id : save.entry;
-      if (entry !== null) oweNode(entry, save.about, owner.principal);
+      if (entry !== null) oweNode(entry, save.about, { principal: owner.principal });
     }
     // It was sent: what fails from here on is no failure of the save.
     await rememberPlace(now.same).catch((error: unknown) => logSaved("a2ui.save_place", error));
@@ -501,7 +507,7 @@ export function SaveForm({
     );
   }
   const { places, question: asks, before, earlier } = asked;
-  const anew = ["gone", "readers_differ", "not_own"].includes(asks.why);
+  const anew = ["gone", "readers_differ", "not_own", "graph_changed"].includes(asks.why);
   const drawnBy = place === null ? null : originSentence(origin, place);
   return (
     <form
