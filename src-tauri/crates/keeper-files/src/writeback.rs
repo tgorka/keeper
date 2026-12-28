@@ -4524,14 +4524,19 @@ impl Files {
 
     /// The text from which the editor has to have led file `id` on for its words to be its
     /// person's own, where the next put goes over revision `base` of it: what this device had
-    /// there, unless that is a save nobody accepted yet; then a save that was let go of unsent
-    /// and was the person's own itself; then what the drive has, while that is still `base`.
+    /// there, unless that is a save nobody accepted yet and nobody knows for the person's own;
+    /// then a save that was let go of unsent and was their own itself; then what the drive has,
+    /// while that is still `base`.
     fn led_from(&self, id: &str, base: &str) -> Result<Option<String>, FilesError> {
         if let Some(seen) = self.local.seen(id)? {
             let is_unsent = self.local.row(id)?.is_some_and(|row| {
                 row.local_origin && row.synced_at_ms.is_none() && row.content_id == seen.content_id
             });
-            if !is_unsent {
+            // What waits behind another file is let go of by nobody: the queue itself says it.
+            let is_own = |put: &crate::queue::Pending| {
+                put.written && put.entry_id() == id && put.content_id == seen.content_id
+            };
+            if !is_unsent || self.queue.load()?.iter().any(is_own) {
                 return Ok(Some(seen.content_id));
             }
         }

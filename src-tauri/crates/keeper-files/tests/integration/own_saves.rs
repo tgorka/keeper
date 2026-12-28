@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use keeper_accounts_api::Role;
 use keeper_files::local::Probes;
+use keeper_files::queue::PendingOp;
 use keeper_files::writeback::{WriteBack, WriteBackProblem, WriteBackReport};
 use keeper_files::{editor, Files, Layout, Target};
 use keeper_files_api::rows::Lifecycle;
@@ -31,6 +32,8 @@ const DRIVE: &str = "notes";
 const NOTE: &str = "Idea.md";
 const SETTLE: u64 = 1_000;
 const WRITTEN: &str = "keeper:written";
+/// Nobody listens there: to a device without a network every address is one like it.
+const NOWHERE: &str = "http://127.0.0.1:1";
 
 /// Who takes the mark of a person's own writing away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,14 +124,18 @@ struct Device<'w> {
 }
 
 fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
+    transfer_by(world, &world.store.base_url(), state)
+}
+
+/// The way to the world's store by `base`: over [`NOWHERE`] nothing answers at all.
+fn transfer_by(world: &World, base: &str, state: &Path) -> Arc<dyn ScopedFileTransfer> {
     let slot = StoreSlot::default();
     let wait = Duration::from_secs(5);
     let (server, token) = (world.store.server_url(), world.store.token());
     slot.set(announced_store(&server, DOMAIN, token, wait).expect("store"));
-    let base = world.store.base_url();
-    let grants = Arc::new(HttpGrants::new(&base, token, wait).expect("grants"));
+    let grants = Arc::new(HttpGrants::new(base, token, wait).expect("grants"));
     let config = TransferConfig::contract(state.join("plans"));
-    Arc::new(StoreTransfer::new(grants, &base, slot, config).expect("transfer"))
+    Arc::new(StoreTransfer::new(grants, base, slot, config).expect("transfer"))
 }
 
 fn files(
@@ -216,11 +223,20 @@ impl Device<'_> {
         self.replica.set_online(online);
         self.marks.is_online.store(online, Ordering::SeqCst);
         if online {
+            self.store = transfer(self.world, self.state.path());
             self.has_store = true;
             self.reopen();
             self.replica.pull();
             self.replica.hold_name(DOMAIN, WRITTEN);
         }
+    }
+
+    /// The network is gone: not a server that answers with an error, but no answer at all. The
+    /// queue stops at the first save then. [`Device::online`] ends it.
+    fn cut_off(&mut self) {
+        self.store = transfer_by(self.world, NOWHERE, self.state.path());
+        self.online(false);
+        self.reopen();
     }
 
     /// One pass, and time goes on until what it saw has settled.
@@ -439,6 +455,107 @@ fn bytes_of_another_program_are_not_taken_for_the_persons() {
             "{between}: the mark"
         );
     }
+}
+
+/// Another file waits first, so nothing asks after the note's own save and nobody lets go of it. The
+/// person writes on for longer than the editor's list goes back, or a stop loses that list between two
+/// saves: what arrives is still known for theirs.
+#[test]
+fn a_note_that_waits_behind_another_file_stays_the_persons_own() {
+    let list = |dev: &Device<'_>| dev.folder.path().join(".keeper-sync").join("written");
+    let mut wrong = Vec::new();
+    for who in ALL {
+        for is_cut in [false, true] {
+            let world = world(who != Who::Phone(false));
+            let mut dev = device(&world, who);
+            dev.cut_off();
+            fs::write(dev.folder.path().join("Before.md"), b"it waits first\n").expect("made");
+            dev.go("P");
+            let mut now = FIRST.to_vec();
+            for n in 1..=if is_cut { 3 } else { 300 } {
+                let next = [now.as_slice(), format!("line {n}\n").as_bytes()].concat();
+                dev.save(&now, &next);
+                now = next;
+                if is_cut {
+                    dev.go("P");
+                    assert!(list(&dev).is_dir(), "the editor's list");
+                    fs::remove_dir_all(list(&dev)).expect("lost");
+                    dev.go("r");
+                } else if n % 25 == 0 {
+                    dev.go("P");
+                }
+            }
+            let waits = dev.files.pending().expect("queue");
+            let waits: Vec<_> = waits
+                .iter()
+                .map(|put| (put.place().1, put.written))
+                .collect();
+            let is_known = waits == [("Before.md", false), (NOTE, true)];
+            dev.go("+PP");
+            let has_arrived = world.holds() == Some(cid(&now));
+            let is_over = dev.files.pending().expect("queue").is_empty();
+            let asked = dev.marks.asked.load(Ordering::SeqCst);
+            if !(is_known && has_arrived && is_over && asked == 0) {
+                wrong.push(format!(
+                    "{who:?}, the list is lost: {is_cut}: known {is_known}, arrived {has_arrived}, nothing waits {is_over}, the mark asked for {asked} times"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What the person writes over a program's text is not theirs alone, however often they save it,
+/// first in the queue or behind another file. Nor is it where the drive has got that very text
+/// from another device meanwhile: the save still stands on the revision before that one.
+#[test]
+fn what_is_written_over_another_programs_text_is_not_the_persons_own() {
+    let (foreign, more): (&[u8], &[u8]) = (b"by a program\n", b"by a program\nand mine\n");
+    let mut wrong = Vec::new();
+    for is_behind in [false, true] {
+        for is_there_too in [false, true] {
+            let world = world(true);
+            let mut dev = device(&world, Who::Computer);
+            dev.cut_off();
+            if is_behind {
+                fs::write(dev.folder.path().join("Before.md"), b"it waits first\n").expect("made");
+                dev.go("P");
+            }
+            dev.save(FIRST, A);
+            dev.go("P");
+            fs::write(dev.folder.path().join(NOTE), foreign).expect("a program");
+            dev.go("P");
+            for (n, (before, after)) in [(foreign, more), (more, B)].into_iter().enumerate() {
+                let what = format!("behind {is_behind}, there too {is_there_too}, save {n}");
+                dev.save(before, after);
+                dev.go("P");
+                let waits = dev.files.pending().expect("queue");
+                let put = waits.iter().find(|put| put.content_id == cid(after));
+                let put = put.unwrap_or_else(|| panic!("{what}: {waits:?}"));
+                let PendingOp::Replace {
+                    expected_revision, ..
+                } = &put.op
+                else {
+                    panic!("{what}: {put:?}");
+                };
+                if put.written || expected_revision != "1" {
+                    wrong.push(format!(
+                        "{what}: written {}, over {expected_revision}",
+                        put.written
+                    ));
+                }
+                if n == 0 && is_there_too {
+                    let (content, size) = (world.store.seed(foreign), foreign.len() as u64);
+                    let server = &world.server;
+                    server.replace_file("ana", &world.note, &content, size);
+                    dev.replica.set_online(true);
+                    dev.replica.pull();
+                    dev.replica.set_online(false);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A phone replaces a file that has a node and no mark with bytes from elsewhere: it asks, hears
