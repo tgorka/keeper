@@ -233,7 +233,9 @@ describe.each(EXITS)("$place, after $exit", ({ draw, field, leave, isSavedWhenAs
     await settled();
     const it = await field();
     type(it, WORDS);
-    await isOverAtOnce(() => act(async () => void (await leave(it))));
+    await isOverAtOnce(async () => {
+      for (const step of [leave].flat()) await act(async () => void (await step(it)));
+    });
   });
 
   it.each(
