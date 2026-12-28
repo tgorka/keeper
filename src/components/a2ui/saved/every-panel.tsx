@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { NoticeLine } from "./notice-line";
 import type { Notice } from "./panel-bar";
 import { SavedList } from "./saved-list";
 import { SavedRead } from "./saved-read";
@@ -27,6 +28,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
   const [open, setOpen] = useState(true);
   const [row, setRow] = useState<SavedRow | null>(null);
   const [at, setAt] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const states = usePanelStates(null, "", 0);
   // Read when the key comes: the dialog's layer may hold the handler of an earlier drawing.
   const reading = useRef(false);
@@ -39,7 +41,12 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
       <DialogContent
         className="group/pane flex h-[min(640px,80vh)] flex-col gap-3 overflow-hidden p-0 [--pane-ground:var(--popover)] sm:max-w-3xl"
         onEscapeKeyDown={(event) => {
-          // The innermost first: from an open state back to the list.
+          // The innermost first: what is open under a row closes there, then an open state goes back to the list.
+          const from = event.target instanceof Element ? event.target : null;
+          if (from?.closest("[data-saved-list]")?.querySelector("[data-saved-part]")) {
+            event.preventDefault();
+            return;
+          }
           if (!reading.current) return;
           event.preventDefault();
           setRow(null);
@@ -57,12 +64,15 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
             row !== null && "hidden",
           )}
         >
+          <NoticeLine notice={notice} />
           <SavedList
             states={states}
             at={at}
             shown={row === null}
             surfaceId={null}
+            say={setNotice}
             onOpen={(next) => {
+              setNotice(null);
               setAt(rowKey(next));
               setRow(next);
             }}

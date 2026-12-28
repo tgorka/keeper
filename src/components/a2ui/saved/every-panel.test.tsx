@@ -59,7 +59,7 @@ const open = async () => {
 describe("every saved state of this device", () => {
   it("names the panel each is of, and brings one back in its own place", async () => {
     const dialog = await open();
-    const row = await within(dialog).findByRole("button", { name: /When you dismissed it/ });
+    const row = await within(dialog).findByRole("button", { name: /^When you dismissed it/ });
     expect(row).toHaveTextContent(`“${BIRDS_TITLE}”`);
     await act(async () => fireEvent.click(row));
     const here = await within(dialog).findByRole("button", { name: "Restore here" });
@@ -77,7 +77,7 @@ describe("every saved state of this device", () => {
   it("shows the way to a copy where the view in front has no place for panels", async () => {
     primaryViewStore.setState({ view: RIVER_VIEW });
     const dialog = await open();
-    const row = await within(dialog).findByRole("button", { name: /When you dismissed it/ });
+    const row = await within(dialog).findByRole("button", { name: /^When you dismissed it/ });
     await act(async () => fireEvent.click(row));
     const beside = await within(dialog).findByRole("button", { name: "Restore beside" });
     await act(async () => fireEvent.click(beside));
@@ -100,7 +100,7 @@ describe("every saved state of this device", () => {
     });
     await act(async () => void (await dismissA2uiSurface("hostile")));
     const dialog = await open();
-    const rows = await within(dialog).findAllByRole("button", { name: /When you dismissed it/ });
+    const rows = await within(dialog).findAllByRole("button", { name: /^When you dismissed it/ });
     const title = rows
       .flatMap((row) => [...row.querySelectorAll("bdi")])
       .find((one) => {
@@ -113,7 +113,7 @@ describe("every saved state of this device", () => {
     const dialog = await open();
     await act(async () => savedStatesCommand());
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
-    const row = await within(dialog).findByRole("button", { name: /When you dismissed it/ });
+    const row = await within(dialog).findByRole("button", { name: /^When you dismissed it/ });
     await act(async () => fireEvent.click(row));
     await within(dialog).findByRole("button", { name: "Restore beside" });
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });

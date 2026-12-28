@@ -121,5 +121,17 @@ says of such a text whether it may be drawn, and draws it again.
   `No agent is listening to this panel.` over resting buttons; its fields can be used. A copy restored beside a slot's panel is shown in that slot, for the river has no panel strip, and comes back into it by
   the Undo of its dismissal. Restored from the list of every panel over a view without a strip, the notice has `Show`.
 - **Undo is reached by the keyboard.** A `Dismiss` by the keyboard takes its button away, so the focus goes to the notice's `Undo`, which stays while it has it, and from there to the bar of the panel that is back. The pointer moves no focus.
-- **Not here yet.** Who drew the panel (`origin`, Story 2.2), renaming and removing a saved file (2.1), the panel's page and nodes (2.3) and its place on the river's stone (2.4).
+- **The list says what changed (Story 2.1).** Each state is compared with the one before it in its group, on this device: how many values were added, removed or changed, each
+  once and counted as `a2ui.state_check` counts them, and whether the drawing did. What was typed is neither compared nor counted. A state is read once: from it the window makes a
+  number for each value, with a seed of its own at every start, and compares those; no value is held, and after a removal or a new name nothing is read again. The work is cut into
+  pieces of some milliseconds. An unreadable state makes two comparisons `unavailable`. The list of every panel compares nothing, for it would have to bring every file of the drive here.
+- **A new name is a new file name and nothing else.** The time at its head and the ending `.panel.json` stay, so its text stays outside content. A name that is taken is told, not
+  counted up. Kept states have keeper's words for a name and no other.
+- **A removal can be undone where a drive keeps the file, and is asked first where it cannot or where others lose it.** On the person's own drive it is done at once; on a drive others
+  read the question names the file and the drive. Both offer `Undo`, the reversal of the event. A kept state, and a panel that can neither be drawn nor kept (`left`, at the end of the
+  list of every panel), goes for good and is asked about.
+- **An answer that was lost is looked up, and what nobody knows is not told as "not done".** Before a change the server is asked what last became of the file (`files.history`): without
+  a connection nothing is sent, so it is certain that nothing was done. After a lost answer it is asked again; where that fails too, keeper says that it does not know. The removal names
+  the version the person saw, and a file somebody renamed, moved or removed meanwhile is left alone.
+- **Not here yet.** Who drew the panel (`origin`, Story 2.2), the panel's page and nodes (2.3) and its place on the river's stone (2.4).
 - **Status / owner:** the owner asked for it on 2026-12-26, and decided on the same day that a dismissed or deleted panel leaves its last state.

@@ -9,6 +9,7 @@
 
 import type {
   KeptPanel,
+  LeftPanel,
   StateCheckOutput,
   StateExportOutput,
   SurfaceRestoreOutput,
@@ -48,6 +49,8 @@ export interface DeviceStates {
   readonly states: readonly DeviceState[];
   /** How many kept states with the person's typed text a bound took. */
   readonly typedDropped: number;
+  /** The panels that can neither be drawn nor kept; every one of the device, whatever was asked for. */
+  readonly left: readonly LeftPanel[];
 }
 
 /** The kept states of the panel `surfaceId` shows or showed; of every panel for `null`. */
@@ -71,6 +74,7 @@ export async function deviceStates(surfaceId: string | null): Promise<DeviceStat
       typed: kept.has_typed === true,
     })),
     typedDropped: list.typed_dropped ?? 0,
+    left: list.left,
   };
 }
 

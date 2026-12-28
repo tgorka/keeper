@@ -51,7 +51,7 @@ export function rememberSaved(surfaceId: string, ids: readonly string[]): void {
   saved.set(surfaceId, ids);
 }
 
-/** The person deleted the kept state `id`: it made room for nothing. */
+/** The person deleted the kept state `id`: nobody has to tell them that it is gone. */
 export function forgetSaved(id: string): void {
   for (const [surfaceId, ids] of saved) {
     saved.set(
