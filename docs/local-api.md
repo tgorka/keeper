@@ -547,39 +547,68 @@ that only while it starts no window itself, and lets go at once. The whole takes
 | Exit | `status` | What it means |
 | --- | --- | --- |
 | `0` | `safe` | Everything is known, and nothing is in the way. |
-| `3` | `unknown` | It cannot be told: no keeper answered in time, its socket is off, it is too old for the question, a window did not say, or a queue could not be read. Never taken for safe. |
+| `3` | `unknown` | It cannot be told: no keeper answered in time, its socket is off, it is too old for the question, a window did not answer, or a queue could not be read. Never taken for safe. |
 | `5` | `locked` | keeper's data is locked. A locked keeper has nothing open: closing it cuts nothing. |
 | `6` | `recovery` | The same, of data that needs recovery. |
 | `10` | `blocked` | A recording runs, or its files are still being written. |
 | `11` | `blocked` | A sound device is being read. |
-| `12` | `blocked` | Somebody typed text that is not saved, in any window. |
+| `12` | `blocked` | A window holds words that are not safe on this disk, or somebody dictates. |
 | `13` | `blocked` | A transcription a person asked for runs or waits its turn. |
 | `14` | `blocked` | An upload from the Files pane runs. |
 | `15` | `blocked` | Changes wait to be sent, and none of the others is there. |
 
-The code is that of the first kind in this order that is under way; the document has all of them. `10` to `14` are work
-that closing cuts or loses. The changes of `15` are on this device's disk and are sent after the next start, and `15`
-promises that nothing else is in the way: where a change waits and one of the others is unknown, the answer is `3`.
+The code is that of the first kind in this order that is under way; the document has all of them, and says with `null`
+what is not known beside it. `10` to `14` are work that closing cuts or loses. The changes of `15` are on this device's
+disk and are sent after the next start, and `15` promises that nothing else is in the way: where a change waits and one
+of the others is unknown, the answer is `3`.
 
 ```json
 {"status":"blocked","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":2,"unsaved_drafts":0,"uploads":0},"waits":[{"files":3,"folders":0,"graph":0,"jobs":0,"outbox":1,"live_drafts":0}]}
 ```
 
 - A fact that is not known is `null`.
-- `unsaved_files` are texts of files, pages, graph nodes, recordings and transcripts that nobody saved;
-  `unsaved_drafts` are session texts, threads, message edits, files not sent with a message, approval edits and a room
-  that is not made yet. They are the counts the quit question goes by. What is typed into a field that keeps nothing
-  (the name of a new group, a setting) is not counted.
+- `unsaved_files` and `unsaved_drafts` are what the windows hold at that moment and this disk has not. Each window is
+  asked anew and counts itself; one that does not answer within 0.7 s makes both `null`. Asking writes nothing. The
+  quit question goes by the same facts, once every window has written what it can. Counted are:
+  - what somebody has still to save or to send, also where a copy of it is on the disk for a crash: files, passage
+    comments, graph nodes, notes, details and transcripts of recordings, rules for agents (`unsaved_files`); texts of
+    agent sessions, threads, message edits, files not sent with a message, changes to messages waiting for approval and
+    a new room (`unsaved_drafts`);
+  - any other field somebody typed in, as the name of a new topic or a setting, until it is saved, sent or on the disk
+    (`unsaved_drafts`);
+  - what the disk refused: a note together with the copy of its words, a chat's draft, a Keeperbook page. A text that
+    the disk refused of a window that is closed by now is counted too;
+  - a write that is still under way. What a page gives to the browser's store counts for a second, since WebKit has it
+    on the disk half a second later and tells nobody;
+  - a dictation, while keeper listens and until the words are text (`unsaved_drafts`).
+- Not counted is what is on this disk already and is offered again after the next start: a note that is not saved yet, a
+  chat's draft, a message in a room. Nor what no window has any more: the words of a form that was closed, and a setting
+  that is saved as the person leaves its field and whose saving then failed.
+- A transcription that begins by itself after a recording, on a Mac, is not in `transcription`: it is made again from
+  the recording. Chat messages waiting to be sent are on the disk, and in none of these counts.
 - `waits` has one entry for each domain this device works in, without its name: file changes, changes in the drives'
   folders, graph changes, jobs, commits, and live files that owe their server something. A file change counts until the
   server has its bytes, also while it pauses after a refusal or nobody said what became of it. One change can be in two
   of these counts. Domains that are not in the socket's reach are in it too. A domain that should be open and is not has
   six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
 - `folders` is what the last look at the drives' folders found and could not send, a deletion and a move too. What only
-  a person can settle, as a name the drive cannot have, is not in it. It is `null` until keeper has looked, which it
-  cannot before the server has answered once since keeper's start, and while its last look failed.
-- Behind the window's lock page nothing can be typed, so such a window holds nothing, but for a text the disk refused.
+  a person can settle, as a name the drive cannot have, is not in it. It is `null` until keeper has looked through them
+  once to the end, which takes its time in a large folder and cannot begin before the server has answered once since
+  keeper's start, and while its last look failed.
+- Behind the window's lock page nothing can be typed. A window that stands there still cannot answer, and is not known.
 - The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
+
+#### What `3` and `15` mean in ordinary use
+
+Both are common, and neither says that something is wrong. A script that asks has to give a person a plain way on for
+each of them, and must not stop at a code that they cannot change.
+
+- `15`: this device has changes that the server has not. It is offline, or sends them just now. Nothing is lost by
+  closing keeper; other devices see the changes only after keeper has run here again. Say so, and let the person go on or
+  wait.
+- `3`: most often keeper is not running or its socket is off. For some time after its start it also has not looked
+  through every folder yet, and a window that the system put to sleep does not answer in time. Asked again it may say
+  more. Where it does not, let the person look for themselves, close keeper themselves, or go on at their own word.
 
 #### Before an installation
 
