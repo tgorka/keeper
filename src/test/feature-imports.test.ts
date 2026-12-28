@@ -51,6 +51,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the one fold for a list that can outgrow its card, under the global folded/unfolded sizes",
   "layout/sync-status-mark": "the one mark for a file's sync state, wherever a file is listed",
   "sync/conflict-copies": "the sync feature's published wording and constants for conflict copies",
+  coming:
+    "what says that something is on its way, or was not read: one sign after one time for whatever loads late (D-123, all-in-river story 4.5)",
   "context-view/share-selection":
     "the shared consent and selection controls for paired Atlas, Journey and Notes views",
   "a2ui/lazy-surface":
@@ -288,7 +290,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(59);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(60);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {
