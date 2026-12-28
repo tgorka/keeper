@@ -5408,8 +5408,8 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let mut raw_q: Vec<Value> =
         serde_json::from_slice(&std::fs::read(&layout.queue_file).expect("queue")).expect("json");
     let mut legacy_q = raw_q[0].clone();
-    legacy_q["request_id"] = json!("01LEGACY000000000000000000");
-    legacy_q["op"]["entry_id"] = json!("01LEGACYENTRY0000000000000");
+    legacy_q["request_id"] = json!("01J00000000000000000000001");
+    legacy_q["op"]["entry_id"] = json!("01J00000000000000000000002");
     legacy_q["op"]["name"] = json!("legacy-stale.txt");
     legacy_q.as_object_mut().expect("obj").remove("membership");
     raw_q.push(legacy_q);
