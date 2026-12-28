@@ -574,81 +574,57 @@ describe("stone tag filter autocomplete and negation UI", () => {
     ).toMatchObject([{ key: "-#work", label: "−#work", excluded: true }]);
   });
 
-  it("preserves typed text and focus across the cold-load fallback -> TagInput upgrade, and stays usable if FACE_FILTER fails", async () => {
-    const t = rig({
-      domains: [RIVER_DOMAIN],
-      answer: (op, inp) => {
-        if (op !== "graph.vocabulary") return undefined;
-        const domain = (inp as { target: { domain: string } }).target.domain;
-        return vocabOf(domain, [
-          { text: "recording/silence", count: 4 },
-          { text: "work", count: 2 },
-        ]);
-      },
-    });
+  it("searches before the bar's chips are here, and says so when they do not come", async () => {
+    const t = rig({ domains: [RIVER_DOMAIN] });
     const real = FACE_FILTER.get();
     expect(real).not.toBeNull();
-    let ready = false;
-    const listeners = new Set<() => void>();
-    let resolveLoad: (() => void) | null = null;
-    vi.spyOn(FACE_FILTER, "get").mockImplementation(() => (ready ? real : null));
-    vi.spyOn(FACE_FILTER, "subscribe").mockImplementation((cb) => {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
+    let here = false;
+    const heard = new Set<() => void>();
+    vi.spyOn(FACE_FILTER, "get").mockImplementation(() => (here ? real : null));
+    vi.spyOn(FACE_FILTER, "subscribe").mockImplementation((changed) => {
+      heard.add(changed);
+      return () => heard.delete(changed);
     });
-    vi.spyOn(FACE_FILTER, "load").mockImplementation(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveLoad = resolve;
-        }),
-    );
+    const load = vi.spyOn(FACE_FILTER, "load").mockRejectedValueOnce(new Error("offline"));
+    const chips = () => screen.queryByRole("group", { name: "Where to search" });
 
-    const { unmount } = render(<RiverView />);
-    await waitFor(() => expect(stoneButton(RIVER_IDS.root)).toBeInTheDocument());
-
-    // Unfold search bar while FACE_FILTER is still loading -> fallback AddChip renders.
-    const bar = screen.getByRole("searchbox");
-    fireEvent.click(bar);
-    const fallback = screen.getByRole("textbox", { name: "Only with a tag" }) as HTMLInputElement;
-    fallback.focus();
-    fireEvent.focus(fallback);
-    fireEvent.change(fallback, { target: { value: "-rec" } });
-    fallback.setSelectionRange(4, 4);
-    expect(fallback).toHaveFocus();
-
-    // Finish loading FACE_FILTER: TagInput replaces AddChip keeping typed `-rec`, focus, and opens the popover!
-    await act(async () => {
-      ready = true;
-      resolveLoad?.();
-      for (const cb of listeners) cb();
-    });
-    const upgraded = screen.getByRole("combobox", { name: "Only with a tag" }) as HTMLInputElement;
-    expect(upgraded).toHaveFocus();
-    expect(upgraded).toHaveValue("-rec");
-    expect(upgraded.selectionStart).toBe(4);
-    expect(
-      await screen.findByRole("option", { name: "Exclude #recording/silence, 4" }),
-    ).toBeInTheDocument();
-    expect(document.querySelector("search.journey-search")).toHaveAttribute("data-state", "open");
-    unmount();
-
-    // If FACE_FILTER.load() rejects, manual tag entry via AddChip fallback still works cleanly.
-    ready = false;
-    vi.spyOn(FACE_FILTER, "load").mockRejectedValue(new Error("offline"));
     render(<RiverView />);
     await waitFor(() => expect(stoneButton(RIVER_IDS.root)).toBeInTheDocument());
-    const degradedBar = screen.getByRole("searchbox");
-    fireEvent.click(degradedBar);
-    const degraded = screen.getByRole("textbox", { name: "Only with a tag" });
-    fireEvent.change(degraded, { target: { value: "-work" } });
-    fireEvent.keyDown(degraded, { key: "Enter" });
-    expect(
-      screen.getByRole("button", { name: "Exclude #work — click to include" }),
-    ).toBeInTheDocument();
-    fireEvent.change(degradedBar, { target: { value: "harbor" } });
-    fireEvent.keyDown(degradedBar, { key: "Enter" });
-    await waitFor(() =>
-      expect(searches(t)[searches(t).length - 1]?.excluded_tags).toEqual(["work"]),
+    expect(load).not.toHaveBeenCalled();
+    const bar = screen.getByRole("searchbox");
+    fireEvent.click(bar);
+    expect(await screen.findByText("keeper could not open the filters. Try again.")).toBeVisible();
+    expect(chips()).toBeNull();
+    fireEvent.change(bar, { target: { value: "harbor" } });
+    fireEvent.keyDown(bar, { key: "Enter" });
+    await waitFor(() => expect(searches(t)[searches(t).length - 1]?.text).toBe("harbor"));
+
+    // The next unfolding asks again; the field keeps the cursor when they come.
+    let come = () => {};
+    load.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          come = resolve;
+        }),
     );
+    fireEvent.keyDown(bar, { key: "Escape" });
+    await waitFor(() =>
+      expect(document.querySelector("search.journey-search")).not.toHaveAttribute(
+        "data-state",
+        "open",
+      ),
+    );
+    fireEvent.click(screen.getByRole("searchbox"));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("keeper could not open the filters. Try again.")).toBeNull();
+    screen.getByRole("searchbox").focus();
+    await act(async () => {
+      here = true;
+      come();
+      for (const changed of heard) changed();
+    });
+    expect(chips()).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Only with a tag" })).toBeInTheDocument();
+    expect(screen.getByRole("searchbox")).toHaveFocus();
   });
 });

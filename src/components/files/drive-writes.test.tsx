@@ -370,6 +370,25 @@ describe("an open drive in Files", () => {
     expect(mock.run).toHaveBeenCalledTimes(1);
   });
 
+  it("takes an upload back while it is planned, and sends nothing of it", async () => {
+    mock.dialog.mockResolvedValue(PICKS);
+    let planned: (plan: UploadPlanVm) => void = () => {};
+    mock.plan.mockImplementation(
+      () =>
+        new Promise<UploadPlanVm>((done) => {
+          planned = done;
+        }),
+    );
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
+    const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    fireEvent.click(within(panel).getByRole("button", { name: CANCEL_LABEL }));
+    await act(async () => planned(PLAN));
+    expect(screen.queryByRole("region", { name: UPLOAD_LABEL })).toBeNull();
+    expect(mock.run).not.toHaveBeenCalled();
+  });
+
   it("shows a refused upload's reason and sends nothing", async () => {
     mock.dialog.mockResolvedValue(PICKS);
     mock.plan.mockResolvedValue({
