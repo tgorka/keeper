@@ -554,6 +554,29 @@ describe("a save that does not end well", () => {
     ).toBeVisible();
   });
 
+  it("says that its name is taken where another file has it, and offers another save", async () => {
+    await strip();
+    drive.nextPut("silent");
+    await saveNamed("At sunrise");
+    await screen.findByRole("alert");
+    drive.setSilent(false);
+    const [path = ""] = drive.waiting();
+    drive.write("harbor", path, "somebody else's");
+    const before = puts();
+    await press("Send again");
+    expect(
+      await screen.findByText(
+        /^Another file has this name on Harbor, so it cannot be sent again\./,
+      ),
+    ).toHaveTextContent("Save another instead.");
+    expect(screen.getByRole("alert")).toHaveTextContent(UNKNOWN);
+    expect(screen.queryByText(/It is sent under the same name/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    expect(puts()).toBe(before);
+    await press("Save another");
+    expect(await form()).toBeInTheDocument();
+  });
+
   it("only looks for it where its readers changed since", async () => {
     await strip();
     drive.nextPut("silent");

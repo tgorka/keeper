@@ -90,6 +90,8 @@ type Asked =
       readonly kind: "open";
       readonly open: OpenSave;
       readonly kept: boolean;
+      /** Another file has its name there. */
+      readonly taken: boolean;
       readonly why: string | null;
     }
   /** No drive takes it, and it could not be kept here either. */
@@ -214,7 +216,7 @@ export function SaveForm({
   /** Says what became of a file that was sent. */
   const tell = async (end: SaveEnd, why: string | null) => {
     if (end.kind === "unknown") {
-      if (alive.current) show({ kind: "open", open: end.open, kept: false, why });
+      if (alive.current) show({ ...end, kind: "open", kept: false, why });
       else sayLate(notKnown(end.open));
       return;
     }
@@ -227,7 +229,8 @@ export function SaveForm({
   /** Looks for `open` as the form comes up, and sends nothing: the person pressed for a question. */
   const lookFor = async (open: OpenSave, kept: boolean) => {
     const end = await askAgain(filesOf(coreClient(), open.place), open, false);
-    if (end.kind !== "saved") return show({ kind: "open", open, kept, why: null });
+    if (end.kind === "unknown") return show({ ...end, kind: "open", kept, why: null });
+    if (end.kind !== "saved") return tell(end, null);
     letSaveBe(surfaceId);
     // Where this device was their last word, they are about another state now.
     return kept ? question(isSaved(end)) : tell(end, null);
@@ -266,7 +269,7 @@ export function SaveForm({
     }
     if (end.kind !== "unknown") return tell(end, null);
     if (kept) keptInstead(surfaceId);
-    if (alive.current) show({ kind: "open", open, kept, why });
+    if (alive.current) show({ ...end, kind: "open", kept, why });
     else sayLate(notKnown(open));
   };
 
@@ -396,6 +399,7 @@ export function SaveForm({
       <SaveOpen
         open={asked.open}
         kept={asked.kept}
+        taken={asked.taken}
         why={asked.why}
         failed={failed}
         busy={saving}

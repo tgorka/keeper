@@ -180,7 +180,7 @@ describe("a put of which it is not known what became (D-125)", () => {
     const open = unknown(await saveState(files, ask()));
     drive.setSilent(false);
     const before = drive.calls.length;
-    expect(await askAgain(files, open, false)).toEqual({ kind: "unknown", open });
+    expect(await askAgain(files, open, false)).toEqual({ kind: "unknown", open, taken: false });
     expect(drive.calls.slice(before).map(({ operation }) => operation)).toEqual(["files.ls"]);
     drive.flush();
     expect(await askAgain(files, open, false)).toMatchObject({ kind: "saved" });
@@ -193,7 +193,11 @@ describe("a put of which it is not known what became (D-125)", () => {
     const open = unknown(await saveState(files, ask()));
     drive.setSilent(false);
     drive.write("harbor", open.path, textOfPanel(PANEL, 2));
-    expect((await askAgain(files, open, true)).kind).toBe("unknown");
+    const before = drive.calls.length;
+    for (const maySend of [false, true]) {
+      expect(await askAgain(files, open, maySend)).toEqual({ kind: "unknown", open, taken: true });
+    }
+    expect(drive.calls.slice(before).map(({ operation }) => operation)).not.toContain("files.put");
     drive.flush();
     const end = await askAgain(files, open, true);
     expect(end).toMatchObject({ kind: "saved", state: { path: expect.stringContaining("copy") } });

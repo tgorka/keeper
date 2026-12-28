@@ -203,8 +203,11 @@ export type SaveEnd =
       /** The server refused it and it stays in the queue all the same: why, `""` where nobody says. */
       readonly refused: string | null;
     }
-  /** It may be on the drive, in the queue or nowhere; {@link askAgain} asks. */
-  | { readonly kind: "unknown"; readonly open: OpenSave };
+  /**
+   * It may be on the drive, in the queue or nowhere; {@link askAgain} asks. `taken`: another file has its very
+   * name there, so it cannot be sent again.
+   */
+  | { readonly kind: "unknown"; readonly open: OpenSave; readonly taken: boolean };
 
 const fold = (name: string) => name.normalize("NFC").toLowerCase();
 
@@ -284,7 +287,7 @@ async function attempt(
     queued: how.queued ?? false,
     refused: how.refused ?? null,
   });
-  const unknown: SaveEnd = { kind: "unknown", open };
+  const unknown: SaveEnd = { kind: "unknown", open, taken: false };
   /** Looks for it on the drive; a drive that cannot be looked at says nothing. */
   const look = () =>
     findOwn(files, open).catch((error: unknown) => {
@@ -316,7 +319,7 @@ async function attempt(
     if (refusal.kind !== "exists") return unknown;
     // The first time these bytes were sent, and to a name that has another's: nothing of them is there.
     if (!sent) return "taken";
-    return own === null ? waiting({}) : unknown;
+    return own === null ? waiting({}) : { ...unknown, taken: own === "taken" };
   }
 }
 
@@ -356,7 +359,7 @@ export async function askAgain(
     const state: FileState = { from: "drive", id: own.id, place, name, at, path: own.path };
     return { kind: "saved", place, state };
   }
-  const unknown: SaveEnd = { kind: "unknown", open };
+  const unknown: SaveEnd = { kind: "unknown", open, taken: own === "taken" };
   if (!maySend || own === "taken") return unknown;
   const end = await send(files, open, true);
   return end === "taken" ? unknown : end;
