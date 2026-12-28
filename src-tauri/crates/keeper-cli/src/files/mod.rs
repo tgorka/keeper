@@ -1111,9 +1111,18 @@ fn through(
     {
         return Err(refused(shut::refused()));
     }
-    door.without(&args.url, source, answer()?)
-        .map_err(unknown)?
-        .ok_or_else(|| refused(shut::refused()))
+    // Why it did not go may name a file as well as an answer does.
+    let (answer, is_done) = match answer() {
+        Ok(answer) => (answer, true),
+        Err(why) => (why, false),
+    };
+    let told = door.without(&args.url, source, answer).map_err(unknown)?;
+    let told = told.ok_or_else(|| refused(shut::refused()))?;
+    if is_done {
+        Ok(told)
+    } else {
+        Err(told)
+    }
 }
 
 /// A verb not on the catalogue yet, on its own opened domain, as 116.4's
@@ -1179,18 +1188,28 @@ fn run(args: &Args, command: &Command) -> Value {
             ),
         };
         let door = shut::door(&args.state, vec![judged]);
-        let mut answer = through(args, &source, &door, command, || {
-            let mut answer = answer(&files, command)?;
-            if let Some(flush_error) = flush_error {
-                answer["flush_error"] = flush_error;
+        let mut saves = json!({"flushed": flushed});
+        if let Some(flush_error) = flush_error {
+            saves["flush_error"] = flush_error;
+        }
+        // What the round did is about files nobody asked for here, and a number tells of them, too.
+        if let Some(Err(round_error)) = round {
+            saves["round_error"] = round_error;
+        }
+        let unknown = |error: ReplicaError| failure("replica", &error.to_string());
+        let saves = door.without(&args.url, &source, saves).map_err(unknown)?;
+        let saves = saves.and_then(|saves| saves.as_object().cloned());
+        // What became of the saves that waited is said once, so with a refusal as well.
+        let said = |mut answer: Value| {
+            if let (Some(answer), Some(saves)) = (answer.as_object_mut(), saves) {
+                answer.extend(saves);
             }
-            // What it did is about files nobody asked for here, and a number tells of them, too.
-            if let Some(Err(round_error)) = round {
-                answer["round_error"] = round_error;
-            }
-            answer["flushed"] = json!(flushed);
-            Ok(answer)
-        })?;
+            answer
+        };
+        let mut answer = match through(args, &source, &door, command, || answer(&files, command)) {
+            Ok(answer) => said(answer),
+            Err(why) => return Err(said(why)),
+        };
         answer["ok"] = json!(true);
         answer["at"] = at;
         Ok::<Value, Value>(answer)

@@ -23,7 +23,7 @@ use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
 use crate::told::{
     all_ids, cmp_decimal, filter_evidence_snapshot, filter_files_history, is_canonical_decimal,
-    is_positive_decimal, prev_decimal, sent_entries, validate_event_ops, validate_history_event,
+    is_positive_decimal, prev_decimal, sent_ids, validate_event_ops, validate_history_event,
     EntryHistory, HistoryQuery, HistoryReplay, Sight,
 };
 use crate::{let_in, Agreement};
@@ -533,9 +533,22 @@ impl Door {
         self.look(server, source, |sight| sight.without(answer))
     }
 
+    /// Whether the entry `id` is private for certain, and not only unread or not here.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn is_private(
+        &self,
+        server: &str,
+        source: &Source,
+        id: &str,
+    ) -> Result<bool, ReplicaError> {
+        self.look(server, source, |sight| sight.hidden.private.contains(id))
+    }
+
     /// What was just sent from here is mostly unread yet: read it for a moment, to tell of it.
     fn read_sent(&self, server: &str, source: &Source, answer: &Value) -> Result<(), ReplicaError> {
-        let sent = sent_entries(answer);
+        let sent = sent_ids(answer);
         if sent.is_empty() {
             return Ok(());
         }
@@ -2403,7 +2416,7 @@ impl Lesser {
             for (eid, cid, roles, size) in &checked_contents {
                 let is_known = roles.is_none() || self.door.judged.has(cid);
                 // What is known needs no further look.
-                let is_shut = hidden.entries.contains(eid) && !hidden.waiting.contains(eid);
+                let is_shut = hidden.private.contains(eid);
                 let is_open = self.is_open_text(&hidden, cid, *roles, *size);
                 if is_shut || (is_known && is_open == Some(false)) {
                     return Err(private());

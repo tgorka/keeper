@@ -33,6 +33,9 @@
 //!   folder for keeper's own `left-out` beside its state, outside the served
 //!   tree (this user's only, never walked or served), where the bytes keeper put there are removed and
 //!   anything else — a local edit — is kept;
+//! - behind a door ([`Files::behind`]) a file here that became private goes the
+//!   same way, and is named nowhere: not in the report, not in an `anomaly:` line;
+//!   one that nobody can tell of now stays, unnamed as well;
 //! - the reserved device-log drive is never kept (ruling 58).
 //!
 //! What the record cannot see: a filesystem whose timestamps are coarser
@@ -137,6 +140,26 @@ pub struct KeepReport {
     pub kept_aside: Vec<String>,
     pub refused: Vec<LocalRefusal>,
     pub failed: Vec<(String, String)>,
+}
+
+impl KeepReport {
+    /// Of a pass over `drive` in `folder` that did nothing yet.
+    fn of(drive: &str, folder: &Path) -> Self {
+        Self {
+            drive: drive.to_owned(),
+            folder: folder.to_owned(),
+            relocated: false,
+            arrived: Vec::new(),
+            left_out: Vec::new(),
+            local_edits: Vec::new(),
+            conflict_copies: Vec::new(),
+            rehashed: Vec::new(),
+            removed: Vec::new(),
+            kept_aside: Vec::new(),
+            refused: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
 }
 
 /// How a held file stands against its row.
@@ -256,18 +279,8 @@ impl Files {
         }
         self.follow_drive(&drive)?;
         let mut report = KeepReport {
-            drive: drive.clone(),
-            folder: rule.folder.clone(),
             relocated,
-            arrived: Vec::new(),
-            left_out: Vec::new(),
-            local_edits: Vec::new(),
-            conflict_copies: Vec::new(),
-            rehashed: Vec::new(),
-            removed: Vec::new(),
-            kept_aside: Vec::new(),
-            refused: Vec::new(),
-            failed: Vec::new(),
+            ..KeepReport::of(&drive, &rule.folder)
         };
         self.check_held(&drive, &rule.folder, &generation, &mut report)?;
         for pinned in self.sync_pins_in(Some(&drive), &mut |_| {})? {
@@ -371,8 +384,16 @@ impl Files {
             };
             let upstream_moved =
                 live.is_some_and(|entry| entry.content_id.as_deref() != Some(&row.content_id));
+            // Nothing the door leaves out is named, whatever becomes of it.
+            let is_untold = self.lesser && entry.is_none();
+            let is_shut = is_untold && self.is_shut(&row.entry_id)?;
+            let mut untold = KeepReport::of(&report.drive, &report.folder);
+            let report = match is_untold {
+                true => &mut untold,
+                false => &mut *report,
+            };
             let held = self.held(&row, &path, &dir, &leaf, generation, report)?;
-            if labelled.contains(&row.entry_id) {
+            if is_shut || labelled.contains(&row.entry_id) {
                 if matches!(held, Held::Gone) {
                     continue;
                 }
@@ -386,6 +407,9 @@ impl Files {
                         report.kept_aside.push(path);
                     }
                     Aside::Stayed => {
+                        if is_untold {
+                            tracing::warn!(drive, "files keep: a file could not be taken out of the folder; the next pass tries again");
+                        }
                         report.failed.push((
                             path,
                             "a labelled file could not be taken out of the folder".to_owned(),

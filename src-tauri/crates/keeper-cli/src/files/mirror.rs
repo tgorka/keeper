@@ -120,8 +120,8 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
             WAIT
         };
         arrived(&source, &files, &mirror.drive, wait)?;
-        // The server took this client id for the token's, and gives one that begins so to a
-        // connection's runner alone.
+        // The server took this client id for the token's. Whoever pairs a device gets one that
+        // begins with their own name, and a runner's name alone begins so.
         if !args.client.starts_with(RUNNER) {
             let door = shut::door_over(
                 &args.state,
@@ -132,7 +132,12 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
             let unknown = |e: keeper_ports::ReplicaError| failure("replica", &e.to_string());
             door.read_drive(&args.url, &source, &mirror.drive, READS)
                 .map_err(unknown)?;
-            let folder = json!({"entry": mirror.to});
+            // By its path: under its id a file that was deleted there would count as well.
+            let (drive, path) = files
+                .resolve(&keeper_files::Target::Entry(mirror.to.clone()))
+                .and_then(|folder| files.path_of(&folder))
+                .map_err(|e| files_failure(&e))?;
+            let folder = json!({"drive": drive, "path": path});
             if door
                 .names(&args.url, &source, &folder, true)
                 .map_err(unknown)?

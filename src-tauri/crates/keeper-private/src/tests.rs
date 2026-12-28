@@ -5348,25 +5348,67 @@ fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
         json!({"entry_id": id(entry), "content_id": content_id(text.as_bytes()),
             "outcome": "sent", "size": text.len()})
     };
-    let gone = content_id(b"Words nobody has.\n");
-    world.named("dgone", "gone.md", "root", "Words nobody has.\n", false);
-    world.shelf.there.lock().expect("there").remove(&gone);
+    world.folder("dfolder", "root", "Shut");
+    world.named("dwithin", "within.md", "dfolder", "Words.\n", true);
+    for (table, row) in shut("dfolder") {
+        world.tables.put(&table, row);
+    }
+    world.folder("dtalk", "root", "Talk");
+    world.named(
+        "dsaid",
+        "manifest.json",
+        "dtalk",
+        r#"{"title":"away"}"#,
+        false,
+    );
+    world.named("dheard", "transcript.md", "dtalk", "Words heard.\n", false);
+    world.named("dboard", "board.png", "dtalk", "sound", true);
+    world.named("dboth", "both.md", "root", "Words of one.\n", false);
+    world.named(
+        "dcopy",
+        "both.copy.md",
+        "root",
+        "Words of the other.\n",
+        false,
+    );
+    let mut copy = sent("dcopy", "Words of the other.\n");
+    copy["outcome"] = json!("conflict_copy");
+    copy["conflict"] = json!({"of": id("dboth"), "entry_id": id("dcopy"), "name": "both.copy.md"});
     let open = sent("dopen", "Words.\n");
     let read_now = sent("daway", "Words nobody read here.\n");
     let answer = json!({"flushed": [
         open,
         sent("dshut", "Words. #private\n"),
         read_now,
-        sent("dgone", "Words nobody has.\n"),
+        // Under way, and nobody can tell yet: a silence later on would say what it was.
         sent("nobody", "Words nobody has either.\n"),
         sent("nobody", "Words. #private\n"),
+        // The text is open and lies in a private folder.
+        {"entry_id": id("dwithin"), "content_id": content_id(b"Words.\n"), "size": 7,
+            "outcome": "accepted"},
+        // Its folder is a recording nobody has read yet.
+        {"entry_id": id("dboard"), "content_id": content_id(b"sound"), "size": 5,
+            "outcome": "accepted"},
+        // Which file it is a copy of is read for it as well.
+        copy,
         // A save that is lost is said, and not which one it was.
         {"entry_id": id("nobody"), "content_id": content_id(b"a"), "size": 1,
             "outcome": "dropped", "dropped": "source_gone"},
     ], "drive": "notes"});
     let told = world.door.without(SERVER, &world.source, answer);
     let lost = json!({"outcome": "dropped", "dropped": "source_gone"});
-    let untold = json!({"outcome": "sent"});
-    let expected = json!({"flushed": [open, read_now, untold, untold, lost], "drive": "notes"});
+    let untold = json!({"outcome": "accepted"});
+    let expected = json!({"flushed": [open, read_now, untold, copy, lost], "drive": "notes"});
+    assert_eq!(told.expect("the rows are read"), Some(expected));
+
+    // One that cannot be read now: how it went is told, and not of which file.
+    let gone = content_id(b"Words nobody has.\n");
+    world.named("dgone", "gone.md", "root", "Words nobody has.\n", false);
+    world.shelf.there.lock().expect("there").remove(&gone);
+    let mut away = sent("dgone", "Words nobody has.\n");
+    away["outcome"] = json!("accepted");
+    let away = json!({"flushed": [away, sent("dgone", "Words nobody has.\n")]});
+    let told = world.door.without(SERVER, &world.source, away);
+    let expected = json!({"flushed": [{"outcome": "accepted"}]});
     assert_eq!(told.expect("the rows are read"), Some(expected));
 }

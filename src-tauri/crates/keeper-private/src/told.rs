@@ -51,6 +51,9 @@ const SENT: &str = "flushed";
 const FAILED: [&str; 2] = ["flush_error", "round_error"];
 /// How a save ends that is lost: that is said also where it cannot be said which one it was.
 const LOST: [&str; 2] = ["dropped", "refused"];
+/// How one is on its way: of a file nobody can tell yet nothing is said before it has come back,
+/// for what is silent then would be known to be private.
+const UNDER_WAY: [&str; 2] = ["queued", "sent"];
 
 /// The longest text looked at for being a path.
 const LONGEST_PATH: usize = 4096;
@@ -74,13 +77,14 @@ pub(crate) fn ids(text: &str) -> Vec<&str> {
     whole.into_iter().chain(parts).collect()
 }
 
-/// The entries of the reports in `answer` of what was sent ([`SENT`]).
-pub(crate) fn sent_entries(answer: &Value) -> HashSet<String> {
-    let reports = answer.get(SENT).and_then(Value::as_array);
-    let entries = reports.into_iter().flatten();
-    entries
-        .filter_map(|report| report.get("entry_id")?.as_str().map(str::to_owned))
-        .collect()
+/// Every id in the reports in `answer` of what was sent ([`SENT`]): the file, and the one it is a
+/// conflict copy of or was made anew for.
+pub(crate) fn sent_ids(answer: &Value) -> HashSet<String> {
+    let mut found = HashSet::new();
+    if let Some(reports) = answer.get(SENT) {
+        all_ids(reports, &mut found);
+    }
+    found
 }
 
 /// Every id anywhere in `value`.
@@ -410,7 +414,8 @@ impl Sight<'_> {
             if let Some(why) = why {
                 told.insert("dropped".to_owned(), Value::from(why));
             }
-            let is_said = LOST.contains(&outcome) || !self.is_known_private(report);
+            let is_said = LOST.contains(&outcome)
+                || !(UNDER_WAY.contains(&outcome) || self.is_known_private(report));
             is_said.then_some(Value::Object(told))
         };
         let Value::Array(reports) = reports else {
@@ -426,10 +431,7 @@ impl Sight<'_> {
     /// Whether the file a report is of is private, and not only unread or not here yet.
     fn is_known_private(&self, report: &Value) -> bool {
         let of = |key: &str| report.get(key).and_then(Value::as_str);
-        let is_shut = |entry: &str| {
-            self.hidden.entries.contains(entry) && !self.hidden.waiting.contains(entry)
-        };
-        of("entry_id").is_some_and(is_shut)
+        of("entry_id").is_some_and(|entry| self.hidden.private.contains(entry))
             || of("content_id").is_some_and(|content| self.judged.open(content) == Some(false))
     }
 

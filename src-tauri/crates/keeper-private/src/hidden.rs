@@ -166,8 +166,9 @@ pub(crate) struct Hidden {
     pub(crate) paths: HashMap<String, HashMap<String, String>>,
     /// Live files left out for being unread and for nothing else.
     pub(crate) unread: Vec<Unread>,
-    /// The same, and the deleted ones.
-    pub(crate) waiting: HashSet<String>,
+    /// The entries left out for good: marked, or private with something marked, whatever else is
+    /// unread. What is left out and not here may turn out to be open.
+    pub(crate) private: HashSet<String>,
     /// The nodes of each unread file.
     pub(crate) of_entry: HashMap<String, Vec<String>>,
     /// Judgement-independent snapshot metadata shared from `Rows`.
@@ -320,10 +321,11 @@ impl Hidden {
                 .filter(|(_, entry)| is_out(entry) || !entries.contains_key(entry.as_str()))
                 .map(|(room, _)| room.clone())
                 .collect(),
-            waiting: waits
+            private: rows
+                .entries
                 .iter()
-                .filter(|(at, _)| !private[*at])
-                .map(|(_, entry)| entry.id.clone())
+                .filter(|entry| ways.of.get(&*entry.id).is_some_and(|at| private[*at]))
+                .map(|entry| entry.id.clone())
                 .collect(),
             unread: waits
                 .into_iter()
