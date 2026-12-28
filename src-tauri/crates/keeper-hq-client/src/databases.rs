@@ -171,6 +171,22 @@ pub fn files_states(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(states)
 }
 
+/// The [`files_state`] of `actor` in every database of `server` that has one here, by its name, also
+/// of those the person left. What cannot be read, or is reached through a link, is left out.
+#[must_use]
+pub fn files_states_of(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<(String, PathBuf)> {
+    let entries = std::fs::read_dir(server_dir(data_dir, server));
+    let names = entries.into_iter().flatten().flatten();
+    let mut states: Vec<_> = names
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_safe_replica_path(data_dir, server, name, actor))
+        .map(|name| (name.clone(), files_state(data_dir, server, &name, actor)))
+        .filter(|(_, state)| state.is_dir())
+        .collect();
+    states.sort();
+    states
+}
+
 /// The graph query projection of one database's replica of `actor`: beside
 /// the replica, under the same trusted server/database/actor identity, never
 /// a caller-chosen path and never inside Syncular's own file. Forgetting the

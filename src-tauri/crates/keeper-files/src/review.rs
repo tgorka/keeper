@@ -131,12 +131,14 @@ impl Files {
                     .transfer
                     .as_ref()
                     .ok_or_else(|| FilesError::Offline("no transfer for upload".to_owned()))?;
-                let uploaded = match transfer.upload_proposal(
+                let uploaded = transfer.upload_proposal(
                     file,
                     Some(keeper_files_api::names::media_type(place(&op).1)),
                     op.upload_target(),
                     &mut |_| {},
-                ) {
+                );
+                self.sweep_after_upload();
+                let uploaded = match uploaded {
                     Ok(uploaded) => uploaded,
                     Err(error) if matches!(&error, keeper_ports::ReplicaError::Remote { code, .. } if code == keeper_ports::transfer::PLACEMENT_PENDING) => {
                         return Err(error.into())
@@ -469,7 +471,7 @@ impl Files {
                 proposal_id: &revision.proposal_id,
                 proposal_revision: &revision.revision,
             };
-            match transfer.download_file(&content_id, reference, size, &file, &mut |_| {}) {
+            match self.download(&**transfer, &content_id, reference, size, &mut |_| {})? {
                 Ok(_) => {}
                 Err(error) if unreachable(&error) => {
                     return Err(FilesError::Offline(error.to_string()));

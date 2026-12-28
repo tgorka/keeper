@@ -764,19 +764,17 @@ impl Files {
             }
             _ => true,
         };
-        let uploaded = match self.transfer.as_ref().filter(|_| may_go) {
-            Some(transfer) => match transfer.stage_put(
-                file,
-                Some(keeper_files_api::names::media_type(place(&op).1)),
-                op.upload_target(),
-                None,
-                progress,
-            ) {
-                Ok(uploaded) => Some(uploaded),
-                Err(_) if !still() => return Ok(changed(&op, String::new(), 0)),
-                Err(error) if unreachable(&error) => None,
-                Err(error) => return Err(error.into()),
-            },
+        let staged = self.transfer.as_ref().filter(|_| may_go).map(|transfer| {
+            let media = Some(keeper_files_api::names::media_type(place(&op).1));
+            let staged = transfer.stage_put(file, media, op.upload_target(), None, progress);
+            self.sweep_after_upload();
+            staged
+        });
+        let uploaded = match staged {
+            Some(Ok(uploaded)) => Some(uploaded),
+            Some(Err(_)) if !still() => return Ok(changed(&op, String::new(), 0)),
+            Some(Err(error)) if unreachable(&error) => None,
+            Some(Err(error)) => return Err(error.into()),
             None => None,
         };
         let (content_id, size, body) = match uploaded {
@@ -1447,6 +1445,25 @@ impl Files {
     /// on is the caller's to hear, who waits for the answer; a put that waited
     /// relies on nothing any more, and its bytes are kept.
     fn commit(
+        &self,
+        pending: Pending,
+        unmarked: bool,
+        relies: Relies<'_>,
+    ) -> Result<PutReport, FilesError> {
+        let report = self.commit_held(pending, unmarked, relies);
+        self.sweep_after_upload();
+        report
+    }
+
+    /// An upload in parts keeps its plan in a directory that it makes where there is none: of a
+    /// domain that was left meanwhile that goes, too.
+    pub(crate) fn sweep_after_upload(&self) {
+        if let Err(error) = self.sweep_if_left() {
+            tracing::warn!(%error, "files: what an upload left behind was not looked at");
+        }
+    }
+
+    fn commit_held(
         &self,
         mut pending: Pending,
         unmarked: bool,

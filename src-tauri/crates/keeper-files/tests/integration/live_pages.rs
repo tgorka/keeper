@@ -5728,6 +5728,10 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     let live_source = drive
         .live
         .open_sqlite_client(&fresh_dir, "ana", "tab-legacy", &token);
+    // The server lists it again: an opening alone does not take the marker off.
+    let too_early = Files::new(SERVER, drive.replica.source("alpha"), None, &layout);
+    assert!(too_early.is_err(), "an opening is no rejoin");
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("rejoin");
     let fresh = Files::new(
         SERVER,
         Source {

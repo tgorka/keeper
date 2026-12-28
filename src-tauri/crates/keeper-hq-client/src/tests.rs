@@ -3990,6 +3990,122 @@ async fn a_rejoined_domain_clears_its_left_files_marker_and_keeps_pinned_files()
     hq.shutdown().await;
 }
 
+/// A domain whose files were never opened leaves nothing on the disk, so nothing there says that
+/// it was left. Whoever looked it up before and opens its files only then makes their state anew:
+/// the next discovery makes up for the departure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_opening_that_comes_after_the_departure_is_taken_back() {
+    a_late_first_opening(false).await;
+}
+
+/// The same where the domain's replica was kept, as it holds what was never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_opening_beside_a_kept_copy_is_taken_back() {
+    a_late_first_opening(true).await;
+}
+
+async fn a_late_first_opening(unsent: bool) {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let late = hq.sources().into_iter().find(|s| s.database == "crew");
+    let late = late.expect("looked up");
+    if unsent {
+        graph_intent(&world, &server, "crew");
+    }
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let crew_dir = databases::server_dir(&world.data_dir(), &server).join("crew");
+    let replica = databases::replica(&world.data_dir(), &server, "crew", "ana");
+    if unsent {
+        assert!(replica.exists(), "it is kept");
+        assert!(!state_dir.exists(), "its files have no state");
+    } else {
+        until("nothing is named after it", || !crew_dir.exists()).await;
+    }
+
+    drop(keeper_files::Files::new(&server_name, late, None, &layout).expect("nothing says no"));
+    until("it is left, too", || {
+        keeper_files::local::has_left(&layout, &server_name, "crew") && !layout.cache_dir.exists()
+    })
+    .await;
+    let (_, maki_dir) = hq.files_state("makidrive").expect("files state");
+    let maki = keeper_files::Layout::under(&maki_dir);
+    assert!(!keeper_files::local::has_left(
+        &maki,
+        &server_name,
+        "makidrive"
+    ));
+    assert_eq!(replica.exists(), unsent, "what was never sent stays");
+    hq.shutdown().await;
+}
+
+/// The mark that a domain was left is taken off by its rejoin alone, never by whoever opens its
+/// files: where that fails once, the next discovery does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_that_cannot_take_the_left_marker_off_tries_again() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew").expect("a store");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let left = || keeper_files::local::has_left(&layout, &server_name, "crew");
+    assert!(left());
+
+    // A transfer that was killed left a body, and nobody opens the domain any more.
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("made again");
+    std::fs::write(layout.cache_dir.join("sha256/ab"), b"late").expect("a body");
+    until("it is swept", || !layout.cache_dir.exists()).await;
+    assert!(left());
+
+    // Its lock cannot be taken: a directory is where that file is.
+    let lock_file = layout.queue_file.with_added_extension("lock");
+    std::fs::remove_file(&lock_file).expect("the lock's file");
+    std::fs::create_dir(&lock_file).expect("a directory");
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    until("crew rejoined", || linked(&hq, "crew")).await;
+    assert!(left(), "nothing took the marker off");
+
+    std::fs::remove_dir(&lock_file).expect("free again");
+    until("the marker is off", || !left()).await;
+    assert!(linked(&hq, "crew"));
+
+    // Another process of this device marks it, while the server lists it all the time.
+    keeper_files::local::leave(&layout, &server_name, "crew").expect("marked");
+    until("that marker is off, too", || !left()).await;
+    assert!(linked(&hq, "crew"));
+    hq.shutdown().await;
+}
+
 /// The files of a kept copy that must stay: the replica, its access log
 /// and, when there is one, its graph queue (SQLite's side files come and go).
 fn kept_files(dir: &std::path::Path, queue: bool) {

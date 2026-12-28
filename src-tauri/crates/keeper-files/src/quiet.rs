@@ -131,7 +131,6 @@ impl Files {
         let target = Target::Entry(sought.entry.to_owned());
         let got = self.obtain(&target, &mut |_| {}, &|_| {});
         if !self.is_there() {
-            self.clear_away(sought.content_id);
             return Ok(Outcome::Left);
         }
         let error = match got {
@@ -263,7 +262,7 @@ impl Files {
     /// [`Files::get`] makes the cache's directory where there is none: the
     /// body goes, and every directory above it that is empty now, up to the
     /// server's.
-    fn clear_away(&self, content_id: &str) {
+    pub(crate) fn clear_away(&self, content_id: &str) {
         let Ok(body) = self.cache().path(content_id) else {
             return;
         };
@@ -335,6 +334,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use keeper_ports::{Opener as _, ReplicaSpec, Source};
 
@@ -344,23 +344,8 @@ mod tests {
     /// The files state of `state`, opened, with the body `content` where
     /// [`Files::get`] puts one, however the directory went meanwhile.
     fn opened(state: &Path) -> Files {
-        let opener = keeper_testkit::FakeOpener::default();
-        let spec = ReplicaSpec {
-            database: "alpha".to_owned(),
-            path: "none".into(),
-            client_id: None,
-            link: None,
-            units: Vec::new(),
-            watch_presence: None,
-        };
-        let source = Source {
-            database: "alpha".to_owned(),
-            replica: opener.open(spec).expect("a replica"),
-            actor: "ana".to_owned(),
-            client: "ana.1".to_owned(),
-        };
         let layout = Layout::under(state);
-        Files::new("https://hq.example/", source, None, &layout).expect("opens")
+        Files::new("https://hq.example/", looked_up(), None, &layout).expect("opens")
     }
 
     fn put(opened: &Files, content: &str) -> PathBuf {
@@ -386,7 +371,7 @@ mod tests {
         crate::local::leave(&there.layout, "https://hq.example/", "alpha").expect("left");
         assert!(!there.is_there());
         put(&there, &one);
-        there.clear_away(&one);
+        assert!(is_left(&there.refuse_late_body(&one)));
         assert!(!there.layout.cache_dir.exists());
         assert!(crate::local::has_left(
             &there.layout,
@@ -398,15 +383,196 @@ mod tests {
         std::fs::remove_dir_all(&server).expect("forgotten");
         assert!(!there.is_there());
         put(&there, &one);
-        there.clear_away(&one);
+        assert!(is_left(&there.refuse_late_body(&one)));
         assert!(!server.exists());
         assert!(dir.path().join("servers").exists());
 
         // Somebody else's file in the same place stays.
         put(&there, &one);
         let other = put(&there, &two);
-        there.clear_away(&one);
+        assert!(is_left(&there.refuse_late_body(&one)));
         assert!(other.exists());
+    }
+
+    /// The domain `alpha` over `state`, as whoever looks it up holds it.
+    fn looked_up() -> Source {
+        let opener = keeper_testkit::FakeOpener::default();
+        let spec = ReplicaSpec {
+            database: "alpha".to_owned(),
+            path: "none".into(),
+            client_id: None,
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        Source {
+            database: "alpha".to_owned(),
+            replica: opener.open(spec).expect("a replica"),
+            actor: "ana".to_owned(),
+            client: "ana.1".to_owned(),
+        }
+    }
+
+    /// Whoever looked the domain up before it was left and opens its files after
+    /// that has not joined it again: it is refused, the mark stays, and no
+    /// directory comes back.
+    #[test]
+    fn an_opening_that_comes_late_is_no_rejoin() {
+        const AT: &str = "https://hq.example/";
+        let dir = tempfile::tempdir().expect("a directory");
+        let state = dir.path().join("ana.files");
+        put(&opened(&state), &format!("sha256:{}", "1".repeat(64)));
+        let (source, layout) = (looked_up(), Layout::under(&state));
+        crate::local::leave(&layout, AT, "alpha").expect("left");
+
+        let late = Files::new(AT, source, None, &layout);
+        assert!(is_left(&late), "it is told that the domain was left");
+        assert!(crate::local::has_left(&layout, AT, "alpha"));
+        assert!(!layout.cache_dir.exists());
+
+        // The server lists it again.
+        crate::local::clear_left(&layout, AT, "alpha").expect("joined again");
+        assert!(opened(&state).is_there());
+    }
+
+    /// The departure falls between the opener's look whether the domain is held and the directory
+    /// it makes: what it made goes again. The domain's other files state stays the departure's.
+    #[test]
+    fn a_departure_in_the_middle_of_an_opening_leaves_no_directory() {
+        const AT: &str = "https://hq.example/";
+        let dir = tempfile::tempdir().expect("a directory");
+        let state = dir.path().join("ana.files");
+        opened(&state);
+        let layout = Layout::under(&state);
+        let left = layout.clone();
+        crate::meanwhile::NEXT.set(Some(Box::new(move || {
+            crate::local::leave(&left, AT, "alpha").expect("left");
+        })));
+
+        let late = Files::new(AT, looked_up(), None, &layout);
+        assert!(crate::meanwhile::NEXT.take().is_none(), "it was left");
+        assert!(is_left(&late));
+        assert!(crate::local::has_left(&layout, AT, "alpha"));
+        assert!(!layout.cache_dir.exists());
+    }
+
+    /// Of a domain whose files were never opened nothing is made at the departure, not even a mark:
+    /// its name would stay on the disk.
+    #[test]
+    fn leaving_a_domain_whose_files_were_never_opened_makes_nothing() {
+        const AT: &str = "https://hq.example/";
+        let dir = tempfile::tempdir().expect("a directory");
+        let layout = Layout::under(&dir.path().join("ana.files"));
+        for leave in [crate::local::leave, crate::local::fence_left] {
+            leave(&layout, AT, "alpha").expect("nothing to do");
+            crate::local::sweep(&layout, AT, "alpha").expect("nothing to do");
+        }
+        let here = std::fs::read_dir(dir.path()).expect("the directory");
+        assert_eq!(here.count(), 0);
+    }
+
+    /// Where two domains share their files state, a body that comes after one was left may be the
+    /// other's, put there to be sent: it stays.
+    #[test]
+    fn a_late_body_that_another_domain_shares_stays() {
+        const AT: &str = "https://hq.example/";
+        let dir = tempfile::tempdir().expect("a directory");
+        let state = dir.path().join("shared");
+        let there = opened(&state);
+        let beta = Source {
+            database: "beta".to_owned(),
+            ..looked_up()
+        };
+        let beta = Files::new(AT, beta, None, &there.layout).expect("opens");
+        beta.local_store().pin("notes", "e1", 1).expect("a row");
+        crate::local::fence_left(&there.layout, AT, "alpha").expect("left");
+
+        let staged = beta.stage_bytes(b"waits to be sent").expect("staged");
+        let hex = staged.file_name().and_then(|name| name.to_str());
+        let content = format!("sha256:{}", hex.expect("a name"));
+        assert!(is_left(&there.refuse_late_body(&content)));
+        assert!(is_left(&Files::new(AT, looked_up(), None, &there.layout)));
+        assert_eq!(std::fs::read(&staged).expect("here"), b"waits to be sent");
+    }
+
+    /// The person is let in again between the look whether the domain was left and the deletion:
+    /// what they put there since is theirs.
+    #[test]
+    fn a_sweep_that_a_rejoin_overtook_deletes_nothing() {
+        const AT: &str = "https://hq.example/";
+        let dir = tempfile::tempdir().expect("a directory");
+        let state = dir.path().join("ana.files");
+        let there = opened(&state);
+        crate::local::leave(&there.layout, AT, "alpha").expect("left");
+        let late = format!("sha256:{}", "1".repeat(64));
+        put(&there, &late);
+        let again = state.clone();
+        crate::meanwhile::NEXT.set(Some(Box::new(move || {
+            crate::local::clear_left(&Layout::under(&again), AT, "alpha").expect("joined again");
+            opened(&again).stage_bytes(b"waits").expect("staged");
+        })));
+
+        assert!(is_left(&there.refuse_late_body(&late)), "ask again");
+        assert!(crate::meanwhile::NEXT.take().is_none(), "it was overtaken");
+        let staged = opened(&state).stage_bytes(b"waits").expect("as it is");
+        assert!(there.layout.cache_dir.exists() && staged.exists());
+        assert!(there.cache().path(&late).expect("a key").exists());
+        assert!(!crate::local::has_left(&there.layout, AT, "alpha"));
+    }
+
+    /// A store that cannot be read says nothing of a departure: the body, which may be a member's,
+    /// is refused and stays. Of a domain that was left it goes with the next sweep, which nobody
+    /// has to open the domain for.
+    #[test]
+    fn what_a_store_that_could_not_be_read_left_goes_with_the_next_sweep() {
+        const AT: &str = "https://hq.example/";
+        let dir = tempfile::tempdir().expect("a directory");
+        let there = opened(&dir.path().join("ana.files"));
+        let content = format!("sha256:{}", "1".repeat(64));
+        let rename = |from: &str, to: &str| {
+            let db = rusqlite::Connection::open(&there.layout.local_db).expect("the store");
+            db.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .expect("renamed");
+        };
+        crate::local::sweep(&there.layout, AT, "alpha").expect("a member's");
+        assert!(
+            there.layout.cache_dir.exists(),
+            "nothing of a member's goes"
+        );
+
+        crate::local::leave(&there.layout, AT, "alpha").expect("left");
+        let body = put(&there, &content);
+        rename("meta", "away");
+        let refused = there.refuse_late_body(&content);
+        assert!(matches!(refused, Err(FilesError::Storage(_))));
+        assert!(body.exists());
+
+        rename("away", "meta");
+        crate::local::sweep(&there.layout, AT, "alpha").expect("swept");
+        assert!(!there.layout.cache_dir.exists());
+        assert!(crate::local::has_left(&there.layout, AT, "alpha"));
+    }
+
+    /// The time of a search that is over does not keep a late body here.
+    #[test]
+    fn a_late_body_goes_when_the_time_is_over() {
+        const AT: &str = "https://hq.example/";
+        let dir = tempfile::tempdir().expect("a directory");
+        let there = opened(&dir.path().join("ana.files"));
+        let content = format!("sha256:{}", "1".repeat(64));
+        crate::local::leave(&there.layout, AT, "alpha").expect("left");
+        put(&there, &content);
+        let refused =
+            keeper_private::with_deadline(std::time::Instant::now(), Arc::default(), || {
+                assert!(keeper_private::deadline_over());
+                there.refuse_late_body(&content)
+            });
+        assert!(is_left(&refused));
+        assert!(!there.layout.cache_dir.exists());
+    }
+
+    fn is_left<T>(answer: &Result<T, FilesError>) -> bool {
+        matches!(answer, Err(FilesError::Local(LocalRefusal::Left { .. })))
     }
 
     /// A failure is the file's own, or the server's, or may be either.
