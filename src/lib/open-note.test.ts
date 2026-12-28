@@ -27,6 +27,7 @@ vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }));
 
 import { toast } from "sonner";
+import type { PlatformDisclosureVm } from "@/lib/ipc/client";
 import { bareLeaf, type NamedFile } from "@/lib/leaf-key";
 import { leadToOpenNote, newNote, openNote, todaysJournal } from "@/lib/open-note";
 import {
@@ -208,6 +209,9 @@ describe("a new note", () => {
   });
 });
 
+/** What a phone and a tablet have to say of themselves; a desktop has none. */
+const PHONE = {} as PlatformDisclosureVm;
+
 describe("without a healthy river on a desktop", () => {
   it.each([
     ["it failed", () => riverFailureStore.getState().setFailed(true)],
@@ -215,8 +219,8 @@ describe("without a healthy river on a desktop", () => {
       "this home hides it",
       () => homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] })),
     ],
-    ["it is a phone", () => platformStore.setState({ disclosure: "On a phone." })],
-    ["it is a tablet", () => platformStore.setState({ disclosure: "On a tablet.", tablet: true })],
+    ["it is a phone", () => platformStore.setState({ disclosure: PHONE })],
+    ["it is a tablet", () => platformStore.setState({ disclosure: PHONE, tablet: true })],
   ])("Notes has them as before where %s", async (_, arrange) => {
     arrange();
     notesVaultsStore.getState().setActiveVaultId("v1");
