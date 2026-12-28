@@ -53,7 +53,25 @@ afterEach(() => {
   primaryViewStore.setState({ view: "inbox" });
 });
 
+/** A view that makes way for the list of places, or for the unfolded search. */
+const under = (): (() => void) => {
+  const view = document.createElement("section");
+  view.className = "room";
+  view.dataset.hidden = "";
+  document.body.append(view);
+  return () => view.remove();
+};
+
 describe("useSearchShortcuts", () => {
+  it("searches in no chat that nobody sees, and still keeps the webview's own find away", () => {
+    roomsStore.setState({ selected: { accountId: "a1", roomId: "!r:x" } });
+    renderHook(() => useSearchShortcuts());
+    const gone = under();
+    expect(press("f", { meta: true }).defaultPrevented).toBe(true);
+    expect(searchStore.getState().isOpen).toBe(false);
+    gone();
+  });
+
   it("opens global search on ⌘⇧F and preventDefaults", () => {
     renderHook(() => useSearchShortcuts());
     const event = press("F", { meta: true, shift: true });

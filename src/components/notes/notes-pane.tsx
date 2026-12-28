@@ -84,6 +84,7 @@ import type { NoteRailVaultVm, NoteRowVm, NoteSpaceVm } from "@/lib/ipc/client";
 import { notesSubscribeSearch, notesUnsubscribeChanges } from "@/lib/ipc/client";
 import { ALL_SPACE_ID } from "@/lib/notes/all-spaces";
 import { STONE_BAR_PX } from "@/lib/places/stone-room";
+import { viewIsUnderMap } from "@/lib/room/river-state";
 import { useRoom } from "@/lib/room/room";
 import { columnFoldStore } from "@/lib/stores/column-fold";
 import { documentKey, notesEditorStore } from "@/lib/stores/notes-editor";
@@ -361,7 +362,8 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       const { mod, option } = readChord(event);
-      if (!mod || option) {
+      // Under the list of places or the unfolded search nobody sees what it would do.
+      if (!mod || option || viewIsUnderMap()) {
         return;
       }
       // Something closer to the keystroke already answered it — an open editor

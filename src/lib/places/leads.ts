@@ -5,6 +5,7 @@
  */
 import type { PlaceTarget } from "@/components/graph-journey/places/contract";
 import { goToView } from "@/lib/go-to-view";
+import { openDraft } from "@/lib/open-draft";
 import { openEntry } from "@/lib/open-entry";
 import { openProposedTexts, openSetting } from "@/lib/open-setting";
 import type { SettingsSectionId } from "@/lib/settings-categories";
@@ -27,6 +28,8 @@ export type Lead =
       link?: string;
       title?: string;
     }
+  /** Where a program's draft is read whole and sent; with no id, where all that wait are. */
+  | { to: "drafts"; id: string | null }
   | { to: "files"; domain: string; drive: string; folder: string; entryId: string }
   | { to: "view"; view: PrimaryView };
 
@@ -44,6 +47,9 @@ function open(lead: Exclude<Lead, { to: "node" | "file" | "place" }>): void {
       return;
     case "texts":
       openProposedTexts(lead);
+      return;
+    case "drafts":
+      openDraft(lead.id);
       return;
     case "files": {
       const { domain, drive, folder, entryId } = lead;

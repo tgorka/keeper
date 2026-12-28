@@ -51,12 +51,11 @@ import {
   RECORDINGS_COUNT_SLOT,
   RECORDINGS_LIST_LABEL,
   RECORDINGS_MORE_ACTIONS_LABEL,
-  RECORDINGS_PANE_TITLE,
   RECORDINGS_RECONCILE_LABEL,
   RECORDINGS_RECONCILE_WAITING,
   RECORDINGS_REFRESH_LABEL,
-  RecordingsPane,
-} from "@/components/recordings/recordings-pane";
+} from "@/components/recordings/recordings-browser";
+import { RECORDINGS_PANE_TITLE, RecordingsPane } from "@/components/recordings/recordings-pane";
 import {
   REMOVE_RECORDING_CONFIRM,
   REMOVE_RECORDING_LABEL,

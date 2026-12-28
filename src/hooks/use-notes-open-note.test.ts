@@ -33,6 +33,8 @@ vi.mock("@/lib/stores/notes-vaults", async (importOriginal) => {
 
 import { useNotesOpenNote } from "@/hooks/use-notes-open-note";
 import { NOTES_OPEN_NOTE_EVENT } from "@/lib/ipc/client";
+import { requestedNodeStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { riverFailureStore } from "@/lib/room/river-state";
 import { resetNotesListStoreForTest } from "@/lib/stores/notes-list";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { activePanel, panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
@@ -63,9 +65,13 @@ beforeEach(() => {
   resetNotesVaultsStoreForTest();
   resetPanelsStoreForTest();
   primaryViewStore.setState({ view: "inbox" });
+  // Without a map Notes has the note; over one it opens in the file frame (below, and `open-note.test.ts`).
+  riverFailureStore.getState().setFailed(true);
 });
 
 afterEach(() => {
+  riverFailureStore.getState().setFailed(false);
+  resetRequestedPlaceForTest();
   resetNotesListStoreForTest();
   resetNotesVaultsStoreForTest();
   resetPanelsStoreForTest();
@@ -146,44 +152,42 @@ describe("useNotesOpenNote", () => {
     expect(() => renderHook(() => useNotesOpenNote())).not.toThrow();
   });
 
-  it("routes tray note triggers through holdViewDoor from the River or another standing room (E01-REQ-09)", async () => {
+  it("opens tray notes over the map, from the River or through the door of a standing room (E01-REQ-09, E03-REQ-08)", async () => {
+    riverFailureStore.getState().setFailed(false);
     notesVaultsStore.getState().setActiveVaultId("vault-a");
     const doorTargets: string[] = [];
     const release = holdViewDoor((go, view) => {
       doorTargets.push(view);
       go();
     });
+    const asked = (seq: number) =>
+      waitFor(() => expect(requestedNodeStore.getState()).toMatchObject({ link: "", seq }));
     try {
       primaryViewStore.setState({ view: RIVER_VIEW });
       renderHook(() => useNotesOpenNote());
       await waitFor(() => expect(registered).toBeTypeOf("function"));
 
-      // Today's Journal from the River map -> opens Notes room over the River.
+      // Today's Journal from the River map -> asked of the map, and the person stays on it.
       fire({ vaultId: "vault-a", id: "journal-today", path: "2026-12-27.md", title: "2026-12-27" });
-      expect(primaryViewStore.getState().view).toBe("notes");
-      expect(doorTargets).toEqual(["notes"]);
-      expect(activePanel(panelsStore.getState()).target).toEqual({
-        kind: "note",
-        vaultId: "vault-a",
-        noteId: "journal-today",
-      });
+      await asked(1);
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(doorTargets).toEqual([]);
 
-      // Recent note while standing in another room -> routes through holdViewDoor into Notes room.
+      // Recent note while standing in a room -> routes through holdViewDoor onto the map.
       primaryViewStore.setState({ view: "agents" });
       fire({ vaultId: "vault-a", id: "recent-1", path: "recent.md", title: "Recent" });
-      expect(primaryViewStore.getState().view).toBe("notes");
-      expect(doorTargets).toEqual(["notes", "notes"]);
-      expect(activePanel(panelsStore.getState()).target).toEqual({
-        kind: "note",
-        vaultId: "vault-a",
-        noteId: "recent-1",
-      });
+      await asked(2);
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(doorTargets).toEqual([RIVER_VIEW]);
+      // No panel holds what the frame shows.
+      expect(activePanel(panelsStore.getState()).target).toBeNull();
     } finally {
       release();
     }
   });
 
-  it("defers vault activation and panel targeting until holdViewDoor approves leaving (R4)", async () => {
+  it("asks nothing of the map until holdViewDoor approves leaving (R4)", async () => {
+    riverFailureStore.getState().setFailed(false);
     notesVaultsStore.getState().setActiveVaultId("vault-b");
     let pendingCommit: (() => void) | null = null;
     const release = holdViewDoor((go) => {
@@ -195,19 +199,16 @@ describe("useNotesOpenNote", () => {
       await waitFor(() => expect(registered).toBeTypeOf("function"));
 
       fire();
+      await waitFor(() => expect(pendingCommit).not.toBeNull());
       expect(primaryViewStore.getState().view).toBe("agents");
+      expect(requestedNodeStore.getState().link).toBeNull();
+
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(requestedNodeStore.getState().link).toBe("");
+      // The frame needs no vault to be the active one.
       expect(setActiveVault).not.toHaveBeenCalled();
       expect(activePanel(panelsStore.getState()).target).toBeNull();
-
-      // Once approved, switches to notes, activates the vault, and targets the note.
-      (pendingCommit as (() => void) | null)?.();
-      expect(primaryViewStore.getState().view).toBe("notes");
-      expect(setActiveVault).toHaveBeenCalledWith("vault-a");
-      expect(activePanel(panelsStore.getState()).target).toEqual({
-        kind: "note",
-        vaultId: "vault-a",
-        noteId: "new-1",
-      });
     } finally {
       release();
     }

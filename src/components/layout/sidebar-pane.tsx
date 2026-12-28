@@ -42,7 +42,12 @@ import {
   usePrimaryView,
 } from "@/lib/stores/primary-view";
 import { useDraftedCount } from "@/lib/stores/proposed-drafts";
-import { presentViews, shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
+import {
+  companionAt,
+  presentViews,
+  shellRegistryStore,
+  useShellRegistry,
+} from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
 
 export interface SidebarView {
@@ -193,9 +198,7 @@ function viewsOf(
 
 /** `rows` of `views` with the companion's entry after Atlas, or before Settings where there is none. */
 function beside(views: readonly SidebarView[], rows: ReactNode[], entry: ReactNode): ReactNode[] {
-  const atlas = views.findIndex(({ view }) => view === RIVER_VIEW);
-  const settings = views.findIndex(({ view }) => view === "settings");
-  const at = atlas >= 0 ? atlas + 1 : settings >= 0 ? settings : rows.length;
+  const at = companionAt(views.map(({ view }) => ({ id: view })));
   return [...rows.slice(0, at), entry, ...rows.slice(at)];
 }
 

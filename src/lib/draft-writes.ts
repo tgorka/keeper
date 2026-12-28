@@ -46,7 +46,7 @@ export async function writeAllNow(reason: FlushReason = "quit"): Promise<boolean
   for (const [key, entry] of refused) {
     // What was asked for since is newer (or already in flight).
     if (failed.get(key) === entry && !chats.has(key)) {
-      ask(key, entry.write, entry.label, entry.turn).catch(logFailure("drafts.again"));
+      ask(key, entry.write, entry.label, entry.turn, entry.steps).catch(logFailure("drafts.again"));
     }
   }
   let all = true;
@@ -60,6 +60,7 @@ export async function writeAllNow(reason: FlushReason = "quit"): Promise<boolean
 type Write = () => Promise<void>;
 interface Next {
   write: Write;
+  steps: boolean;
   label: string;
   turn: Turn;
   written: Promise<void>;
@@ -67,12 +68,15 @@ interface Next {
 interface Chat {
   /** The write under way is over, whatever came of it. */
   over: Promise<void>;
+  /** It reads before it writes: a question asked of the chat meanwhile is asked once it is over. */
+  steps: boolean;
   /** The newest write asked for since, and its end. */
   next: Next | null;
 }
 interface FailedChat {
   id: string;
   write: Write;
+  steps: boolean;
   label: string;
   reason: string;
   turn: Turn;
@@ -117,6 +121,20 @@ export function chatDraftRevision(): number {
   return queuedChatRevision + startedChatRevision;
 }
 
+const beginFollowers = new Set<() => void>();
+
+/**
+ * `follower` hears as a write of any chat's draft begins in this window: what was read of the drafts
+ * before that may not be so any more, and is not known before the write has landed
+ * ({@link draftsWritten}).
+ */
+export function followDraftWrites(follower: () => void): () => void {
+  beginFollowers.add(follower);
+  return () => {
+    beginFollowers.delete(follower);
+  };
+}
+
 /** Whether any chat draft write is currently in flight. */
 export function hasActiveChatWrites(): boolean {
   return chats.size > 0;
@@ -147,7 +165,13 @@ const ended = (written: Promise<void>) =>
     written.then(ok, () => ok());
   });
 
-function begin(key: string, write: Write, label: string, turn: Turn): Promise<void> {
+function begin(
+  key: string,
+  write: Write,
+  label: string,
+  turn: Turn,
+  steps: boolean,
+): Promise<void> {
   // Begun in this very moment; one that cannot be begun has failed as any other.
   const written = (async () => await write())();
   // Keep any persistent failure entry visible until the retry actually succeeds.
@@ -162,6 +186,7 @@ function begin(key: string, write: Write, label: string, turn: Turn): Promise<vo
         failed.set(key, {
           id: `chat:${key}`,
           write,
+          steps,
           label,
           reason: chatErrorReason(raw),
           turn,
@@ -170,28 +195,37 @@ function begin(key: string, write: Write, label: string, turn: Turn): Promise<vo
       }
     },
   );
-  const chat: Chat = { over: ended(written), next: null };
+  const chat: Chat = { over: ended(written), steps, next: null };
   chats.set(key, chat);
+  for (const follower of beginFollowers) follower();
   void chat.over.then(() => {
     if (chat.next === null) chats.delete(key);
   });
   return written;
 }
 
-function ask(key: string, write: Write, label: string, turn = turnNow()): Promise<void> {
+function ask(
+  key: string,
+  write: Write,
+  label: string,
+  turn = turnNow(),
+  steps = false,
+): Promise<void> {
   const chat = chats.get(key);
-  if (chat === undefined) return begin(key, write, label, turn);
+  if (chat === undefined) return begin(key, write, label, turn, steps);
   if (chat.next !== null) {
     chat.next.write = write;
+    chat.next.steps = steps;
     chat.next.label = label;
     chat.next.turn = turn;
     return chat.next.written;
   }
   const next: Next = {
     write,
+    steps,
     label,
     turn,
-    written: chat.over.then(() => begin(key, next.write, next.label, next.turn)),
+    written: chat.over.then(() => begin(key, next.write, next.label, next.turn, next.steps)),
   };
   chat.next = next;
   return next.written;
@@ -206,6 +240,65 @@ export function saveDraft(
 ): Promise<void> {
   startedChatRevision += 1;
   return ask(keyOf(accountId, roomId), () => core.saveDraft(accountId, roomId, body), label);
+}
+
+/** So many characters of a draft Rust keeps, with a note after them (`cap_draft_body`). */
+const DRAFT_KEEPS = 16_384;
+
+/** Whether a kept draft that reads `row` is `text`. */
+export const isKeptAs = (row: string, text: string | null): boolean =>
+  row === text ||
+  (text !== null && text.length > DRAFT_KEEPS && row.startsWith(text.slice(0, DRAFT_KEEPS)));
+
+/**
+ * What came of {@link replaceDraft}. `other`: somebody wrote another text there, or a newer write of
+ * this window took the place of this one; `gone`: there is none any more. Nothing was written then.
+ */
+export type Replaced = "written" | "other" | "gone";
+
+/**
+ * Write `body` as the chat's draft where that still reads as one of `over`, looked at as the write's turn
+ * comes: what somebody wrote there since stays. Where there is none any more it is written only with
+ * `orNone`.
+ */
+export async function replaceDraft(
+  accountId: string,
+  roomId: string,
+  body: string,
+  over: readonly string[],
+  { orNone, label = defaultChatLabel(roomId) }: { orNone: boolean; label?: string },
+): Promise<Replaced> {
+  startedChatRevision += 1;
+  let found: Replaced = "other";
+  await ask(
+    keyOf(accountId, roomId),
+    async () => {
+      const stored = await core.loadDraft(accountId, roomId);
+      const has = stored !== null && isKeptAs(stored, body);
+      if (stored === null && !orNone) found = "gone";
+      else if (stored !== null && !has && !over.some((text) => isKeptAs(stored, text))) {
+        found = "other";
+      } else {
+        if (!has) await core.saveDraft(accountId, roomId, body);
+        found = "written";
+      }
+    },
+    label,
+    turnNow(),
+    true,
+  );
+  return found;
+}
+
+/**
+ * What {@link replaceDraft} could not write in this chat is not wanted any more: it is not tried again as
+ * keeper quits. A composer's own write is left alone.
+ */
+export function forgetReplaced(accountId: string, roomId: string): void {
+  const key = keyOf(accountId, roomId);
+  if (failed.get(key)?.steps !== true) return;
+  failed.delete(key);
+  notifyFailed();
 }
 
 /**
@@ -249,8 +342,10 @@ export function keepDraft(
 
 /** The chat's draft, as the last write that was asked for here leaves it. */
 export async function loadDraft(accountId: string, roomId: string): Promise<string | null> {
-  const waits = chats.get(keyOf(accountId, roomId))?.next;
-  if (waits) await ended(waits.written);
+  const chat = chats.get(keyOf(accountId, roomId));
+  if (chat?.next) await ended(chat.next.written);
+  // Its writing is still to come, though it began.
+  else if (chat?.steps) await chat.over;
   return await core.loadDraft(accountId, roomId);
 }
 
@@ -283,6 +378,7 @@ export function resetDraftWritesForTest(): void {
   chats.clear();
   failed.clear();
   failedFollowers.clear();
+  beginFollowers.clear();
   queuedChatRevision = 0;
   startedChatRevision = 0;
 }

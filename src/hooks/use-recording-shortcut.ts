@@ -13,7 +13,7 @@
  */
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
-import { goToView } from "@/lib/go-to-view";
+import { openRecording } from "@/lib/open-recording";
 import { riverFlagsOwnNumberChords } from "@/lib/room/river-state";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 
@@ -49,7 +49,7 @@ export function useRecordingShortcut(): void {
         return;
       }
       event.preventDefault();
-      goToView("recording");
+      openRecording("room");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
