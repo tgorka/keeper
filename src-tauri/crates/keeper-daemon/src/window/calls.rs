@@ -602,11 +602,7 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
             // `hq_server_forget` never reports success while authoritative
             // consent or binding survives. Hold `opt_in_gate` across `forget`
             // so no concurrent opt-in or follower bind can rewrite state.
-            if let Err(error) = host
-                .store
-                .set_arrivals_here(&crate::arrivals_here::ArrivalsHere::default())
-                .and_then(|()| host.store.clear_account_settings_preview_state())
-            {
+            if let Err(error) = host.store.clear_account_settings_preview_state() {
                 return Ok(Err(refusal(
                     "settings_preview_forget",
                     error.to_string(),
@@ -623,6 +619,14 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
                     .and_then(output),
                 Err(error) => Err(error),
             };
+            // Only now: a server that could not be forgotten is still theirs, and so is
+            // what this device transcribes from it.
+            if answer.is_ok() {
+                let nothing = crate::arrivals_here::ArrivalsHere::default();
+                if let Err(error) = host.store.set_arrivals_here(&nothing) {
+                    tracing::warn!(target: "keeper::daemon", %error, "the drives this device transcribed stay on its list, for their own person alone");
+                }
+            }
             host.opt_in_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             answer

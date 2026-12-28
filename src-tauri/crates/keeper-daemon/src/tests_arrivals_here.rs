@@ -738,6 +738,37 @@ async fn a_device_paired_by_a_code_goes_on_for_its_actor() {
     signed_in.hq.shutdown().await;
 }
 
+/// A device signed in by the account and then paired anew by a code is still the same
+/// actor's: what it transcribes goes on. Not where the drives are another server's, though
+/// the actor there has the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_goes_along_when_its_actor_pairs_anew_by_a_code() {
+    for elsewhere in [false, true] {
+        let hub = Hub::checking_settings();
+        transcribes_notes(&hub, CLIENT);
+        let server = Discovers::opening(ACTOR, CLIENT, DOMAIN);
+        let mac = paired(hub, true, false, None, &server).await;
+        let reference = if elsewhere {
+            FilesRef::new("https://other.example", DOMAIN, "notes").to_string()
+        } else {
+            drive()
+        };
+        let signed_in = ArrivalsHere::default().after(&mac.ana, ACTOR, &reference, Some(Place::On));
+        mac.store.set_arrivals_here(&signed_in).expect("kept");
+        let (quit, follower) = mac.follows();
+        if elsewhere {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(mac.store.arrivals_here(), Ok(Kept::List(signed_in)));
+            assert!(mac.here().is_empty());
+        } else {
+            until("it goes along", || mac.here() == [drive()]).await;
+        }
+        let _ = quit.send(true);
+        follower.await.expect("the follower ends");
+        mac.hq.shutdown().await;
+    }
+}
+
 /// A drive is on only where both this device's list and the person's records say so. A
 /// record that is refused turns nothing on, and nothing off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
