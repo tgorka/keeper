@@ -61,6 +61,8 @@ it("hears no click that was made before the stone could be seen, and the next on
   await settle(500);
   // Made on what stood there before, half a second ago, and heard only now.
   lateClick(row("journal"), 900, 1);
+  // Nor the second of the two, which was on its way as well.
+  lateClick(row("journal"), 750, 2);
   await settle(200);
   expect(crumbs()).toEqual(["All drives", "wiki"]);
   // Pressed again at once it is the second by the browser's count, and a press all the same.

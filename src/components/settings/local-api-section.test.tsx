@@ -1223,6 +1223,12 @@ describe("a person who was led to what waits (all-in-river, Story 4.5)", () => {
     expect(focused()).toBe(card("p1"));
   });
 
+  it("stands on what the notice spoke of, though another that came since stands before it", async () => {
+    await led(["p1"]);
+    emit({ entries: [makeProposal({ proposalId: "newer" }), three[1]] });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+  });
+
   it("stands on the next one where the first was decided meanwhile", async () => {
     await led(["p1", "p2"]);
     emit({ entries: [{ ...three[1], status: "approved" }, three[2]] });
