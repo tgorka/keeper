@@ -304,8 +304,8 @@ impl Layout {
 
     /// How many live files still owe their server something, and copies of them their drive, by
     /// the names of their drafts alone: no text is read and no lock on them taken. One that is
-    /// damaged or sealed counts too, and so does a copy until a pass of this process has found
-    /// that it stays where it is, whatever keeper does ([`LayoutLocks::left_alone`]).
+    /// sealed counts too, and one that is damaged until a pass of this process has found that it
+    /// stays where it is, whatever keeper does ([`LayoutLocks::left_alone`]).
     pub fn live_draft_count(&self) -> std::io::Result<usize> {
         let items = match std::fs::read_dir(self.live_drafts_dir()) {
             Ok(items) => items,
@@ -321,7 +321,7 @@ impl Layout {
         let mut count = 0;
         for item in items {
             let name = item?.file_name();
-            if left_alone.contains(&name) {
+            if left_alone.has(&name) {
                 continue;
             }
             let name = name.to_string_lossy().to_ascii_lowercase();
@@ -359,9 +359,22 @@ pub(crate) struct LayoutLocks {
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
     /// The waiting puts that failed since this process began, by request.
     pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
-    /// The files of copies that the last pass left alone on purpose: one that does not read, two
-    /// that want one place, or another person's. They do not go to the drive by themselves.
-    pub(crate) left_alone: Mutex<HashSet<std::ffi::OsString>>,
+    /// What the last passes left alone on purpose. It goes nowhere by itself.
+    pub(crate) left_alone: Mutex<LeftAlone>,
+}
+
+/// The files of live drafts that stay where they are: one that does not read, one of another
+/// person, and of copies two that want one place.
+#[derive(Default)]
+pub(crate) struct LeftAlone {
+    pub(crate) drafts: HashSet<std::ffi::OsString>,
+    pub(crate) copies: HashSet<std::ffi::OsString>,
+}
+
+impl LeftAlone {
+    fn has(&self, name: &std::ffi::OsStr) -> bool {
+        self.drafts.contains(name) || self.copies.contains(name)
+    }
 }
 
 /// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to

@@ -609,13 +609,16 @@ it is where a change waits and one of the others is unknown.
   once to the end, which takes its time in a large folder and cannot begin before the server has answered once since
   keeper's start, and while its last look failed. So it is while a drive's folder is here and keeper could not look
   through all of it. The drive's card names the folder that does not list; of the drive's own, where keeper has no
-  right to it, it says so. A drive whose folder or disk is not here leaves the count known, and so does one that keeper has no top
+  right to it, it says so. Where one entry of a folder does not read the count is `null` too, and no card names that:
+  as a rule it went just then, and the next look has it right. A drive whose folder or disk is not here leaves the count known, and so does one that keeper has no top
   folder of yet: closing keeper takes nothing from either.
 - Where a drive's folder lies on another disk that keeper cannot mark, since its top folder is the system's, keeper sends
   no deletion: a disk that went looks the same. Such a deletion is not in `folders`, for no later start sends it by
   itself.
 - `live_drafts` counts words that were set aside from a live file too, until its drive has them as a copy. Not counted
-  are copies that keeper leaves where they are: one that it cannot read, two that want one place, and another person's.
+  is what keeper leaves where it is, for no later start sends it either: words that it cannot read, two copies that want
+  one place, and another person's. It finds them once it is connected, and counts them until then. keeper does not say
+  anywhere yet that it keeps such words.
 - Behind the window's lock page nothing can be typed. A window that stands there still cannot answer, and is not known.
 - The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
 

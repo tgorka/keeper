@@ -1199,6 +1199,26 @@ impl LiveDrafts {
         }
     }
 
+    /// The drafts that no pass of `actor`'s brings home: those that do not read, and those of
+    /// another person. One of another domain is for that domain to judge.
+    fn never_sent(&self, actor: &str) -> Vec<PathBuf> {
+        let DraftMembership::Known(membership) = self.resolve_membership() else {
+            return Vec::new();
+        };
+        let mut left = self.with_ending("json");
+        left.retain(|path| match read_state(path) {
+            DraftRead::Absent => false,
+            DraftRead::Unreadable => true,
+            DraftRead::Open(draft) => {
+                let is_ours = draft.domain.as_deref() == Some(membership.domain());
+                draft.ambiguous_owner
+                    || (is_ours
+                        && (draft.actor != actor || !draft.belongs_to(membership.departures())))
+            }
+        });
+        left
+    }
+
     pub(crate) fn all(&self) -> Vec<LiveDraft> {
         self.all_with_hook(|_| {})
     }
@@ -2035,6 +2055,11 @@ fn words_match_draft(copy_path: &Path, draft: &LiveDraft) -> bool {
     }
 }
 
+fn names_of(paths: &[PathBuf]) -> HashSet<OsString> {
+    let names = paths.iter().filter_map(|path| path.file_name());
+    names.map(OsString::from).collect()
+}
+
 struct AsideSnapshot {
     path: PathBuf,
     original_entry_id: String,
@@ -2063,13 +2088,18 @@ impl Files {
 
     /// These copies stay where they are ([`crate::LayoutLocks::left_alone`]), and no others.
     fn leaves_alone(&self, copies: &[PathBuf]) {
-        let names = copies.iter().filter_map(|path| path.file_name());
-        let mut left = self
-            .locks
-            .left_alone
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *left = names.map(OsString::from).collect();
+        self.left_alone().copies = names_of(copies);
+    }
+
+    /// [`Self::leaves_alone`], of the drafts themselves.
+    pub(crate) fn leaves_drafts_alone(&self, drafts: &LiveDrafts) {
+        let left = drafts.never_sent(&self.source.actor);
+        self.left_alone().drafts = names_of(&left);
+    }
+
+    fn left_alone(&self) -> std::sync::MutexGuard<'_, crate::LeftAlone> {
+        let left = self.locks.left_alone.lock();
+        left.unwrap_or_else(PoisonError::into_inner)
     }
 
     fn place_copies_with_hooks(
@@ -2899,11 +2929,25 @@ mod tests {
         assert_eq!(owed(), 1, "nobody looked since");
         files.place_copies().expect("looked");
         assert_eq!(owed(), 2, "the one that is left goes to the drive");
-        puts("one.json", b"{").expect("a draft");
         puts("two.json.kseal", b"sealed").expect("a sealed draft");
         puts("three.copy.kseal", b"sealed").expect("a sealed copy");
         puts("four.words", b"words").expect("no draft");
-        assert_eq!(owed(), 5);
+        assert_eq!(owed(), 4);
+
+        // So it is with a draft that was not set aside.
+        puts("damaged.json", b"{").expect("damaged");
+        let text = serde_json::to_vec(&theirs).expect("json");
+        puts("theirs.json", &text).expect("another person's");
+        assert_eq!(owed(), 6, "before anybody looked");
+        files.settle_live_drafts().expect("looked");
+        assert_eq!(owed(), 4);
+        files.place_copies().expect("looked");
+        assert_eq!(owed(), 4, "of each the last look stands");
+        let text = serde_json::to_vec(&ours).expect("json");
+        puts("damaged.json", &text).expect("somebody mended it");
+        let mut left = LiveDrafts::of(&files).never_sent("ana");
+        assert_eq!(left.pop(), Some(drafts.join("theirs.json")));
+        assert!(left.is_empty());
     }
 
     #[test]
