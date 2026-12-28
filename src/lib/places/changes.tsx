@@ -11,6 +11,7 @@ import type { PlaceReturn, PlaceRow, PlaceVm } from "@/components/graph-journey/
 import {
   changeSaid,
   ENDS_VERIFIED,
+  owns,
   spoken,
   TOUCHES_RULES,
   TOUCHES_VOCABULARY,
@@ -71,7 +72,7 @@ const DOOR: Readonly<Record<string, string>> = {
   web: "From keeper's browser extension",
 };
 export const doorSays = (door: string): string =>
-  Object.hasOwn(DOOR, door) ? DOOR[door] : "From a program on this computer";
+  owns(DOOR, door) ? DOOR[door] : "From a program on this computer";
 
 function changeRow(proposal: WireProposalVm, go: ChangesGo): PlaceRow {
   const { head, more, first } = changeSaid(proposal);

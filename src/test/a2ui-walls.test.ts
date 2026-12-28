@@ -442,6 +442,34 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     [MIRROR, 'void invoke("delete_draft", {});', "names delete_draft"],
     [CATALOG, 'import { DraftsPlace } from "@/lib/places/drafts";', "imports @/lib/places/drafts"],
     [CATALOG, 'import { saveDraft } from "@/lib/draft-writes";', "imports @/lib/draft-writes"],
+    // The changes that programs propose (all-in-river story 4.5).
+    [
+      CATALOG,
+      'import { decideChange } from "@/lib/stores/proposed-changes";',
+      "imports @/lib/stores/proposed-changes",
+    ],
+    [
+      CATALOG,
+      'const card = () => import("@/components/settings/changes-stone-body");',
+      "imports @/components/settings/changes-stone-body",
+    ],
+    [
+      CATALOG,
+      'import { DecideChange } from "@/components/settings/decide-change";',
+      "imports @/components/settings/decide-change",
+    ],
+    [
+      MIRROR,
+      'import { changesDrill } from "@/lib/stores/changes-stone";',
+      "imports @/lib/stores/changes-stone",
+    ],
+    [MIRROR, 'import { openChange } from "@/lib/open-change";', "imports @/lib/open-change"],
+    [
+      CATALOG,
+      'import { ChangesPlace } from "@/lib/places/changes";',
+      "imports @/lib/places/changes",
+    ],
+    [MIRROR, 'void call("wire.proposal_decide", {});', "names wire.proposal_decide"],
     // The person's accounts (all-in-river E04-REQ-03).
     [CATALOG, 'import { signOutAct } from "@/lib/account-acts";', "imports @/lib/account-acts"],
     [
@@ -542,6 +570,7 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     ["agentSessionApprovalDecide", "agent_session_approval_decide"],
     ["agentApprovalAlwaysAllow", "agent_approval_always_allow"],
     ["approveDraft", "approve_draft"],
+    ["wireProposalDecide", "wire_proposal_decide"],
     ["saveDraft", "set_draft"],
     ["clearDraft", "delete_draft"],
   ])("walls %s and the command it calls, %s", (name, command) => {

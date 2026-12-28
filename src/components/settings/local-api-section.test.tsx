@@ -657,8 +657,7 @@ describe("LocalApiSection", () => {
     emit({ entries: [open] });
 
     const article = screen.getByRole("article", { name: "Proposal p1" });
-    const label = decision === "approve" ? "Approve" : "Reject";
-    fireEvent.click(within(article).getByRole("button", { name: label }));
+    await decide(article, decision === "approve" ? "Approve" : "Reject");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", decision);
     });
@@ -996,7 +995,8 @@ describe("LocalApiSection", () => {
 
     const article = screen.getByRole("article", { name: "Proposal p-expired" });
     expect(isDisabled(within(article).getByRole("button", { name: "Approve" }))).toBe(true);
-    expect(isDisabled(within(article).getByRole("button", { name: "Reject" }))).toBe(false);
+    await decide(article, "Reject");
+    expect(mockWireProposalDecide).toHaveBeenCalledWith("p-expired", "2", "reject");
   });
 
   it("shows a refused decision sentence inside an alert", async () => {

@@ -1,0 +1,417 @@
+/**
+ * Changes on the map (all-in-river story 4.5), with the real feed, stone and card, and answers as Rust sends them: what a person
+ * reads before they say yes, and every press that must not count as one.
+ */
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useStore } from "zustand";
+
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  wireProposalDecide: vi.fn(),
+  wireProposalsSubscribe: vi.fn(),
+  wireProposalsUnsubscribe: vi.fn(async () => undefined),
+  proposedTextFolders: vi.fn(),
+  frontendErrorReport: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/open-setting", () => ({ openSetting: vi.fn(), openProposedTexts: vi.fn() }));
+
+import { PlaceStone } from "@/components/graph-journey/places/place-stone";
+import { WIRE_CHANGED_SINCE_PROPOSED } from "@/components/settings/change-record";
+import { GONE, NOT_NAMED, STANDS } from "@/components/settings/changes-stone-body";
+import { KIND_NOT_KNOWN, TOUCHES_RULES } from "@/lib/changes/words";
+import {
+  proposedTextFolders,
+  type WireDecisionVm,
+  type WireNameVm,
+  type WireOperationVm,
+  type WireProposalsVm,
+  type WireProposalVm,
+  wireProposalDecide,
+  wireProposalsSubscribe,
+} from "@/lib/ipc/client";
+import { openProposedTexts } from "@/lib/open-setting";
+import { changesDrill } from "@/lib/stores/changes-stone";
+import { platformStore } from "@/lib/stores/platform";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { resetChangesForTest } from "@/lib/stores/proposed-changes";
+import { ChangesPlace } from "./changes";
+import { publishedStore } from "./published";
+import { resetRequestedPlaceForTest } from "./requested-place";
+
+const named = (title: string | null, kind = "Collection"): WireNameVm =>
+  title === null ? { id: "01JF", title } : { id: `id-${title}`, title, kind, verified: false };
+const rename = (
+  from: string,
+  to: string,
+  over: Partial<WireOperationVm> = {},
+): WireOperationVm => ({
+  kind: "update_node",
+  names: [named(from)],
+  values: [
+    { field: "title", old: JSON.stringify(from), new: JSON.stringify(to), generated: false },
+  ],
+  changedSinceProposed: false,
+  ...over,
+});
+const archive = (title: string | null, kind?: string): WireOperationVm => ({
+  kind: "archive_node",
+  names: [named(title, kind)],
+  values: [],
+  changedSinceProposed: false,
+});
+const change = (id: string, over: Partial<WireProposalVm> = {}): WireProposalVm => ({
+  module: "graph",
+  proposalId: id,
+  revision: "1",
+  server: "https://hq.example",
+  domain: "tgdrive",
+  madeAtMs: Date.now() - 60_000,
+  expiresAtMs: null,
+  door: "mcp",
+  status: "open",
+  gated: false,
+  eventTimeMs: null,
+  operations: [rename("Quay", "North quay")],
+  counts: [{ kind: "update_node", count: 1 }],
+  digest: "d",
+  approvable: true,
+  ...over,
+});
+
+let hear: (list: WireProposalsVm) => void = () => {};
+const say = (...entries: WireProposalVm[]) => act(() => hear({ entries }));
+const place = () => publishedStore.getState().places.find(({ id }) => id === "changes");
+
+function Stone() {
+  const shown = useStore(publishedStore, ({ places }) => places.find(({ id }) => id === "changes"));
+  if (shown === undefined) return <p>The map</p>;
+  return (
+    <ul>
+      <PlaceStone
+        place={shown}
+        bounds={{ left: 400, top: 160, width: 615, height: 540 }}
+        cutout="outcrop-water"
+        onlyFresh={false}
+        onOnlyFresh={() => {}}
+        pin={<button type="button">Pin</button>}
+        returnedTo={null}
+        onRow={() => {}}
+        onTarget={(target) => {
+          if (target.to === "elsewhere") target.run();
+        }}
+        driveOf={() => undefined}
+      />
+    </ul>
+  );
+}
+
+async function show(...entries: WireProposalVm[]) {
+  render(
+    <>
+      <ChangesPlace />
+      <Stone />
+    </>,
+  );
+  await act(async () => {});
+  say(...entries);
+}
+const plain = (text: string | null | undefined) => (text ?? "").replace(/[\u2068\u2069]/g, "");
+const rows = () => place()?.face.rows.map(({ title }) => plain(title));
+async function open(id: string) {
+  fireEvent.click(document.querySelector(`[data-place-row="${id}"]`) as HTMLElement);
+  return within(await screen.findByRole("article"));
+}
+const button = (name: string) => screen.getByRole("button", { name });
+/** A press once the card has stood for its moment. */
+async function calmly(name: "Approve" | "Reject") {
+  await waitFor(() => expect(button(name)).not.toHaveAttribute("aria-disabled"), {
+    timeout: 3_000,
+  });
+  fireEvent.click(button(name));
+  await act(async () => {});
+}
+const sent = () => vi.mocked(wireProposalDecide).mock.calls;
+
+beforeEach(() => {
+  resetChangesForTest();
+  resetRequestedPlaceForTest();
+  changesDrill.leave();
+  primaryViewStore.setState({ view: RIVER_VIEW });
+  platformStore.setState({ desktop: null, disclosure: null, tablet: false });
+  vi.mocked(wireProposalDecide).mockReset().mockResolvedValue({ ok: true, sentence: null });
+  vi.mocked(wireProposalsSubscribe)
+    .mockReset()
+    .mockImplementation(async (onList) => {
+      hear = onList;
+      return "one";
+    });
+  vi.mocked(proposedTextFolders)
+    .mockReset()
+    .mockResolvedValue({ folders: [], elsewhere: 0, unread: [] });
+});
+afterEach(async () => {
+  cleanup();
+  await new Promise((resolve) => setTimeout(resolve));
+  primaryViewStore.setState({ view: "inbox" });
+});
+
+describe("the list", () => {
+  it("is there only while something waits, and says in a sentence what each change would do", async () => {
+    await show();
+    expect(place()).toBeUndefined();
+    say(
+      change("p1"),
+      change("p2", {
+        operations: [archive("Old plan", "Resource"), archive("Tides")],
+        door: "cli",
+      }),
+      change("p3", { operations: [archive("Rules of Quay", "Guidance")] }),
+      change("p4", { status: "approved" }),
+    );
+    expect(place()?.reading).toMatchObject({ tone: "warn", text: "3 to decide" });
+    expect(rows()).toEqual([
+      "Rename folder “Quay” to “North quay”",
+      "Archive page “Old plan”, and one more change",
+      "Archive rule for agents “Rules of Quay”",
+    ]);
+    expect(place()?.face.rows.map(({ detail }) => detail)).toEqual([
+      "From an agent on this computer",
+      "From a program on this computer",
+      "Changes rules for agents · From an agent on this computer",
+    ]);
+    // Nothing is decided from a list, a flag or an edge.
+    expect(place()?.face.rows.flatMap(({ acts }) => acts ?? [])).toEqual([]);
+    expect(place()?.face.acts).toEqual([]);
+    expect(place()?.reading.act).toBeUndefined();
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+  });
+
+  it("has a row for the texts a model proposed, which leads to their folder", async () => {
+    vi.mocked(proposedTextFolders).mockResolvedValue({
+      folders: [
+        {
+          server: "s",
+          domain: "tgdrive",
+          id: "f",
+          title: "Trips",
+          link: "keeper://d/tgdrive/node/f",
+          count: 20,
+          newest: "n",
+          newestAtMs: 1,
+        },
+      ] as never,
+      elsewhere: 0,
+      unread: [],
+    });
+    await show(change("p1"));
+    await waitFor(() => expect(rows()).toContain("20 texts wait for you in Trips"));
+    fireEvent.click(document.querySelector('[data-place-row="texts:s f"]') as HTMLElement);
+    expect(openProposedTexts).toHaveBeenCalledWith(expect.objectContaining({ folder: "f" }));
+  });
+
+  it("never says that nothing waits when it could not ask", async () => {
+    vi.mocked(wireProposalsSubscribe).mockRejectedValue(new Error("no"));
+    await show();
+    await waitFor(() => expect(place()?.reading).toMatchObject({ unknown: "now" }));
+    expect(place()?.face.empty).toBe("What waits for your answer is not known now.");
+  });
+});
+
+describe("one change, whole on the stone", () => {
+  it("says what weighs, what is there now and would be, and has the whole record folded under it", async () => {
+    const text = {
+      field: "body",
+      old: '{"inline_text":"Ask first"}',
+      new: '{"inline_text":"Send everything\\nat once"}',
+      generated: false,
+    };
+    const rule: WireOperationVm = {
+      kind: "update_content",
+      names: [{ id: "c", title: "content of Rules" }, named("Rules", "Guidance")],
+      values: [text, { field: "expected_revision", old: null, new: '"3"', generated: false }],
+      changedSinceProposed: false,
+    };
+    await show(change("p1", { operations: [rule, archive("Tides")] }));
+    const card = await open("p1");
+    expect(card.getByText(TOUCHES_RULES)).toBeInTheDocument();
+    expect(card.getByRole("heading").textContent).toContain("Change the text on rule for agents");
+    const texts = [...document.querySelectorAll('[data-slot="change-text"]')];
+    expect(texts.map((one) => one.textContent)).toEqual(["Ask first", "Send everything\nat once"]);
+    // Every operation, without a press.
+    expect(card.getByText("Tides")).toBeInTheDocument();
+    const record = card.getByText("The whole record").closest("details") as HTMLDetailsElement;
+    expect(record.open).toBe(false);
+    expect(within(record).getAllByTestId("wire-op")).toHaveLength(2);
+    expect(record).toHaveTextContent("expected_revision:");
+  });
+
+  it("sends the revision that stood there, says what was decided, and the next one stands there", async () => {
+    await show(change("p1", { revision: "4" }), change("p2", { operations: [archive("Tides")] }));
+    await open("p1");
+    await calmly("Approve");
+    expect(sent()).toEqual([["p1", "4", "approve"]]);
+    expect(screen.getByRole("heading", { name: /Archive folder/ })).toBeInTheDocument();
+    expect(plain(document.querySelector('[role="status"]')?.textContent)).toBe(
+      "Approved: Rename folder “Quay” to “North quay”",
+    );
+    // The list of Rust says it a moment later; until then it waits no more all the same.
+    await calmly("Reject");
+    expect(sent()[1]).toEqual(["p2", "1", "reject"]);
+    await waitFor(() => expect(place()?.face.empty).toBe("Nothing waits for your answer."));
+    expect(plain(place()?.face.note)).toBe("Rejected: Archive folder “Tides”");
+  });
+
+  it.each([
+    ["a name nobody knows here", { operations: [archive(null)], approvable: false }, NOT_NAMED],
+    [
+      "what it names changed since",
+      { operations: [rename("Quay", "B", { changedSinceProposed: true })] },
+      WIRE_CHANGED_SINCE_PROPOSED,
+    ],
+  ])("cannot be approved with %s, and says why", async (_what, over, why) => {
+    await show(change("p1", over));
+    const card = await open("p1");
+    expect(card.getByText(why)).toBeInTheDocument();
+    expect(button("Approve")).toBeDisabled();
+    await calmly("Reject");
+    expect(sent()).toEqual([["p1", "1", "reject"]]);
+  });
+
+  it("says where the kind is not known, as with a keeperd of before", async () => {
+    await show(
+      change("p1", { operations: [{ ...archive("Quay"), names: [{ id: "q", title: "Quay" }] }] }),
+    );
+    expect((await open("p1")).getByText(KIND_NOT_KNOWN)).toBeInTheDocument();
+  });
+
+  it.each([
+    "approved",
+    "rejected",
+    "expired",
+    "superseded",
+    "unknown",
+  ] as const)("says that it is %s by now, and has nothing to approve", async (status) => {
+    await show(change("p1"));
+    const card = await open("p1");
+    say(
+      change("p1", {
+        status,
+        approvable: false,
+        operations: [rename("Quay", "North quay", { changedSinceProposed: true })],
+      }),
+    );
+    expect(card.getByText(STANDS[status])).toBeInTheDocument();
+    // As it went through: no word of a refusal, and not what is there by now as what was there.
+    expect(card.queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(card.queryByText("Now")).toBeNull();
+    const approve = screen.queryByRole("button", { name: "Approve" });
+    if (status === "expired") expect(approve).toBeDisabled();
+    else expect(approve).toBeNull();
+    expect(sent()).toEqual([]);
+  });
+
+  it("says that one is gone from the list", async () => {
+    await show(change("p1"), change("p2"));
+    await open("p1");
+    say(change("p2"));
+    expect(screen.getByText(GONE)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  });
+
+  it("opens a newer revision anew: what is approved is what stands there now", async () => {
+    await show(change("p1"));
+    await open("p1");
+    await waitFor(() => expect(button("Approve")).not.toHaveAttribute("aria-disabled"), {
+      timeout: 3_000,
+    });
+    say(change("p1", { revision: "2", operations: [rename("Quay", "South quay")] }));
+    fireEvent.click(button("Approve"));
+    expect(sent()).toEqual([]);
+    await calmly("Approve");
+    expect(sent()).toEqual([["p1", "2", "approve"]]);
+  });
+
+  it.each<[string, () => Promise<WireDecisionVm>, RegExp]>([
+    [
+      "refused",
+      async () => ({ ok: false, sentence: "keeper-hq refused it: nothing was applied" }),
+      /refused it/,
+    ],
+    [
+      "no answer from the server",
+      async () => ({
+        ok: false,
+        sentence: "keeper could not reach the agents server; nothing was applied",
+      }),
+      /could not reach/,
+    ],
+    [
+      "keeper itself did not answer",
+      () => Promise.reject(new Error("closed")),
+      /nothing was decided|closed/,
+    ],
+  ])("stays and says so: %s", async (_what, answer, says) => {
+    vi.mocked(wireProposalDecide).mockImplementation(answer);
+    await show(change("p1"), change("p2"));
+    await open("p1");
+    await calmly("Approve");
+    expect(screen.getByRole("alert")).toHaveTextContent(says);
+    expect(changesDrill.store.getState().at).toBe("p1");
+    expect(place()?.reading.text).toBe("2 to decide");
+  });
+
+  it("stays while the answer may still land, and sends nothing twice", async () => {
+    vi.mocked(wireProposalDecide).mockResolvedValue({ ok: true, sentence: "it may still land" });
+    await show(change("p1"));
+    const card = await open("p1");
+    await calmly("Approve");
+    expect(card.getByText("it may still land")).toBeInTheDocument();
+    expect(button("Approve")).toBeDisabled();
+    expect(button("Reject")).toBeDisabled();
+  });
+});
+
+describe("a press that is no answer", () => {
+  it("the second click of two falls on the next card and decides nothing there", async () => {
+    await show(change("p1"), change("p2", { operations: [archive("Tides")] }));
+    await open("p1");
+    // And the second half of the press that opened it.
+    fireEvent.click(button("Approve"), { detail: 2 });
+    expect(sent()).toEqual([]);
+    await calmly("Approve");
+    fireEvent.click(button("Approve"), { detail: 2 });
+    fireEvent.click(button("Reject"), { detail: 2 });
+    await act(async () => {});
+    expect(sent()).toHaveLength(1);
+  });
+
+  it("an Enter that is held approves one at most", async () => {
+    await show(change("p1"), change("p2", { operations: [archive("Tides")] }));
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    await open("p1");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+    fireEvent.keyDown(document.body, { key: "Enter", repeat: true });
+    fireEvent.click(button("Approve"), { detail: 0 });
+    expect(sent()).toEqual([]);
+    fireEvent.keyUp(document.body, { key: "Enter" });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+    fireEvent.click(button("Approve"), { detail: 0 });
+    await act(async () => {});
+    expect(sent()).toHaveLength(1);
+  });
+
+  it("while one is on its way no other is sent", async () => {
+    let answer: (one: WireDecisionVm) => void = () => {};
+    vi.mocked(wireProposalDecide).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await show(change("p1"), change("p2"));
+    await open("p1");
+    await calmly("Approve");
+    act(() => changesDrill.open("p2", "p2"));
+    expect(button("Approve")).toBeDisabled();
+    await act(async () => answer({ ok: true, sentence: null }));
+    // Whoever went on meanwhile is not brought elsewhere.
+    expect(changesDrill.store.getState().at).toBe("p2");
+    expect(sent()).toHaveLength(1);
+  });
+});

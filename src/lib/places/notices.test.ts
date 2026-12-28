@@ -190,10 +190,12 @@ describe("what each cause says, and where it leads", () => {
     const [notice] = of({ proposals: { value: { entries }, failed: null } });
     expect(notice).toMatchObject({
       title: "2 changes wait for you",
-      lead: { to: "section", section: "local-api" },
+      // Of several the person picks.
+      lead: { to: "changes", id: null },
     });
     const one = of({ proposals: { value: { entries: [proposal("p1")] }, failed: null } });
     expect(said(one)).toEqual(["1 change waits for you"]);
+    expect(one[0].lead).toEqual({ to: "changes", id: "p1" });
   });
 
   it("a file in two versions leads to it on the map", () => {

@@ -67,6 +67,9 @@ export const KEPT_FOR_YOU =
 
 const q = (quote: string): Quoted => ({ quote });
 
+/** Whether `table` has `key` itself: a program may well call a property `constructor`. */
+export const owns = (table: object, key: string): boolean => Object.hasOwn(table, key);
+
 /** The JSON a caller wrote, or its very text where it is none. */
 export function read(json: string): unknown {
   try {
@@ -171,7 +174,7 @@ const otherTie = (type: string) => (from: Words, to: Words) => ({
 });
 
 const tie = ({ type, from, to }: WireEdgeVm) =>
-  (Object.hasOwn(TIES, type) ? TIES[type] : otherTie(type))(thing(from), thing(to));
+  (owns(TIES, type) ? TIES[type] : otherTie(type))(thing(from), thing(to));
 
 const TIE_NOT_KNOWN: Words = ["a tie between two things that keeper cannot name here"];
 /** The one edge of the operation; an older `keeperd` does not say which two things it joins. */
@@ -224,7 +227,7 @@ function propertyLines(op: Op, field: "set_properties" | "properties", name: Wor
         : isRecord(had)
           ? side(had[key])
           : { is: "unknown" };
-    const said = Object.hasOwn(PROPERTIES, key) ? PROPERTIES[key].says(name, next) : null;
+    const said = owns(PROPERTIES, key) ? PROPERTIES[key].says(name, next) : null;
     return { says: said ?? ["Set ", q(key), " of ", ...name], now, next: side(next) };
   });
 }
@@ -237,7 +240,7 @@ function removedLines(op: Op, name: Words): Line[] {
   const had = value.old === null ? null : read(value.old);
   return keys.map((raw): Line => {
     const key = plain(raw);
-    const known = Object.hasOwn(PROPERTIES, key) ? PROPERTIES[key].gone(name) : null;
+    const known = owns(PROPERTIES, key) ? PROPERTIES[key].gone(name) : null;
     return {
       says: known ?? ["Remove ", q(key), " from ", ...name],
       now: isRecord(had) ? side(had[key]) : { is: "unknown" },
@@ -584,7 +587,7 @@ const tableOf = (proposal: Pick<WireProposalVm, "module">) =>
   isFiles(proposal) ? FILE_WORDS : GRAPH_WORDS;
 const wordsOf = (proposal: Pick<WireProposalVm, "module">, kind: string): KindWords | undefined => {
   const table = tableOf(proposal);
-  return Object.hasOwn(table, kind) ? table[kind] : undefined;
+  return owns(table, kind) ? table[kind] : undefined;
 };
 
 /** The members of `op` that the table has no words for: a kind it does not know has none. */
@@ -593,9 +596,7 @@ export function unsaid(
   op: WireOperationVm,
 ): readonly WireValueVm[] {
   const members = wordsOf(proposal, op.kind)?.members;
-  return members === undefined
-    ? op.values
-    : op.values.filter(({ field }) => !Object.hasOwn(members, field));
+  return members === undefined ? op.values : op.values.filter(({ field }) => !owns(members, field));
 }
 
 /** Everything one operation does, in the order it says it. */

@@ -81,8 +81,8 @@ function goOn(from: WireProposalVm, decision: Decision): void {
   const entries = proposalsSignal.get().value?.entries ?? [];
   const at = entries.findIndex(({ proposalId }) => proposalId === from.proposalId);
   const isNext = (one: WireProposalVm) => waits(one, decided);
-  const next =
-    entries.slice(at + 1).find(isNext) ?? entries.slice(0, Math.max(0, at)).findLast(isNext);
+  const before = entries.slice(0, Math.max(0, at)).reverse();
+  const next = entries.slice(at + 1).find(isNext) ?? before.find(isNext);
   // Somebody who went elsewhere while it was on its way is not brought back.
   if (changesDrill.store.getState().at !== from.proposalId) return;
   if (next === undefined) changesDrill.back();

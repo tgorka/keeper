@@ -18,6 +18,7 @@ import {
   KIND_OF_CHANGE_NOT_KNOWN,
   type Line,
   operationLines,
+  owns,
   spoken,
   TOUCHES_RULES,
   TOUCHES_VOCABULARY,
@@ -69,7 +70,7 @@ const op = (
     names,
     values: Object.entries(values).map(([field, value]) => ({
       field,
-      old: Object.hasOwn(old, field) ? JSON.stringify(old[field]) : null,
+      old: owns(old, field) ? JSON.stringify(old[field]) : null,
       new: JSON.stringify(value),
       generated: false,
     })),
