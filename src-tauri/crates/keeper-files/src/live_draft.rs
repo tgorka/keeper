@@ -2368,6 +2368,8 @@ impl Files {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
+            typed: false,
         };
         let mut copy = self.conflict_copy_among(&refused, queue)?;
         copy.request_id = first_request(id);
@@ -2667,6 +2669,8 @@ mod tests {
                     domain: domain.map(str::to_owned),
                     membership: generation,
                     ambiguous_owner: false,
+                    again: None,
+                    typed: false,
                 }
             };
         let seeded_queue = vec![
@@ -2963,6 +2967,8 @@ mod tests {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
+            typed: false,
         };
         queue1.save(std::slice::from_ref(&entry1)).expect("save q1");
 
@@ -3097,6 +3103,8 @@ mod tests {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
+            typed: false,
         };
         let alpha_owned = make_put("req-alpha-owned", "e-alpha-1", "root-a");
         let alpha_orphan = make_put("req-alpha-orphan", "e-orphan-1", "root-orphan");
@@ -3284,6 +3292,8 @@ mod tests {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
+            typed: false,
         };
         alpha_q0
             .save(std::slice::from_ref(&alpha_entry))
@@ -3337,6 +3347,8 @@ mod tests {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
+            typed: false,
         };
         beta_q
             .save(std::slice::from_ref(&beta_entry))
@@ -3745,6 +3757,8 @@ mod tests {
                 domain: None,
                 membership: None,
                 ambiguous_owner: false,
+                again: None,
+                typed: false,
             };
             crate::queue::Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&queued))

@@ -9,8 +9,7 @@ import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
-import { primaryViewStore } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { openSetting } from "@/lib/open-setting";
 import {
   resolveInitialConversation,
   type WithOptionalEnvironmentId,
@@ -32,7 +31,7 @@ export type ReadPinned = () => PinnedConversationVm | null | Promise<PinnedConve
 
 /** Reads T3 Code's state, and which conversation opens where `lastThreadId` was talked in last. */
 export async function loadCompanion(
-  lastThreadId: () => string | null,
+  lastThreadId: () => string | null | Promise<string | null>,
   readPinned: ReadPinned,
 ): Promise<{ state: CompanionLoadState; threadId: string | null }> {
   try {
@@ -58,7 +57,7 @@ export async function loadCompanion(
     const settings =
       settingsRes.status === "fulfilled" ? (settingsRes.value as CompanionSettingsVm) : null;
     const resolved = resolveInitialConversation({
-      lastThreadId: lastThreadId(),
+      lastThreadId: await lastThreadId(),
       pinned,
       threadsPage,
       status,
@@ -105,6 +104,5 @@ export function quietNoCompanionMessage(
 }
 
 export function openCompanionSettings(): void {
-  settingsUiStore.getState().revealSection("companion");
-  primaryViewStore.getState().setView("settings");
+  openSetting("companion");
 }

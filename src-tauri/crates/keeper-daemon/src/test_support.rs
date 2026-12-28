@@ -103,7 +103,29 @@ impl keeper_hq_client::signin::SignIn for SignedIn {
             client_id: "keeper".to_owned(),
             scopes: Vec::new(),
             sign_in: Some("1".to_owned()),
+            subject_hash: None,
         })
+    }
+    fn fresh_token<'a>(
+        &'a self,
+        _: &'a keeper_hq_client::signin::AccountSignIn,
+    ) -> keeper_hq_client::signin::TokenAnswer<'a> {
+        Box::pin(async { Ok("signed in".to_owned()) })
+    }
+}
+
+/// [`SignedIn`], and the account can say whose sign-in it is, by this subject hash.
+pub struct SignedInAs(pub String);
+
+impl keeper_hq_client::signin::SignIn for SignedInAs {
+    fn account(&self) -> keeper_hq_client::signin::AccountState {
+        match SignedIn.account() {
+            keeper_hq_client::signin::AccountState::SignedIn(mut account) => {
+                account.subject_hash = Some(self.0.clone());
+                keeper_hq_client::signin::AccountState::SignedIn(account)
+            }
+            other => other,
+        }
     }
     fn fresh_token<'a>(
         &'a self,
@@ -167,12 +189,102 @@ pub(crate) async fn holding_opened(
     opener: Arc<dyn keeper_ports::Opener>,
     sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
 ) -> Arc<Hq> {
+    holding_opened_with_subject(at, data_dir, domain, seed, routes, opener, sign_in, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn holding_opened_with_subject(
+    at: (&str, &str),
+    data_dir: &Path,
+    domain: &str,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+    sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
+    subject_hash: Option<&str>,
+) -> Arc<Hq> {
+    holding_opened_with_pairing_actor(
+        at,
+        data_dir,
+        domain,
+        "ana",
+        seed,
+        routes,
+        opener,
+        sign_in,
+        subject_hash.is_some(),
+        subject_hash,
+    )
+    .await
+    .0
+}
+
+struct CountingPaired {
+    inner: Paired,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Platform for CountingPaired {
+    fn data_dir(&self) -> Result<PathBuf, CoreError> {
+        self.inner.data_dir()
+    }
+    fn keychain_set(&self, key: &str, item: &str) -> Result<(), CoreError> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.keychain_set(key, item)
+    }
+    fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.inner.keychain_get(key)
+    }
+    fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.keychain_delete(key)
+    }
+    fn open_url(&self, url: &str) -> Result<(), CoreError> {
+        self.inner.open_url(url)
+    }
+    fn notify(
+        &self,
+        title: &str,
+        body: &str,
+        target: &keeper_core::vm::NotifyTarget,
+    ) -> Result<(), CoreError> {
+        self.inner.notify(title, body, target)
+    }
+    fn sidecar_path(&self, name: &str) -> Result<PathBuf, CoreError> {
+        self.inner.sidecar_path(name)
+    }
+    fn exclude_from_backup(&self, path: &Path) -> Result<(), CoreError> {
+        self.inner.exclude_from_backup(path)
+    }
+    fn set_badge_count(&self, count: Option<u32>) -> Result<(), CoreError> {
+        self.inner.set_badge_count(count)
+    }
+}
+
+/// An `Hq` paired as `actor` holding `domain`, its replica opened by `opener`. `bound`: the
+/// pairing came from the account's sign-in; `subject_hash`: of the person the server said
+/// that was. And how many times it wrote the keychain.
+#[allow(clippy::too_many_arguments)]
+pub async fn holding_opened_with_pairing_actor(
+    at: (&str, &str),
+    data_dir: &Path,
+    domain: &str,
+    actor: &str,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+    sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
+    bound: bool,
+    subject_hash: Option<&str>,
+) -> (Arc<Hq>, Arc<std::sync::atomic::AtomicUsize>) {
     use keeper_ports::Replica as _;
     let server = keeper_ports::server::ServerUrl::parse(at.0)
         .expect("url")
         .expect("an address");
     keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
-    let path = keeper_hq_client::databases::replica(data_dir, &server, domain, "ana");
+    let path = keeper_hq_client::databases::replica(data_dir, &server, domain, actor);
     std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
     let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
         database: domain.to_owned(),
@@ -186,14 +298,23 @@ pub(crate) async fn holding_opened(
     replica.close();
     replica.join();
     seed(&keeper_hq_client::databases::replica(
-        data_dir, &server, domain, "ana",
+        data_dir, &server, domain, actor,
     ));
-    let device = Paired {
-        dir: data_dir.to_path_buf(),
-        key: format!("agents-server/{}", server.as_str()),
-        item: json!({"token": at.1, "actorId": "ana", "clientId": "dev1", "name": "x"})
-            .to_string()
-            .into(),
+    let mut item = json!({"token": at.1, "actorId": actor, "clientId": "dev1", "name": "x"});
+    if bound {
+        item["bound"] = json!({"attestedAtMs": 1, "windowMs": 86_400_000});
+    }
+    if let Some(hash) = subject_hash {
+        item["subjectHash"] = json!(hash);
+    }
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let device = CountingPaired {
+        inner: Paired {
+            dir: data_dir.to_path_buf(),
+            key: format!("agents-server/{}", server.as_str()),
+            item: item.to_string().into(),
+        },
+        writes: Arc::clone(&writes),
     };
     let hq = Hq::new(
         Arc::new(device),
@@ -209,7 +330,7 @@ pub(crate) async fn holding_opened(
         assert!(Instant::now() < deadline, "{domain}'s replica did not open");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    hq
+    (hq, writes)
 }
 
 /// The agents server the test `Hq` is paired with: nothing answers there.
@@ -411,6 +532,8 @@ pub struct Discovers {
     /// The kind of that domain, and the group's domains it opens beside it.
     kind: std::sync::Mutex<&'static str>,
     groups: Vec<String>,
+    /// The organisation's domain, open to all of its people, that it opens beside it.
+    general: Option<String>,
     removed: std::sync::atomic::AtomicBool,
     left: std::sync::atomic::AtomicBool,
     silent: std::sync::atomic::AtomicBool,
@@ -420,6 +543,9 @@ pub struct Discovers {
     more: std::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
     /// What a sign-in of [`SignedIn`]'s is answered: whether it is taken.
     takes: tokio::sync::watch::Sender<Option<bool>>,
+    attest_calls: std::sync::atomic::AtomicUsize,
+    /// Whether an attestation is taken; unreachable for one otherwise.
+    vouches: std::sync::atomic::AtomicBool,
 }
 
 impl Discovers {
@@ -443,13 +569,28 @@ impl Discovers {
             opens: [actor, client, domain].map(str::to_owned),
             kind: std::sync::Mutex::new("personal"),
             groups: Vec::new(),
+            general: None,
             removed: std::sync::atomic::AtomicBool::new(false),
             left: std::sync::atomic::AtomicBool::new(false),
             silent: std::sync::atomic::AtomicBool::new(false),
             store: std::sync::Mutex::default(),
             more: std::sync::Mutex::default(),
             takes: tokio::sync::watch::Sender::new(None),
+            attest_calls: std::sync::atomic::AtomicUsize::new(0),
+            vouches: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// From now on it takes attestations: this device's pairing came from the sign-in.
+    pub fn vouch(&self) {
+        self.vouches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Number of `POST /clients/self/attest` requests received by this mock.
+    #[must_use]
+    pub fn attest_calls(&self) -> usize {
+        self.attest_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// [`Self::of`], and the domain of a group beside it.
@@ -458,6 +599,16 @@ impl Discovers {
         let mut all = Self::of(domain);
         if let Some(discovers) = Arc::get_mut(&mut all) {
             discovers.groups.push(group.to_owned());
+        }
+        all
+    }
+
+    /// [`Self::of`], and the organisation's domain beside it.
+    #[must_use]
+    pub fn of_an_organisation(domain: &str, general: &str) -> Arc<Self> {
+        let mut all = Self::of(domain);
+        if let Some(discovers) = Arc::get_mut(&mut all) {
+            discovers.general = Some(general.to_owned());
         }
         all
     }
@@ -564,12 +715,14 @@ mod discovers {
             own.as_object_mut().expect("an entry").extend(more);
             let mut entries = vec![own];
             entries.extend(self.groups.iter().map(|group| entry(group, "group")));
+            entries.extend(self.general.iter().map(|of_all| entry(of_all, "general")));
             let entries: Vec<_> = entries
                 .into_iter()
                 .map(|entry| serde_json::from_value(entry).expect("an entry"))
                 .collect();
             let mut databases = vec![domain];
             databases.extend(self.groups.iter().cloned());
+            databases.extend(self.general.iter().cloned());
             let removed = self.removed.load(std::sync::atomic::Ordering::SeqCst);
             if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
                 return unreachable();
@@ -653,7 +806,17 @@ mod discovers {
             })
         }
         fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
-            unreachable()
+            self.attest_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.vouches.load(std::sync::atomic::Ordering::SeqCst) {
+                return unreachable();
+            }
+            Box::pin(async {
+                Ok(Attested {
+                    attested_at_ms: 1,
+                    lapses_at_ms: 604_800_001,
+                })
+            })
         }
         fn enrolments<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Vec<Enrolment>> {
             unreachable()

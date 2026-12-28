@@ -45,10 +45,18 @@ export const riverFailureStore = createStore<RiverFailureState>()((set) => ({
   setFailed: (failed) => set((state) => (state.failed === failed ? state : { failed })),
 }));
 
+/**
+ * Whether a view stands out of sight under something of the map's, the list of places or the unfolded search: a chord that acts inside
+ * that view would act on what nobody sees.
+ */
+export const viewIsUnderMap = (): boolean => document.querySelector(".room[data-hidden]") !== null;
+
 export interface RiverGroundState {
   /** Whether `<Ground>` (hosting the mounted River map and any room over it) is currently mounted. */
   mounted: boolean;
   setMounted: (mounted: boolean) => void;
+  /** Unfolds the River's search from wherever the person is; `null` while no map stands that has one. */
+  search: (() => void) | null;
 }
 
 /**
@@ -61,8 +69,20 @@ export interface RiverGroundState {
  */
 export const riverGroundStore = createStore<RiverGroundState>()((set) => ({
   mounted: false,
+  search: null,
   setMounted: (mounted) => set((state) => (state.mounted === mounted ? state : { mounted })),
 }));
+
+/**
+ * Unfold the River's search (all-in-river E04-REQ-06), and say whether it did: a healthy River stands under
+ * whatever the person is in. `false` in keeper's other views and where the River is not here.
+ */
+export function openRiverSearch(): boolean {
+  const { search } = riverGroundStore.getState();
+  if (search === null || currentRiverState() !== "there") return false;
+  search();
+  return true;
+}
 
 /** Pure derivation of the shell's River state from registry, capabilities, home and failure. */
 export function deriveRiverState({

@@ -881,6 +881,8 @@ offer records (only its own place in each entry changes, as `drives.toml` did) a
 roles as its own `roles:drive` records. One such record is a person's word and not gathered:
 `roles:drive:files:<server>/<domain>/<drive>` says that this device transcribes what arrives in that
 drive, or no longer does, and when that was said (D-73). The newest of all devices' counts.
+The record alone starts nothing: the device also keeps a list of its own
+(`docs/transcription.md` § *Recordings that arrive*).
 
 Git folder sync ended in 121.4 (D-46), so git drives are no longer offered.
 

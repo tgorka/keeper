@@ -87,13 +87,21 @@ impl CompanionHost {
         state: Option<StateHandle>,
         server: Option<Arc<dyn CompanionServer>>,
     ) -> Self {
+        Self::at_clock(state, server, Arc::new(SystemClock))
+    }
+
+    fn at_clock(
+        state: Option<StateHandle>,
+        server: Option<Arc<dyn CompanionServer>>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let has_server = server.is_some();
         let drives = Arc::new(HqDrives::default());
         let companion = Companion::new(Lent {
             server,
             switch: Arc::new(StateSwitch(state.clone())),
             redactor: Arc::new(KeeperRedactor),
-            clock: Arc::new(SystemClock),
+            clock,
             history: Arc::new(StateHistory(state)),
             drives: Arc::clone(&drives) as Arc<dyn Drives>,
         });
@@ -142,10 +150,11 @@ impl CompanionHost {
 
     /// Pure replica file/graph visibility changed: invalidate companion
     /// neighbour work and raise the companion drives revision without waking
-    /// the companion history sweep.
+    /// the companion history sweep, and without forgetting which conversations
+    /// were found: anybody's edit of any note comes here.
     pub(crate) fn visibility_changed(&self) {
         self.drives.discard_about_map_entry();
-        self.companion.neighbours_rebound();
+        self.companion.neighbours_rows_changed();
         let _ = self.companion.notices().drives_moved();
     }
 
@@ -538,8 +547,9 @@ impl Secrets for KeeperSecrets {
 /// whether it does now.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
-/// How often an active companion drive watcher checks for external-process
-/// local binding store metadata changes and keyed lock generation changes.
+/// How often an active companion drive watcher looks for what no signal tells
+/// of: a mount or its marker gone or back, a binding store that another program
+/// changed, and the keyed lock.
 const EXTERNAL_BINDINGS_POLL: Duration = Duration::from_secs(5);
 
 /// `companion.enabled` in `wire/state.db`, read at every call: off while the
@@ -2131,7 +2141,7 @@ impl HqDrives {
             let rows = match rows {
                 Ok(rows) => rows,
                 Err(error) if absent_graph_table(&error) => return Ok((by_uri, false)),
-                Err(_) => return Err(AboutDriveError::Unavailable),
+                Err(_) => return Err(AboutDriveError::Stale),
             };
             if rows.is_empty() {
                 break;
@@ -2511,13 +2521,61 @@ impl Drives for HqDrives {
             .wrapping_add(keeper_keyed::generation())
     }
 
+    /// [`HqDrives::look_up_about_node`]. A node is called missing only by what
+    /// was read of a source that stood still: written meanwhile, what was read
+    /// says nothing of it. A locked folder is a no of its own.
+    fn about_node(
+        &self,
+        target: &AboutDriveTarget,
+        cancelled: &AtomicBool,
+    ) -> Result<AboutDriveReply, AboutDriveError> {
+        let before = self.source_mark(&target.domain);
+        match self.look_up_about_node(target, cancelled) {
+            Err(AboutDriveError::Unavailable)
+                if !self.is_shut(&target.domain)
+                    && (before.is_none() || self.source_mark(&target.domain) != before) =>
+            {
+                self.discard_about_map_entry();
+                Err(AboutDriveError::Stale)
+            }
+            answer => answer,
+        }
+    }
+}
+
+impl HqDrives {
+    /// Whether what this device keeps of `domain` is locked now.
+    fn is_shut(&self, domain: &str) -> bool {
+        self.bound()
+            .and_then(|(_, hq)| hq.files_state(domain))
+            .is_some_and(|(_, state_dir)| keeper_keyed::is_dir_shut(&state_dir))
+    }
+
+    /// Where the sources of `domain` stand: which replicas they are and how
+    /// often each was written, and the revision of this device's bindings;
+    /// `None` while one is being written.
+    fn source_mark(&self, domain: &str) -> Option<(u64, Vec<(usize, u64)>)> {
+        let bindings = self.binding_revision();
+        let sources = self.bound().map(|(_, hq)| hq.sources()).unwrap_or_default();
+        let written = sources
+            .iter()
+            .filter(|source| source.database == domain)
+            .map(|source| {
+                let write_gen = source.replica.source_write_gen();
+                let replica = Arc::as_ptr(&source.replica).cast::<()>() as usize;
+                (write_gen & 1 == 0).then_some((replica, write_gen))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((bindings, written))
+    }
+
     /// Strictly read-only reverse lookup of saved Chat Log candidates about
     /// (`t3_about`) or linking to (`okf:links_to`) `target` on this device's
     /// uniquely bound `(server, domain)` source (Story 3.4).
     /// Never opens read-write stores, adopts bindings, creates directories or
     /// WAL/SHM sidecars, repairs markers, runs temp tables, probes supplied
     /// paths, or reads file bodies.
-    fn about_node(
+    fn look_up_about_node(
         &self,
         target: &AboutDriveTarget,
         cancelled: &AtomicBool,
@@ -2562,8 +2620,10 @@ impl Drives for HqDrives {
             DomainDrivesState::Ready(ro) if !ro.incomplete => &ro.drives,
             DomainDrivesState::Ready(_)
             | DomainDrivesState::Left
-            | DomainDrivesState::MissingState
-            | DomainDrivesState::ReadError => return Err(AboutDriveError::Unavailable),
+            | DomainDrivesState::MissingState => return Err(AboutDriveError::Unavailable),
+            // Which drives are here is not known, as after another program
+            // wrote into their store, until keeper has read it again.
+            DomainDrivesState::ReadError => return Err(AboutDriveError::Stale),
         };
         let Some((files_server, state_dir)) = domain_snap.hq.files_state(&target.domain) else {
             return Err(AboutDriveError::Unavailable);
@@ -2587,10 +2647,10 @@ impl Drives for HqDrives {
         let manifest = ManifestView::new(source.clone()).without_logs();
         let labelled = manifest
             .labelled_entries()
-            .map_err(|_| AboutDriveError::Unavailable)?;
+            .map_err(|_| AboutDriveError::Stale)?;
         let drives: Vec<String> = manifest
             .person_drives()
-            .map_err(|_| AboutDriveError::Unavailable)?
+            .map_err(|_| AboutDriveError::Stale)?
             .into_iter()
             .filter(|name| !is_reserved_drive(name))
             .collect();
@@ -2891,6 +2951,9 @@ enum SourceVisibilityDigest {
         digest: [u8; 32],
         state: keeper_ports::ReplicaState,
     },
+    /// Rows came during the scan. What it read stands, and differs from the
+    /// last one only where something visible does; the pass those rows ask for
+    /// reads the rest, so nothing is kept of this one.
     Torn([u8; 32]),
     Cancelled,
 }
@@ -2970,63 +3033,11 @@ fn feed_value(hasher: &mut Sha256, value: Option<&Value>) {
     }
 }
 
+#[cfg(test)]
 fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
     let mut os = db.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
-}
-
-/// Hash pure `symlink_metadata` for `path` without opening any file descriptor
-/// or touching SQLite.
-fn feed_file_stat(hasher: &mut Sha256, tag: &[u8], path: &Path) {
-    hasher.update(tag);
-    match std::fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            hasher.update(b"N");
-        }
-        Err(err) => {
-            hasher.update(b"E");
-            let kind = format!("{:?}", err.kind());
-            feed_bytes(hasher, b"K", kind.as_bytes());
-            if let Some(code) = err.raw_os_error() {
-                hasher.update(b"C");
-                hasher.update(code.to_le_bytes());
-            }
-        }
-        Ok(meta) => {
-            hasher.update(b"O");
-            hasher.update([u8::from(meta.is_file()), u8::from(meta.is_dir())]);
-            hasher.update(meta.len().to_le_bytes());
-            match meta.modified() {
-                Ok(mtime) => {
-                    hasher.update(b"T");
-                    match mtime.duration_since(std::time::UNIX_EPOCH) {
-                        Ok(delta) => {
-                            hasher.update(b"+");
-                            hasher.update(delta.as_secs().to_le_bytes());
-                            hasher.update(delta.subsec_nanos().to_le_bytes());
-                        }
-                        Err(err) => {
-                            let delta = err.duration();
-                            hasher.update(b"-");
-                            hasher.update(delta.as_secs().to_le_bytes());
-                            hasher.update(delta.subsec_nanos().to_le_bytes());
-                        }
-                    }
-                }
-                Err(_) => hasher.update(b"U"),
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                hasher.update(meta.ino().to_le_bytes());
-                hasher.update(meta.dev().to_le_bytes());
-                hasher.update(meta.ctime().to_le_bytes());
-                hasher.update(meta.ctime_nsec().to_le_bytes());
-                hasher.update(meta.mode().to_le_bytes());
-            }
-        }
-    }
 }
 
 fn conservative_visibility_digest(state: keeper_ports::ReplicaState) -> [u8; 32] {
@@ -3292,12 +3303,12 @@ fn compute_source_visibility_hash(
         TableHashOutcome::Cancelled => return SourceVisibilityDigest::Cancelled,
     }
 
-    let state_after = source.replica.state();
-    if state_after.rows != state_before.rows {
-        return SourceVisibilityDigest::Torn(conservative_visibility_digest(state_after));
+    let digest = hasher.finalize().into();
+    if source.replica.state().rows != state_before.rows {
+        return SourceVisibilityDigest::Torn(digest);
     }
 
-    SourceVisibilityDigest::Exact(hasher.finalize().into())
+    SourceVisibilityDigest::Exact(digest)
 }
 
 fn compute_visibility_fingerprint(
@@ -3359,12 +3370,13 @@ fn compute_visibility_fingerprint(
                 structural_hasher.update(b"S");
                 feed_bytes(&mut structural_hasher, b"V", files_server.as_bytes());
                 structural_hasher.update([u8::from(shut)]);
-                feed_file_stat(&mut structural_hasher, b"B", &layout.local_db);
-                feed_file_stat(
-                    &mut structural_hasher,
-                    b"W",
-                    &sidecar_path(&layout.local_db, "-wal"),
-                );
+                // The store's files themselves are not looked at: keeper opens
+                // and closes them again and again, after every round with the
+                // server too, and that alone moves their time stamps. What it
+                // changes of the bindings raises `bindings_revision`; a store
+                // another program changed does not fit what is published of it
+                // any more, and is unreadable below until it is read again.
+                //
                 // Strictly read-only, non-adopting mount/volume/marker check so
                 // physical unmount, foreign/removed markers, or mount restoration
                 // advance `drives_revision` even when `local_db` and the replica
@@ -4497,7 +4509,10 @@ fn verify_about_target(
     domain: &OpenDomain,
     target_node_id: &str,
 ) -> Result<VerifiedAboutTarget, AboutDriveError> {
-    verify_about_target_inner(domain, target_node_id).map_err(|_| AboutDriveError::Unavailable)
+    verify_about_target_inner(domain, target_node_id).map_err(|error| match error {
+        TargetVerifyError::AbsentOrInvalid => AboutDriveError::Unavailable,
+        TargetVerifyError::ReadError => AboutDriveError::Stale,
+    })
 }
 
 fn verify_about_target_inner(
@@ -4645,7 +4660,7 @@ fn query_about_edge_candidates(
     ) {
         Ok(rows) => rows,
         Err(error) if absent_graph_table(&error) => return Ok((Vec::new(), false)),
-        Err(_) => return Err(AboutDriveError::Unavailable),
+        Err(_) => return Err(AboutDriveError::Stale),
     };
     if cancelled.load(Ordering::Acquire) {
         return Err(AboutDriveError::Cancelled);
@@ -4735,7 +4750,7 @@ fn verify_about_candidates(
                 &candidate_sql,
                 &[json!(&domain.domain), json!(encoded), json!(target_uri)],
             )
-            .map_err(|_| AboutDriveError::Unavailable)?;
+            .map_err(|_| AboutDriveError::Stale)?;
         for row in rows {
             let id = row_text(&row, "id");
             if !id.is_empty() {
@@ -4764,7 +4779,7 @@ fn verify_about_candidates(
         ) {
             Ok(rows) => rows,
             Err(error) if absent_graph_table(&error) => Vec::new(),
-            Err(_) => return Err(AboutDriveError::Unavailable),
+            Err(_) => return Err(AboutDriveError::Stale),
         };
         for row in rows {
             let from_id = row_text(&row, "from_id");
@@ -4790,7 +4805,7 @@ fn verify_about_candidates(
         ) {
             Ok(rows) => rows,
             Err(error) if absent_graph_table(&error) => return Ok(Vec::new()),
-            Err(_) => return Err(AboutDriveError::Unavailable),
+            Err(_) => return Err(AboutDriveError::Stale),
         };
         for row in rows {
             let node_id = row_text(&row, "node_id");
@@ -4915,7 +4930,7 @@ fn verify_about_candidates(
                  WHERE graph = ?1 AND entry_id IN (SELECT value FROM json_each(?2))",
                 &[json!(&domain.domain), json!(encoded)],
             )
-            .map_err(|_| AboutDriveError::Unavailable)?;
+            .map_err(|_| AboutDriveError::Stale)?;
         for row in rows {
             let entry_id = row_text(&row, "entry_id");
             let node_id = row_text(&row, "node_id");
@@ -4943,7 +4958,7 @@ fn verify_about_candidates(
         let Some(entry) = domain
             .manifest
             .entry(&cand.entry_id)
-            .map_err(|_| AboutDriveError::Unavailable)?
+            .map_err(|_| AboutDriveError::Stale)?
         else {
             continue;
         };
@@ -4951,7 +4966,7 @@ fn verify_about_candidates(
             continue;
         }
         let Some(cand_drive_id) = live_visible_entry_drive(domain, &entry, EntryKind::File)
-            .map_err(|_| AboutDriveError::Unavailable)?
+            .map_err(|_| AboutDriveError::Stale)?
         else {
             continue;
         };

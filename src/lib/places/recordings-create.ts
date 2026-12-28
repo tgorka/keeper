@@ -20,7 +20,12 @@ import type { DriveAsked, DriveFolder } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
 import { giveCreate, type NodeCreate } from "./published";
 import { sentence, trail } from "./recordings";
-import { type RecordingsHere, readRecordingSetup, recordingsHere } from "./recordings-here";
+import {
+  asksForOne,
+  type RecordingsHere,
+  readRecordingSetup,
+  recordingsHere,
+} from "./recordings-here";
 import { useSeen } from "./views-here";
 
 const ID = "recordings";
@@ -48,6 +53,8 @@ export interface NewRecordingState extends Pick<RecordingsHere, "setup" | "folde
     ask(drive?: string | null): string | null;
     change(part: Partial<RecordingAsk>): void;
     cancel(): void;
+    /** The question goes, as one runs now: nobody took it back. */
+    close(): void;
     start(): Promise<string | null>;
   };
 }
@@ -219,6 +226,7 @@ function asking(
     ],
     choices,
     cancel: state.do.cancel,
+    close: state.do.close,
     acts: [
       {
         id: "start",
@@ -301,6 +309,8 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
     asked.current = next;
     setAsk(next);
   }, []);
+  // A Cancel while the recording starts: it runs all the same, which is said then.
+  const turn = useRef(0);
   const stone = useRef({ at, setup, folders, drives });
   stone.current = { at, setup, folders, drives };
 
@@ -324,8 +334,15 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
         return null;
       },
       change: (part) => put(asked.current === null ? null : { ...asked.current, ...part }),
-      cancel: () => put(null),
+      cancel() {
+        turn.current += 1;
+        put(null);
+      },
+      close: () => put(null),
       async start() {
+        asksForOne();
+        turn.current += 1;
+        const mine = turn.current;
         const [choice, { setup }] = [asked.current, stone.current];
         if (choice === null || setup === null) return null;
         const into = chosenOffer(offersOf(stone.current), choice, setup.lastProfileId);
@@ -340,6 +357,9 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
           // The session before this one may have been renamed: that has nothing to say of this one.
           clearRecordingSessionMove();
           recordingsHere.setState({ started });
+          if (turn.current !== mine) {
+            return "The recording had already started when you cancelled, and it runs. Stop it here.";
+          }
           put(null);
           return null;
         } catch (raw) {

@@ -14,21 +14,23 @@ import type {
   PlaceRow,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
-import { goToView } from "@/lib/go-to-view";
 import type { HomeVm } from "@/lib/ipc/client";
 import type { RegistryCategoryVm } from "@/lib/ipc/gen/RegistryCategoryVm";
+import { openSetting } from "@/lib/open-setting";
 import type { SettingsCategoryId, SettingsSectionId } from "@/lib/settings-categories";
 import {
   categoryHasStoneSummary,
   categoryOpensDirectlyInRoom,
+  HOME_CHOICES,
   roomSectionsOf,
+  type SettingsStoneCategory,
   stoneSectionsOf,
 } from "@/lib/settings-surface";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
+import { stoneScroll } from "./drill";
 import { type DriveFolder, findSettingsFolder, useDriveFolders } from "./drive-folders";
 import { publishPlace } from "./published";
 
@@ -42,13 +44,11 @@ export interface SettingsState {
   /** The categories present on this device, each with its sections. */
   categories: readonly RegistryCategoryVm[];
   /** The device's home; `null` until it answered, and where there is none. */
-  home: Pick<HomeVm, "faults"> | null;
+  home: Pick<HomeVm, "faults" | "organisation"> | null;
   /** `settings` in the organisation's drive. */
   folders: readonly DriveFolder[];
-  /** The Home view is here: it lists the settings that could not be used. */
-  homeView: boolean;
   /** Currently drilled-in category on the Settings stone, or `null` for the category list. */
-  category?: SettingsCategoryId | null;
+  category?: SettingsStoneCategory | null;
   /** Exact category row & scroll offset to restore after returning via All settings / Escape. */
   returnTo?: PlaceReturn | null;
   go: SettingsGo;
@@ -57,13 +57,12 @@ export interface SettingsState {
 export interface SettingsGo {
   /** Open the Settings room on this section. */
   section(id: SettingsSectionId): void;
-  /** Drill into this category on the Settings stone. */
-  category(id: SettingsCategoryId): void;
+  /** Drill into this category on the Settings stone; `from`: the row to come back to, else its own. */
+  category(id: SettingsStoneCategory, from?: string): void;
   /** Return from a drilled-in category to the category list on the Settings stone. */
   back(): void;
   /** Reset drill-in state when the Settings stone unmounts (never while a room opens over it). */
   leave(): void;
-  home(): void;
 }
 
 /** Each section by the name it has on the Settings screen (`settings.test.tsx` holds the two together). */
@@ -111,6 +110,13 @@ const CATEGORY_ICON: Record<SettingsCategoryId, PlaceIcon> = {
   about: "download",
   advanced: "gear",
 };
+
+/** What the choices of Home are called on the Settings stone. */
+export const HOME_CHOICES_TITLE = "Channel & features";
+
+/** Only a device in an organisation has a Home, and so choices of it to make. */
+const hasHomeChoices = (home: SettingsState["home"]): boolean =>
+  home !== null && home.organisation !== null;
 
 /**
  * One row per non-empty category on the top-level Settings stone. Single-section room-only
@@ -168,7 +174,6 @@ export function settingsVm({
   categories,
   home,
   folders,
-  homeView,
   category = null,
   returnTo = null,
   go,
@@ -190,10 +195,13 @@ export function settingsVm({
         } as const)
       : ({ tone: "quiet", text: "This device", icon: "gear" } as const);
 
-  if (activeCategory !== undefined) {
-    const stoneIds = stoneSectionsOf(activeCategory);
-    const roomIds = roomSectionsOf(activeCategory);
-    const hasBody = stoneIds.length > 0 || categoryHasStoneSummary(activeCategory.id);
+  /** This place while one of its categories is open on the stone. */
+  const drilled = (
+    id: SettingsStoneCategory,
+    title: string,
+    hasBody: boolean,
+    rows: PlaceRow[],
+  ): PlaceVm => {
     return {
       id: ID,
       title: "Settings",
@@ -202,27 +210,42 @@ export function settingsVm({
       folders: folders.flatMap(({ link }) => (link === null ? [] : [link])),
       reading,
       face: {
-        crumb: activeCategory.title,
+        crumb: title,
         // Keep any fault summary intact so `PlaceStrip` on the org settings folder never loses it.
         lead: faults.length > 0 ? faultsLead(faults) : null,
         acts: [],
         cancel: go.back,
         cancelLabel: "All settings",
-        ...(hasBody ? { body: loadSettingsStoneBody, bodyKey: activeCategory.id } : {}),
-        rows: roomIds.map((sectionId) => roomSectionRow(sectionId, go)),
+        ...(hasBody ? { body: loadSettingsStoneBody, bodyKey: id } : {}),
+        rows,
         empty: "",
         links: [],
         onLeave: go.leave,
       },
       ties: [],
     };
+  };
+
+  if (category === HOME_CHOICES && hasHomeChoices(home)) {
+    return drilled(HOME_CHOICES, HOME_CHOICES_TITLE, true, []);
+  }
+  if (activeCategory !== undefined) {
+    const hasBody =
+      stoneSectionsOf(activeCategory).length > 0 || categoryHasStoneSummary(activeCategory.id);
+    return drilled(
+      activeCategory.id as SettingsCategoryId,
+      activeCategory.title,
+      hasBody,
+      roomSectionsOf(activeCategory).map((sectionId) => roomSectionRow(sectionId, go)),
+    );
   }
 
   const broken = faults.map(({ domain, key, sentence }): PlaceRow => {
     const link = settingsFolder(domain);
+    // One document can have several faults, told apart by what they say.
+    const id = `fault:${domain}/${key}/${sentence}`;
     return {
-      // One document can have several faults, told apart by what they say.
-      id: `fault:${domain}/${key}/${sentence}`,
+      id,
       title: domain,
       detail: sentence,
       icon: "warning",
@@ -231,11 +254,24 @@ export function settingsVm({
       target:
         link !== null
           ? { to: "node", link }
-          : homeView
-            ? { to: "elsewhere", run: go.home }
+          : hasHomeChoices(home)
+            ? { to: "elsewhere", run: () => go.category(HOME_CHOICES, id) }
             : undefined,
     };
   });
+
+  const choices: PlaceRow[] = hasHomeChoices(home)
+    ? [
+        {
+          id: `category:${HOME_CHOICES}`,
+          title: HOME_CHOICES_TITLE,
+          detail: null,
+          icon: "window",
+          opens: true,
+          target: { to: "elsewhere", run: () => go.category(HOME_CHOICES) },
+        },
+      ]
+    : [];
 
   return {
     id: ID,
@@ -247,7 +283,7 @@ export function settingsVm({
     face: {
       lead: faults.length > 0 ? faultsLead(faults) : "Your choices apply here.",
       acts: [],
-      rows: [...broken, ...nonEmpty.map((entry) => categoryRow(entry, go))],
+      rows: [...broken, ...nonEmpty.map((entry) => categoryRow(entry, go)), ...choices],
       empty: "keeper has no settings to show here.",
       links: [],
       returnTo,
@@ -257,37 +293,19 @@ export function settingsVm({
   };
 }
 
-/** Captures both live Settings stone scroll offsets before drilling into a category. */
-function readSettingsStoneScroll(): { top: number; bodyTop: number } {
-  if (typeof document === "undefined") return { top: 0, bodyTop: 0 };
-  const stone = document.querySelector<HTMLElement>('[data-place-stone="settings"]');
-  if (stone === null) return { top: 0, bodyTop: 0 };
-  const scroller = stone.querySelector<HTMLElement>(".journey-face-scroller");
-  const body = stone.querySelector<HTMLElement>(".place-stone-body");
-  return {
-    top: Math.round(scroller?.scrollTop ?? 0),
-    bodyTop: Math.round(body?.scrollTop ?? 0),
-  };
-}
-
 const go: SettingsGo = {
   section(id) {
-    // Named first: Settings lands on it as it opens. Hidden, it is not left waiting for the next.
-    settingsUiStore.getState().revealSection(id);
-    if (!goToView("settings")) settingsUiStore.getState().clearReveal();
+    openSetting(id);
   },
-  category(id) {
-    const { top, bodyTop } = readSettingsStoneScroll();
-    settingsStoneStore.getState().openCategory(id, `category:${id}`, top, bodyTop);
+  category(id, from = `category:${id}`) {
+    const { top, bodyTop } = stoneScroll(ID);
+    settingsStoneStore.getState().openCategory(id, from, top, bodyTop);
   },
   back() {
     settingsStoneStore.getState().backToCategories();
   },
   leave() {
     settingsStoneStore.getState().reset();
-  },
-  home() {
-    goToView("home");
   },
 };
 
@@ -304,7 +322,6 @@ function SettingsHere() {
   const registry = useShellRegistry((s) => s.registry);
   const capabilities = useCapabilitiesStore((s) => s);
   const home = useHomeStore((s) => s.home);
-  const homeView = !useHiddenViews().includes("home");
   const category = useSettingsStone((s) => s.category);
   const returnRow = useSettingsStone((s) => s.returnRow);
   const returnTop = useSettingsStone((s) => s.returnTop);
@@ -321,18 +338,30 @@ function SettingsHere() {
   const general = home?.drives.find(({ kind }) => kind === "general")?.domain ?? null;
   const find = useCallback(() => findSettingsFolder(general ?? ""), [general]);
   const { folders } = useDriveFolders(general === null ? null : find);
+  const categories = useMemo(
+    () => settingsCategories(registry, capabilities),
+    [registry, capabilities],
+  );
+  const hasCategory =
+    category === null ||
+    (category === HOME_CHOICES && hasHomeChoices(home)) ||
+    categories.some((candidate) => candidate.id === category && candidate.sections.length > 0);
+  useEffect(() => {
+    if (!hasCategory) {
+      settingsStoneStore.getState().reset();
+    }
+  }, [hasCategory]);
   const vm = useMemo(
     () =>
       settingsVm({
-        categories: settingsCategories(registry, capabilities),
+        categories,
         home,
         folders,
-        homeView,
         category,
         returnTo,
         go,
       }),
-    [registry, capabilities, home, folders, homeView, category, returnTo],
+    [categories, home, folders, category, returnTo],
   );
   useEffect(() => publishPlace(ID, vm), [vm]);
   const mounted = useRef(true);

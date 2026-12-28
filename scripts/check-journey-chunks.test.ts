@@ -453,6 +453,34 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(rejected.elsewhere.map(({ allowed: ok }) => ok)).toEqual([false]);
   });
 
+  it("counts Drafts as a feed after the map, and allows the body of one draft (all-in-river E03-REQ-04)", () => {
+    const DRAFTS = "/repo/src/lib/places/drafts.tsx";
+    const BODY = "/repo/src/components/approval/drafts-stone-body.tsx";
+    const report = analyse([
+      ...loading(DRAFTS, { code: noise(4), dynamicImports: ["assets/drafts-body-x.js"] }, FEEDS),
+      chunk("assets/drafts-body-x.js", {
+        name: "drafts-stone-body",
+        isDynamicEntry: true,
+        facadeModuleId: BODY,
+        moduleIds: [BODY],
+        code: noise(5),
+      }),
+    ]);
+    expect(report.ok).toBe(true);
+    expect(report.later.map(({ name }) => name)).toEqual(["Drafts"]);
+    expect(report.elsewhere).toMatchObject([{ name: "Drafts stone body", allowed: true }]);
+  });
+
+  it("allows FolderTextsStone on ELSEWHERE without adding weight to journey lazy JS (E02-REQ-06)", () => {
+    const FOLDER_TEXTS = "/repo/src/components/settings/folder-texts-stone.tsx";
+    const report = analyse(loading(FOLDER_TEXTS, { code: noise(25) }, VIEW));
+    expect(report.ok).toBe(true);
+    expect(report.lazyChunks).not.toContain("assets/elsewhere-x.js");
+    expect(report.elsewhere).toHaveLength(1);
+    expect(report.elsewhere[0]).toMatchObject({ name: "Folder proposed texts", allowed: true });
+    expect(report.elsewhere[0]?.line).toMatch(/E02-REQ-06/);
+  });
+
   it("does not name what an entry has loaded already", () => {
     const chunks = change(withJourney(), VIEW, { dynamicImports: ["assets/vendor-x.js"] });
     const report = analyse(chunks);

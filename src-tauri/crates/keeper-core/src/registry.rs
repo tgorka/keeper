@@ -611,6 +611,48 @@ pub fn set_setting(data_dir: &Path, key: &str, value: &str) -> Result<(), CoreEr
     Ok(())
 }
 
+/// Atomically applies a batch of setting writes (`Some(value)`) and deletes
+/// (`None`) in a single `IMMEDIATE` SQLite transaction so a crash or error
+/// mid-batch can never commit a partial group of coupled keys (such as Story
+/// S2 preview opt-in, machine fingerprint, and consenting principal hash).
+///
+/// The installed [`set_setting_observer`] hears every affected key only after
+/// the transaction commits.
+pub fn apply_settings_atomic(
+    data_dir: &Path,
+    changes: &[(&str, Option<&str>)],
+) -> Result<(), CoreError> {
+    let mut conn = open(data_dir)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| CoreError::Internal(format!("could not begin settings transaction: {e}")))?;
+    for (key, value) in changes {
+        match value {
+            Some(val) => {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![key, val],
+                )
+                .map_err(|e| CoreError::Internal(format!("could not write setting {key}: {e}")))?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    rusqlite::params![key],
+                )
+                .map_err(|e| CoreError::Internal(format!("could not delete setting {key}: {e}")))?;
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|e| CoreError::Internal(format!("could not commit settings transaction: {e}")))?;
+    for (key, _) in changes {
+        notify_observer(key);
+    }
+    Ok(())
+}
+
 /// Write `value` under `key` only if the table has no row for it, in one
 /// statement — so a value written by anyone between a caller's decision and
 /// this write is never overwritten. Whether it wrote; the installed
@@ -8391,6 +8433,71 @@ mod tests {
         );
         set_pinned_hotkey(&dir, "").expect("clear hotkey");
         assert_eq!(get_pinned_hotkey(&dir).expect("cleared hotkey"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_settings_atomic_commits_group_and_deletes_in_one_transaction() {
+        let dir = temp_dir();
+        apply_settings_atomic(
+            &dir,
+            &[
+                ("account.settings_preview_opt_in", Some("1")),
+                ("account.settings_preview_machine", Some("fp-a")),
+                ("account.settings_preview_subject", Some("subj-a")),
+            ],
+        )
+        .expect("atomic write");
+        let rows = stored_settings(
+            &dir,
+            &[
+                "account.settings_preview_opt_in",
+                "account.settings_preview_machine",
+                "account.settings_preview_subject",
+            ],
+        )
+        .expect("read");
+        assert_eq!(
+            rows.get("account.settings_preview_opt_in")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            rows.get("account.settings_preview_machine")
+                .map(String::as_str),
+            Some("fp-a")
+        );
+        assert_eq!(
+            rows.get("account.settings_preview_subject")
+                .map(String::as_str),
+            Some("subj-a")
+        );
+
+        apply_settings_atomic(
+            &dir,
+            &[
+                ("account.settings_preview_opt_in", Some("0")),
+                ("account.settings_preview_machine", None),
+                ("account.settings_preview_subject", None),
+            ],
+        )
+        .expect("atomic clear");
+        let rows = stored_settings(
+            &dir,
+            &[
+                "account.settings_preview_opt_in",
+                "account.settings_preview_machine",
+                "account.settings_preview_subject",
+            ],
+        )
+        .expect("read after clear");
+        assert_eq!(
+            rows.get("account.settings_preview_opt_in")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert!(!rows.contains_key("account.settings_preview_machine"));
+        assert!(!rows.contains_key("account.settings_preview_subject"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

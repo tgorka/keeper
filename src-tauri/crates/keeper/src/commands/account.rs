@@ -23,6 +23,8 @@ command_domain! {
         account_ipc::account_sign_in,
         account_ipc::account_cancel_sign_in,
         account_ipc::account_sync,
+        account_ipc::account_preview,
+        account_ipc::account_preview_set,
         account_ipc::device_name_get,
         account_ipc::device_name_set,
         account_ipc::device_name_reset,

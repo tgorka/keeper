@@ -159,28 +159,25 @@ describe("what a message is about", () => {
   });
 
   it.each([
-    [
-      "single newline without blank separator",
-      'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\nHello',
-    ],
-    ["single trailing LF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n'],
-    ["single trailing CR", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r'],
-    ["single trailing CRLF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r\n'],
-    ["lone CR before body", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\rHello'],
-    [
-      "mixed CRLF then LF separator",
-      'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r\n\nHello',
-    ],
-    [
-      "mixed LF then CRLF separator",
-      'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n\r\nHello',
-    ],
-    ["mixed CRLF then LF at EOF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r\n\n'],
-    ["mixed LF then CRLF at EOF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n\r\n'],
-    [
-      "arbitrary suffix after colon",
-      'About "Harbor walk" (keeper://d/tgdrive/node/f-1): extra\n\nHello',
-    ],
+    ["glued to the colon", ":my question", "my question"],
+    ["behind the colon and a space", ": my question", "my question"],
+    ["one line below", ":\nHello", "Hello"],
+    ["one CRLF line below", ":\r\nHello", "Hello"],
+    ["below mixed line ends", ":\r\n\nHello", "Hello"],
+    ["nothing but a line end", ":\n", ""],
+    ["below two blank lines, the second kept", ":\n\n\nHello", "\nHello"],
+    ["indented below the blank line", ":\n\n  - one", "  - one"],
+    ["another subject", ':About "B" (keeper://d/b/node/2):', 'About "B" (keeper://d/b/node/2):'],
+  ])("reads a message %s", (_label, rest, text) => {
+    expect(readSubject(`About "Harbor walk" (keeper://d/harbor/node/f-1)${rest}`)).toEqual({
+      subject: { title: "Harbor walk", link: "keeper://d/harbor/node/f-1" },
+      text,
+    });
+  });
+
+  it.each([
+    ["no colon", 'About "Harbor walk" (keeper://d/harbor/node/f-1) Hello'],
+    ["a space before the colon", 'About "Harbor walk" (keeper://d/harbor/node/f-1) : Hello'],
     [
       "leading whitespace / not byte 0",
       ' About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n\nHello',

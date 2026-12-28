@@ -54,13 +54,13 @@ const FILES: CountNoun = { one: "file", many: "files" };
  */
 function reachSentence(drive: string | null, durability: string): string {
   if (drive === null) {
-    return "It is deleted from this Mac, the only place it is.";
+    return "It is deleted from this device, the only place it is.";
   }
   if (durability === "pushed" || durability === "verified") {
     return `It is deleted from ${drive} on every device. The drive's history still has it.`;
   }
   if (durability === "committed") {
-    return "This recording has not left this Mac yet — removing it deletes the only copy.";
+    return "This recording has not left this device yet — removing it deletes the only copy.";
   }
   return `This recording has not reached ${drive}'s history yet — removing it deletes the only copy.`;
 }
@@ -148,7 +148,8 @@ export function RemoveRecordingDialog({
     <AlertDialog
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        // Under way it cannot be taken back, so nothing here says that it can.
+        if (!open && !removing) onClose();
       }}
     >
       <AlertDialogContent>
@@ -180,7 +181,7 @@ export function RemoveRecordingDialog({
           </p>
         )}
         <AlertDialogFooter>
-          <AlertDialogCancel>{REMOVE_RECORDING_CANCEL}</AlertDialogCancel>
+          <AlertDialogCancel disabled={removing}>{REMOVE_RECORDING_CANCEL}</AlertDialogCancel>
           {plan !== null && (
             <AlertDialogAction
               variant="destructive"

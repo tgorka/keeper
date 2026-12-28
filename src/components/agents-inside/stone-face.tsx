@@ -187,6 +187,8 @@ function PullConfirm({
       ) {
         return;
       }
+      // Under the list of all places nobody sees the question.
+      if (cardRef.current?.closest(OUT_OF_REACH) != null) return;
       event.preventDefault();
       event.stopPropagation();
       cancelActionRef.current();

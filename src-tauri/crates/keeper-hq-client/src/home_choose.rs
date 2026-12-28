@@ -12,7 +12,7 @@
 use keeper_accounts_api::DomainKind;
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_files::queue::{PendingBody, PendingOp};
-use keeper_files::{Files, FilesError, Layout, PutOutcome, Target as FilesTarget};
+use keeper_files::{Files, FilesError, Layout, PutOutcome, Relies, Target as FilesTarget};
 use keeper_files_api::rows::Kind;
 use keeper_settings::home::{HomeChoice, HomeChoiceOutcomeVm, HomeSettingsFileVm};
 use keeper_settings::home_choose::{choose, SettingsFileSync};
@@ -21,6 +21,7 @@ use keeper_settings::SettingsError;
 use keeper_settings_api::home::CHANNELS_KEY;
 use keeper_settings_api::write::DomainKind as SettingsDomainKind;
 
+use crate::attachments::content_address;
 use crate::{lock, sessions, Hq};
 
 fn refused(sentence: impl Into<String>) -> HomeChoiceOutcomeVm {
@@ -128,7 +129,8 @@ impl SettingsFileSync for DriveSettingsFileSync<'_> {
         let pending = files
             .pending()
             .map_err(|error| SettingsError::Table(error.to_string()))?;
-        let mut to_update: Vec<String> = Vec::new();
+        // Each file with the content of the text that was read of it, which this choice goes into.
+        let mut to_update: Vec<(String, String)> = Vec::new();
 
         for drive in &drives {
             match files.resolve_path(&drive.name, &expected_path) {
@@ -160,7 +162,7 @@ impl SettingsFileSync for DriveSettingsFileSync<'_> {
                             ),
                         )));
                     }
-                    to_update.push(entry.id);
+                    to_update.push((entry.id, content_address(file_text.as_bytes())));
                 }
                 Ok(_) | Err(FilesError::NotFound(_)) => {
                     // Also check for an offline-queued creation of the exact settings file.
@@ -214,16 +216,20 @@ impl SettingsFileSync for DriveSettingsFileSync<'_> {
         let staged = files
             .stage_bytes(next_text.as_bytes())
             .map_err(|error| SettingsError::Table(error.to_string()))?;
-        for entry_id in to_update {
-            let report = match files.put_by(
+        for (entry_id, made_from) in to_update {
+            // Two choices before the drive answers are one change of the file: the second has the
+            // first in it and takes its place. Over any other text it is refused.
+            let report = match files.put_relying(
                 &staged,
                 &FilesTarget::Entry(entry_id),
-                true,
+                Relies::Bytes(&made_from),
+                (true, false),
                 &mut |_| {},
             ) {
-                Ok(report) => report,
-                Err(error) => {
-                    tracing::warn!(domain, path = %expected_path, %error, "home_choose: settings file write failed");
+                Ok(Some(report)) => report,
+                not_put => {
+                    let error = not_put.err();
+                    tracing::warn!(domain, path = %expected_path, ?error, "home_choose: settings file write failed");
                     return Ok(Some(point_at(
                         domain,
                         expected_path,

@@ -9,10 +9,14 @@ import {
 } from "@testing-library/react";
 import { createRef } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { NOTES_WORDS_ONLY_STATUS, NoteFilterBar } from "@/components/notes/note-filter-bar";
 import { useNotesChanges } from "@/hooks/use-notes-changes";
 import type { NoteVaultVm } from "@/lib/ipc/client";
 import { notesCreate, notesList, notesSubscribeChanges, tagsVocabulary } from "@/lib/ipc/client";
+import { resetRequestedPlaceForTest, useRequestedPlace } from "@/lib/places/requested-place";
+import { riverFailureStore } from "@/lib/room/river-state";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import {
   noteQueryFor,
   notesFiltersStore,
@@ -21,6 +25,8 @@ import {
 import { notesListStore, resetNotesListStoreForTest } from "@/lib/stores/notes-list";
 import { notesSearchStateStore } from "@/lib/stores/notes-search-state";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { settingsStoneStore } from "@/lib/stores/settings-stone";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 vi.mock("@/lib/ipc/client", () => ({
@@ -36,6 +42,11 @@ vi.mock("@/lib/ipc/client", () => ({
 beforeEach(() => {
   resetNotesFiltersStoreForTest();
   resetNotesListStoreForTest();
+  resetRequestedPlaceForTest();
+  settingsStoneStore.getState().reset();
+  riverFailureStore.getState().setFailed(false);
+  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+  primaryViewStore.setState({ view: "notes" });
   notesSearchStateStore.setState({ byVault: {} });
   settingsUiStore.setState({ settingsOpen: false, reveal: null });
   notesVaultsStore.setState({
@@ -453,7 +464,7 @@ describe("one field retains its controls", () => {
     expect(status.querySelector("button")).toBeNull();
   });
 
-  it("reveals the Notes search section without focusing the disabled embedding control on refusal", () => {
+  it("routes Notes search refusal through openSetting('notes-search') to the Settings stone on desktop River and falls back to Settings view without a River", async () => {
     notesSearchStateStore.getState().apply({
       vaultId: "v1",
       phase: "refused",
@@ -464,12 +475,36 @@ describe("one field retains its controls", () => {
       model: "",
       sentence: "Search index unavailable — rebuild the index.",
     });
+    const goPlace = vi.fn(async () => true);
+    const places = new Map<string, PlaceVm>([
+      ["settings", { id: "settings", title: "Settings" } as PlaceVm],
+    ]);
+    const hook = renderHook(() => useRequestedPlace(places, goPlace, false));
     mount();
     const button = screen.getByRole("button", {
       name: "Search index unavailable — rebuild the index. Settings",
     });
+
+    // Desktop River active: opens the own Settings stone drilled into Notes › Notes search.
     fireEvent.click(button);
-    expect(settingsUiStore.getState().settingsOpen).toBe(true);
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(goPlace).toHaveBeenCalledWith("settings", { own: true });
+    expect(settingsStoneStore.getState()).toMatchObject({
+      category: "notes",
+      focusSection: "notes-search",
+      focusId: null,
+    });
+    expect(settingsUiStore.getState().settingsOpen).toBe(false);
+    hook.unmount();
+
+    // River unavailable: falls back to the Settings view focused on notes-search.
+    riverFailureStore.getState().setFailed(true);
+    primaryViewStore.setState({ view: "notes" });
+    settingsStoneStore.getState().reset();
+    fireEvent.click(button);
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(settingsUiStore.getState().settingsOpen).toBe(false);
     expect(settingsUiStore.getState().reveal).toEqual({
       section: "notes-search",
       focusId: null,

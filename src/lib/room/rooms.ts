@@ -94,5 +94,11 @@ export function chooseRoomSize(view: RoomView, full: boolean): void {
   persistFold(foldFlagsCookie(ROOM_SIZE_COOKIE, VIEWS, next));
 }
 
+/**
+ * The view that has full screen this once, whatever the person chose for it: that stays as it is. The room of that view takes it, one
+ * that stands already or the one that is about to.
+ */
+export const fullOnceStore = createStore<{ view: RoomView | null }>()(() => ({ view: null }));
+
 /** Test-only: as a window that has just come up reads it. */
 export const readRoomSizesForTest = (): void => roomSizeStore.setState({ full: readChosen() });

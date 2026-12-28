@@ -22,7 +22,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 use crate::local::Probes;
-use crate::writeback::{Hook, WriteBack};
+use crate::writeback::{Hook, WriteBack, WriteBackProblem};
 use crate::{Files, Layout, Target};
 
 const DOMAIN: &str = "alpha";
@@ -487,6 +487,51 @@ fn a_save_after_a_conflict_moved_aside_is_never_removed() {
         .filter_map(Result::ok)
         .any(|item| fs::read(item.path()).is_ok_and(|bytes| bytes == b"newest"));
     assert!(kept, "the save is still on this disk");
+}
+
+/// The person saves from the map while a pass is at work and has the folder's file of
+/// that name in its hands, a new one or a changed one. Neither is dropped for the
+/// other: the folder's waits, and is kept beside it once that save is over.
+#[test]
+fn a_save_from_the_map_during_a_pass_is_not_dropped_for_the_folders_file() {
+    for name in ["new.txt", "a.txt"] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        two_files(&world, &dev);
+        dev._replica.set_online(false);
+        fs::write(folder.path().join(name), b"the program's").expect("written");
+        let elsewhere = TempDir::new().expect("elsewhere");
+        let typed = elsewhere.path().join("typed");
+        fs::write(&typed, b"typed").expect("typed");
+        dev.files.seam.before_send = Some(once(move |files| {
+            files
+                .put_relying(
+                    &typed,
+                    &at(name),
+                    crate::Relies::Nothing,
+                    (true, false),
+                    &mut |_| {},
+                )
+                .expect("kept");
+        }));
+        let report = dev.files.write_back(&mut wb()).expect("a pass");
+        let queue = dev.files.pending().expect("queue");
+        let waits = |bytes: &[u8]| queue.iter().any(|put| put.content_id == cid(bytes));
+        assert!(waits(b"typed"), "{name}: the typed words are gone");
+        assert!(!waits(b"the program's"), "{name}: it stays on the disk");
+        let problems = &report.drive(DRIVE).expect("the drive").problems;
+        let line = problems.iter().find(|line| line.path == name);
+        let said = line.map(|line| line.problem);
+        assert_eq!(said, Some(WriteBackProblem::AfterASave), "{name}");
+        dev._replica.set_online(true);
+        for _ in 0..3 {
+            let _ = dev.files.write_back(&mut wb()).expect("a pass");
+            dev._replica.pull();
+        }
+        assert_eq!(live_with(&world, b"typed"), 1, "{name}");
+        assert_eq!(live_with(&world, b"the program's"), 1, "{name}");
+    }
 }
 
 /// The owner deletes `id` on the server.

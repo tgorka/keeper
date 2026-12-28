@@ -3955,7 +3955,9 @@ export function createA2uiMirror(
           return false;
         }
         while (state.hydrating !== null) {
-          await state.hydrating.catch(() => undefined);
+          await state.hydrating.catch(() => {
+            report("a2ui.typed_get_failed", new Error("a2ui.typed_get failed"));
+          });
         }
         // If the caller requested confirmation of dirty edits that were discarded by an owner or
         // document change while waiting on hydration, report unconfirmed (`false`) instead of

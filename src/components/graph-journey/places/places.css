@@ -1450,6 +1450,8 @@
 
 .place-stone-acts-main .place-stone-act {
   flex: 1 1 8em;
+  /* As wide as its words where the rock is: the acts fold into another line before one is cut. */
+  min-width: fit-content;
   min-height: clamp(32px, 6.4cqw, 40px);
   font-size: clamp(13px, 2.75cqw, 16.5px);
 }
@@ -1857,6 +1859,46 @@
   .place-row .journey-face-detach {
     width: 40px;
   }
+}
+
+/* ── Inline proposed-texts review on a folder stone (all-in-river E02-REQ-06) ── */
+.folder-texts-stone {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 6px var(--face-side) 4px;
+  pointer-events: auto;
+}
+
+.folder-texts-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--face-rule);
+}
+
+.folder-texts-title {
+  margin: 0;
+  color: var(--journey-ink);
+  font-size: var(--face-text);
+  font-weight: 620;
+  line-height: 1.25;
+}
+
+.folder-texts-scroll {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
 }
 
 /* ── A feature on its folder's stone (story 2) ── */

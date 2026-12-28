@@ -263,6 +263,8 @@ export interface PlaceChoice {
     /** Why it cannot be chosen now. */
     off?: string | null;
   }[];
+  /** It says which of the `rows` are listed and nothing else: where they do not stand, neither does it. */
+  narrows?: boolean;
   choose(id: string): void;
 }
 
@@ -351,6 +353,11 @@ export interface DrawnFaceProps {
 export interface PlaceBodyProps {
   /** Identifies what the body renders (for example, a Settings category id). */
   bodyKey?: string;
+  /**
+   * Go where a row of the stone would: over the map, or from this stone to another. `row` is what was pressed, by its
+   * `data-place-row`: it has the focus again on the way back.
+   */
+  onTarget(target: PlaceTarget, row: string): void;
 }
 
 /** Restores a row's focus and scroll offset when returning from a stone sub-view (`crumb`). */
@@ -383,6 +390,11 @@ export interface PlaceFace {
   crumb?: string;
   /** One sentence under the title, or nothing. */
   lead?: string | null;
+  /**
+   * Read out as it comes, for what changes in the lead and must be heard. `null` while there is nothing to
+   * hear yet: a region is heard only when it stood before its words came.
+   */
+  heard?: string | null;
   fields?: PlaceField[];
   choices?: PlaceChoice[];
   /** Settings, each changed at once where it stands. */
@@ -396,6 +408,8 @@ export interface PlaceFace {
   done?: boolean;
   /** Restores a row's focus and scroll position after returning from a `crumb` sub-view. */
   returnTo?: PlaceReturn | null;
+  /** Why something asked for from elsewhere was not done, for as long as it holds. Another `at` is said anew. */
+  refused?: { readonly text: string; readonly at: number } | null;
   /**
    * Called when the ordinary `Stone` unmounts (leaving this place for another stone, folder, or
    * flag — never while a room opens over the River and keeps this stone mounted underneath).
@@ -419,6 +433,8 @@ export interface PlaceTie {
   link: string;
   verb: string;
   inward?: boolean;
+  /** Optional kind for map-native rendering (e.g. `"texts"` rendered by triple on desktop folder stones). */
+  kind?: "texts";
   /** Said on the stone itself while a person stands there, and pressed for `run`. */
   says?: string;
   /** Go there: what the menu of that stone offers. */

@@ -14,10 +14,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 import {
   HOME_DEVICE_HEADING,
   HOME_FAULTS_HEADING,
-  HOME_NO_DRIVES_SENTENCE,
   HOME_VISIBILITY_NOTE,
-  HomePane,
-} from "@/components/home/home-pane";
+} from "@/components/home/home-choices";
+import { HOME_NO_DRIVES_SENTENCE, HomePane } from "@/components/home/home-pane";
 import type { HomeVm } from "@/lib/ipc/client";
 import { homeStore } from "@/lib/stores/home";
 import { homeChoices, homeVm } from "@/test/home-vm";

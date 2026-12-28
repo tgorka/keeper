@@ -1136,12 +1136,25 @@ impl Job {
 
     fn check(&self) -> Result<(), Stop> {
         if self.cancel.load(Ordering::SeqCst) {
-            Err(Stop::Cancelled)
-        } else if self.arriving.is_some() && !arrivals::may_go_on() {
-            Err(Stop::GaveWay)
-        } else {
-            Ok(())
+            return Err(Stop::Cancelled);
         }
+        if let Some(arriving) = &self.arriving {
+            // Revalidate principal/consent authorization on every worker
+            // checkpoint (audio hearing and voice-bank re-embedding) so an
+            // account switch, opt-out, or lock aborts queued work immediately
+            // without processing audio or writing embeddings (Round 9, P1 #6).
+            let data_dir = self
+                .platform
+                .data_dir()
+                .map_err(|error| Stop::Failed(error.to_string()))?;
+            if !arrivals::is_authorized_for_job(self.platform.as_ref(), &data_dir, arriving) {
+                return Err(Stop::GaveWay);
+            }
+            if !arrivals::may_go_on() {
+                return Err(Stop::GaveWay);
+            }
+        }
+        Ok(())
     }
 
     /// Writes down how it went, where nobody asked for this job.
@@ -1264,10 +1277,19 @@ fn refuse_overwrite(out_json: &Path) -> Result<(), Stop> {
 }
 
 /// Q5: every bank clip without an embedding for the current model gets one,
-/// so a model change recognizes people from their kept clips.
-fn re_embed_bank(engine: &dyn SpeechEngine, root: &Path, bank: &Bank, model: &str) -> bool {
+/// so a model change recognizes people from their kept clips. Checks `job`
+/// before reading each clip and before writing any embedding so unauthorized
+/// or cancelled arrival jobs never mutate the voice bank (Round 9, P1 #6).
+fn re_embed_bank(
+    engine: &dyn SpeechEngine,
+    root: &Path,
+    bank: &Bank,
+    model: &str,
+    job: &Job,
+) -> Result<bool, Stop> {
     let mut wrote = false;
     for (person, clip, rel) in bank.missing_embeddings(model) {
+        job.check()?;
         let embedded = bank_path(root, &rel)
             .and_then(|path| std::fs::read(&path).map_err(|error| error.to_string()))
             .and_then(|bytes| wav_samples(&bytes).map_err(|error| error.to_string()))
@@ -1283,6 +1305,7 @@ fn re_embed_bank(engine: &dyn SpeechEngine, root: &Path, bank: &Bank, model: &st
                 continue;
             }
         };
+        job.check()?;
         match plan
             .map_err(|error| error.to_string())
             .and_then(|plan| execute_plan(root, &only_absent(root, plan)))
@@ -1293,7 +1316,7 @@ fn re_embed_bank(engine: &dyn SpeechEngine, root: &Path, bank: &Bank, model: &st
             }
         }
     }
-    wrote
+    Ok(wrote)
 }
 
 /// A re-embed plan without the files already there: the core plans an
@@ -1321,14 +1344,22 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
     if job.arriving.is_some() && has_transcript(&job.target) {
         return Err(Stop::GaveWay);
     }
-    let engine = platform_engine();
-    if let Err(reason) = availability() {
-        return Err(Stop::Failed(reason.sentence()));
-    }
     let data_dir = job
         .platform
         .data_dir()
         .map_err(|error| Stop::Failed(error.to_string()))?;
+    // Revalidate queued arrival authorization BEFORE loading audio, models, or
+    // voice banks so revoked/switched principals never process recordings or
+    // write voice embeddings (Round 9, P1 #6).
+    if job.arriving.as_ref().is_some_and(|arriving| {
+        !arrivals::is_still_ours(job.platform.as_ref(), &data_dir, arriving)
+    }) {
+        return Err(Stop::GaveWay);
+    }
+    let engine = platform_engine();
+    if let Err(reason) = availability() {
+        return Err(Stop::Failed(reason.sentence()));
+    }
 
     let plan = if job.target.is_dir() && is_session_folder(&job.target) {
         let manifest =
@@ -1351,17 +1382,26 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
 
     let heard = hear(engine.as_ref(), &plan, language, job)?;
     job.report(TranscriptionPhase::Matching, parts, parts, None, None);
-    let bank = drive.as_ref().map(|drive| {
-        let bank = Bank::load(&drive.root);
-        for warning in &bank.warnings {
-            tracing::warn!(%warning, drive = %drive.name, "transcription: a bank file was skipped");
+    let bank = match drive.as_ref() {
+        Some(drive) => {
+            let bank = Bank::load(&drive.root);
+            for warning in &bank.warnings {
+                tracing::warn!(%warning, drive = %drive.name, "transcription: a bank file was skipped");
+            }
+            if re_embed_bank(
+                engine.as_ref(),
+                &drive.root,
+                &bank,
+                &set.embedding_model,
+                job,
+            )? {
+                Some(Bank::load(&drive.root))
+            } else {
+                Some(bank)
+            }
         }
-        if re_embed_bank(engine.as_ref(), &drive.root, &bank, &set.embedding_model) {
-            Bank::load(&drive.root)
-        } else {
-            bank
-        }
-    });
+        None => None,
+    };
     let transcript = write_up(
         &plan,
         heard,
@@ -1383,11 +1423,9 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
         });
     }
     // Another Mac may have been chosen for the drive meanwhile, and transcribes it too.
-    if job
-        .arriving
-        .as_ref()
-        .is_some_and(|arriving| !arrivals::is_still_ours(arriving))
-    {
+    if job.arriving.as_ref().is_some_and(|arriving| {
+        !arrivals::is_still_ours(job.platform.as_ref(), &data_dir, arriving)
+    }) {
         return Err(Stop::GaveWay);
     }
     finish(job, &plan.out_json, &plan.out_md, &transcript, parts)?;
@@ -2693,12 +2731,47 @@ mod tests {
         .expect("plan");
         execute_plan(&root, &plan).expect("execute");
 
-        assert!(re_embed_bank(&EmbedOnly, &root, &Bank::load(&root), model));
+        let job = replace_job(&dir, false);
+        // Round 9 (P1 #6): an unauthorized arrival job MUST abort re_embed_bank
+        // with Stop::GaveWay and write ZERO voice embeddings to disk.
+        let mut unauthorized_job = replace_job(&dir, false);
+        unauthorized_job.platform = Arc::new(ArrivalTestPlatform(dir.clone()));
+        unauthorized_job.arriving = Some(Arriving {
+            device: "01JUNAUTHORIZEDDEV00000000".to_owned(),
+            drive: "files-a".to_owned(),
+            id: "outside.omi.one".to_owned(),
+            principal: crate::account_move::PreviewPrincipal::SignedIn(
+                crate::account_ipc::preview_subject_hash("https://id.example", "alice"),
+            ),
+            account_gen: crate::account_ipc::account_generation(),
+        });
+        assert!(matches!(
+            re_embed_bank(
+                &EmbedOnly,
+                &root,
+                &Bank::load(&root),
+                model,
+                &unauthorized_job
+            ),
+            Err(Stop::GaveWay)
+        ));
+        assert!(
+            !Bank::load(&root).missing_embeddings(model).is_empty(),
+            "unauthorized arrival job must write zero voice embeddings"
+        );
+
+        assert!(matches!(
+            re_embed_bank(&EmbedOnly, &root, &Bank::load(&root), model, &job),
+            Ok(true)
+        ));
         let bank = Bank::load(&root);
         assert_eq!(bank.sample_facts(&bob.id, model), (1, true));
         assert!(bank.missing_embeddings(model).is_empty());
         assert!(
-            !re_embed_bank(&EmbedOnly, &root, &bank, model),
+            matches!(
+                re_embed_bank(&EmbedOnly, &root, &bank, model, &job),
+                Ok(false)
+            ),
             "nothing is left to embed"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2865,8 +2938,80 @@ mod tests {
             device: "desk".to_owned(),
             drive: "files-a".to_owned(),
             id: "outside.omi.one".to_owned(),
+            principal: crate::account_move::PreviewPrincipal::SignedIn(
+                crate::account_ipc::preview_subject_hash("https://id.example", "alice"),
+            ),
+            account_gen: crate::account_ipc::account_generation(),
         });
         assert!(matches!(transcribe(&job), Err(Stop::GaveWay)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ArrivalTestPlatform(PathBuf);
+
+    impl Platform for ArrivalTestPlatform {
+        fn data_dir(&self) -> Result<PathBuf, keeper_core::error::CoreError> {
+            Ok(self.0.clone())
+        }
+        fn keychain_set(&self, _: &str, _: &str) -> Result<(), keeper_core::error::CoreError> {
+            Ok(())
+        }
+        fn keychain_get(&self, _: &str) -> Result<Option<String>, keeper_core::error::CoreError> {
+            Ok(None)
+        }
+        fn keychain_delete(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+            Ok(())
+        }
+        fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+            Ok(())
+        }
+        fn notify(
+            &self,
+            _: &str,
+            _: &str,
+            _: &keeper_core::vm::NotifyTarget,
+        ) -> Result<(), keeper_core::error::CoreError> {
+            Ok(())
+        }
+        fn sidecar_path(&self, _: &str) -> Result<PathBuf, keeper_core::error::CoreError> {
+            Ok(self.0.clone())
+        }
+        fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+            Ok(())
+        }
+        fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+            Ok(())
+        }
+    }
+
+    /// Round 9 (P1 #6): a queued arrival job whose principal/consent is no
+    /// longer authorized MUST fail `job.check()` and `transcribe(&job)` with
+    /// `Stop::GaveWay` BEFORE loading audio, models, or re-embedding voice
+    /// banks (even when no transcript exists yet).
+    #[test]
+    fn queued_arrival_job_gives_way_before_processing_when_unauthorized() {
+        let dir = scratch();
+        std::fs::write(dir.join("audio.mp3"), b"audio").expect("write audio");
+        let mut job = replace_job(&dir, false);
+        job.platform = Arc::new(ArrivalTestPlatform(dir.clone()));
+        job.replace = false;
+        job.arriving = Some(Arriving {
+            device: "01JUNAUTHORIZEDDEV00000000".to_owned(),
+            drive: "files-a".to_owned(),
+            id: "outside.omi.one".to_owned(),
+            principal: crate::account_move::PreviewPrincipal::SignedIn(
+                crate::account_ipc::preview_subject_hash("https://id.example", "alice"),
+            ),
+            account_gen: crate::account_ipc::account_generation(),
+        });
+        assert!(
+            matches!(job.check(), Err(Stop::GaveWay)),
+            "Job::check must give way immediately for an unauthorized arrival"
+        );
+        assert!(
+            matches!(transcribe(&job), Err(Stop::GaveWay)),
+            "transcribe() must give way BEFORE engine/model/audio processing when unauthorized"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

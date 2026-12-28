@@ -3,7 +3,7 @@
  * window (epic-open-and-read, story 1.3; C1-REQ-11, C1-REQ-12, CV/AD-8).
  */
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openFilesPrefStore, resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
@@ -11,6 +11,7 @@ import { RIVER_IDS, riverLeafText } from "../../../dev/river-fixture";
 import { riverTransport } from "../../../dev/river-transport";
 import { LeafViewer } from "./leaf-viewer";
 import { fileOpenMenuItems, resolveFileOpenMode } from "./open-file-mode";
+import { FACE_FILTER, SEARCH_ANSWER } from "./pressed";
 import RiverView from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
@@ -46,6 +47,9 @@ async function openYearStone() {
   await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river"));
   return await screen.findByRole("list", { name: "2026 entries" });
 }
+
+// The first question loads the stone it is answered on (`pressed.test.tsx`): here it is there at once.
+beforeAll(() => Promise.all([FACE_FILTER.load(), SEARCH_ANSWER.load()]));
 
 beforeEach(() => {
   resetOpenFilesPrefForTest();

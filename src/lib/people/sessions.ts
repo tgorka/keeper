@@ -11,6 +11,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "sonner";
 import { createStore } from "zustand/vanilla";
+import { askGraph } from "@/lib/ask-graph";
 import { coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import {
@@ -164,7 +165,7 @@ interface Place {
 
 /** Where the document `node` stands, or `null`. */
 async function documentAt(target: DomainVm, node: string): Promise<Place | null> {
-  const { rows } = await coreClient().call("graph.cypher", {
+  const { rows } = await askGraph(coreClient(), {
     target,
     query:
       "MATCH (folder:Folder)-[:contains]->(file:File) WHERE file.id = $id RETURN folder.`okf:directory`",
@@ -243,7 +244,7 @@ async function listsIn(
   const held: Candidate[] = [];
   let [read, more] = [0, true];
   while (more && read < MOST_FILES) {
-    const answer = await coreClient().call("graph.cypher", {
+    const answer = await askGraph(coreClient(), {
       target,
       query: listsQuery(key, read),
       limit: PAGE,

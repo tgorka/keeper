@@ -430,6 +430,22 @@ it("saves through the pane naming flow and reveals the acknowledged row without 
   expect(notesFiltersStore.getState().text).toBe("Pricing");
 });
 
+it("hears neither of its chords while the list of places stands over it", async () => {
+  renderPane();
+  await waitForRows("Pricing");
+  act(() => notesFiltersStore.getState().setText("Pricing"));
+  const view = document.createElement("section");
+  view.className = "room";
+  view.dataset.hidden = "";
+  document.body.append(view);
+  fireEvent.keyDown(window, { key: "S", metaKey: true, shiftKey: true });
+  expect(fireEvent.keyDown(window, { key: "f", metaKey: true })).toBe(true);
+  await act(async () => {});
+  expect(screen.queryByLabelText("Name")).toBeNull();
+  view.remove();
+  expect(fireEvent.keyDown(window, { key: "f", metaKey: true })).toBe(false);
+});
+
 it("says why ⌘⇧S cannot save a selection of several spaces", async () => {
   renderPane();
   await waitForRows("Pricing");

@@ -4,7 +4,7 @@
  * (`src/lib/contributions/journey-shell.tsx`); the Web UI's binding does not, so the journey chunk
  * imports no shell command and the extension page bundles none (`check:web-extension`).
  */
-import type { ComponentType } from "react";
+import type { ComponentType, FunctionComponent } from "react";
 import type { OpenFileWorkspaceProps } from "@/components/workspace/open-file-workspace";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import type { LeftOutPort } from "@/hooks/use-left-out";
@@ -16,9 +16,12 @@ import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import type { NoteId } from "@/lib/notes/gone";
 import type { AboutSectionProps, AskAttemptOptions } from "@/lib/places/about-section";
 import type { SourcesPort } from "@/lib/sources/port";
 import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
+import type { FileFrame } from "@/lib/viewers/file-frame";
+import type { OwnInBarProps } from "./commands/keepers-own";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 
 export type {
@@ -33,6 +36,7 @@ export type { ReadPinnedCompanion };
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 import type { Opened, PlacesPort } from "./places/contract";
+import type { PlacesListProps } from "./places/places-list";
 
 /** OS file/folder drag-and-drop event over the desktop window (physical pixel position). */
 export type WindowFileDropEvent =
@@ -85,6 +89,28 @@ export interface JourneyConnectionsShell {
   leadToNewGoogleConnection(draft: PendingConnectionDraft): boolean;
 }
 
+/** A note in the file frame, which the note editor keeps by itself. */
+export interface NoteInFrameProps extends NoteId {
+  /** What keeper has to tell whoever had it made. */
+  notices?: readonly string[];
+  frame: FileFrame;
+  /** What it is called now, once whoever writes its first line has paused: the path and Back say it too. */
+  onTitle(title: string): void;
+  /** The note is there no more: nobody wrote in it, or it was deleted. */
+  onGone(): void;
+}
+
+/** Bridge to keeper's notes (all-in-river E03-REQ-08): only the app window has them. */
+export interface JourneyNotesShell {
+  editor(): Promise<ComponentType<NoteInFrameProps>>;
+  /** The id of a note's entry in its drive, once that has it. `path` is where it lay when it was opened. */
+  entryOf(note: NoteId & { path?: string }): Promise<string | null>;
+  /** Tells where the open note's file lies in its vault, and its link, each time that is elsewhere. Answers what ends it. */
+  onFile(note: NoteId, heard: (at: { path: string; link: string }) => void): () => void;
+  /** The note whose file lies at `path` of a domain's drive; `null` where that is none. */
+  noteAt(domain: string, path: string): Promise<NoteId | null>;
+}
+
 /** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */
 export interface NodeOpenProps {
   opened: Opened;
@@ -121,6 +147,14 @@ export interface ConversationChatProps {
   title?: string;
   onOpenInCompanion?: (threadId: string) => void | Promise<void>;
   className?: string;
+}
+
+export interface FolderTextsStoneProps {
+  at: { server: string; domain: string; folder: string; title: string };
+  /** The map holds several drives: the panel says whose texts these are. */
+  several: boolean;
+  onClose(): void;
+  onChanged(): void;
 }
 
 /** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17; story 3.4). */
@@ -166,6 +200,12 @@ export interface JourneyConversationShell {
  */
 export interface JourneyCommandsShell {
   openCompanion?: OpenCompanion;
+  /** What the bar finds of keeper itself: its places by name, and behind `>` the palette's commands (all-in-river E04-REQ-06). */
+  own?(): Promise<FunctionComponent<OwnInBarProps>>;
+  /** Runs one of those commands, by its id. */
+  runCommand?(id: string): void;
+  /** Opens the palette, where those commands stand by themselves. */
+  openPalette?(): void;
   /** Read the device's pinned companion conversation, if any (Story 2.3). */
   pinnedCompanion?: ReadPinnedCompanion;
   /** Drives the module's nodes offer for `module::action::<drive>` completion; `null` while loading. */
@@ -252,6 +292,13 @@ export interface JourneyShell {
    */
   places?: PlacesPort;
   /**
+   * The list of everything keeper has on this device (all-in-river E04-REQ-01), loaded by the press on `Places`. Absent on the
+   * web, in a node's own window and on a phone and a tablet: no such button stands there, and Options lists the map's places.
+   */
+  placesList?(): Promise<ComponentType<PlacesListProps>>;
+  /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
+  Line?: ComponentType;
+  /**
    * Show the drive's file a `keeper://` link names where keeper shows files, for one that is no node
    * of the map (epic-journey-search, E05-REQ-07): a window opens nodes alone. Answers whether it did.
    * Absent where there is no such place.
@@ -278,6 +325,8 @@ export interface JourneyShell {
    * keeps what the player asks for from a node's own window. Absent on the web.
    */
   playsMedia?: boolean;
+  /** The note editor in the file frame; absent on the web, a phone, a tablet and in a node's own window. */
+  notes?: JourneyNotesShell;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
   /**
@@ -291,7 +340,9 @@ export interface JourneyShell {
    * on the web, where no feature stands. A node that no module opens is the `LeafViewer`'s.
    */
   nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
-  /** Bar command handlers (desktop / detached shell); absent on the Web UI. */
+  /** Says a sentence where the person is, also when a view covers the map. Without it the map says it itself. */
+  say?(sentence: string): void;
+  /** Bar command handlers (desktop / detached shell); absent on the Web UI, a phone and a tablet. */
   commands?: JourneyCommandsShell;
   /** The conversation on the map; absent on the web and in a node's own window. */
   talk?: TalkPort;
@@ -299,4 +350,10 @@ export interface JourneyShell {
   promote?: JourneyPromoteShell;
   /** Conversation opener from a saved conversation's node (desktop / detached shell). */
   conversation?: JourneyConversationShell;
+  /**
+   * Lazy inline proposed-texts review panel for a folder stone (all-in-river E02-REQ-06).
+   * Desktop main window only; absent on phones, detached windows, and the Web UI so the web
+   * extension bundles no Tauri IPC (`check:web-extension`).
+   */
+  folderTexts?: () => Promise<ComponentType<FolderTextsStoneProps>>;
 }

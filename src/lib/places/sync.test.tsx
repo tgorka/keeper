@@ -26,7 +26,7 @@ import {
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import { filesTargetStore } from "@/lib/stores/files-target";
 import { homeStore } from "@/lib/stores/hidden-views";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
   domainFixture,
   driveFixture,
@@ -38,6 +38,7 @@ import {
 import { homeVm } from "@/test/home-vm";
 import { SAID_MS } from "./followed";
 import { publishedStore, showPlaces } from "./published";
+import { requestedNodeStore } from "./requested-place";
 import { SYNC_EVERY_MS, syncSignal } from "./signals";
 import { SyncPlace, syncVm } from "./sync";
 import { syncSettings } from "./sync-settings";
@@ -97,7 +98,7 @@ describe("syncVm", () => {
     // It stands under its drive, and does not look like one.
     expect(vm?.face.rows.map(({ inset }) => inset ?? false)).toEqual([false, false, true]);
     expect(vm?.face.rows[2]).toMatchObject({
-      target: { to: "node", link: BRIEF_NODE },
+      target: { to: "file", link: BRIEF_NODE },
       drive: { domain: "neuradrive", server: SYNC_SERVER },
       atMs: Date.UTC(2026, 11, 21, 10, 15),
     });
@@ -414,7 +415,7 @@ describe("SyncPlace", () => {
     });
     render(<SyncPlace />);
     await later(0);
-    expect(row("Harbor project brief")?.target).toEqual({ to: "node", link: BRIEF_NODE });
+    expect(row("Harbor project brief")?.target).toEqual({ to: "file", link: BRIEF_NODE });
     expect(graphNodeOfEntry).not.toHaveBeenCalled();
     // The same conflicts are looked up once, however often the overview is read.
     await later(SYNC_EVERY_MS * 3);
@@ -448,10 +449,16 @@ describe("SyncPlace", () => {
     const node = { id: "n-a", title: "A", lifecycle: "active" };
     vi.mocked(graphNodeOfEntry).mockResolvedValue({ node } as never);
     await later(60_000);
-    expect(row("A")?.target).toEqual({ to: "node", link: "keeper://d/neuradrive/node/n-a" });
+    expect(row("A")?.target).toEqual({ to: "file", link: "keeper://d/neuradrive/node/n-a" });
   });
 
-  it("shows the file in Files where neither it nor its folder is on the map", async () => {
+  it.each([
+    ["over the map, as the entry it is,", []],
+    ["in Files, without a River,", [RIVER_VIEW]],
+  ])("opens the file %s where neither it nor its folder has a node", async (_, hiddenViews) => {
+    homeStore.setState({ home: homeVm({ hiddenViews }), settled: true });
+    primaryViewStore.getState().setView(RIVER_VIEW);
+    filesTargetStore.setState({ target: null });
     vi.mocked(filesSyncOverview).mockResolvedValue(
       conflicted("a.sync-conflict-20261221-101500-nas.md"),
     );
@@ -466,6 +473,12 @@ describe("SyncPlace", () => {
     const target = row("a.md")?.target;
     if (target?.to !== "elsewhere") throw new Error("expected to leave the map");
     act(() => target.run());
+    await later(0);
+    if (hiddenViews.length === 0) {
+      expect(requestedNodeStore.getState().link).toBe("");
+      expect(filesTargetStore.getState().target).toBeNull();
+      return;
+    }
     expect(primaryViewStore.getState().view).toBe("files");
     expect(filesTargetStore.getState().target).toMatchObject({
       domain: "neuradrive",

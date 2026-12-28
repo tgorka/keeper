@@ -25,6 +25,7 @@ import type { RegistryPanelKindVm } from "@/lib/ipc/gen/RegistryPanelKindVm";
 import type { RegistrySectionVm } from "@/lib/ipc/gen/RegistrySectionVm";
 import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
 import { type CapabilitiesState, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { RIVER_VIEW } from "@/lib/stores/primary-view";
 
 export interface ShellRegistryState {
   /** The registry as Rust served it; `null` until it has answered. */
@@ -75,6 +76,17 @@ export function presentViews(
   return (registry?.views ?? []).filter(
     (view) => !hidden.includes(view.id) && conditionHolds(view.condition, capabilities),
   );
+}
+
+/**
+ * Where the companion stands among `views`: right after the River, else before Settings. It is the
+ * shell's own and in no registry (D-120), so the menu and the list of all places ask here.
+ */
+export function companionAt(views: readonly { readonly id: string }[]): number {
+  const river = views.findIndex(({ id }) => id === RIVER_VIEW);
+  if (river >= 0) return river + 1;
+  const settings = views.findIndex(({ id }) => id === "settings");
+  return settings >= 0 ? settings : views.length;
 }
 
 /**

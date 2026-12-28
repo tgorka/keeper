@@ -119,6 +119,8 @@ export interface RiverStoneFaceProps {
   pin?: ReactNode;
   /** What stands between its name and its list: a feature that lives in this folder. */
   strip?: ReactNode;
+  /** Inline review surface replacing the list inside the folder stone (e.g. proposed texts, E02-REQ-06). */
+  review?: ReactNode;
   /** The folder may be a notebook of Keeperbook: where it lies, and what opens a page the map has no node of yet. */
   notebook?: MaybeNotebook | null;
   /** The row the person came back to, until they choose something else. */
@@ -171,6 +173,7 @@ export function RiverStoneFace({
   tops,
   pin,
   strip,
+  review = null,
   notebook = null,
   returnedTo = null,
   reveal,
@@ -426,26 +429,28 @@ export function RiverStoneFace({
               <span className="journey-face-total">{countLabel}</span>
             </p>
             <div className="journey-face-controls">
-              <label className="journey-face-sort">
-                <span className="sr-only">Sort</span>
-                <span>
-                  {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find(
-                    (o) => o.id === finder.sort,
-                  )?.label ?? "Updated"}
-                </span>
-                <ChevronDown className="size-3.5" aria-hidden />
-                <select
-                  aria-label="Sort files"
-                  value={finder.sort}
-                  onChange={(event) => finder.setSort(event.target.value)}
-                >
-                  {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {review === null && (
+                <label className="journey-face-sort">
+                  <span className="sr-only">Sort</span>
+                  <span>
+                    {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find(
+                      (o) => o.id === finder.sort,
+                    )?.label ?? "Updated"}
+                  </span>
+                  <ChevronDown className="size-3.5" aria-hidden />
+                  <select
+                    aria-label="Sort files"
+                    value={finder.sort}
+                    onChange={(event) => finder.setSort(event.target.value)}
+                  >
+                    {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               {pin}
               {ask !== null && (
                 <button
@@ -487,16 +492,18 @@ export function RiverStoneFace({
                   <FolderPlus className="size-4" aria-hidden />
                 </button>
               )}
-              <button
-                type="button"
-                className="journey-face-minor"
-                data-filter-toggle=""
-                aria-expanded={showFilterBar}
-                aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
-                onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
-              >
-                <Search className="size-4" aria-hidden />
-              </button>
+              {review === null && (
+                <button
+                  type="button"
+                  className="journey-face-minor"
+                  data-filter-toggle=""
+                  aria-expanded={showFilterBar}
+                  aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
+                  onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
+                >
+                  <Search className="size-4" aria-hidden />
+                </button>
+              )}
             </div>
           </div>
           <div className="journey-face-location">
@@ -532,162 +539,170 @@ export function RiverStoneFace({
           )}
         </div>
 
-        {lead === false ? (
-          lines > 0 &&
-          stone.sentence != null && (
-            <div
-              className="journey-overview"
-              data-ask-node={stone.node.id}
-              data-ask-title={stone.node.title}
-            >
-              <Said said={stone.sentence} lines={Math.min(lines, 2)} hover />
-            </div>
-          )
-        ) : Unfolding === null ? (
-          <div
-            className="journey-overview"
-            data-ask-node={stone.node.id}
-            data-ask-title={stone.node.title}
-          >
-            {lead}
-          </div>
+        {review !== null ? (
+          review
         ) : (
-          <Unfolding
-            overviews={overviews}
-            shared={shared}
-            nodeId={stone.node.id}
-            title={stone.node.title}
-          >
-            {lead}
-          </Unfolding>
-        )}
-        {strip}
-        {showFilterBar && (
-          <div className="journey-face-filter" data-testid="journey-map-filter">
-            <div className="journey-face-query">
-              <button
-                type="button"
-                className="journey-face-scope"
-                title="Change filter scope (current stone / subfolders / drive)"
-                onClick={cycleScope}
+          <>
+            {lead === false ? (
+              lines > 0 &&
+              stone.sentence != null && (
+                <div
+                  className="journey-overview"
+                  data-ask-node={stone.node.id}
+                  data-ask-title={stone.node.title}
+                >
+                  <Said said={stone.sentence} lines={Math.min(lines, 2)} hover />
+                </div>
+              )
+            ) : Unfolding === null ? (
+              <div
+                className="journey-overview"
+                data-ask-node={stone.node.id}
+                data-ask-title={stone.node.title}
               >
-                {scopeLabel}
-              </button>
-              <input
-                type="text"
-                data-filter-field=""
-                aria-label={`Filter ${stone.node.title}`}
-                placeholder={`Filter ${stone.node.title}`}
-                maxLength={MAX_TEXT}
-                spellCheck={false}
-                value={finder.text}
-                onChange={(event) => finder.setText(event.target.value)}
-              />
-              <button type="button" aria-label="Clear filter" onClick={clear}>
-                <X className="size-3.5" aria-hidden />
-              </button>
-            </div>
-            {Filter !== null && <Filter.Filters finder={finder} />}
-            {finder.notice !== null && (
-              <p className="journey-face-notice" role="status">
-                {finder.notice}
-              </p>
+                {lead}
+              </div>
+            ) : (
+              <Unfolding
+                overviews={overviews}
+                shared={shared}
+                nodeId={stone.node.id}
+                title={stone.node.title}
+              >
+                {lead}
+              </Unfolding>
             )}
-          </div>
-        )}
-        {linksUnavailable && (
-          <div className="journey-face-notice" role="status">
-            Some link counts are unavailable.
-            <button type="button" className="journey-face-clear" onClick={finder.refresh}>
-              Retry
-            </button>
-          </div>
-        )}
-        {(lacking || lost !== null) && (
-          <div className="journey-face-notice" role="alert">
-            <span>{results.error ?? results.partial ?? lost}</span>
-            <button
-              type="button"
-              className="journey-face-clear"
-              onClick={() => {
-                setRefusal(null);
-                setFolded(null);
-                setUnmade(null);
-                if (lacking) finder.retry();
-              }}
-            >
-              Retry
-            </button>
-          </div>
-        )}
-        {coming || (results.hits.length === 0 && results.next === null && Shelf === null) ? (
-          <p className="journey-face-empty" role="status">
-            {coming || results.status === "loading"
-              ? filtering
-                ? "Filtering…"
-                : "Reading files…"
-              : results.status === "failed"
-                ? null
-                : filtering
-                  ? `Nothing matches this filter.`
-                  : "Nothing here yet."}
-          </p>
-        ) : Shelf !== null && book !== null ? (
-          <Shelf
-            key={shelfKey}
-            notebook={book.notebook}
-            stone={stone.node.id}
-            items={results.hits}
-            sort={finder.sort}
-            more={results.next !== null}
-            onMore={finder.loadMore}
-            selected={selectedRow}
-            onPick={onPickHit}
-            onOpen={(hit) => onOpenRow(hit.node, hit.path)}
-            onMenu={onRowContextMenu}
-            onOpenPage={book.openPage}
-            renderRow={renderRow}
-            dateOf={shortDate}
-            startAt={kept.key === shelfKey ? kept.top : 0}
-            onTop={onShelfTop}
-            reveal={reveal}
-            onRevealed={onRevealed}
-            measure={measure}
-          />
-        ) : (
-          <List
-            key={key}
-            reading={reading && !filtering && !topic}
-            width={bounds.width}
-            items={results.hits}
-            total={results.count}
-            more={results.next !== null}
-            failed={results.status === "failed"}
-            label={filtering ? `${stone.node.title} filter results` : `${stone.node.title} entries`}
-            idOf={idOf}
-            pitch={
-              touch
-                ? filtering
-                  ? TOUCH_MATCH_PITCH
-                  : TOUCH_PITCH
-                : filtering
-                  ? MATCH_PITCH
-                  : ENTRY_PITCH
-            }
-            startAt={kept.key === key ? kept.top : 0}
-            onTop={onTop}
-            onMore={finder.loadMore}
-            onRetry={finder.retry}
-            pager={filtering ? null : PAGER}
-            restore={returnedTo != null && returnedTo === reveal}
-            reveal={reveal}
-            onRevealed={onRevealed}
-            measure={measure}
-            renderRow={renderRow}
-          />
-        )}
-        {showFilterBar && Filter !== null && agentResolver !== undefined && (
-          <Filter.FaceAgents resolver={agentResolver} />
+            {strip}
+            {showFilterBar && (
+              <div className="journey-face-filter" data-testid="journey-map-filter">
+                <div className="journey-face-query">
+                  <button
+                    type="button"
+                    className="journey-face-scope"
+                    title="Change filter scope (current stone / subfolders / drive)"
+                    onClick={cycleScope}
+                  >
+                    {scopeLabel}
+                  </button>
+                  <input
+                    type="text"
+                    data-filter-field=""
+                    aria-label={`Filter ${stone.node.title}`}
+                    placeholder={`Filter ${stone.node.title}`}
+                    maxLength={MAX_TEXT}
+                    spellCheck={false}
+                    value={finder.text}
+                    onChange={(event) => finder.setText(event.target.value)}
+                  />
+                  <button type="button" aria-label="Clear filter" onClick={clear}>
+                    <X className="size-3.5" aria-hidden />
+                  </button>
+                </div>
+                {Filter !== null && <Filter.Filters finder={finder} />}
+                {finder.notice !== null && (
+                  <p className="journey-face-notice" role="status">
+                    {finder.notice}
+                  </p>
+                )}
+              </div>
+            )}
+            {linksUnavailable && (
+              <div className="journey-face-notice" role="status">
+                Some link counts are unavailable.
+                <button type="button" className="journey-face-clear" onClick={finder.refresh}>
+                  Retry
+                </button>
+              </div>
+            )}
+            {(lacking || lost !== null) && (
+              <div className="journey-face-notice" role="alert">
+                <span>{results.error ?? results.partial ?? lost}</span>
+                <button
+                  type="button"
+                  className="journey-face-clear"
+                  onClick={() => {
+                    setRefusal(null);
+                    setFolded(null);
+                    setUnmade(null);
+                    if (lacking) finder.retry();
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {coming || (results.hits.length === 0 && results.next === null && Shelf === null) ? (
+              <p className="journey-face-empty" role="status">
+                {coming || results.status === "loading"
+                  ? filtering
+                    ? "Filtering…"
+                    : "Reading files…"
+                  : results.status === "failed"
+                    ? null
+                    : filtering
+                      ? `Nothing matches this filter.`
+                      : "Nothing here yet."}
+              </p>
+            ) : Shelf !== null && book !== null ? (
+              <Shelf
+                key={shelfKey}
+                notebook={book.notebook}
+                stone={stone.node.id}
+                items={results.hits}
+                sort={finder.sort}
+                more={results.next !== null}
+                onMore={finder.loadMore}
+                selected={selectedRow}
+                onPick={onPickHit}
+                onOpen={(hit) => onOpenRow(hit.node, hit.path)}
+                onMenu={onRowContextMenu}
+                onOpenPage={book.openPage}
+                renderRow={renderRow}
+                dateOf={shortDate}
+                startAt={kept.key === shelfKey ? kept.top : 0}
+                onTop={onShelfTop}
+                reveal={reveal}
+                onRevealed={onRevealed}
+                measure={measure}
+              />
+            ) : (
+              <List
+                key={key}
+                reading={reading && !filtering && !topic}
+                width={bounds.width}
+                items={results.hits}
+                total={results.count}
+                more={results.next !== null}
+                failed={results.status === "failed"}
+                label={
+                  filtering ? `${stone.node.title} filter results` : `${stone.node.title} entries`
+                }
+                idOf={idOf}
+                pitch={
+                  touch
+                    ? filtering
+                      ? TOUCH_MATCH_PITCH
+                      : TOUCH_PITCH
+                    : filtering
+                      ? MATCH_PITCH
+                      : ENTRY_PITCH
+                }
+                startAt={kept.key === key ? kept.top : 0}
+                onTop={onTop}
+                onMore={finder.loadMore}
+                onRetry={finder.retry}
+                pager={filtering ? null : PAGER}
+                restore={returnedTo != null && returnedTo === reveal}
+                reveal={reveal}
+                onRevealed={onRevealed}
+                measure={measure}
+                renderRow={renderRow}
+              />
+            )}
+            {showFilterBar && Filter !== null && agentResolver !== undefined && (
+              <Filter.FaceAgents resolver={agentResolver} />
+            )}
+          </>
         )}
       </div>
     </li>
