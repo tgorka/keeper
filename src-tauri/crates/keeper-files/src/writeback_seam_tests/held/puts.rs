@@ -196,20 +196,12 @@ fn a_refused_put_waits_for_the_look_and_then_out_its_pause() {
 /// that has what the person saved. What they save there next was not made over it: it goes
 /// out, as what they save after that, and the other is kept beside it, never dropped for it.
 /// So it is too where the stop took the row that spoke of the last save.
-#[test]
-fn what_only_a_refused_put_still_has_is_never_given_up() {
+fn a_refused_put_is_kept(ways: &[&str]) {
     let half = &MINE[..MINE.len() / 2];
-    let ways = [
-        "missing",
-        "half",
-        "half, sent",
-        "half, saved over at once",
-        "the version before",
-    ];
-    for left in ways {
+    for &left in ways {
         for (new_file, row_lost) in [(false, false), (true, false), (false, true), (true, true)] {
             let what = format!("{left}, new {new_file}, row lost {row_lost}");
-            if new_file && left == "the version before" {
+            if new_file && matches!(left, "the version before" | "missing, fetched by hand") {
                 continue;
             }
             let mut here = Here::pinned(false);
@@ -229,20 +221,27 @@ fn what_only_a_refused_put_still_has_is_never_given_up() {
                 }
             }
             match left {
-                "missing" => here.cut("a.md", Left::Nothing),
+                "missing" | "missing, fetched by hand" => here.cut("a.md", Left::Nothing),
                 "the version before" => here.cut("a.md", Left::Other(WHOLE)),
                 _ => here.cut("a.md", Left::Half),
             }
             let mut last: &[u8] = b"written after the stop";
-            // The person is quicker than the look.
-            if left == "half, saved over at once" {
-                fs::write(here.path("a.md"), last).unwrap();
+            // The person is quicker than the look, or as quick.
+            match left {
+                "half, saved over at once" => fs::write(here.path("a.md"), last).unwrap(),
+                "half, saved over during the look" => {
+                    let path = here.path("a.md");
+                    let save = once(move |_| fs::write(&path, last).unwrap());
+                    here.dev.files.seam.found = Some(save);
+                }
+                "missing, fetched by hand" => here.fetch("a.md"),
+                _ => {}
             }
             here.passes(3);
             if left == "half, sent" {
                 assert_eq!(here.choose(Some("a.md"), HeldChoice::Mine), 1, "{what}");
                 last = half;
-            } else if left != "half, saved over at once" {
+            } else if !left.starts_with("half, saved over") {
                 fs::write(here.path("a.md"), last).unwrap();
             }
             here.passes(3);
@@ -268,10 +267,38 @@ fn what_only_a_refused_put_still_has_is_never_given_up() {
             assert_eq!(here.queue(), Vec::new(), "{what}");
             assert_eq!(here.read("a.md").as_deref(), Some(last), "{what}");
             assert_eq!(here.to_check(), Vec::<String>::new(), "{what}");
-            let noted = here.dev.files.local.last_copies().unwrap();
+            let local = &here.dev.files.local;
+            let noted = local.last_copies().unwrap();
             assert!(noted.is_empty(), "{what}: {noted:?}");
+            for row in local.seen_in(DRIVE).unwrap() {
+                let known = here.world.server.entry(&row.entry_id);
+                assert!(known.is_some(), "{what}: a row of no file: {row:?}");
+            }
         }
     }
+}
+
+#[test]
+fn what_only_a_refused_put_still_has_is_never_given_up() {
+    a_refused_put_is_kept(&["missing", "missing, fetched by hand"]);
+}
+
+#[test]
+fn nor_where_a_half_of_the_file_is_left() {
+    a_refused_put_is_kept(&["half", "half, sent"]);
+}
+
+#[test]
+fn nor_where_it_is_saved_over_before_keeper_has_looked() {
+    a_refused_put_is_kept(&[
+        "half, saved over at once",
+        "half, saved over during the look",
+    ]);
+}
+
+#[test]
+fn nor_where_the_version_before_is_back() {
+    a_refused_put_is_kept(&["the version before"]);
 }
 
 /// A new file the server did not decide about, saved again while nobody was reached, and
@@ -584,10 +611,12 @@ fn what_is_left_of_a_put_goes_though_another_drive_is_still_looked_at() {
 
 /// keeper took a file away that the drive had deleted, and the stop brought the row back
 /// that spoke of it, but not the file. Then somebody takes the deletion back: the file is
-/// nobody's to delete again. So it is where the stop took the drive's list back as well.
+/// nobody's to delete again. So it is where the stop took the drive's list back as well, and
+/// also when that comes between the look and the pass after it.
 #[test]
 fn a_file_that_came_back_to_the_drive_is_not_deleted_for_a_row_a_stop_brought_back() {
-    for list_too in [false, true] {
+    for (list_too, at_once) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("the list too {list_too}, at once {at_once}");
         let mut here = Here::pinned(false);
         let id = here.file("a.md", WHOLE);
         here.file("b.md", b"b");
@@ -615,13 +644,27 @@ fn a_file_that_came_back_to_the_drive_is_not_deleted_for_a_row_a_stop_brought_ba
             here.dev.files.write_back(&mut here.wb).unwrap();
             here.offline(false);
         }
-        here.passes(3);
+        match (at_once, list_too) {
+            (false, _) => here.passes(3),
+            (true, false) => {
+                here.dev._replica.pull();
+                here.dev.files.look_after_a_stop().unwrap();
+            }
+            // The file was missing by the list of before: that is over with the next round.
+            (true, true) => {
+                here.pass();
+                here.dev._replica.pull();
+                here.dev.files.on_round().unwrap();
+            }
+        }
         on_server(&here.world, &id, "restore");
         here.events = here.world.server.events().len();
+        here.dev._replica.pull();
+        here.dev.files.write_back(&mut here.wb).unwrap();
         here.passes(4);
-        assert_eq!(here.sent(), Vec::new(), "the list too {list_too}");
-        assert_eq!(here.on_the_drive(&id), Some(cid(WHOLE)), "{list_too}");
-        assert_eq!(here.read("a.md").as_deref(), Some(WHOLE), "{list_too}");
+        assert_eq!(here.sent(), Vec::new(), "{what}");
+        assert_eq!(here.on_the_drive(&id), Some(cid(WHOLE)), "{what}");
+        assert_eq!(here.read("a.md").as_deref(), Some(WHOLE), "{what}");
     }
 }
 
