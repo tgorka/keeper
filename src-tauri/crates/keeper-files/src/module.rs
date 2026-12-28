@@ -46,7 +46,6 @@ use keeper_runtime_api::{
     Read, SlotDecl, Write,
 };
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 
 use crate::readonly::Writes;
 use crate::tree::{is_for_logs, Listed};
@@ -1026,44 +1025,9 @@ fn wire_proposal_bound(content: Option<&str>) -> Result<(), OpError> {
     Ok(())
 }
 
-fn storage(error: &std::io::Error) -> OpError {
-    OpError::new(ErrorCode::Internal, "storage", error.to_string())
-}
-
-/// Inline bytes kept in the domain's cache under their content id, where
-/// the cache keeps a body: a put queued while offline finds them there at
-/// its flush. Written beside it, then renamed into place, and on the disk with
-/// its name before the queue speaks of it, as nobody else may have it. A body
-/// that is there already may be one nobody needs ([`Files::tidy`]): it is the
-/// put's first, and only then looked for.
+/// Inline bytes kept where a queued put finds them ([`Files::stage_bytes`]).
 fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
-    let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
-    let path = files.cache().path(&content_id).map_err(|e| op_error(&e))?;
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    files
-        .local_store()
-        .forget_brought(&content_id)
-        .map_err(|e| op_error(&e))?;
-    let kept = files.cache().valid(&content_id, size);
-    if kept.map_err(|e| op_error(&e))?.is_some() {
-        // Kept by somebody who was cut off, or not told that it is on the disk.
-        let kept = std::fs::File::options().write(true).open(&path);
-        kept.and_then(|file| file.sync_all())
-            .map_err(|e| storage(&e))?;
-    } else {
-        let staging = path.with_extension("inline");
-        let mut file = std::fs::File::create(&staging).map_err(|e| storage(&e))?;
-        std::io::Write::write_all(&mut file, bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| storage(&e))?;
-        drop(file);
-        std::fs::rename(&staging, &path).map_err(|e| storage(&e))?;
-    }
-    // The cache's own folder may be new as well.
-    for dir in path.ancestors().skip(1).take(2) {
-        crate::local::sync_dir(dir).map_err(|e| op_error(&e))?;
-    }
-    Ok(path)
+    files.stage_bytes(bytes).map_err(|e| op_error(&e))
 }
 
 /// Where a put's bytes are read from: its local file (the device's own
@@ -2265,6 +2229,7 @@ impl Module for FilesModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
 
     pub(super) fn context_fixture() -> (
         tempfile::TempDir,
@@ -2456,17 +2421,17 @@ mod tests {
     #[test]
     fn inline_bytes_are_on_the_disk_before_they_are_kept() {
         let (_state, files, _, _) = context_fixture();
-        let kept = stage(&files, b"kept").expect("kept");
+        let kept = files.stage_bytes(b"kept").expect("kept");
         assert_eq!(std::fs::read(&kept).expect("body"), b"kept");
         let folder = kept.parent().expect("folder").to_owned();
         for dir in [folder.as_path(), folder.parent().expect("cache")] {
             let _fails = crate::local::FailDirSyncGuard::on(dir);
             // Also the second time, when the body lies there and nobody flushed its name.
             for _ in 0..2 {
-                assert!(stage(&files, b"not kept").is_err(), "{}", dir.display());
+                assert!(files.stage_bytes(b"not kept").is_err(), "{}", dir.display());
             }
         }
-        assert!(stage(&files, b"not kept").is_ok());
+        assert!(files.stage_bytes(b"not kept").is_ok());
     }
 
     /// CR-5: `files.put`'s `to_proposal` over its committed vectors is the

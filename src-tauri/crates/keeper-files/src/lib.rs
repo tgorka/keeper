@@ -686,22 +686,36 @@ impl Files {
         &self.cache
     }
 
-    /// Writes `bytes` into the domain's cache under their SHA-256 content id so
-    /// a [`Files::put_by`] call (including one queued while offline) has a
-    /// durable source file to upload and flush later.
+    /// Keeps `bytes` in the domain's cache under their content id, where the cache keeps a
+    /// body: a put of them ([`Files::put_by`]) that is queued while offline finds them there at
+    /// its flush. Written beside it, then renamed into place, and on the disk with its name
+    /// before the queue speaks of it, as nobody else may have it. A body that is there already
+    /// may be one nobody needs ([`Files::tidy`]): it is the put's first, and only then looked for.
     pub fn stage_bytes(&self, bytes: &[u8]) -> Result<PathBuf, FilesError> {
         use sha2::{Digest as _, Sha256};
 
+        let fail = |error: std::io::Error| FilesError::storage("stage", &error);
         let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
         let path = self.cache.path(&content_id)?;
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         self.local.forget_brought(&content_id)?;
-        if let Some(kept) = self.cache.valid(&content_id, size)? {
-            return Ok(kept);
+        if self.cache.valid(&content_id, size)?.is_some() {
+            // Kept by somebody who was cut off, or not told that it is on the disk.
+            let kept = std::fs::File::options().write(true).open(&path);
+            kept.and_then(|file| file.sync_all()).map_err(fail)?;
+        } else {
+            let staging = path.with_extension("inline");
+            let mut file = std::fs::File::create(&staging).map_err(fail)?;
+            std::io::Write::write_all(&mut file, bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(fail)?;
+            drop(file);
+            std::fs::rename(&staging, &path).map_err(fail)?;
         }
-        let staging = path.with_extension("staged");
-        std::fs::write(&staging, bytes).map_err(|error| FilesError::storage("stage", &error))?;
-        std::fs::rename(&staging, &path).map_err(|error| FilesError::storage("stage", &error))?;
+        // The cache's own folder may be new as well.
+        for dir in path.ancestors().skip(1).take(2) {
+            crate::local::sync_dir(dir)?;
+        }
         Ok(path)
     }
 
