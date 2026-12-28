@@ -205,6 +205,14 @@ pub(crate) fn is_the_editors(folder: &Path, rel: &str, had: &str, holds: &str) -
     led[..to].iter().any(|content| content == had)
 }
 
+/// Whether the editor wrote what the file at `rel` `holds`, over whosever text.
+pub(crate) fn is_typed(folder: &Path, rel: &str, holds: &str) -> bool {
+    let led = note_of(folder, rel).map(|note| saves(&note));
+    let to = led.and_then(|led| led.iter().rposition(|content| content == holds));
+    // The first is what it found there.
+    to.is_some_and(|to| to > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +273,17 @@ mod tests {
         let last = (MOST_SAVES + 1).to_string();
         assert!(is(folder.path(), "9", &last));
         assert!(!is(folder.path(), "0", &last), "too old to tell");
+    }
+
+    /// Over whosever text: but what the editor found there is not its own.
+    #[test]
+    fn what_was_typed_over_anybodys_text_is_typed() {
+        let folder = drive();
+        let typed = |holds: &str| is_typed(folder.path(), REL, &content_id(holds.as_bytes()));
+        assert!(!typed("a program's"), "nobody wrote here");
+        wrote(folder.path(), REL, b"a program's", b"a program's, and mine");
+        assert!(typed("a program's, and mine"));
+        assert!(!typed("a program's") && !typed("another's"));
+        assert!(!is(folder.path(), "the drive's", "a program's, and mine"));
     }
 }

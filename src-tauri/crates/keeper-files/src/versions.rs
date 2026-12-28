@@ -566,9 +566,10 @@ impl Files {
 
     /// The bytes the file `target` names held at `revision`, in the cache:
     /// [`Files::get`] of that version, under the same rules, and which version
-    /// it is. Without a revision, and at the one the file has now, it is
-    /// [`Files::get`]: that needs no history, so it is answered offline too, with
-    /// no version.
+    /// it is. At the one the file has now it is [`Files::get`]: that needs no
+    /// history, so it is answered offline too, with no version. Without a
+    /// revision it is the file as this device has it: the bytes that wait here
+    /// to be sent ([`crate::unsent`]), else [`Files::get`] as well.
     ///
     /// # Errors
     ///
@@ -579,12 +580,15 @@ impl Files {
         revision: Option<&str>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(Fetched, Option<FileVersion>), FilesError> {
-        let entry = self.file_ever(target)?;
-        let Some(revision) = revision.filter(|asked| *asked != entry.revision) else {
-            return self.get(target, progress).map(|fetched| (fetched, None));
+        let Some(asked) = revision else {
+            return Ok((self.get_newest(target, progress)?, None));
         };
+        let entry = self.file_ever(target)?;
+        if asked == entry.revision {
+            return self.get(target, progress).map(|fetched| (fetched, None));
+        }
         let past = self.named_past(&entry.id)?;
-        let stood = past.at(revision).ok_or_else(|| no_version(revision))?;
+        let stood = past.at(asked).ok_or_else(|| no_version(asked))?;
         let version = self.names().shown(stood);
         let fetched = self.get_version(&entry, &version, progress)?;
         Ok((fetched, Some(version)))

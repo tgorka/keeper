@@ -53,6 +53,8 @@ import { liveStateWords, StateSign, stateWords } from "./state-sign";
 export const ABOUT_COOLDOWN_MS = 250;
 /** Single automatic trailing retry delay on `REFUSED / neighbours_busy` while visible (300 ms). */
 export const ABOUT_BUSY_RETRY_MS = 300;
+/** How often a pressed row is verified again while keeper is busy, before it is refused. */
+export const ABOUT_PRESS_BUSY_TRIES = 5;
 /** Coalesce rapid same-target invalidations into one trailing read. */
 export const ABOUT_COALESCE_MS = 250;
 
@@ -763,9 +765,9 @@ export function NodeConversations({
         onModalFocus,
       };
 
-      const waitCooldown = (): Promise<boolean> => {
+      const waitCooldown = (since = ABOUT_COOLDOWN_MS): Promise<boolean> => {
         if (!context.isCurrent()) return Promise.resolve(false);
-        const remaining = ABOUT_COOLDOWN_MS - (Date.now() - lastQueryStartedAtMsRef.current);
+        const remaining = since - (Date.now() - lastQueryStartedAtMsRef.current);
         if (remaining <= 0) return Promise.resolve(true);
         return new Promise<boolean>((resolve) => {
           let settled = false;
@@ -816,22 +818,28 @@ export function NodeConversations({
       };
 
       try {
-        const cooled = await waitCooldown();
-        if (!cooled || !context.isCurrent()) return;
-
-        lastQueryStartedAtMsRef.current = Date.now();
-        let freshVm: AboutNodeVm;
-        try {
-          freshVm = await fetchAboutNode({
-            server: capturedTarget.server,
-            domain: capturedTarget.domain,
-            nodeId: capturedTarget.nodeId,
-          });
-        } catch (raw: unknown) {
-          logAboutCode("journey.aboutNode.activate", raw);
-          if (!context.isCurrent()) return;
-          reportRefusal(ABOUT_VERIFY_REFUSAL, gen);
-          return;
+        let freshVm: AboutNodeVm | null = null;
+        for (let busy = 0; freshVm === null; ) {
+          const cooled = await waitCooldown(busy === 0 ? ABOUT_COOLDOWN_MS : ABOUT_BUSY_RETRY_MS);
+          if (!cooled || !context.isCurrent()) return;
+          lastQueryStartedAtMsRef.current = Date.now();
+          try {
+            freshVm = await fetchAboutNode({
+              server: capturedTarget.server,
+              domain: capturedTarget.domain,
+              nodeId: capturedTarget.nodeId,
+            });
+          } catch (raw: unknown) {
+            if (!context.isCurrent()) return;
+            // A row is pressed as soon as it is there, while the section still reads.
+            if (isBusyError(raw) && busy < ABOUT_PRESS_BUSY_TRIES) {
+              busy += 1;
+              continue;
+            }
+            logAboutCode("journey.aboutNode.activate", raw);
+            reportRefusal(ABOUT_VERIFY_REFUSAL, gen);
+            return;
+          }
         }
         if (!context.isCurrent()) return;
 

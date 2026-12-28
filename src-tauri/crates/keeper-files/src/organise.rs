@@ -882,7 +882,7 @@ impl Files {
     /// put in turn — stored first, in parts when large and never read whole
     /// into memory; queued when the server cannot be reached — answering
     /// `collide` for a taken name. `progress` hears each file's bytes;
-    /// `cancelled` is asked between files, and a cancel leaves the rest
+    /// `cancelled` is asked before folders are made and between files, and a cancel leaves the rest
     /// unsent.
     ///
     /// # Errors
@@ -900,7 +900,17 @@ impl Files {
         if let Some(reason) = plan.vm.refusal.clone() {
             return Err(OrganiseError::Refused(reason));
         }
+        let makes = |(_, state): &(String, FolderState)| matches!(state, FolderState::Make);
+        if (plan.items.is_empty() || plan.folders.iter().any(makes)) && cancelled() {
+            // Nothing went yet: no folder is made for what will not come, and with no file nobody asks
+            // again.
+            return Ok(nothing_sent(&plan));
+        }
         let ids = self.make_upload_folders(&plan)?;
+        let made = |folder: &&(String, FolderState)| {
+            makes(folder) && matches!(ids.get(&folder.0), Some(Ok(_)))
+        };
+        let made = plan.folders.iter().filter(made).count();
         let drive = plan.vm.drive.clone();
         let total = plan.vm.bytes;
         let files = plan.vm.files;
@@ -921,22 +931,7 @@ impl Files {
                     target: rel.clone(),
                     entry_id: id.clone(),
                 }),
-                Some(Err(why)) => {
-                    let prefix = format!("{rel}/");
-                    let has_file = plan
-                        .items
-                        .iter()
-                        .any(|item| item.parent == *rel || item.parent.starts_with(&prefix));
-                    if !has_file {
-                        run.refused += 1;
-                        run.outcomes.push(UploadOutcomeVm {
-                            target: rel.clone(),
-                            kind: UploadOutcomeKind::Refused,
-                            sentence: why.clone(),
-                            entry_id: None,
-                        });
-                    }
-                }
+                Some(Err(why)) => refuse_empty_folder(&plan, rel, why, &mut run),
                 None => {}
             }
         }
@@ -960,14 +955,7 @@ impl Files {
                 if let Some(why) = &item.refusal {
                     break 'item (UploadOutcomeKind::Refused, why.clone(), None);
                 }
-                if run.cancelled || cancelled() {
-                    run.cancelled = true;
-                    break 'item (
-                        UploadOutcomeKind::Skipped,
-                        "Not sent: the upload was cancelled.".to_owned(),
-                        None,
-                    );
-                }
+                // Before the cancel: a folder that could not be made is told, whatever came after.
                 let parent_id = match ids.get(&item.parent) {
                     Some(Ok(id)) => id.clone(),
                     Some(Err(why)) => break 'item (UploadOutcomeKind::Refused, why.clone(), None),
@@ -979,6 +967,14 @@ impl Files {
                         )
                     }
                 };
+                if run.cancelled || cancelled() {
+                    run.cancelled = true;
+                    break 'item (
+                        UploadOutcomeKind::Skipped,
+                        NOT_SENT_CANCELLED.to_owned(),
+                        None,
+                    );
+                }
                 let op = match (&item.existing, item.waiting, collide) {
                     (Some(_), _, Collide::Skip) => {
                         break 'item (
@@ -1099,7 +1095,7 @@ impl Files {
                 entry_id,
             });
         }
-        run.summary = run_summary(&run, looking);
+        run.summary = run_summary(&run, looking, made);
         Ok(run)
     }
 }
@@ -1165,8 +1161,9 @@ fn put_said(
     }
 }
 
-/// `looking`: what waits does so for keeper's look at the drive's files after a stop.
-fn run_summary(run: &UploadRunVm, looking: bool) -> String {
+/// `looking`: what waits does so for keeper's look at the drive's files after a stop. `made` is
+/// how many folders it made itself.
+fn run_summary(run: &UploadRunVm, looking: bool, made: usize) -> String {
     let mut parts = Vec::new();
     if run.sent > 0 {
         parts.push(format!(
@@ -1189,11 +1186,8 @@ fn run_summary(run: &UploadRunVm, looking: bool) -> String {
     if run.skipped > 0 {
         parts.push(format!("{} skipped", run.skipped));
     }
-    if parts.is_empty() && !run.folders.is_empty() {
-        parts.push(format!(
-            "{} created",
-            count_text(run.folders.len(), "folder", "folders")
-        ));
+    if parts.is_empty() && made > 0 {
+        parts.push(format!("{} created", count_text(made, "folder", "folders")));
     }
     let mut line = if parts.is_empty() {
         "Nothing was uploaded.".to_owned()
@@ -1207,8 +1201,70 @@ fn run_summary(run: &UploadRunVm, looking: bool) -> String {
     };
     if run.cancelled {
         line.push_str(" The upload was cancelled.");
+        // Nobody is to wonder later where empty ones came from.
+        if made > 0 {
+            let folders = count_text(made, "folder was", "folders were");
+            line.push_str(&format!(" {folders} made before that."));
+        }
     }
     line
+}
+
+/// Why a file that a cancel left out is not in the drive.
+const NOT_SENT_CANCELLED: &str = "Not sent: the upload was cancelled.";
+
+/// The run of `plan` that was cancelled before anything of it went.
+fn nothing_sent(plan: &UploadPlan) -> UploadRunVm {
+    let mut run = UploadRunVm {
+        outcomes: Vec::new(),
+        folders: Vec::new(),
+        sent: 0,
+        waiting: 0,
+        unconfirmed: 0,
+        refused: 0,
+        skipped: 0,
+        cancelled: true,
+        summary: String::new(),
+    };
+    for item in &plan.items {
+        let (kind, sentence) = match &item.refusal {
+            Some(why) => (UploadOutcomeKind::Refused, why.clone()),
+            None => (UploadOutcomeKind::Skipped, NOT_SENT_CANCELLED.to_owned()),
+        };
+        match kind {
+            UploadOutcomeKind::Refused => run.refused += 1,
+            _ => run.skipped += 1,
+        }
+        run.outcomes.push(UploadOutcomeVm {
+            target: item.target.clone(),
+            kind,
+            sentence,
+            entry_id: None,
+        });
+    }
+    for (rel, state) in &plan.folders {
+        if let FolderState::Blocked(why) = state {
+            refuse_empty_folder(plan, rel, why, &mut run);
+        }
+    }
+    run.summary = run_summary(&run, false, 0);
+    run
+}
+
+/// Say in `run` why the folder `rel` is not made, when no file of it says so.
+fn refuse_empty_folder(plan: &UploadPlan, rel: &str, why: &str, run: &mut UploadRunVm) {
+    let prefix = format!("{rel}/");
+    let of_it = |item: &Planned| item.parent == rel || item.parent.starts_with(&prefix);
+    if plan.items.iter().any(of_it) {
+        return;
+    }
+    run.refused += 1;
+    run.outcomes.push(UploadOutcomeVm {
+        target: rel.to_owned(),
+        kind: UploadOutcomeKind::Refused,
+        sentence: why.to_owned(),
+        entry_id: None,
+    });
 }
 
 // ── rename, delete, new folder, open here ───────────────────────────────
@@ -1712,7 +1768,7 @@ mod tests {
             cancelled: false,
             summary: String::new(),
         };
-        assert_eq!(run_summary(&run, false), "1 sent with no answer yet.");
+        assert_eq!(run_summary(&run, false, 0), "1 sent with no answer yet.");
     }
 
     #[test]

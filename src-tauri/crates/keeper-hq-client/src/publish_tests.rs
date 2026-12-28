@@ -1517,6 +1517,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             bound: None,
             host: Some("desk".to_owned()),
             enrolled_host: Some("desk".to_owned()),
+            subject_hash: None,
         };
         world
             .platform

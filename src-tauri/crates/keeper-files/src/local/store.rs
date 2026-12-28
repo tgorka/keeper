@@ -383,17 +383,19 @@ impl LocalStore {
             }
         };
         let _ = conn.progress_handler(0, None::<fn() -> bool>);
+        // Cut off, an opening has nothing to take back of what is published:
+        // that counts only while it fits the file.
         if let Err(error) = prepared {
-            crate::read_only::invalidate_bindings_on_error(&cache_path);
+            if !keeper_private::deadline_over() {
+                crate::read_only::invalidate_bindings_on_error(&cache_path);
+            }
             return Err(error);
         }
         if keeper_private::deadline_over() {
-            crate::read_only::invalidate_bindings_on_error(&cache_path);
             return Err(too_long());
         }
         crate::read_only::refresh_bindings_from_conn(&cache_path, owner_epoch, &mut conn, false);
         if keeper_private::deadline_over() {
-            crate::read_only::invalidate_bindings_on_error(&cache_path);
             return Err(too_long());
         }
         Ok(Self {
@@ -3149,25 +3151,14 @@ impl LocalStore {
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, FilesError>,
     ) -> Result<T, FilesError> {
         let mut conn = self.conn()?;
-        match work(&mut conn) {
-            Ok(value) => {
-                if wrote(&value) {
-                    crate::read_only::refresh_bindings_from_conn(
-                        &self.path,
-                        self.owner_epoch,
-                        &mut conn,
-                        force_bump,
-                    );
-                }
-                Ok(value)
-            }
-            Err(err) => {
-                if matches!(err, FilesError::Storage(_)) {
-                    crate::read_only::invalidate_bindings_on_error(&self.path);
-                }
-                Err(err)
-            }
-        }
+        crate::read_only::write_and_publish(
+            &self.path,
+            self.owner_epoch,
+            &mut conn,
+            force_bump,
+            wrote,
+            work,
+        )
     }
 
     pub(super) fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, FilesError> {
@@ -3367,6 +3358,54 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// Between a write of the store and the publication of its bindings the file
+    /// is not the one they were read from. Whoever asks for them then waits for
+    /// the writer instead of finding the drives unreadable; before the write has
+    /// touched the file, they are answered at once.
+    #[test]
+    fn bindings_asked_for_during_a_write_are_not_unreadable() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::read_only::{verified_drives, DomainBindings};
+
+        let dir = TempDir::new().expect("local store");
+        let layout = crate::Layout::under(dir.path());
+        let server = "https://srv.example";
+        let store = LocalStore::open(&layout.local_db, server, "dom-a").expect("local store");
+        store
+            .set_folder("docs", &dir.path().join("docs"))
+            .expect("a folder");
+        let known = verified_drives(&layout, server, "dom-a").expect("they are read");
+
+        std::thread::scope(|scope| {
+            let ask = || {
+                let (answer, answered) = mpsc::channel();
+                let layout = &layout;
+                scope.spawn(move || {
+                    let _ = answer.send(verified_drives(layout, server, "dom-a"));
+                });
+                answered
+            };
+            let during = store
+                .with_write(false, |conn| {
+                    let before = ask().recv_timeout(Duration::from_secs(10));
+                    assert_eq!(before.expect("answered at once").expect("read"), known);
+                    conn.execute("INSERT INTO meta (key, value) VALUES ('beside', '1')", [])
+                        .expect("written");
+                    let asked = ask();
+                    // Room for an answer that would come too early.
+                    let early = asked.recv_timeout(Duration::from_millis(200));
+                    assert!(early.is_err(), "it waits for the writer: {early:?}");
+                    Ok(asked)
+                })
+                .expect("the write");
+            let after = during.recv_timeout(Duration::from_secs(10));
+            assert_eq!(after.expect("answered").expect("read"), known);
+        });
+        assert!(matches!(known, DomainBindings::Active(_)));
     }
 
     #[test]

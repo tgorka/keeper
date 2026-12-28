@@ -579,7 +579,7 @@ describe("a day and its journal (E10-REQ-12)", () => {
       "Journal | The page of this day",
     ]);
     const link = `keeper://d/${MINE.domain}/node/m-wiki`;
-    expect(row("Journal")).toMatchObject({ target: { to: "node", link }, drive: MINE });
+    expect(row("Journal")).toMatchObject({ target: { to: "file", link }, drive: MINE });
   });
 
   it("offers to write a day that has none, once, and then leads to it", async () => {

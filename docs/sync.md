@@ -58,6 +58,9 @@ On purpose, some things take longer after such a stop:
 - A save the server had not decided about waits on after the look, and is asked again as before the stop. If the stop took its
   file, that save is the only place that still has it: what you save there next goes up at once, and the waiting one comes to
   the drive beside it as a copy.
+- Opened from the map, a file whose save waits shows that save, also while the one in the folder is to check. If you write on in
+  it, it stays one file. Neither waits for the other: the save goes when the server takes it, and your choice for the file in the
+  folder is done when you make it.
 
 What keeper does not see:
 

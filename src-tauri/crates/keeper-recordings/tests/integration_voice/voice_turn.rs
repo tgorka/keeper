@@ -698,6 +698,74 @@ fn voice_turn_matches_the_stop_phrase_only_while_speaking() {
     );
 }
 
+/// keeper was off the screen for too long: what is being read is read, and nothing more is asked.
+#[test]
+fn voice_shut_turn_hears_no_phrase_and_sends_no_question() {
+    let port = FakePort::default();
+    let mut turn = Turn::new(VoicePlatform::IOS);
+    turn.shut(Some("too long"));
+    let armed = turn.set_wake(Some(phrase("hey nixie")));
+    perform(&armed, &port, turn.wake(), &mut None).expect("armed");
+    turn.drive(TurnEvent::PartialHeard("hey nixie".to_owned()), &port);
+    assert_eq!(turn.state(), &TurnState::Idle);
+
+    // A question begun before is not sent.
+    turn.shut(None);
+    turn.drive(TurnEvent::WakeMatched, &port);
+    turn.shut(Some("too long"));
+    let said = TurnEvent::FinalHeard("and tomorrow".to_owned());
+    let effects = turn.drive(said.clone(), &port);
+    assert_eq!(turn.state(), &failed("too long"));
+    assert_eq!(effects, vec![Effect::ReleaseMicrophone]);
+    assert!(!turn.microphone_open() && !turn.armed());
+    assert_eq!(turn.question(), None);
+    assert_eq!(port.calls().last(), Some(&Call::Stop));
+
+    // The answer goes on, whether it is spoken over now or was already paused, and nothing listens
+    // after it, though the phrase is set.
+    let answering = [
+        TurnEvent::WakeMatched,
+        TurnEvent::FinalHeard("what time is it".to_owned()),
+        TurnEvent::AnswerDone("noon".to_owned()),
+        TurnEvent::SpeechDetected("and tomorrow".to_owned()),
+    ];
+    for (before, resumes) in [
+        (&answering[..3], vec![]),
+        (&answering[..], vec![Effect::ContinueSpeaking]),
+    ] {
+        turn.shut(None);
+        drive_all(&mut turn, &port, before);
+        turn.shut(Some("too long"));
+        let more = TurnEvent::SpeechDetected("and the day after".to_owned());
+        assert_eq!(turn.drive(more, &port), resumes);
+        assert_eq!(turn.drive(said.clone(), &port), vec![]);
+        assert_eq!(turn.state(), &TurnState::Speaking);
+        turn.drive(TurnEvent::Silence, &port);
+        assert_eq!(turn.state(), &TurnState::Idle);
+        assert!(turn.wake().is_some() && !turn.microphone_open() && !turn.armed());
+        assert_eq!(port.calls().last(), Some(&Call::Stop));
+    }
+
+    // Paused, and then nothing more said: the pause's end does not make it a question either.
+    turn.shut(None);
+    drive_all(&mut turn, &port, &answering);
+    turn.shut(Some("too long"));
+    assert_eq!(
+        turn.drive(TurnEvent::Silence, &port),
+        vec![Effect::ContinueSpeaking]
+    );
+    turn.drive(TurnEvent::Silence, &port);
+    assert_eq!(turn.state(), &TurnState::Idle);
+
+    // The stop phrase still ends it.
+    turn.shut(None);
+    turn.set_stop(Some(stop_phrase("stop")));
+    drive_all(&mut turn, &port, &answering[..3]);
+    turn.shut(Some("too long"));
+    turn.drive(TurnEvent::SpeechDetected("stop".to_owned()), &port);
+    assert_eq!(turn.state(), &TurnState::Idle);
+}
+
 /// With no stop phrase set, a barge-in that is not a backchannel asks a
 /// question — "stop" included, once the pause's window decides it.
 #[test]

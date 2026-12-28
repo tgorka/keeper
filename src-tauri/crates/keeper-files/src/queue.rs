@@ -130,6 +130,11 @@ pub struct Pending {
     /// Refused without a decision, and asked again later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<Again>,
+    /// A person typed these bytes in keeper's own window, over whosever text:
+    /// `written` says only that all of it is theirs. Nothing passes them in
+    /// silence. An older keeper passes this by.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
 }
 
 impl Pending {
@@ -174,6 +179,12 @@ impl Pending {
             && self.landed == other.landed
             && self.ambiguous_owner == other.ambiguous_owner
             && self.again == other.again
+            && self.typed == other.typed
+    }
+
+    /// Whether there are words in it that a person typed in keeper.
+    pub(crate) fn is_typed(&self) -> bool {
+        self.typed || self.written
     }
 
     /// What it is noted by where a stop left its bytes nowhere else
@@ -1134,6 +1145,7 @@ mod tests {
             membership: None,
             ambiguous_owner: false,
             again: None,
+            typed: false,
         }
     }
 
@@ -1577,6 +1589,7 @@ mod tests {
                 membership: None,
                 ambiguous_owner: false,
                 again: None,
+                typed: false,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&unstamped))
@@ -1752,6 +1765,7 @@ mod tests {
                 membership: None,
                 ambiguous_owner: false,
                 again: None,
+                typed: false,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&unstamped))
@@ -1885,6 +1899,7 @@ mod tests {
                 membership: Some(0),
                 ambiguous_owner: false,
                 again: None,
+                typed: false,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&queued))
@@ -2000,6 +2015,7 @@ mod tests {
                 membership: None,
                 ambiguous_owner: false,
                 again: None,
+                typed: false,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&landed_unstamped))
@@ -2130,6 +2146,7 @@ mod tests {
                 membership: Some(0),
                 ambiguous_owner: false,
                 again: None,
+                typed: false,
             };
             let queue = Queue::new(layout.queue_file.clone());
             queue.save(std::slice::from_ref(&queued)).expect("seed");

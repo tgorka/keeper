@@ -28,7 +28,7 @@ impl Here {
             .unwrap();
     }
 
-    fn put_of(&self, bytes: &[u8]) -> Option<Pending> {
+    pub(super) fn put_of(&self, bytes: &[u8]) -> Option<Pending> {
         let content = cid(bytes);
         self.queue()
             .into_iter()

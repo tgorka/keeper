@@ -1462,13 +1462,17 @@ impl Headless {
         }
         let opens = keeper_wire::WindowOpens::new(limits.clone());
         let show_host = Arc::new(crate::window::ShowHost::new(opens.clone(), None));
-        let window_host = Arc::new(WindowHost::new(
+        let mut window_host = WindowHost::new(
             hq.as_ref().map(DaemonHq::hq),
             Arc::clone(&store),
             Arc::clone(&inner),
             Arc::clone(&drives),
             file_set,
-        ));
+        );
+        if let Some(hq_ref) = hq.as_ref() {
+            window_host = window_host.with_subject_reader(hq_ref.subject_reader());
+        }
+        let window_host = Arc::new(window_host);
         let window = WindowModule::new(
             Arc::clone(&window_host),
             Arc::clone(&subscriptions),
@@ -1662,6 +1666,19 @@ impl Headless {
                     let _ = quit.wait_for(|quit| *quit).await;
                 },
             )));
+            // Story S2: opt-in `settings_owner` pull & `settings_devices` bind
+            // (zero `settings_values` application; inactive unless opted in and
+            // `state::may_work_now` is true).
+            inner_tasks.push(tokio::spawn(
+                crate::window::settings_preview::follow_opt_in(
+                    hq.hq(),
+                    Arc::clone(&store),
+                    data_dir.clone(),
+                    Arc::clone(&window_host.opt_in_gate),
+                    Some(hq.subject_reader()),
+                    inner_quit.subscribe(),
+                ),
+            ));
         }
         Ok(Self {
             server,

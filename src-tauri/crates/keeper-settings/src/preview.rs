@@ -753,14 +753,7 @@ pub fn inspect_local_readonly(
         device_id = read_legacy_sync_db_device_id(&canonical_data_dir)?;
     }
 
-    let mut store_divergences = BTreeMap::new();
-    for key in DAEMON_AGENT_KEYS {
-        let k_val = keeper_settings.get(*key).cloned();
-        let d_val = daemon_settings.get(*key).cloned();
-        if k_val != d_val && (k_val.is_some() || d_val.is_some()) {
-            store_divergences.insert((*key).to_owned(), (k_val, d_val));
-        }
-    }
+    let store_divergences = compute_store_divergences(&keeper_settings, &daemon_settings);
 
     Ok(LocalSnapshot {
         keeper_settings,
@@ -770,6 +763,9 @@ pub fn inspect_local_readonly(
         synced_base: BTreeMap::new(),
         file_layer_pins: BTreeMap::new(),
         file_layers_inspected: false,
+        catalog_translated: false,
+        untranslated_local_keys: BTreeSet::new(),
+        untranslated_remote_keys: BTreeSet::new(),
         device_id,
         client_id,
         moved,

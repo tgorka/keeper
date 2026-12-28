@@ -134,6 +134,18 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   choices to Home. A setting that could not be used leads to its folder, or, where the map has none, to this category instead of the Home
   view. River is one of the features: hidden from here it closes the map under the person, so the stone says that and that Home shows it
   again. The map itself never imports the component; the stone's lazy body does, and Home.
+- **A file named anywhere opens over a stone (all-in-river Epic 3, Story 3.1: E03-REQ-01, E03-REQ-02).** A row of a feature that names a
+  file with a node (a conflict, what a connection found, an item of the inbox, a page of the calendar) has the target `file`: it opens over
+  the stone of that feature, as its own press would. Whatever names an entry by drive, folder and id alone (a link, an agent's
+  `window.show`, such a row whose node was not known) comes through `src/lib/open-entry.ts`. It takes the node from the listing of the
+  folder (`graph_node_of_entry` answers on macOS alone) and asks the river for it with `open`: the map goes to the folder and the file
+  opens over it, one step of Back above it; a folder is gone to. The lookup takes its time, so it moves nobody who took another step,
+  asked for something else or left the view meanwhile (`stillHere`); an agent's show then waits with its sign, also for a person who
+  begins to write before the file is there, and a newer show stops one that is still on its way. A file that is open already is left as
+  it is, and one that is open in its place is asked whether it may go. So is the file an agent showed when the person goes back from it:
+  before the view changes, where the question can be seen, and the way back stays until the file lets them go. Files has the entry as before without a healthy
+  desktop River, for an entry with no active node, where the map does not know the node yet (`onMissing`), for whoever is in Files
+  already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

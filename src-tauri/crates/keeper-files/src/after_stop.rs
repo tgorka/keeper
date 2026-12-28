@@ -1174,6 +1174,7 @@ impl Files {
                     sample,
                     entry: Some(entry.clone()),
                     as_copy: true,
+                    content_id: None,
                 };
                 let mut report = DriveWriteBack::default();
                 self.put_one(item, &mut report, &Cards::default())?;
@@ -1227,13 +1228,16 @@ impl Files {
 
     /// Fetch the held files of `drive` that are missing.
     fn fetch_missing(&self, drive: &str) -> Result<(), FilesError> {
+        let mut missing = self.local.holds(drive)?;
+        missing.retain(|hold| hold.why == HeldWhy::Missing);
+        // Every round comes by here.
+        if missing.is_empty() {
+            return Ok(());
+        }
         let puts = self.queue.load()?;
         let waiting: HashSet<&str> = puts.iter().map(Pending::entry_id).collect();
         let caught_up = self.is_caught_up(drive)?;
-        for hold in self.local.holds(drive)? {
-            if hold.why != HeldWhy::Missing {
-                continue;
-            }
+        for hold in missing {
             let id = &hold.file.entry_id;
             let Some(entry) = self.entry(id)? else {
                 // A new file whose queued put was dropped never reached the server.

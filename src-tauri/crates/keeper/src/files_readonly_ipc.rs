@@ -204,7 +204,7 @@ fn open_to_fetch(hq: &Hq, domain: &str) -> Result<Files, String> {
 /// subscription, which the linked replica gets when it comes. The transfer asks the
 /// server first in both cases, and only one that cannot be reached lets the cache
 /// answer. A removed device and a domain the person left get [`open`]'s refusal.
-fn open_to_read(service: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
+pub(crate) fn open_to_read(service: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
     open(service, domain, transfer)
         .or_else(|error| open_unlinked(service, domain, transfer).ok_or(error))
 }
@@ -495,6 +495,11 @@ pub struct ReadOnlyGetVm {
     /// its drive has no folder on this device, and from a keeperd that does not say it yet.
     #[serde(default)]
     pub drive_id: Option<String>,
+    /// The content of the bytes, where the person saved them on this device and the drive has not
+    /// got them yet; `None` too from a keeperd that does not say it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unsent: Option<String>,
 }
 
 /// An entry as keeperd's calls name it. An older version's member is there only
@@ -550,10 +555,15 @@ pub async fn files_readonly_get(
             .map_err(|error| error.to_string())?;
         Ok::<_, String>(Relayed::Here(ReadOnlyGetVm {
             drive_id,
-            size_bytes: version.map_or(fetched.entry.entry.size, |version| version.size),
+            size_bytes: match (version, &fetched.unsent) {
+                (Some(version), _) => version.size,
+                (None, Some(unsent)) => Some(unsent.size),
+                (None, None) => fetched.entry.entry.size,
+            },
             name: fetched.entry.entry.name,
             media_type: fetched.entry.entry.media_type,
             fetched: fetched.fetched,
+            unsent: fetched.unsent.map(|unsent| unsent.content_id),
         }))
     })
     .await
@@ -631,6 +641,16 @@ pub struct ReadOnlyTextVm {
     pub text: String,
     /// Always `false`: a body over the cap is refused, never cut.
     pub truncated: bool,
+    /// The content of the text, where the person saved it on this device and the drive has not got
+    /// it yet: what the next save is made from (`files.put`, `expected_content`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unsent: Option<String>,
+    /// Something newer was saved on this device and cannot be shown: the text is the drive's. It
+    /// `waits` to be sent or is `lost`, or `unknown` where this device cannot read what waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub not_shown: Option<String>,
 }
 
 /// Why a cached body is not handed over as text.
@@ -709,6 +729,8 @@ pub(crate) fn keeperds_cached_file(
             .map(|vouched| CachedFile {
                 file: vouched.file,
                 media_type: vouched.media_type,
+                unsent: vouched.unsent,
+                not_shown: vouched.not_shown,
             })
             .map_err(|error| FilesError::Storage(error.to_string())),
         // keeperd's `files_cached_file` names the kind: gone for good, or
@@ -773,7 +795,7 @@ pub async fn files_readonly_text(
         let read = tauri::async_runtime::spawn_blocking(move || {
             let cached = keeperds_cached_file(&domain, &entry_id, content_id.as_deref())
                 .map_err(|error| refusal_of(&error))?;
-            read_text(&cached.file, TEXT_MAX_BYTES)
+            read_text(&cached.file, TEXT_MAX_BYTES).map(|text| (text, cached))
         })
         .await
         .unwrap_or(Err(TextRefusal::Unreadable));
@@ -787,19 +809,23 @@ pub async fn files_readonly_text(
         let cached = files
             .cached_body(&domain, &entry_id, content_id.as_deref())
             .map_err(|error| refusal_of(&error))?;
-        read_text(&cached.file, TEXT_MAX_BYTES)
+        read_text(&cached.file, TEXT_MAX_BYTES).map(|text| (text, cached))
     })
     .await
     .unwrap_or(Err(TextRefusal::Unreadable));
     text_answer(read)
 }
 
-/// `files_readonly_text`'s answer to what was read.
-fn text_answer(read: Result<String, TextRefusal>) -> Result<ReadOnlyTextVm, CoreError> {
+/// `files_readonly_text`'s answer to what was read: the text, and the body it is from.
+fn text_answer(
+    read: Result<(String, CachedFile), TextRefusal>,
+) -> Result<ReadOnlyTextVm, CoreError> {
     match read {
-        Ok(text) => Ok(ReadOnlyTextVm {
+        Ok((text, body)) => Ok(ReadOnlyTextVm {
             text,
             truncated: false,
+            unsent: body.unsent,
+            not_shown: body.not_shown,
         }),
         Err(refusal) => {
             tracing::info!(

@@ -252,6 +252,14 @@ const PROGRAMS: [&[&str]; 3] = [
     &["keeper-cli/src/state.rs"],
 ];
 
+/// They compare the lock's generation before and after an answer, so nothing read
+/// before a lock is shown or kept after it, and ask `keeper_keyed` nothing else.
+const COUNTS_LOCKS: [&str; 3] = [
+    "keeper/src/account_ipc.rs",
+    "keeper/src/hq_ipc.rs",
+    "keeper-daemon/src/window/settings_preview.rs",
+];
+
 /// Every program tells; only the two hosts (`keeper` and `keeperd`) may hold a
 /// vault key and unlock encrypted stores, and no program may bypass protection
 /// with `never_protected`.
@@ -272,6 +280,7 @@ fn every_program_tells_and_none_opens() {
         "keeper-daemon/src/search.rs",
         "keeper-daemon/src/state.rs",
     ]);
+    all.extend(COUNTS_LOCKS);
     let elsewhere: Vec<_> = naming(&["keeper_keyed"], &all)
         .into_iter()
         .filter(|name| !name.starts_with("keeper-keyed/"))
@@ -299,6 +308,21 @@ fn every_program_tells_and_none_opens() {
         assert!(
             text.contains(".without_a_key(") || text.contains("keeper_keyed::inspect"),
             "{files:?}"
+        );
+    }
+
+    for file in COUNTS_LOCKS {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| name == file)
+            .map(|(_, code)| code.as_str())
+            .collect();
+        let asked = text.matches("keeper_keyed").count();
+        assert!(asked > 0, "{file} asks nothing: take it off the list");
+        assert_eq!(
+            asked,
+            text.matches("keeper_keyed::generation()").count(),
+            "{file} asks more than the generation"
         );
     }
 

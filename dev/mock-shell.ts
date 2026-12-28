@@ -3696,7 +3696,7 @@ let voiceWake: VoiceWakeVm = {
   enabled: false,
   phrase: "nixie",
   limits:
-    "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.",
+    "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked, for 15 minutes; then it stops until you open keeper again. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.",
   locale: VOICE_SYSTEM_LOCALE,
   localeChosen: null,
   onDeviceLocales: voiceOnDeviceLocales,
@@ -13293,7 +13293,22 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_set_release_mode: (): null => null,
   files_phone_round: (): string[] => [],
   picked_take: (payload) => payload.paths,
-  picked_left: () => ({ sentence: null, files: [] }),
+  picked_left: () => ({
+    sentence: null,
+    files: [],
+    more: null,
+    all: null,
+    said: null,
+    looking: false,
+  }),
+  picked_delete: () => ({
+    sentence: null,
+    files: [],
+    more: null,
+    all: null,
+    said: null,
+    looking: false,
+  }),
   // The Sync pane's drives; see `mockDrivesSync`.
   files_sync_overview: (): DrivesSyncVm => mockDrivesSync(),
   files_sync_now: (payload): SyncNowVm => mockSyncNow(String(payload.domain ?? "")),

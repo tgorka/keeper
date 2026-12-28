@@ -25,7 +25,7 @@ vi.mock("@/lib/ipc/client", () => ({
 }));
 
 const drive = (here: boolean, elsewhere: string | null = null): ipc.ArrivalsVm => ({
-  drives: [{ profileId: "files-a", name: "alpha", here, elsewhere }],
+  drives: [{ profileId: "files-a", name: "alpha", here, elsewhere, waits: null }],
   refusal: null,
 });
 
@@ -90,6 +90,39 @@ describe("the drives whose arriving recordings are transcribed", () => {
     expect(await screen.findByText(/^studio-mac does it now\./)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("switch", { name: "alpha" }));
     await waitFor(() => expect(screen.queryByText(/studio-mac/)).not.toBeInTheDocument());
+  });
+
+  it("stays on while it waits for a sign-in, and says so with how much waits", async () => {
+    const waits = "It waits until you sign in to your account. 3 recordings wait.";
+    const [alpha] = drive(true).drives;
+    vi.mocked(ipc.transcriptionArrivals).mockResolvedValue({
+      drives: [{ ...alpha, waits }],
+      refusal: null,
+    });
+    render(<TranscriptionSection open />);
+    expect(await screen.findByText(waits)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "alpha" })).toBeChecked();
+  });
+
+  it("follows a drive that waits until it runs or is another Mac's", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const [alpha] = drive(true).drives;
+      const asked = { ...alpha, waits: "It starts once your account has answered." };
+      vi.mocked(ipc.transcriptionArrivals)
+        .mockResolvedValueOnce({ drives: [asked], refusal: null })
+        .mockResolvedValue(drive(false, "studio-mac"));
+      render(<TranscriptionSection open />);
+      expect(await screen.findByText(asked.waits)).toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await screen.findByText(/^studio-mac does it now\./)).toBeInTheDocument();
+      expect(screen.getByRole("switch", { name: "alpha" })).not.toBeChecked();
+      const read = vi.mocked(ipc.transcriptionArrivals).mock.calls.length;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(ipc.transcriptionArrivals).toHaveBeenCalledTimes(read);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stays as it was where the change is refused, and says why", async () => {

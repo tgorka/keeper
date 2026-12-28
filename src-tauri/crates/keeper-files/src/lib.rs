@@ -101,6 +101,7 @@ pub mod recordings;
 pub mod review;
 pub mod sync_view;
 pub mod tree;
+pub mod unsent;
 pub mod versions;
 pub mod writeback;
 #[cfg(test)]
@@ -113,6 +114,7 @@ use std::time::Duration;
 
 use keeper_files_api::refusal::Code;
 use keeper_files_api::DomainRef;
+use keeper_folder::stability::FileSample;
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::written::WrittenMarks;
 use keeper_ports::{ReplicaError, Source, Unit, WindowBase};
@@ -333,6 +335,9 @@ pub(crate) struct LayoutLocks {
     pub(crate) queue_fails: std::sync::atomic::AtomicBool,
     /// The waiting puts that failed since this process began, by request.
     pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
+    /// The files that waiting puts are sent from and that were read whole since this process
+    /// began, each with the content it had and as it was then ([`unsent`]).
+    pub(crate) proven: Mutex<HashMap<(PathBuf, String), FileSample>>,
 }
 
 /// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
@@ -428,6 +433,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 bringing: Mutex::new(HashMap::new()),
                 queue_fails: std::sync::atomic::AtomicBool::new(false),
                 trouble: Mutex::new(HashMap::new()),
+                proven: Mutex::new(HashMap::new()),
             })
         })
         .clone()

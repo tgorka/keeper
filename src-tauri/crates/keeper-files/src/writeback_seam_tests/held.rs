@@ -13,6 +13,7 @@ use crate::writeback::WriteBackReport;
 
 mod puts;
 mod trials;
+mod waits;
 mod walk;
 
 /// A device with a drive's folder, and the server.
