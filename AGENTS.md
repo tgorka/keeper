@@ -55,7 +55,7 @@ Keeper is an open-source, Beeper-style Matrix messenger client (Apache-2.0). It 
 | Package manager| **bun** (bun.lock; never npm/yarn/pnpm)                                                     |
 | Lint/format    | Biome 2 (TS/JS/JSON/CSS), rustfmt + clippy (Rust)                                          |
 | Tests          | Vitest 4 + Testing Library (jsdom), cargo-nextest (Rust)                                    |
-| Hooks/CI       | lefthook (installed by `bun install`), GitHub Actions on macos-latest                       |
+| Hooks/CI       | lefthook (installed by `bun install`), GitHub Actions (macOS: Rust, iOS, recording, app; Linux: the rest, and Rust too) |
 
 ## Architecture Invariant (most important rule)
 

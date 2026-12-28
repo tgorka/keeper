@@ -1,4 +1,5 @@
 /** What a room was opened by, and where the focus goes as it closes: there, else to the row nearest to it, else to the stone. */
+import { RIVER_HOME } from "./river-home";
 
 export interface Opener {
   readonly on: HTMLElement;
@@ -13,8 +14,7 @@ export interface Opener {
 /** A press gives a button no focus in a Mac's web view: one this short a while ago is what opened it. */
 const PRESSED_MS = 3_000;
 const ATTRIBUTE = { row: "data-row", placeRow: "data-place-row" } as const;
-const STONE =
-  '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home], [data-search-answer]';
+const STONE = `${RIVER_HOME}, [data-search-answer]`;
 
 const listOf = (on: Element, name: keyof typeof ATTRIBUTE): HTMLElement[] => [
   ...(on.closest('[data-place="river"]')?.querySelectorAll<HTMLElement>(`[${ATTRIBUTE[name]}]`) ??

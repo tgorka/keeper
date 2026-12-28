@@ -297,6 +297,8 @@ objc2-foundation = { workspace = true }
 # `NSWorkspace`, for the name of the program that takes an address
 # (`src/source_ipc.rs`).
 objc2-app-kit = { workspace = true }
+# The Mac's own session: `src/mac_session.rs`.
+objc2-core-graphics = { workspace = true }
 # macOS PDF export (`src/pdf_export.rs`: `WKWebView`, `WKPDFConfiguration`,
 # on the workspace entry).
 objc2-web-kit = { workspace = true }

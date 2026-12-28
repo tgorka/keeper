@@ -1177,7 +1177,12 @@ fn cli_reads_advance_last_used_ms_and_postpone_release() {
         &cid,
         u64::try_from(body.len()).expect("size"),
     );
-    let Device { replica, files, .. } = person(&world, "ana", "ana.1", Role::Editor);
+    // `_dir`: the files state it reads from has to stay.
+    let Device {
+        replica,
+        files,
+        dir: _dir,
+    } = person(&world, "ana", "ana.1", Role::Editor);
     replica.pull();
     let now = Arc::new(AtomicI64::new(T0));
     let clock = Arc::clone(&now);

@@ -594,20 +594,463 @@ async fn a_code_that_would_lock_up_what_is_held_is_not_taken() {
     hq.shutdown().await;
 }
 
-/// The next so many replicas do not open: the disk is full.
-struct FullDisk {
-    opener: Arc<FakeOpener>,
-    fails: Arc<AtomicUsize>,
+/// The bytes of `database`'s copy and of the `-wal` beside it, where it holds any.
+fn copy_of(world: &World, server: &ServerUrl, database: &str) -> [Option<Vec<u8>>; 2] {
+    let path = databases::replica(&world.data_dir(), server, database, "ana");
+    ["", "-wal"].map(|end| {
+        let bytes = std::fs::read(format!("{}{end}", path.display())).ok();
+        bytes.filter(|bytes| !bytes.is_empty())
+    })
 }
 
-impl Opener for FullDisk {
+/// Real replica files, none of them linked, and what was asked of them.
+#[derive(Default)]
+struct Watched {
+    files: Unlinked,
+    opened: Mutex<Vec<String>>,
+    /// With a link nothing opens.
+    is_link_broken: std::sync::atomic::AtomicBool,
+}
+
+impl Watched {
+    fn tries(&self, database: &str) -> usize {
+        let opened = lock(&self.opened);
+        opened.iter().filter(|name| *name == database).count()
+    }
+}
+
+impl Opener for Watched {
+    fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, keeper_ports::ReplicaError> {
+        let name = spec.database.clone();
+        let is_broken = spec.link.is_some() && self.is_link_broken.load(Ordering::SeqCst);
+        let opened = if is_broken {
+            Err(keeper_ports::ReplicaError::Client("no link".to_owned()))
+        } else {
+            self.files.open(spec)
+        };
+        // Counted once it has ended: a test may change the file then.
+        lock(&self.opened).push(name);
+        opened
+    }
+    fn remove(&self, replica: &std::path::Path) -> std::io::Result<()> {
+        self.files.remove(replica)
+    }
+}
+
+/// A device holding `alpha` and `beta`, each with a write in its outbox, and `alpha`'s copy as it
+/// is after `damage`; with the bytes it had before.
+fn with_a_damaged_alpha(damage: fn(&mut Vec<u8>)) -> (World, ServerUrl, Arc<Watched>, Vec<u8>) {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("alpha", &["ann"]), ("beta", &["ben"])]);
+    let path = databases::replica(&world.data_dir(), &server, "alpha", "ana");
+    let whole = std::fs::read(&path).expect("the copy");
+    let mut bytes = whole.clone();
+    damage(&mut bytes);
+    std::fs::write(&path, &bytes).expect("damaged");
+    (world, server, Arc::default(), whole)
+}
+
+/// A power cut left one copy damaged. The other drives open as ever, the damaged one is named and
+/// tried again, and not a byte of it is touched: what waits in it may be nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_does_not_open_closes_no_other_drive() {
+    let damages: [fn(&mut Vec<u8>); 3] = [
+        |bytes| bytes[..4096].fill(0),
+        |bytes| bytes.truncate(bytes.len() / 2 / 4096 * 4096),
+        |bytes| bytes.fill(0x5a),
+    ];
+    for damage in damages {
+        let (world, server, opener, whole) = with_a_damaged_alpha(damage);
+        let before = copy_of(&world, &server, "alpha");
+        *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+        let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.start().await.expect("starts all the same");
+        until("the other one goes on", || linked(&hq, "beta")).await;
+        let status = hq.status().borrow().clone();
+        assert_eq!(status.phase, HqPhase::Paired);
+        let alpha = status.databases.iter().find(|db| db.name == "alpha");
+        let alpha = alpha.expect("it is named");
+        assert_eq!(alpha.state, HqDatabaseState::Unopened);
+        assert_eq!(hq.unopened("alpha"), Some(alpha.sentence.as_str()));
+        assert_eq!(hq.unopened("beta"), None);
+        assert!(hq.domain_link("alpha").is_none() && hq.domain_here("alpha").is_none());
+        assert_eq!(hq.sources().len(), 1);
+        assert_eq!(hq.no_copy("alpha"), alpha.sentence);
+        until_asked_again("it is tried again", || opener.tries("alpha") >= 3).await;
+        assert_eq!(copy_of(&world, &server, "alpha"), before, "untouched");
+        assert!(lock(&opener.files.0).is_empty(), "no copy was deleted");
+
+        // Somebody mended it: what waited in it is there.
+        let path = databases::replica(&world.data_dir(), &server, "alpha", "ana");
+        std::fs::write(&path, &whole).expect("mended");
+        until_asked_again("it opens by itself", || linked(&hq, "alpha")).await;
+        assert_eq!(hq.unopened("alpha"), None);
+        let sources = hq.sources();
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().all(|one| one.replica.state().outbox > 0));
+        let tries = opener.tries("alpha");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(opener.tries("alpha"), tries, "tried no more");
+        hq.shutdown().await;
+    }
+}
+
+/// It is tried again without a word of the server, and opens without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_does_not_open_is_tried_again_without_the_server() {
+    let (world, server, opener, whole) = with_a_damaged_alpha(|bytes| bytes.fill(0x5a));
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.start().await.expect("starts");
+    assert!(hq.unopened("alpha").is_some());
+    until_asked_again("tried again", || opener.tries("alpha") >= 2).await;
+    let path = databases::replica(&world.data_dir(), &server, "alpha", "ana");
+    std::fs::write(&path, &whole).expect("mended");
+    until_asked_again("it opens", || hq.sources().len() == 2).await;
+    assert!(hq.unopened("alpha").is_none() && !linked(&hq, "alpha"));
+    hq.shutdown().await;
+}
+
+/// The person left the drive whose copy does not open. Nobody can tell what waits in it, so it
+/// stays on the disk with all that waits beside it, also through a restart and later answers; it
+/// is tried no more until they are added to it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_does_not_open_stays_when_its_drive_is_left() {
+    let (world, server, opener, whole) = with_a_damaged_alpha(|bytes| bytes.fill(0x5a));
+    let dir = world.data_dir();
+    let state = databases::files_state(&dir, &server, "alpha", "ana");
+    let index = databases::search_index(&dir, &server, "alpha", "ana");
+    let queue = state.join("files-queue.json");
+    let setting = databases::settings_waiting(&dir, &server, "alpha", "ana");
+    let setting = setting.join("drive-card.toml.json");
+    let card = r#"{"key":"drive/card.toml","text":"version = 1","base_version":0}"#;
+    for (file, text) in [(&queue, "[]"), (&setting, card), (&index, "words")] {
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, text).expect("waits");
+    }
+    let before = copy_of(&world, &server, "alpha");
+    let all_there = || {
+        copy_of(&world, &server, "alpha") == before
+            && [&queue, &setting, &index].iter().all(|file| file.is_file())
+            && lock(&opener.files.0).is_empty()
+    };
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+    let start = || async {
+        let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.rediscovery_ms.store(100, Ordering::Relaxed);
+        hq.start().await.expect("starts");
+        until("the other one goes on", || linked(&hq, "beta")).await;
+        hq
+    };
+    let answers = |more: usize| {
+        let routes = Arc::clone(&world.routes);
+        let asked = routes.discovered.load(Ordering::SeqCst);
+        until_asked_again("more answers", move || {
+            routes.discovered.load(Ordering::SeqCst) >= asked + more
+        })
+    };
+    let hq = start().await;
+    assert!(hq.unopened("alpha").is_some());
+
+    *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+    until_asked_again("left", || hq.unopened("alpha").is_none()).await;
+    let tries = opener.tries("alpha");
+    answers(3).await;
+    assert!(all_there(), "nothing is deleted");
+    assert!(hq.domains().borrow().is_left_unopened("alpha"));
+    hq.shutdown().await;
+
+    let hq = start().await;
+    answers(3).await;
+    assert!(all_there(), "nor after a restart");
+    assert!(hq.domains().borrow().is_left_unopened("alpha") && linked(&hq, "beta"));
+    assert_eq!(opener.tries("alpha"), tries, "tried no more");
+
+    // Added again, and mended: what waited in it is there, and the saves of files too.
+    let path = databases::replica(&dir, &server, "alpha", "ana");
+    std::fs::write(&path, &whole).expect("mended");
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+    until_asked_again("it opens", || linked(&hq, "alpha")).await;
+    assert!(!lock(&hq.inner).domains.is_left_unopened("alpha"));
+    // It is published a moment after the drive has linked.
+    until("no longer left", || {
+        !hq.domains().borrow().is_left_unopened("alpha")
+    })
+    .await;
+    assert!(hq
+        .sources()
+        .iter()
+        .all(|one| one.replica.state().outbox > 0));
+    assert!(queue.is_file());
+    assert!(
+        !setting.exists(),
+        "as for every drive somebody was away from"
+    );
+    hq.shutdown().await;
+}
+
+/// A save waits beside a copy that does not open, its bytes in the cache. The drive is left, the
+/// server answers again and again without it, and keeper starts anew: nothing sweeps the save away.
+/// Once the copy is mended and the drive listed again it waits there as it did, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_beside_a_copy_that_does_not_open_outlives_that_its_drive_was_left() {
+    const TEXT: &[u8] = b"typed before the power went";
+    let (world, server, opener, whole) = with_a_damaged_alpha(|bytes| bytes.fill(0x5a));
+    let dir = world.data_dir();
+    let state = databases::files_state(&dir, &server, "alpha", "ana");
+    let layout = keeper_files::Layout::under(&state);
+    let hex = "a".repeat(64);
+    let body = layout.cache_dir.join("sha256").join(&hex);
+    let save = serde_json::json!([{
+        "request_id": "01J00000000000000000000077", "drive": "notes",
+        "op": {"op": "create", "entry_id": "01J00000000000000000000078",
+            "parent_id": "01J00000000000000000000001", "name": "typed.md"},
+        "content_id": format!("sha256:{hex}"), "size": TEXT.len(), "mtime_ms": null,
+        "body": body, "domain": "alpha", "membership": 0,
+    }]);
+    let save = serde_json::to_vec(&save).expect("encodes");
+    for (file, bytes) in [(&body, TEXT), (&layout.queue_file, &save[..])] {
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, bytes).expect("waits");
+    }
+    let is_there = || {
+        std::fs::read(&layout.queue_file).is_ok_and(|queue| queue == save)
+            && std::fs::read(&body).is_ok_and(|bytes| bytes == TEXT)
+    };
+    let answers = |more: usize| {
+        let routes = Arc::clone(&world.routes);
+        let asked = routes.discovered.load(Ordering::SeqCst);
+        until_asked_again("more answers", move || {
+            routes.discovered.load(Ordering::SeqCst) >= asked + more
+        })
+    };
+
+    for listed in [&["alpha", "beta"][..], &["beta"][..], &["beta"][..]] {
+        *lock(&world.routes.discovery) = Some(Ok(found(listed)));
+        let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.rediscovery_ms.store(100, Ordering::Relaxed);
+        hq.start().await.expect("starts");
+        until("the other one goes on", || linked(&hq, "beta")).await;
+        answers(3).await;
+        *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+        answers(3).await;
+        assert!(is_there(), "it waits as it did");
+        hq.shutdown().await;
+    }
+
+    let path = databases::replica(&dir, &server, "alpha", "ana");
+    std::fs::write(&path, &whole).expect("mended");
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until_asked_again("it opens", || linked(&hq, "alpha")).await;
+    answers(2).await;
+    let source = hq.sources().into_iter().find(|s| s.database == "alpha");
+    let (at, _) = hq.files_state("alpha").expect("a place");
+    let files = keeper_files::Files::new(&at, source.expect("held"), None, &layout).expect("opens");
+    let waiting = files.pending().expect("the queue");
+    let names: Vec<&str> = waiting.iter().map(|put| put.request_id.as_str()).collect();
+    assert_eq!(names, ["01J00000000000000000000077"]);
+    assert!(is_there(), "with its bytes");
+    hq.shutdown().await;
+}
+
+/// Of the copy only its `-wal` is left. It is held all the same: a start tries it, and an answer
+/// without its drive deletes nothing beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_which_only_the_wal_is_left_does_not_open_and_stays() {
+    let (world, server, opener, _) = with_a_damaged_alpha(|_| {});
+    let dir = world.data_dir();
+    let path = databases::replica(&dir, &server, "alpha", "ana");
+    std::fs::remove_file(&path).expect("gone");
+    std::fs::write(format!("{}-wal", path.display()), "commits").expect("the -wal");
+    let queue = databases::files_state(&dir, &server, "alpha", "ana").join("files-queue.json");
+    std::fs::create_dir_all(queue.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&queue, "[]").expect("waits");
+    let before = copy_of(&world, &server, "alpha");
+    let both = ["alpha", "beta"];
+    assert_eq!(databases::held(&dir, &server, "ana"), both);
+    let strict = databases::held_strict(&dir, &server, "ana").expect("reads");
+    assert_eq!(strict, both);
+    let found_here = databases::held_or_unreadable(&dir, &server, "ana").expect("reads");
+    assert_eq!(found_here.held, both);
+
+    *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until_asked_again("left", || {
+        linked(&hq, "beta") && hq.domains().borrow().is_left_unopened("alpha")
+    })
+    .await;
+    let asked = world.routes.discovered.load(Ordering::SeqCst);
+    until_asked_again("more answers", || {
+        world.routes.discovered.load(Ordering::SeqCst) >= asked + 3
+    })
+    .await;
+    assert_eq!(copy_of(&world, &server, "alpha"), before);
+    assert!(queue.is_file() && !path.exists());
+    assert!(lock(&opener.files.0).is_empty(), "no copy was deleted");
+    hq.shutdown().await;
+}
+
+/// Somebody else pairs this device, and then the first person again: that a drive was left with a
+/// copy that does not open is remembered, though a change of person empties `domains.json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_person_forgets_no_copy_that_did_not_open() {
+    let (world, server, opener, _) = with_a_damaged_alpha(|bytes| bytes.fill(0x5a));
+    let dir = world.data_dir();
+    let queue = databases::files_state(&dir, &server, "alpha", "ana").join("files-queue.json");
+    std::fs::create_dir_all(queue.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&queue, "[]").expect("waits");
+    let left = |hq: &Hq| hq.domains().borrow().is_left_unopened("alpha");
+    let start = || async {
+        *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+        let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.rediscovery_ms.store(100, Ordering::Relaxed);
+        hq.start().await.expect("starts");
+        until_asked_again("left", || left(&hq) && linked(&hq, "beta")).await;
+        hq
+    };
+    let hq = start().await;
+    hq.shutdown().await;
+    let ana = lock(&hq.inner).pairing.clone().expect("paired");
+    let ben = Pairing {
+        actor_id: "ben".to_owned(),
+        client_id: "ben.1".to_owned(),
+        ..ana.clone()
+    };
+    for person in [&ben, &ana] {
+        let mut open = Authorization {
+            open: vec!["beta".to_owned()],
+            ..Authorization::default()
+        };
+        hq.commit_pairing_and_auth(&dir, &server, person, &mut open, false)
+            .expect("pairs");
+        lock(&hq.inner).pairing = Some(person.clone());
+        assert!(!databases::load_domains(&dir, &server).is_left_unopened("alpha"));
+    }
+
+    let still_waits = |hq: Arc<Hq>| {
+        let (routes, queue) = (Arc::clone(&world.routes), queue.clone());
+        let opener = Arc::clone(&opener);
+        async move {
+            let asked = routes.discovered.load(Ordering::SeqCst);
+            until_asked_again("more answers", || {
+                routes.discovered.load(Ordering::SeqCst) >= asked + 3
+            })
+            .await;
+            assert!(queue.is_file(), "it waits there still");
+            assert!(lock(&opener.files.0).is_empty(), "no copy was deleted");
+            hq.shutdown().await;
+        }
+    };
+    still_waits(start().await).await;
+
+    // Nor when one of the two files that say so does not read, or neither.
+    let domains = databases::domains_file(&dir, &server);
+    let markers = databases::waiting_stale_file(&dir, &server);
+    for broken in [&[&domains][..], &[&domains, &markers][..]] {
+        for file in broken {
+            std::fs::write(file, "{").expect("broken");
+        }
+        *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+        let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.rediscovery_ms.store(100, Ordering::Relaxed);
+        hq.start().await.expect("starts");
+        still_waits(hq).await;
+    }
+}
+
+/// What was written before the device was paired does not open: that closes no drive, and is said.
+/// A device that is not paired has nothing else, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_copy_that_does_not_open_closes_no_drive() {
+    let world = World::new();
+    let local = databases::local_replica(&world.data_dir());
+    std::fs::create_dir_all(local.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&local, [0x5a; 9000]).expect("damaged");
+    let hq = real_hq(&world, Arc::<Watched>::default());
+    hq.start().await.expect_err("nothing else is here");
+    hq.shutdown().await;
+
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("beta", &["ben"])]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+    let opener: Arc<Watched> = Arc::default();
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.start().await.expect("starts");
+    until("the drive goes on", || linked(&hq, "beta")).await;
+    let said = || {
+        let status = hq.status().borrow().clone();
+        status.sentence.contains(LOCAL_UNOPENED_SENTENCE)
+    };
+    assert!(said() && hq.local().is_none());
+    until_asked_again("tried again", || opener.tries("local") >= 2).await;
+    assert_eq!(std::fs::read(&local).expect("there"), [0x5a; 9000]);
+
+    std::fs::remove_file(&local).expect("somebody took it away");
+    until_asked_again("no more said", || !said()).await;
+    assert!(!local.exists(), "none is made in its place");
+    hq.shutdown().await;
+}
+
+/// It is the link alone that does not start: the copy stays readable without one, and links once
+/// it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_whose_link_does_not_start_stays_open() {
+    let world = World::new();
+    paired_holding_alpha(&world);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    let opener: Arc<Watched> = Arc::default();
+    opener.is_link_broken.store(true, Ordering::SeqCst);
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.start().await.expect("starts");
+    // At the start, then with the link, then without.
+    until("opened again", || opener.tries("alpha") >= 3).await;
+    until("readable", || !hq.sources().is_empty()).await;
+    assert!(hq.unopened("alpha").is_none() && !linked(&hq, "alpha"));
+    opener.is_link_broken.store(false, Ordering::SeqCst);
+    until_asked_again("linked", || linked(&hq, "alpha")).await;
+    hq.shutdown().await;
+}
+
+/// The next so many replicas do not open: the protected store is locked then.
+#[derive(Clone)]
+struct Locking {
+    opener: Arc<FakeOpener>,
+    fails: Arc<AtomicUsize>,
+    is_locked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Locking {
+    fn of(world: &World) -> Locking {
+        Locking {
+            opener: Arc::clone(&world.opener),
+            fails: Arc::default(),
+            is_locked: Arc::default(),
+        }
+    }
+
+    /// `hq` works only while the store is open.
+    fn gate(&self, hq: &Hq) {
+        let is_locked = Arc::clone(&self.is_locked);
+        hq.set_may_work_now(Arc::new(move || !is_locked.load(Ordering::SeqCst)));
+    }
+}
+
+impl Opener for Locking {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, keeper_ports::ReplicaError> {
         let one_less = |left: usize| left.checked_sub(1);
         let fails = self
             .fails
             .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
         match fails {
-            Ok(_) => Err(keeper_ports::ReplicaError::Client("disk full".to_owned())),
+            Ok(_) => {
+                self.is_locked.store(true, Ordering::SeqCst);
+                Err(keeper_ports::ReplicaError::Client("locked".to_owned()))
+            }
             Err(_) => self.opener.open(spec),
         }
     }
@@ -616,26 +1059,56 @@ impl Opener for FullDisk {
     }
 }
 
+/// While the protected store is locked no copy opens, and that says nothing of the copies: none is
+/// called one that does not open, and all of them open once the store does.
+#[tokio::test]
+async fn a_locked_store_calls_no_copy_unopened() {
+    let world = World::new();
+    world.paired("https://hq.example.org", &["alpha", "beta"]);
+    let opener = Locking::of(&world);
+    opener.fails.store(1, Ordering::SeqCst);
+    let hq = real_hq(&world, Arc::new(opener.clone()));
+    opener.gate(&hq);
+    hq.start().await.expect_err("it locks meanwhile");
+    assert!(hq.unopened("alpha").is_none() && hq.unopened("beta").is_none());
+    assert!(world.opener.live().is_empty(), "none stays open meanwhile");
+
+    opener.is_locked.store(false, Ordering::SeqCst);
+    hq.retry_failed();
+    until("both open", || hq.sources().len() == 2).await;
+    hq.shutdown().await;
+}
+
 /// An answer that could not be acted upon is asked for once more: a good one, so that the
 /// device goes on, and a no, so that it ends as stopped as any other and goes on after it.
 #[tokio::test]
 async fn an_answer_that_failed_on_the_way_is_asked_for_again() {
     let world = World::new();
     world.paired("https://hq.example.org", &["alpha"]);
-    let fails = Arc::new(AtomicUsize::new(0));
-    let opener = Arc::new(FullDisk {
-        opener: Arc::clone(&world.opener),
-        fails: Arc::clone(&fails),
-    });
-    let hq = real_hq(&world, opener);
+    let opener = Locking::of(&world);
+    let hq = real_hq(&world, Arc::new(opener.clone()));
+    opener.gate(&hq);
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
-    fails.store(1, Ordering::SeqCst);
-    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    // The store locks while this answer is acted upon, and opens a moment later.
+    let locks_at = |answer: Result<Discovery, RouteError>| async {
+        opener.fails.store(1, Ordering::SeqCst);
+        *lock(&world.routes.discovery) = Some(answer);
+        until_asked_again("the store locks", || {
+            opener.is_locked.load(Ordering::SeqCst)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            hq.unopened("alpha").is_none(),
+            "it says nothing of the copy"
+        );
+        opener.is_locked.store(false, Ordering::SeqCst);
+    };
+    locks_at(Ok(found(&["alpha"]))).await;
     until_asked_again("linked", || linked(&hq, "alpha")).await;
 
-    fails.store(1, Ordering::SeqCst);
-    *lock(&world.routes.discovery) = Some(Err(RouteError::Unauthorized));
+    locks_at(Err(RouteError::Unauthorized)).await;
     until_asked_again("stopped to the end", || {
         hq.removed() && !linked(&hq, "alpha") && !world.live("alpha").is_empty()
     })
@@ -3988,6 +4461,160 @@ async fn a_rejoined_domain_clears_its_left_files_marker_and_keeps_pinned_files()
         "rejoined domain must clear its files left marker"
     );
     assert_eq!(std::fs::read(&pinned).expect("pinned"), b"pinned bytes");
+    hq.shutdown().await;
+}
+
+/// A domain whose files were never opened leaves nothing on the disk, so nothing there says that
+/// it was left. Whoever looked it up before and opens its files only then makes their state anew:
+/// the next discovery makes up for the departure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_opening_that_comes_after_the_departure_is_taken_back() {
+    a_late_first_opening(false).await;
+}
+
+/// The same where the domain's replica was kept, as it holds what was never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_opening_beside_a_kept_copy_is_taken_back() {
+    a_late_first_opening(true).await;
+}
+
+/// The copy that was kept for what it holds unsent is damaged after the drive was left. Nobody has
+/// opened it since, so nothing says that it does not open: what waits beside it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_waits_beside_a_kept_copy_that_was_damaged_later_stays() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    graph_intent(&world, &server, "crew");
+    let both = described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let replica = databases::replica(&world.data_dir(), &server, "crew", "ana");
+    assert!(replica.is_file(), "it is kept");
+
+    let state = databases::files_state(&world.data_dir(), &server, "crew", "ana");
+    let queue = state.join("files-queue.json");
+    std::fs::write(&replica, [0x5a; 9000]).expect("damaged");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(&queue, "[]").expect("waits");
+    let asked = world.routes.discovered.load(Ordering::SeqCst);
+    until("more answers", || {
+        world.routes.discovered.load(Ordering::SeqCst) >= asked + 3
+    })
+    .await;
+    assert!(queue.is_file(), "it waits there still");
+    hq.shutdown().await;
+}
+
+async fn a_late_first_opening(unsent: bool) {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let late = hq.sources().into_iter().find(|s| s.database == "crew");
+    let late = late.expect("looked up");
+    if unsent {
+        graph_intent(&world, &server, "crew");
+    }
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let crew_dir = databases::server_dir(&world.data_dir(), &server).join("crew");
+    let replica = databases::replica(&world.data_dir(), &server, "crew", "ana");
+    if unsent {
+        assert!(replica.exists(), "it is kept");
+        assert!(!state_dir.exists(), "its files have no state");
+    } else {
+        until("nothing is named after it", || !crew_dir.exists()).await;
+    }
+
+    drop(keeper_files::Files::new(&server_name, late, None, &layout).expect("nothing says no"));
+    until("it is left, too", || {
+        keeper_files::local::has_left(&layout, &server_name, "crew") && !layout.cache_dir.exists()
+    })
+    .await;
+    let (_, maki_dir) = hq.files_state("makidrive").expect("files state");
+    let maki = keeper_files::Layout::under(&maki_dir);
+    assert!(!keeper_files::local::has_left(
+        &maki,
+        &server_name,
+        "makidrive"
+    ));
+    assert_eq!(replica.exists(), unsent, "what was never sent stays");
+    hq.shutdown().await;
+}
+
+/// The mark that a domain was left is taken off by its rejoin alone, never by whoever opens its
+/// files: where that fails once, the next discovery does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_that_cannot_take_the_left_marker_off_tries_again() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew").expect("a store");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let left = || keeper_files::local::has_left(&layout, &server_name, "crew");
+    assert!(left());
+
+    // A transfer that was killed left a body, and nobody opens the domain any more.
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("made again");
+    std::fs::write(layout.cache_dir.join("sha256/ab"), b"late").expect("a body");
+    until("it is swept", || !layout.cache_dir.exists()).await;
+    assert!(left());
+
+    // Its lock cannot be taken: a directory is where that file is.
+    let lock_file = layout.queue_file.with_added_extension("lock");
+    std::fs::remove_file(&lock_file).expect("the lock's file");
+    std::fs::create_dir(&lock_file).expect("a directory");
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    until("crew rejoined", || linked(&hq, "crew")).await;
+    assert!(left(), "nothing took the marker off");
+
+    std::fs::remove_dir(&lock_file).expect("free again");
+    until("the marker is off", || !left()).await;
+    assert!(linked(&hq, "crew"));
+
+    // Another process of this device marks it, while the server lists it all the time.
+    keeper_files::local::leave(&layout, &server_name, "crew").expect("marked");
+    until("that marker is off, too", || !left()).await;
+    assert!(linked(&hq, "crew"));
     hq.shutdown().await;
 }
 

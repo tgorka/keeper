@@ -1829,3 +1829,60 @@ async fn jobs_stream_suppresses_duplicate_snapshots_when_unrelated_rows_change()
     drop(headless.stop().await);
     drop(dir);
 }
+
+/// Whether the list of drives names all there are here, over a client that starts with its
+/// server out of reach: not while one that is here cannot open. Whoever has none here has
+/// nothing to wait for. Once the server has answered, it is said when the drive is open and
+/// not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keeperd_knows_whether_its_list_names_every_drive() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::test_support::{holding_linked, holding_tgdrive_routed, seed_a_drive, Discovers};
+    use crate::window::drives::{are_all, held_drives};
+
+    let off = |work: fn(&keeper_hq_client::Hq) -> (bool, usize), hq: &Arc<keeper_hq_client::Hq>| {
+        let hq = Arc::clone(hq);
+        async move {
+            tokio::task::spawn_blocking(move || work(&hq))
+                .await
+                .expect("ran")
+        }
+    };
+    // Asked in this order, as the window asks it.
+    let look = |hq: &keeper_hq_client::Hq| (are_all(hq), held_drives(hq).len());
+    for has_drive in [true, false] {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let earlier = holding_linked(dir.path(), "tgdrive", seed_a_drive).await;
+        if has_drive {
+            let (one, folder) = (Arc::clone(&earlier), dir.path().join("tg"));
+            tokio::task::spawn_blocking(move || {
+                let files = crate::ports::open_files_with(&one, "tgdrive", false, false);
+                files
+                    .expect("opens")
+                    .set_folder("tg", &folder)
+                    .expect("set");
+            })
+            .await
+            .expect("ran");
+        }
+        earlier.shutdown().await;
+
+        let discovers = Discovers::open();
+        discovers.fall_silent();
+        let routes = Arc::clone(&discovers);
+        let hq = holding_tgdrive_routed(dir.path(), |_| {}, routes as _).await;
+        assert_eq!(off(look, &hq).await, (!has_drive, 0), "out of reach");
+        discovers.speak_again();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while hq.domain_link("tgdrive").is_none() {
+            let (are_all, drives) = off(look, &hq).await;
+            assert!(!has_drive || !are_all || drives == 1, "said too early");
+            assert!(std::time::Instant::now() < deadline, "linked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(off(look, &hq).await, (true, usize::from(has_drive)));
+        hq.shutdown().await;
+    }
+}

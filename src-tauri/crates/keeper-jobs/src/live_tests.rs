@@ -43,6 +43,7 @@ fn job(id: &str, state: JobState, ended_at_ms: Option<u64>) -> JobVm {
         cancel: None,
         note: Some(SECRET.to_owned()),
         can_cancel: true,
+        made_good: false,
         workflow: None,
     }
 }
@@ -81,6 +82,10 @@ fn jobs_are_counted_and_named_what_failed_first() {
             job("01D", JobState::Dead, Some(NOW - 23 * HOUR)),
             // Told a day long, and these are no news.
             job("01O", JobState::Failed, Some(NOW - 25 * HOUR)),
+            JobVm {
+                made_good: true,
+                ..job("01G", JobState::Failed, Some(NOW - HOUR))
+            },
             job("01S", JobState::Succeeded, Some(NOW - HOUR)),
             job("01C", JobState::Cancelled, Some(NOW - HOUR)),
         ],

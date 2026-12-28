@@ -93,6 +93,12 @@ destinationProfileId: string | null,
  */
 destinationProfileName: string | null, 
 /**
+ * The folder named here stands in for the drive that recordings belong to, which is
+ * not known yet or takes none now: nobody chose it. A save that hands it back leaves
+ * the choice as it is.
+ */
+destinationStandsIn?: boolean, 
+/**
  * Capture frame rate (Story 19.5): 10, 15, 30 (default), or 60,
  * normalized on read/write; the sidecar's `fps`.
  */

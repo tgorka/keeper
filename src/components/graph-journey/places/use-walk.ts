@@ -579,11 +579,9 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
           throw err;
         }
       };
-      if (view.room != null && view.leaveRoom !== undefined) {
-        view.leaveRoom(run);
-      } else {
-        run();
-      }
+      // Also off what stands over the map and is no step itself (`RoomOnRiver.apart`); with nothing there it goes at once.
+      if (view.leaveRoom !== undefined) view.leaveRoom(run);
+      else run();
     };
     const stay = () => {
       landing.current = null;
