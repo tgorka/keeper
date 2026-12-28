@@ -10,7 +10,8 @@
  *   (tests aside) imports a
  *   module whose path, or a binding whose name, says "approv", nor names the approval commands
  *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. A click's one
- *   path is `a2ui.action_emit`.
+ *   path is `a2ui.action_emit`. The yes to the account's settings preview (`accountPreviewSet`,
+ *   `account_preview_set`) is a person's press too, and is refused the same way.
  *
  * Read from the TypeScript syntax tree, as `feature-imports.test.ts` does, so formatting cannot
  * hide an edge: `import`/`import type`, `export … from`, `import("…")` and ``import(`…`)`` calls,
@@ -27,10 +28,12 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const RENDERER = /^src\/components\/a2ui\//;
 const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
-const APPROVAL = /approv/i;
+/** A binding or module of approvals, or the call that says yes to the account's settings preview. */
+const APPROVAL = /approv|^accountPreviewSet$/i;
 const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "agent_session_approval_decide",
   "agent_approval_always_allow",
+  "account_preview_set",
 ]);
 
 function walk(dir: string): string[] {
@@ -312,6 +315,8 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       "const command = `agent_approval_always_allow`;",
       "names agent_approval_always_allow",
     ],
+    [CATALOG, 'import { accountPreviewSet } from "@/lib/ipc/client";', "imports accountPreviewSet"],
+    [MIRROR, 'void invoke("account_preview_set", { on: true });', "names account_preview_set"],
     [
       MIRROR,
       "const decide = () => import(`@/lib/stores/agent-approvals`);",

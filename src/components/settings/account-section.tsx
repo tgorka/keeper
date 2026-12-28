@@ -42,6 +42,7 @@ import { useEffect, useState } from "react";
 import { DEVICE_CLASS_LABEL, SetupLinkField } from "@/components/account/account-setup-sheet";
 import { AccountShareSheet } from "@/components/account/account-share-sheet";
 import { SignInLink } from "@/components/auth/sign-in-link";
+import { AccountPreview } from "@/components/settings/account-preview";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -453,6 +454,15 @@ function ConfiguredAccount({ vm }: { vm: OrgAccountVm }) {
       </div>
 
       {signedIn && vm.devices.length > 0 && <DeviceList devices={vm.devices} />}
+
+      {/* Another person's sign-in starts it anew: nothing of the one before stays in sight. */}
+      {vm.identity !== null && !offerSignIn && (
+        <AccountPreview
+          key={`${vm.issuerHost}/${vm.identity.login}`}
+          since={String(vm.lastSyncedMs)}
+          reaches={!vm.needsServer}
+        />
+      )}
 
       <div className="flex flex-wrap gap-2">
         {signedIn && (

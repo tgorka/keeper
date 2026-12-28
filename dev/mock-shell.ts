@@ -57,6 +57,7 @@ import type { Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
+  AccountPreviewVm,
   AccountRestoreVm,
   AccountSetupVm,
   AccountShareVm,
@@ -3758,6 +3759,77 @@ const telemetryStatus = () => {
     consentPinned: telemetryPinned,
   };
 };
+
+// What the account holds beside what is here, in the words of `keeper_settings::preview_screen`.
+const ACCOUNT_PREVIEW_OFF: AccountPreviewVm = {
+  on: false,
+  note: "Turning this on lets this device read what your account holds and show it beside what is here. Your account then lists this device, also after you turn it off. No setting changes, on this device or in your account.",
+  problem: null,
+  waits: null,
+  changes: [],
+  same: [],
+  apart: null,
+  drives: [],
+};
+const ACCOUNT_PREVIEW_ON: AccountPreviewVm = {
+  ...ACCOUNT_PREVIEW_OFF,
+  on: true,
+  changes: [
+    {
+      id: "EveryDevice/notify.dnd_global/1",
+      name: "Do not disturb",
+      now: "On",
+      account: "Off",
+      change: "Would change to Off.",
+      lost: true,
+    },
+    {
+      id: "ThisDevice/recording.destination_dir/1",
+      name: "Folder for recordings",
+      now: "/Users/ana/Movies/Recordings/A very long folder name that has to wrap somewhere",
+      account: "/Volumes/Archive/recordings",
+      change: "They differ. You would be asked which one to keep.",
+      lost: false,
+    },
+    {
+      id: "EveryDevice/telemetry.diagnostics/1",
+      name: "Share errors to improve keeper",
+      now: "Off",
+      account: "On",
+      change: "Stays as it is. Only you can allow this, and only on this device.",
+      lost: false,
+    },
+  ],
+  same: [
+    {
+      id: "EveryDevice/notify.previews_enabled/1",
+      name: "Show message previews",
+      now: "On (the default)",
+      account: "On",
+      change: "Stays as it is.",
+      lost: false,
+    },
+    {
+      id: "EveryDevice/voice.wake_phrase/1",
+      name: "Wake phrase",
+      now: "hey keeper",
+      account: "Not set",
+      change: "It is on this device only.",
+      lost: false,
+    },
+  ],
+  apart:
+    "Model providers, Matrix accounts and what your drives are used for are not compared here.",
+  drives: [
+    {
+      drive: "notes",
+      now: "Transcribes",
+      account: "Only this device",
+      change: "Stays as it is.",
+    },
+  ],
+};
+let accountPreviewVm = ACCOUNT_PREVIEW_OFF;
 
 // ---------------------------------------------------------------------------
 // The optional account (Epic 82).
@@ -13496,6 +13568,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       }
     }
     return setAccount(NO_ACCOUNT_VM);
+  },
+  account_preview: () => accountPreviewVm,
+  account_preview_set: (payload) => {
+    accountPreviewVm = payload.on === true ? ACCOUNT_PREVIEW_ON : ACCOUNT_PREVIEW_OFF;
+    return accountPreviewVm;
   },
   provider_credential_source_get: (payload) =>
     credentialSources.get(`providers/${String(payload.providerId)}`) ?? "keychain",
