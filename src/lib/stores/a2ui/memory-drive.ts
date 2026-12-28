@@ -22,6 +22,8 @@ export interface MemoryDomain {
   /** What its server says of saved panels; left out where it says nothing. */
   readonly saidOutside?: boolean;
   readonly writable?: boolean;
+  /** Whether the domain has a graph (`graphRoot` present); defaults to `true`. */
+  readonly hasGraph?: boolean;
   /**
    * What the server answers every new file and folder with, as `keeper-files` hands it on: the put is out of the
    * queue again, and nothing the device lists says so beforehand.
@@ -97,7 +99,15 @@ export interface MemoryDrive {
   showNodes(nodeOf: (id: string) => unknown): void;
 }
 
-export type NextPut = "lost" | "failed" | "refused" | "turned_away" | "dropped" | "silent";
+export type NextPut =
+  | "lost"
+  | "failed"
+  | "refused"
+  | "turned_away"
+  | "dropped"
+  | "silent"
+  | "copy"
+  | "proposed";
 
 const refusal = (code: string, reason: string): CoreError & Error =>
   Object.assign(new Error(`${code} ${reason}`), { code, reason, retryable: false }) as CoreError &
@@ -112,7 +122,13 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
   let offline = false;
   let silent = false;
   let next: NextPut | null = null;
-  let queue: { domain: string; path: string; text: string }[] = [];
+  let queue: {
+    domain: string;
+    path: string;
+    text: string;
+    entryId?: string;
+    expectedRevision?: string;
+  }[] = [];
   let lose = false;
   let cut = false;
   /** What this device knows of a domain where that is not what the server has. */
@@ -210,10 +226,11 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       state,
       readAtMs: 1,
       left: [],
-      domains: held.map(({ name, displayName, kind, readers, saidOutside }) => ({
+      domains: held.map(({ name, displayName, kind, readers, saidOutside, hasGraph }) => ({
         name,
         displayName,
         kind,
+        graphRoot: hasGraph === false ? null : "01JQGSH00T1EWR00T000000R00",
         ...(saidOutside === true ? { savedPanelsOutside: true } : {}),
         members:
           readers?.map((reader, index) => ({
@@ -251,18 +268,47 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       const { drive, path, content, create } = input;
       const written = Uint8Array.from(atob(String(content)), (char) => char.charCodeAt(0));
       if (old !== undefined) {
-        reached();
         const { domain } = target as { domain: string };
-        refused(domain);
         const entry = byId(domain, String(old));
+        const text = new TextDecoder().decode(written);
+        if (!offline) refused(domain);
+        const end = next;
+        next = null;
+        if (end === "dropped") return { outcome: "dropped", dropped: "source_gone" };
+        if (end === "copy") {
+          const copyPath = entry.path.replace(/(\.[^.]+)$/, " (copy)$1");
+          add(domain, copyPath, false, text);
+          return { outcome: "conflict_copy", content_id: contentOf(text) };
+        }
+        if (end === "proposed") {
+          queue.push({
+            domain,
+            path: entry.path,
+            text,
+            entryId: entry.id,
+            expectedRevision: String(expected),
+          });
+          return { outcome: "proposed", entry_id: entry.id, content_id: contentOf(text) };
+        }
+        if (offline) {
+          queue.push({
+            domain,
+            path: entry.path,
+            text,
+            entryId: entry.id,
+            expectedRevision: String(expected),
+          });
+          return { outcome: "queued", entry_id: entry.id };
+        }
         if (String(entry.revision) !== expected) throw refusal("CONFLICT", "files.changed");
-        const next = {
+        const updated = {
           ...entry,
-          text: new TextDecoder().decode(written),
+          text,
           revision: entry.revision + 1,
         };
-        of(domain).set(fold(entry.path), next);
-        return { outcome: "accepted", entry_id: entry.id, revision: String(next.revision) };
+        of(domain).set(fold(entry.path), updated);
+        if (end === "lost") throw refusal("UNAVAILABLE", "unanswered");
+        return { outcome: "accepted", entry_id: entry.id, revision: String(updated.revision) };
       }
       const [domain, at] = [String(drive), String(path)];
       if (create !== true) throw refusal("INVALID_ARGUMENT", "a file is never written over here");
@@ -277,6 +323,16 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       const end = next;
       next = null;
       if (end === "dropped") return { outcome: "dropped", dropped: "source_gone" };
+      if (end === "copy") {
+        const copyPath = at.replace(/(\.[^.]+)$/, " (copy)$1");
+        add(domain, copyPath, false, text);
+        return { outcome: "conflict_copy", content_id: contentOf(text) };
+      }
+      if (end === "proposed") {
+        queue.push({ domain, path: at, text });
+        made += 1;
+        return { outcome: "proposed", entry_id: `entry-${made}`, content_id: contentOf(text) };
+      }
       const stays: readonly (NextPut | null)[] = ["failed", "refused", "turned_away", "silent"];
       if (offline || stays.includes(end)) {
         queue.push({ domain, path: at, text });
@@ -415,9 +471,22 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     flush() {
       const gone = queue;
       queue = [];
-      for (const { domain, path, text } of gone) {
+      for (const { domain, path, text, entryId, expectedRevision } of gone) {
+        if (entryId !== undefined) {
+          const existing = [...of(domain).values()].find((one) => one.id === entryId);
+          if (existing !== undefined && String(existing.revision) === expectedRevision) {
+            of(domain).set(fold(existing.path), {
+              ...existing,
+              text,
+              revision: existing.revision + 1,
+            });
+            continue;
+          }
+          add(domain, path.replace(/(\.[^.]+)$/, " (copy)$1"), false, text);
+          continue;
+        }
         const taken = of(domain).has(fold(path));
-        add(domain, taken ? path.replace(/\.json$/i, " (copy).json") : path, false, text);
+        add(domain, taken ? path.replace(/(\.[^.]+)$/i, " (copy)$1") : path, false, text);
       }
     },
     emptyQueue() {
