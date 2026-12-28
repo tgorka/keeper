@@ -275,7 +275,7 @@ describe("label contrast over the art (E02-REQ-45)", () => {
     });
   }
 
-  it(`keeps the breadcrumb, the search field and Options at ${FLOOR}:1 over any sky`, () => {
+  it(`keeps the breadcrumb, Places, the search field and Options at ${FLOOR}:1 over any sky`, () => {
     const controls = readFileSync(
       join(ROOT, "src/components/graph-journey/river-controls.css"),
       "utf8",
@@ -292,8 +292,8 @@ describe("label contrast over the art (E02-REQ-45)", () => {
     for (const [what, rule] of [
       ["the search field", ".journey-topline .journey-search {"],
       [
-        "the breadcrumb and Options",
-        ".journey-topline :is(.journey-breadcrumb, .journey-map-options) {",
+        "the breadcrumb, Places and Options",
+        ".journey-topline :is(.journey-breadcrumb, .journey-places, .journey-map-options) {",
       ],
     ]) {
       const scrim = { ...pill, alpha: pill.alpha * share(rule) };

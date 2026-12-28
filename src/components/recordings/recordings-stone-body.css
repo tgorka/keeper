@@ -1,0 +1,39 @@
+/* `Find` on the Recordings stone (all-in-river E03-REQ-06): the view's own list, in the face's own margins. The search stands and
+ * the rows scroll under it, so only those in sight are drawn however many there are. On a low rock the list keeps room for two rows, and
+ * the column scrolls as any other does. */
+
+.place-stone-surface:has(> .recordings-stone-body) {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.recordings-stone-body {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.recordings-stone-body > header {
+  align-items: center;
+  padding: 0 0 8px;
+  border-bottom: 0;
+}
+
+.recordings-stone-body > header + div {
+  padding: 0 0 8px;
+}
+
+.recordings-stone-body > [data-window-viewport] {
+  flex: 1 0 220px;
+}
+
+.recordings-stone-body > [data-window-viewport] > div {
+  padding: 8px 0;
+}
+
+/* The box around the search and its dates has the ring: the map's own would be a second one inside it. */
+.journey-view .recordings-stone-body [data-slot="input-group-control"]:focus-visible {
+  outline: none;
+}

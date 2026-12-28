@@ -32,6 +32,10 @@ export interface RoomWalkHandlers {
   /** Returns `true` when history had a visit behind and handled it; `false` falls back to leaving the room. */
   back(): boolean;
   forward(): void;
+  /** Unfolds the search, with the cursor in it. */
+  search?(): void;
+  /** Opens the list of all places. */
+  list?(): void;
   /** Read the live numeric scroll tops of the map stone's lists without re-rendering on scroll. */
   readTops?(): { readonly entries: number; readonly matches: number };
 }

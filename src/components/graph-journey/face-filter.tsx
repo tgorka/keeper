@@ -9,6 +9,7 @@ import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { AgentSlot } from "./agent-slot";
 
 export { Filters } from "./filters";
+export { Before } from "./search-before";
 export { SearchWhere } from "./search-where";
 
 /** Where an agent draws under what was found. */
