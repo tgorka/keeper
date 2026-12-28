@@ -1209,6 +1209,21 @@ describe("the Recordings feed", () => {
         hydrated: true,
       });
     });
+    it("says there why a recording asked for elsewhere did not begin, until the person goes or asks again", async () => {
+      render(<Fills />);
+      await pass(0);
+      const refused = { text: "The last recording is still being saved." };
+      act(() => recordingsHere.setState({ refused }));
+      expect(place()?.face.refused).toBe(refused);
+      // Also while one runs, which is why another one is refused.
+      session = LIVE;
+      await pass(IDLE_POLL_MS);
+      expect(place()?.reading.tone).toBe("live");
+      expect(place()?.face.refused).toBe(refused);
+      act(() => place()?.face.onLeave?.());
+      expect(place()?.face.refused).toBeNull();
+    });
+
     /** Its own stone stands in the river, which this test does not draw. */
     const onItsStone = () => {
       const stone = document.createElement("div");

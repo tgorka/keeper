@@ -1120,6 +1120,16 @@ function Stone({
     onRow(row);
   };
 
+  // What was asked for from elsewhere and refused is said as a refused act is: each once, whatever stood here since.
+  const said = useRef<PlaceFace["refused"]>(null);
+  const { refused } = face;
+  const { refuse } = acts;
+  useEffect(() => {
+    if (refused == null || refused === said.current) return;
+    said.current = refused;
+    refuse(refused.text);
+  }, [refused, refuse]);
+
   const stone = useRef<HTMLLIElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const latestFace = useRef(face);

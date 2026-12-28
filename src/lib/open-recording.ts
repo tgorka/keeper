@@ -12,19 +12,35 @@
  * capture draws too, as a note's properties, goes to the room by `goToView` itself: that window may not
  * read the shell registry (A-15), which the way to the stone does.
  */
+import { toast } from "sonner";
 import { clearRecordingSessionMove } from "@/hooks/use-recording-session";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
-import { recordingsHere } from "@/lib/places/recordings-here";
+import { recordingsHere, sentence } from "@/lib/places/recordings-here";
 import { landOnRiverNow } from "@/lib/places/requested-place";
 import { type RecordingChoices, recordingChoices } from "@/lib/recording-choices";
 import { startRecordingWithCurrentSelections } from "@/lib/recording-control";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { syncErrorMessage } from "@/lib/stores/sync";
 
 const RECORDINGS_PLACE_ID = "recordings";
 
+/**
+ * Why none began, in Rust's words, or the person believes that it records: on the stone they landed on, as a
+ * start of its own says it, and wherever they are by now where that stone is not before them.
+ */
+function sayRefused(raw: unknown): void {
+  const text = sentence(syncErrorMessage(raw, "keeper could not start the recording"));
+  const stands =
+    primaryViewStore.getState().view === RIVER_VIEW &&
+    document.querySelector(`[data-place-stone="${RECORDINGS_PLACE_ID}"]`) !== null;
+  if (stands) recordingsHere.setState({ refused: { text } });
+  else toast.message(text);
+}
+
 /** Start it before the eyes of whoever asked: the stone looks for the session while Rust still begins it. */
 async function startOnTheStone(choices: RecordingChoices): Promise<void> {
-  recordingsHere.setState(({ awaited }) => ({ awaited: awaited + 1 }));
-  const started = await startRecordingWithCurrentSelections(choices);
+  recordingsHere.setState(({ awaited }) => ({ awaited: awaited + 1, refused: null }));
+  const started = await startRecordingWithCurrentSelections(choices, sayRefused);
   if (started === undefined) return;
   // The session before this one may have been renamed: that has nothing to say of this one.
   clearRecordingSessionMove();
@@ -43,6 +59,7 @@ export function openRecording(what: "room" | "new", onCommit?: () => void): bool
       onArrive: () => void startOnTheStone(choices),
     });
   return (
-    onTheStone || goToView("recording", () => void startRecordingWithCurrentSelections(choices))
+    onTheStone ||
+    goToView("recording", () => void startRecordingWithCurrentSelections(choices, sayRefused))
   );
 }

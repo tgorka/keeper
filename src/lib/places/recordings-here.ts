@@ -35,6 +35,8 @@ export interface RecordingsHere {
   started: RecordingStatusVm | null;
   /** How often one was asked for from elsewhere in keeper, to be seen on the stone: it looks for it at once. */
   awaited: number;
+  /** Why the last one asked for from elsewhere did not begin, while the stone has it to say. */
+  refused: { readonly text: string } | null;
   /** The recordings the stone lists. */
   listed: readonly SavedRecording[];
   /** The one opened from `Find`, which the stone need not list. */
@@ -51,6 +53,7 @@ const NOTHING: RecordingsHere = {
   drives: [],
   started: null,
   awaited: 0,
+  refused: null,
   listed: [],
   found: null,
   profiles: [],

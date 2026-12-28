@@ -3,6 +3,7 @@
  * the person chose, wherever they land; and nothing starts where they stay or do not arrive.
  */
 import { act, renderHook } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ipc = vi.hoisted(() => ({
@@ -226,14 +227,51 @@ describe("New Recording", () => {
     expect(ipc.recordingStart).not.toHaveBeenCalled();
   });
 
-  it("tells the stone of no session where none began", async () => {
-    ipc.recordingStart.mockRejectedValue(new Error("the screen may not be recorded"));
-    const { unmount } = map();
-    openRecording("new");
-    await settled();
-    // It looks for itself what became of it.
-    expect(recordingsHere.getState()).toMatchObject({ awaited: 1, started: null });
-    unmount();
+  describe("that is refused", () => {
+    const REFUSED = "the last recording is still being saved";
+    const said = vi.spyOn(toast, "message");
+    beforeEach(() => {
+      said.mockClear();
+      ipc.recordingStart.mockRejectedValue({ code: "internal", message: REFUSED });
+    });
+    /** Its own stone stands in the river, which this test does not draw. */
+    const onItsStone = () => {
+      const stone = document.createElement("div");
+      stone.dataset.placeStone = "recordings";
+      document.body.append(stone);
+      return () => stone.remove();
+    };
+
+    it("is said on the stone they landed on, in Rust's words, and no more once another one is asked for", async () => {
+      const gone = onItsStone();
+      const { unmount } = map();
+      openRecording("new");
+      await settled();
+      const refused = { text: "The last recording is still being saved." };
+      expect(recordingsHere.getState()).toMatchObject({ awaited: 1, started: null, refused });
+      expect(said).not.toHaveBeenCalled();
+      ipc.recordingStart.mockResolvedValue(STARTED);
+      openRecording("new");
+      await settled();
+      expect(recordingsHere.getState()).toMatchObject({ started: STARTED, refused: null });
+      unmount();
+      gone();
+    });
+
+    it("is said where they are by then, when they left the stone or landed in the view", async () => {
+      const { unmount } = map();
+      openRecording("new");
+      await settled();
+      expect(said).toHaveBeenLastCalledWith("The last recording is still being saved.");
+      unmount();
+
+      recordingsHere.setState({ stands: false });
+      openRecording("new");
+      await settled();
+      expect(view()).toBe("recording");
+      expect(said).toHaveBeenCalledTimes(2);
+      expect(recordingsHere.getState().refused).toBeNull();
+    });
   });
 });
 

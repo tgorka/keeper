@@ -340,7 +340,7 @@ transcribe it, again too, or remove it, each asked about as there. A press on a 
 stays while keeper is open, there and in the view, and is written nowhere.
 
 **`New Recording`** from the menu, the palette or the tray starts what you last chose to record and shows it on the Recordings stone; if you
-stay in something you have not saved, nothing starts. A screen, an app or a camera is chosen in the Recording view, which
+stay in something you have not saved, nothing starts, and if keeper refuses it, the stone says why. A screen, an app or a camera is chosen in the Recording view, which
 `Screen, app or camera` on that stone and `Open Recording` open.
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a

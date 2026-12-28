@@ -1419,6 +1419,20 @@ describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-0
     expect(cancel).toHaveBeenCalledTimes(3);
   });
 
+  it("says once why something asked for from elsewhere was not done, and again for another one", () => {
+    const refused = { text: "The last recording is still being saved." };
+    const { redraw } = stone(place("recordings", { refused }));
+    expect(screen.getByRole("alert")).toHaveTextContent(refused.text);
+    const alert = screen.getByRole("alert");
+    // The same one, drawn again and after a question had the stone: it was said.
+    redraw(place("recordings", { refused, note: "Read again." }));
+    redraw(place("recordings", { refused: undefined }));
+    redraw(place("recordings", { refused }));
+    expect(screen.getByRole("alert")).toBe(alert);
+    redraw(place("recordings", { refused: { text: refused.text } }));
+    expect(screen.getByRole("alert")).not.toBe(alert);
+  });
+
   it("gives the focus back to the act that opened a sub-view, as to a row", () => {
     const find: PlaceAct = { id: "find", label: "Find", run: () => null };
     const list = place("recordings", { acts: [find] });

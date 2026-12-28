@@ -62,6 +62,7 @@ import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./publi
 import { titleOf, whenLabel } from "./recording-title";
 import {
   forgetRecordingsHere,
+  type RecordingsHere as RecordingsHereStore,
   readRecordingSetup,
   recordingsHere,
   sentence,
@@ -184,6 +185,8 @@ export interface RecordingsState {
   /** That archive stands on the stone; and where the list goes on after it. */
   finds?: boolean;
   returnTo?: PlaceReturn | null;
+  /** Why one asked for from elsewhere in keeper did not begin. */
+  refused?: RecordingsHereStore["refused"];
   /** keeper has its Recording view here: this device records more than sound. */
   films?: boolean;
   canReveal: boolean;
@@ -537,6 +540,8 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         links,
         note: says.note ?? unread ?? null,
         returnTo: state.returnTo,
+        // Another one asked for now: said at once, for it is not true any more when this one has ended.
+        refused: state.refused,
         onLeave: state.do.leave,
       },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
@@ -612,6 +617,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
           ? `The ${listed} newest of ${found.toLocaleString()}.`
           : null,
       returnTo: state.returnTo,
+      refused: state.refused,
       onLeave: state.do.leave,
     },
     ties: [],
@@ -904,6 +910,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   const create = useStore(createsStore, (s) => s[ID] ?? null);
   const settings = useSettingsHere(ID);
   const { at: finds, returnTo } = useDrill(finding);
+  const refused = useStore(recordingsHere, (s) => s.refused);
   // What a new one asks has the stone to itself, from wherever it was asked for.
   const asks = create !== null && create.asks !== null;
   useEffect(() => {
@@ -992,7 +999,10 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         return null;
       },
       back: finding.back,
-      leave: finding.leave,
+      leave() {
+        finding.leave();
+        recordingsHere.setState({ refused: null });
+      },
       room() {
         openRecording("room");
         return null;
@@ -1030,6 +1040,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         archive,
         finds: finds !== null,
         returnTo,
+        refused,
         films,
         canReveal,
         nowMs: Date.now(),
@@ -1054,6 +1065,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       archive,
       finds,
       returnTo,
+      refused,
       films,
       canReveal,
       act,

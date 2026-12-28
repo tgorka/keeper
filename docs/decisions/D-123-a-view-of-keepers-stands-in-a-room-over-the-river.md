@@ -152,7 +152,7 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   of recordings live in one store for the view and the stone, in memory alone and written nowhere.
   `New Recording` (`src/lib/open-recording.ts`) lands on the Recordings stone and starts exactly what it would have started in the
   view, by the choices of the moment it was pressed. It starts nothing where the person stays or does not arrive, and goes to the Recording view
-  where that place does not stand, so none runs out of sight. Screens, apps and cameras are chosen in the Recording room alone.
+  where that place does not stand, so none runs out of sight. A refusal is said where the person landed. Screens, apps and cameras are chosen in the Recording room alone.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
