@@ -487,7 +487,8 @@ export function RecordingsOpen({ opened }: Partial<NodeSlotProps>) {
   // As it was when it was opened: the list is read again under it, and may have let go of it.
   const [recording] = useState(() => {
     const { found, listed } = recordingsHere.getState();
-    return [...(found === null ? [] : [found]), ...listed].find(
+    // What the stone lists is read anew; what `Find` opened is as it was found, perhaps long ago.
+    return [...listed, ...(found === null ? [] : [found])].find(
       ({ sessionId }) => sessionId === opened?.id,
     );
   });
