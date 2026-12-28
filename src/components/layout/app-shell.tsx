@@ -11,6 +11,7 @@ import { useStore } from "zustand";
 import { AccountDialogs } from "@/components/account/account-dialogs";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatsRoom } from "@/components/layout/chats-room";
+import { MenuMeanwhile } from "@/components/layout/menu-meanwhile";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { PhoneShell } from "@/components/layout/phone-shell";
 import { HiddenRecordingBanner } from "@/components/layout/recording-pane";
@@ -52,6 +53,7 @@ import { JourneyLoading } from "@/lib/contributions/journey-view";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import { riverFailureStore, useRiverState } from "@/lib/room/river-state";
 import { isRoomView } from "@/lib/room/rooms";
+import { menuMeanwhile } from "@/lib/side-menu";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
@@ -319,6 +321,7 @@ export function AppShell() {
   // A start on the River begins before the River is there. What stood here until then would go again at once: it is waited for, and no
   // longer than the menu waits for it (`forced`).
   const late = useSideMenu((s) => s.forced);
+  const long = useSideMenu((s) => s.long);
   const startsOn = useStore(startStore, (s) => s.to);
   const opening =
     riverState === "not-yet" && !late && (startsOn !== null || primaryView === RIVER_VIEW);
@@ -475,7 +478,8 @@ export function AppShell() {
         )}
         {!phoneLayout && (
           <p role="status" className="sr-only">
-            {menuSaid}
+            {menuSaid ||
+              (long && (opening || activeView?.id === RIVER_VIEW) ? menuMeanwhile() : "")}
           </p>
         )}
         <div className="flex min-h-0 min-w-0 flex-1" key={editors}>
@@ -523,7 +527,11 @@ export function AppShell() {
                 />
               ) : opening ? (
                 // Nothing yet while it is not known whether this device starts there.
-                startsOn !== "asking" && <JourneyLoading />
+                startsOn !== "asking" && (
+                  <JourneyLoading>
+                    <MenuMeanwhile />
+                  </JourneyLoading>
+                )
               ) : view === undefined ? (
                 <ChatsRoom />
               ) : (

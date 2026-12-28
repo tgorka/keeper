@@ -8,7 +8,13 @@ import { readChord, underDialog } from "@/lib/chord";
 import { drawnStore } from "@/lib/places/published";
 import { riverGroundStore, useRiverState } from "@/lib/room/river-state";
 import { hiddenMenuIsBack, tellOfHiddenMenu, toggleSideMenu } from "@/lib/side-menu";
-import { MAP_COMES_MS, sideMenuShows, sideMenuStore, useSideMenu } from "@/lib/stores/side-menu";
+import {
+  LONG_WAIT_MS,
+  MAP_COMES_MS,
+  sideMenuShows,
+  sideMenuStore,
+  useSideMenu,
+} from "@/lib/stores/side-menu";
 
 /**
  * `inGround`: what the person is in stands over the map (`ground.tsx`), whose bars have `Places`. `here`: this window has room for a menu
@@ -26,9 +32,9 @@ export function useSideMenuShows(inGround: boolean, here: boolean): boolean {
   const [notYetMs, setNotYetMs] = useState(0);
   useEffect(() => {
     if (!waits) return;
-    const late = setTimeout(() => setNotYetMs(MAP_COMES_MS), MAP_COMES_MS);
+    const after = [LONG_WAIT_MS, MAP_COMES_MS].map((ms) => setTimeout(() => setNotYetMs(ms), ms));
     return () => {
-      clearTimeout(late);
+      after.forEach(clearTimeout);
       setNotYetMs(0);
     };
   }, [waits]);
@@ -38,10 +44,11 @@ export function useSideMenuShows(inGround: boolean, here: boolean): boolean {
   useEffect(() => {
     if (stands) hiddenMenuIsBack();
   }, [stands]);
+  const long = waits && !stands && notYetMs >= LONG_WAIT_MS;
   useLayoutEffect(() => {
-    sideMenuStore.setState({ stands, forced });
-    return () => sideMenuStore.setState({ stands: false, forced: false });
-  }, [stands, forced]);
+    sideMenuStore.setState({ stands, forced, long });
+    return () => sideMenuStore.setState({ stands: false, forced: false, long: false });
+  }, [stands, forced, long]);
   useFirstTime(here && river === "there" && !stands);
   return stands;
 }

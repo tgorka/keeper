@@ -44,6 +44,11 @@ afterEach(() => {
 });
 
 describe("whether the side menu stands", () => {
+  // The slowest start that was measured, 3.2 s, and room for a slower machine; nobody waits longer than that locked in.
+  it("waits five seconds for a map that is to come", () => {
+    expect(MAP_COMES_MS).toBe(5_000);
+  });
+
   it.each(WITHOUT)("hidden by choice: map %s, in the ground %s, after %i ms → %s", (...one) => {
     const [river, inGround, notYetMs, shows] = one;
     expect(sideMenuShows({ setting: false, river, inGround, notYetMs })).toBe(shows);

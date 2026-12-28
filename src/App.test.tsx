@@ -103,7 +103,7 @@ import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
-import { MAP_COMES_MS, sideMenuStore } from "@/lib/stores/side-menu";
+import { LONG_WAIT_MS, MAP_COMES_MS, sideMenuStore } from "@/lib/stores/side-menu";
 import { wizardStore } from "@/lib/stores/wizard";
 import { homeVm } from "@/test/home-vm";
 import App from "./App";
@@ -699,12 +699,81 @@ describe("App", () => {
       expect(drawn).toEqual([]);
     });
 
-    it("shows Chats and the menu after two seconds, and the River whenever it comes", async () => {
+    const keys = () => document.querySelector("[data-slot='menu-meanwhile']");
+    /** What whoever hears the screen is told of the keys, of all that is told. */
+    const told = () =>
+      screen
+        .getAllByRole("status")
+        .map(({ textContent }) => textContent)
+        .filter((text) => text === "⌘⇧B shows the menu");
+
+    it("says after two seconds which keys show the menu, once, and moves nothing for it", async () => {
       vi.useFakeTimers();
       render(<App />);
       await answered();
+      const sentence = opening();
+      act(() => void vi.advanceTimersByTime(LONG_WAIT_MS - 1));
+      expect(keys()).toBeNull();
+      expect(told()).toEqual([]);
+      act(() => void vi.advanceTimersByTime(1));
+      expect(keys()).toHaveTextContent("⌘⇧B shows the menu");
+      // It hangs under the sentence, which is the same one and in the same place.
+      expect(opening()).toBe(sentence);
+      expect(sentence).toContainElement(keys() as HTMLElement);
+      expect(keys()).toHaveClass("absolute", "top-full");
+      expect(keys()?.closest("[role=status], [aria-live]")).toBeNull();
+      expect(told()).toHaveLength(1);
+      // The River has joined, and its map is still loading: the line is drawn anew, and not said again.
+      const voice = screen.getAllByRole("status").find((one) => one.textContent === told()[0]);
+      const changes = vi.fn();
+      const heard = new MutationObserver(changes);
+      heard.observe(voice as HTMLElement, { childList: true, characterData: true, subtree: true });
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(voice).toBeInTheDocument();
+      expect(heard.takeRecords()).toEqual([]);
+      expect(changes).not.toHaveBeenCalled();
+      heard.disconnect();
+    });
+
+    it("shows the menu by its chord at any moment of the wait, and goes on waiting beside it", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(LONG_WAIT_MS));
+      expect(keys()).not.toBeNull();
+      fireEvent.keyDown(document.body, { key: "B", code: "KeyB", metaKey: true, shiftKey: true });
+      expect(nav()).toBeInTheDocument();
       expect(opening()).toBeInTheDocument();
-      act(() => void vi.advanceTimersByTime(MAP_COMES_MS));
+      expect(chats()).toBeNull();
+      // What it said is done.
+      expect(keys()).toBeNull();
+      expect(told()).toEqual([]);
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(nav()).toBeInTheDocument();
+    });
+
+    it("draws neither Chats nor the menu before a River that joins after three seconds", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(3_200));
+      expect(opening()).toBeInTheDocument();
+      expect([chats(), nav()]).toEqual([null, null]);
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(nav()).toBeNull();
+    });
+
+    it("shows Chats and the menu once the wait is over, and the River whenever it comes", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(MAP_COMES_MS - 1));
+      expect(opening()).toBeInTheDocument();
+      expect(nav()).toBeNull();
+      act(() => void vi.advanceTimersByTime(1));
       expect(opening()).toBeNull();
       expect(chats()).toBeInTheDocument();
       expect(nav()).toBeInTheDocument();

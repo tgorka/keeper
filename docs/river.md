@@ -49,8 +49,9 @@ the search. The first time keeper says so once, with `Show it`. **Alt Shift B** 
 text field too; so do `Side menu` in `Options` and `Show side menu` in Settings › Notifications & dock › Background & dock. It is this
 device's choice and stays; how you folded the menu and its groups stays apart from it. **Where nothing else leads out the menu stands by
 itself**, whatever you chose: where there is no River (it failed, or this device's home hides it), beside Keeperbook's own view, beside a
-view whose room could not be drawn, and when the River has not come for two seconds. Until then a start on the River says `Opening the
-river map…`; after it Chats stand there beside the menu, and the River opens whenever it comes. Hiding it stops nothing: a recording, a sync and incognito go
+view whose room could not be drawn, and when the River has not come for five seconds. Until then a start on the River says `Opening the
+river map…`, and after two of them which keys show the menu, which they do at any moment. After it Chats stand there beside the menu, and the
+River opens whenever it comes. Hiding it stops nothing: a recording, a sync and incognito go
 on, and the line says them.
 
 **Chats, Archive, Agents, Files, Notes, Graph, Sync, Home, Approvals, Bridges, Recording, Recordings and Settings open on the stone too**

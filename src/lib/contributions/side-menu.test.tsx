@@ -351,7 +351,7 @@ describe("where nothing else leads out the menu stands, whatever was chosen", ()
     expect(menu.drawn).toBe(0);
   });
 
-  it("after two seconds without a River, and not a moment before", async () => {
+  it("after the whole wait without a River, and not a moment before", async () => {
     vi.useFakeTimers();
     const bound = beforeTheDrives();
     drawShell({ view: "inbox" });

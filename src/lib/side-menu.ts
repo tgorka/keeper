@@ -37,6 +37,9 @@ export function tellOfHiddenMenu(): void {
 /** The same as the River writes its own keys, apart: `Alt K`. */
 export const sideMenuKeys = (): string => sideMenuChord().replace(/\+/g, " ");
 
+/** What the window says under the sentence of a map that is long in coming. */
+export const menuMeanwhile = (): string => `${sideMenuKeys()} shows the menu`;
+
 /** Shows the menu or hides it, and says which. Where it stands whatever is chosen, that is said where everybody sees it. */
 export function toggleSideMenu(): void {
   const { shown, forced } = sideMenuStore.getState();

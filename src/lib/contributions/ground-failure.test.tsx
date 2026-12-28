@@ -352,7 +352,7 @@ describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
     await waitFor(() => expect(document.querySelector(".room")).not.toBeNull());
   });
 
-  it("shows the menu to whoever waits two seconds for a map whose bar does not come", async () => {
+  it("shows the menu to whoever waits the whole time for a map whose bar does not come", async () => {
     vi.useFakeTimers();
     primaryViewStore.setState({ view: RIVER_VIEW });
     // This map never says that its bar stands.

@@ -20,6 +20,7 @@ import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
+import { MenuMeanwhile } from "@/components/layout/menu-meanwhile";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { closeThisWindow } from "@/lib/close-report";
 import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
@@ -483,6 +484,7 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
         {...props}
         shell={shell}
         recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
+        meanwhile={props.detached ? undefined : <MenuMeanwhile />}
       />
       {!props.detached && (
         <FeedsBoundary>

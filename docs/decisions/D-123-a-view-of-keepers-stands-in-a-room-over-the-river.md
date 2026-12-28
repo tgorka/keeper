@@ -87,7 +87,7 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   healthy), `"not-yet"` (the shell registry has not answered, or has no River so far), and `"not-here"` (hidden by the home,
   capability-gated, failed, or there before and gone). Rust answers first from before the drives are bound, without a River, and the River
   joins a moment later on every computer, also on one without an account or a drive: that it is missing says nothing yet. A start that
-  is on its way to the River shows `Opening the river map…` until it is there, and no Chats that would go again; after the menu's two seconds,
+  is on its way to the River shows `Opening the river map…` until it is there, and no Chats that would go again; after the menu's five seconds,
   or once there will be none, Chats. Whatever leads elsewhere meanwhile leads there. A view leaves the screen with the registry only if the
   registry had it: the conversation is in none, and stays through every reading. In
   `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>`; the side menu then stands by itself (Story 4.3, below). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
@@ -239,8 +239,10 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   go on saying it. The menu is as it was and says all of it too.
 - **The side menu is hidden until somebody asks for it (Story 4.3: E04-REQ-04, E04-REQ-07).** The owner asked for it on 2026-12-26. One pure rule,
   `sideMenuShows`, says whether it stands: by the choice of this device (a cookie read before the first drawing), and without one wherever
-  nothing else leads out: no River, Keeperbook's own view, a view whose room failed. A River that is only on its way shows nothing for two
-  seconds, so that no menu flashes at a start, and then the menu, so that nobody waits locked in. "There" is the map's bar and not the
+  nothing else leads out: no River, Keeperbook's own view, a view whose room failed. A River that is only on its way shows nothing for five
+  seconds, so that no menu flashes at a start, and then the menu, so that nobody waits locked in. It was two at first: of 56 starts measured on a
+  laptop in daily use 24 needed over a second after the window was connected, those after an installation 2.5 to 3 s, one 3.2 s. After two of
+  the five the window says which keys show the menu, for they do at any moment. "There" is the map's bar and not the
   registry's word: a chunk that hangs has no `Places`. A map without a drive has no stone for the list, so the list stands on it as it does
   where the map failed. `Alt Shift B`, Options and Settings are one state, said once; where the menu stands anyway the chord says that. The
   menu goes with its element: what only its Companion entry did, following the companion, is the window's now, and the focus it had goes

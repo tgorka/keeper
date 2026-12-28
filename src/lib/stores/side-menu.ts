@@ -13,8 +13,14 @@ import { readCookies } from "@/components/ui/cookie-writer";
 import type { RiverState } from "@/lib/room/river-state";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
 
-/** Whoever waits for the map longer than this is given the menu: until then nothing is drawn that may go again. */
-export const MAP_COMES_MS = 2_000;
+/**
+ * Whoever waits for the map longer than this is given the menu: until then nothing is drawn that may go again. On a laptop in daily use
+ * 56 windows needed mostly about a second from their process to the first reading of the river, 24 of them over a second after they were
+ * connected; 2.5 to 3 s after an installation, and 3.2 s once. None of them came up after the computer was switched on.
+ */
+export const MAP_COMES_MS = 5_000;
+/** After this the window says which keys show the menu meanwhile. */
+export const LONG_WAIT_MS = 2_000;
 
 export interface SideMenuAsked {
   /** `Show side menu`, as the person chose it. */
@@ -47,6 +53,8 @@ export interface SideMenuState extends Kept {
   stands: boolean;
   /** It would stand also if nobody had asked for it. */
   forced: boolean;
+  /** The map is long in coming, and the menu does not stand yet. */
+  long: boolean;
   /** What the last press on its chord or its entry in Options came to, for whoever hears the screen. */
   said: string;
 }
@@ -55,6 +63,7 @@ export const sideMenuStore = createStore<SideMenuState>()(() => ({
   ...readKept(),
   stands: false,
   forced: false,
+  long: false,
   said: "",
 }));
 
@@ -76,4 +85,4 @@ export function toldOfSideMenu(): void {
 
 /** Test-only: as a window that has just come up reads it. */
 export const readSideMenuForTest = (): void =>
-  sideMenuStore.setState({ ...readKept(), stands: false, forced: false, said: "" });
+  sideMenuStore.setState({ ...readKept(), stands: false, forced: false, long: false, said: "" });
