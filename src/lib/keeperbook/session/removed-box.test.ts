@@ -296,7 +296,6 @@ describe("words typed into a box that somebody else removes", () => {
     remover.model.apply({ kind: "remove", ids: [id] });
     await pass(300);
     // Hold the typist's live_edit so takeIn writes its journal entry but dies before sending it.
-    // Hold the typist's live_edit so takeIn writes its journal entry but dies before sending it.
     const release = drive.hold("files.live_edit");
     removerDevice.drive.back();
     await pass(50);
