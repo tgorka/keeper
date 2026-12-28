@@ -14,6 +14,8 @@ import {
   Suspense,
   useEffect,
 } from "react";
+import { toast } from "sonner";
+import { useStore } from "zustand";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
@@ -56,11 +58,14 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { entryOfOpenNote, noteAt, onNoteFile } from "@/lib/open-note";
 import { openSetting } from "@/lib/open-setting";
 import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
-import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { coverRiver } from "@/lib/places/under-list";
+import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
@@ -68,6 +73,8 @@ import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { roomsStore } from "@/lib/stores/rooms";
+import { awaitField } from "@/lib/typed-ahead";
 
 export { companionShell, setSubjectLoaderForTest };
 
@@ -134,9 +141,58 @@ const baseJourneyRecovery: JourneyRecovery = {
   },
 };
 
+/** The line beside Options (E04-REQ-02). It comes once the map has drawn, and one that does not come takes nothing down. */
+const LateLine = lazy(async (): Promise<{ default: ComponentType }> => {
+  try {
+    return await import("./needs-line");
+  } catch (raw) {
+    logFailure("journey.needsLine")(raw);
+    return { default: () => null };
+  }
+});
+const loadPlacesList = async () =>
+  (await import("@/components/graph-journey/places/places-list")).PlacesList;
+/** The list is drawn by then, and has taken what was typed for it: else it was not wanted any more. */
+const DRAWN_MS = 300;
+/** By a press: what is typed until the list is there chooses a row of it, and is no key of the map's. */
+const placesList = () => {
+  const over = awaitField();
+  const list = loadPlacesList();
+  // One that does not come leaves nothing for the field that had the cursor before.
+  list.then(() => void setTimeout(over, DRAWN_MS), over);
+  return list;
+};
+
+/** Not every webview tells when it is idle: then this long after the map has drawn. */
+const IDLE_MS = 1_500;
+/** Runs `then` once the window has nothing better to do; the answer calls it off. */
+function whenIdle(then: () => void): () => void {
+  if (typeof requestIdleCallback === "function") {
+    const asked = requestIdleCallback(then, { timeout: IDLE_MS * 4 });
+    return () => cancelIdleCallback(asked);
+  }
+  const timer = setTimeout(then, IDLE_MS);
+  return () => clearTimeout(timer);
+}
+
+function Line() {
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  // The list of places comes ahead of its press, for that one is waited for; what fails here is said by the press.
+  useEffect(() => {
+    if (drawn)
+      return whenIdle(() => void loadPlacesList().catch(logFailure("journey.placesAhead")));
+  }, [drawn]);
+  return drawn ? (
+    <Suspense fallback={null}>
+      <LateLine />
+    </Suspense>
+  ) : null;
+}
+
 /** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
 const desktopJourneyRecovery: JourneyRecovery = {
   ...baseJourneyRecovery,
+  placesList,
   onQuit: () => {
     void import("@tauri-apps/plugin-process")
       .then(({ exit }) => exit(0))
@@ -249,6 +305,10 @@ export const desktopJourneyShell: JourneyShell = {
   openAddress: openUrl,
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
+  placesList,
+  coverRiver,
+  Line,
+  say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
     // An archived node is not on the map.
@@ -256,11 +316,25 @@ export const desktopJourneyShell: JourneyShell = {
   },
   keeperbook: riverParts,
   playsMedia: true,
+  notes: {
+    editor: async () => (await import("./note-in-frame")).default,
+    entryOf: entryOfOpenNote,
+    onFile: onNoteFile,
+    noteAt,
+  },
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
   commands: {
     openCompanion: (target) => openCompanion(target),
+    own: async () => (await import("@/components/graph-journey/commands/keepers-own")).OwnInBar,
+    runCommand: (id) =>
+      void import("@/components/command-palette/actions")
+        .then(({ dispatchPaletteAction }) =>
+          dispatchPaletteAction(id, roomsStore.getState().selected),
+        )
+        .catch(logFailure("journey.runCommand")),
+    openPalette: () => commandPaletteStore.getState().open(),
     pinnedCompanion: ensurePinnedCompanion,
     moduleDrives: (module) => {
       const create = createsStore.getState()[module];
@@ -303,6 +377,8 @@ export const phoneJourneyShell: JourneyShell = {
       <MapCorner {...props} />
     </Suspense>
   ),
+  placesList: undefined,
+  Line: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -311,6 +387,7 @@ export const phoneJourneyShell: JourneyShell = {
   leftOut: undefined,
   pickFolder: undefined,
   sources: undefined,
+  notes: undefined,
   commands: undefined,
   talk: undefined,
   promote: undefined,
@@ -343,8 +420,11 @@ export const detachedJourneyShell: JourneyShell = {
   pickFolder: undefined,
   openLink: undefined,
   nodeOfEntry: undefined,
+  placesList: undefined,
+  Line: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
+  notes: undefined,
   playsMedia: undefined,
   closeWindow: closeThisWindow,
   pictures: { read: readFile },

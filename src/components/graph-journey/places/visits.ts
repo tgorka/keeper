@@ -7,6 +7,7 @@
  * recording or a watch event calls nothing here, so none of them loses what is ahead.
  */
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { isSameLeaf } from "@/lib/leaf-key";
 import type { KeptOpenLeaf } from "@/lib/stores/leaf-drafts";
 import type { LinkPosition } from "../connections";
 import type { KeptTops } from "../river-stone-face";
@@ -119,8 +120,7 @@ export function sameStone(a: Visit, b: Visit): boolean {
 }
 
 /** Whether the same file is open at both, or none at either. */
-export const sameFile = (a: Visit, b: Visit): boolean =>
-  (a.file?.node.id ?? null) === (b.file?.node.id ?? null);
+export const sameFile = (a: Visit, b: Visit): boolean => isSameLeaf(a.file ?? null, b.file ?? null);
 
 /** Which conversation stood on a drawn face: `null` for one without a name, `undefined` on any other stone. */
 export const drawnAt = (visit: Visit) =>

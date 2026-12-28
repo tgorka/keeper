@@ -143,9 +143,81 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   asked for something else or left the view meanwhile (`stillHere`); an agent's show then waits with its sign, also for a person who
   begins to write before the file is there, and a newer show stops one that is still on its way. A file that is open already is left as
   it is, and one that is open in its place is asked whether it may go. So is the file an agent showed when the person goes back from it:
-  before the view changes, where the question can be seen, and the way back stays until the file lets them go. Files has the entry as before without a healthy
-  desktop River, for an entry with no active node, where the map does not know the node yet (`onMissing`), for whoever is in Files
+  before the view changes, where the question can be seen, and the way back stays until the file lets them go. **A file with no active node, or with
+  one the map does not know yet (`onMissing`), opens as the entry it is** (step 2, `followEntry` in `river-view.tsx`): over its folder's
+  stone, which the listing names (`collection`), or where the map has not that one either over the stone they stand on. Nothing that acts
+  on a node is offered until the graph has made one; then the open file takes it as it stands ([D-115](D-115-an-open-file-has-one-frame-and-two-rooms.md)).
+  Files has the entry as before without a healthy desktop River, for a folder without a node, for a drive that is not on the map, for whoever is in Files
   already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
+- **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on
+  this computer drafted and what the person did not send, and opens one in the stone's lazy body: `DraftedCard` of Approvals for
+  a program's, a card with the whole text for the person's own. **No approval is given from a place** still holds of a row, a
+  flag, an edge and a notice, which hold no word of a draft; the body is where its content can be read. What a press does
+  is one code with Approvals (`proposed-drafts.ts`, `own-drafts.ts`), and what is on its way is known to both, for the pane may
+  stand in a room over the stone. Under a room the body draws nothing, so one draft never has two cards. `openDraft` leads there
+  from the notice and the chat's line, by the rules of `openSetting`; `Open Approval Pane` goes on opening the view.
+- **Sync and Recordings lack nothing on their stones (all-in-river Epic 3, Story 3.3: E03-REQ-05, E03-REQ-06, E03-REQ-07).** What their views
+  do is drawn on the stone by the views' own components, as bodies (`PlaceFace.body`): a drive of Sync is `DomainSync`, over the one overview
+  the feeds read, and `Find` is `RecordingsBrowser`, with its questions before a removal and before a transcript is replaced. The filters
+  of recordings live in one store for the view and the stone, in memory alone and written nowhere. `Find` stands on every desktop whose index
+  holds something, Linux too, though the Recordings view is macOS's: the index is filled there from the same folders.
+  `New Recording` (`src/lib/open-recording.ts`) lands on the Recordings stone and starts exactly what it would have started in the
+  view, by the choices of the moment it was pressed. It starts nothing where the person stays or does not arrive, and goes to the Recording view
+  where that place does not stand, so none runs out of sight. A refusal is said once, where the person is by then, and stands on the stone
+  until the next attempt, the end of the session it speaks of, or the person's leaving. Screens, apps and cameras are chosen in the
+  Recording room alone.
+- **New notes and the journal open over the map (all-in-river Epic 3, Story 3.4: E03-REQ-08).** `New Note`, `Today's Journal` and what the
+  tray made or lists have one way in, `src/lib/open-note.ts`, by the rules of `openSetting`. A new note opens over the stone the person stands
+  on; any other opens as its file does where the map has that, else as a new one. The map asks the room and the open file and only then runs the
+  function that makes the note (`RequestRiverNodeOptions.bare`), so whoever stays has none made; the tray's is made in Rust before the window hears
+  of it. What shows it is loaded before it is made, and one that nobody came to see is let go again. Only Rust knows which note the day's journal
+  is, and makes it where it is not there: where a file of the vault's drive is open with something unsaved in it, it is looked up first, for that
+  file may be it, and then nobody is asked to leave it. The price: whoever then stays with another such file has the day's page made. Later: a small
+  command of Rust that only reads which note it is. The note is made by the code Notes uses (`makeNote`), but no panel holds it, or an empty one would stay in the vault. The frame draws
+  the one note editor (`JourneyShell.notes`), which waits for no entry, no node and no network. **A note has one editor:** while the frame has
+  it, its panel in Notes says so and leads there (`one-note-panel.tsx`, laid around the panel where it is bound), `openNoteForFile` leads
+  there too, and one that is open in Notes while the person is there is not opened over the map. A note that is gone, as an empty new one is
+  once it is closed, is told (`src/lib/notes/gone.ts`), and no step of Back or Forward leads to it. `Open Note`, `Search Notes`, `Switch Vault` and
+  `mod 6` go on opening Notes. Without a healthy desktop River and where no vault is active, Notes has all of it as before.
+- **Every place and room is in one list (all-in-river Epic 4, Story 4.1: E04-REQ-01).** `Places` beside the path opens it, loaded by the
+  press (`places-list.tsx`, given by the shell). What is in it is the menu's own rule: `allPlaces` takes the answer of `presentViews`, puts
+  a view and its stone in one row by one table (`STONE_OF`), and adds the places that are no view. Approvals and Bridges say what the
+  menu says of them, everything else its stone's reading. A row leads to the stone where there is one, else to the view, and the
+  palette's `Open …` do the same (`go-there.ts`). The menu's `River` alone has no row, for every such list stands in it. `Full screen`,
+  the second act of a thing that has both, holds this once (`fullOnceStore`): what the person chose for that view is not touched. The map's
+  own `FaceList` scrolls it, handed in by the map, with its fades, its rail and the line that says how many there are. The list covers the stone and never takes its place: unmounted, a draft open on it would
+  be closed. Over a view it uses the room's `makeWay`, as the search does, from the press on and not only once the list is
+  loaded: a view that came back between would take the keyboard. While it makes way a room owns no key and has no step inside itself: the inner step of a view may be the Cancel of a draft (New session).
+  **While the list stands every key, press and gesture is the list's or nobody's.** The stone under it is `inert`, as the room and the open file
+  are, and whatever of theirs listens on the window asks for that. The first Back and Escape are the list's, from anywhere. A native view on the stone gives way to
+  the list by `data-over-view`. It is no visit, so Back never leads to it. While it is open
+  it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
+- **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks one of four over what the feeds
+  read; a short drop of a link is none, by the rule of the notices, a recording that failed has a notice, and a file in two versions is none
+  either: it may lie there for weeks, and the owner took the line for something that broke that day (2026-12-28). The shell gives the element to
+  the map's bar (`JourneyShell.Line`) and to a room's in full screen, both loaded once the map has drawn. Only the map's reads: it shows
+  itself as `THE_LINE`, by which the recordings feed asks whether one runs and the sync signal goes on, also under full screen.
+  `Stop` cannot be taken back, so it hears no press that was meant for what stood there before, by the same measure as a draft's `Send`
+  (`lib/presses.ts`). The River's colours are for its art and hold under `.journey-view` alone: a room's bar and the list that stands for a
+  failed map have keeper's own. The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
+- **A letter is for what was pressed before it (2026-12-28).** A webview hands keys and presses on in two lines, and a press waits in its own
+  until the page has answered the last move of the pointer: on a busy page the first letter after a press on the search came before it, and `p`
+  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): one that comes late by
+  the page's clock waits a moment for the press it may have overtaken, any other key gives it its turn first, and then it does what it means,
+  with nothing pressed again. From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
+  field gets the letters once the press has set its cursor. Refused: a listener for the whole window that stands before all others. It was
+  built and took keys from a rendered HTML file, from dialogs and from Keeperbook. Refused too: giving the focus in the press's own event,
+  which it has already, for the page had not heard of that press.
+- **What makes way is gone at once.** The list is loaded once the map is idle and drawn before the feeds wake, and until it is there the stone
+  says `Opening Places…`, and what stands in the river is out of reach from the press on. What hides by `visibility` lets nothing in it animate, or a control that animates all of itself stays behind.
+- **One meaning for the search key (Story 4.1: E04-REQ-06).** `Alt K` / `⌘K` unfolds the River's search wherever keeper has the focus and
+  a healthy River stands under it (`openRiverSearch`); else, and under a dialog, it opens the palette as before. Full screen, of a room or
+  of a file, makes way too: `makesWay` uncovers the map and hides the room, in both sizes. Escape gives the focus back to the element
+  that had it. The bar finds the rows of the list under `Places` and runs the palette's commands behind `>`, by the palette's own code
+  (`JourneyCommandsShell.own`, so that the web page carries none of it). An answer to what is written over a view stands on the stone
+  while the bar is unfolded, and the view is asked to go only by Enter, by the way down to the answer or by a press on it: before, a pause
+  in the writing was enough, and its question came in the middle of a word. Refused: the same key for the palette over a room, for it had
+  two meanings a step apart.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

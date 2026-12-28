@@ -545,6 +545,11 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Replica(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => {
             ErrorCode::Unavailable
         }
+        FilesError::Replica(ReplicaError::Remote { code, .. })
+            if code == keeper_private::UNREAD =>
+        {
+            ErrorCode::Unavailable
+        }
         FilesError::Refused { .. }
         | FilesError::Local(_)
         | FilesError::Declined(_)
@@ -559,7 +564,15 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Reentrant(_)
         | FilesError::Replica(_) => ErrorCode::Internal,
     };
-    let op = OpError::new(code, code_of(error), error.to_string());
+    let detail = match error {
+        FilesError::Replica(ReplicaError::Rejected { code, message })
+            if code == keeper_private::CODE =>
+        {
+            message.clone()
+        }
+        _ => error.to_string(),
+    };
+    let op = OpError::new(code, code_of(error), detail);
     match detail_of(error) {
         Some(detail) => op.with_data(json!({ "detail": detail })),
         None => op,
@@ -777,8 +790,8 @@ pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
     Ok(out)
 }
 
-/// `files.get`: the file, or one of its versions, into the cache, and a copy
-/// to `out`.
+/// `files.get`: the file as this device has it, or one of its versions, into the
+/// cache, and a copy to `out`.
 ///
 /// # Errors
 /// A usage error, or the file cannot be fetched or copied.
@@ -805,6 +818,12 @@ pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
     });
     if let Some(version) = version {
         answer["version"] = json!(version);
+    }
+    if let Some(unsent) = &fetched.unsent {
+        answer["unsent"] = json!(unsent);
+    }
+    if let Some(why) = fetched.not_shown {
+        answer["not_shown"] = json!(why.word());
     }
     Ok(answer)
 }
@@ -917,14 +936,21 @@ fn put_as(files: &Files, input: &PutInput, wire: bool) -> Result<Value, OpError>
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let relies = match (input.expected_revision.as_deref(), input.create) {
-        (None, false) => Relies::Nothing,
+    let made_from = input.expected_content.as_deref();
+    let relies = match (input.expected_revision.as_deref(), made_from, input.create) {
+        (None, None, false) => Relies::Nothing,
         _ if input.propose => return Err(usage(PROPOSAL_RELIES_ON_NOTHING)),
-        (Some(expected), false) if input.entry.is_some() => Relies::On(expected),
-        (None, true) if input.entry.is_none() => Relies::Free,
-        (Some(_), true) => return Err(usage("give expected_revision or create, not both")),
-        (Some(_), false) => return Err(usage("expected_revision goes with entry")),
-        (None, true) => return Err(usage("create goes with drive and path")),
+        (Some(expected), None, false) if input.entry.is_some() => Relies::On(expected),
+        (None, Some(content), false) if input.entry.is_some() => Relies::Bytes(content),
+        (None, None, true) if input.entry.is_none() => Relies::Free,
+        (Some(_), None, false) => return Err(usage("expected_revision goes with entry")),
+        (None, Some(_), false) => return Err(usage("expected_content goes with entry")),
+        (None, None, true) => return Err(usage("create goes with drive and path")),
+        _ => {
+            return Err(usage(
+                "give one of expected_revision, expected_content and create",
+            ))
+        }
     };
     let file = source_of(files, input.file.as_ref(), input.content.as_ref())?;
     if input.propose {
@@ -1052,8 +1078,8 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
 }
 
 /// `verb`'s answer beside what every files answer carries: first the queue
-/// is committed (`flushed`, or `flush_error`), then the round runs (`round`,
-/// or `round_error`), as 116.4's verbs did.
+/// is committed (`flushed`, or `flush_error`), then the round runs
+/// (`round_error`, where it failed), as 116.4's verbs did.
 ///
 /// # Errors
 /// `verb`'s own error; the queue's and the round's are part of the answer.
@@ -1086,9 +1112,9 @@ pub fn call(
     if let Some(flush_error) = flush_error {
         answer["flush_error"] = flush_error;
     }
-    match round {
-        Ok(round) => answer["round"] = json!(round),
-        Err(error) => answer["round_error"] = failure_answer(&error),
+    // What it did is about files nobody asked for here, and a number tells of them, too.
+    if let Err(error) = round {
+        answer["round_error"] = failure_answer(&error);
     }
     Ok(answer)
 }
@@ -6123,5 +6149,16 @@ mod tests {
                 "subscribe_drives must not update window after cancel"
             );
         }
+    }
+
+    #[test]
+    fn op_error_uses_uniform_sentence_for_private_rejection() {
+        let err = op_error(&FilesError::Replica(ReplicaError::Rejected {
+            code: keeper_private::CODE.to_owned(),
+            message: keeper_private::SENTENCE.to_owned(),
+        }));
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
+        assert_eq!(err.detail, keeper_private::SENTENCE);
     }
 }

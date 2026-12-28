@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
@@ -56,6 +57,9 @@ use crate::ports;
 /// Where the window writes a pasted attachment for `attach_bytes_file`,
 /// under the data directory.
 pub const ATTACH_DIR: &str = "shell/attach";
+
+/// From here on a command is slow, and the log names it.
+const SLOW: Duration = Duration::from_millis(500);
 
 /// Every command `window.call` runs, by the window's command's name.
 pub const COMMANDS: &[&str] = &[
@@ -562,7 +566,19 @@ fn key(database: String, session_id: String) -> AgentSessionRef {
 /// are `INVALID_ARGUMENT`, and a command's own refusal is the answer's
 /// `error`.
 pub async fn call(host: &Arc<WindowHost>, input: WindowCall) -> Result<WindowCalled, OpError> {
+    let begun = Instant::now();
     let answer = run(host, &input.command, input.args).await?;
+    let took = begun.elapsed();
+    if took >= SLOW {
+        // The command's name is one of the table above. Its arguments are never written.
+        tracing::info!(
+            target: "keeper::daemon",
+            command = %input.command,
+            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            refused = answer.is_err(),
+            "a slow window command"
+        );
+    }
     Ok(match answer {
         Ok(output) => WindowCalled {
             output,
@@ -1623,7 +1639,11 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 let (fetched, version) = files
                     .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
                     .map_err(|error| retry(error.to_string()))?;
-                let size = version.map_or(fetched.entry.entry.size, |version| version.size);
+                let size = match (version, &fetched.unsent) {
+                    (Some(version), _) => version.size,
+                    (None, Some(unsent)) => Some(unsent.size),
+                    (None, None) => fetched.entry.entry.size,
+                };
                 let drive_id = files
                     .folder_id(&fetched.entry.entry.drive)
                     .map_err(|error| retry(error.to_string()))?;
@@ -1633,6 +1653,7 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     "size_bytes": size,
                     "fetched": fetched.fetched,
                     "drive_id": drive_id,
+                    "unsent": fetched.unsent.map(|unsent| unsent.content_id),
                 }))
             })
             .await
@@ -1930,6 +1951,8 @@ async fn drive_reads(
                     .map(|cached| keeper_daemon_api::window::VouchedFileVm {
                         file: cached.file,
                         media_type: cached.media_type,
+                        unsent: cached.unsent,
+                        not_shown: cached.not_shown,
                     })
                     .map_err(|error| {
                         refusal(
@@ -1956,6 +1979,8 @@ async fn drive_reads(
                 Ok(keeper_daemon_api::window::VouchedFileVm {
                     file: PathBuf::from(name),
                     media_type: Some(opened.mime.to_owned()),
+                    unsent: None,
+                    not_shown: None,
                 })
             })
             .await
@@ -1974,6 +1999,8 @@ async fn drive_reads(
                 Ok(keeper_daemon_api::window::VouchedFileVm {
                     file: PathBuf::from(name),
                     media_type: Some("image/png".to_owned()),
+                    unsent: None,
+                    not_shown: None,
                 })
             })
             .await

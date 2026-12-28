@@ -15,6 +15,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import { SYNC_CONFLICT_LEAD } from "@/components/sync/conflict-copies";
 import {
   filesReadonlyList,
   filesReadonlyRoots,
@@ -26,7 +27,7 @@ import {
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import { filesTargetStore } from "@/lib/stores/files-target";
 import { homeStore } from "@/lib/stores/hidden-views";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
   domainFixture,
   driveFixture,
@@ -38,6 +39,7 @@ import {
 import { homeVm } from "@/test/home-vm";
 import { SAID_MS } from "./followed";
 import { publishedStore, showPlaces } from "./published";
+import { requestedNodeStore } from "./requested-place";
 import { SYNC_EVERY_MS, syncSignal } from "./signals";
 import { SyncPlace, syncVm } from "./sync";
 import { syncSettings } from "./sync-settings";
@@ -128,6 +130,18 @@ describe("syncVm", () => {
       "makidrive",
     ]);
     expect(vm?.reading.text).toBe("makidrive not checked");
+  });
+
+  it("says over them what happened and what to do, and else whose server it is", () => {
+    const lead = (read: SyncRead, of?: string[]) =>
+      of === undefined ? vmOf(read)?.face.lead : vmOf(read)?.within?.(of)?.face.lead;
+    const twice = { ...NOT_READ, vm: conflicted(BRIEF) };
+    expect(lead(twice)).toBe(SYNC_CONFLICT_LEAD);
+    expect(SYNC_CONFLICT_LEAD).toMatch(/both versions are kept/);
+    // On the stone of a drive without any, nothing is said of another's.
+    expect(lead(twice, ["tgdrive"])).not.toBe(SYNC_CONFLICT_LEAD);
+    expect(lead({ ...NOT_READ, vm: conflicted() })).toBe(twice.vm.serverSentence);
+    expect(lead({ ...twice, failed: "keeper did not answer." })).toBe("keeper did not answer.");
   });
 
   it("leads to the folder where the file has no node, and draws no edge to it", () => {
@@ -451,7 +465,13 @@ describe("SyncPlace", () => {
     expect(row("A")?.target).toEqual({ to: "file", link: "keeper://d/neuradrive/node/n-a" });
   });
 
-  it("shows the file in Files where neither it nor its folder is on the map", async () => {
+  it.each([
+    ["over the map, as the entry it is,", []],
+    ["in Files, without a River,", [RIVER_VIEW]],
+  ])("opens the file %s where neither it nor its folder has a node", async (_, hiddenViews) => {
+    homeStore.setState({ home: homeVm({ hiddenViews }), settled: true });
+    primaryViewStore.getState().setView(RIVER_VIEW);
+    filesTargetStore.setState({ target: null });
     vi.mocked(filesSyncOverview).mockResolvedValue(
       conflicted("a.sync-conflict-20261221-101500-nas.md"),
     );
@@ -467,6 +487,11 @@ describe("SyncPlace", () => {
     if (target?.to !== "elsewhere") throw new Error("expected to leave the map");
     act(() => target.run());
     await later(0);
+    if (hiddenViews.length === 0) {
+      expect(requestedNodeStore.getState().link).toBe("");
+      expect(filesTargetStore.getState().target).toBeNull();
+      return;
+    }
     expect(primaryViewStore.getState().view).toBe("files");
     expect(filesTargetStore.getState().target).toMatchObject({
       domain: "neuradrive",

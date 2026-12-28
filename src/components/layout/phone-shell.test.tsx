@@ -1504,6 +1504,8 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
     // The ≥44pt per-row Approve, through the single gate.
     const approve = within(pane).getByRole("button", { name: "Approve draft for Room One" });
     expect(approve).toHaveClass("min-h-11");
+    // The chat holds what the row says, which Send looks at first.
+    vi.mocked((await import("@/lib/ipc/client")).loadDraft).mockResolvedValueOnce("half a message");
     fireEvent.click(approve);
     await waitFor(() =>
       expect(approveDraft).toHaveBeenCalledWith(

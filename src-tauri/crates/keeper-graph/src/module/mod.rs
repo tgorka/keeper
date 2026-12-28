@@ -125,10 +125,10 @@ fn classify(code: &str) -> ErrorCode {
         | "sync_pending"
         | "offline"
         | "graph_unavailable"
-        | "purge_pending" => ErrorCode::Unavailable,
-        "unauthorised" | "forbidden" | "refused" | "not_fenced" | "approval_required" => {
-            ErrorCode::Refused
-        }
+        | "purge_pending"
+        | keeper_private::UNREAD => ErrorCode::Unavailable,
+        "unauthorised" | "forbidden" | "refused" | "not_fenced" | "approval_required"
+        | "private" => ErrorCode::Refused,
         "unknown_request" | "unknown_domain" | "not_found" => ErrorCode::NotFound,
         "conflict" | "not_ready" => ErrorCode::Conflict,
         "change_limit" => ErrorCode::ResourceExhausted,
@@ -869,4 +869,19 @@ pub(super) async fn blocking(
 pub(super) fn parse_change(payload: serde_json::Map<String, Value>) -> Result<Change, Value> {
     change::parse(&Value::Object(payload), normalise)
         .map_err(|refusal| fail(refusal.code(), "payload"))
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    #[test]
+    fn classify_maps_private_to_refused() {
+        assert_eq!(classify(keeper_private::CODE), ErrorCode::Refused);
+        let err = reply(fail(keeper_private::CODE, keeper_private::SENTENCE))
+            .expect_err("private failure is an OpError");
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
+        assert_eq!(classify(keeper_private::UNREAD), ErrorCode::Unavailable);
+    }
 }

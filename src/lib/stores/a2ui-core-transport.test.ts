@@ -253,4 +253,141 @@ describe("the A2UI transport over the Core API (E01-REQ-08, E01-REQ-18)", () => 
     });
     expect(answer).toEqual({ surface_id: "triage_1" });
   });
+
+  it("propagates per-watch opening status across automatic fell_behind reconnects so equal-revision owner switches replace drafts", async () => {
+    logged.length = 0;
+    const fake = core();
+    const surfaceId = "reconnect_form";
+    const components = [
+      { id: "root", component: "Column", children: ["first"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+    ];
+    let turn = 1;
+    vi.mocked(fake.transport.call).mockImplementation(async () => ({
+      surface_id: surfaceId,
+      typed: { "/draft/a": turn === 1 ? "alpha-only" : "beta-saved" },
+      turn,
+    }));
+    const openingBatch = (batchTurn: number): A2uiBatchVm => ({
+      surfaceId,
+      revision: 1,
+      turn: batchTurn,
+      messages: [
+        { version: "1.0", createSurface: { surfaceId, catalogId: "keeper:a2ui/v1" } },
+        { version: "1.0", updateComponents: { surfaceId, components } },
+        { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: {} } },
+      ],
+    });
+
+    const mirror = createA2uiMirror(createCoreA2uiTransport(fake.client), { report: vi.fn() });
+    mirror.start();
+    await flush();
+    fake.answer(1);
+    fake.event(openingBatch(1));
+    fake.boundary(1);
+    await flush();
+    expect(mirror.draft(surfaceId)).toEqual({ a: "alpha-only" });
+
+    fake.end(FELL_BEHIND);
+    await flush();
+    expect(fake.watches).toHaveLength(2);
+    turn = 2;
+    fake.answer(2);
+    fake.event(openingBatch(2));
+    fake.boundary(1);
+    await flush();
+    expect(mirror.draft(surfaceId)).toEqual({ a: "beta-saved" });
+    mirror.dispose();
+  });
+
+  it("reconciles panels omitted from an automatic fell_behind reconnect while keeping onOpened strictly one-shot and superseding turnless rewatches (R714, R715, R728)", async () => {
+    logged.length = 0;
+    const fake = core();
+    const surfaceId = "omitted_form";
+    const components = [
+      { id: "root", component: "Column", children: ["first"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+    ];
+    const definitionBatch = (turn?: number): A2uiBatchVm => ({
+      surfaceId,
+      revision: 1,
+      ...(turn === undefined ? {} : { turn }),
+      messages: [
+        { version: "1.0", createSurface: { surfaceId, catalogId: "keeper:a2ui/v1" } },
+        { version: "1.0", updateComponents: { surfaceId, components } },
+        { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: {} } },
+      ],
+    });
+
+    // 1. Empty automatic reconnect hides private draft of omitted surface.
+    vi.mocked(fake.transport.call).mockImplementation(async () => ({
+      surface_id: surfaceId,
+      typed: { "/draft/a": "alpha-only" },
+      turn: 1,
+    }));
+    const mirror = createA2uiMirror(createCoreA2uiTransport(fake.client), { report: vi.fn() });
+    mirror.start();
+    await flush();
+    fake.answer(1);
+    fake.event(definitionBatch(1));
+    fake.boundary(1);
+    await flush();
+    expect(mirror.draft(surfaceId)).toEqual({ a: "alpha-only" });
+
+    fake.end(FELL_BEHIND);
+    await flush();
+    fake.answer(2);
+    fake.boundary(0);
+    await flush();
+    expect(mirror.draft(surfaceId)).toBeUndefined();
+    mirror.dispose();
+
+    // 2. Turnless locked rewatch followed by authoritative same-turn rewatch supersedes delayed locked rejection.
+    const fake2 = core();
+    let releaseLocked!: () => void;
+    const lockedGate = new Promise<void>((resolve) => {
+      releaseLocked = resolve;
+    });
+    let locked = false;
+    vi.mocked(fake2.transport.call).mockImplementation(async () => {
+      if (locked) {
+        await lockedGate;
+        throw Object.assign(new Error("locked"), {
+          code: "UNAVAILABLE",
+          reason: "locked",
+          retryable: true,
+        });
+      }
+      return { surface_id: surfaceId, typed: { "/draft/a": "old" }, turn: 1 };
+    });
+    const mirror2 = createA2uiMirror(createCoreA2uiTransport(fake2.client), { report: vi.fn() });
+    mirror2.start();
+    await flush();
+    fake2.answer(1);
+    fake2.event(definitionBatch(1));
+    fake2.boundary(1);
+    await flush();
+    mirror2.rememberDraft(surfaceId, { a: "new" });
+
+    fake2.end(FELL_BEHIND);
+    await flush();
+    locked = true;
+    fake2.answer(2);
+    fake2.event(definitionBatch());
+    fake2.boundary(1);
+    await flush();
+
+    fake2.end(FELL_BEHIND);
+    await flush();
+    locked = false;
+    fake2.answer(3);
+    fake2.event(definitionBatch(1));
+    fake2.boundary(1);
+    await flush();
+
+    releaseLocked();
+    await flush();
+    expect(mirror2.draft(surfaceId)).toEqual({ a: "new" });
+    mirror2.dispose();
+  });
 });

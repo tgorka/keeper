@@ -87,6 +87,17 @@ export function recordedMsAt(status: RecordingStatusVm, now: number): number | n
   return startedAtEpochMs === null ? null : now - Number(startedAtEpochMs);
 }
 
+/** What shows the session now, each with how it takes a snapshot. */
+const shown = new Set<(status: RecordingStatusVm) => void>();
+
+/**
+ * What Rust says of the session, told to whatever shows it. While none runs it asks nobody, so one that was
+ * asked for elsewhere and failed before it could be seen would never be said in an open Recording view.
+ */
+export function tellRecordingSession(status: RecordingStatusVm): void {
+  for (const take of shown) take(status);
+}
+
 /** Format elapsed milliseconds as `H:MM:SS` / `M:SS` (mono elapsed line, UX-DR30). */
 export function formatElapsed(elapsedMs: number): string {
   const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
@@ -195,6 +206,13 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
         : vm,
     );
   }, []);
+
+  useEffect(() => {
+    shown.add(adopt);
+    return () => {
+      shown.delete(adopt);
+    };
+  }, [adopt]);
 
   // On mount, adopt whatever session already exists (the view may have been
   // closed and reopened mid-recording — the session lives in Rust, not here).

@@ -80,3 +80,67 @@
 .journey-commands-message[data-tone="error"] {
   color: color-mix(in srgb, var(--river-lantern) 70%, var(--journey-ink));
 }
+
+/* The places of keeper that are called as what is written (`keepers-own.tsx`), before what the drives hold: one low line, for the veil
+ * of the bar is as high as what is in it, and the answer stands right under. */
+.journey-places-found {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px 0;
+}
+
+.journey-places-found h3 {
+  flex: none;
+  margin: 0;
+  color: var(--search-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.journey-places-found ul {
+  display: flex;
+  gap: 7px;
+  min-width: 0;
+  margin: 0;
+  padding: 2px;
+  overflow: hidden;
+  list-style: none;
+}
+
+.journey-places-found button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  border: 1px solid var(--search-line);
+  border-radius: 999px;
+  padding: 0 11px;
+  background: color-mix(in srgb, var(--river-pill) 60%, transparent);
+  color: var(--journey-ink);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.journey-places-found button:hover {
+  border-color: color-mix(in srgb, var(--journey-ink) 52%, transparent);
+}
+
+.journey-places-found button:focus-visible {
+  outline: 2px solid var(--river-lantern-pane);
+  outline-offset: 0;
+}
+
+.journey-places-found svg {
+  width: 14px;
+  height: 14px;
+}
+
+.journey-places-warn {
+  color: var(--river-lantern);
+}
+
+/* The veil is not the higher for that line: it would lie over the answer. */
+.journey-search:has(.journey-places-found) > .journey-search-veil {
+  height: calc(var(--bar-h, 0px) * 1.86 + 42px);
+}

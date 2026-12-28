@@ -152,11 +152,11 @@ function HomeChoicesBody() {
   );
 }
 
-export function SettingsStoneBody(props: PlaceBodyProps) {
+export function SettingsStoneBody(props: Pick<PlaceBodyProps, "bodyKey">) {
   return props.bodyKey === HOME_CHOICES ? <HomeChoicesBody /> : <CategoryBody {...props} />;
 }
 
-function CategoryBody({ bodyKey }: PlaceBodyProps) {
+function CategoryBody({ bodyKey }: Pick<PlaceBodyProps, "bodyKey">) {
   const capabilityState = useCapabilitiesStore((s) => s);
   const registry = useShellRegistry((s) => s.registry);
   const [deviceRevision, setDeviceRevision] = useState(0);

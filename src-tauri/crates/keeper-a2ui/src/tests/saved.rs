@@ -100,6 +100,7 @@ fn click(id: &str) -> ActionEmitInput {
         source_component_id: "send".to_owned(),
         event: "send".to_owned(),
         context: Map::new(),
+        turn: None,
     }
 }
 

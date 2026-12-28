@@ -857,6 +857,7 @@ fn emit(id: &str, action_id: &str) -> ActionEmitInput {
         source_component_id: "send".to_owned(),
         event: "send".to_owned(),
         context: object(json!({"name": "Ada"})),
+        turn: None,
     }
 }
 
@@ -1119,6 +1120,7 @@ fn a_redraw_elsewhere_leaves_the_restored_mark() {
             source_component_id: "note".to_owned(),
             event: "send".to_owned(),
             context: Map::new(),
+            turn: None,
         });
         let refused = click.expect_err("nobody listens").reason();
         assert_eq!(refused, Some(reason::RESTORED));

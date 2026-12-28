@@ -912,6 +912,11 @@ it asks for the text itself ([D-98](decisions.md)):
 - The file is named by `drive` and `path`, or by `entry` alone, as `files.ls` lists it. `chars` is 1 to 32,000 characters
   of a page (4,000 when left out). `next` is the `after` of the next page, and null on the last.
 - The pages are of one version. Did the file change in between, the next one is refused with `CONFLICT`: read it from the start again.
+- The text is the drive's, at the `revision` it names. What was saved on this device and is not sent yet is another text: `note` says that there
+  is one, and only to the person's own command line, which `files.get` answers with it (`unsent` names its content). A put made from it gives that
+  content as `expected_content`: it follows the one that waits, and is refused (`files.changed`) where this device has a newer one by then. Where
+  the newer bytes are not to be had, `files.get` says so with `not_shown`: `waits`, `lost` or `unknown`. A put that says nothing of what it was made from is refused as well
+  while words the person typed in keeper wait there, and a new file while one of its name does (`files.exists`).
 - `state` is `text`, or it says why there is none, with a sentence in `note`: `not_text`, `too_large` (over 2 MiB) or `unreadable`
   (not here, and the server is not reached; or left out by its label). `text` is null then, and `""` only for a file that is empty.
 - Only a drive that is your own answers by default, one in which nobody else is. In a group's it is `REFUSED` (`not_your_own`),
@@ -1059,10 +1064,13 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   device share one rate: one looping agent can hold the others back for a minute.
   An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
   `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
-  person typed and has not sent. It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
-  again (`a2ui.surface_restore`), and the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
+  person typed and has not sent (the door refuses `/tags` and `/include_typed`). It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
+  again (`a2ui.surface_restore`), the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
   `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
-  and retries until both succeed) are the person's alone, in keeper's window: to every door they are unknown operations.
+  and retries until both succeed), and the person's unsent typed text on live panels (`a2ui.typed_keep`, `a2ui.typed_get`,
+  stored locally in `a2ui.db` partitioned by the daemon's authoritative signed-in account with a required Rust-issued `turn`
+  token bound to account and panel document epoch, never replicated and never holding secret-marked fields) are the person's
+  alone, in keeper's window: to every door they are unknown operations.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
   (`a2uiKeptTtlMs`), for the person alone.
   A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.

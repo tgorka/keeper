@@ -517,13 +517,13 @@ pub fn spawn_write_back_driver() -> bool {
                         .map(|entry| entry.name.clone())
                         .collect();
                     domains.retain(|name, _| names.contains(name));
-                    write_back_cards().retain(|name, _| names.contains(name));
+                    keep_cards_of(&names);
                     for domain in names {
                         write_back_domain(&signal, &hq, &domain, &mut domains);
                     }
                 } else {
                     domains.clear();
-                    write_back_cards().clear();
+                    keep_cards_of(&[]);
                 }
                 let now_ms = now_epoch_ms();
                 let wait = next_write_back_wait(&domains, now_ms, WRITE_BACK_SWEEP);
@@ -569,8 +569,13 @@ fn next_write_back_wait(
     Some(wait)
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
-fn track_cards(domain: &str, wb: &WriteBack) {
+/// Take away the cards of every domain but `names`: this device holds no other.
+pub(crate) fn keep_cards_of(names: &[String]) {
+    write_back_cards().retain(|name, _| names.contains(name));
+}
+
+/// From now on what `wb` finds in `domain` is on its drives' cards.
+pub(crate) fn track_cards(domain: &str, wb: &WriteBack) {
     write_back_cards().insert(domain.to_owned(), wb.cards());
 }
 

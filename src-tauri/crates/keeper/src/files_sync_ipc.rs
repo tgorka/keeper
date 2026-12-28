@@ -111,7 +111,8 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
 
 /// *Sync now* on `domain`: send the waiting puts, run the round when the
 /// replica is connected with nothing in its outbox, and (on a desktop,
-/// where write-back runs) wake write-back's pass; what it did.
+/// where write-back runs) wake write-back's pass; what it did. A phone, which
+/// makes its passes in rounds, makes one.
 #[tauri::command]
 pub async fn files_sync_now(domain: String) -> Result<Relayed<SyncNowVm>, IpcError> {
     // Daemon mode: keeperd sends the puts, runs the round and wakes its own
@@ -129,6 +130,9 @@ pub async fn files_sync_now(domain: String) -> Result<Relayed<SyncNowVm>, IpcErr
     .await
     .map_err(|error| refusal(error.to_string()))?
     .map_err(refusal)?;
+    #[cfg(not(desktop))]
+    let _ =
+        tauri::async_runtime::spawn_blocking(|| crate::files_phone::round_now("sync_now")).await;
     if write_back {
         WAKE.lock()
             .unwrap_or_else(PoisonError::into_inner)

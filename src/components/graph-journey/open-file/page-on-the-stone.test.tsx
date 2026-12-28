@@ -7,8 +7,16 @@ import { describe, expect, it, vi } from "vitest";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, journeyHoldClose } from "@/lib/ipc/client";
 import { createPageModel } from "@/lib/keeperbook/page-model";
+import {
+  landOnRiverNodeNow,
+  requestRiverPlace,
+  resetRequestedPlaceForTest,
+} from "@/lib/places/requested-place";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
-import { settle } from "@/test/river-map-rig";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { refuseInertFocus } from "@/test/inert-focus";
+import { back, forward, settle } from "@/test/river-map-rig";
 import { LeafViewer } from "../leaf-viewer";
 import {
   atBook,
@@ -182,6 +190,50 @@ describe("a page on the writing stone", () => {
     drive.back();
     await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 12_000 });
   }, 25_000);
+});
+
+describe("the question of a page", () => {
+  it.each([
+    "on the stone",
+    "in full screen",
+    "under an answer",
+  ])("has the keyboard, and whoever stays is where they were: %s", async (where) => {
+    const allowInertFocus = refuseInertFocus();
+    try {
+      await atBook();
+      await openPage();
+      lose();
+      draw(1);
+      await settle(100);
+      const found = () =>
+        document.querySelector<HTMLElement>("[data-search-answer] [data-row]") as HTMLElement;
+      let on = () => inBar("More");
+      if (where === "in full screen") {
+        fireEvent.click(inBar("Full screen"));
+        await waitFor(() => expect(room()).toBe("full"));
+      } else if (where === "under an answer") {
+        await hide();
+        await waitFor(() => expect(found()).not.toBeNull());
+        on = found;
+      }
+      act(() => on().focus());
+      expect(on()).toHaveFocus();
+      act(() => requestRiverPlace("recordings"));
+      const asked = await screen.findByRole("alertdialog", {}, { timeout: 5_000 });
+      await waitFor(() =>
+        expect(within(asked).getByRole("button", { name: "Stay" })).toHaveFocus(),
+      );
+      expect(asked.closest("[inert]")).toBeNull();
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      await waitFor(() => expect(on()).toHaveFocus());
+      await settle(120);
+      expect(on()).toHaveFocus();
+    } finally {
+      allowInertFocus();
+      find();
+    }
+  }, 30_000);
 });
 
 describe("a page beside what else there is", () => {
@@ -430,6 +482,131 @@ describe("a page beside what else there is", () => {
     const made = [...drive.files.values()].find(({ path }) => path.includes("Untitled 1"));
     expect(made?.text).not.toContain("<svg ");
   }, 30_000);
+
+  it("keeps the page and the stroke under the pen as the map learns of its file (E03-REQ-01)", async () => {
+    let known = false;
+    const { transport } = await atBook({
+      nodeOfEntry: async (_domain, entry) => (known ? `kbn-${entry}` : null),
+    });
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const path = `wiki/notebooks/${book()}/North ridge.page.html`;
+    act(() => {
+      landOnRiverNodeNow("", {
+        open: true,
+        bare: { domain: "neuradrive", entryId: idOf("north"), path },
+      });
+    });
+    await waitFor(() => expect(room()).toBe("stone"));
+    await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    await screen.findByRole("button", { name: "Undo" });
+    const was = paper();
+    const found = () => leafDraftsStore.getState().openLeaf?.found;
+    pen("pointerdown", 100, 1);
+    pen("pointermove", 140, 1);
+    known = true;
+    act(() => transport.emit());
+    await settle(600);
+    // Nothing of the frame changes under the pen.
+    expect(found()).toBeUndefined();
+    expect(paper()).toBe(was);
+    pen("pointermove", 180, 1);
+    pen("pointerup", 180, 0);
+    await waitFor(() => expect(found()?.place.id).toBe(`kbn-${idOf("north")}`));
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+    await settle(200);
+    expect(paper()).toBe(was);
+    fireEvent.click(inBar("More"));
+    expect(await screen.findByRole("menuitem", { name: /^Rename/ })).toBeInTheDocument();
+    resetRequestedPlaceForTest();
+  }, 30_000);
+
+  it.each<[string, () => unknown]>([
+    [
+      "a stroke whose ink is on its way",
+      () => {
+        // The disk is slow, not broken: the page says that it is saving, and not that anything is unsaved.
+        drive.offline = true;
+        disk().slowMs = 5000;
+        draw(1);
+      },
+    ],
+    [
+      "a picture that is pasted",
+      () => {
+        lose();
+        nowhere("file");
+        pasted();
+      },
+    ],
+    [
+      "a picture that is dropped",
+      () => {
+        lose();
+        const files = [new File([new Uint8Array([1, 2, 3])], "map.png", { type: "image/png" })];
+        fireEvent.drop(paper(), { dataTransfer: { files, types: ["Files"], getData: () => "" } });
+      },
+    ],
+  ])(
+    "is asked again before it goes for %s that came after their yes",
+    async (_, change) => {
+      await atBook();
+      await openPage();
+      resetRequestedPlaceForTest();
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      let made = () => {};
+      const making = vi.fn(async () => {
+        await new Promise<void>((done) => {
+          made = done;
+        });
+        const path = `wiki/notebooks/${book()}/Lake at noon.page.html`;
+        return { file: { domain: "neuradrive", entryId: idOf("lake"), path }, folder: "" };
+      });
+      act(() => {
+        landOnRiverNodeNow("", { open: true, bare: making });
+      });
+      // Everything is kept: it lets them go without a word.
+      await waitFor(() => expect(making).toHaveBeenCalledOnce(), { timeout: 8000 });
+      const was = paper();
+      act(() => paper().focus());
+      change();
+      await settle(100);
+      await act(async () => made());
+      const asked = await screen.findByRole("alertdialog", {}, { timeout: 8000 });
+      fireEvent.click(within(asked).getByRole("button", { name: "Stay" }));
+      await settle(200);
+      expect(paper()).toBe(was);
+      disk().slowMs = 0;
+      find();
+      resetRequestedPlaceForTest();
+    },
+    40_000,
+  );
+
+  it("is a step of Back and Forward where the map has no node for it", async () => {
+    await atBook({ nodeOfEntry: async () => null });
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const path = `wiki/notebooks/${book()}/North ridge.page.html`;
+    act(() => {
+      landOnRiverNodeNow("", {
+        open: true,
+        bare: { domain: "neuradrive", entryId: idOf("north"), path },
+      });
+    });
+    const isThere = () => screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    await isThere();
+    draw(1);
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull(), { timeout: 8000 });
+    await settle(200);
+    fireEvent.click(forward());
+    await isThere();
+    // With what was drawn on it.
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+    resetRequestedPlaceForTest();
+  }, 40_000);
 
   it("leaves whoever left it while its new page was made, without a connection too", async () => {
     const { goToView } = await import("@/lib/go-to-view");

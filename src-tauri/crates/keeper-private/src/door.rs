@@ -3,9 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_graph_protocol::inverse::{Preview, PreviewOutcome};
+use keeper_graph_protocol::is_ulid;
+use keeper_graph_protocol::vocabulary::EntityType;
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
     ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase, WindowState,
@@ -20,8 +23,8 @@ use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
 use crate::told::{
     all_ids, cmp_decimal, filter_evidence_snapshot, filter_files_history, is_canonical_decimal,
-    is_positive_decimal, prev_decimal, validate_event_ops, validate_history_event, EntryHistory,
-    HistoryQuery, HistoryReplay, Sight,
+    is_positive_decimal, prev_decimal, sent_ids, validate_event_ops, validate_history_event,
+    EntryHistory, HistoryQuery, HistoryReplay, Sight,
 };
 use crate::{let_in, Agreement};
 
@@ -74,11 +77,71 @@ const RELOOK: Duration = Duration::from_secs(2);
 const JUDGE_BATCH: usize = 128;
 /// Maximum raw file bytes buffered in memory before flushing one batch.
 const JUDGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// The node's property that carries what a note's own properties say besides.
+const NOTES_OWN: &str = "okf:extra";
 /// How many files one call has brought, how large they may be and how long it
 /// goes on starting another one.
 const FETCHES: usize = 4;
+/// How many explicitly referenced unread files a single change-admission check
+/// (`Door::names_a_change`) may fetch and judge (bounded by `MOST` and
+/// `FETCH_LOOKS`).
+const REMOTE_QUERY_FETCHES: usize = 32;
 const FETCH_MOST: u64 = 1024 * 1024;
 const FETCH_LOOKS: Duration = Duration::from_secs(2);
+/// How long the earlier texts of a file are read for one preview, where the caller set no end.
+const HISTORY_LOOKS: Duration = Duration::from_secs(20);
+/// What the server answers of files one by one, so that one that is left out for being unread is missed.
+/// The text a proposal would write is not among what is read: nothing here has a way to it.
+pub(crate) const NAME_FILES: [&str; 4] = [
+    "files.history",
+    "files.unreviewed",
+    "files.proposals",
+    "files.proposal",
+];
+/// How long texts are read for one such answer, and half of what its caller still waits at most where
+/// that is known. No text is asked for after it, but one that is on its way is waited for. An answer of
+/// several pages is asked for page by page, each with this much: a caller on the socket, which gives up
+/// after 30 s, may have to ask twice for a long one on a device that has read little.
+const PAGE_LOOKS: Duration = Duration::from_secs(10);
+/// A server that is there says sooner than this that it has a text no longer. What takes longer and
+/// brings nothing is lost.
+const SAYS_NO: Duration = Duration::from_secs(1);
+/// How long no answer waits for texts again after one lost [`FETCH_LOOKS`] on such as did not come.
+const LOST_RESTS: Duration = Duration::from_secs(10);
+/// How many texts that did not come are remembered, to be asked for after all others.
+const GONE_MOST: usize = 4096;
+
+/// What the texts of one answer may still cost.
+struct Budget {
+    until: Instant,
+    /// How long was waited for a server that did not answer.
+    lost: Duration,
+    /// The files' texts that did not come for this answer: none is asked for twice. By the file too, for
+    /// the server may lend a text for one and not for another that has the same.
+    missed: HashSet<(String, String)>,
+}
+
+impl Budget {
+    /// One for a caller that waits until `ends`, where that is known.
+    fn begin(ends: Option<Instant>) -> Self {
+        let now = Instant::now();
+        let half = ends.map(|at| at.saturating_duration_since(now) / 2);
+        Self {
+            until: now + half.map_or(PAGE_LOOKS, |half| half.min(PAGE_LOOKS)),
+            lost: Duration::ZERO,
+            missed: HashSet::new(),
+        }
+    }
+}
+/// How long a preview waits for the rows here to come as far as the server's.
+const CATCH_UP: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
+/// The rows a preview is judged by: which files there are and where they lie, the marks the graph
+/// gives them, and for a preview of the graph those it once gave.
+const JUDGED_BY: [(&str, &str); 3] = [
+    ("files_head", "files_domain"),
+    ("kg_nodes", keeper_graph_protocol::scope::GRAPH_VARIABLE),
+    ("kg_events", keeper_graph_protocol::scope::HISTORY_VARIABLE),
+];
 /// How long nothing is asked for after the server gave nothing.
 const RESTS: Duration = Duration::from_secs(1);
 /// How long a text that was not on this device is not looked for again.
@@ -220,6 +283,12 @@ struct Inner {
     history_roles: Mutex<HashMap<HistoryCacheKey, CachedHistory>>,
     away: Mutex<HashMap<String, Instant>>,
     rests: Mutex<Option<Instant>>,
+    /// When an answer's texts were given up, for too long was waited for some that did not come.
+    lost: Mutex<Option<Instant>>,
+    /// The texts that did not come when they were asked for last.
+    gone: Mutex<HashSet<String>>,
+    /// When whoever opened this door stops waiting ([`Door::ends_at`]).
+    ends: OnceLock<Instant>,
     /// Notes a person let into one conversation. Nothing fills it
     /// ([`crate::ONE_NOTE_FOR_ONE_CONVERSATION`]).
     agreed: Vec<Agreement>,
@@ -253,6 +322,9 @@ impl Door {
                 history_roles: Mutex::default(),
                 away: Mutex::default(),
                 rests: Mutex::default(),
+                lost: Mutex::default(),
+                gone: Mutex::default(),
+                ends: OnceLock::new(),
                 agreed: Vec::new(),
             }),
             lesser: Arc::default(),
@@ -264,6 +336,12 @@ impl Door {
     #[must_use]
     pub fn unread() -> Self {
         Self::new(None, Arc::new(NoTexts))
+    }
+
+    /// Nobody waits for this door after `at`: what takes long is given up then. For a program that
+    /// asks once and ends; the first word stands.
+    pub fn ends_at(&self, at: Instant) {
+        let _ = self.inner.ends.set(at);
     }
 
     /// `source` without what is left out of its domain on `server`.
@@ -500,7 +578,28 @@ impl Door {
         source: &Source,
         answer: Value,
     ) -> Result<Option<Value>, ReplicaError> {
+        self.read_sent(server, source, &answer)?;
         self.look(server, source, |sight| sight.without(answer))
+    }
+
+    /// What was just sent from here is mostly unread yet: read it for a moment, to tell of it.
+    fn read_sent(&self, server: &str, source: &Source, answer: &Value) -> Result<(), ReplicaError> {
+        let sent = sent_ids(answer);
+        if sent.is_empty() {
+            return Ok(());
+        }
+        let (domain, replica) = (source.database.as_str(), source.replica.as_ref());
+        let hidden = self.inner.current(server, domain, replica)?;
+        let unread = hidden.unread.iter();
+        let waits: Vec<Unread> = unread
+            .filter(|unread| sent.contains(&unread.entry))
+            .cloned()
+            .collect();
+        if !waits.is_empty() {
+            let inner = &self.inner;
+            inner.bring_for(server, domain, &waits, MOST, waits.len(), FETCH_LOOKS);
+        }
+        Ok(())
     }
 
     /// Whether nothing at all is left out of `source`: then what reads it whole
@@ -525,29 +624,77 @@ impl Door {
     ) -> Result<bool, ReplicaError> {
         let mut ids = HashSet::new();
         all_ids(input, &mut ids);
-        let ids = json!(json!(ids).to_string());
-        let hidden = self
-            .inner
-            .current(server, &source.database, source.replica.as_ref())?;
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let ids_json = json!(json!(ids).to_string());
+        let replica = source.replica.as_ref();
+        let mut hidden = self.inner.current(server, &source.database, replica)?;
         let lesser = self.source(server, source);
-        for (table, id) in [
-            ("kg_proposals", "proposal_id"),
-            ("files_proposals", "proposal_id"),
-            ("kg_events", "id"),
-            ("files_events", "id"),
+        for (table, id, ops_table) in [
+            ("kg_proposals", "proposal_id", None),
+            ("files_proposals", "proposal_id", None),
+            ("kg_events", "id", Some("kg_event_ops")),
+            ("files_events", "id", Some("files_event_ops")),
         ] {
-            if !hidden.meta.columns.contains_key(table) {
+            let Some(cols) = hidden.meta.columns.get(table) else {
                 continue;
-            }
-            let sql = format!(
-                "SELECT count(*) AS many FROM {table} \
-                 WHERE {id} IN (SELECT value FROM json_each(?1))"
-            );
-            let count = |replica: &dyn Replica| -> Result<Option<i64>, ReplicaError> {
-                let rows = replica.query(&sql, std::slice::from_ref(&ids))?;
-                Ok(rows.first().and_then(|row| row.get("many")?.as_i64()))
             };
-            if count(source.replica.as_ref())? != count(lesser.replica.as_ref())? {
+            let has_op_count = ops_table.is_some() && cols.iter().any(|c| c == "op_count");
+            let sql = if has_op_count {
+                format!(
+                    "SELECT count(*) AS many, coalesce(sum(op_count), 0) AS ops FROM {table} \
+                     WHERE {id} IN (SELECT value FROM json_each(?1))"
+                )
+            } else {
+                format!(
+                    "SELECT count(*) AS many, 0 AS ops FROM {table} \
+                     WHERE {id} IN (SELECT value FROM json_each(?1))"
+                )
+            };
+            let ops_sql = ops_table
+                .filter(|t| hidden.meta.columns.contains_key(*t))
+                .map(|t| {
+                    format!(
+                        "SELECT count(*) AS many FROM {t} \
+                         WHERE event_id IN (SELECT value FROM json_each(?1))"
+                    )
+                });
+            let counts = |r: &dyn Replica| -> Result<[Option<i64>; 3], ReplicaError> {
+                cancel::check()?;
+                let rows = r.query(&sql, std::slice::from_ref(&ids_json))?;
+                let many = rows.first().and_then(|row| row.get("many")?.as_i64());
+                let ops = rows.first().and_then(|row| row.get("ops")?.as_i64());
+                let op_rows = match &ops_sql {
+                    Some(q) => {
+                        cancel::check()?;
+                        let rows = r.query(q, std::slice::from_ref(&ids_json))?;
+                        rows.first().and_then(|row| row.get("many")?.as_i64())
+                    }
+                    None => Some(0),
+                };
+                Ok([many, ops, op_rows])
+            };
+            if counts(replica)? != counts(lesser.replica.as_ref())? {
+                if !hidden.unread.is_empty() {
+                    let referenced = change_referenced_ids(replica, &hidden, table, &ids_json)?;
+                    let labelled = labelled_entries(replica, &hidden)?;
+                    let waits = unread_matching(&hidden, &labelled, &referenced);
+                    if !waits.is_empty()
+                        && self.inner.bring(
+                            server,
+                            &source.database,
+                            &waits,
+                            MOST,
+                            waits.len().min(REMOTE_QUERY_FETCHES),
+                        )
+                    {
+                        hidden = self.inner.current(server, &source.database, replica)?;
+                        if counts(replica)? == counts(lesser.replica.as_ref())? {
+                            continue;
+                        }
+                    }
+                }
                 return Ok(true);
             }
         }
@@ -591,8 +738,9 @@ impl Door {
         Ok(unread.len())
     }
 
-    /// Read what of `source` nobody has read yet, for at most `most` time: for what
-    /// goes over a whole drive again and again. How many are left.
+    /// Read what of `source` nobody has read yet (excluding labelled entries,
+    /// which must not be fetched), for at most `most` time: for what goes over
+    /// a whole drive again and again. How many are left.
     ///
     /// # Errors
     /// The rows could not be read.
@@ -604,14 +752,32 @@ impl Door {
     ) -> Result<usize, ReplicaError> {
         let (started, replica) = (Instant::now(), source.replica.as_ref());
         loop {
+            cancel::check()?;
             let hidden = self.inner.current(server, &source.database, replica)?;
-            let waits: Vec<Unread> = hidden.unread.iter().take(FETCHES).cloned().collect();
-            let more = started.elapsed() < most;
+            let labelled = labelled_entries(replica, &hidden)?;
+            let waits: Vec<Unread> = hidden
+                .unread
+                .iter()
+                .filter(|unread| {
+                    !labelled.contains(&unread.entry)
+                        && unread
+                            .size
+                            .is_some_and(|size| size <= MOST.min(unread.max_bytes))
+                })
+                .take(FETCHES)
+                .cloned()
+                .collect();
+            let remaining = most.saturating_sub(started.elapsed());
             if waits.is_empty()
-                || !more
-                || !self
-                    .inner
-                    .bring(server, &source.database, &waits, MOST, waits.len())
+                || remaining.is_zero()
+                || !self.inner.bring_for(
+                    server,
+                    &source.database,
+                    &waits,
+                    MOST,
+                    waits.len(),
+                    remaining,
+                )
             {
                 return Ok(hidden.unread.len());
             }
@@ -633,10 +799,11 @@ impl Door {
     ) -> Result<usize, ReplicaError> {
         let (started, replica) = (Instant::now(), source.replica.as_ref());
         let want = keeper_paths::names::name_fold(drive);
-        let labelled = labelled_entries(replica);
         loop {
+            cancel::check()?;
             let hidden = self.inner.current(server, &source.database, replica)?;
-            let eligible: Vec<Unread> = hidden
+            let labelled = labelled_entries(replica, &hidden)?;
+            let drive_unread: Vec<Unread> = hidden
                 .unread
                 .iter()
                 .filter(|unread| {
@@ -644,19 +811,33 @@ impl Door {
                         .drive
                         .as_deref()
                         .is_some_and(|d| keeper_paths::names::name_fold(d) == want)
-                        && !labelled.contains(&unread.entry)
                 })
                 .cloned()
                 .collect();
-            let waits: Vec<Unread> = eligible.iter().take(FETCHES).cloned().collect();
-            let more = started.elapsed() < most;
+            let waits: Vec<Unread> = drive_unread
+                .iter()
+                .filter(|unread| {
+                    !labelled.contains(&unread.entry)
+                        && unread
+                            .size
+                            .is_some_and(|size| size <= MOST.min(unread.max_bytes))
+                })
+                .take(FETCHES)
+                .cloned()
+                .collect();
+            let remaining = most.saturating_sub(started.elapsed());
             if waits.is_empty()
-                || !more
-                || !self
-                    .inner
-                    .bring(server, &source.database, &waits, MOST, waits.len())
+                || remaining.is_zero()
+                || !self.inner.bring_for(
+                    server,
+                    &source.database,
+                    &waits,
+                    MOST,
+                    waits.len(),
+                    remaining,
+                )
             {
-                return Ok(eligible.len());
+                return Ok(drive_unread.len());
             }
         }
     }
@@ -1093,19 +1274,162 @@ impl Inner {
         most: u64,
         count: usize,
     ) -> bool {
+        self.bring_for(server, domain, unread, most, count, FETCH_LOOKS)
+    }
+
+    /// Whether nobody waits any more for what is being worked out.
+    fn is_over(&self) -> bool {
+        cancel::is_over() || self.ends.get().is_some_and(|at| Instant::now() >= *at)
+    }
+
+    /// Judge every one of `texts`, each brought from the server where it is not here, for as long
+    /// as the caller waits. Whether all of them are judged: one the server no longer has never is.
+    fn bring_all(&self, server: &str, domain: &str, texts: &[Unread]) -> bool {
         let started = Instant::now();
+        // Two in a row that do not come say that the server is away.
+        let mut missed = 0;
+        for unread in texts {
+            if self.judged.has(&unread.content) {
+                continue;
+            }
+            if missed > 1 || self.is_over() || started.elapsed() > HISTORY_LOOKS {
+                return false;
+            }
+            let bound = MOST.min(unread.max_bytes);
+            let at = At {
+                server,
+                domain,
+                entry: &unread.entry,
+            };
+            let size = unread.size.unwrap_or(bound);
+            let bytes = self
+                .texts
+                .here(at, &unread.content, bound)
+                .filter(|bytes| crate::judged::content_id(bytes) == unread.content)
+                .or_else(|| {
+                    let fits = size <= bound;
+                    fits.then(|| self.texts.fetch(at, &unread.content, size, bound))?
+                });
+            match bytes {
+                Some(bytes) => {
+                    missed = 0;
+                    self.judged.judge(&unread.content, &bytes);
+                }
+                None => missed += 1,
+            }
+        }
+        texts.iter().all(|unread| self.judged.has(&unread.content))
+    }
+
+    /// When whoever asks now stops waiting, where that is known.
+    fn ends(&self) -> Option<Instant> {
+        let ends = self.ends.get().copied();
+        ends.into_iter().chain(cancel::ends()).min()
+    }
+
+    /// Whether the server let an answer wait in vain a moment ago.
+    fn is_away(&self) -> bool {
+        lock(&self.lost).is_some_and(|at| at.elapsed() < LOST_RESTS)
+    }
+
+    /// Judge those of `texts` nobody has judged, each brought from the server where it is not here, as
+    /// long as `budget` lasts. One the server has no longer keeps no other back, and is asked for after
+    /// them the next time; only the time that is lost on a server that does not answer does. Whether any
+    /// was waited for.
+    fn bring_page(
+        &self,
+        server: &str,
+        domain: &str,
+        texts: &[Unread],
+        budget: &mut Budget,
+    ) -> bool {
+        let mut is_late = false;
+        let (last, first): (Vec<&Unread>, Vec<&Unread>) = {
+            let gone = lock(&self.gone);
+            let is_gone = |unread: &&Unread| gone.contains(&unread.content);
+            texts.iter().partition(is_gone)
+        };
+        for unread in first.into_iter().chain(last) {
+            let bound = MOST.min(unread.max_bytes);
+            // One that is too long, or nobody knows how long, is not read.
+            let Some(size) = unread.size.filter(|size| *size <= bound) else {
+                continue;
+            };
+            let asked_for = (unread.entry.clone(), unread.content.clone());
+            if self.judged.has(&unread.content) || budget.missed.contains(&asked_for) {
+                continue;
+            }
+            if self.is_over() || Instant::now() >= budget.until {
+                break;
+            }
+            is_late = true;
+            let at = At {
+                server,
+                domain,
+                entry: &unread.entry,
+            };
+            let mut bytes = self
+                .texts
+                .here(at, &unread.content, bound)
+                .filter(|bytes| crate::judged::content_id(bytes) == unread.content);
+            if bytes.is_none() && !self.is_away() {
+                let asked = Instant::now();
+                bytes = self.texts.fetch(at, &unread.content, size, bound);
+                let took = asked.elapsed();
+                let mut gone = lock(&self.gone);
+                if bytes.is_some() {
+                    gone.remove(&unread.content);
+                } else {
+                    if gone.len() >= GONE_MOST {
+                        gone.clear();
+                    }
+                    gone.insert(unread.content.clone());
+                    budget.missed.insert(asked_for);
+                    if took >= SAYS_NO {
+                        budget.lost += took;
+                    }
+                    if budget.lost > FETCH_LOOKS {
+                        *lock(&self.lost) = Some(Instant::now());
+                    }
+                }
+            }
+            if let Some(bytes) = bytes {
+                self.judged.judge(&unread.content, &bytes);
+            }
+        }
+        is_late
+    }
+
+    /// Like [`Inner::bring`], bounding fetch starts to `budget.min(FETCH_LOOKS)`.
+    fn bring_for(
+        &self,
+        server: &str,
+        domain: &str,
+        unread: &[Unread],
+        most: u64,
+        count: usize,
+        budget: Duration,
+    ) -> bool {
+        let started = Instant::now();
+        let look_limit = budget.min(FETCH_LOOKS);
         let mut judged = false;
+        let mut seen_contents: HashSet<&str> = HashSet::new();
         let few = unread
             .iter()
             .filter(|unread| {
                 unread
                     .size
                     .is_some_and(|size| size <= most.min(unread.max_bytes))
+                    && !self.judged.has(&unread.content)
+                    && seen_contents.insert(unread.content.as_str())
             })
             .take(count);
         for unread in few {
-            if cancel::is_over() || started.elapsed() > FETCH_LOOKS {
+            if cancel::is_over() || started.elapsed() > look_limit {
                 break;
+            }
+            if self.judged.has(&unread.content) {
+                continue;
             }
             let bound = most.min(unread.max_bytes);
             let at = At {
@@ -1118,7 +1442,7 @@ impl Inner {
                 .here(at, &unread.content, bound)
                 .filter(|bytes| crate::judged::content_id(bytes) == unread.content);
             if bytes.is_none() {
-                if lock(&self.rests).is_some_and(|at| at.elapsed() < RESTS) {
+                if self.is_away() || lock(&self.rests).is_some_and(|at| at.elapsed() < RESTS) {
                     break;
                 }
                 let size = unread.size.unwrap_or(bound);
@@ -1214,21 +1538,123 @@ fn without_notes(answer: &Value, left: &impl Fn(&str) -> bool) -> Option<Value> 
     }
 }
 
+/// Whether a `files_entry_sources.sources` cell holds a non-empty array (as JSON
+/// or as its text), failing closed on malformed or double-encoded non-null values.
+fn non_empty_sources(cell: &Value) -> bool {
+    let check_parsed = |value: &Value| match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Null => false,
+        _ => true,
+    };
+    match cell {
+        Value::String(text) => {
+            serde_json::from_str::<Value>(text).map_or(true, |parsed| check_parsed(&parsed))
+        }
+        other => check_parsed(other),
+    }
+}
+
 /// Entry ids that carry non-empty source labels (`files_entry_sources`) and must
 /// not be fetched eagerly by drive passes.
-fn labelled_entries(replica: &dyn Replica) -> HashSet<String> {
-    let rows = replica.query(
-        "SELECT id FROM files_entry_sources \
-         WHERE sources IS NOT NULL AND sources != '' AND sources != '[]'",
-        &[],
-    );
-    match rows {
-        Ok(rows) => rows
-            .into_iter()
-            .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
-            .collect(),
-        Err(_) => HashSet::new(),
+fn labelled_entries(
+    replica: &dyn Replica,
+    hidden: &Hidden,
+) -> Result<HashSet<String>, ReplicaError> {
+    if !hidden.meta.columns.contains_key("files_entry_sources") {
+        return Ok(HashSet::new());
     }
+    cancel::check()?;
+    let rows = replica.query("SELECT id, sources FROM files_entry_sources", &[])?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.get("sources").is_some_and(non_empty_sources))
+        .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect())
+}
+
+/// Unread taggable files in `hidden` referenced directly by entry id, through
+/// a bound node, or through their parent folder / folder node in `ids`,
+/// excluding labelled entries so fetching them never trips [`Inner::rests`].
+fn unread_matching(
+    hidden: &Hidden,
+    labelled: &HashSet<String>,
+    ids: &HashSet<String>,
+) -> Vec<Unread> {
+    if hidden.unread.is_empty() || ids.is_empty() {
+        return Vec::new();
+    }
+    let entry_or_node_named = |entry_id: &str| {
+        ids.contains(entry_id)
+            || hidden
+                .of_entry
+                .get(entry_id)
+                .is_some_and(|nodes| nodes.iter().any(|node| ids.contains(node)))
+    };
+    hidden
+        .unread
+        .iter()
+        .filter(|unread| {
+            !labelled.contains(&unread.entry)
+                && (entry_or_node_named(&unread.entry)
+                    || unread.parent.as_deref().is_some_and(entry_or_node_named))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Collect ULIDs referenced by the matching proposal/event rows in `table`
+/// (parsing JSON string columns so `all_ids` can traverse nested payloads).
+fn change_referenced_ids(
+    replica: &dyn Replica,
+    hidden: &Hidden,
+    table: &str,
+    ids_json: &Value,
+) -> Result<HashSet<String>, ReplicaError> {
+    let (target_table, id_col, wanted): (&str, &str, &[&str]) = match table {
+        "kg_proposals" | "files_proposals" => (table, "proposal_id", &["change"]),
+        "kg_events" => (
+            "kg_event_ops",
+            "event_id",
+            &["entity_id", "before_value", "after_value"],
+        ),
+        "files_events" => (
+            "files_event_ops",
+            "event_id",
+            &["entity_id", "before_value", "after_value"],
+        ),
+        _ => return Ok(HashSet::new()),
+    };
+    let Some(cols) = hidden.meta.columns.get(target_table) else {
+        return Ok(HashSet::new());
+    };
+    if !cols.iter().any(|c| c == id_col) {
+        return Ok(HashSet::new());
+    }
+    let present: Vec<&str> = wanted
+        .iter()
+        .copied()
+        .filter(|col| cols.iter().any(|c| c == col))
+        .collect();
+    if present.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "SELECT {} FROM {target_table} WHERE {id_col} IN (SELECT value FROM json_each(?1))",
+        present.join(", ")
+    );
+    cancel::check()?;
+    let rows = replica.query(&sql, std::slice::from_ref(ids_json))?;
+    let mut found = HashSet::new();
+    for row in rows {
+        for value in row.into_values() {
+            let parsed = match value {
+                Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+                other => other,
+            };
+            all_ids(&parsed, &mut found);
+        }
+    }
+    Ok(found)
 }
 
 /// Every place `input` names, with its drive where it says one.
@@ -1249,6 +1675,48 @@ fn paths(input: &Value, found: &mut impl FnMut(Option<&str>, &str)) {
                 found(Some(drive), "");
             }
             fields.values().for_each(|value| paths(value, found));
+        }
+        _ => {}
+    }
+}
+
+/// Every text an answer names of a file that is known here and can hold a tag: the one it has by an
+/// operation, and the one it had before.
+fn texts_in(value: &Value, hidden: &Hidden, found: &mut Vec<Unread>) {
+    match value {
+        Value::Array(all) => all.iter().for_each(|value| texts_in(value, hidden, found)),
+        Value::Object(fields) => {
+            let of = |key: &str| fields.get(key).and_then(Value::as_str);
+            let entry = of("entity_id").filter(|_| of("entity_type") != Some("review"));
+            let meta = entry.and_then(|entry| Some((entry, hidden.meta.entry_meta.get(entry)?)));
+            for (key, side) in [
+                ("after_content_id", "after_value"),
+                ("before_content_id", "before_value"),
+            ] {
+                let (Some((entry, meta)), Some(content)) = (meta, of(key)) else {
+                    continue;
+                };
+                // A move says no size: it is today's where the text is.
+                let side = fields.get(side);
+                let known = meta
+                    .size
+                    .filter(|_| meta.content.as_deref() == Some(content));
+                let name = side.and_then(|side| side.get("name")?.as_str());
+                let name = name.unwrap_or(&meta.name);
+                if meta.file && crate::hidden::can_hold_a_tag(name) {
+                    found.push(Unread {
+                        entry: entry.to_owned(),
+                        drive: None,
+                        parent: None,
+                        content: content.to_owned(),
+                        size: side.and_then(|side| side.get("size")?.as_u64()).or(known),
+                        max_bytes: crate::hidden::max_bytes_for(name),
+                    });
+                }
+            }
+            fields
+                .values()
+                .for_each(|value| texts_in(value, hidden, found));
         }
         _ => {}
     }
@@ -1462,6 +1930,7 @@ impl Lesser {
         &self,
         entity_id: &str,
         base: Option<CachedHistory>,
+        failed: &mut Option<ReplicaError>,
     ) -> (HistoryReplay, Option<(String, String)>) {
         let mut attempt = base;
         for _ in 0..2 {
@@ -1490,9 +1959,13 @@ impl Lesser {
                     "limit": HISTORY_LIMIT,
                     "filter": { "entity_id": entity_id },
                 });
-                let Ok(pages) = self.inner.remote_query("files.history", params) else {
-                    replay.mark_incomplete();
-                    return (replay, None);
+                let pages = match self.inner.remote_query("files.history", params) {
+                    Ok(pages) => pages,
+                    Err(error) => {
+                        *failed = Some(error);
+                        replay.mark_incomplete();
+                        return (replay, None);
+                    }
                 };
                 if pages.len() != 1 {
                     // Empty or multi-row collection is a malformed response (matches
@@ -1618,7 +2091,9 @@ impl Lesser {
         rows: Vec<Map<String, Value>>,
         params: &Value,
         mut hidden: Arc<Hidden>,
-        also: &HashSet<String>,
+        mut also: HashSet<String>,
+        named: &HashSet<String>,
+        budget: &mut Budget,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         // A valid `files.history` response carries exactly one `HistoryPage`
         // row (`keeper-files/src/command.rs:151`); reject empty or multi-row
@@ -1766,7 +2241,8 @@ impl Lesser {
                 let cached = lock(&self.door.history_roles)
                     .get(&(self.server.clone(), self.domain.clone(), eid.clone()))
                     .cloned();
-                let (replay, last_event) = self.fetch_entry_history(eid, cached);
+                // Whatever the reason, a history that is not there is left out of the answer.
+                let (replay, last_event) = self.fetch_entry_history(eid, cached, &mut None);
                 cancel::check()?;
                 // Verify that every event touching `eid` in the caller's `rows`
                 // belongs to the exact same timeline (identical `(seq, id)` and
@@ -1864,41 +2340,382 @@ impl Lesser {
             if looked.cancelled {
                 return Err(cancel::too_long());
             }
-            let mut warmed = looked.judged;
-            let still_unread: Vec<Unread> = to_warm
+            // None of a file with another domain's label is asked for. First every text the page itself
+            // names, for its event is left out without it.
+            let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
+            let (asked, still_unread): (Vec<Unread>, Vec<Unread>) = to_warm
                 .into_iter()
                 .filter(|(u, roles)| {
-                    self.door
-                        .judged
-                        .open_for_roles(*roles, &u.content, u.size)
-                        .is_none()
+                    let judged = &self.door.judged;
+                    !labelled.contains(&u.entry)
+                        && judged.open_for_roles(*roles, &u.content, u.size).is_none()
                 })
                 .map(|(u, _)| u)
-                .collect();
+                .partition(|u| named.contains(&u.content));
+            self.door
+                .bring_page(&self.server, &self.domain, &asked, budget);
             if !still_unread.is_empty() {
                 cancel::check()?;
-                warmed |= self.door.bring(
+                self.door.bring_for(
                     &self.server,
                     &self.domain,
                     &still_unread,
                     FETCH_MOST,
                     FETCHES,
+                    budget.until.saturating_duration_since(Instant::now()),
                 );
-                cancel::check()?;
             }
-            if warmed {
-                hidden = self
-                    .door
-                    .current(&self.server, &self.domain, self.inner.as_ref())?;
-            }
+            cancel::check()?;
+            // The rows may have moved in that time, whether a text came or not. What was left out before
+            // stays out: nobody looked at what it was called earlier.
+            hidden = self
+                .door
+                .current(&self.server, &self.domain, self.inner.as_ref())?;
+            also.extend(hidden_among(self.inner.as_ref(), &hidden, named)?);
         }
 
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                filter_files_history(row, params, &hidden, &self.door.judged, also, &histories)
+                filter_files_history(row, params, &hidden, &self.door.judged, &also, &histories)
             })
             .collect())
+    }
+
+    /// `hidden` once the files among `ids` that nobody has read yet are read, wherever their texts
+    /// are: what the server tells of such a file is left out for that alone, and nothing says so.
+    fn read_named(
+        &self,
+        hidden: Arc<Hidden>,
+        ids: &HashSet<String>,
+        budget: &mut Budget,
+    ) -> Result<Arc<Hidden>, ReplicaError> {
+        let unread = hidden.unread.iter();
+        let named: Vec<Unread> = unread
+            .filter(|unread| ids.contains(&unread.entry))
+            .cloned()
+            .collect();
+        self.read_texts(hidden, named, budget)
+    }
+
+    /// `hidden` once `texts` are read, for as long as `budget` and the caller allow. The rows may have
+    /// moved while that was waited for, so whoever waited looks at them again, also where nothing came.
+    fn read_texts(
+        &self,
+        hidden: Arc<Hidden>,
+        mut texts: Vec<Unread>,
+        budget: &mut Budget,
+    ) -> Result<Arc<Hidden>, ReplicaError> {
+        texts.retain(|unread| !self.door.judged.has(&unread.content));
+        if texts.is_empty() {
+            return Ok(hidden);
+        }
+        // One of another domain's label is not brought here at all.
+        let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
+        texts.retain(|unread| !labelled.contains(&unread.entry));
+        if !self
+            .door
+            .bring_page(&self.server, &self.domain, &texts, budget)
+        {
+            return Ok(hidden);
+        }
+        cancel::check()?;
+        self.door
+            .current(&self.server, &self.domain, self.inner.as_ref())
+    }
+
+    /// Warm `unread` batches locally first (`read_here`) and then via bounded
+    /// fetches (`bring`), skipping any `files_entry_sources`-labelled entries so
+    /// a labelled entry never trips `rests`, and returning `true` when at least
+    /// one new verdict was recorded.
+    fn warm_unread_batch(&self, hidden: &Hidden, unread: &[Unread]) -> Result<bool, ReplicaError> {
+        if unread.is_empty() {
+            return Ok(false);
+        }
+        cancel::check()?;
+        let labelled = labelled_entries(self.inner.as_ref(), hidden)?;
+        let eligible: Vec<Unread> = unread
+            .iter()
+            .filter(|u| !labelled.contains(&u.entry))
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            return Ok(false);
+        }
+        let looked = self.door.read_here(&self.server, &self.domain, &eligible);
+        if looked.cancelled {
+            return Err(cancel::too_long());
+        }
+        let mut warmed = looked.judged;
+        let still_unread: Vec<Unread> = eligible
+            .iter()
+            .filter(|u| !self.door.judged.has(&u.content))
+            .cloned()
+            .collect();
+        if !still_unread.is_empty() {
+            cancel::check()?;
+            warmed |= self.door.bring(
+                &self.server,
+                &self.domain,
+                &still_unread,
+                FETCH_MOST,
+                FETCHES,
+            );
+            cancel::check()?;
+        }
+        Ok(warmed)
+    }
+
+    /// The history of a file as the server has it now, or nothing where it cannot be had whole.
+    fn whole_history(&self, entry_id: &str) -> Result<Option<Arc<EntryHistory>>, ReplicaError> {
+        cancel::check()?;
+        let key = (
+            self.server.clone(),
+            self.domain.clone(),
+            entry_id.to_owned(),
+        );
+        let cached = lock(&self.door.history_roles).get(&key).cloned();
+        let mut failed = None;
+        let (replay, last_event) = self.fetch_entry_history(entry_id, cached, &mut failed);
+        cancel::check()?;
+        let Some(last_event) = last_event.filter(|_| !replay.is_incomplete()) else {
+            self.evict_history(entry_id);
+            // A server that did not answer said nothing of the file.
+            return failed.map_or(Ok(None), Err);
+        };
+        let history = Arc::new(replay.snapshot(None));
+        self.cache_history(entry_id, CachedHistory { replay, last_event });
+        Ok((!history.incomplete).then_some(history))
+    }
+
+    /// Wait until the rows here are as new as the server's were when this was asked: a place or a
+    /// mark that has not come yet would let through what is private by now.
+    fn catch_up(&self, operation_id: &str) -> Result<(), ReplicaError> {
+        let started = Instant::now();
+        let is_late = || self.door.is_over() || started.elapsed() > CATCH_UP;
+        let is_caught_up = self.inner.caught_up(&is_late)?;
+        cancel::check()?;
+        if !is_caught_up {
+            return Err(unread("this device is not as far as the server yet"));
+        }
+        // A one-shot command about files holds no ledger of the graph, and asks nothing of it.
+        let judged_by = match operation_id {
+            "graph.preview_reversal" => &JUDGED_BY[..],
+            _ => &JUDGED_BY[..2],
+        };
+        for (table, variable) in judged_by {
+            if !self.inner.granted(table, variable)?.contains(&self.domain) {
+                return Err(unread(
+                    "this device does not hold what tells private files apart",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a file's text `content`, held under names of `roles`, is: open, private, or not read.
+    fn is_open_text(
+        &self,
+        hidden: &Hidden,
+        content: &str,
+        roles: Roles,
+        size: Option<u64>,
+    ) -> Option<bool> {
+        // A text nobody read is left out like a private one, and may turn out to be open.
+        let is_known = roles.is_none() || self.door.judged.has(content);
+        if is_known && hidden.contents.contains(content) {
+            Some(false)
+        } else if roles.is_none() {
+            Some(!self.door.judged.is_all_private(content))
+        } else {
+            self.door.judged.open_for_roles(roles, content, size)
+        }
+    }
+
+    /// What a reversal would do, whole or not at all: a preview with a part left out
+    /// would say that there is one. Whatever cannot be read or proved open is refused.
+    fn filter_preview_reversal(
+        &self,
+        operation_id: &str,
+        params: &Value,
+        rows: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        let private = || ReplicaError::Rejected {
+            code: crate::CODE.to_owned(),
+            message: crate::SENTENCE.to_owned(),
+        };
+        if rows.len() != 1 {
+            return Err(private());
+        }
+        let Some(row) = rows.into_iter().next() else {
+            return Err(private());
+        };
+        self.catch_up(operation_id)?;
+        let mut hidden = self
+            .door
+            .current(&self.server, &self.domain, self.inner.as_ref())?;
+        cancel::check()?;
+        let value = Value::Object(row);
+        if operation_id == "files.preview_reversal" {
+            let Some(ops) = files_plan(&value, params, &hidden.meta.entry_meta) else {
+                return Err(private());
+            };
+            let mut named = HashSet::new();
+            all_ids(&value, &mut named);
+            // Read what is unread of the files it names, or has a content of it.
+            let live_unread: Vec<Unread> = hidden
+                .unread
+                .iter()
+                .filter(|u| named.contains(&u.entry) || named.contains(&u.content))
+                .cloned()
+                .collect();
+            if self.warm_unread_batch(&hidden, &live_unread)? {
+                hidden = self
+                    .door
+                    .current(&self.server, &self.domain, self.inner.as_ref())?;
+                cancel::check()?;
+            }
+
+            // A plan gives a file a name, a place or a text it had before, and the rows here may be
+            // older than the server's. So the file is asked for whole: every text it ever held, under
+            // each name it held it by, has to be open.
+            let mut checked_contents: Vec<(String, String, Roles, Option<u64>)> = Vec::new();
+            // The row here may still have it where it lay before.
+            let mut folders: Vec<String> = Vec::new();
+            for op in ops {
+                let of = |key: &str| op.get(key).and_then(Value::as_str);
+                let entry_id = of("id").ok_or_else(private)?;
+                let meta = hidden.meta.entry_meta.get(entry_id);
+                if !meta.is_some_and(|m| m.file) && of("content_id").is_none() {
+                    continue;
+                }
+                let hist = self.whole_history(entry_id)?.ok_or_else(private)?;
+                // One that ends before the revision the plan is about is not whole.
+                let is_whole = of("expected_revision")
+                    .is_some_and(|revision| hist.rev_content.contains_key(revision));
+                let is_its_own = [of("content_id"), meta.and_then(|m| m.content.as_deref())]
+                    .into_iter()
+                    .flatten()
+                    .all(|content| hist.content_roles.contains_key(content));
+                if !is_whole || !is_its_own {
+                    return Err(private());
+                }
+                folders.push(hist.parent.clone().ok_or_else(private)?);
+                let mut now = Roles::NONE;
+                for name in [of("name"), meta.map(|m| m.name.as_str())]
+                    .into_iter()
+                    .flatten()
+                {
+                    now.union(Roles::of_name(name));
+                }
+                for (content, (roles, size)) in &hist.content_roles {
+                    let mut roles = *roles;
+                    roles.union(now);
+                    checked_contents.push((entry_id.to_owned(), content.clone(), roles, *size));
+                }
+            }
+
+            // What was not read yet is left out, too, the file and its text, and may turn out to be
+            // open.
+            let mut to_warm: Vec<Unread> = Vec::new();
+            let mut seen_warm: HashSet<String> = HashSet::new();
+            for (eid, cid, roles, size) in &checked_contents {
+                let is_known = roles.is_none() || self.door.judged.has(cid);
+                // What is known needs no further look.
+                let is_shut = hidden.private.contains(eid);
+                let is_open = self.is_open_text(&hidden, cid, *roles, *size);
+                if is_shut || (is_known && is_open == Some(false)) {
+                    return Err(private());
+                }
+                if !is_known && seen_warm.insert(cid.clone()) {
+                    to_warm.push(Unread {
+                        entry: eid.clone(),
+                        drive: None,
+                        parent: None,
+                        content: cid.clone(),
+                        size: *size,
+                        max_bytes: roles.max_bytes(),
+                    });
+                }
+            }
+            let mut is_whole = true;
+            if !to_warm.is_empty() {
+                let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
+                to_warm.retain(|unread| !labelled.contains(&unread.entry));
+                is_whole = self.door.bring_all(&self.server, &self.domain, &to_warm);
+                hidden = self
+                    .door
+                    .current(&self.server, &self.domain, self.inner.as_ref())?;
+                cancel::check()?;
+            }
+            // Reading them takes its time: a mark may have come meanwhile.
+            let is_in_open = |folder: &String| {
+                hidden.meta.entry_meta.contains_key(folder) && !hidden.entries.contains(folder)
+            };
+            if !folders.iter().all(is_in_open) {
+                return Err(private());
+            }
+            let mut is_read = true;
+            for (_, cid, roles, size) in &checked_contents {
+                match self.is_open_text(&hidden, cid, *roles, *size) {
+                    Some(true) => {}
+                    // Nobody said that it is private: it could not be read, or not in time.
+                    None if !is_whole => is_read = false,
+                    _ => return Err(private()),
+                }
+            }
+            if !is_read {
+                return Err(unread(
+                    "not every earlier text of the file could be read yet",
+                ));
+            }
+        } else {
+            // Read what is unread of the files it names, itself or by their nodes.
+            if !hidden.unread.is_empty() {
+                let mut ref_ids = HashSet::new();
+                all_ids(&value, &mut ref_ids);
+                let live_unread: Vec<Unread> = hidden
+                    .unread
+                    .iter()
+                    .filter(|u| {
+                        ref_ids.contains(u.entry.as_str())
+                            || hidden.of_entry.get(&u.entry).is_some_and(|nodes| {
+                                nodes.iter().any(|n| ref_ids.contains(n.as_str()))
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                if self.warm_unread_batch(&hidden, &live_unread)? {
+                    hidden = self
+                        .door
+                        .current(&self.server, &self.domain, self.inner.as_ref())?;
+                    cancel::check()?;
+                }
+            }
+        }
+
+        if operation_id == "graph.preview_reversal"
+            && !graph_preview_is_open(&value, params, &hidden, self.inner.as_ref())?
+        {
+            return Err(private());
+        }
+        let mut ids = HashSet::new();
+        all_ids(&value, &mut ids);
+        let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        cancel::check()?;
+        let sight = Sight {
+            hidden: &hidden,
+            judged: &self.door.judged,
+            also,
+            from_elsewhere: true,
+        };
+        if sight.tells(&value) {
+            return Err(private());
+        }
+        match value {
+            Value::Object(row) => Ok(vec![row]),
+            _ => Err(private()),
+        }
     }
 }
 
@@ -2035,6 +2852,12 @@ impl Replica for Lesser {
         cancel::check()?;
         let rows = self.inner.remote_query(operation_id, params.clone())?;
         cancel::check()?;
+        if matches!(
+            operation_id,
+            "graph.preview_reversal" | "files.preview_reversal"
+        ) {
+            return self.filter_preview_reversal(operation_id, &params, rows);
+        }
         if rows.is_empty() {
             return Ok(rows);
         }
@@ -2046,7 +2869,46 @@ impl Replica for Lesser {
         for value in rows.iter().flat_map(Map::values) {
             all_ids(value, &mut ids);
         }
-        let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        let mut budget = Budget::begin(self.door.ends());
+        let mut hidden = hidden;
+        // What is private now stays out of this answer, also where its row goes while texts are read.
+        let private: Vec<String> = ids.intersection(&hidden.private).cloned().collect();
+        let first = Arc::clone(&hidden);
+        if NAME_FILES.contains(&operation_id) {
+            // The history has a second step, for the older texts of the files it tells: half is left for it.
+            let until = budget.until;
+            if operation_id == "files.history" {
+                budget.until -= until.saturating_duration_since(Instant::now()) / 2;
+            }
+            hidden = self.read_named(hidden, &ids, &mut budget)?;
+            budget.until = until;
+        }
+        if operation_id == "files.unreviewed" {
+            let mut older = Vec::new();
+            for value in rows.iter().flat_map(Map::values) {
+                texts_in(value, &hidden, &mut older);
+            }
+            hidden = self.read_texts(hidden, older, &mut budget)?;
+        }
+        let mut also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        also.extend(private);
+        // Nor is one told that was left out for its text, unless that is known to be open by now and its
+        // row is still here to say what it is.
+        also.extend(
+            ids.intersection(&first.entries)
+                .filter(|id| {
+                    let was = first.meta.entry_meta.get(*id).filter(|was| was.file);
+                    let is_shut = was.is_some_and(|was| {
+                        let open = |content: &String| {
+                            self.door.judged.open_for(&was.name, content, was.size) == Some(true)
+                        };
+                        crate::hidden::can_hold_a_tag(&was.name)
+                            && !was.content.as_ref().is_some_and(open)
+                    });
+                    is_shut || !hidden.meta.known.contains(*id)
+                })
+                .cloned(),
+        );
         cancel::check()?;
         if operation_id == "context.evidence_snapshot" {
             return Ok(rows
@@ -2055,7 +2917,7 @@ impl Replica for Lesser {
                 .collect());
         }
         if operation_id == "files.history" {
-            return self.filter_history_rows(rows, &params, hidden, &also);
+            return self.filter_history_rows(rows, &params, hidden, also, &ids, &mut budget);
         }
         let sight = Sight {
             hidden: &hidden,
@@ -2083,6 +2945,10 @@ impl Replica for Lesser {
 
     fn sync_now(&self) {
         self.inner.sync_now();
+    }
+
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        self.inner.caught_up(gives_up)
     }
 
     fn source_write_gen(&self) -> u64 {
@@ -2128,4 +2994,198 @@ impl Replica for Lesser {
     fn join(&self) -> bool {
         self.inner.join()
     }
+}
+
+/// The steps of a file reversal's preview, when it has the shape of one, is of the event
+/// that was asked for and names no entry that is not in the rows here.
+fn files_plan<'a>(
+    value: &'a Value,
+    params: &Value,
+    entries: &HashMap<String, crate::hidden::EntryMeta>,
+) -> Option<&'a Vec<Value>> {
+    let of = |key: &str| value.get(key).and_then(Value::as_str);
+    let event = of("target_event_id")?;
+    let asked = params.get("event_id").and_then(Value::as_str);
+    let plan = value.get("plan")?.as_array()?;
+    let is_one = match of("status")? {
+        "ready" => !plan.is_empty(),
+        "conflict" | "rejected" => true,
+        _ => false,
+    };
+    let is_known = |id: &str| entries.contains_key(id);
+    let has_entry = |op: &Value| op.get("id").and_then(Value::as_str).is_some_and(is_known);
+    let mut ids = HashSet::new();
+    all_ids(value, &mut ids);
+    // An event that is not there is named as the entity of the conflict, too.
+    let mut ids = ids.iter().filter(|id| is_ulid(id) && *id != event);
+    let is_open = asked.is_none_or(|asked| asked == event)
+        && plan.iter().all(has_entry)
+        && ids.all(|id| is_known(id));
+    (is_one && is_open).then_some(plan)
+}
+
+/// Whether nothing a graph reversal's preview names or quotes is left out, ever was, or is
+/// unknown here.
+///
+/// It asks the same of every id, wherever it stands: a field somebody adds names an id
+/// like any other.
+fn graph_preview_is_open(
+    value: &Value,
+    params: &Value,
+    hidden: &Hidden,
+    replica: &dyn Replica,
+) -> Result<bool, ReplicaError> {
+    let Ok(preview) = serde_json::from_value::<Preview>(value.clone()) else {
+        return Ok(false);
+    };
+    let event = preview.target_event_id.as_str();
+    let asked = params.get("event_id").and_then(Value::as_str);
+    if asked.is_some_and(|asked| asked != event) || marks(value) {
+        return Ok(false);
+    }
+    let (ops, retained) = match &preview.plan {
+        Some(plan) if plan.target_event_id == event => (&plan.ops[..], &plan.retained[..]),
+        None if preview.outcome == PreviewOutcome::Rejected => (&[][..], &[][..]),
+        _ => return Ok(false),
+    };
+    // A relation or a text the event made or ended may be in no row here. It is known by the
+    // nodes it belongs to, which stand beside it.
+    let mut placed: HashSet<&str> = HashSet::new();
+    // The nodes some words of which are in it.
+    let mut quoted: HashSet<String> = HashSet::new();
+    let images = ops.iter().flat_map(|op| {
+        let sides = [&op.before_value, &op.after_value].into_iter().flatten();
+        sides.map(|image| (op.entity_id.as_deref(), image))
+    });
+    for (id, image) in images.chain(retained.iter().map(|image| (None, image))) {
+        let of = |key: &str| image.get(key).and_then(Value::as_str);
+        if ["from_id", "to_id", "node_id", "owner_node_id"]
+            .into_iter()
+            .any(|key| of(key).is_some())
+        {
+            placed.extend(id.into_iter().chain(of("id")));
+        }
+        quoted.extend(of("owner_node_id").map(str::to_owned));
+    }
+    let nodes = ops.iter().filter(|op| op.entity_type == EntityType::Node);
+    quoted.extend(nodes.filter_map(|op| op.entity_id.clone()));
+
+    let (mut named, mut own) = (HashSet::new(), HashSet::new());
+    ids_apart(value, &mut named, &mut own);
+    named.retain(|id| is_ulid(id) && id != event && !placed.contains(id.as_str()));
+    // What a person wrote into a note's properties may hold ids of anything, a recording's session
+    // among them. They need not be known here, but none of what is left out may be told by them.
+    own.retain(|id| hidden.meta.known.contains(id) || hidden.meta.known_tags.contains(id));
+    named.extend(own);
+    let meta = &hidden.meta;
+    let mut elsewhere: HashSet<String> = named
+        .iter()
+        .filter(|id| !meta.known.contains(*id) && !meta.known_tags.contains(*id))
+        .cloned()
+        .collect();
+    for (table, sides) in [
+        ("kg_edges", &["from_id", "to_id"][..]),
+        ("kg_contents", &["owner_node_id"][..]),
+    ] {
+        if elsewhere.is_empty() || !meta.columns.contains_key(table) {
+            continue;
+        }
+        cancel::check()?;
+        let rows = replica.query(
+            &format!(
+                "SELECT id, {} FROM {table} WHERE id IN (SELECT value FROM json_each(?1))",
+                sides.join(", ")
+            ),
+            &[json!(json!(elsewhere).to_string())],
+        )?;
+        for row in rows {
+            let of = |key: &str| row.get(key).and_then(Value::as_str);
+            let ends: Vec<String> = sides
+                .iter()
+                .filter_map(|side| of(side))
+                .map(str::to_owned)
+                .collect();
+            if let (true, Some(id)) = (ends.iter().all(|end| meta.known.contains(end)), of("id")) {
+                elsewhere.remove(id);
+            }
+            if table == "kg_contents" {
+                quoted.extend(ends.iter().cloned());
+            }
+            named.extend(ends);
+        }
+    }
+    let is_out = |id: &String| {
+        hidden.nodes.contains(id)
+            || hidden.entries.contains(id)
+            || hidden.tags.contains(id)
+            || hidden.marks.contains(id)
+    };
+    // The words of a folder with something left out in it may tell of that, whoever wrote them.
+    if !elsewhere.is_empty()
+        || named.iter().any(is_out)
+        || quoted.iter().any(|id| hidden.holding.contains(id))
+    {
+        return Ok(false);
+    }
+    named.extend(quoted);
+    Ok(!once_marked(hidden, &named, replica)?)
+}
+
+/// The refusal of what could not be looked at to its end: nobody said that it is private.
+fn unread(message: &str) -> ReplicaError {
+    ReplicaError::Remote {
+        code: crate::UNREAD.to_owned(),
+        message: message.to_owned(),
+        retryable: true,
+    }
+}
+
+/// Every id in `value`: `own` are those in the properties a note's own text gave its node.
+fn ids_apart(value: &Value, named: &mut HashSet<String>, own: &mut HashSet<String>) {
+    match value {
+        Value::Object(fields) => fields.iter().for_each(|(key, value)| match value {
+            Value::Object(properties) if key == "properties" => {
+                for (key, value) in properties {
+                    if key == NOTES_OWN {
+                        all_ids(value, own);
+                    } else {
+                        all_ids(value, named);
+                    }
+                }
+            }
+            _ => ids_apart(value, named, own),
+        }),
+        Value::Array(all) => all.iter().for_each(|value| ids_apart(value, named, own)),
+        _ => all_ids(value, named),
+    }
+}
+
+/// Whether one of `nodes` ever had the mark, as the events here tell.
+fn once_marked(
+    hidden: &Hidden,
+    nodes: &HashSet<String>,
+    replica: &dyn Replica,
+) -> Result<bool, ReplicaError> {
+    if hidden.marks.is_empty()
+        || nodes.is_empty()
+        || !hidden.meta.columns.contains_key("kg_event_ops")
+    {
+        return Ok(false);
+    }
+    cancel::check()?;
+    let rows = replica.query(
+        "SELECT 1 FROM kg_event_ops \
+         WHERE entity_type = 'node_tag' \
+           AND json_valid(coalesce(after_value, before_value)) \
+           AND json_extract(coalesce(after_value, before_value), '$.tag_id') \
+               IN (SELECT value FROM json_each(?1)) \
+           AND json_extract(coalesce(after_value, before_value), '$.node_id') \
+               IN (SELECT value FROM json_each(?2)) \
+         LIMIT 1",
+        &[
+            json!(json!(hidden.marks).to_string()),
+            json!(json!(nodes).to_string()),
+        ],
+    )?;
+    Ok(!rows.is_empty())
 }

@@ -17,6 +17,7 @@ import type {
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { leafKey } from "@/lib/leaf-key";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
 import { givesFocusBack } from "@/lib/places/question-focus";
 import { currentPlaceViewActionId } from "@/lib/places/requested-place";
@@ -66,8 +67,7 @@ const SYNTH = new Set(["", SEARCH_STONE, "journey-place", "journey-came-from"]);
 const isSamePlace = (a: Place, b: Place): boolean =>
   a.drive.server === b.drive.server && a.drive.domain === b.drive.domain && a.id === b.id;
 
-export const leafKeyOf = (leaf: OpenLeaf): string =>
-  `${leaf.place.drive.server}\0${leaf.place.drive.domain}\0${leaf.place.id}`;
+export const leafKeyOf: (leaf: OpenLeaf) => string = leafKey;
 
 export const askFileHint = (domain: string, linux: boolean): string =>
   askAboutHint({ domain, linux });
@@ -174,6 +174,8 @@ export interface AskCancellationState {
   awaitingLeave: boolean;
   modalOpen: boolean;
   modalEverOpened: boolean;
+  /** The map gave the focus back once a question was gone: where it lies now is not the person's choice. */
+  focusGiven: boolean;
   expectedFocus: Element | null;
 }
 
@@ -756,6 +758,7 @@ export function launchCapturedAsk(
     awaitingLeave: false,
     modalOpen: false,
     modalEverOpened: false,
+    focusGiven: false,
     expectedFocus: press.startActive,
   };
   let pendingMenuRestore: HTMLElement | null = press.fromMenu ? press.menuRestore : null;
@@ -845,9 +848,11 @@ export function launchCapturedAsk(
       pendingMenuRestore = null;
       return;
     }
-    // The question was answered and is gone: from here on the stone has the focus.
-    if (state.modalEverOpened && givesFocusBack() && event.target instanceof Element) {
+    // A question is gone, this Ask's own or the one closed just before it: from here on the stone has
+    // the focus, and nobody moved.
+    if (givesFocusBack() && event.target instanceof Element) {
       state.expectedFocus = event.target;
+      state.focusGiven = true;
       return;
     }
     if (event.target !== state.expectedFocus) {
@@ -855,7 +860,7 @@ export function launchCapturedAsk(
     }
   };
   const onFocusOut = (event: FocusEvent) => {
-    if (state.modalOpen || (state.modalEverOpened && givesFocusBack())) return;
+    if (state.modalOpen || givesFocusBack()) return;
     const next = event.relatedTarget;
     if (next !== null) {
       if (state.awaitingLeave && isModalElement(next)) {
@@ -1189,7 +1194,7 @@ export function runAskDispatch(
     return true;
   };
 
-  if (!checkTarget(cur, true)) {
+  if (!checkTarget(cur, !state.focusGiven)) {
     abort();
     return;
   }
@@ -1199,7 +1204,7 @@ export function runAskDispatch(
     const liveNow = host.live.current;
     return (
       checkEnvironment(liveNow, expectedEditVersion, !state.modalEverOpened) &&
-      checkTarget(liveNow, !state.modalEverOpened)
+      checkTarget(liveNow, !state.modalEverOpened && !state.focusGiven)
     );
   };
   control?.registerValidator?.(isCurrent);
