@@ -147,6 +147,7 @@ afterEach(() => {
   cleanup();
   clearMocks();
   riverFailureStore.getState().setFailed(false);
+  riverGroundStore.setState({ search: null });
   clearWindowPlace();
   homeStore.getState().reset();
   resetPanelsStoreForTest();
@@ -160,14 +161,23 @@ afterEach(() => {
 });
 
 describe("a view over the map", () => {
-  it("is one mount of the map before, during and after, with the focus back on the row", async () => {
+  it.each([
+    ["beside the side menu", true],
+    ["without the side menu, as on a device where nobody chose", false],
+  ])("is one mount of the map before, during and after, with the focus back on the row, %s", async (_, shown) => {
+    const menu = () => screen.queryByRole("navigation", { name: "Views" }) !== null;
+    sideMenuStore.setState({ shown });
     render(<AppShell />);
     go("journey");
+    // The map says that its bar stands.
+    act(() => riverGroundStore.setState({ search: () => {} }));
+    expect(menu()).toBe(shown);
     const row = screen.getByRole("button", { name: "Open Sync" });
     row.focus();
     fireEvent.click(row);
     await inRoom();
     expect(view()).toBe("sync");
+    expect(menu()).toBe(shown);
     expect(roomBox()).toHaveStyle({ width: "720px" });
     expect(screen.getByRole("heading", { name: "Sync" })).toHaveFocus();
     fireEvent.keyDown(screen.getByRole("heading", { name: "Sync" }), {
@@ -180,6 +190,7 @@ describe("a view over the map", () => {
     expect(row.isConnected).toBe(true);
     expect(roomBox()).toBeNull();
     expect(map.mounts).toBe(1);
+    expect(menu()).toBe(shown);
   });
 
   it("gives the focus back to what opened it by the menu's River as well", async () => {

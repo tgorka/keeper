@@ -638,7 +638,11 @@ describe("App", () => {
     resetA2uiAppForTest();
   });
 
-  it("lands on the river on a first desktop start (C1-REQ-08, C1-REQ-10)", async () => {
+  it.each([
+    ["beside the side menu", true],
+    ["and without the side menu, as nobody has asked for it", false],
+  ])("lands on the river on a first desktop start (C1-REQ-08, C1-REQ-10), %s", async (_, shown) => {
+    sideMenuStore.setState({ shown });
     mockCapabilities.mockResolvedValue({ ...DEFAULT_CAPABILITIES, trayIcon: true });
     mockStartViewGet.mockResolvedValue("journey");
     accountsStore.getState().addAccount(account);
@@ -646,7 +650,10 @@ describe("App", () => {
     render(<App />);
 
     await waitFor(() => expect(primaryViewStore.getState().view).toBe("journey"));
-    expect(screen.getByRole("button", { name: "River" })).toHaveAttribute("aria-current", "page");
+    if (shown)
+      expect(screen.getByRole("button", { name: "River" })).toHaveAttribute("aria-current", "page");
+    else expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+    expect(document.querySelector("[data-river-state]")).not.toBeNull();
   });
 
   it("keeps closed-at-boot dialogs unmounted until opened and lazy-mounts them on demand", async () => {

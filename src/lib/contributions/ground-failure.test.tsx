@@ -217,6 +217,26 @@ describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
     unsubscribe();
   });
 
+  // Before the room has loaded once: it is asked for no more then.
+  it("has the menu at once beside a view whose room did not load, and hides it with that view", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    roomChunk.failNext = 1;
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    render(<AppShell />);
+    await screen.findByRole("button", { name: /^Ping map/ });
+    act(() => riverGroundStore.setState({ search: () => {} }));
+    const nav = () => screen.queryByRole("navigation", { name: "Views" });
+    expect(nav()).toBeNull();
+    act(() => primaryViewStore.getState().setView("sync"));
+    expect(await screen.findByText("The queue")).toBeInTheDocument();
+    await waitFor(() => expect(document.querySelector('[data-slot="ground"]')).toBeNull());
+    expect(document.querySelector(".room")).toBeNull();
+    expect(nav()).toBeInTheDocument();
+    fireEvent.click(within(nav() as HTMLElement).getByRole("button", { name: "River" }));
+    expect(await screen.findByRole("button", { name: /^Ping map/ })).toBeInTheDocument();
+    expect(nav()).toBeNull();
+  });
+
   it("draws the view without a room when that did not load, and asks for it again the next time", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const loadsBefore = roomChunk.loads;
@@ -344,21 +364,6 @@ describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
     expect(nav()).toBeInTheDocument();
     vi.useRealTimers();
     act(() => riverGroundStore.setState({ search: () => {} }));
-    expect(nav()).toBeNull();
-  });
-
-  it("shows the menu at once beside a view whose room did not come, and hides it with that view", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const bar = () => riverGroundStore.setState({ search: () => {} });
-    primaryViewStore.setState({ view: RIVER_VIEW });
-    render(<AppShell />);
-    await screen.findByRole("button", { name: /^Ping map/ });
-    act(bar);
-    const nav = () => screen.queryByRole("navigation", { name: "Views" });
-    expect(nav()).toBeNull();
-    act(() => riverGroundStore.setState({ roomless: true }));
-    expect(nav()).toBeInTheDocument();
-    act(() => riverGroundStore.setState({ roomless: false }));
     expect(nav()).toBeNull();
   });
 });
