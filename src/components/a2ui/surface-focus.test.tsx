@@ -19,6 +19,12 @@ const NOTE = {
   label: "Note",
   value: { "@path": "/draft/note" },
 };
+const PLACE = {
+  id: "place",
+  component: "TextField",
+  label: "Place",
+  value: { "@path": "/draft/place" },
+};
 const SEND = {
   id: "send",
   component: "Button",
@@ -52,6 +58,11 @@ let store: ReturnType<typeof createMemoryA2uiTransport>;
 async function open(components: Parts, state: Record<string, unknown> = {}) {
   store = createMemoryA2uiTransport();
   store.agent.upsert(ID, { components, state });
+  await shows();
+}
+
+/** The panel under keeper's bar, over what `store` holds. */
+async function shows() {
   resetA2uiAppForTest(store.transport);
   mirror = createA2uiMirror(store.transport, { report: vi.fn() });
   mirror.start();
@@ -229,6 +240,74 @@ describe("an input method that is open", () => {
     expect(field()).toHaveFocus();
     expect(field().value).toBe("蚊");
     expect(screen.getByLabelText("High")).toBeInTheDocument();
+  });
+
+  /** The person composes a word while the store's answers wait for `answers`; an agent redraws meanwhile. */
+  async function composes(kept: Record<string, unknown>) {
+    let answers = () => {};
+    const gate = new Promise<void>((resolve) => {
+      answers = resolve;
+    });
+    store = createMemoryA2uiTransport();
+    const { call } = store.transport;
+    vi.spyOn(store.transport, "call").mockImplementation((async (
+      operation: never,
+      input: never,
+    ) => {
+      if (operation === "a2ui.typed_get") await gate;
+      return call(operation, input);
+    }) as never);
+    const parts = drawing(NOTE, PLACE);
+    store.agent.upsert(ID, { components: parts });
+    store.seedTyped(ID, kept);
+    await shows();
+    const input = typeIn("ka", 2);
+    fireEvent.compositionStart(input);
+    await draw(drawing(PLACE, NOTE, TICK));
+    expect(field()).toBe(input);
+    return { input, answers: () => act(async () => answers()) };
+  }
+  const over = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+
+  it("loses no word where the text kept from before comes while the drawing waits", async () => {
+    const { input, answers } = await composes({ "/draft/place": "North hide" });
+    await answers();
+    expect(field()).toBe(input);
+    expect(field("Place").value).toBe("North hide");
+    fireEvent.change(input, { target: { value: "KAWA" } });
+    fireEvent.compositionEnd(input);
+    fireEvent.change(input, { target: { value: "川" } });
+    await over();
+    expect(screen.getByLabelText("Seen")).toBeInTheDocument();
+    expect([field().value, field("Place").value]).toEqual(["川", "North hide"]);
+    expect(field()).toHaveFocus();
+    // Every word once, and none that stood there on the way.
+    await act(async () => expect(await mirror.flushTyped(ID)).toBe(true));
+    expect(store.peekTyped(ID)).toEqual({ "/draft/note": "川", "/draft/place": "North hide" });
+    fireEvent.change(field(), { target: { value: "川を" } });
+    await act(async () => void (await mirror.flushTyped(ID)));
+    expect(store.peekTyped(ID)).toEqual({ "/draft/note": "川を", "/draft/place": "North hide" });
+  });
+
+  it.each([
+    ["another person signs in", () => store.setOwner("somebody else")],
+    ["keeper locks", () => store.setLocked(true)],
+  ])("leaves no text on the screen where %s while the drawing waits", async (_, comes) => {
+    const { input, answers } = await composes({});
+    await answers();
+    fireEvent.change(input, { target: { value: "a private word" } });
+    comes();
+    await act(async () => mirror.invalidateAccount());
+    expect(field()).toBe(input);
+    expect(input.value).toBe("");
+    fireEvent.compositionEnd(input);
+    await over();
+    expect(field()).not.toBe(input);
+    expect(field().value).toBe("");
+    expect(store.peekTyped(ID, "somebody else")).toBeNull();
   });
 
   it("holds no redraw up once the person left the field, though nothing said that it is over", async () => {

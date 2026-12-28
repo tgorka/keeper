@@ -186,6 +186,17 @@ export function useSurfaceSession(
       }
     };
 
+    /** The components on the screen. While a redraw waits the mirror has others already. */
+    let drawn: readonly Record<string, unknown>[] = [];
+    /** `draft` as the fields on the screen are bound to it. */
+    const shaped = (draft: unknown) =>
+      prepareSurfaceDraft(
+        draft,
+        mixedDraftContainersOf(drawn),
+        isNumericDraftRoot(drawn),
+        draftContainerKindsOf(drawn),
+      );
+
     /** Draws the surface as the mirror holds it, then the person's draft over it. */
     const build = (): string[] => {
       detachDraft();
@@ -198,19 +209,9 @@ export function useSurfaceSession(
         process([{ version: "1.0", deleteSurface: { surfaceId } }]);
       }
       const errors = process(mirror.replay(surfaceId));
-      const entry = mirror.store.getState().surfaces[surfaceId];
-      const mixed =
-        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
-      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
-      const containerKinds =
-        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
+      drawn = mirror.store.getState().surfaces[surfaceId]?.components ?? [];
       appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
-      const draft = prepareSurfaceDraft(
-        mirror.draft(surfaceId),
-        mixed,
-        numericRoot,
-        containerKinds,
-      );
+      const draft = shaped(mirror.draft(surfaceId));
       if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
         applyingHydratedDraft = true;
         try {
@@ -311,19 +312,13 @@ export function useSurfaceSession(
     });
 
     const unlistenHydrated = mirror.onDraftHydrated(surfaceId, (hydrated) => {
-      if (disposed || waits !== null || processor.getSurface(surfaceId) === undefined) {
+      if (disposed || processor.getSurface(surfaceId) === undefined) {
         return;
       }
+      // Also while a redraw waits for a word: text that was kept has come, or what stands there is another
+      // person's by now. The mirror takes nothing more that is typed over a draft from before.
       appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? appliedDraftGen;
-      const entry = mirror.store.getState().surfaces[surfaceId];
-      const mixed =
-        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
-      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
-      const containerKinds =
-        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
-      const nextDraft =
-        prepareSurfaceDraft(hydrated, mixed, numericRoot, containerKinds) ??
-        (numericRoot ? [] : {});
+      const nextDraft = shaped(hydrated) ?? (isNumericDraftRoot(drawn) ? [] : {});
       applyingHydratedDraft = true;
       try {
         process([
