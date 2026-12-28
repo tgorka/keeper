@@ -100,27 +100,25 @@ export const LateDraftsPlace = laterFeed(
   async () => ({ default: (await import("./drafts")).DraftsPlace }),
   useDraftsWanted,
 );
-/** On a computer, once the map has drawn: whether a change waits only its own code can ask. */
-const useChangesWanted = (_given: object, drawn: boolean): boolean =>
-  usePlatformStore((s) => s.disclosure === null) && drawn;
-export const LateChangesPlace = laterFeed(
-  CHANGES_SIGN,
-  async () => ({ default: (await import("./changes")).ChangesPlace }),
-  useChangesWanted,
-  true,
-);
 const useSettingsWanted = (): boolean => !useHiddenViews().includes("settings");
 export const LateSettingsPlace = laterFeed(
   SETTINGS_SIGN,
   async () => ({ default: (await import("./settings")).SettingsPlace }),
   useSettingsWanted,
 );
-/** Where keeper has windows to list: a phone has one, and no command that lists it. */
-const useHasWindows = (): boolean => usePlatformStore((s) => s.disclosure === null);
+/** On a computer: a phone has one window and no command that lists it, and no program that proposes a change. */
+const useOnComputer = (): boolean => usePlatformStore((s) => s.disclosure === null);
 export const LateWindowsPlace = laterFeed(
   WINDOWS_SIGN,
   async () => ({ default: (await import("./windows")).WindowsPlace }),
-  useHasWindows,
+  useOnComputer,
+);
+/** Quiet while it loads: whether a change waits only its own code can ask. */
+export const LateChangesPlace = laterFeed(
+  CHANGES_SIGN,
+  async () => ({ default: (await import("./changes")).ChangesPlace }),
+  useOnComputer,
+  true,
 );
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
