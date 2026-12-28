@@ -11078,6 +11078,12 @@ const mockGraphHandlers: typeof graphHandlers = {
     const node = keeperbookNode(String(payload.entryId ?? ""));
     return node === null ? graphHandlers.graph_node_of_entry(payload) : { node: { id: node } };
   },
+  files_node_of_entry: (payload: Record<string, unknown>) => {
+    const node = keeperbookNode(String(payload.entryId ?? ""));
+    return node === null
+      ? null
+      : { id: node, kind: "Resource", title: "", lifecycle: "active", titleGenerated: false };
+  },
 } as typeof graphHandlers;
 const a2uiFake = createMemoryA2uiTransport();
 const coreWatches = new Map<number, () => void>();

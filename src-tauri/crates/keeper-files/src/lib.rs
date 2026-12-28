@@ -323,6 +323,8 @@ pub(crate) struct LayoutLocks {
     /// written anew or gone.
     #[cfg(feature = "module")]
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
+    /// The waiting puts that failed since this process began, by request.
+    pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
 }
 
 /// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
@@ -415,6 +417,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 live: Mutex::new(HashMap::new()),
                 #[cfg(feature = "module")]
                 bringing: Mutex::new(HashMap::new()),
+                trouble: Mutex::new(HashMap::new()),
             })
         })
         .clone()
