@@ -2757,7 +2757,7 @@ export default function RiverView({
       return null;
     }
     const may = () => typeof open !== "function" || open();
-    // Asked before anything of theirs is left, and again where time has passed: a file may think long.
+    // Asked before anything of theirs is left, and again wherever time has passed.
     if (!may()) return null;
     const { node, path } = state.hit;
     // An address outside keeper is opened by a press alone, and here nobody pressed it.
@@ -2782,45 +2782,48 @@ export default function RiverView({
         }
         done(located);
       };
-      file.leave(
-        () => {
-          const liveFrame = frameRef.current;
-          if (liveFrame === null || asked !== walk.ticket() || !may()) {
-            resolve(null);
-            return;
-          }
-          const { hit, drive } = state;
-          const targetDriveKey = driveKey(drive);
-          const hiddenBefore = shownHiddenRef.current.includes(targetDriveKey);
-          const folder = hit.node.kind === "Collection";
-          const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-          const there = isStone(atlasRef.current, liveFrame.focus, to);
-          const rawPlace = atlasRef.current
-            ?.placesOf(hit.node.id)
-            .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
-          const located: LocatedRiverNode = {
-            server: drive.server,
-            domain: drive.domain,
-            node: rawPlace?.id ?? hit.node.id,
-            title: hit.node.title,
+      const stays = () => resolve(null);
+      const go = () => {
+        const liveFrame = frameRef.current;
+        if (liveFrame === null || asked !== walk.ticket()) return stays();
+        const { hit, drive } = state;
+        const targetDriveKey = driveKey(drive);
+        const hiddenBefore = shownHiddenRef.current.includes(targetDriveKey);
+        const folder = hit.node.kind === "Collection";
+        const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
+        const there = isStone(atlasRef.current, liveFrame.focus, to);
+        const rawPlace = atlasRef.current
+          ?.placesOf(hit.node.id)
+          .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
+        const located: LocatedRiverNode = {
+          server: drive.server,
+          domain: drive.domain,
+          node: rawPlace?.id ?? hit.node.id,
+          title: hit.node.title,
+        };
+        navigateToNode(state);
+        // A file is opened once the map has drawn that the one before it is gone: Back leads by both.
+        const at = there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current;
+        if (at && !opens) {
+          resolve(located);
+        } else {
+          awaitingNodeArrival.current = {
+            targetId: to,
+            driveKey: targetDriveKey,
+            ticket: walk.ticket(),
+            located,
+            resolve,
           };
-          navigateToNode(state);
-          // A file is opened once the map has drawn that the one before it is gone: Back leads by both.
-          const at = there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current;
-          if (at && !opens) {
-            resolve(located);
-          } else {
-            awaitingNodeArrival.current = {
-              targetId: to,
-              driveKey: targetDriveKey,
-              ticket: walk.ticket(),
-              located,
-              resolve,
-            };
-          }
-        },
-        () => resolve(null),
-      );
+        }
+      };
+      const door = file.door.current;
+      if (door === null) go();
+      // It may think long, and they may write in it by then: it is closed only once it is sure they go.
+      else
+        door.ask(
+          () => (asked === walk.ticket() && may() ? door.closeApproved(go) : stays()),
+          stays,
+        );
     });
   };
   const goNodeLink = async (

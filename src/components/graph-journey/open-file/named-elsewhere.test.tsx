@@ -194,12 +194,12 @@ it("opens nothing for whoever asked, once they may not be moved", async () => {
   expect(screen.getByRole("heading", { name: "Messages" })).toBeInTheDocument();
 
   // Asked again before the file opens: they are at its folder by then, and there it ends.
-  may.mockReset().mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+  may.mockReset().mockReturnValueOnce(true).mockReturnValue(false);
   act(() => {
     landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-0"), { open: may });
   });
   await screen.findByRole("list", { name: "Notes entries" });
-  await waitFor(() => expect(may).toHaveBeenCalledTimes(3));
+  await waitFor(() => expect(may).toHaveBeenCalledTimes(2));
   await settle();
   expect(leaf()).toBeNull();
 });
@@ -215,5 +215,15 @@ it("leaves the file they are in alone when what was shown may not move them", as
   await waitFor(() => expect(may).toHaveBeenCalledOnce());
   await settle();
   expect(mayGo).not.toHaveBeenCalled();
+  expect(leaf()).toHaveTextContent("f-notes-0");
+
+  // Nor is it closed for nothing where they begin to write in it while it is asked.
+  may.mockReset().mockReturnValueOnce(true).mockReturnValue(false);
+  act(() => {
+    landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-1"), { open: may });
+  });
+  await waitFor(() => expect(may).toHaveBeenCalledTimes(2));
+  await settle();
+  expect(mayGo).toHaveBeenCalledOnce();
   expect(leaf()).toHaveTextContent("f-notes-0");
 });

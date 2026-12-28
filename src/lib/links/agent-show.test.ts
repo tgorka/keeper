@@ -12,6 +12,7 @@ import {
 } from "@/lib/links/agent-show";
 import { asking } from "@/lib/open-entry";
 import {
+  type LocatedRiverNode,
   requestedNodeStore,
   requestRiverNode,
   resetRequestedPlaceForTest,
@@ -52,6 +53,37 @@ const knownPath = (seq: number): WindowShowEvent => ({
   folder: "docs",
   entryId: "e-1",
 });
+/** The map of this window, which goes where it is told to when it is told to. */
+function map() {
+  let arrive = (_: LocatedRiverNode | null) => {};
+  const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(
+    () =>
+      new Promise((resolve) => {
+        arrive = resolve;
+      }),
+  );
+  let turn = 1;
+  const walk = { current: { ticket: () => turn } };
+  const { unmount } = renderHook(() => useRequestedNode(goNode, false, undefined, walk));
+  const at = { server: "https://hq.example", domain: "alpha", node: "n-1", title: "plan" };
+  return {
+    goNode,
+    unmount,
+    /** Whether the file asked for last may still open. */
+    may: () => (goNode.mock.lastCall?.[2] as () => boolean)(),
+    /** They take a step of their own. */
+    step: () => {
+      turn += 1;
+    },
+    arrive: (located: LocatedRiverNode | null = at) => act(async () => arrive(located)),
+  };
+}
+/** They begin to write. */
+function writing(): HTMLElement {
+  const field = document.body.appendChild(document.createElement("textarea"));
+  field.focus();
+  return field;
+}
 /** Its folder answers when told to. */
 function slowFolder() {
   let answer = () => {};
@@ -281,10 +313,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     });
 
     it.each<[string, () => void]>([
-      [
-        "began to write",
-        () => document.body.appendChild(document.createElement("textarea")).focus(),
-      ],
+      ["began to write", () => void writing()],
       ["went elsewhere", () => primaryViewStore.setState({ view: "settings" })],
       ["asked for something themselves", () => void asking()],
     ])("waits for a person who %s meanwhile", async (_, meanwhile) => {
@@ -329,28 +358,20 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     });
 
     it("gives way to a newer show, on the map too, and never takes the place of one that waits", async () => {
-      const walk = { ticket: () => turn, press: () => ++turn };
-      let turn = 1;
-      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
-      const { unmount } = renderHook(() =>
-        useRequestedNode(goNode, false, undefined, { current: walk }),
-      );
+      const { goNode, may, unmount } = map();
       const answer = slowFolder();
       agentShowStore.getState().receive(knownPath(1));
       await answer();
-      const may = goNode.mock.calls[0][2];
-      expect(may).toBeTypeOf("function");
-      expect((may as () => boolean)()).toBe(true);
+      expect(may()).toBe(true);
 
-      // The first is on its way over the map: the second stops it, and is shown itself.
+      // The first is on its way over the map: it opens nothing any more, and the second is shown itself.
       const next = slowFolder();
       agentShowStore.getState().receive(knownPath(2));
-      expect(turn).toBe(2);
-      expect((may as () => boolean)()).toBe(false);
+      expect(may()).toBe(false);
 
       // While its folder is read a third comes that may only wait, and the person begins to write.
       agentShowStore.getState().receive({ ...knownPath(3), bringForward: false });
-      document.body.appendChild(document.createElement("textarea")).focus();
+      writing();
       await next();
       expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 3 } });
       expect(goNode).toHaveBeenCalledOnce();
@@ -358,76 +379,105 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     });
 
     it("drops nothing the person asked for since, however its own show ended", async () => {
-      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
-      const walk = { ticket: () => turn, press: () => ++turn };
-      let turn = 1;
-      const { unmount } = renderHook(() =>
-        useRequestedNode(goNode, false, undefined, { current: walk }),
-      );
+      const { goNode, unmount } = map();
       const answer = slowFolder();
       agentShowStore.getState().receive(knownPath(1));
       await answer();
       expect(goNode).toHaveBeenCalledOnce();
 
       // A link of theirs takes its place on the map. The next show leaves that alone.
-      const onArrive = vi.fn();
-      act(() => requestRiverNode("keeper://d/alpha/node/theirs", { onArrive }));
+      act(() => requestRiverNode("keeper://d/alpha/node/theirs", { onArrive: vi.fn() }));
       const { seq } = requestedNodeStore.getState();
       slowFolder();
       agentShowStore.getState().receive(knownPath(2));
       expect(requestedNodeStore.getState().seq).toBe(seq);
-      expect(turn).toBe(1);
       unmount();
     });
 
-    it("leads back to where they were when it was let go on after it had stopped", async () => {
-      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
-      const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+    it.each<[string, PrimaryView, (river: ReturnType<typeof map>) => void]>([
+      ["stayed where it stopped", "notes", () => {}],
+      [
+        "went to another view since",
+        "settings",
+        () => primaryViewStore.setState({ view: "settings" }),
+      ],
+      ["took a step on the map since", RIVER_VIEW, ({ step }) => step()],
+    ])("let go on after it stopped, leads whoever %s back to %s", async (_, back, meanwhile) => {
+      const river = map();
       const answer = slowFolder();
       agentShowStore.getState().receive(knownPath(1));
       await answer();
       expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
-      const field = document.body.appendChild(document.createElement("textarea"));
-      field.focus();
-      expect((goNode.mock.calls[0][2] as () => boolean)()).toBe(false);
-      expect(agentShowStore.getState()).toMatchObject({
-        waiting: { seq: 1 },
-        returnTo: { view: "notes" },
-      });
+      const field = writing();
+      expect(river.may()).toBe(false);
+      await river.arrive(null);
+      expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 1 } });
 
-      // Done with it, they are where they are; let go on, it leads back to Notes.
       field.blur();
+      meanwhile(river);
       const again = slowFolder();
       agentShowStore.getState().apply(knownPath(1));
       await again();
-      expect(agentShowStore.getState().returnTo).toMatchObject({ view: "notes" });
+      await river.arrive();
+      expect(agentShowStore.getState()).toMatchObject({
+        active: { seq: 1 },
+        waiting: null,
+        returnTo: { view: back },
+      });
+      river.unmount();
+    });
+
+    it("is not shown once it was put away, also while it is on its way", async () => {
+      const { goNode, may, unmount } = map();
+      agentShowStore.getState().receive({ ...knownPath(1), bringForward: false });
+      const answer = slowFolder();
+      agentShowStore.getState().apply(knownPath(1));
       agentShowStore.getState().dismissWaiting();
+      await answer();
       expect(agentShowStore.getState()).toMatchObject({ waiting: null, returnTo: null });
-      expect((goNode.mock.lastCall?.[2] as () => boolean)()).toBe(false);
+      expect(goNode).not.toHaveBeenCalled();
+
+      agentShowStore.getState().receive({ ...knownPath(2), bringForward: false });
+      const again = slowFolder();
+      agentShowStore.getState().apply(knownPath(2));
+      await again();
+      expect(may()).toBe(true);
+      agentShowStore.getState().dismissWaiting();
+      expect(may()).toBe(false);
       unmount();
     });
 
-    it("goes on when the show before it is put away", async () => {
-      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
-      const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+    it("goes on when the show before it is put away, and leaves nothing behind where it fails", async () => {
+      const river = map();
       agentShowStore.getState().receive(nodeEvent({ seq: 1 }));
       const answer = slowFolder();
       agentShowStore.getState().receive(knownPath(2));
-      await answer();
       agentShowStore.getState().dismissActive();
-      expect(agentShowStore.getState().active).toBeNull();
-      expect((goNode.mock.calls[0][2] as () => boolean)()).toBe(true);
-      unmount();
+      expect(agentShowStore.getState()).toMatchObject({ active: null, returnTo: null });
+      await answer();
+      expect(river.may()).toBe(true);
+      await river.arrive();
+      // It knows itself where they were before the first.
+      expect(agentShowStore.getState()).toMatchObject({
+        active: { seq: 2 },
+        returnTo: { view: "notes" },
+      });
+
+      const next = slowFolder();
+      agentShowStore.getState().receive(knownPath(3));
+      await next();
+      agentShowStore.getState().dismissActive();
+      await river.arrive(null);
+      expect(agentShowStore.getState()).toMatchObject({ active: null, returnTo: null });
+      river.unmount();
     });
 
     it("lets a person write who begins to on the way over the map", async () => {
-      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
-      const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+      const { may, unmount } = map();
       const answer = slowFolder();
       agentShowStore.getState().receive(knownPath(1));
       await answer();
-      const may = goNode.mock.calls[0][2] as () => boolean;
-      document.body.appendChild(document.createElement("textarea")).focus();
+      writing();
       expect(may()).toBe(false);
       expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 1 } });
       unmount();

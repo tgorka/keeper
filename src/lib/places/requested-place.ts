@@ -80,10 +80,9 @@ export const requestedNodeStore = createStore<RequestedNodeState>()(() => ({
 
 let pendingPlaceMeta: { seq: number; own: boolean; onArrive?: () => void } | null = null;
 let pendingNodeMeta: (RequestRiverNodeOptions & { seq: number }) | null = null;
-/** What the walk of the map in this window tells and is told: the ticket every step takes anew. */
+/** What the walk of the map in this window tells: the ticket every step takes anew. */
 export interface MapTurns {
   ticket(): number;
-  press(): number;
 }
 let turns: { readonly current: MapTurns } | null = null;
 
@@ -92,13 +91,6 @@ export const mapTurn = (): number => turns?.current.ticket() ?? 0;
 
 let inFlightPlaceSeq: number | null = null;
 let inFlightNodeSeq: number | null = null;
-let inFlightNodeOpen: RequestRiverNodeOptions["open"];
-
-/** No request for a node is with the map. */
-function landedNode(): void {
-  inFlightNodeSeq = null;
-  inFlightNodeOpen = undefined;
-}
 
 /** Request that the river map stand on `placeId` as soon as that place is published. */
 export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOptions): void {
@@ -118,7 +110,7 @@ export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOp
 /** Request that the river map travel to a node link (`keeper://d/<domain>/node/<id>`). */
 export function requestRiverNode(link: string, options?: RequestRiverNodeOptions): void {
   forgetRequest();
-  landedNode();
+  inFlightNodeSeq = null;
   requestedNodeStore.setState((state) => {
     const seq = state.seq + 1;
     pendingNodeMeta = options === undefined ? null : { ...options, seq };
@@ -138,21 +130,15 @@ function forgetRequest(): void {
   );
 }
 
-/** Whether the request made with this `open` waits still, or the map is on its way with it. */
-export const nodeRequestStands = (open: () => boolean): boolean =>
-  pendingNodeMeta?.open === open || inFlightNodeOpen === open;
-
-/** That request is not wanted any more. What anybody else asked for since goes on. */
+/** The request made with this `open` is not wanted any more. One the map has taken asks `open` itself. */
 export function forgetNodeRequestOf(open: () => boolean): void {
-  if (!nodeRequestStands(open)) return;
-  forgetNodeRequest();
-  turns?.current.press();
+  if (pendingNodeMeta?.open === open) forgetNodeRequest();
 }
 
 function forgetNodeRequest(): void {
   pendingNodeMeta = null;
   const activeInFlight = inFlightNodeSeq !== null;
-  landedNode();
+  inFlightNodeSeq = null;
   requestedNodeStore.setState(({ link, seq }) =>
     link === null && !activeInFlight ? { link, seq } : { link: null, seq: seq + 1 },
   );
@@ -420,7 +406,6 @@ export function useRequestedNode(
       const meta = pendingNodeMeta?.seq === seq ? pendingNodeMeta : null;
       pendingNodeMeta = null;
       inFlightNodeSeq = seq;
-      inFlightNodeOpen = meta?.open;
       requestedNodeStore.setState({ link: null, seq });
       const missing = meta?.onMissing;
       // Whoever asked for something else meanwhile is not sent to where this one would have led.
@@ -436,7 +421,7 @@ export function useRequestedNode(
           : goNodeRef.current(link, onMissing);
       void going.then(
         (located) => {
-          if (inFlightNodeSeq === seq) landedNode();
+          if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
           if (located !== null) {
             if (
               requestedNodeStore.getState().seq === seq &&
@@ -449,7 +434,7 @@ export function useRequestedNode(
           }
         },
         (error) => {
-          if (inFlightNodeSeq === seq) landedNode();
+          if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
           logFailure("places.requestedNode")(error);
         },
       );
@@ -475,7 +460,7 @@ export function resetRequestedPlaceForTest(): void {
   pendingPlaceMeta = null;
   pendingNodeMeta = null;
   inFlightPlaceSeq = null;
-  landedNode();
+  inFlightNodeSeq = null;
   requestedPlaceStore.setState({ placeId: null, seq: 0 }, true);
   requestedNodeStore.setState({ link: null, seq: 0 });
   turns = null;
