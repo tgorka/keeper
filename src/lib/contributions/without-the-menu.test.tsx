@@ -19,6 +19,8 @@ const kept = vi.hoisted(() => ({
   ofAccount: {} as Record<string, boolean | null>,
   dnd: false,
   refuses: false,
+  /** What the settings files decide. */
+  layers: { tiers: [], faults: [], overrides: [] } as unknown,
 }));
 const write = async (now: Partial<typeof kept>) => {
   if (kept.refuses) throw { code: "x", message: "It was not kept.", retriable: false };
@@ -30,6 +32,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   accountShare: async () => ({ link: "keeper://setup?descriptor=x", qrSvg: null }),
   filesSyncOverview: async () =>
     overviewFixture(domainFixture("garden", { drives: [driveFixture("main")] })),
+  configLayers: async () => kept.layers,
   incognitoGetGlobal: async () => kept.incognito,
   incognitoSetGlobal: vi.fn((on: boolean) => write({ incognito: on })),
   incognitoGetAccount: async (id: string) => kept.ofAccount[id] ?? null,
@@ -65,6 +68,7 @@ import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { configLayersStore } from "@/lib/stores/config-layers";
 import { encryptionStatusStore } from "@/lib/stores/encryption-status";
 import { fullscreenStore } from "@/lib/stores/fullscreen";
 import { homeStore } from "@/lib/stores/home";
@@ -91,7 +95,13 @@ const [alice, bob, carol] = [account("alice"), account("bob"), account("carol", 
 
 onAWideMap();
 beforeEach(() => {
-  Object.assign(kept, { incognito: false, ofAccount: {}, dnd: false, refuses: false });
+  Object.assign(kept, {
+    incognito: false,
+    ofAccount: {},
+    dnd: false,
+    refuses: false,
+    layers: { tiers: [], faults: [], overrides: [] },
+  });
   vi.mocked(signOut).mockClear();
   vi.mocked(deleteAccountArchive).mockClear();
 });
@@ -105,6 +115,7 @@ afterEach(() => {
   verificationStore.getState().close();
   settingsUiStore.getState().setSettingsOpen(false);
   incognitoStore.getState().clear();
+  configLayersStore.setState({ layers: null, error: null });
   fullscreenStore.getState().setFullscreen(false);
 });
 
@@ -291,6 +302,32 @@ describe("each act of the menu's foot, from Options", () => {
     fireEvent.click(everyone());
     await waitFor(() => expect(within(line).getByRole("status")).toHaveTextContent(""));
     expect(kept.incognito).toBe(false);
+  });
+
+  it("offers no change of incognito for everyone that a settings file decides, and says why", async () => {
+    kept.incognito = true;
+    kept.layers = {
+      tiers: [],
+      faults: [],
+      overrides: [
+        {
+          key: "incognito.global",
+          tier: "userGlobal",
+          source: "keeper.toml",
+          path: "/etc/keeper.toml",
+        },
+      ],
+    };
+    await open();
+    await openOptions();
+    const everyone = await group().findByRole("menuitemcheckbox", {
+      name: "Incognito for everyone, Set by a file",
+    });
+    expect(everyone).toBeChecked();
+    vi.mocked(incognitoSetGlobal).mockClear();
+    fireEvent.click(everyone);
+    expect(incognitoSetGlobal).not.toHaveBeenCalled();
+    expect(everyone).toBeChecked();
   });
 
   it("turns Do not disturb on and off, and shows how it stands", async () => {

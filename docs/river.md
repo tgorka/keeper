@@ -95,8 +95,9 @@ recording that runs, with its time and `Stop` (which hears no press in the half 
 there); one that was paused by itself; your keeper account, when you have to sign in again or it was blocked; no connection to your chats; a
 drive that is offline for long, was not read, or has files in
 two versions or not sent; settings that are of yesterday, for your account cannot be reached; incognito for every chat. A press leads there:
-to the account in Settings, or to Chats, which are tried again. **Incognito stays in sight whatever else there is to say**: it stands beside
-the other thing, in words. On an ordinary day nothing stands there. On a map narrower than
+to the account in Settings, or to Chats, which are tried again. Of your account and your chats the map's bar says it in a word (`Sign in`, `Account blocked`, `Offline`); the sentence is in a view's own bar, in
+`Options` and where the pointer rests. **Incognito stays in sight whatever else there is to say**: it stands beside
+the other thing, in words, and beside a recording on a map narrower than 1400 px by its mask. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it, and incognito a second one. A view in full screen has it in
 its own bar, beside `Places`. That button says to who hears the screen how many places need them.
 

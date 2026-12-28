@@ -216,7 +216,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   among the map's items by the entry `part` of its menu. Its rows are the accounts there were at the press, so that none takes another's place
   under the pointer, and it hears no second press of two.
   The filter of Chats stands at the head of the list, by the menu's own groups over the same stores; a filter by account has a chip like the
-  others, for only the menu's row said it was on. The line learned the keeper account and Chats, in the words of the menu's foot.
+  others, for only the menu's row said it was on. The line learned the keeper account and Chats, in the words of the menu's foot; the map's bar has 212 px for them in a window of
+  1440, so there it shows a word of each (`Need.short`) and is called by the sentence.
   **Incognito is never out of sight:** `besideNeed` puts it beside whatever else has the line, and turning it off is shown only once that was
   kept. No connection comes before a sync in trouble, for it goes by itself; a file in two versions may wait for days, and Sync's row and flag
   go on saying it. The menu is as it was and says all of it too.
