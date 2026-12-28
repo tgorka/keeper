@@ -16,6 +16,7 @@ import { useEffect, useId, useState } from "react";
 import { AfterRecordingSwitch } from "@/components/settings/transcription-section";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { savedWhen } from "@/lib/field-marks";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import {
   ensureRecordingSettingsHydrated,
@@ -124,6 +125,7 @@ export function RecordingSettingsControls() {
       <div className="flex items-center justify-between gap-2">
         <Label htmlFor={segmentFieldId}>{SEGMENT_SIZE_LABEL}</Label>
         <Input
+          {...savedWhen(segmentDraft === null)}
           id={segmentFieldId}
           type="number"
           min={RECORDING_SEGMENT_MB_MIN}
@@ -146,6 +148,7 @@ export function RecordingSettingsControls() {
       <div className="flex items-center justify-between gap-2">
         <Label htmlFor={durationFieldId}>{DURATION_CAP_LABEL}</Label>
         <Input
+          {...savedWhen(durationDraft === null)}
           id={durationFieldId}
           type="number"
           min={RECORDING_DURATION_CAP_MINUTES_MIN}

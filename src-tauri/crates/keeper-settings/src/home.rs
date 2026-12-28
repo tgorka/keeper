@@ -185,6 +185,37 @@ impl HomeVm {
                     .any(|drive| drive.kind == DomainKind::General && drive.domain == fault.domain)
         })
     }
+
+    /// This home, with `domain` as one of its drives that nothing could be read
+    /// of, and why.
+    #[must_use]
+    pub fn with_closed(
+        mut self,
+        domain: &str,
+        display_name: &str,
+        kind: DomainKind,
+        why: &str,
+    ) -> HomeVm {
+        self.drives.push(HomeDriveVm {
+            domain: domain.to_owned(),
+            display_name: display_name.to_owned(),
+            kind,
+            purpose: None,
+            links: Vec::new(),
+        });
+        // The organisation is there all the same, and so is the view that says
+        // what became of its drive.
+        if kind == DomainKind::General {
+            self.organisation = Some(display_name.to_owned());
+            self.hidden_views.retain(|view| view != HOME_VIEW);
+        }
+        self.faults.push(HomeFaultVm {
+            domain: domain.to_owned(),
+            key: ROWS.to_owned(),
+            sentence: why.to_owned(),
+        });
+        self
+    }
 }
 
 /// The layer a value comes from.
@@ -512,7 +543,7 @@ fn choices_vm(
     };
     if target.removed {
         return blocked(Some(
-            "This device was removed from the server and no longer syncs.",
+            "The server does not recognise this device, so nothing syncs.",
         ));
     }
     if !is_here(target.source.replica.as_ref()) {

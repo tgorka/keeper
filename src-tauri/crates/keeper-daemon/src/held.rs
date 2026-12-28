@@ -178,6 +178,9 @@ pub(crate) struct DomainsKey {
     hq: Option<Arc<Hq>>,
     /// The server no longer knows this device: nothing of its files answers.
     removed: bool,
+    /// The general domain is the person's and is not open here, so what the
+    /// others leave out of the search may not be known.
+    is_default_away: bool,
     domains: Vec<HeldKey>,
 }
 
@@ -203,6 +206,7 @@ impl PartialEq for DomainsKey {
     fn eq(&self, other: &Self) -> bool {
         self.server == other.server
             && self.removed == other.removed
+            && self.is_default_away == other.is_default_away
             && match (&self.hq, &other.hq) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -237,9 +241,14 @@ impl DomainsKey {
         domains.sort_by(|a, b| {
             (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
         });
+        let is_away = |hq: &Arc<Hq>| {
+            let mut domains = domains.iter();
+            domains.any(|held| hq.organisation_beside(&held.database).is_err())
+        };
         Self {
             server,
             removed: hq.as_ref().is_some_and(|hq| hq.removed()),
+            is_default_away: hq.as_ref().is_some_and(is_away),
             hq,
             domains,
         }

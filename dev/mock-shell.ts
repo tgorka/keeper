@@ -177,6 +177,7 @@ import type {
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { HeldLineVm } from "@/lib/ipc/gen/HeldLineVm";
 import type { HeldVm } from "@/lib/ipc/gen/HeldVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
@@ -1445,12 +1446,21 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
 /** What `shell_registry` answers here: the committed snapshot (story 124.1). */
 export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
 
+/**
+ * `?joins=600`: the River joins that many milliseconds after the page first asked for the registry, as on a real start, where that
+ * answer comes before this device's drives are bound. Without it the committed registry is there from the first answer on and never moves.
+ */
+const riverJoinsMs = Number(new URLSearchParams(window.location.search).get("joins") ?? 0);
+let registryAskedAt: number | null = null;
+/** How long the River is still to come; from the first question on, however slow the page was until then. */
+const riverComesIn = (): number => {
+  registryAskedAt ??= performance.now();
+  return registryAskedAt + riverJoinsMs - performance.now();
+};
+
 const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
-  shell_registry: MOCK_SHELL_REGISTRY,
-  // The committed registry never moves here: the follow is registered and never told.
-  shell_registry_follow: null,
   // A few registry actions for the palette and the ⌘? sheet, their chords
   // spelled as Rust spells them for this build (`chord_label`: the Mac's
   // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
@@ -4786,6 +4796,8 @@ function mockCancelHeld(payload: Record<string, unknown>): HeldRestoreVm | Promi
 const hqParam = new URLSearchParams(window.location.search).get("hq");
 const HQ_SERVER = "https://agents.example.org";
 const HQ_HOST = "agents.example.org";
+const UNOPENED =
+  "This device's copy of this drive does not open, so the drive is closed here. keeper left it as it is, because changes not sent yet may be in it, and keeps trying. If a restart does not help, do not remove keeper from this device: those changes would go with it. On a computer, copy keeper's data folder first.";
 const hqDb = (
   name: string,
   state: HqStatusVm["databases"][number]["state"],
@@ -4798,8 +4810,10 @@ const hqDb = (
     connected: "Connected.",
     offline: "Can't reach the server; keeper keeps trying.",
     notOpen: "Not open to this device any more; what it holds stays readable here.",
-    removed: "This device was removed; what it holds stays readable here.",
+    removed:
+      "The server does not recognise this device; keeper keeps asking. What it holds stays here.",
     noServer: "No server is set; what you write here waits on this device.",
+    unopened: UNOPENED,
   }[state],
 });
 const HQ_DEVICE = { clientId: "ana.0a1b2c3d", name: "keeper on laptop" };
@@ -4905,11 +4919,17 @@ function hqFixture(): HqStatusVm {
         ...hqPairedStatus("offline"),
         databases: ["tgdrive", "neuradrive", "makidrive"].map((name) => hqDb(name, "offline")),
       };
+    // ?hq=unopened — this device's copy of one drive does not open.
+    case "unopened":
+      return {
+        ...hqPairedStatus("connected"),
+        databases: [hqDb("alpha", "connected"), hqDb("beta", "unopened")],
+      };
     case "removed":
       return {
         server: HQ_SERVER,
         phase: "removed",
-        sentence: `This device was removed from ${HQ_HOST}. It no longer syncs, and what it holds stays readable here until you remove it.`,
+        sentence: `${HQ_HOST} does not recognise this device, so nothing syncs. keeper keeps asking by itself, and what this device holds stays here. If someone removed it there, remove this server's copies and connect it again. What was not sent yet goes with them, saves of files too.`,
         device: HQ_DEVICE,
         holder: {
           kind: "person",
@@ -8960,6 +8980,66 @@ const TROUBLE = {
 };
 
 function mockDrivesSync(): DrivesSyncVm {
+  // ?drivesSync=unknown — the server does not know this device: no drive opens.
+  if (drivesSyncParam === "unknown") {
+    const unknown = (domain: string, displayName: string, outbox: number) => {
+      const waiting = outbox === 0 ? "" : ` ${outbox} changes wait on this device.`;
+      const said = `The server does not recognise this device; keeper keeps asking. What it holds stays here.${waiting}`;
+      return {
+        domain,
+        displayName,
+        writable: true,
+        writesSentence: "Writable: what you change here goes to the server.",
+        link: "stopped" as const,
+        linkSentence: said,
+        outbox,
+        queue: { count: 0, bytes: 0, sentence: null, items: [] },
+        drives: [],
+        noDrive: null,
+        error: said,
+      };
+    };
+    return {
+      server: HQ_SERVER,
+      serverSentence: `${HQ_HOST} does not recognise this device, so nothing syncs. keeper keeps asking by itself, and what this device holds stays here. If someone removed it there, remove this server's copies and connect it again. What was not sent yet goes with them, saves of files too.`,
+      domains: [unknown("tgdrive", "Tgdrive", 2), unknown("makidrive", "Makidrive", 0)],
+      empty: null,
+    };
+  }
+  // ?drivesSync=unopened — this device's copy of one drive does not open; two saves wait beside it.
+  if (drivesSyncParam === "unopened") {
+    const said = `${UNOPENED} 2 saves of files wait beside it.`;
+    const healthy: DomainSyncVm = {
+      domain: "beta",
+      displayName: "Beta",
+      writable: true,
+      writesSentence: "Writable: what you change here goes to the server.",
+      link: "connected",
+      linkSentence: "Connected.",
+      outbox: 0,
+      queue: { count: 0, bytes: 0, sentence: null, items: [] },
+      drives: [],
+      noDrive: "No drive in this domain yet.",
+      error: null,
+    };
+    return {
+      server: HQ_SERVER,
+      serverSentence: `Paired with ${HQ_HOST}.`,
+      domains: [
+        {
+          ...healthy,
+          domain: "alpha",
+          displayName: "Alpha",
+          link: "stopped",
+          linkSentence: said,
+          noDrive: null,
+          error: said,
+        },
+        healthy,
+      ],
+      empty: null,
+    };
+  }
   if (drivesSyncParam === "empty") {
     return {
       server: "https://hq.example.org",
@@ -13538,6 +13618,19 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     sheets: null,
   }),
   // The optional account (Epic 82) — see the fixtures above HANDLERS.
+  shell_registry: () =>
+    riverComesIn() <= 0
+      ? MOCK_SHELL_REGISTRY
+      : {
+          ...MOCK_SHELL_REGISTRY,
+          views: MOCK_SHELL_REGISTRY.views.filter(({ id }) => id !== "journey"),
+        },
+  shell_registry_follow: (payload) => {
+    const follower = payload.onChange as MockChannel<number>;
+    const later = riverComesIn();
+    if (later > 0) setTimeout(() => follower.onmessage?.(1), later + 20);
+    return null;
+  },
   account_state: () => accountVm,
   account_subscribe: (payload) => {
     accountWatcher = payload.channel as MockChannel<OrgAccountVm>;

@@ -6,11 +6,13 @@
  * A stone of several drives asks which one, as everything the map writes does (D-47); one where the
  * act cannot be done is listed with the reason. What an edit may be is Rust's to say.
  */
+
 import { Loader2, Tag, Tags, X } from "lucide-react";
 import {
   type Dispatch,
   type FormEvent,
   type ReactNode,
+  type RefObject,
   type SetStateAction,
   useCallback,
   useEffect,
@@ -18,7 +20,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { GivenUp, useKeptField } from "@/hooks/use-kept-field";
 import type { CoreClient } from "@/lib/core";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { driveKey } from "./atlas";
 import { sentenceOf } from "./core-sentence";
@@ -92,7 +96,12 @@ function Asked({
   const [read, setRead] = useState<{ offer: Offer; topics: Topic[] } | null>(null);
   const offer = offers[at];
   const done = useRef(false);
-  const close = useCallback(() => onState(null), [onState]);
+  const dialog = useRef<HTMLDivElement>(null);
+  const isGivenUp = useRef(false);
+  const close = useCallback(() => {
+    isGivenUp.current = true;
+    onState(null);
+  }, [onState]);
 
   useEffect(() => {
     let here = true;
@@ -119,16 +128,13 @@ function Asked({
     },
     [from],
   );
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (!busy) close();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [busy, close]);
+  useEffect(
+    () =>
+      dialogEscape(dialog, () => {
+        if (!busy) close();
+      }),
+    [busy, close],
+  );
 
   const run: FormProps["run"] = (make) => {
     if (busy) return;
@@ -157,10 +163,15 @@ function Asked({
     busy,
     error,
     onClose: close,
+    dialog,
   };
   const topics = read?.offer === offer ? read.topics : null;
   const Form = act === "new" ? NewTopic : MovePage;
-  return <Form client={client} offer={offer} topics={topics} frame={frame} run={run} />;
+  return (
+    <GivenUp value={isGivenUp}>
+      <Form client={client} offer={offer} topics={topics} frame={frame} run={run} />
+    </GivenUp>
+  );
 }
 
 interface FrameProps {
@@ -171,6 +182,7 @@ interface FrameProps {
   busy: boolean;
   error: string | null;
   onClose(): void;
+  dialog: RefObject<HTMLDivElement | null>;
   submit: string;
   ready: boolean;
   onSubmit(): void;
@@ -184,6 +196,7 @@ function Frame({
   busy,
   error,
   onClose,
+  dialog,
   submit,
   ready,
   onSubmit,
@@ -194,6 +207,7 @@ function Frame({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}
@@ -280,6 +294,26 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
   /** What was typed there; `null` while it follows the name, or the topics beside it. */
   const [ownTag, setOwnTag] = useState<string | null>(null);
   const [ownNumber, setOwnNumber] = useState<string | null>(null);
+  const { node } = frame.ask;
+  const kept = ["new topic", driveKey(offer.drive), offer.id];
+  const keptTitle = useKeptField(
+    {
+      of: JSON.stringify([...kept, "name"]),
+      goesAlong: true,
+      name: `New topic in ${node.title}: its name`,
+      text: title,
+    },
+    setTitle,
+  );
+  const keptDescription = useKeptField(
+    {
+      of: JSON.stringify([...kept, "sentence"]),
+      goesAlong: true,
+      name: `New topic in ${node.title}: what it is about`,
+      text: description,
+    },
+    setDescription,
+  );
   const above = offer.node.tag ?? null;
   const first = useRef<HTMLInputElement>(null);
   useEffect(() => first.current?.focus(), []);
@@ -299,14 +333,17 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
       submit="Make topic"
       ready={title.trim() !== "" && tag.trim() !== "" && numbered}
       onSubmit={() =>
-        run(() =>
-          makeTopic(client, offer, {
+        run(async () => {
+          const made = await makeTopic(client, offer, {
             title,
             description,
             tag,
             priority: number === "" ? null : Number(number),
-          }),
-        )
+          });
+          keptTitle.settle();
+          keptDescription.settle();
+          return made;
+        })
       }
     >
       <div className="journey-action-body">
@@ -314,6 +351,7 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
           Name
         </label>
         <input
+          {...keptTitle.field}
           ref={first}
           id={`${id}-name`}
           type="text"
@@ -328,6 +366,7 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
           In one sentence, what it is about
         </label>
         <input
+          {...keptDescription.field}
           id={`${id}-sentence`}
           type="text"
           className="journey-action-input"

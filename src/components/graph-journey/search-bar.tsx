@@ -34,7 +34,7 @@ import { CLAUSE, isCommandInput } from "./commands/detect";
 import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
-import { KINDS } from "./find-rules";
+import { KINDS } from "./find-words";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import { FACE_FILTER, SEARCH_ANSWER, usePressed } from "./pressed";
 import type { SearchQuestion } from "./search-question";
@@ -48,6 +48,7 @@ import {
   useCypherHelp,
 } from "./use-search";
 import "./search-bar.css";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 
 /** Where a query is written, whichever panel holds it. */
 const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";
@@ -156,6 +157,7 @@ function PlainQuery({ query, onChange, onRun, onLeave }: CypherPanelProps) {
   return (
     <div className="journey-cypher">
       <textarea
+        {...NOTHING_TO_KEEP}
         className="journey-cypher-field"
         aria-label="Cypher query"
         rows={3}
@@ -186,10 +188,11 @@ const CypherPanel = lazy(() =>
   }),
 );
 
-/** Tells once that what it stands beside is mounted, through a `Suspense`. */
-function Mounted({ then }: { then(): void }) {
+/** Tells once that what it stands beside is mounted, through a `Suspense`. Exported for its test. */
+export function Mounted({ then }: { then(): void }) {
   const told = useRef(then);
-  useEffect(() => told.current(), []);
+  // In the same drawing: a letter between that and the focus would be the map's.
+  useLayoutEffect(() => told.current(), []);
   return null;
 }
 
@@ -266,8 +269,11 @@ export interface SearchBarHandle {
   /** Unfold and put the cursor in the field, its text selected. */
   open(): void;
   focus(): void;
-  /** Folds, and the focus goes where it was when `open` took it, with the cursor there; `false` when it did not get there. */
-  back(): boolean;
+  /**
+   * Folds, and the focus goes where it was when `open` took it, with the cursor there; `false` when it did not get there. What `ends` with
+   * the fold is never drawn without it.
+   */
+  back(ends?: () => void): boolean;
 }
 
 export interface SearchBarProps {
@@ -505,10 +511,13 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   useImperativeHandle(
     ref,
     () => ({
-      back: () => {
+      back: (ends) => {
         const was = from.current;
         // What stands under an unfolded bar is out of reach until the fold is drawn.
-        flushSync(search.fold);
+        flushSync(() => {
+          search.fold();
+          ends?.();
+        });
         // With nobody to give it to, an open file takes it back itself: from nobody, and not from a folded field.
         fieldNow()?.blur();
         was?.focus({ preventScroll: true });

@@ -108,6 +108,25 @@ pub enum RecordingEvent {
         /// path, token, or media bytes).
         message: String,
     },
+    /// An alarm ([`alarm_of`]) goes on, and what is shown of it changes: the computer plays
+    /// after all, or the person knows. Nobody is called for it, as a warning would do.
+    WarningChanged {
+        code: String,
+        message: String,
+        /// The person knows, as the recorder has it.
+        quiet: bool,
+    },
+    /// What a [`RecordingEvent::Warning`] of this code said is over: the microphone sends
+    /// sound again. Legal where a warning is, and as little a change of state.
+    WarningEnded {
+        /// The code of the warning that is over.
+        code: String,
+        /// What stands in its place where no other warning does, until there is another alarm.
+        message: String,
+    },
+    /// For how many seconds of the session so far the microphone sent nothing, those that
+    /// nobody was told of included. The last one said is what the manifest keeps.
+    SilentSoFar { seconds: f64 },
     /// A stop was requested / begun (`Recording`, `Rotating` or `Paused` → `Stopping`).
     Stopping,
     /// The recording finalized cleanly (`Stopping → Finalized`) — terminal.
@@ -136,8 +155,18 @@ pub struct RecordingSession {
     /// for the session's lifetime — a fresh session starts clean — but for one that
     /// says why the session is paused, which goes when it goes on.
     warning: Option<String>,
-    /// Whether [`Self::warning`] was raised while the session was paused.
-    warned_paused: bool,
+    /// What takes [`Self::warning`] away before the session is over.
+    warning_until: Until,
+}
+
+/// What a warning lasts to. Most stand to the end of the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Until {
+    End,
+    /// It was raised while the session was paused, and goes as that goes on.
+    GoesOn,
+    /// It says that the microphone is heard again, and goes with the next alarm.
+    Alarm,
 }
 
 impl RecordingSession {
@@ -148,7 +177,7 @@ impl RecordingSession {
             state: SessionState::Idle,
             segments_closed: 0,
             warning: None,
-            warned_paused: false,
+            warning_until: Until::End,
         }
     }
 
@@ -229,15 +258,44 @@ impl RecordingSession {
         // is rejected like any other misplaced event; the shell's sink drops
         // the rejection best-effort, so a late warning never resurrects a
         // settled session.
-        if let E::Warning { message, .. } = &event {
-            return match self.state {
-                S::Recording | S::Rotating | S::Paused | S::Stopping => {
-                    self.warning = Some(message.clone());
-                    self.warned_paused = self.state == S::Paused;
-                    Ok(())
+        //
+        // An alarm is not kept here: it goes as its reason goes, and whoever shows it keeps
+        // its sentence beside this one (`RecordingAlarmVm`), so that neither hides the other.
+        if let E::Warning { .. }
+        | E::WarningChanged { .. }
+        | E::WarningEnded { .. }
+        | E::SilentSoFar { .. } = &event
+        {
+            if !matches!(
+                self.state,
+                S::Recording | S::Rotating | S::Paused | S::Stopping
+            ) {
+                return Err(self.illegal(&event));
+            }
+            let (warning, until) = match &event {
+                // Good news takes the place of no warning that still holds.
+                E::WarningEnded { message, .. }
+                    if self.warning.is_none() || self.warning_until == Until::Alarm =>
+                {
+                    (Some(message.clone()), Until::Alarm)
                 }
-                _ => Err(self.illegal(&event)),
+                E::Warning { code, message } if alarm_of(code).is_none() => {
+                    let until = match self.state {
+                        S::Paused => Until::GoesOn,
+                        _ => Until::End,
+                    };
+                    (Some(message.clone()), until)
+                }
+                E::Warning { .. } | E::WarningChanged { .. }
+                    if self.warning_until == Until::Alarm =>
+                {
+                    (None, Until::End)
+                }
+                _ => return Ok(()),
             };
+            self.warning = warning;
+            self.warning_until = until;
+            return Ok(());
         }
 
         let next = match (self.state, &event) {
@@ -254,9 +312,9 @@ impl RecordingSession {
             (S::Stopping, E::Recovered) => S::Recovered,
             _ => return Err(self.illegal(&event)),
         };
-        if self.state == S::Paused && next == S::Recording && self.warned_paused {
+        if self.state == S::Paused && next == S::Recording && self.warning_until == Until::GoesOn {
             self.warning = None;
-            self.warned_paused = false;
+            self.warning_until = Until::End;
         }
         self.state = next;
         Ok(())
@@ -288,6 +346,9 @@ fn event_label(event: &RecordingEvent) -> &'static str {
         RecordingEvent::Paused => "paused",
         RecordingEvent::SegmentClosed { .. } => "segmentClosed",
         RecordingEvent::Warning { .. } => "warning",
+        RecordingEvent::WarningChanged { .. } => "warningChanged",
+        RecordingEvent::WarningEnded { .. } => "warningEnded",
+        RecordingEvent::SilentSoFar { .. } => "silentSoFar",
         RecordingEvent::Stopping => "stopping",
         RecordingEvent::Finalized => "finalized",
         RecordingEvent::Recovered => "recovered",
@@ -372,7 +433,10 @@ impl RecordingClock {
             }
             RecordingEvent::PreflightStarted
             | RecordingEvent::SegmentRotating
-            | RecordingEvent::Warning { .. } => {}
+            | RecordingEvent::Warning { .. }
+            | RecordingEvent::WarningChanged { .. }
+            | RecordingEvent::WarningEnded { .. }
+            | RecordingEvent::SilentSoFar { .. } => {}
         }
     }
 }
@@ -396,6 +460,12 @@ fn segment_length_ms(pts_start: Option<f64>, pts_end: Option<f64>) -> Option<u64
 /// - `"event":"segmentClosed"` + `"index":<u32>` — [`RecordingEvent::SegmentClosed`].
 /// - `"event":"warning"` + `"code"`/`"message"` — [`RecordingEvent::Warning`]
 ///   (Story 19.4; both fields best-effort, defaulted when missing/blank).
+/// - `"event":"warningChanged"` + `"code"`/`"message"`/`"quiet"` —
+///   [`RecordingEvent::WarningChanged`]; one without a code or a message is dropped, since
+///   what stands is then as good.
+/// - `"event":"warningEnded"` + `"code"`/`"message"` — [`RecordingEvent::WarningEnded`],
+///   read as leniently as a warning.
+/// - `"event":"silentSoFar"` + `"seconds"` — [`RecordingEvent::SilentSoFar`].
 /// - `"event":"error"` + `"message":"<m>"` — [`RecordingEvent::Failed`].
 ///
 /// Anything else (unknown `event`, unknown `state`, missing/mistyped field, non-JSON)
@@ -467,6 +537,21 @@ pub fn parse_event(line: &str) -> Option<RecordingEvent> {
                 .to_owned();
             Some(RecordingEvent::Warning { code, message })
         }
+        "warningChanged" => Some(RecordingEvent::WarningChanged {
+            code: words(obj, "code")?,
+            message: words(obj, "message")?,
+            quiet: obj.get("quiet").and_then(serde_json::Value::as_bool) == Some(true),
+        }),
+        "warningEnded" => Some(RecordingEvent::WarningEnded {
+            code: words(obj, "code").unwrap_or_else(|| "unknown".to_owned()),
+            message: words(obj, "message").unwrap_or_else(|| "The sound is back".to_owned()),
+        }),
+        "silentSoFar" => Some(RecordingEvent::SilentSoFar {
+            seconds: obj
+                .get("seconds")?
+                .as_f64()
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?,
+        }),
         "error" => {
             // A malformed / absent `message` must NOT swallow the failure — surface a
             // `Failed` with a generic, non-secret fallback so the machine still reaches
@@ -951,6 +1036,13 @@ pub fn start_recording_request(id: u64, params: &SessionParams) -> String {
         }
     }
     serde_json::json!({ "id": id, "method": "startRecording", "params": wire }).to_string()
+}
+
+/// Build the one-line `quietMicAlarm` request: the person knows that the microphone is
+/// silent, and the sidecar says it no more until it was heard again. A sidecar that does not
+/// know it answers with an error nobody waits for.
+pub fn quiet_mic_alarm_request(id: u64) -> String {
+    serde_json::json!({ "id": id, "method": "quietMicAlarm" }).to_string()
 }
 
 /// Build the one-line `stop` request (Story 16.6; no trailing newline — the shell
@@ -1504,6 +1596,11 @@ pub struct SessionManifest {
     /// Wall-clock session end, written at every terminal reconcile.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub ended_at: Option<String>,
+    /// For how many seconds of it the microphone sent nothing but zeros, where it did: the
+    /// person's voice is missing from them. Written at the end, and additive
+    /// ([`MANIFEST_VERSION`] stays 1).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub microphone_silent_seconds: Option<u64>,
     /// What another program's `recording.json` says, when the session is one made
     /// elsewhere (D-66); `None` for a folder with a manifest. Runtime-only.
     #[serde(skip)]
@@ -1806,6 +1903,7 @@ impl SessionManifest {
             meta,
             started_at,
             ended_at: None,
+            microphone_silent_seconds: None,
             outside: None,
             folder,
         };
@@ -3283,6 +3381,53 @@ pub fn notify_recording_warning(platform: &dyn keeper_core::platform::Platform, 
     }
 }
 
+/// The warning codes that are an alarm: the recorder says them again and again, for as long
+/// as the loss goes on.
+pub fn alarm_of(code: &str) -> Option<keeper_core::vm::RecordingAlarmKind> {
+    use keeper_core::vm::RecordingAlarmKind;
+    match code {
+        MIC_SILENT_CODE => Some(RecordingAlarmKind::MicSilent),
+        NOTHING_HEARD_CODE => Some(RecordingAlarmKind::NothingHeard),
+        _ => None,
+    }
+}
+
+/// The microphone sends nothing but digital zeros.
+pub const MIC_SILENT_CODE: &str = "micSilent";
+/// It does, and the computer has played nothing since either.
+pub const NOTHING_HEARD_CODE: &str = "nothingHeard";
+
+/// The text under `key`, where there is any but blanks.
+fn words(line: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    line.get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Post the native notification for an alarm ([`alarm_of`]), each time it is said.
+///
+/// macOS may keep every notification back while the screen is recorded, so this is never
+/// all a person is told: the recorder plays a sound, and the menu bar and the banner say it.
+pub fn notify_recording_alarm(
+    platform: &dyn keeper_core::platform::Platform,
+    kind: keeper_core::vm::RecordingAlarmKind,
+    message: &str,
+) {
+    use keeper_core::vm::RecordingAlarmKind;
+    let title = match kind {
+        RecordingAlarmKind::MicSilent => "Your voice is not being recorded",
+        RecordingAlarmKind::NothingHeard => "No sound is being recorded",
+    };
+    if let Err(e) = platform.notify(title, message, &keeper_core::vm::NotifyTarget::None) {
+        // Best-effort: a notifier failure never blocks the recording driver.
+        tracing::warn!(
+            error = %e,
+            "notify: could not post recording-alarm notification; swallowing"
+        );
+    }
+}
+
 /// Post the native notification for a warning that left the session **paused**: its
 /// microphone is gone and there is no other one (Linux's recorder).
 ///
@@ -3727,6 +3872,83 @@ mod tests {
         );
         assert_eq!(session.warning(), Some("late but still live"));
         assert_eq!(session.segments_closed(), 1);
+    }
+
+    /// The end of a warning is read as leniently as the warning, and takes its place.
+    #[test]
+    fn the_end_of_a_warning_takes_its_place() {
+        let ended = |line: &str| match parse_event(line) {
+            Some(RecordingEvent::WarningEnded { code, message }) => (code, message),
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(
+            ended(r#"{"event":"warningEnded","code":"micSilent","message":"m"}"#),
+            ("micSilent".to_owned(), "m".to_owned())
+        );
+        for lean in [
+            r#"{"event":"warningEnded"}"#,
+            r#"{"event":"warningEnded","code":7,"message":" "}"#,
+        ] {
+            assert_eq!(
+                ended(lean),
+                ("unknown".to_owned(), "The sound is back".to_owned())
+            );
+        }
+        let silent = |seconds: &str| {
+            parse_event(&format!(r#"{{"event":"silentSoFar","seconds":{seconds}}}"#))
+        };
+        assert_eq!(
+            silent("12.5"),
+            Some(RecordingEvent::SilentSoFar { seconds: 12.5 })
+        );
+        for nonsense in ["-1", "null", "\"many\""] {
+            assert_eq!(silent(nonsense), None);
+        }
+
+        // What changes of an alarm says nothing without both its words.
+        assert_eq!(
+            parse_event(
+                r#"{"event":"warningChanged","code":"nothingHeard","message":"m","quiet":true}"#
+            ),
+            Some(RecordingEvent::WarningChanged {
+                code: NOTHING_HEARD_CODE.to_owned(),
+                message: "m".to_owned(),
+                quiet: true,
+            })
+        );
+        assert_eq!(
+            parse_event(r#"{"event":"warningChanged","quiet":true}"#),
+            None
+        );
+
+        let end = || RecordingEvent::WarningEnded {
+            code: MIC_SILENT_CODE.to_owned(),
+            message: "it sends sound again".to_owned(),
+        };
+        let mut session = RecordingSession::new();
+        assert!(session.apply(end()).is_err(), "there is no session yet");
+        // An alarm is no warning that stands: it takes away what said that the last one was
+        // over, and leaves any other, as its end does.
+        let alarm = || RecordingEvent::Warning {
+            code: MIC_SILENT_CODE.to_owned(),
+            message: "it sends no sound".to_owned(),
+        };
+        for event in [
+            RecordingEvent::PreflightStarted,
+            RecordingEvent::CaptureStarted,
+            alarm(),
+            end(),
+        ] {
+            session.apply(event).expect("legal");
+        }
+        assert_eq!(session.state(), SessionState::Recording);
+        assert_eq!(session.warning(), Some("it sends sound again"));
+        session.apply(alarm()).expect("legal");
+        assert_eq!(session.warning(), None);
+        for event in [warning("the disk is nearly full"), alarm(), end(), alarm()] {
+            session.apply(event).expect("legal");
+            assert_eq!(session.warning(), Some("the disk is nearly full"));
+        }
     }
 
     #[test]
@@ -5539,6 +5761,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            microphone_silent_seconds: None,
             outside: None,
             folder: folder.clone(),
         };
@@ -6592,6 +6815,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            microphone_silent_seconds: None,
             outside: None,
             folder: folder.clone(),
         };
@@ -6821,6 +7045,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            microphone_silent_seconds: None,
             outside: None,
             folder: folder.clone(),
         };
@@ -7984,6 +8209,7 @@ mod tests {
             meta: None,
             started_at: None,
             ended_at: None,
+            microphone_silent_seconds: None,
             outside: None,
             folder: folder.clone(),
         };

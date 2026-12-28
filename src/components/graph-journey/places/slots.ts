@@ -56,7 +56,7 @@ export interface PlacesAsk {
 /** Where the breadcrumb, the search field and Options end (`.journey-topline`). */
 export const TOPLINE_BOTTOM = 48;
 /** The same row at a phone's foot: its inset, its height and a little air. */
-const PHONE_BAR = 52;
+export const PHONE_BAR = 52;
 const PHONE_FLAG = 48;
 
 /** The least air between a flag and a stone. */

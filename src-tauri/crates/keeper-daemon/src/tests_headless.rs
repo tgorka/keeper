@@ -1480,6 +1480,7 @@ fn every_daemon_store_belongs_to_a_daemon_hosted_module() {
             "private.db",
             "wire/proposals.jsonl",
             "a2ui/a2ui.db",
+            "a2ui/a2ui.db.v*",
             "wire/wire.sock",
             "keeper.lock",
             "shell/blobs/",

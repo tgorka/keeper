@@ -74,7 +74,10 @@ A merge can leave traces, and none may cost a stroke:
   becomes a hidden copy (`class="v"`), because its words count.
 - The words of a box are those of its line, joined with what only its copies hold, then with what its husks hold.
 - **A husk with letters and no box of its id** is a box itself: somebody typed into it while it went. It stands where its line says, or at the left margin of its
-  band where the line says nothing, and shows the letters of all husks of its id. The next change of it makes it `t` again. An empty husk is nothing.
+  band where the line says nothing, and shows the letters of all husks of its id. The next change of it makes it `t` again. An empty husk is nothing, and
+  so is one with blanks alone or with tags without a word. Where a removal left it (`u` with a revision and the look), it is no
+  piece of a torn box either: somebody took the box away. A husk of a move (`class="u"` alone) says only that the box stands on another line; if there is
+  none, a merge tore it, and whoever had it brings it back.
 - Every element of a line is read, whatever stands around it. What is left between the elements is one of three things:
   - **A remnant**: attributes without their tag, in the form keeper writes them (`class`, `data-r`, `id`, `style` with places and sizes). One person changed
     a text box while another removed it. It is nobody's work: it is not told, and the next act that changes an element of that band takes it away.

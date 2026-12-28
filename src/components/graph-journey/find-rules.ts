@@ -8,24 +8,13 @@
  */
 import type { GraphRiverPriority } from "@/lib/core/gen/operations";
 
-/** The longest text searched for, in characters, once trimmed (`find.rs` `MAX_TEXT`). */
-export const MAX_TEXT = 200;
 /** The most entries each list filter takes (`find.rs` `MAX_FILTERS`). */
 export const MAX_FILTERS = 16;
 /** The most UTF-8 bytes a property key holds (`vocabulary.rs` `MAX_NAME_BYTES`). */
 const MAX_NAME_BYTES = 256;
 
-/** What a chip narrows to, in the order the chips stand. */
+/** The priorities a chip narrows to, in the order the chips stand. */
 export const BANDS: GraphRiverPriority[] = ["high", "normal", "low"];
-export const KINDS: { id: "Collection" | "Resource"; label: string }[] = [
-  { id: "Collection", label: "Folders" },
-  { id: "Resource", label: "Files" },
-];
-
-/** A text's length in characters (Unicode scalar values), as Rust's `chars().count()`. */
-export function characters(text: string): number {
-  return [...text].length;
-}
 
 /**
  * A tag's canonical text, or `null` when it is not a tag (`tag::normalise`): trimmed, leading `#`s

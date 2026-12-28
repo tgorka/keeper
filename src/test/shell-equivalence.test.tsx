@@ -70,6 +70,8 @@ beforeEach(() => {
   if (registry !== null) {
     shellRegistryStore.setState({
       registry: { ...registry, views: registry.views.filter((view) => view.module === "app") },
+      // None is to come: the shell is as without a River.
+      hadRiver: true,
     });
   }
 });

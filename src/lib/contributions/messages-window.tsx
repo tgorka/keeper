@@ -32,6 +32,7 @@ import { useFollowedRoom } from "@/hooks/use-followed-room";
 import { OnePaneWindow, useShellLayout } from "@/hooks/use-shell-layout";
 import { useEditorsKey } from "@/hooks/use-turn";
 import { accountHueVar } from "@/lib/account-hue";
+import { tellBeforeClosing } from "@/lib/close-report";
 import { DraftsAtOnce, draftsWritten } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
@@ -123,8 +124,8 @@ export function hearing(takeDown: () => void): (said: MessagesPageVm) => void {
       return;
     }
     takeDown();
-    // The last change is on its way to Rust.
-    await draftsWritten();
+    // On their way to Rust: the last change of the draft, and what its other editors handed over as they went.
+    await Promise.all([tellBeforeClosing(), draftsWritten()]);
     await messagesClose();
   }
 

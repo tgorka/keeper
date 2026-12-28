@@ -130,6 +130,18 @@ describe("CheatSheetOverlay", () => {
     expect(screen.queryByText("Chat")).toBeNull();
   });
 
+  it("names the side menu's chord beside the registry's, as this system writes it", async () => {
+    await openOverlay();
+    const row = (await screen.findByText("Show / Hide Side Menu")).closest("[cmdk-item]");
+    expect(row).toHaveTextContent("⌘⇧B");
+    expect(row?.closest("[cmdk-group]")).toHaveTextContent("Open Inbox");
+    act(() => cheatSheetStore.setState({ isOpen: false }));
+    platformStore.setState({ desktop: { chord: "linux" } as DesktopVm });
+    cheatSheetSections.mockResolvedValue([]);
+    act(() => cheatSheetStore.setState({ isOpen: true }));
+    expect(await screen.findByText("Alt+Shift+B")).toBeInTheDocument();
+  });
+
   it("shows each toggle pair as ONE collapsed row", async () => {
     await openOverlay();
     // Combined single row for the archive pair, and no separate unarchive row.

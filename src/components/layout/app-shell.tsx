@@ -1,6 +1,17 @@
-import { lazy, type MouseEvent, Suspense, useCallback, useEffect, useState } from "react";
+import {
+  lazy,
+  type MouseEvent,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
+import { useStore } from "zustand";
+import { AccountDialogs } from "@/components/account/account-dialogs";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatsRoom } from "@/components/layout/chats-room";
+import { MenuMeanwhile } from "@/components/layout/menu-meanwhile";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { PhoneShell } from "@/components/layout/phone-shell";
 import { HiddenRecordingBanner } from "@/components/layout/recording-pane";
@@ -21,6 +32,7 @@ import { useFullscreenControl } from "@/hooks/use-fullscreen";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
 import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
+import { startStore } from "@/hooks/use-launch-into-agents";
 import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
@@ -30,15 +42,18 @@ import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useSideMenuShortcut, useSideMenuShows } from "@/hooks/use-side-menu";
 import { useEditorsKey } from "@/hooks/use-turn";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { LazyCompanionView } from "@/lib/contributions/companion-view";
 import { Ground } from "@/lib/contributions/ground";
+import { JourneyLoading } from "@/lib/contributions/journey-view";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import { riverFailureStore, useRiverState } from "@/lib/room/river-state";
 import { isRoomView } from "@/lib/room/rooms";
+import { menuMeanwhile } from "@/lib/side-menu";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
@@ -54,6 +69,7 @@ import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import { useHasApprovals } from "@/lib/stores/proposed-drafts";
 import { useSearchStore } from "@/lib/stores/search";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
+import { useSideMenu } from "@/lib/stores/side-menu";
 import { hydrateSidebarFold, sidebarFoldStore, useSidebarFold } from "@/lib/stores/sidebar-fold";
 import { useOpenTranscriptPath } from "@/lib/stores/transcription";
 import { useVerificationModalOpen } from "@/lib/stores/verification";
@@ -216,8 +232,9 @@ export function AppShell() {
   // Restore the fold from the last run (Story 45.20, FR-198), in the same place
   // and for the same reason: the drawer is unmounted on the phone tier and can
   // be unmounted for a whole session, so a restore that lived inside it would
-  // silently not happen. Idempotent, like `hydratePanels`.
-  useEffect(() => {
+  // silently not happen. Idempotent, like `hydratePanels`. Before the first
+  // drawing: a menu that was left folded would else stand wide for a moment.
+  useLayoutEffect(() => {
     if (phone) {
       return;
     }
@@ -276,7 +293,7 @@ export function AppShell() {
   const view = activeView?.component !== null ? activeView : undefined;
   // The River is the ground of the views in `ROOMS` where this device has it (D-123): they stand over it, in the same place of the
   // page, so that it is one mount through all of them. When the River is not ready yet or not here (absent, hidden by home, or failed),
-  // views open directly without `<Ground>` and the side menu stays visible (E01-REQ-11).
+  // views open directly without `<Ground>` (E01-REQ-11).
   const riverState = useRiverState();
   useEffect(() => () => riverFailureStore.getState().setFailed(false), []);
   const riverHere = riverState === "there";
@@ -287,11 +304,27 @@ export function AppShell() {
   // window below 768px keeps River mounted (allowing FileWorkspace's narrow switcher, C1-REQ-19)
   // rather than dropping the person into PhoneShell's Inbox. Reduced-capability mobile builds
   // still always use PhoneShell (AD-189).
-  // The companion's own view takes the menu's place too, so no module contributes it (D-120).
+  // The shell draws the companion's own view, and no module contributes it (D-120).
   const companionHere = useOpensHere() && primaryView === COMPANION_VIEW;
   const phoneLayout =
     phone &&
     (isReducedCapabilityPlatform(capabilityState) || (view?.id !== "journey" && !companionHere));
+  const room =
+    !companionHere && activeView !== undefined && isRoomView(activeView.id)
+      ? { id: activeView.id, title: activeView.title }
+      : null;
+  // The side menu is hidden where `Places` holds all of it, unless this device's person wants it; never where nothing else leads out.
+  // The companion's own view stands over the River too, and has `Places` in its bar.
+  const menuShows = useSideMenuShows(inGround || (companionHere && riverHere), !phoneLayout);
+  useSideMenuShortcut(!phoneLayout);
+  const menuSaid = useSideMenu((s) => s.said);
+  // A start on the River begins before the River is there. What stood here until then would go again at once: it is waited for, and no
+  // longer than the menu waits for it (`forced`).
+  const late = useSideMenu((s) => s.forced);
+  const long = useSideMenu((s) => s.long);
+  const startsOn = useStore(startStore, (s) => s.to);
+  const opening =
+    riverState === "not-yet" && !late && (startsOn !== null || primaryView === RIVER_VIEW);
   // Whether ANY panel is holding something (Story 59.13).
   //
   // It decides whether the strip is mounted at all beside a view whose
@@ -412,7 +445,7 @@ export function AppShell() {
             black bar in dark, and that is the whole of the reported black strip. */}
         {overlayTitleBar && (
           <div className="flex h-7 shrink-0">
-            {!phone && (
+            {!phone && menuShows && (
               // biome-ignore lint/a11y/noStaticElementInteractions: the band is window chrome with no accessible semantics — an empty 28px strip whose only affordance is dragging the window with a pointer, which has no keyboard or AT analogue (the OS moves windows through its own Window menu).
               <div
                 data-tauri-drag-region
@@ -443,6 +476,12 @@ export function AppShell() {
         {capabilityState.capabilities.recording && hidden.includes("recording") && (
           <HiddenRecordingBanner />
         )}
+        {!phoneLayout && (
+          <p role="status" className="sr-only">
+            {menuSaid ||
+              (long && (opening || activeView?.id === RIVER_VIEW) ? menuMeanwhile() : "")}
+          </p>
+        )}
         <div className="flex min-h-0 min-w-0 flex-1" key={editors}>
           {phoneLayout ? (
             // The single-pane stack replaces the sidebar + panes row (Story
@@ -457,23 +496,20 @@ export function AppShell() {
                   the control is absent rather than present-and-inert. A
                   disabled button whose only answer is "your window is too
                   narrow" is a worse answer than no button. */}
-              <SystemHints.Provider value={companionHere}>
-                <SidebarPane
-                  collapsed={companionHere ? !menuBeside : sidebarCollapsed}
-                  onToggleFold={narrow ? null : companionHere ? toggleBeside : toggleFold}
-                />
-              </SystemHints.Provider>
-              {companionHere ? (
-                <LazyCompanionView />
-              ) : inGround ? (
+              {menuShows && (
+                <SystemHints.Provider value={companionHere}>
+                  <SidebarPane
+                    collapsed={companionHere ? !menuBeside : sidebarCollapsed}
+                    onToggleFold={narrow ? null : companionHere ? toggleBeside : toggleFold}
+                  />
+                </SystemHints.Provider>
+              )}
+              {companionHere || inGround ? (
+                // One element through all of them: the map is one mount, and the conversation is, whatever becomes of the map.
                 <Ground
-                  view={
-                    isRoomView(activeView.id)
-                      ? { id: activeView.id, title: activeView.title }
-                      : null
-                  }
+                  view={room}
                   pane={
-                    activeView.id === RIVER_VIEW ? null : activeView.component === null ? (
+                    room === null ? null : activeView?.component == null ? (
                       <ChatsRoom />
                     ) : (
                       <>
@@ -486,7 +522,13 @@ export function AppShell() {
                       </>
                     )
                   }
+                  whole={companionHere ? <LazyCompanionView /> : null}
+                  map={riverHere || !companionHere}
                 />
+              ) : opening ? (
+                <JourneyLoading known={startsOn !== "asking"}>
+                  <MenuMeanwhile />
+                </JourneyLoading>
               ) : view === undefined ? (
                 <ChatsRoom />
               ) : (
@@ -508,6 +550,7 @@ export function AppShell() {
         </div>
       </div>
 
+      <AccountDialogs />
       {verificationMounted && (
         <Suspense fallback={null}>
           <LazyDeviceVerificationDialog />
@@ -530,12 +573,12 @@ export function AppShell() {
       )}
       {newChatMounted && (
         <Suspense fallback={null}>
-          <LazyNewChatDialog />
+          <LazyNewChatDialog key={editors} />
         </Suspense>
       )}
       {transcriptMounted && (
         <Suspense fallback={null}>
-          <LazyTranscribeAFileHost />
+          <LazyTranscribeAFileHost key={editors} />
         </Suspense>
       )}
       {commandPaletteMounted && (

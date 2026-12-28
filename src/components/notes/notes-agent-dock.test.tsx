@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { DockBody } from "@/components/notes/notes-agent-dock";
+import { DockBody, NEW_CONVERSATION_LABEL } from "@/components/notes/notes-agent-dock";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { AgentSessionViewVm } from "@/lib/ipc/client";
 import { agentSessionDefault, agentSessionOpen } from "@/lib/ipc/client";
@@ -26,6 +26,7 @@ vi.mock("@/lib/ipc/client", () => ({
   }),
   agentSessionClose: vi.fn().mockResolvedValue(undefined),
   agentCommand: mock.command,
+  agentsChoices: vi.fn(async () => []),
 }));
 /** Beta's archived session, as Rust's view draws it. */
 const beta: AgentSessionViewVm = {
@@ -153,4 +154,18 @@ it("keeps an unavailable background assistant out of the Notes page's alert chan
   );
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(screen.queryByRole("textbox", { name: "Message" })).not.toBeInTheDocument();
+});
+
+it("drops the words of a new conversation that is cancelled, as the Agents window does", async () => {
+  render(
+    <TooltipProvider>
+      <DockBody />
+    </TooltipProvider>,
+  );
+  await waitFor(() => expect(mock.views).toHaveLength(1));
+  fireEvent.click(screen.getByRole("button", { name: NEW_CONVERSATION_LABEL }));
+  const draft = { agentActor: "assistant", database: "beta", body: "typed" };
+  act(() => agentSessionsStore.getState().keepNewDraft(draft));
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+  expect(agentSessionsStore.getState().newDraft).toBeNull();
 });

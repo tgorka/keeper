@@ -11,7 +11,7 @@ use keeper_settings_api::home::{OriginKind, Stage, CARD_KEY, FEATURES_KEY};
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::home::{built_in, follow};
+use crate::home::{built_in, follow, kind};
 use keeper_core::org_account::layout::DeviceClass;
 
 const SERVER: &str = "https://hq.example.org";
@@ -371,7 +371,8 @@ impl Opener for Refusing {
 }
 
 /// E01-REQ-06: while the agents server restarts nothing is sent, whatever
-/// ticks; a restart that failed leaves the default.
+/// ticks; where the person's own copy does not open the default stands and the
+/// home says why, and a restart that failed leaves the default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_sends_nothing_until_it_ends() {
     let world = World::new();
@@ -407,9 +408,65 @@ async fn a_restart_sends_nothing_until_it_ends() {
     subscriber.quiet().await;
 
     opener.refuse.store(true, Ordering::SeqCst);
-    hq.restart().await.expect_err("refused");
+    hq.restart().await.expect("ends without it");
+    let why = hq.unopened("own").expect("it does not open");
+    let closed = built_in().with_closed("own", "OWN", kind(Personal), why);
+    assert_eq!(subscriber.next().await, closed);
+
+    let locked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let locked = Arc::clone(&locked);
+        Arc::new(move || !locked.load(Ordering::SeqCst))
+    });
+    hq.restart().await.expect_err("the store is locked");
+    // A locked store tells nothing by itself.
+    hq.touch();
     assert_eq!(subscriber.next().await, built_in());
     hq.shutdown().await;
+}
+
+/// The organisation's copy does not open: what it hides is not known, so no
+/// home without it is taken for one of a person with no organisation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_home_whose_organisation_does_not_open_says_so() {
+    let world = World::new();
+    let listed = [entry("own", Personal), entry("makidrive", General)];
+    offline(&world, &["own", "makidrive"], &listed);
+    let opener = Arc::new(OneCloses(Arc::clone(&world.opener), "makidrive"));
+    let hq = Hq::new(
+        Arc::clone(&world.platform) as Arc<dyn Platform>,
+        opener,
+        Arc::clone(&world.routes) as Arc<dyn Routes>,
+        Arc::new(signin::NoAccount),
+        "keeper on test".to_owned(),
+        || DeviceHosts::same("test"),
+    );
+    hq.start().await.expect("starts");
+    let home = hq.home(DeviceClass::Desktop).expect("open");
+    assert!(home.organisation_unread() && home.organisation.is_some());
+    assert_eq!(drives(&home), ["own", "makidrive"]);
+    assert_eq!(home.faults.len(), 1);
+    assert_eq!(
+        Some(home.faults[0].sentence.as_str()),
+        hq.unopened("makidrive")
+    );
+    assert!(hq.organisation_beside("own").is_err());
+    hq.shutdown().await;
+}
+
+/// The fake opener, one of whose copies never opens.
+struct OneCloses(Arc<FakeOpener>, &'static str);
+
+impl Opener for OneCloses {
+    fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
+        if spec.database == self.1 {
+            return Err(ReplicaError::Closed);
+        }
+        self.0.open(spec)
+    }
+    fn remove(&self, replica: &std::path::Path) -> std::io::Result<()> {
+        self.0.remove(replica)
+    }
 }
 
 /// E01-REQ-05: the person's document reaches this device by the install's

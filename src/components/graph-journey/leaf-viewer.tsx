@@ -40,8 +40,10 @@ import {
   lazy,
   type MouseEvent,
   Suspense,
+  type SyntheticEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -63,6 +65,7 @@ import { useSettingsPublication } from "@/hooks/use-settings-publication";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { holdsClose } from "@/lib/hold-close";
 import {
   companionOpen,
   connectionKeep,
@@ -73,11 +76,11 @@ import {
   filesReadonlyGet,
   filesReadonlyText,
   filesRename,
-  journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
+import { followPresses, heldSince, meantForAnother } from "@/lib/presses";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -1524,7 +1527,7 @@ export function LeafViewer({
     const held = dirty || unkept;
     if (shut === undefined || !held || !("__TAURI_INTERNALS__" in window)) return;
     const nav: PendingNav = standalone ? { kind: "close" } : { kind: "shut" };
-    journeyHoldClose(() => {
+    return holdsClose(() => {
       const s = liveSessionRef.current;
       if (s !== null) {
         void s.flushNow().finally(() => {
@@ -1536,10 +1539,7 @@ export function LeafViewer({
       } else {
         askViewer(shut);
       }
-    }).catch(logLeafFailure);
-    return () => {
-      journeyHoldClose(null).catch(logLeafFailure);
-    };
+    });
   }, [standalone, dirty, unkept, shut, setPendingNav, askViewer]);
 
   // The frame asks at every way off the file. With nothing unsaved the answer is at once yes; what is
@@ -1561,11 +1561,56 @@ export function LeafViewer({
     else leaving.answer(true);
   }, [leaving, saving, dirty, liveActive, setPendingNav]);
 
-  useEffect(() => {
-    if (pendingNav !== null) {
-      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
-    }
+  /** What had the focus before the question took it. */
+  const askedFrom = useRef<Element | null>(null);
+  /** When it came, and whether a key went down on it since: what is held since before was no answer. */
+  const askedAtMs = useRef(0);
+  const answered = useRef(false);
+  useEffect(followPresses, []);
+  useLayoutEffect(() => {
+    if (pendingNav === null) return;
+    askedFrom.current = document.activeElement;
+    askedAtMs.current = Date.now();
+    answered.current = false;
   }, [pendingNav]);
+  /** Enter held on what led here goes with the focus to the first button, and would press it. */
+  const onlyAnswers = (event: SyntheticEvent) => {
+    const { nativeEvent: made } = event;
+    if (made instanceof globalThis.KeyboardEvent) {
+      if (made.key !== "Enter" && made.key !== " ") return;
+      if (!made.repeat) {
+        answered.current = true;
+        return;
+      }
+    } else {
+      // The second click of two was for what led here, and may fall on `Discard`. A click without any press is a screen reader's.
+      const click = made as globalThis.MouseEvent;
+      if (
+        click.detail > 0
+          ? !meantForAnother(askedAtMs.current, click)
+          : answered.current || !heldSince(askedAtMs.current)
+      )
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  const asks = stand?.asks ?? 1;
+  useEffect(() => {
+    if (pendingNav !== null && asks > 0)
+      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [pendingNav, asks]);
+  /** The person stays: the question goes, and the focus is where they were. */
+  const stay = () => {
+    const from = askedFrom.current;
+    // The frame hears it first: once the question is gone, what covered the file may cover it again.
+    frame?.stays?.(from);
+    flushSync(() => setPendingNav(null));
+    if (frame !== undefined) return;
+    const own = embedded ? embeddedRef.current : containerRef.current;
+    const there = from instanceof HTMLElement && from !== document.body && from.isConnected;
+    (there ? from : own)?.focus({ preventScroll: true });
+  };
 
   const baseName =
     shown.kind === "text" ||
@@ -1853,7 +1898,7 @@ export function LeafViewer({
     if (pendingNav !== null) {
       event.preventDefault();
       event.stopPropagation();
-      if (!saving) setPendingNav(null);
+      if (!saving) stay();
       return;
     }
     if (bothOpen) {
@@ -2373,6 +2418,8 @@ export function LeafViewer({
           role="alertdialog"
           aria-label="Unsaved changes"
           inert={modalLocked}
+          onKeyDownCapture={onlyAnswers}
+          onClickCapture={onlyAnswers}
         >
           <p>You have unsaved changes in “{name}”.</p>
           <button
@@ -2398,12 +2445,7 @@ export function LeafViewer({
           >
             Discard
           </button>
-          <button
-            type="button"
-            className="journey-viewer-button"
-            disabled={saving}
-            onClick={() => setPendingNav(null)}
-          >
+          <button type="button" className="journey-viewer-button" disabled={saving} onClick={stay}>
             Keep editing
           </button>
         </div>

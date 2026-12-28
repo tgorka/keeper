@@ -849,6 +849,7 @@
  * Original shows neither.
  */
 .journey-light,
+.journey-light > *,
 .journey-lanterns,
 .journey-water {
   position: absolute;
@@ -872,12 +873,13 @@
   opacity: 1;
 }
 
+/* What it is drawn with (`drawShade`). */
 .journey-light-soft {
-  fill: var(--river-shade);
+  color: var(--river-shade);
 }
 
 .journey-light-dusk {
-  fill: var(--river-dusk);
+  background: var(--river-dusk);
 }
 
 .journey-water {
@@ -2591,11 +2593,12 @@
 }
 
 /* Pressed, and its stone is still being read. */
-.journey-map [data-going] {
+.journey-view [data-going] {
   cursor: progress;
   animation: journey-going 700ms ease-in-out 250ms infinite alternate;
 }
-.journey-face-row[data-going] {
+.journey-face-row[data-going],
+.journey-view button[data-going] {
   background: var(--river-row-selected);
 }
 @keyframes journey-going {
@@ -2957,7 +2960,8 @@
   padding: 5px;
   border: 1px solid color-mix(in srgb, var(--river-edge-contains) 28%, transparent);
   border-radius: 11px;
-  background: color-mix(in srgb, var(--river-pill) 96%, black);
+  /* Nothing of the map shows through: a long menu lies over the words of a stone. */
+  background: linear-gradient(var(--river-pill), var(--river-pill)) black;
   color: var(--river-edge-contains);
   box-shadow:
     0 12px 38px color-mix(in srgb, var(--river-pill) 65%, transparent),
@@ -3015,6 +3019,7 @@
 .journey-context-why {
   display: block;
   margin-top: 2px;
+  white-space: normal;
   font-size: 11.5px;
   line-height: 1.4;
 }

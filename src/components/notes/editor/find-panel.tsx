@@ -73,6 +73,7 @@ import { createRoot } from "react-dom/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { IconHint } from "@/components/ui/tooltip";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 
 /** The three flags, as the query carries them. */
@@ -235,6 +236,7 @@ function FindBar({ view, onExternalQuery }: FindBarProps): React.ReactElement {
           <div className="flex min-w-[9rem] flex-1 items-center gap-1.5">
             <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
             <Input
+              {...NOTHING_TO_KEEP}
               ref={fieldRef}
               name="search"
               aria-label="Find"
@@ -350,6 +352,7 @@ function FindBar({ view, onExternalQuery }: FindBarProps): React.ReactElement {
         {replacing && !readOnly ? (
           <div className="flex items-center gap-1.5">
             <Input
+              {...NOTHING_TO_KEEP}
               name="replace"
               aria-label="Replace"
               placeholder="Replace"

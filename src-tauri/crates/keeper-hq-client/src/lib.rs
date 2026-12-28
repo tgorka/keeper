@@ -21,8 +21,9 @@
 //! still reach, so the egress list never drops a host keeper is talking to.
 //! A replica links only once this run's discovery says its database is open;
 //! a refused replica is retried on a growing backoff that outlives the
-//! replica; a device the server removed stays removed across restarts until
-//! it is paired again, and stays readable until the person removes it.
+//! replica. A device the server does not know stops at once, across restarts
+//! too, and stays readable; the server is asked again, ever less often, and
+//! one good answer lets the device go on.
 //! While a replica is linked, discovery is asked again every
 //! [`REDISCOVERY`], so a domain the person joins opens without a restart, and
 //! a held domain a successful answer no longer lists was left: its replica
@@ -110,8 +111,9 @@ use crate::databases::Authorization;
 use crate::pairing::PairingCode;
 use crate::routes::{RouteError, Routes};
 use crate::vm::{
-    database_vm, not_connected_sentence, phase_sentence, HqDeviceVm, HqHolderVm, HqPairCodeVm,
-    HqPhase, HqSharing, HqSignInState, HqSignInVm, HqStatusVm, HqThisDeviceVm,
+    database_vm, not_connected_sentence, phase_sentence, unopened_vm, HqDeviceVm, HqHolderVm,
+    HqPairCodeVm, HqPhase, HqSharing, HqSignInState, HqSignInVm, HqStatusVm, HqThisDeviceVm,
+    GOES_WITH_THE_COPIES, LOCAL_UNOPENED_SENTENCE,
 };
 use keeper_accounts::{Answer, DomainsState, DomainsVm, Fate, Unsent};
 use keeper_core::error::CoreError;
@@ -125,7 +127,8 @@ use keeper_ports::{
 /// The keychain item of a server's pairing: this prefix and the base URL.
 const KEYCHAIN_PREFIX: &str = "agents-server/";
 
-/// The longest wait before a refused database is tried again.
+/// The longest wait before a refused database is tried again, and before a
+/// server that did not know this device is asked again.
 const MAX_REFUSAL_BACKOFF: Duration = Duration::from_secs(600);
 
 /// How often a device with a linked replica asks `GET /databases` again, so
@@ -135,7 +138,9 @@ const MAX_REFUSAL_BACKOFF: Duration = Duration::from_secs(600);
 /// link and pull it. One request per interval per linked device.
 const REDISCOVERY: Duration = Duration::from_secs(30);
 
-/// The wait before a database refused `streak` times in a row is linked again.
+/// The wait before a database refused `streak` times in a row is linked again,
+/// and before a server that said as often in a row that it does not know this
+/// device is asked again.
 fn refusal_backoff(streak: u32) -> Duration {
     let exponent = streak.saturating_sub(1).min(10);
     Duration::from_secs(1u64 << exponent).min(MAX_REFUSAL_BACKOFF)
@@ -259,6 +264,9 @@ impl std::fmt::Debug for Pairing {
             .finish()
     }
 }
+
+/// What became of opening one replica: it, or why it did not open.
+type Opened = Result<Arc<dyn Replica>, String>;
 
 /// The servers a request may still reach, each held by whatever is
 /// reaching it.
@@ -385,6 +393,41 @@ struct Refusal {
     until: Option<Instant>,
 }
 
+/// A held copy that does not open: how often in a row, when it is tried again,
+/// and what is said of it.
+#[derive(Debug, Clone, Copy)]
+struct Unopened {
+    tries: Refusal,
+    said: &'static str,
+}
+
+impl Unopened {
+    /// `database`'s copy did not open because of `why`, after `before`.
+    fn after(before: Option<Unopened>, database: &str, why: &str) -> Unopened {
+        let streak = before.map_or(0, |copy| copy.tries.streak).saturating_add(1);
+        let wait = refusal_backoff(streak);
+        tracing::error!(
+            %database,
+            %why,
+            streak,
+            retry_in_ms = wait.as_millis() as u64,
+            "this device's copy of a domain does not open; it is left as it is"
+        );
+        Unopened {
+            tries: Refusal {
+                streak,
+                until: Some(Instant::now() + wait),
+            },
+            said: vm::unopened_said(why),
+        }
+    }
+
+    fn is_due(&self) -> bool {
+        let until = self.tries.until;
+        until.is_none_or(|until| until <= Instant::now())
+    }
+}
+
 /// Where this run's opening of the replicas on disk stands. Until it
 /// settles, what is not found may simply not be open yet.
 #[derive(Debug, Default)]
@@ -392,7 +435,8 @@ enum LocalOpen {
     /// Not started, or a restart is opening the replicas now.
     #[default]
     Opening,
-    /// Every replica this configuration holds is open.
+    /// Every replica this configuration holds is open, or known not to open
+    /// ([`Inner::unopened`]).
     Open,
     /// The last restart failed; its sentence.
     Failed(String),
@@ -480,6 +524,19 @@ struct Inner {
     /// replace it with an earlier one.
     discovery_wait: Option<(Instant, tokio::task::AbortHandle)>,
     refusals: HashMap<String, Refusal>,
+    /// The held copies that did not open, by their database: closed for the
+    /// person and left on the disk as they are, for only they may hold what was
+    /// not sent yet. [`Hq::try_unopened`] tries them again, ever less often.
+    unopened: BTreeMap<String, Unopened>,
+    /// The same of [`Inner::local`], on a paired device.
+    local_unopened: Option<Unopened>,
+    /// The next such try, while it waits.
+    trying: Option<tokio::task::AbortHandle>,
+    /// How many answers in a row opened nothing: the server did not know this
+    /// device, or refused it for another reason.
+    refused: u32,
+    /// The attestation of this configuration's credential, while it goes on.
+    attesting: Option<tokio::task::AbortHandle>,
     /// The object store origin the server last announced for each database,
     /// shared with its replica's [`Link`] and kept across re-opens (115.3).
     stores: HashMap<String, StoreSlot>,
@@ -1067,7 +1124,12 @@ impl Hq {
     /// `None` with no server paired, the domain not held, not linked, or no
     /// data directory.
     pub fn domain_link(&self, database: &str) -> Option<DomainLink> {
-        self.link_of(&lock(&self.inner), database, false)
+        let inner = lock(&self.inner);
+        // Also while its replicas are still being unlinked.
+        if inner.authorization.removed {
+            return None;
+        }
+        self.link_of(&inner, database, false)
     }
 
     /// [`Hq::domain_link`], and the same for a domain this device holds while its
@@ -1217,31 +1279,203 @@ impl Hq {
         }
     }
 
-    /// Open replicas off the async workers; never touches the network.
-    async fn open_all(&self, specs: Vec<ReplicaSpec>) -> Result<Vec<Arc<dyn Replica>>, HqError> {
-        for spec in &specs {
-            if let Some(parent) = spec.path.parent() {
-                std::fs::create_dir_all(parent)?;
+    /// Open replicas off the async workers, each for itself: the answer has
+    /// one for each of `specs`, in their order, opened or why not. Never
+    /// touches the network.
+    ///
+    /// # Errors
+    ///
+    /// The protected store is locked. Then a copy does not open for that
+    /// reason, which says nothing of the copy: all are closed again, and wait
+    /// for the store to be unlocked.
+    async fn open_all(&self, specs: Vec<ReplicaSpec>) -> Result<Vec<Opened>, HqError> {
+        loop {
+            let was_unlocked = self.may_work_now();
+            let opened = self.open_each(specs.clone()).await?;
+            let failed = opened.iter().find_map(|one| one.as_ref().err().cloned());
+            let Some(why) = failed else {
+                return Ok(opened);
+            };
+            if was_unlocked && self.may_work_now() {
+                return Ok(opened);
+            }
+            retire(Retired {
+                replicas: opened.into_iter().flatten().collect(),
+                contact: None,
+            })
+            .await;
+            // Unlocked while they opened: what did not open then may now.
+            if !self.may_work_now() {
+                return Err(HqError::Sentence(why));
             }
         }
+    }
+
+    async fn open_each(&self, specs: Vec<ReplicaSpec>) -> Result<Vec<Opened>, HqError> {
         let opener = Arc::clone(&self.opener);
         tokio::task::spawn_blocking(move || {
-            let mut opened: Vec<Arc<dyn Replica>> = Vec::new();
-            for spec in specs {
-                match opener.open(spec) {
-                    Ok(replica) => opened.push(replica),
-                    Err(error) => {
-                        for replica in &opened {
-                            replica.close();
-                        }
-                        return Err(sentence(error));
-                    }
+            let open = |spec: ReplicaSpec| {
+                if let Some(parent) = spec.path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
                 }
-            }
-            Ok(opened)
+                opener.open(spec).map_err(|error| error.to_string())
+            };
+            specs.into_iter().map(open).collect::<Vec<Opened>>()
         })
         .await
-        .map_err(sentence)?
+        .map_err(sentence)
+    }
+
+    /// `database`'s copy did not open: it stands under [`Inner::unopened`].
+    /// The caller goes on to [`Hq::try_unopened_later`].
+    fn left_unopened(inner: &mut Inner, database: String, why: &str) {
+        let before = inner.unopened.get(&database).copied();
+        let copy = Unopened::after(before, &database, why);
+        inner.unopened.insert(database, copy);
+    }
+
+    /// What is said of `database` where this device's copy of it does not open.
+    #[must_use]
+    pub fn unopened(&self, database: &str) -> Option<&'static str> {
+        let inner = lock(&self.inner);
+        inner.unopened.get(database).map(|copy| copy.said)
+    }
+
+    /// Try the copies that do not open again once the first of their waits
+    /// ends, server or no server. `lifecycle` is held.
+    fn try_unopened_later(&self, inner: &mut Inner) {
+        if let Some(waiting) = inner.trying.take() {
+            waiting.abort();
+        }
+        let copies = inner.unopened.values().chain(&inner.local_unopened);
+        let Some(due) = copies.filter_map(|copy| copy.tries.until).min() else {
+            return;
+        };
+        let (me, generation) = (self.me.clone(), inner.generation);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep_until(due).await;
+            let Some(hq) = me.upgrade() else { return };
+            if let Err(error) = hq.try_unopened(generation).await {
+                tracing::warn!(%error, "the copies that do not open could not be tried again");
+            }
+        });
+        inner.trying = Some(task.abort_handle());
+        inner.tasks.retain(|task| !task.is_finished());
+        inner.tasks.push(task);
+    }
+
+    /// Open the copies whose wait has ended, without their link: one that opens
+    /// is read again at once, and the next answer of the server links it.
+    async fn try_unopened(&self, generation: u64) -> Result<(), HqError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let data_dir = self.data_dir()?;
+        let is_local_here = databases::local_replica(&data_dir).is_file();
+        let (server, pairing, local, names) = {
+            let mut inner = lock(&self.inner);
+            if inner.generation != generation {
+                return Ok(());
+            }
+            inner.trying = None;
+            // Somebody took it away; a paired device makes no new one.
+            inner.local_unopened = inner.local_unopened.filter(|_| is_local_here);
+            let holding = inner.server.clone();
+            let holding = holding.or_else(|| databases::remembered_server(&data_dir));
+            let (Some(server), Some(pairing)) = (holding, inner.pairing.clone()) else {
+                return Ok(());
+            };
+            let local = inner.local_unopened.is_some_and(|copy| copy.is_due());
+            let due = inner.unopened.iter().filter(|(_, copy)| copy.is_due());
+            let names: Vec<String> = due.map(|(name, _)| name.clone()).collect();
+            (server, pairing, local, names)
+        };
+        let (names, astray): (Vec<String>, Vec<String>) = names.into_iter().partition(|name| {
+            databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
+        });
+        let specs: Vec<ReplicaSpec> = {
+            let mut inner = lock(&self.inner);
+            let local = local.then(|| Self::local_spec(&data_dir));
+            let held = names.iter().map(|name| {
+                let store = store_slot(&mut inner.stores, name);
+                Self::spec(&data_dir, &server, &pairing, name, false, store)
+            });
+            local.into_iter().chain(held).collect()
+        };
+        let opened = self.open_all(specs).await;
+        {
+            let mut inner = lock(&self.inner);
+            let inner = &mut *inner;
+            if inner.generation != generation {
+                for replica in opened.iter().flatten().flatten() {
+                    replica.close();
+                }
+                return Ok(());
+            }
+            for name in astray {
+                Self::left_unopened(inner, name, "its path leads elsewhere");
+            }
+            let mut opened = match opened {
+                Ok(opened) => opened.into_iter(),
+                Err(error) => {
+                    // Locked: no try at all, so nothing is added to the waits.
+                    let later = Instant::now() + self.rediscovery();
+                    let copies = inner.unopened.values_mut().chain(&mut inner.local_unopened);
+                    for copy in copies.filter(|copy| copy.is_due()) {
+                        copy.tries.until = Some(later);
+                    }
+                    self.try_unopened_later(inner);
+                    return Err(error);
+                }
+            };
+            match local.then(|| opened.next()).flatten() {
+                Some(Ok(replica)) => {
+                    inner.local_unopened = None;
+                    let task = self.watch_replica(None, &replica, generation);
+                    inner.tasks.push(task);
+                    inner.local = Some(replica);
+                }
+                Some(Err(why)) => {
+                    let copy = Unopened::after(inner.local_unopened, "local", &why);
+                    inner.local_unopened = Some(copy);
+                }
+                None => {}
+            }
+            let mut any_opened = false;
+            for (name, opened) in names.into_iter().zip(opened) {
+                match opened {
+                    Ok(replica) => {
+                        any_opened = true;
+                        inner.unopened.remove(&name);
+                        let task = self.watch_replica(Some(name.clone()), &replica, generation);
+                        inner.tasks.push(task);
+                        inner.dbs.push(Db {
+                            name,
+                            replica,
+                            linked: false,
+                            refusal_counted: false,
+                        });
+                    }
+                    Err(why) => Self::left_unopened(inner, name, &why),
+                }
+            }
+            if any_opened && inner.server.is_some() && !inner.authorization.removed {
+                self.schedule_discovery(inner, Duration::ZERO);
+            }
+            self.try_unopened_later(inner);
+        }
+        self.publish();
+        Ok(())
+    }
+
+    /// The replica of what is written while no server is paired.
+    fn local_spec(data_dir: &std::path::Path) -> ReplicaSpec {
+        ReplicaSpec {
+            database: "local".to_owned(),
+            path: databases::local_replica(data_dir),
+            client_id: None,
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        }
     }
 
     fn spec(
@@ -1372,6 +1606,7 @@ impl Hq {
         inner.sign_in.cancel();
         inner.discovering = false;
         inner.discovery_wait = None;
+        inner.trying = None;
         let mut replicas: Vec<Arc<dyn Replica>> =
             inner.dbs.drain(..).map(|db| db.replica).collect();
         replicas.extend(inner.local.take());
@@ -1593,6 +1828,10 @@ impl Hq {
             }
             inner.answered = false;
             inner.offline = false;
+            inner.refused = 0;
+            inner.unopened.clear();
+            inner.local_unopened = None;
+            inner.attesting = None;
             inner.sign_in = signin::SignInMemo::default();
             inner.host = host;
             (retired, inner.generation)
@@ -1603,18 +1842,10 @@ impl Hq {
         let root = databases::root(&data_dir);
         std::fs::create_dir_all(&root)?;
         exclude_from_backup_best_effort(self.platform.as_ref(), &root);
-        let local = databases::local_replica(&data_dir);
         let mut specs = Vec::new();
-        let open_local = pairing.is_none() || local.is_file();
+        let open_local = pairing.is_none() || databases::local_replica(&data_dir).is_file();
         if open_local {
-            specs.push(ReplicaSpec {
-                database: "local".to_owned(),
-                path: local,
-                client_id: None,
-                link: None,
-                units: Vec::new(),
-                watch_presence: None,
-            });
+            specs.push(Self::local_spec(&data_dir));
         }
         // A kept copy of a domain the person left is not opened (114.5): it
         // waits, with its writes, for a discovery that lists it again. Also
@@ -1647,18 +1878,28 @@ impl Hq {
             }
         }
         let mut opened = self.open_all(specs).await?.into_iter();
+        // What was written before any pairing has no server to bring it again,
+        // and a paired device has its domains all the same.
+        let (local, local_unopened) = match open_local.then(|| opened.next()).flatten() {
+            Some(Err(why)) if pairing.is_none() => return Err(HqError::Sentence(why)),
+            Some(Err(why)) => (None, Some(Unopened::after(None, "local", &why))),
+            Some(Ok(replica)) => (Some(replica), None),
+            None => (None, None),
+        };
         {
             let mut inner = lock(&self.inner);
-            if open_local {
-                inner.local = opened.next();
-            }
-            for (name, replica) in held.into_iter().zip(opened) {
-                inner.dbs.push(Db {
-                    name,
-                    replica,
-                    linked: false,
-                    refusal_counted: false,
-                });
+            inner.local = local;
+            inner.local_unopened = local_unopened;
+            for (name, opened) in held.into_iter().zip(opened) {
+                match opened {
+                    Ok(replica) => inner.dbs.push(Db {
+                        name,
+                        replica,
+                        linked: false,
+                        refusal_counted: false,
+                    }),
+                    Err(why) => Self::left_unopened(&mut inner, name, &why),
+                }
             }
             let watched: Vec<(Option<String>, Arc<dyn Replica>)> = inner
                 .local
@@ -1675,9 +1916,11 @@ impl Hq {
                 let task = self.watch_replica(name, &replica, generation);
                 inner.tasks.push(task);
             }
-            // A removed device asks nothing until it is paired again, and
-            // with no address nothing is asked at all.
-            if server.is_some() && pairing.is_some() && !authorization.removed {
+            self.try_unopened_later(&mut inner);
+            // With no address nothing is asked at all. A device the server did
+            // not know the last time asks as any other: what it held stays
+            // unlinked until an answer says it is known again.
+            if server.is_some() && pairing.is_some() {
                 self.schedule_discovery(&mut inner, Duration::ZERO);
             }
             // A credential that came from a sign-in stays attested.
@@ -1865,6 +2108,7 @@ impl Hq {
                         let Some(hq) = me.upgrade() else { return };
                         if let Err(error) = hq.apply_discovery(generation, other).await {
                             tracing::warn!(%error, "agents server discovery could not be applied");
+                            hq.ask_once_more(generation);
                         }
                         return;
                     }
@@ -1873,6 +2117,18 @@ impl Hq {
         });
         inner.discovery_wait = Some((Instant::now() + delay, task.abort_handle()));
         inner.tasks.push(task);
+    }
+
+    /// The last answer was not applied to its end: the store is locked, or a
+    /// file of keeper's own could not be read or written. It is asked for once
+    /// more, unless that is on its way already.
+    fn ask_once_more(&self, generation: u64) {
+        let mut inner = lock(&self.inner);
+        if inner.generation != generation || inner.discovering {
+            return;
+        }
+        let wait = self.rediscovery();
+        self.schedule_discovery(&mut inner, wait);
     }
 
     /// A discovery attempt of configuration `generation` got no answer.
@@ -1902,6 +2158,7 @@ impl Hq {
     ) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
         let data_dir = self.data_dir()?;
+        let mut sign_in_again = false;
         let decided = {
             // Serialize the discovery departure decision with `self.publishing`
             // (preserving the existing `publishing -> inner` lock order) so an
@@ -1922,6 +2179,8 @@ impl Hq {
             let mut departing_names: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut found_set: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut left_unopened: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut recovered_pending_stale = false;
             let mut clear_blind_window = false;
@@ -2118,8 +2377,21 @@ impl Hq {
                         )
                         .chain(uninspectable_omitted.iter().map(String::as_str))
                         .chain(extra_held_omitted.iter().map(String::as_str))
+                        .chain(inner.unopened.keys().map(String::as_str))
                         .filter(|name| !found_set.contains(*name))
                         .map(str::to_owned)
+                        .collect();
+                    // Nobody can tell what waits in a copy that does not open,
+                    // so nothing of it is deleted, nor beside it, now or later.
+                    for name in &departing_names {
+                        if inner.unopened.contains_key(name) {
+                            inner.domains.leave_unopened(name, sessions::now_ms());
+                        }
+                    }
+                    let left = inner.domains.left.iter();
+                    left_unopened = left
+                        .filter(|left| left.unopened && !found_set.contains(&left.name))
+                        .map(|left| left.name.clone())
                         .collect();
                     // Fence every departing domain in memory BEFORE releasing
                     // the discovery decision lock so a concurrent reconnect /
@@ -2175,26 +2447,46 @@ impl Hq {
                     }
                     inner.answered = true;
                     inner.offline = false;
+                    inner.refused = 0;
                     Some(Authorization::listed(found.databases, &found.entries))
                 }
+                // One such answer is not the last word: a proxy, a server that is
+                // still starting or another one at this address says the same of a
+                // device it never removed. Nothing here tells them apart, so the
+                // device stops at once and is asked about again, ever less often.
+                // Only a good answer takes the mark back.
                 Err(RouteError::Unauthorized) => {
-                    tracing::warn!("the agents server no longer knows this device; every replica stops syncing");
-                    Some(Authorization {
-                        removed: true,
-                        open: inner.authorization.open.clone(),
-                        replaced: Vec::new(),
-                        delegated: BTreeMap::new(),
-                    })
+                    inner.refused = inner.refused.saturating_add(1);
+                    let wait = refusal_backoff(inner.refused);
+                    let retry_in_ms = wait.as_millis() as u64;
+                    // One still linked: the last such answer was not applied to
+                    // its end.
+                    let is_done = !inner.dbs.iter().any(|db| db.linked);
+                    if inner.authorization.removed && is_done {
+                        tracing::info!(retry_in_ms, "the agents server still does not know this device; asking again later");
+                        self.schedule_discovery(&mut inner, wait);
+                        // What answered the last sign-in may have been another
+                        // server, and this one the device's own.
+                        sign_in_again = inner.sign_in.forget_another();
+                        None
+                    } else {
+                        tracing::warn!(retry_in_ms, "the agents server does not know this device; every replica stops syncing until it does");
+                        Some(Authorization {
+                            removed: true,
+                            open: inner.authorization.open.clone(),
+                            replaced: Vec::new(),
+                            delegated: BTreeMap::new(),
+                        })
+                    }
                 }
                 Err(error) => {
                     // No answer about this device: nothing is left on it
-                    // (114.5-AC10); a linked device asks again later.
+                    // (114.5-AC10), and it asks again later.
                     tracing::warn!(%error, "agents server discovery refused");
                     inner.offline = true;
-                    if inner.dbs.iter().any(|db| db.linked) {
-                        let wait = self.rediscovery();
-                        self.schedule_discovery(&mut inner, wait);
-                    }
+                    inner.refused = inner.refused.saturating_add(1);
+                    let wait = self.rediscovery().max(refusal_backoff(inner.refused));
+                    self.schedule_discovery(&mut inner, wait);
                     None
                 }
             }
@@ -2212,6 +2504,7 @@ impl Hq {
                     clear_blind_window,
                     recorded_new_blind_window,
                     uninspectable_omitted,
+                    left_unopened,
                 )
             })
         };
@@ -2228,9 +2521,13 @@ impl Hq {
             clear_blind_window,
             recorded_new_blind_window,
             uninspectable_omitted,
+            left_unopened,
         )) = decided
         else {
             self.publish();
+            if sign_in_again {
+                self.consider_sign_in();
+            }
             return Ok(());
         };
         #[cfg(test)]
@@ -2305,9 +2602,22 @@ impl Hq {
                             actor_id: pairing.actor_id.clone(),
                         });
                     }
+                    // Which of them were left with a copy that did not open, by
+                    // the file that still reads; where neither does, any may be.
+                    let markers = databases::WaitingStale::load(&data_dir, &server);
+                    let nothing_reads = domains_unreadable && markers.is_err();
+                    let was_unopened = |name: &String| {
+                        left_unopened.contains(name)
+                            || markers
+                                .as_ref()
+                                .is_ok_and(|ws| ws.is_unopened(name, &pairing.actor_id))
+                    };
                     for name in &omitted_held {
+                        let unopened = was_unopened(name);
                         let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) =
-                            if databases::is_real_database_dir(&data_dir, &server, name)
+                            if unopened || nothing_reads {
+                                (true, true, true)
+                            } else if databases::is_real_database_dir(&data_dir, &server, name)
                                 && databases::is_safe_replica_path(
                                     &data_dir,
                                     &server,
@@ -2371,15 +2681,19 @@ impl Hq {
                                 return Ok(());
                             }
                             if !inner.domains.is_kept(name) {
-                                inner.domains.leave(
-                                    name,
-                                    Unsent {
-                                        outbox: 0,
-                                        graph_intents: 0,
-                                        unreadable: true,
-                                    },
-                                    left_at,
-                                );
+                                if unopened {
+                                    inner.domains.leave_unopened(name, left_at);
+                                } else {
+                                    inner.domains.leave(
+                                        name,
+                                        Unsent {
+                                            outbox: 0,
+                                            graph_intents: 0,
+                                            unreadable: true,
+                                        },
+                                        left_at,
+                                    );
+                                }
                                 any_left = true;
                             }
                         }
@@ -2414,6 +2728,12 @@ impl Hq {
                                 if ws.mark(&entry.database, &entry.actor_id) {
                                     changed = true;
                                 }
+                            }
+                            // In the same save as its marker, by which a later
+                            // answer would delete what is beside such a copy.
+                            for name in &left_unopened {
+                                changed |= !ws.is_unopened(name, &pairing.actor_id);
+                                ws.mark_unopened(name, &pairing.actor_id);
                             }
                             if let Some(always) = &blind_always_listed {
                                 if ws.record_blind_window(&pairing.actor_id, always) {
@@ -2503,6 +2823,11 @@ impl Hq {
                     for name in &departing_names {
                         candidate_stale.mark(name, &pairing.actor_id);
                     }
+                    // In the same save as its marker, by which a later answer
+                    // would delete what is beside such a copy.
+                    for name in &left_unopened {
+                        candidate_stale.mark_unopened(name, &pairing.actor_id);
+                    }
                     let stale_saved = if candidate_stale != base_stale
                         || recovered_pending_stale
                         || clear_blind_window
@@ -2525,6 +2850,9 @@ impl Hq {
                             rejoin_deferred = true;
                             for (name, departed) in cleared_rejoins.drain(..) {
                                 authorization.open.retain(|open| open != &name);
+                                if base_stale.is_unopened(&name, &pairing.actor_id) {
+                                    candidate_stale.mark_unopened(&name, &pairing.actor_id);
+                                }
                                 candidate_stale.mark(&name, &pairing.actor_id);
                                 deferred_rejoins.push((name, departed));
                             }
@@ -2662,7 +2990,7 @@ impl Hq {
         // `authorization.json` when `less` cannot be written; `waiting-stale.json`
         // is independent and unaffected.
         let kept = keep(&authorization, &data_dir, &server, less).await;
-        {
+        let known_again = {
             let mut inner = lock(&self.inner);
             if inner.generation != generation {
                 return Ok(());
@@ -2699,7 +3027,12 @@ impl Hq {
                 let task = self.keep_later(generation, data_dir.clone(), server.clone(), less);
                 inner.tasks.push(task);
             }
-        }
+            let known_again = removed_changed && !authorization.removed;
+            if known_again {
+                self.known_again(&mut inner);
+            }
+            known_again
+        };
 
         let now = Instant::now();
         let answer = if authorization.removed {
@@ -2711,8 +3044,10 @@ impl Hq {
         };
         // What changes, decided under the lock; done outside it.
         let (reopen, retired, leaving, deferred_retire, mut next_retry) = {
-            let inner = lock(&self.inner);
-            let held: Vec<String> = inner.dbs.iter().map(|db| db.name.clone()).collect();
+            let mut inner = lock(&self.inner);
+            let open = inner.dbs.iter().map(|db| db.name.clone());
+            let held: Vec<String> = open.chain(inner.unopened.keys().cloned()).collect();
+            let mut given_up: Vec<String> = Vec::new();
             let mut reopen: Vec<(String, bool)> = Vec::new();
             let mut retired: Vec<Arc<dyn Replica>> = Vec::new();
             // A left domain's replica. What it holds unsent is read only once
@@ -2733,7 +3068,15 @@ impl Hq {
                         } else {
                             leaving.push((name, Arc::clone(&inner.dbs[at].replica)));
                         }
+                    } else {
+                        // Its copy does not open: it stays on the disk, and is
+                        // not tried again.
+                        given_up.push(name);
                     }
+                    continue;
+                }
+                // [`Hq::try_unopened`] opens it, and has it linked then.
+                if inner.unopened.contains_key(&name) {
                     continue;
                 }
                 let open = fate == Fate::Open;
@@ -2753,7 +3096,13 @@ impl Hq {
                 let link = open && ready;
                 let keep = current.is_some_and(|at| {
                     let db = &inner.dbs[at];
-                    db.linked == link && !(link && db.replica.state().link == LinkState::Refused)
+                    // One that was closed for a successor that never opened
+                    // brings nothing either.
+                    let ended = matches!(
+                        db.replica.state().link,
+                        LinkState::Refused | LinkState::Closed
+                    );
+                    db.linked == link && !(link && ended)
                 }) || current.is_some_and(|at| {
                     // A refused replica waits for its backoff rather than reopening.
                     let db = &inner.dbs[at];
@@ -2768,6 +3117,9 @@ impl Hq {
                     retired.push(Arc::clone(&inner.dbs[at].replica));
                 }
                 reopen.push((name, link));
+            }
+            for name in given_up {
+                inner.unopened.remove(&name);
             }
             (reopen, retired, leaving, deferred_retire, next_retry)
         };
@@ -2944,45 +3296,49 @@ impl Hq {
         let mut crashed_domains_changed = false;
         let mut drop_results: Vec<(String, bool, bool)> = Vec::new();
         for name in &crashed_omitted {
-            let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) =
-                if !uninspectable_omitted.contains(name)
-                    && databases::is_real_database_dir(&data_dir, &server, name)
-                    && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
-                {
-                    let state_dir =
-                        databases::files_state(&data_dir, &server, name, &pairing.actor_id);
-                    let index =
-                        databases::search_index(&data_dir, &server, name, &pairing.actor_id);
-                    let (server_name, domain) = (server.as_str().to_owned(), name.clone());
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let index_gone = databases::remove_search_index(&index);
-                        let _ = keeper_files::local::leave(
-                            &keeper_files::Layout::under(&state_dir),
-                            &server_name,
-                            &domain,
-                        );
-                        let _ = index_gone;
-                    })
-                    .await;
-                    let drop_ok = self.drop_waiting_settings(
-                        &data_dir,
-                        &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
+            let unopened = left_unopened.contains(name)
+                || active_stale
+                    .as_ref()
+                    .is_some_and(|ws| ws.is_unopened(name, &pairing.actor_id));
+            let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) = if unopened {
+                // Nothing was dropped, so its marker stands until it comes back.
+                (false, true, true)
+            } else if !uninspectable_omitted.contains(name)
+                && databases::is_real_database_dir(&data_dir, &server, name)
+                && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
+            {
+                let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
+                let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
+                let (server_name, domain) = (server.as_str().to_owned(), name.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let index_gone = databases::remove_search_index(&index);
+                    let _ = keeper_files::local::leave(
+                        &keeper_files::Layout::under(&state_dir),
+                        &server_name,
+                        &domain,
                     );
-                    match std::fs::symlink_metadata(databases::replica(
-                        &data_dir,
-                        &server,
-                        name,
-                        &pairing.actor_id,
-                    )) {
-                        Ok(meta) => (drop_ok, meta.is_file(), true),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            (drop_ok, false, false)
-                        }
-                        Err(_) => (drop_ok, false, true),
+                    let _ = index_gone;
+                })
+                .await;
+                let drop_ok = self.drop_waiting_settings(
+                    &data_dir,
+                    &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
+                );
+                match std::fs::symlink_metadata(databases::replica(
+                    &data_dir,
+                    &server,
+                    name,
+                    &pairing.actor_id,
+                )) {
+                    Ok(meta) => (drop_ok, meta.is_file(), true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        (drop_ok, false, false)
                     }
-                } else {
-                    (false, false, true)
-                };
+                    Err(_) => (drop_ok, false, true),
+                }
+            } else {
+                (false, false, true)
+            };
             // Only record user-visible `domains.left` ("You left") when THIS
             // actor's own replica file is confirmed on disk — never expose
             // another actor's uninspectable domain name in the UI!
@@ -2993,15 +3349,19 @@ impl Hq {
                     return Ok(());
                 }
                 if !inner.domains.is_kept(name) {
-                    inner.domains.leave(
-                        name,
-                        Unsent {
-                            outbox: 0,
-                            graph_intents: 0,
-                            unreadable: true,
-                        },
-                        left_at,
-                    );
+                    if unopened {
+                        inner.domains.leave_unopened(name, left_at);
+                    } else {
+                        inner.domains.leave(
+                            name,
+                            Unsent {
+                                outbox: 0,
+                                graph_intents: 0,
+                                unreadable: true,
+                            },
+                            left_at,
+                        );
+                    }
                     crashed_domains_changed = true;
                 }
             }
@@ -3029,7 +3389,10 @@ impl Hq {
         let domains_saved = if !left.is_empty() || crashed_domains_changed || any_retained {
             match self.persist_domains(&data_dir, &server, Some(generation)) {
                 Ok(true) => true,
-                Ok(false) => return Ok(()),
+                Ok(false) => {
+                    self.ask_once_more(generation);
+                    return Ok(());
+                }
                 Err(error) => {
                     tracing::warn!(%error, "departed domains could not persist domains.json; keeping waiting-stale markers for retained replicas");
                     false
@@ -3135,16 +3498,79 @@ impl Hq {
                 .collect()
         };
         let opened = self.open_all(specs).await?;
+        let mut opened: Vec<(String, bool, Opened)> = reopen
+            .into_iter()
+            .zip(opened)
+            .map(|((name, link), opened)| (name, link, opened))
+            .collect();
+        // It may be the link alone that does not start: such a copy stays
+        // readable without one, which waits as a refused one does.
+        let mut unlinked: Vec<String> = Vec::new();
+        let bare: Vec<usize> = opened
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, link, opened))| *link && opened.is_err())
+            .map(|(at, _)| at)
+            .collect();
+        if !bare.is_empty() {
+            let specs = {
+                let mut inner = lock(&self.inner);
+                let spec = |at: &usize| {
+                    let name = &opened[*at].0;
+                    let store = store_slot(&mut inner.stores, name);
+                    Self::spec(&data_dir, &server, &pairing, name, false, store)
+                };
+                bare.iter().map(spec).collect()
+            };
+            let without = match self.open_all(specs).await {
+                Ok(without) => without,
+                Err(error) => {
+                    let replicas = opened.into_iter().filter_map(|(_, _, one)| one.ok());
+                    retire(Retired {
+                        replicas: replicas.collect(),
+                        contact: None,
+                    })
+                    .await;
+                    return Err(error);
+                }
+            };
+            for (at, replica) in bare.into_iter().zip(without) {
+                if replica.is_ok() {
+                    let (name, link, slot) = &mut opened[at];
+                    if let Err(why) = &*slot {
+                        tracing::warn!(%why, database = %name, "a domain's link does not start; its copy opens without it");
+                    }
+                    unlinked.push(name.clone());
+                    (*link, *slot) = (false, replica);
+                }
+            }
+        }
         let stale_contact = {
             let mut inner = lock(&self.inner);
             if inner.generation != generation {
-                for replica in &opened {
-                    replica.close();
+                for (_, _, opened) in &opened {
+                    if let Ok(replica) = opened {
+                        replica.close();
+                    }
                 }
                 return Ok(());
             }
-            for ((name, linked), replica) in reopen.into_iter().zip(opened) {
+            for name in unlinked {
+                let refusal = inner.refusals.entry(name).or_default();
+                refusal.streak = refusal.streak.saturating_add(1);
+                let wait = refusal_backoff(refusal.streak);
+                refusal.until = Some(Instant::now() + wait);
+                next_retry = Some(next_retry.map_or(wait, |w: Duration| w.min(wait)));
+            }
+            for (name, linked, opened) in opened {
                 inner.dbs.retain(|db| db.name != name);
+                let replica = match opened {
+                    Ok(replica) => replica,
+                    Err(why) => {
+                        Self::left_unopened(&mut inner, name, &why);
+                        continue;
+                    }
+                };
                 let task = self.watch_replica(Some(name.clone()), &replica, generation);
                 inner.tasks.push(task);
                 inner.dbs.push(Db {
@@ -3154,6 +3580,7 @@ impl Hq {
                     refusal_counted: false,
                 });
             }
+            self.try_unopened_later(&mut inner);
             // The server's order; what it does not list after, as held.
             inner.dbs.sort_by_key(|db| {
                 authorization
@@ -3171,11 +3598,14 @@ impl Hq {
             } else {
                 inner.linked_contact.take()
             };
-            let rediscover = (any_linked && !authorization.removed).then(|| self.rediscovery());
-            let wait = match (next_retry, rediscover) {
-                (Some(retry), Some(again)) => Some(retry.min(again)),
-                (retry, again) => retry.or(again),
+            let rediscover = if authorization.removed {
+                Some(refusal_backoff(inner.refused))
+            } else {
+                // Also with nothing but copies that do not open: whether the
+                // person is still in their domains is the server's to say.
+                (any_linked || !inner.unopened.is_empty()).then(|| self.rediscovery())
             };
+            let wait = [next_retry, rediscover].into_iter().flatten().min();
             if let Some(wait) = wait {
                 self.schedule_discovery(&mut inner, wait);
             }
@@ -3183,14 +3613,36 @@ impl Hq {
         };
         drop(stale_contact);
         self.publish();
-        if authorization.removed {
+        if authorization.removed || known_again {
             // A lapsed or suspended sign-in is refused like a removed device:
-            // signed in, the device signs in again, keeping its client id.
+            // signed in, the device signs in again, keeping its client id. One
+            // that is known again goes on as after a start.
             self.consider_sign_in();
-        } else {
+        }
+        if !authorization.removed {
             self.tell_push_target();
         }
         Ok(())
+    }
+
+    /// The server knows this device again: what ended while it did not begins
+    /// as at a start. The credential is attested from now on, and a sign-in
+    /// that could not keep the device then is no longer what is said of it.
+    fn known_again(&self, inner: &mut Inner) {
+        tracing::info!("the agents server knows this device again");
+        inner.sign_in.settle_anew();
+        // One that waits after a refusal would wait for hours. `lifecycle` is
+        // held here, so none is being kept while it is let go.
+        if let Some(waiting) = inner.attesting.take() {
+            waiting.abort();
+        }
+        let Some(pairing) = &inner.pairing else {
+            return;
+        };
+        if let Some(bound) = pairing.bound {
+            let unverified = pairing.subject_hash.is_none();
+            self.schedule_attest(inner, bound, unverified);
+        }
     }
 
     /// Write what the server said in configuration `generation` until it is
@@ -3447,6 +3899,10 @@ impl Hq {
                 ) => not_connected_sentence(host, waiting_here),
                 _ => phase_sentence(phase, host, waiting_here),
             };
+            let sentence = match inner.local_unopened {
+                Some(_) => format!("{sentence} {LOCAL_UNOPENED_SENTENCE}"),
+                None => sentence,
+            };
             let status = HqStatusVm {
                 server: inner.server.as_ref().map(|s| s.as_str().to_owned()),
                 phase,
@@ -3464,6 +3920,12 @@ impl Hq {
                         let open = inner.authorization.open.contains(&db.name);
                         database_vm(&db.name, state.link, state.outbox, linkable, open, removed)
                     })
+                    .chain(
+                        inner
+                            .unopened
+                            .iter()
+                            .map(|(name, copy)| unopened_vm(name, copy.said)),
+                    )
                     .collect(),
                 waiting_here,
                 devices: if paired.is_some() {
@@ -3664,6 +4126,27 @@ impl Hq {
         self.redeem(server, read.code).await
     }
 
+    /// The domains this device holds copies of under another client id than the
+    /// one a code was just redeemed for, as a list to show. A copy belongs to
+    /// its client id and opens for no other: paired so, none would open again,
+    /// nor what waits in them, and the credential that opens them would be gone.
+    fn held_as_another(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        redeemed: &routes::Redeemed,
+    ) -> Result<Option<String>, HqError> {
+        let Some(before) = Self::read_pairing_with(self.platform.as_ref(), server)? else {
+            return Ok(None);
+        };
+        let now = &redeemed.discovery;
+        if before.actor_id != now.actor_id || before.client_id == now.client_id {
+            return Ok(None);
+        }
+        let held = databases::held(data_dir, server, &before.actor_id);
+        Ok((!held.is_empty()).then(|| held.join(", ")))
+    }
+
     async fn redeem(&self, server: ServerUrl, code: PairingCode) -> Result<HqStatusVm, HqError> {
         let generation = lock(&self.inner).generation;
         // A new credential is created under the system's name, never the one
@@ -3684,7 +4167,7 @@ impl Hq {
                     other => HqError::Sentence(route_sentence(&server, &other)),
                 })?
         };
-        let _lifecycle = self.lifecycle.lock().await;
+        let lifecycle = self.lifecycle.lock().await;
         if lock(&self.inner).generation != generation {
             return Err(HqError::Sentence(
                 "The agents server changed while this device was pairing, so nothing was \
@@ -3693,6 +4176,28 @@ impl Hq {
             ));
         }
         let data_dir = self.data_dir()?;
+        if let Some(held) = self.held_as_another(&data_dir, &server, &redeemed)? {
+            let is_set = lock(&self.inner).server.as_ref() == Some(&server);
+            // Nothing is stored from here on, and the server may take its time.
+            drop(lifecycle);
+            let _contact = self.contacts.hold(&server);
+            let made = &redeemed.discovery.client_id;
+            if let Err(error) = self.routes.revoke(&server, &redeemed.token, made).await {
+                tracing::warn!(%error, "a device paired in vain could not be revoked");
+            }
+            let host = server.host();
+            if !is_set {
+                return Err(HqError::Sentence(format!(
+                    "Not paired: this device is already paired with {host}, and holds copies from \
+                     it ({held}). Set its address in Settings instead, and they open again."
+                )));
+            }
+            return Err(HqError::Sentence(format!(
+                "Not paired. This device holds copies from {host} ({held}), and they open only \
+                 for the device they were made for. To pair it as a new one, remove this server's \
+                 copies first. {GOES_WITH_THE_COPIES}"
+            )));
+        }
         let record = Pairing {
             token: redeemed.token,
             actor_id: redeemed.discovery.actor_id,
@@ -3960,7 +4465,11 @@ impl Hq {
                 inner.server.as_ref().map(|server| server.host().to_owned()),
                 matches!(
                     inner.sign_in.outcome,
-                    Some(signin::Outcome::NotOffered | signin::Outcome::Refused(_))
+                    Some(
+                        signin::Outcome::NotOffered
+                            | signin::Outcome::Refused(_)
+                            | signin::Outcome::Mistrusted(_)
+                    )
                 ),
             )
         };
@@ -4314,6 +4823,9 @@ impl Hq {
                 for entry in mem_ws.entries {
                     merged.mark(&entry.database, &entry.actor_id);
                 }
+                for entry in mem_ws.unopened {
+                    merged.mark_unopened(&entry.database, &entry.actor_id);
+                }
                 for window in mem_ws.blind_windows {
                     merged.record_blind_window(&window.actor_id, &window.always_listed);
                 }
@@ -4350,6 +4862,9 @@ impl Hq {
                     // Known previous actor: migrate their fallback `domains.left`
                     // markers into `waiting-stale.json` before resetting `domains.json`.
                     merged.mark(&left.name, other_actor);
+                    if left.unopened {
+                        merged.mark_unopened(&left.name, other_actor);
+                    }
                 } else {
                     // Unknown previous actor (e.g., keychain cleared externally):
                     // `domains.left` does not record which account owns the kept

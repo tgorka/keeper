@@ -8,8 +8,8 @@
 //! Which databases sync is the server's answer to `GET /databases`. What it
 //! last said is kept beside the replicas ([`Authorization`], no secret in
 //! it), so a restart opens every held replica local-only and links only what
-//! that answer — or the next — authorised; a device the server removed stays
-//! removed until it is paired again.
+//! that answer — or the next — authorised; a device the server did not know
+//! links nothing until an answer knows it again.
 //!
 //! Which server this device last synced with is kept too
 //! ([`remember_server`], its base URL and nothing else): with the address
@@ -199,14 +199,33 @@ pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
         .filter(|name| is_database_name(name))
         .filter(|name| {
             is_safe_replica_path(data_dir, server, name, actor)
-                && matches!(
-                    std::fs::symlink_metadata(replica(data_dir, server, name, actor)),
-                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
-                )
+                && holds_copy(&replica(data_dir, server, name, actor)).unwrap_or(false)
         })
         .collect();
     names.sort();
     names
+}
+
+/// Whether a copy is held at `replica`: its file, or the `-wal` that outlived it
+/// with commits in it, which may be all that is left of what was not sent. The
+/// sync client opens no new copy over that one either.
+fn holds_copy(replica: &Path) -> std::io::Result<bool> {
+    let entry = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "replica file is a symbolic link",
+        )),
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    if let Some(meta) = entry(replica)? {
+        return Ok(meta.is_file());
+    }
+    let mut wal = replica.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = entry(Path::new(&wal))?;
+    Ok(wal.is_some_and(|meta| meta.is_file() && meta.len() > 0))
 }
 
 /// Fail closed (`Err(InvalidData)`) if `hq/`, `hq/servers/`, or `server_dir`
@@ -315,17 +334,7 @@ pub fn held_strict(
         if !db_meta.is_dir() {
             continue;
         }
-        let has_replica = match std::fs::symlink_metadata(replica(data_dir, server, &name, actor)) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "replica file is a symbolic link",
-                ));
-            }
-            Ok(meta) => meta.is_file(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        };
+        let has_replica = holds_copy(&replica(data_dir, server, &name, actor))?;
         let has_waiting =
             match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
                 Ok(meta) if meta.file_type().is_symlink() => {
@@ -502,16 +511,7 @@ pub fn held_or_unreadable(
         if !db_meta.is_dir() {
             continue;
         }
-        let replica_state = match std::fs::symlink_metadata(replica(data_dir, server, &name, actor))
-        {
-            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "replica file is a symbolic link",
-            )),
-            Ok(meta) => Ok(meta.is_file()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        };
+        let replica_state = holds_copy(&replica(data_dir, server, &name, actor));
         let waiting_state =
             match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
                 Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
@@ -807,9 +807,15 @@ pub struct WaitingStale {
     pub entries: Vec<StaleWaiting>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blind_windows: Vec<BlindWindow>,
+    /// Those of `entries` whose copy did not open when they were left: nobody
+    /// knows what waits in it, so nothing of it and nothing beside it is
+    /// deleted. Kept here, for a change of person empties `domains.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened: Vec<StaleWaiting>,
 }
 
-/// What the server last said about this device: whether it was removed,
+/// What the server last said about this device: whether it did not know it
+/// (`removed`: it was taken off the server, or something else answered there),
 /// which databases its token opens, and the repositories the cut-over ones
 /// replaced. Nothing secret.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,12 +907,34 @@ impl WaitingStale {
         true
     }
 
+    /// [`WaitingStale::mark`], of a database left with a copy that did not open.
+    pub fn mark_unopened(&mut self, database: &str, actor_id: &str) {
+        self.mark(database, actor_id);
+        if !self.is_unopened(database, actor_id) {
+            self.unopened.push(StaleWaiting {
+                database: database.to_owned(),
+                actor_id: actor_id.to_owned(),
+            });
+            self.unopened.sort();
+        }
+    }
+
+    /// Whether `actor_id` left `database` with a copy that did not open.
+    #[must_use]
+    pub fn is_unopened(&self, database: &str, actor_id: &str) -> bool {
+        self.unopened
+            .iter()
+            .any(|entry| entry.database == database && entry.actor_id == actor_id)
+    }
+
     /// Clear `(database, actor_id)` once its waiting directory has been drained
     /// cleanly. Returns `true` if removed.
     pub fn clear(&mut self, database: &str, actor_id: &str) -> bool {
+        let others =
+            |entry: &StaleWaiting| !(entry.database == database && entry.actor_id == actor_id);
         let before = self.entries.len();
-        self.entries
-            .retain(|entry| !(entry.database == database && entry.actor_id == actor_id));
+        self.entries.retain(others);
+        self.unopened.retain(others);
         self.entries.len() != before
     }
 

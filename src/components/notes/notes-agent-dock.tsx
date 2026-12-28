@@ -20,7 +20,11 @@ import {
   agentSessionForNote,
 } from "@/lib/ipc/client";
 import { lastAgentPick } from "@/lib/stores/agent-picks";
-import { useAgentSessionsStore, useAgentSessionsSubscription } from "@/lib/stores/agent-sessions";
+import {
+  agentSessionsStore,
+  useAgentSessionsStore,
+  useAgentSessionsSubscription,
+} from "@/lib/stores/agent-sessions";
 import { columnFoldStore } from "@/lib/stores/column-fold";
 import { focusInFront } from "@/lib/stores/note-caret";
 import { activePanel, usePanelsStore } from "@/lib/stores/panels";
@@ -266,7 +270,11 @@ export function DockBody() {
       {creating ? (
         <NewSession
           initial={agent}
-          onCancel={() => setCreating(false)}
+          onCancel={() => {
+            // Its words go with it, as they do in the Agents window.
+            agentSessionsStore.getState().keepNewDraft(null);
+            setCreating(false);
+          }}
           onCreated={(target) => {
             setChosen(target);
             setCreating(false);

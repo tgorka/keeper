@@ -615,6 +615,7 @@ pub fn manifest_summary(folder: &Path, manifest: &SessionManifest) -> RecordingS
         // Story 21.5: surface the user title (when set) to the completion card
         // and the recovery notice.
         title: manifest.meta.as_ref().and_then(|m| m.title.clone()),
+        microphone_silent_seconds: manifest.microphone_silent_seconds,
     }
 }
 

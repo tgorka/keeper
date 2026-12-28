@@ -24,6 +24,9 @@ const topFor = (y: number, height: number) => {
   return Math.max(top, Math.min(y, vh - height - bottom));
 };
 
+/** Whether another part of keeper draws in it, whose rows unfold. */
+const unfolds = ({ entries }: RiverMenuState) => entries.some(({ kind }) => kind === "part");
+
 export interface RiverContextMenuProps {
   menu: RiverMenuState | null;
   onClose(): void;
@@ -34,6 +37,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const heldKeyRef = useRef<string | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const [came, setCame] = useState(NONE);
   /** What an entry is called by now, by its id. */
@@ -53,7 +57,12 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     const later = menu.entries.some((entry) => entry.kind === "later") ? LATER : 0;
     const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
     const left = Math.max(PAD, Math.min(menu.end ? menu.x - width : menu.x, vw - width - PAD));
-    setPos({ left, top: topFor(menu.y, (el?.offsetHeight || 200) + later) });
+    // One that unfolds hangs from its button and scrolls: over the button it would hear the second press of two.
+    const top =
+      menu.trigger !== undefined && unfolds(menu)
+        ? menu.y
+        : topFor(menu.y, (el?.offsetHeight || 200) + later);
+    setPos({ left, top });
   }, [menu]);
   useLayoutEffect(() => {
     if (came === NONE) return;
@@ -85,7 +94,10 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   useEffect(() => {
     if (menu === null) return;
     heldKeyRef.current = null;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Run again while it stands, the focus is in the menu by then, and what is in it goes with it.
+    const opener = ref.current?.contains(active) ? openerRef.current : active;
+    openerRef.current = opener;
     const first = ref.current?.querySelector<HTMLButtonElement>(
       'button[role^="menuitem"]:not(:disabled)',
     );
@@ -164,6 +176,13 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   }, [menu]);
 
   if (menu === null) return null;
+  const leave = (then: () => void) => {
+    onCloseRef.current();
+    openerRef.current?.focus({ preventScroll: true });
+    then();
+  };
+  // What unfolds in it grows down to the window's edge and scrolls there: nothing above it moves.
+  const grows = pos !== null && unfolds(menu);
 
   return (
     <div
@@ -175,6 +194,9 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
       style={{
         left: `${pos?.left ?? menu.x}px`,
         top: `${pos?.top ?? menu.y}px`,
+        ...(grows
+          ? { maxHeight: `calc(100dvh - ${pos.top + PAD}px - var(--safe-bottom, 0px))` }
+          : {}),
       }}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -186,7 +208,9 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
         .map((entry) =>
           entry.kind === "separator" ? (
             <hr key={entry.id} className="journey-context-sep" />
-          ) : entry.kind === "later" ? null : (
+          ) : entry.kind === "part" ? (
+            <entry.Part key={entry.id} leave={leave} />
+          ) : entry.kind === "later" || entry.kind === "awaited" ? null : (
             <button
               key={entry.id}
               type="button"

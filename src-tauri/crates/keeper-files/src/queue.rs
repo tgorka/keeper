@@ -4,7 +4,7 @@
 //! given when it was queued: sending it again is answered from the
 //! server's receipt, never applied twice.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use keeper_ports::transfer::{PlacementPlan, StagedPut, UploadTarget};
 use serde::{Deserialize, Serialize};
@@ -454,6 +454,33 @@ pub(crate) fn lock_queue_file(queue_file: &std::path::Path) -> Result<QueueLock,
     }
 }
 
+/// Where `file` lies now, if it is not there any more and the app's data has another path since. An
+/// iPhone gives an app another one with an update, and a build with another signature may take
+/// keeper's own data into a folder of its own. So each folder that has the name of one keeper is in
+/// now, the one of its `state` or `tmp` and `Library` beside it, is looked for under that one.
+///
+/// The queue is read all the time, also while the disk of a person's file is away and does not answer.
+/// So names are compared first, then keeper's own side is asked, and the old folder last.
+fn moved_with_the_app(file: &Path, state: &Path, tmp: &Path) -> Option<PathBuf> {
+    let library = tmp.with_file_name("Library");
+    for new in state.ancestors().chain([tmp, library.as_path()]) {
+        let Some(name) = new.file_name() else {
+            continue;
+        };
+        for old in file.ancestors().skip(1) {
+            if old == new || old.file_name() != Some(name) {
+                continue;
+            }
+            let now = new.join(file.strip_prefix(old).ok()?);
+            // One that cannot be asked about is not gone.
+            if now.is_file() && matches!(old.try_exists(), Ok(false)) {
+                return Some(now);
+            }
+        }
+    }
+    None
+}
+
 /// The queue's file.
 #[derive(Debug, Clone)]
 pub struct Queue {
@@ -631,12 +658,24 @@ impl Queue {
 
     /// Every entry stored in the queue file without membership filtering.
     pub(crate) fn load_raw(&self) -> Result<Vec<Pending>, FilesError> {
-        match std::fs::read(&self.file) {
+        let mut all: Vec<Pending> = match std::fs::read(&self.file) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| FilesError::Storage(format!("queue: {error}"))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(FilesError::storage("queue", &error)),
+                .map_err(|error| FilesError::Storage(format!("queue: {error}")))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(FilesError::storage("queue", &error)),
+        };
+        // A body is named by its whole path, and what is not found there is over, with the only bytes
+        // of a save that no drive's folder has. Whether what is found elsewhere has the bytes that
+        // were queued is asked before they go.
+        let state = self.file.parent().unwrap_or(Path::new(""));
+        for pending in &mut all {
+            if let Some(PendingBody::Source(file)) = &mut pending.body {
+                if let Some(now) = moved_with_the_app(file, state, &std::env::temp_dir()) {
+                    *file = now;
+                }
+            }
         }
+        Ok(all)
     }
 
     fn layout_for_check(&self) -> crate::Layout {
@@ -1134,6 +1173,161 @@ mod tests {
             again: None,
             typed: false,
         }
+    }
+
+    /// An iPhone's folders: the app's own, and the one a signed app shares with its extension.
+    struct Phone(tempfile::TempDir);
+
+    impl Phone {
+        const DATA: &'static str = "Library/Application Support/keeper";
+
+        fn at(&self, container: &str, place: &str) -> PathBuf {
+            self.0.path().join(container).join(place)
+        }
+
+        fn state(&self, container: &str) -> PathBuf {
+            let data = self.at(container, Self::DATA);
+            data.join("hq/servers/one/alpha/ana.files")
+        }
+
+        fn has(&self, container: &str, place: &str) -> PathBuf {
+            let file = self.at(container, place);
+            std::fs::create_dir_all(file.parent().expect("a folder")).expect("folders");
+            std::fs::write(&file, place).expect("a body");
+            file
+        }
+
+        fn renamed(&self, from: &str, to: &str) {
+            let to = self.0.path().join(to);
+            std::fs::create_dir_all(to.parent().expect("a folder")).expect("folders");
+            std::fs::rename(self.0.path().join(from), to).expect("renamed");
+        }
+    }
+
+    #[test]
+    fn a_waiting_body_is_found_again_wherever_an_iphone_has_put_the_apps_data() {
+        let cached = format!(
+            "{}/hq/servers/one/alpha/ana.files/cache/sha256/ab",
+            Phone::DATA
+        );
+        let picked = format!("{}/picked/01J/photo.jpg", Phone::DATA);
+        // The dialog's copy of a photo and of a document, as an older keeper queued them.
+        let (photo, document) = ("Library/Caches/photo.jpg", "tmp/keeper-Inbox/a.pdf");
+
+        // An update: both folders have another name.
+        let phone = Phone(tempfile::tempdir().expect("a phone"));
+        let ours = [
+            phone.has("group/G1", &cached),
+            phone.has("group/G1", &picked),
+        ];
+        let left = [phone.has("app/A1", photo), phone.has("app/A1", document)];
+        for file in ours.iter().chain(&left) {
+            let now =
+                moved_with_the_app(file, &phone.state("group/G1"), &phone.at("app/A1", "tmp"));
+            assert_eq!(now, None, "it lies where it was");
+        }
+        phone.renamed("group/G1", "group/G2");
+        phone.renamed("app/A1", "app/A2");
+        let now = |file: &Path| {
+            moved_with_the_app(file, &phone.state("group/G2"), &phone.at("app/A2", "tmp"))
+        };
+        assert_eq!(now(&ours[0]), Some(phone.at("group/G2", &cached)));
+        assert_eq!(now(&ours[1]), Some(phone.at("group/G2", &picked)));
+        assert_eq!(now(&left[0]), Some(phone.at("app/A2", photo)));
+        assert_eq!(now(&left[1]), Some(phone.at("app/A2", document)));
+        assert_eq!(now(&phone.at("app/A1", "tmp/keeper-Inbox/gone.pdf")), None);
+
+        // Another signature: keeper's data goes from the app's own folder into the shared one.
+        let phone = Phone(tempfile::tempdir().expect("a phone"));
+        let ours = [phone.has("app/A1", &cached), phone.has("app/A1", &picked)];
+        phone.renamed(
+            &format!("app/A1/{}", Phone::DATA),
+            &format!("group/G1/{}", Phone::DATA),
+        );
+        let now = |file: &Path| {
+            moved_with_the_app(file, &phone.state("group/G1"), &phone.at("app/A1", "tmp"))
+        };
+        assert_eq!(now(&ours[0]), Some(phone.at("group/G1", &cached)));
+        assert_eq!(now(&ours[1]), Some(phone.at("group/G1", &picked)));
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_not_looked_for_while_its_folder_is_there() {
+        // A person's file on a computer that was deleted, and one of the same name in keeper's data.
+        let home = Phone(tempfile::tempdir().expect("a home"));
+        let state = home
+            .0
+            .path()
+            .join("ana/.local/share/keeper/one/alpha/ana.files");
+        home.has("ana/.local/share/keeper/one/notes", "a.md");
+        let gone = home.has("disk/keeper/one/notes", "a.md");
+        std::fs::remove_file(&gone).expect("deleted");
+        assert_eq!(moved_with_the_app(&gone, &state, Path::new("/tmp")), None);
+    }
+
+    /// Permission denied is what a disk says that is there and not to be read.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_asked_about_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = Phone(tempfile::tempdir().expect("a home"));
+        let state = home.at("ana", "keeper/one/alpha/ana.files");
+        home.has("ana", "keeper/one/notes/a.md");
+        let file = home.has("disk", "keeper/one/notes/a.md");
+        let mode = |mode| {
+            let disk = home.0.path().join("disk");
+            std::fs::set_permissions(disk, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        mode(0o000);
+        let is_closed = file.try_exists().is_err();
+        let now = moved_with_the_app(&file, &state, Path::new("/tmp"));
+        mode(0o755);
+        // Root may read all the same, and then there is nothing to try.
+        assert!(!is_closed || now.is_none(), "{now:?}");
+    }
+
+    #[test]
+    fn the_queue_tells_where_a_moved_body_lies_now() {
+        // Not below `tmp`, or that would be one of its own folders.
+        let tests = std::env::current_exe().expect("this test");
+        let tests = tests.parent().expect("its folder");
+        let phone = Phone(tempfile::tempdir_in(tests).expect("a phone"));
+        let cached = format!(
+            "{}/hq/servers/one/alpha/ana.files/cache/sha256/ab",
+            Phone::DATA
+        );
+        let mut put = pending("r1", "photo.jpg");
+        put.body = Some(PendingBody::Source(phone.has("group/G1", &cached)));
+        let mut gone = pending("r2", "gone.jpg");
+        gone.body = Some(PendingBody::Source(phone.at("group/G1", "tmp/gone.jpg")));
+        // A document that the system had laid in the app's own `tmp`.
+        let inbox = tempfile::tempdir().expect("an inbox");
+        std::fs::write(inbox.path().join("a.pdf"), "a").expect("a document");
+        let tmp = std::env::temp_dir();
+        let laid = inbox.path().strip_prefix(tmp.parent().expect("a parent"));
+        let laid = laid.expect("below tmp").join("a.pdf");
+        let mut document = pending("r3", "a.pdf");
+        document.body = Some(PendingBody::Source(
+            phone.0.path().join("app/A1").join(laid),
+        ));
+        let puts = [put, gone, document];
+        let queue = |container| Queue::new(phone.state(container).join("files-queue.json"));
+        queue("group/G1")
+            .write_atomic(&puts, None)
+            .expect("written");
+        let now = queue("group/G1").load_raw().expect("queue");
+        assert_eq!(now[..2], puts[..2], "they lie where they were");
+        phone.renamed("group/G1", "group/G2");
+        let now = queue("group/G2").load_raw().expect("queue");
+        assert_eq!(
+            now[0].body,
+            Some(PendingBody::Source(phone.at("group/G2", &cached)))
+        );
+        assert_eq!(now[1], puts[1], "what is nowhere keeps the path it had");
+        assert_eq!(
+            now[2].body,
+            Some(PendingBody::Source(inbox.path().join("a.pdf")))
+        );
     }
 
     /// A put as keeper kept it before a refusal had a place in it.

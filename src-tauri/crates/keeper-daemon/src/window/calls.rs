@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
@@ -26,7 +27,7 @@ use keeper_files::organise::OrganiseError;
 use keeper_files::readonly::{Writes, DEFAULT_READ_ONLY_PAGE_LIMIT};
 use keeper_files::recordings::{self, RecordingsInDriveVm, RecordingsOf};
 use keeper_files::sync_view::{self, LinkFacts, SyncLink};
-use keeper_files::{Files, Target};
+use keeper_files::{Files, Layout, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_files_api::roles::{DeviceUse, DriveRoles};
 use keeper_graph::proposed_texts::ProposedTexts;
@@ -57,6 +58,9 @@ use crate::ports;
 /// Where the window writes a pasted attachment for `attach_bytes_file`,
 /// under the data directory.
 pub const ATTACH_DIR: &str = "shell/attach";
+
+/// From here on a command is slow, and the log names it.
+const SLOW: Duration = Duration::from_millis(500);
 
 /// Every command `window.call` runs, by the window's command's name.
 pub const COMMANDS: &[&str] = &[
@@ -571,7 +575,19 @@ fn key(database: String, session_id: String) -> AgentSessionRef {
 /// are `INVALID_ARGUMENT`, and a command's own refusal is the answer's
 /// `error`.
 pub async fn call(host: &Arc<WindowHost>, input: WindowCall) -> Result<WindowCalled, OpError> {
+    let begun = Instant::now();
     let answer = run(host, &input.command, input.args).await?;
+    let took = begun.elapsed();
+    if took >= SLOW {
+        // The command's name is one of the table above. Its arguments are never written.
+        tracing::info!(
+            target: "keeper::daemon",
+            command = %input.command,
+            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            refused = answer.is_err(),
+            "a slow window command"
+        );
+    }
     Ok(match answer {
         Ok(output) => WindowCalled {
             output,
@@ -2128,9 +2144,10 @@ fn link_facts(database: Option<&HqDatabaseVm>) -> LinkFacts {
         HqDatabaseState::Connected => SyncLink::Connected,
         HqDatabaseState::Connecting => SyncLink::Connecting,
         HqDatabaseState::Offline => SyncLink::Offline,
-        HqDatabaseState::NotOpen | HqDatabaseState::Removed | HqDatabaseState::NoServer => {
-            SyncLink::Stopped
-        }
+        HqDatabaseState::NotOpen
+        | HqDatabaseState::Removed
+        | HqDatabaseState::NoServer
+        | HqDatabaseState::Unopened => SyncLink::Stopped,
     };
     LinkFacts {
         link,
@@ -2168,6 +2185,13 @@ fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSy
         domains.push(match read {
             Ok(domain) => domain,
             Err(error) => {
+                // The domain's own line says it already, with what waits: the view shows it once.
+                let mut link = link;
+                if let Some((why, (_, state))) = hq.unopened(&name).zip(hq.files_state(&name)) {
+                    link.sentence = sync_view::unopened_sentence(why, &Layout::under(&state));
+                }
+                let is_said = hq.removed() || hq.unopened(&name).is_some();
+                let error = if is_said { link.sentence.clone() } else { error };
                 tracing::info!(target: "keeper::daemon", domain = %name, %error, "files: a domain's sync is not read");
                 sync_view::unreadable_domain(&name, &display_name, writes, link, error)
             }

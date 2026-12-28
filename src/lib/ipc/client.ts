@@ -3440,6 +3440,15 @@ export async function recordingAcknowledge(): Promise<RecordingStatusVm> {
 }
 
 /**
+ * The person knows that the microphone of the live recording is silent and goes on without
+ * it: the alarm is quiet until the microphone was heard again. With no alarm it is a no-op.
+ * Resolves the fresh snapshot either way.
+ */
+export async function recordingQuietAlarm(): Promise<RecordingStatusVm> {
+  return await invoke<RecordingStatusVm>("recording_quiet_alarm");
+}
+
+/**
  * The read-only end-of-session summary the completion / recovery cards render
  * (Story 20.3, FR-71/FR-73) — the TypeScript twin of the Rust
  * `keeper_core::vm::RecordingSummaryVm`. Derived from a session's authoritative
@@ -3457,6 +3466,8 @@ export interface RecordingSummaryVm {
   title: string | null;
   /** The total on-disk bytes across every segment (screen + camera). */
   totalBytes: number;
+  /** For how many seconds the microphone sent nothing but zeros, where it did. */
+  microphoneSilentSeconds?: number | null;
 }
 
 /**

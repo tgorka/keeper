@@ -19,12 +19,13 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { IconHint } from "@/components/ui/tooltip";
 import { exitFullscreen } from "@/hooks/use-fullscreen";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useFocusGoesBeside } from "@/hooks/use-side-menu";
 import { BRIDGE_HEALTH_LABEL, BRIDGE_HEALTH_LAMP } from "@/lib/bridges";
 import { iconFor } from "@/lib/contributions/icons";
 import type { CapabilitiesVm, ShellRegistryVm } from "@/lib/ipc/client";
 import { phoneRoutesView } from "@/lib/phone-surfaces";
 import { useRoomOnStone } from "@/lib/room/ground";
-import { useShellOffline } from "@/lib/stores/account-status";
+import { OFFLINE_PILL_TEXT, useShellOffline } from "@/lib/stores/account-status";
 import { useWorstBridgeHealth } from "@/lib/stores/bridge-health";
 import {
   type CapabilitiesState,
@@ -78,10 +79,7 @@ interface SidebarPaneProps {
   fills?: boolean;
 }
 
-/** Exact offline-pill copy (UX-DR18) — kept verbatim. Exported so the phone
- * pull-to-refresh (Story 13.6) resolves its spinner into the same pill copy. */
-export const OFFLINE_PILL_TEXT =
-  "Offline — showing your local archive. Messages queue until you're back.";
+export { OFFLINE_PILL_TEXT };
 
 /**
  * What the drawer calls itself (Story 48.3).
@@ -204,6 +202,7 @@ function beside(views: readonly SidebarView[], rows: ReactNode[], entry: ReactNo
 
 export function SidebarPane({ collapsed, onToggleFold, fills = false }: SidebarPaneProps) {
   const offline = useShellOffline();
+  const onFocus = useFocusGoesBeside();
   // Controlled state for the Settings dialog (Story 2.6). Only the Settings view
   // button opens it.
   // The active primary view (Story 4.2 / 6.1): "Chats" switches to the Unified
@@ -277,6 +276,7 @@ export function SidebarPane({ collapsed, onToggleFold, fills = false }: SidebarP
       data-river-menu={primaryView === RIVER_VIEW || roomOnStone ? "" : undefined}
       data-companion-menu={primaryView === COMPANION_VIEW ? "" : undefined}
       data-fold-strip={collapsed ? FOLD_STRIP_SLOT : undefined}
+      onFocusCapture={onFocus}
       className={cn(
         "flex h-full min-h-0 shrink-0 flex-col border-border border-r bg-sidebar last:border-r-0",
         fills ? "w-full" : collapsed ? SIDEBAR_WIDTH_CLASS.collapsed : SIDEBAR_WIDTH_CLASS.expanded,

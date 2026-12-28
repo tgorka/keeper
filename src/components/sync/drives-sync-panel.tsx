@@ -229,6 +229,10 @@ export function DomainSync({
       });
   };
 
+  // Not read because of its link (the server does not know this device): that line says it all, and
+  // nothing written here goes to the server meanwhile.
+  const isSaid = domain.error === domain.linkSentence;
+
   return (
     <article
       aria-label={domain.displayName}
@@ -241,7 +245,7 @@ export function DomainSync({
             <span className="truncate">{domain.displayName}</span>
           </h3>
           <p role="status">{domain.linkSentence}</p>
-          <p className="text-muted-foreground">{domain.writesSentence}</p>
+          {!isSaid && <p className="text-muted-foreground">{domain.writesSentence}</p>}
         </div>
         {domain.error === null && (
           <Button
@@ -262,7 +266,7 @@ export function DomainSync({
           {outcome.sentence}
         </p>
       )}
-      {domain.error !== null && (
+      {domain.error !== null && !isSaid && (
         <p role="alert" className="text-destructive">
           {domain.error}
         </p>

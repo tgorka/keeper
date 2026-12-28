@@ -65,6 +65,7 @@ command_domain! {
         ipc::recording_stop,
         ipc::recording_status,
         ipc::recording_acknowledge,
+        ipc::recording_quiet_alarm,
         recording_audio::recording_audio_setup,
         recording_audio::recording_audio_start,
         recording_audio::recording_pause,

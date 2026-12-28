@@ -21,4 +21,9 @@ graphIntents: number,
 /**
  * The copy, with those writes, is still on this device.
  */
-kept: boolean, leftAtMs: number, };
+kept: boolean, 
+/**
+ * Its copy did not open when it was left, so nobody knows what waits in
+ * it: it is kept, and nothing beside it is deleted either.
+ */
+unopened?: boolean, leftAtMs: number, };

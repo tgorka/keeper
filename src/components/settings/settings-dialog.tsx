@@ -40,6 +40,7 @@ import { useTelemetryOpening } from "@/hooks/use-telemetry";
 import { useVoiceFacts } from "@/hooks/use-voice-facts";
 import { type SettingsScope, settingsSectionSlot } from "@/lib/contributions/settings";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { acceleratorFromEvent, DEFAULT_GLOBAL_HOTKEY, formatAccelerator } from "@/lib/hotkey";
 import {
   type DockBadgeMode,
@@ -50,8 +51,6 @@ import {
   honorRemoteDeletions,
   hotkeyGet,
   hotkeySet,
-  incognitoGetGlobal,
-  incognitoSetGlobal,
   iosOpenAppSettings,
   launchAtLoginGet,
   launchAtLoginSet,
@@ -76,16 +75,22 @@ import {
   voiceHotkeyGet,
   voiceHotkeySet,
 } from "@/lib/ipc/client";
+import { sideMenuChord } from "@/lib/side-menu";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useEncryptionStatus } from "@/lib/stores/encryption-status";
-import { incognitoStore } from "@/lib/stores/incognito";
+import {
+  readIncognitoDefault,
+  turnIncognitoDefault,
+  useGlobalIncognito,
+} from "@/lib/stores/incognito";
 import { keyBackupStore, useKeyBackupStatus } from "@/lib/stores/key-backup";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
 import { ensureRecordingSettingsHydrated } from "@/lib/stores/recording-settings";
 import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
+import { showSideMenu, useSideMenu } from "@/lib/stores/side-menu";
 import { verificationStore } from "@/lib/stores/verification";
 import { useVoiceStore } from "@/lib/stores/voice";
 import { wizardStore } from "@/lib/stores/wizard";
@@ -656,6 +661,28 @@ const DOCK_BADGE_OPTIONS: ReadonlyArray<{ value: DockBadgeMode; label: string }>
   { value: "off", label: "Off" },
 ];
 
+/** Whether the side menu stands beside the River (all-in-river E04-REQ-04): this device's, and in no file of settings. */
+function SideMenuRow() {
+  const shown = useSideMenu((s) => s.shown);
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-2">
+        <Label htmlFor="side-menu">Show side menu</Label>
+        <Switch
+          id="side-menu"
+          aria-describedby="side-menu-about"
+          checked={shown}
+          onCheckedChange={(next) => showSideMenu(next)}
+        />
+      </div>
+      <p id="side-menu-about" className="text-muted-foreground">
+        On the River, Places has every view. {sideMenuChord()} shows the menu and hides it. Where
+        the River is not there, the menu always is.
+      </p>
+    </div>
+  );
+}
+
 /**
  * Background & dock section (Story 10.3, FR-53): a dock-badge-mode `RadioGroup` (all
  * unreads / mentions only / off), a "Launch at login" `Switch` (off by default, backed by
@@ -835,6 +862,7 @@ export function BackgroundSection({ open }: { open: boolean }) {
           </div>
         </div>
       )}
+      <SideMenuRow />
       <p className="text-muted-foreground">{BACKGROUND_QUIT_SENTENCE}</p>
       <WindowLaunchSettings open={open} />
     </div>
@@ -842,66 +870,32 @@ export function BackgroundSection({ open }: { open: boolean }) {
 }
 
 /**
- * Privacy section (Story 8.1): the global Incognito default `Switch`, bound to
- * `incognitoSetGlobal`. Reads its initial state via `incognitoGetGlobal()` on open and
- * mirrors the new value into the incognito store so open chats reflect it. On a persist
- * failure the toggle reverts (honest — never claims a state that was not saved).
+ * Privacy section (Story 8.1): the global Incognito default `Switch`, by the same store and the same
+ * two calls as Options and the palette (`stores/incognito.ts`), which open chats follow. It turns once
+ * the change was kept (honest — never claims a state that was not saved).
  */
 export function PrivacySection({ open }: { open: boolean }) {
-  // `undefined` = still loading; otherwise the resolved global default.
-  const [enabled, setEnabled] = useState<boolean | undefined>(undefined);
+  // The store's: what is kept, wherever it was turned. The switch waits until that was asked.
+  const enabled = useGlobalIncognito();
+  const [asked, setAsked] = useState(false);
   const incognitoLocked = useSettingLocked("incognito.global");
   const undoSendLocked = useSettingLocked("undo_send.window");
   const undoSendAgentLocked = useSettingLocked("undo_send.agent_window");
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
-    setEnabled(undefined);
-    let cancelled = false;
-    void incognitoGetGlobal()
-      .then((value) => {
-        if (!cancelled) {
-          setEnabled(value);
-        }
-      })
-      .catch((raw: unknown) => {
-        logFailure("settings.incognitoGetGlobal")(raw);
-        if (!cancelled) {
-          setEnabled(false);
-        }
-      });
+    if (!open) return;
+    setAsked(false);
+    let live = true;
+    void readIncognitoDefault().then(() => {
+      if (live) setAsked(true);
+    });
     return () => {
-      cancelled = true;
+      live = false;
     };
   }, [open]);
 
-  // Monotonic token so a failed persist only reverts when no newer toggle superseded it.
-  const writeId = useRef(0);
-
-  const onCheckedChange = (next: boolean) => {
-    writeId.current += 1;
-    const id = writeId.current;
-    const prev = enabled ?? false;
-    setEnabled(next);
-    // Mirror the new global into the store immediately for the global selector, then
-    // bump the policy version once the write lands so any open chat re-reads its fully
-    // resolved effective state (the chip/ring reconcile without a room reopen).
-    incognitoStore.getState().applyGlobal(next);
-    void incognitoSetGlobal(next)
-      .then(() => {
-        incognitoStore.getState().bumpPolicyVersion();
-      })
-      .catch((raw: unknown) => {
-        logFailure("settings.incognitoSetGlobal")(raw);
-        if (id === writeId.current) {
-          setEnabled(prev);
-          incognitoStore.getState().applyGlobal(prev);
-          incognitoStore.getState().bumpPolicyVersion();
-        }
-      });
-  };
+  const onCheckedChange = (next: boolean) =>
+    void turnIncognitoDefault(next).catch(logFailure("settings.incognitoSetGlobal"));
 
   // Undo-Send windows in seconds (Story 8.3; per room kind since Story 101.3):
   // `undefined` = still loading, else the resolved 0..=60 value (0 sends at once).
@@ -927,8 +921,8 @@ export function PrivacySection({ open }: { open: boolean }) {
           <FileControlled settingKey="incognito.global" />
           <Switch
             id="incognito-global"
-            checked={enabled ?? false}
-            disabled={enabled === undefined || incognitoLocked}
+            checked={enabled}
+            disabled={!asked || incognitoLocked}
             onCheckedChange={onCheckedChange}
           />
         </div>
@@ -939,6 +933,7 @@ export function PrivacySection({ open }: { open: boolean }) {
         <div className="flex shrink-0 items-center gap-2">
           <FileControlled settingKey="undo_send.window" />
           <Input
+            {...savedWhen(chatWindow.failure === null)}
             id="undo-send-window"
             type="number"
             min={0}
@@ -961,6 +956,7 @@ export function PrivacySection({ open }: { open: boolean }) {
         <div className="flex shrink-0 items-center gap-2">
           <FileControlled settingKey="undo_send.agent_window" />
           <Input
+            {...savedWhen(agentWindow.failure === null)}
             id="undo-send-agent-window"
             type="number"
             min={0}

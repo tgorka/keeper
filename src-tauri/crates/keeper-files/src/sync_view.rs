@@ -12,7 +12,7 @@ use ts_rs::TS;
 use crate::local::DriveCardVm;
 use crate::readonly::Writes;
 use crate::writeback::WriteBackVm;
-use crate::{Files, FilesError, PutOutcome, PutReport};
+use crate::{Files, FilesError, Layout, PutOutcome, PutReport};
 
 /// The view's empty state: no held domain has a drive on this device.
 pub const NO_DRIVE_SENTENCE: &str = "This device holds no drive yet.";
@@ -332,6 +332,19 @@ impl Files {
         vm.queue = queue;
         vm.drives = out;
         Ok(vm)
+    }
+}
+
+/// What is told of a domain whose copy does not open: why (`said`), and the saves of files that
+/// wait beside the copy in `layout`'s own queue, which reads without it. A queue that does not
+/// read is never told as an empty one.
+#[must_use]
+pub fn unopened_sentence(said: &str, layout: &Layout) -> String {
+    match crate::queue::Queue::new(layout.queue_file.clone()).load() {
+        Ok(waiting) if waiting.is_empty() => said.to_owned(),
+        Ok(waiting) if waiting.len() == 1 => format!("{said} 1 save of a file waits beside it."),
+        Ok(waiting) => format!("{said} {} saves of files wait beside it.", waiting.len()),
+        Err(_) => format!("{said} What waits beside it does not read either."),
     }
 }
 
@@ -700,6 +713,27 @@ mod tests {
         assert!(!none.writable);
         assert_eq!(none.writes_sentence, NO_FILES_WRITES_SENTENCE);
         assert_eq!(none.outbox, 2);
+    }
+
+    /// Beside a copy that does not open the queue of saves still reads: it says how many, and one
+    /// that does not read is no empty one.
+    #[test]
+    fn a_copy_that_does_not_open_still_says_what_waits_beside_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(dir.path());
+        let told = || unopened_sentence("Closed.", &layout);
+        assert_eq!(told(), "Closed.");
+        let one = pending("a.md", 1, None, None);
+        let write = |all: &[&Pending]| {
+            let all = serde_json::to_vec(all).expect("json");
+            std::fs::write(&layout.queue_file, all).expect("written");
+        };
+        write(&[&one]);
+        assert_eq!(told(), "Closed. 1 save of a file waits beside it.");
+        write(&[&one, &one]);
+        assert_eq!(told(), "Closed. 2 saves of files wait beside it.");
+        std::fs::write(&layout.queue_file, b"{").expect("written");
+        assert_eq!(told(), "Closed. What waits beside it does not read either.");
     }
 
     #[test]
