@@ -222,12 +222,16 @@ export function FoldSection({
   );
 }
 
+/** Where a group stands: in the menu, or in the filter of the chat list. Both may be on the page at once, and an id is one thing's. */
+export type GroupPlace = "sidebar" | "chats";
+
 /** {@link FoldSection} bound to the chat sidebar's remembered fold. */
 export function FoldableGroup({
   label,
   icon,
   group,
   collapsed,
+  place = "sidebar",
   children,
 }: {
   /** The group's name, and the visible label when the menu is unfolded. */
@@ -238,6 +242,7 @@ export function FoldableGroup({
   group: SidebarGroup;
   /** Whether the whole menu is folded to the icon rail. */
   collapsed: boolean;
+  place?: GroupPlace;
   children: ReactNode;
 }) {
   const folded = useSidebarFold((state) => state.groups[group]);
@@ -247,7 +252,7 @@ export function FoldableGroup({
       icon={icon}
       folded={folded}
       onToggle={() => sidebarFoldStore.getState().toggleGroup(group)}
-      id={`sidebar-group-${group}`}
+      id={`${place}-group-${group}`}
       collapsed={collapsed}
       as="ul"
       // On the rail these rows are items on the strip and take the strip's

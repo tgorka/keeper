@@ -53,7 +53,14 @@ import { type FileOpenMode, fileOpenMenuItems } from "./open-file-mode";
 import type { Flag } from "./places/flags";
 import { PlaceGlyph } from "./places/icons";
 import type { Pinning, Places, usePinning } from "./places/use-places";
-import { NODE_COMPANION_ENTRIES, TOPIC_ENTRIES, VARIANT_ENTRIES } from "./pressed";
+import {
+  NODE_COMPANION_ENTRIES,
+  type PressedPart,
+  pressedPart,
+  TOPIC_ENTRIES,
+  usePressed,
+  VARIANT_ENTRIES,
+} from "./pressed";
 import { RiverContextMenu } from "./river-menu";
 import { hitTitle } from "./search-found";
 import type { SearchQuestion } from "./search-question";
@@ -71,6 +78,10 @@ const NEED_ICON = {
   recording: "mic",
   silent: "warning",
   stands: "warning",
+  "sign-in": "warning",
+  blocked: "warning",
+  "account-offline": "warning",
+  offline: "warning",
   sync: "warning",
   incognito: "person",
 } as const;
@@ -763,13 +774,16 @@ function menuFor({
   };
   /** What the line beside Options says, while there is no room for it. */
   const needEntries = (): RiverMenuEntry[] => {
-    const { need, folded, lead, stop } = lineStore.getState();
+    const { need, beside, folded, lead, leadBeside, stop } = lineStore.getState();
     if (need === null || !folded) return [];
     return [
       {
         kind: "item",
         id: "map-need",
-        label: need.text,
+        // Incognito's sentence is its name, and there is room for it.
+        ...(need.what === "incognito"
+          ? { label: need.text }
+          : { label: need.short ?? need.text, hint: need.short && need.text }),
         icon: <PlaceGlyph icon={NEED_ICON[need.what]} className="size-3.5" />,
         onSelect: lead,
       },
@@ -782,6 +796,17 @@ function menuFor({
               label: "Stop the recording",
               icon: <PlaceGlyph icon="stop" className="size-3.5" />,
               onSelect: stop,
+            },
+          ]),
+      ...(beside === null
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              id: "map-beside",
+              label: beside.text,
+              icon: <PlaceGlyph icon={NEED_ICON[beside.what]} className="size-3.5" />,
+              onSelect: leadBeside,
             },
           ]),
       { kind: "separator", id: "sep-map-need" },
@@ -885,6 +910,12 @@ function menuFor({
               }),
             ),
           ]),
+      ...(shell?.accounts === undefined
+        ? []
+        : [
+            { kind: "separator" as const, id: "sep-map-accounts" },
+            { kind: "awaited" as const, id: "map-accounts", part: accountsPart(shell.accounts) },
+          ]),
       { kind: "separator", id: "sep-map-look" },
       {
         kind: "item",
@@ -937,11 +968,44 @@ export interface MapMenuState extends Omit<RiverMenuState, "entries"> {
   entries: RiverMenuEntry[] | ((build: typeof menuFor) => RiverMenuEntry[]);
 }
 
+type LoadAccounts = NonNullable<JourneyShell["accounts"]>;
+const accountsParts = new WeakMap<LoadAccounts, PressedPart<RiverMenuEntry>>();
+/**
+ * The accounts' group as `load` brings it, once for as long as the window is open. One that did not come says so in its place, for the
+ * rest of the menu is no less without it, and the next menu asks again.
+ */
+export function accountsPart(load: LoadAccounts): PressedPart<RiverMenuEntry> {
+  const kept = accountsParts.get(load);
+  if (kept !== undefined) return kept;
+  const id = "map-accounts";
+  const part = pressedPart<RiverMenuEntry>("your accounts", () =>
+    load().then(
+      (Part) => ({ kind: "part", id, Part }),
+      (raw: unknown) => {
+        accountsParts.delete(load);
+        logRiverFailure(raw);
+        const why = "They did not load. Open this menu again.";
+        return { kind: "item", id, label: "Your accounts", why, onSelect: () => {} };
+      },
+    ),
+  );
+  accountsParts.set(load, part);
+  return part;
+}
+
 export function MapMenu({ menu, onClose }: { menu: MapMenuState | null; onClose(): void }) {
-  const ready = useMemo(() => {
+  const built = useMemo(() => {
     if (!menu) return null;
     const { entries } = menu;
     return { ...menu, entries: typeof entries === "function" ? entries(menuFor) : entries };
   }, [menu]);
+  const awaited = built?.entries.find((entry) => entry.kind === "awaited")?.part ?? null;
+  const here = usePressed(awaited, true, { close: onClose, refuse: () => {}, until: "press" });
+  const ready = useMemo(() => {
+    if (built === null || awaited === null) return built;
+    if (here === null) return null;
+    const entries = built.entries.map((entry) => (entry.kind === "awaited" ? here : entry));
+    return { ...built, entries };
+  }, [built, awaited, here]);
   return <RiverContextMenu menu={ready} onClose={onClose} />;
 }
