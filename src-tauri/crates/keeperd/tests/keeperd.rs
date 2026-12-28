@@ -806,7 +806,13 @@ fn present_with_no_window_is_stored_and_starts_nothing() {
 /// anything else. An agent is told that it is not available, and the file stays as it is.
 #[test]
 fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
-    for newer in [true, false] {
+    // Damaged behind its first bytes, and from the first one on, as where its first page never
+    // reached the disk. Beside a plain `keeper.db` neither is taken for an encrypted one.
+    let behind = [
+        b"SQLite format 3\0".to_vec(),
+        b"and nothing of a database after that".repeat(60),
+    ];
+    for damaged in [None, Some(behind.concat()), Some(vec![0; 8192])] {
         let home = Home::new();
         home.keeper_db(&[
             ("daemon.mode", "daemon"),
@@ -816,17 +822,13 @@ fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
         let folder = home.data().join("a2ui");
         std::fs::create_dir(&folder).unwrap();
         let file = folder.join("a2ui.db");
-        if newer {
+        if let Some(damaged) = &damaged {
+            std::fs::write(&file, damaged).unwrap();
+        } else {
             let conn = rusqlite::Connection::open(&file).unwrap();
             conn.execute_batch("CREATE TABLE of_later(x); INSERT INTO of_later VALUES (7);")
                 .unwrap();
             conn.pragma_update(None, "user_version", 99).unwrap();
-        } else {
-            // Damaged behind its first bytes: without those it is taken for an encrypted one
-            // (`keeper-keyed`, D-118), and keeper starts closed.
-            let mut damaged = b"SQLite format 3\0".to_vec();
-            damaged.extend(b"and nothing of a database after that".repeat(60));
-            std::fs::write(&file, damaged).unwrap();
         }
         let keeperd = Keeperd::start(&home);
         assert!(keeperd.said("the surfaces store did not open"));
@@ -852,15 +854,14 @@ fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
         drop(mcp);
         drop(keeperd);
 
-        if newer {
+        if let Some(damaged) = damaged {
+            assert_eq!(std::fs::read(&file).unwrap(), damaged);
+        } else {
             let conn = rusqlite::Connection::open(&file).unwrap();
             let held: i64 = conn
                 .query_row("SELECT x FROM of_later", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(held, 7);
-        } else {
-            let left = std::fs::read(&file).unwrap();
-            assert!(left.ends_with(b"nothing of a database after that"));
         }
         let beside = std::fs::read_dir(&folder).unwrap().flatten();
         let names: Vec<_> = beside.map(|entry| entry.file_name()).collect();
