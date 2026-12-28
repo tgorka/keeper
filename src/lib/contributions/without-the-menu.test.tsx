@@ -441,6 +441,53 @@ describe("the group Accounts", () => {
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
   });
 
+  it("hears no second press either where rows went: one that folded, or an account that is gone", async () => {
+    await open([alice, bob, carol]);
+    const acts = await unfold(carol);
+    fireEvent.click(acts.getByRole("menuitem", { name: /^Incognito/ }));
+    const row = item(/^@alice/);
+    await settle(520);
+    // What was under it goes, and the account's own rows with it.
+    fireEvent.click(item(/^@carol/), { detail: 1 });
+    expect(item(/^@carol/)).toHaveAttribute("aria-expanded", "false");
+    vi.mocked(dndSetGlobal).mockClear();
+    const dnd = group().getByRole("menuitemcheckbox", { name: "Do not disturb" });
+    fireEvent.click(dnd, { detail: 2 });
+    expect(dndSetGlobal).not.toHaveBeenCalled();
+    await settle(520);
+    fireEvent.click(dnd, { detail: 1 });
+    expect(dndSetGlobal).toHaveBeenCalledOnce();
+
+    fireEvent.click(row, { detail: 1 });
+    await settle(520);
+    act(() => accountsStore.getState().removeAccount(alice.accountId));
+    fireEvent.click(item(/^@bob/), { detail: 1 });
+    expect(item(/^@bob/)).toHaveAttribute("aria-expanded", "false");
+    await settle(520);
+    fireEvent.click(item(/^@bob/), { detail: 1 });
+    expect(item(/^@bob/)).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("hears the first press at once: the rows the menu begins with moved nothing", async () => {
+    await open();
+    await openOptions();
+    fireEvent.click(item(/^@bob/), { detail: 1 });
+    expect(item(/^@bob/)).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it.each(["Enter", " "])("turns a switch once while a key (%j) is held on it", async (key) => {
+    await open();
+    await openOptions();
+    const dnd = group().getByRole("menuitemcheckbox", { name: "Do not disturb" });
+    vi.mocked(dndSetGlobal).mockClear();
+    dnd.focus();
+    // As a browser does: each repeat presses the button, unless the key was taken.
+    for (let n = 0; n < 6; n += 1)
+      if (fireEvent.keyDown(dnd, { key, repeat: n > 0 })) fireEvent.click(dnd, { detail: 0 });
+    fireEvent.keyUp(dnd, { key });
+    expect(vi.mocked(dndSetGlobal).mock.calls).toEqual([[true]]);
+  });
+
   it("hangs from the button however long the menu is, so that the second press of two closes it", async () => {
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(5_000);
     await open();
