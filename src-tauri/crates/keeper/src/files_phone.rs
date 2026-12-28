@@ -89,38 +89,52 @@ pub(crate) fn assign_phone_folder(
 #[cfg_attr(desktop, allow(dead_code))]
 pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> Vec<String> {
     let mut sentences = Vec::new();
+    // Each once: the files it is said of are on the drive's card.
+    let mut say = |sentence: String| {
+        if !sentences.contains(&sentence) {
+            sentences.push(sentence);
+        }
+    };
     match files.on_round() {
         Ok(report) => {
             for pinned in &report.pins {
                 for refusal in &pinned.refused {
-                    sentences.push(refusal.sentence());
+                    say(refusal.sentence());
                 }
                 for (path, error) in &pinned.failed {
-                    sentences.push(format!("{path}: {error}"));
+                    say(format!("{path}: {error}"));
                 }
             }
             for release in report.edge.iter().chain(report.scheduled.iter()) {
                 if let Some(sentence) = &release.sentence {
-                    sentences.push(sentence.clone());
+                    say(sentence.clone());
                 }
                 for refusal in &release.refused {
-                    sentences.push(refusal.sentence());
+                    say(refusal.sentence());
                 }
             }
         }
-        Err(error) => sentences.push(error.to_string()),
+        Err(error) => say(error.to_string()),
     }
     match files.write_back(wb) {
         Ok(report) => {
             for drive in &report.drives {
                 for problem in &drive.problems {
-                    sentences.push(problem.sentence.clone());
+                    say(problem.sentence.clone());
                 }
             }
         }
-        Err(error) => sentences.push(error.to_string()),
+        Err(error) => say(error.to_string()),
     }
     sentences
+}
+
+/// What keeps a domain's passes on a phone, with its drives' cards where the window reads them.
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) fn phone_write_back(domain: &str) -> WriteBack {
+    let wb = WriteBack::new().without_watcher();
+    crate::files_ipc::track_cards(domain, &wb);
+    wb
 }
 
 #[cfg(not(desktop))]
@@ -131,7 +145,7 @@ fn domain_write_back(domain: &str, active: &[String]) -> Arc<Mutex<WriteBack>> {
     map.retain(|name, _| active.contains(name));
     Arc::clone(
         map.entry(domain.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(WriteBack::new().without_watcher()))),
+            .or_insert_with(|| Arc::new(Mutex::new(phone_write_back(domain)))),
     )
 }
 

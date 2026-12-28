@@ -1060,6 +1060,10 @@ impl Files {
                 since_ms: self.now(),
                 word: word.clone(),
             });
+        // The wait for the mark is none of its failures, and does not count as one.
+        if noted.word == MARK_UNSEEN && word != MARK_UNSEEN {
+            (noted.times, noted.since_ms) = (0, self.now());
+        }
         noted.times = noted.times.saturating_add(1);
         if is_news(noted.times, noted.word != word) {
             tracing::warn!(code = %word, times = noted.times, "files: a waiting put did not get through; it stays, and is asked again");

@@ -32,9 +32,9 @@ const NOTES_DIR: &str = "written";
 const MOST_SAVES: usize = 256;
 
 /// Why such a file is not replaced where nobody can take the mark away, as the card says it too.
-pub(crate) const NOBODY: &str =
-    "This note was written in keeper, and keeper cannot say here that it is not \
-     any more. Replace it from keeper on a computer.";
+pub(crate) const NOBODY: &str = "This note was written in keeper, and it cannot be replaced from \
+     here. The new text is safe on this device. Copy it into a new note, or replace this one from \
+     keeper on a computer.";
 
 /// How a file stands for bytes the editor did not write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

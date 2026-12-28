@@ -559,8 +559,8 @@ fn next_write_back_wait(
     Some(wait)
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
-fn track_cards(domain: &str, wb: &WriteBack) {
+/// From now on what `wb` finds in `domain` is on its drives' cards.
+pub(crate) fn track_cards(domain: &str, wb: &WriteBack) {
     write_back_cards().insert(domain.to_owned(), wb.cards());
 }
 
