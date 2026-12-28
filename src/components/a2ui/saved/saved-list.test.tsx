@@ -787,7 +787,7 @@ describe("a deleted state that is there again", () => {
       after: "0",
       limit: 100,
     });
-    const last = events.at(-1) as { event: { id: string } };
+    const last = events[events.length - 1] as { event: { id: string } };
     await client.call("files.reverse", { target, event_id: last.event.id });
   };
 
