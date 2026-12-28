@@ -8821,6 +8821,36 @@ function mockDriveCard(domain: string, drive: string, folder: string | null) {
     writeBack: null,
   };
 }
+/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions, 2 could not be sent. */
+const TROUBLE = {
+  queue: {
+    count: 38,
+    bytes: 91_000_000,
+    sentence: "38 files wait to be sent (91 MB).",
+    items: Array.from({ length: 38 }, (_, at) => ({
+      requestId: `01JTROUBLE${at}`,
+      drive: MOCK_OWN_NAME,
+      name: at < 30 ? `scan-${at + 1}.pdf` : `film-${at - 29}.mov`,
+      size: "2.4 MB",
+      refused: at >= 30,
+      sentence:
+        at < 30
+          ? "Waiting to be sent."
+          : "The server refused it (too large). It stays here and goes again with the next sync.",
+    })),
+  },
+  problems: ["Raw/shot 1.tiff", "Raw/shot 2.tiff"].map((path) => ({
+    path,
+    escaped: null,
+    problem: "failed" as const,
+    sentence: "This file could not be sent. keeper tries again.",
+  })),
+  conflicts: Array.from(
+    { length: 6 },
+    (_, at) => `Plans/week ${at + 1}.sync-conflict-20261221-1015${10 + at}-mac2.md`,
+  ),
+};
+
 function mockDrivesSync(): DrivesSyncVm {
   if (drivesSyncParam === "empty") {
     return {
@@ -8849,7 +8879,7 @@ function mockDrivesSync(): DrivesSyncVm {
         link: "connected",
         linkSentence: "Connected.",
         outbox: 0,
-        queue: emptyQueue,
+        queue: drivesSyncParam === "trouble" ? TROUBLE.queue : emptyQueue,
         noDrive: null,
         error: null,
         drives: [
@@ -8874,7 +8904,7 @@ function mockDrivesSync(): DrivesSyncVm {
                 drive: MOCK_OWN_NAME,
                 warning: null,
                 error: null,
-                problems: [],
+                problems: drivesSyncParam === "trouble" ? TROUBLE.problems : [],
                 settling: ["Notes/today.md"],
                 uploading: {
                   path: "Video/holiday-2026.mov",
@@ -8883,7 +8913,12 @@ function mockDrivesSync(): DrivesSyncVm {
                   sentence: "Uploading.",
                 },
                 // On the map (`?river=drives`) a file of it has two versions, to be followed there.
-                conflicts: riverParam === "drives" ? [MOCK_SURVEY_COPY] : [],
+                conflicts:
+                  drivesSyncParam === "trouble"
+                    ? TROUBLE.conflicts
+                    : riverParam === "drives"
+                      ? [MOCK_SURVEY_COPY]
+                      : [],
               },
             },
           },

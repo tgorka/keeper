@@ -117,6 +117,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "proposed texts review rendered inline on a folder stone, loaded only when opened from a folder with waiting texts (all-in-river E02-REQ-06)",
   },
+  {
+    name: "Sync stone body",
+    module: /\/src\/components\/sync\/sync-stone-body\.tsx$/,
+    reason:
+      "the Sync view's own account of a drive, loaded only when one opens on the Sync stone (all-in-river E03-REQ-05)",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */

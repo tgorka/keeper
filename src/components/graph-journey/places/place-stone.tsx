@@ -670,9 +670,9 @@ function StoneBody({
   load,
   bodyKey,
   title,
-}: {
+  onTarget,
+}: PlaceBodyProps & {
   load: NonNullable<PlaceFace["body"]>;
-  bodyKey?: string;
   title: string;
 }) {
   const [loaded, setLoaded] = useState<{
@@ -727,7 +727,7 @@ function StoneBody({
           event.stopPropagation();
         }}
       >
-        <Body bodyKey={bodyKey} />
+        <Body bodyKey={bodyKey} onTarget={onTarget} />
       </div>
     );
   }
@@ -1355,7 +1355,15 @@ function Stone({
           )}
           <Refusal acts={acts} />
           {face.body !== undefined && (
-            <StoneBody load={face.body} bodyKey={face.bodyKey} title={face.crumb ?? title} />
+            <StoneBody
+              load={face.body}
+              bodyKey={face.bodyKey}
+              title={face.crumb ?? title}
+              onTarget={(target, row) => {
+                onRow(row);
+                onTarget(target);
+              }}
+            />
           )}
           {rows.length > 0 ? (
             <PlaceRows
