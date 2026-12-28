@@ -562,8 +562,10 @@ enum Fate {
     ChangeStanding,
     RefusedForGood,
     PutOff,
-    /// The server took it, and nobody here heard.
+    /// The server took it, and nobody here hears until everything is over.
     UnknownAccepted,
+    /// The same, and the next round says so: the program writes on in a file whose save has arrived.
+    HeardWhileItIsWritten,
     /// It never got there, and nobody here can tell.
     UnknownNotAccepted,
 }
@@ -592,12 +594,14 @@ the_folder_over_a_waiting_save! {
     held_refused_for_good: RefusedForGood, HeldTheFile;
     held_put_off: PutOff, HeldTheFile;
     held_unknown_accepted: UnknownAccepted, HeldTheFile;
+    held_heard_while_it_is_written: HeardWhileItIsWritten, HeldTheFile;
     held_unknown_not_accepted: UnknownNotAccepted, HeldTheFile;
     never_held_everything_away: EverythingAway, NeverHeldIt;
     never_held_change_standing: ChangeStanding, NeverHeldIt;
     never_held_refused_for_good: RefusedForGood, NeverHeldIt;
     never_held_put_off: PutOff, NeverHeldIt;
     never_held_unknown_accepted: UnknownAccepted, NeverHeldIt;
+    never_held_heard_while_it_is_written: HeardWhileItIsWritten, NeverHeldIt;
     never_held_unknown_not_accepted: UnknownNotAccepted, NeverHeldIt;
 }
 
@@ -612,7 +616,12 @@ impl Fate {
                 return world.server.break_validator(breaks);
             }
             // The next command is done, and its answer lost.
-            Self::UnknownAccepted => dev.replica.slow_next(Duration::ZERO),
+            Self::HeardWhileItIsWritten => dev.replica.slow_next(Duration::ZERO),
+            // And no round brings what became of it, before the test pulls one.
+            Self::UnknownAccepted => {
+                dev.replica.step_rounds();
+                dev.replica.slow_next(Duration::ZERO);
+            }
             Self::PutOff | Self::UnknownNotAccepted => {}
         }
         let asked = AtomicUsize::new(0);
@@ -630,7 +639,7 @@ impl Fate {
             };
             match self {
                 Self::PutOff => answers("server.busy", "later", true),
-                Self::UnknownAccepted if is_first => None,
+                Self::UnknownAccepted | Self::HeardWhileItIsWritten if is_first => None,
                 Self::UnknownNotAccepted if is_first => Some(ReplicaError::Unheard {
                     code: "transport.timeout".to_owned(),
                     message: "timed out".to_owned(),
@@ -705,7 +714,12 @@ fn written_in_the_folder(fate: Fate, folder: Folder) {
     let last = texts.last().expect("a text").clone();
     let names = world.live_copies();
     assert_eq!(live_files(&world), 2, "{cell}: {names:?}");
-    assert_eq!(live_with(&world, &map), 1, "{cell}: the map's words");
+    if fate == Fate::HeardWhileItIsWritten {
+        // The program wrote over a file that had them by then: they are the version before.
+        assert_eq!(times_sent(&world, &map), 1, "{cell}: the map's words");
+    } else {
+        assert_eq!(live_with(&world, &map), 1, "{cell}: the map's words");
+    }
     assert_eq!(live_with(&world, &last), 1, "{cell}: the program's last");
     let on_disk = fs::read_dir(dev.folder.path()).expect("the folder");
     let mut on_disk = on_disk.filter_map(|item| fs::read_to_string(item.ok()?.path()).ok());

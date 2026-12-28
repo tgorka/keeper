@@ -29,7 +29,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use keeper_files_api::drive_file::is_an_inbox;
-use keeper_files_api::rows::{Entry, Kind, Lifecycle, Outcome};
+use keeper_files_api::rows::{Kind, Lifecycle, Outcome};
 use keeper_folder::conflict::{resolve, ChangeKind, Resolution};
 use keeper_ports::transfer::Progress;
 use keeper_ports::ReplicaError;
