@@ -5193,6 +5193,85 @@ pub(crate) mod tests {
         owner.stop();
     }
 
+    /// A server that answers a round with a schema floor after an earlier whole round leaves the
+    /// replica behind although the server still answers, and does not clear a missed live change.
+    #[test]
+    fn a_round_with_a_schema_floor_after_a_whole_one_leaves_the_replica_behind() {
+        use syncular_client::ssp2::decode::WIRE_VERSION;
+        use syncular_client::ssp2::encode_message;
+        use syncular_client::ssp2::model::{Frame, Message, MsgKind};
+        for with_missed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let is_newer = Arc::new(AtomicBool::new(false));
+            let newer = Arc::clone(&is_newer);
+            let begun = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&begun);
+            let port = answering(move |request| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let units =
+                    test_wire::decode_sync_request_progress_ids(request).unwrap_or_default();
+                Some(if newer.load(Ordering::SeqCst) {
+                    encode_message(&Message {
+                        wire_version: WIRE_VERSION,
+                        msg_kind: MsgKind::Response,
+                        frames: vec![Frame::RespHeader {
+                            required_schema_version: Some(9999),
+                            latest_schema_version: Some(9999),
+                            log_epoch: "epoch-1".to_owned(),
+                            reset_required: false,
+                        }],
+                    })
+                } else if units.is_empty() {
+                    test_wire::encode_empty_live_response("epoch-1", 1).expect("nothing new")
+                } else {
+                    test_wire::encode_bootstrap_live_response("epoch-1", &units, 1)
+                        .expect("the first")
+                })
+            });
+            let (wake, _woken) = mpsc::channel();
+            let gate = Arc::new(AtomicBool::new(true));
+            let mut owner = Owner::open(&linked(dir.path(), port), gate, wake).expect("opens");
+            owner.round();
+            owner.drive();
+            assert!(!owner.behind.load(Ordering::SeqCst), "first round is whole");
+            assert!(!owner.missed, "nothing missed after a whole round");
+
+            let before = begun.load(Ordering::SeqCst);
+            is_newer.store(true, Ordering::SeqCst);
+            if with_missed {
+                assert!(owner.handle_inbound_frame(Inbound::Binary(b"cut".to_vec())));
+                assert!(owner.missed, "a missed live change before the round");
+                owner.drive();
+            } else {
+                owner.round();
+            }
+            assert!(
+                begun.load(Ordering::SeqCst) > before,
+                "the round asked the server (with_missed={with_missed})"
+            );
+            assert!(
+                owner.behind.load(Ordering::SeqCst),
+                "behind after schema floor round (with_missed={with_missed})"
+            );
+            assert_eq!(
+                owner.missed, with_missed,
+                "a non-whole round does not clear missed"
+            );
+            assert_eq!(owner.schedule.link(true), LinkState::Connected);
+            assert!(owner.client.schema_floor().is_some());
+            assert!(!owner.client.sync_needed());
+
+            let rounds = begun.load(Ordering::SeqCst);
+            let last = owner.schedule.last_round;
+            owner.drive();
+            assert!(owner.behind.load(Ordering::SeqCst));
+            assert_eq!(owner.missed, with_missed);
+            assert_eq!(owner.schedule.last_round, last, "no extra round is due");
+            assert_eq!(begun.load(Ordering::SeqCst), rounds);
+            owner.stop();
+        }
+    }
+
     /// A round that began before the question may have missed what came since: the answer waits for
     /// one that began after it.
     #[test]
