@@ -11,6 +11,8 @@ import { type RefObject, useLayoutEffect } from "react";
 
 /** Nobody answers to what they see in less, so no click made sooner was aimed at it; and nobody notices that it was waited for. */
 export const SEEN_MS = 200;
+/** Small clock-coarsening tolerance when an event's timeStamp sits slightly ahead of performance.now(). */
+const AHEAD_MOST_MS = 50;
 /** Past this a timestamp behind the page's clock is taken to be of another origin, not a late click. */
 const BEHIND_MOST_MS = 15_000;
 
@@ -34,7 +36,7 @@ export function useCame(el: RefObject<Element | null>, ...where: readonly unknow
 /** Whether a click on `target` was made, by the page's clock, before what it falls on was seen. A zero or mismatched clock time says nothing. */
 export function isUnseen(target: Element, madeAt: number): boolean {
   const now = performance.now();
-  if (madeAt <= 0 || madeAt > now || now - madeAt > BEHIND_MOST_MS) return false;
+  if (madeAt <= 0 || madeAt > now + AHEAD_MOST_MS || now - madeAt > BEHIND_MOST_MS) return false;
   for (let at: Element | null = target; at !== null; at = at.parentElement) {
     const came = cameAt.get(at);
     if (came !== undefined && madeAt < came + SEEN_MS) return true;

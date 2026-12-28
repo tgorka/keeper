@@ -701,10 +701,12 @@ function StoneBody({
   load,
   bodyKey,
   title,
+  stone,
   onTarget,
 }: PlaceBodyProps & {
   load: NonNullable<PlaceFace["body"]>;
   title: string;
+  stone: RefObject<HTMLLIElement | null>;
 }) {
   const [loaded, setLoaded] = useState<{
     loader: NonNullable<PlaceFace["body"]>;
@@ -715,6 +717,7 @@ function StoneBody({
   });
   const [failedLoader, setFailedLoader] = useState<NonNullable<PlaceFace["body"]> | null>(null);
   const failed = failedLoader === load;
+  useCame(stone, loaded?.loader === load ? load : null, bodyKey, failed);
 
   useEffect(() => {
     if (loaded?.loader === load) return;
@@ -827,7 +830,7 @@ function DrawnStone({
   const [Face, setFace] = useState<ComponentType<DrawnFaceProps> | null>(null);
   const [failed, setFailed] = useState(false);
   const stone = useRef<HTMLLIElement>(null);
-  useCame(stone);
+  useCame(stone, Face, failed);
   // Also of one that is left before its face came, a visit knows that it was a drawn one.
   // biome-ignore lint/correctness/useExhaustiveDependencies: as it comes to stand.
   useEffect(() => onKept?.({ ...NEITHER, at: kept?.at ?? NAMELESS }), []);
@@ -1154,7 +1157,7 @@ function Stone({
   };
 
   const stone = useRef<HTMLLIElement>(null);
-  useCame(stone);
+  useCame(stone, face.crumb, face.bodyKey, Boolean(face.settings));
   const body = useRef<HTMLDivElement>(null);
   const latestFace = useRef(face);
   latestFace.current = face;
@@ -1417,6 +1420,7 @@ function Stone({
               load={face.body}
               bodyKey={face.bodyKey}
               title={face.crumb ?? title}
+              stone={stone}
               onTarget={(target, row) => {
                 onRow(row);
                 onTarget(target);
