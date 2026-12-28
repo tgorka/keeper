@@ -173,6 +173,42 @@ describe("RecordingDestinationControls", () => {
     );
   });
 
+  it("saves a picked folder as a choice though another one stood in for the drive", async () => {
+    mockGet.mockResolvedValue({ ...DEFAULTS, destinationStandsIn: true });
+    openFolder.mockResolvedValue("/Users/alice/Recordings");
+    mockSet.mockResolvedValue({ ...DEFAULTS, destinationDir: "/Users/alice/Recordings" });
+    render(<RecordingDestinationControls />);
+    const button = await screen.findByRole("button", { name: CHOOSE_FOLDER_LABEL });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(mockSet).toHaveBeenCalledTimes(1));
+    const [saved] = mockSet.mock.calls[0];
+    expect(saved.destinationDir).toBe("/Users/alice/Recordings");
+    expect(saved.destinationStandsIn).toBeUndefined();
+  });
+
+  it("asks again while a folder stands in for the drive, and no more once it does not", async () => {
+    mockGet.mockResolvedValueOnce({ ...DEFAULTS, destinationStandsIn: true });
+    const first = render(<RecordingDestinationControls />);
+    await waitFor(() =>
+      expect(screen.getByTestId(DESTINATION_PATH_TESTID)).toHaveTextContent(
+        DEFAULTS.destinationDir,
+      ),
+    );
+    first.unmount();
+    mockGet.mockResolvedValue(SYNCED);
+    for (const _ of [1, 2]) {
+      const view = render(<RecordingDestinationControls />);
+      await waitFor(() =>
+        expect(screen.getByTestId(DESTINATION_PATH_TESTID)).toHaveTextContent(
+          SYNCED.destinationDir,
+        ),
+      );
+      view.unmount();
+    }
+    expect(mockGet).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps the current folder when the picker is cancelled", async () => {
     // A cancelled native picker resolves `null` — no write, no change.
     openFolder.mockResolvedValue(null);
