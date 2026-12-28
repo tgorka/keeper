@@ -1183,21 +1183,43 @@ fn mind_away(voice: &mut Voice) {
     }
 }
 
-/// Whether a phrase is armed, or a turn runs that arms it again.
+/// Whether it matters where keeper is: a phrase is armed or a turn runs, or keeper is away and is to be
+/// seen to come back.
 #[cfg(any(test, target_os = "ios"))]
-pub fn listens() -> bool {
-    VOICE.get().is_some() && voice().turn.armed()
+pub fn watched() -> bool {
+    if VOICE.get().is_none() {
+        return false;
+    }
+    let voice = voice();
+    let rests = matches!(
+        voice.turn.state(),
+        TurnState::Idle | TurnState::Failed { .. }
+    );
+    voice.turn.armed() || !rests || voice.away.is_away()
 }
 
-/// The system says where keeper is. Voice nobody has used yet has nothing to end.
+/// The system says where keeper is. Away for too long, a question that is still being heard ends here, as
+/// a room that talks on would never end it. Back again, the phrase is armed as its switch says.
 #[cfg(any(test, target_os = "ios"))]
 pub fn seen(screen: Screen) {
-    if VOICE.get().is_none() {
-        return;
-    }
     let mut voice = voice();
+    let was_away = voice.away.is_away();
     voice.away.seen(screen, now());
     mind_away(&mut voice);
+    if voice.away.over(now)
+        && matches!(
+            voice.turn.state(),
+            TurnState::Listening { .. } | TurnState::Finishing { .. }
+        )
+    {
+        transition_locked(voice, TurnEvent::Failed(AWAY_TOO_LONG.to_owned()));
+        return;
+    }
+    let is_back = was_away && !voice.away.is_away();
+    drop(voice);
+    if is_back {
+        voice_rearm();
+    }
 }
 
 /// Arm or disarm the turn for `wake` and carry the effects out on the port.
@@ -1207,10 +1229,6 @@ pub fn seen(screen: Screen) {
 fn arm(voice: &mut Voice, wake: Option<WakePhrase>) {
     // Whoever asks for it: not while keeper is off the screen for too long.
     let wake = wake.filter(|_| !voice.away.over(now));
-    #[cfg(target_os = "ios")]
-    if wake.is_some() {
-        crate::voice_away::follow();
-    }
     let effects = voice.turn.set_wake(wake);
     let port = Arc::clone(&voice.port);
     match keeper_recordings::voice::perform(&effects, port.as_ref(), voice.turn.wake(), &mut None) {
@@ -1436,7 +1454,7 @@ fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
 }
 
 /// The re-arm entry point for what arrives with no `State` in hand: keeper
-/// back in front (`lib.rs`, `RunEvent::Resumed` on the phone and the main
+/// back in front (`lifecycle::came_back` on the phone and the main
 /// window's focus on the desktop) and the port's own resume. Never takes the
 /// lock on the caller's thread — the port's worker would deadlock on its
 /// own `start_listening`, and the event loop should not wait on a probe —
@@ -1444,12 +1462,6 @@ fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
 /// Before [`boot`] there is nothing to read, and nothing happens.
 pub fn voice_rearm() {
     tauri::async_runtime::spawn(async {
-        // Whoever calls saw keeper come to the front, also when no phrase is switched on: the button asks too.
-        if VOICE.get().is_some() {
-            let mut voice = voice();
-            voice.away.seen(Screen::Front, now());
-            mind_away(&mut voice);
-        }
         let Some(data_dir) = boot_data_dir() else {
             return;
         };
@@ -1737,29 +1749,39 @@ mod tests {
         speaking_on(Arc::clone(&port));
         left(LISTENS_AWAY - Duration::from_secs(30));
         seen(Screen::Away);
-        assert!(open() && listens());
+        assert!(open() && watched());
         left(LISTENS_AWAY);
         seen(Screen::Between);
         assert_eq!(voice().turn.state(), &TurnState::Speaking);
         assert_eq!(port.stopped_speaking.load(Ordering::SeqCst), 0);
+        // Spoken over, it is neither paused nor answered with another question.
+        transition(TurnEvent::SpeechDetected("and tomorrow".to_owned()));
+        transition(TurnEvent::FinalHeard("and tomorrow".to_owned()));
+        assert_eq!(voice().turn.state(), &TurnState::Speaking);
         transition(TurnEvent::Silence);
-        seen(Screen::Away);
-        assert!(!open() && !listens());
-        // Whoever asks, the phrase is not armed until keeper is back.
+        assert!(!open() && !voice().turn.armed());
+        // Whoever asks, the phrase is not armed until keeper is back, which is still looked for.
         arm(&mut voice(), phrase());
-        assert!(!open());
+        assert!(!open() && watched());
         seen(Screen::Front);
         arm(&mut voice(), phrase());
         assert!(open());
 
-        // A question over the answer ends the turn, says why, and is not sent.
-        speaking_on(Arc::clone(&port));
+        // A question that is still being heard ends, however long the room talks on, and says why.
+        transition(TurnEvent::WakeMatched);
+        transition(TurnEvent::PartialHeard("and then they said".to_owned()));
         left(LISTENS_AWAY);
-        transition(TurnEvent::SpeechDetected("and tomorrow".to_owned()));
-        transition(TurnEvent::FinalHeard("and tomorrow".to_owned()));
+        seen(Screen::Away);
         let reason = AWAY_TOO_LONG.to_owned();
         assert_eq!(voice().turn.state(), &TurnState::Failed { reason });
-        assert!(!open() && !listens());
+        assert!(!open());
+
+        // Back on the screen the button works at once, with no phrase switched on.
+        seen(Screen::Front);
+        transition(TurnEvent::WakeMatched);
+        transition(TurnEvent::FinalHeard("what time is it".to_owned()));
+        assert!(matches!(voice().turn.state(), TurnState::Heard { .. }));
+        transition(TurnEvent::Abandoned);
 
         // Heard while nobody looked, the phrase starts nothing and the microphone goes.
         seen(Screen::Front);

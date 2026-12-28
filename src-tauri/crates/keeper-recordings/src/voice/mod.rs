@@ -698,8 +698,8 @@ impl Turn {
     }
 
     /// Take no phrase and no question from now on, for `reason`, or take them again (`None`). The answer
-    /// being read is read to its end; a question heard over it, or begun before, ends the turn on
-    /// `reason` and is not sent. The device is the caller's to release, with [`Turn::set_wake`].
+    /// being read is read to its end, whatever is said over it but the stop phrase, and then the device
+    /// stays released. A question begun before ends the turn on `reason` and is not sent.
     pub fn shut(&mut self, reason: Option<&'static str>) {
         self.shut = reason;
     }
@@ -735,6 +735,14 @@ impl Turn {
             ) if stop.matches(t) => TurnEvent::StopHeard,
             _ => event,
         };
+        let shut = self.shut.is_some();
+        let spoken_over = matches!(
+            event,
+            TurnEvent::SpeechDetected(_) | TurnEvent::FinalHeard(_)
+        );
+        if shut && spoken_over && matches!(self.state, TurnState::Speaking) {
+            return Vec::new();
+        }
         // AD-411, pausing: the utterance is decided here, in the language
         // recognition runs in, and the table is handed the verdict.
         let event = match (&self.state, event) {
@@ -752,6 +760,12 @@ impl Turn {
                 }
             }
             (_, event) => event,
+        };
+        let event = match event {
+            TurnEvent::Resolved(backchannel::Utterance::Question(_)) if shut => {
+                TurnEvent::Resolved(backchannel::Utterance::FalseOnset)
+            }
+            event => event,
         };
         // AD-214, closing: the synthesiser's end is the turn's end only once
         // the answer is closed; before that the queue merely ran dry.
@@ -795,6 +809,7 @@ impl Turn {
         if matches!(next, TurnState::Idle)
             && turn_ended
             && self.wake.is_some()
+            && !shut
             && effects.contains(&Effect::ReleaseMicrophone)
         {
             effects.push(Effect::OpenMicrophone);

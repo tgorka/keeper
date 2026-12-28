@@ -39,7 +39,7 @@
 //!
 //! The turn ending (the word going back to `armed`, or to nothing when the
 //! switch is off), a barge-in (`listening` again), and keeper coming to the
-//! front ([`resumed`], from `lib.rs`'s `RunEvent::Resumed`). A failure's
+//! front ([`resumed`], from `lifecycle::came_back`). A failure's
 //! sentence stays until then: the turn leaves `Failed` only on the next
 //! trigger, and a reason nobody read is a reason nobody can act on.
 
@@ -160,7 +160,7 @@ pub fn observe(snapshot: &VoiceStateVm) {
     });
 }
 
-/// Keeper is back in front (`RunEvent::Resumed`): whatever the lock screen
+/// Keeper is back in front (`lifecycle::came_back`): whatever the lock screen
 /// said, the pane says now.
 pub fn resumed() {
     on_main(|_| clear());

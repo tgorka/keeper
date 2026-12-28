@@ -98,9 +98,13 @@ pub enum LifecyclePhase {
 /// is a no-op), so this never returns an error in practice.
 #[tauri::command]
 pub async fn app_lifecycle_changed(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     phase: LifecyclePhase,
 ) -> Result<(), IpcError> {
+    // Only a phone reports this, and only it has something more to do.
+    #[cfg(desktop)]
+    let _ = &app;
     match phase {
         LifecyclePhase::Foreground => {
             // Beside `RunEvent::Resumed`; whichever comes first, twice is once.
@@ -108,6 +112,10 @@ pub async fn app_lifecycle_changed(
             crate::phone_core::resumed();
             // Take-not-read: the pause instant is consumed by exactly one resume.
             let paused_at = slot_take(&state.paused_at);
+            #[cfg(not(desktop))]
+            if paused_at.is_some() {
+                came_back(&app);
+            }
             if should_restart_sync(paused_at, SystemTime::now(), STALE_RESUME_THRESHOLD) {
                 tracing::info!(
                     "stale resume: forcing a full sync restart (pause_all before the shared kick)"
@@ -125,13 +133,7 @@ pub async fn app_lifecycle_changed(
             state.accounts.reassert_badge().await;
         }
         LifecyclePhase::Background => {
-            // First, for the system may end the app at any moment from now on: what the open
-            // live pages have not delivered is on the disk before anything else is waited for.
-            #[cfg(not(desktop))]
-            crate::phone_core::suspended().await;
-            // The phrase is listened for only so long from here; `voice_away` asks the system too.
-            #[cfg(target_os = "ios")]
-            crate::voice_ipc::seen(keeper_recordings::voice::away::Screen::Away);
+            // Before anything is waited for, as keeper may be back by then.
             // Earliest-wins (Story 14.4): lifecycle reports are not guaranteed
             // strictly alternating, so a duplicate/late `Background` must never
             // overwrite (and thereby shrink) an already-recorded suspension start.
@@ -142,10 +144,31 @@ pub async fn app_lifecycle_changed(
                     *slot = Some(SystemTime::now());
                 }
             }
+            #[cfg(target_os = "ios")]
+            crate::voice_away::look();
+            // First, for the system may end the app at any moment from now on: what the open
+            // live pages have not delivered is on the disk before anything else is waited for.
+            #[cfg(not(desktop))]
+            crate::phone_core::suspended().await;
             state.accounts.pause_all().await;
         }
     }
     Ok(())
+}
+
+/// keeper is on the screen again. `RunEvent::Resumed` does not say so: the runtime sends it for the start
+/// alone, and an iPhone's scenes send nothing in its place.
+#[cfg(not(desktop))]
+fn came_back(app: &tauri::AppHandle) {
+    #[cfg(target_os = "ios")]
+    {
+        crate::voice_away::look();
+        // A refusal may have cleared meanwhile: the microphone was allowed, or a call ended.
+        crate::voice_ipc::voice_rearm();
+        crate::voice_island::resumed();
+        crate::voice_notify::resumed();
+    }
+    crate::files_phone::phone_files_all(app, "foreground");
 }
 
 #[cfg(test)]

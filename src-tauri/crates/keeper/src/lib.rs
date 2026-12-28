@@ -1446,6 +1446,8 @@ pub fn run_with(mode: Mode) {
             transcribe_ipc::install(app.handle());
             #[cfg(target_os = "ios")]
             voice_notify::install(app.handle());
+            #[cfg(target_os = "ios")]
+            voice_away::begin();
             // Push (98.1): keeper is in front now, so this phone's pusher may
             // be registered once iOS gives the token.
             #[cfg(target_os = "ios")]
@@ -1758,6 +1760,8 @@ pub fn run_with(mode: Mode) {
         // the iPhone's first `Resumed` does — re-reads the device, and the
         // facts arriving with keeper in front call `voice_rearm`, so the
         // arm never runs on facts the return has not read yet.
+        // What the runtime sends here on a phone is the start alone: the way back to the
+        // screen comes from the page (`lifecycle::came_back`).
         tauri::RunEvent::Resumed => {
             #[cfg(not(target_os = "android"))]
             voice_ipc::voice_rearm();

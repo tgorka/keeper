@@ -778,8 +778,8 @@ Default pins (`DeviceUse::default()`) keep the notes vault and sessions board on
 phone; every other entry is fetched on open up to `keeper_files::PHONE_FETCH_BUDGET_BYTES`
 (2 GiB) of fetched, not-pinned bytes, past which keeper refuses the next download with
 `LocalRefusal::OverBudget` and deletes nothing (R1, D-42). "Only while keeper is in
-front" is `phone_files_all` on launch and `RunEvent::Resumed` plus `files_phone_round` on
-pull-to-refresh — there is no background transfer. When the phone and another device both
+front" is `phone_files_all` on launch and on the way back to the screen
+(`lifecycle::came_back`) plus `files_phone_round` on pull-to-refresh — there is no background transfer. When the phone and another device both
 change a file, 119.3's conflict copy is kept beside it instead of merging.
 
 **Picked files.** iOS hands keeper a *copy* of each file a person picks, and takes none back: a
@@ -841,11 +841,11 @@ keeps running afterwards — with Maps in front, or the screen locked — under
 itself: after a force-quit or a restart, listening is off until you open keeper and
 switch it on again. An armed phrase also ends by itself 15 minutes after keeper left the
 screen, so that a locked phone does not answer for as long as its battery lasts: the
-microphone is let go, an answer that is being read is read to its end, and a question that
-comes later is not sent. Opening keeper arms it again; the switch is not touched. The rule
-is `keeper_recordings::voice::away`. The system is asked every 15 seconds where keeper is
-(`crates/keeper/src/voice_away.rs`), the time runs from the first moment it was away, and
-of the wall clock and the one that goes on in sleep the longer counts. The orange
+microphone is let go, or as soon as an answer that is on its way was read to its end, and
+no question is sent any more. Opening keeper arms it again; the switch is not touched. The
+rule is `keeper_recordings::voice::away`. The system is asked every five seconds where
+keeper is (`crates/keeper/src/voice_away.rs`), the time runs from the first look that found
+it away, and of the wall clock and the one that goes on in sleep the longer counts. The orange
 microphone indicator is the system's and stays lit for the whole of an armed session. Recognition is on-device only — a locale whose model is
 not on the phone gets a sentence naming the language to download, never a server round
 trip — because `egress.md` names every destination keeper contacts and Apple's speech
@@ -875,7 +875,7 @@ accepted phone call suspends the app, and reactivating a *record* session from t
 background afterwards is reported to fail until the app is foregrounded (Apple Developer
 Forums thread 813278, read 2026-09-05, forum excerpt) — the same rule as "cannot start
 recording from the background" — so keeper says listening stopped and re-arms on the
-next open (D-13's re-arm on `RunEvent::Resumed`) rather than pretending. Process
+next open (D-13's re-arm on `lifecycle::came_back`) rather than pretending. Process
 suspension is silent: the session is deactivated and keeper learns of it on its next
 launch, which is why a force-quit leaves listening off until you open keeper. Whether
 the on-device recogniser — not just the microphone — keeps delivering for tens of
@@ -968,7 +968,7 @@ Apple ends every Live Activity at eight hours, so Rust ends and re-requests it a
 **7 h 45 m** (`keeper_core::voice::island::RENEW_AFTER`, `island.rs:43`) while still
 armed; a request the system refuses because keeper is in the background (start is
 foreground-only, Apple's rule) is recorded once in the phone's record as `island:refused`
-and tried again on `RunEvent::Resumed`, never looped. When listening fails the card ends
+and tried again on `lifecycle::came_back`, never looped. When listening fails the card ends
 with "Stopped — <reason>" and stays 30 s (`FAILURE_LINGER`, `island.rs:38`) so the reason
 can be read from the Lock Screen. Every update is local:
 `Activity.request(…, pushType: nil)`, no APNs, no push entitlement, no token; the
@@ -1179,7 +1179,7 @@ end it), and **Listening stopped** with the reason; bodies are clipped on a word
 characters (`BODY_LIMIT`, `:31`). Armed, listening and off post nothing (`should_post`,
 `:68-70`). Three things clear it (`clear`, `:196-205`): the turn ending or moving to a
 word that posts nothing, keeper coming to front (`resumed`, `:140-142`, from
-`RunEvent::Resumed`), and nothing else — a `Listening stopped` banner is left on the lock
+`lifecycle::came_back`), and nothing else — a `Listening stopped` banner is left on the lock
 screen until keeper is opened, because a reason nobody read is unactionable. Every post
 is a ring row `notified <word>` and every clear `notified cleared` (`:207-210`). It is
 `objc2-user-notifications` directly rather than the notification plugin, because the

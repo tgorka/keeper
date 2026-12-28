@@ -54,6 +54,11 @@ impl Away {
         }
     }
 
+    /// Whether keeper is off the screen.
+    pub fn is_away(&self) -> bool {
+        self.since.is_some()
+    }
+
     /// Whether listening is over by `now`: by the clock that went further.
     pub fn over(&self, now: impl FnOnce() -> Moment) -> bool {
         self.since.is_some_and(|since| {

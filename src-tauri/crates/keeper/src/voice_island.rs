@@ -29,7 +29,7 @@
 //! when that request is refused — keeper in the background at the time,
 //! since Apple starts an activity only for an app in front — the refusal
 //! is recorded once and the request is made again the next time keeper
-//! comes to the front ([`resumed`], from `lib.rs`'s `RunEvent::Resumed`).
+//! comes to the front ([`resumed`], from `lifecycle::came_back`).
 //!
 //! `Activity.request` can also refuse for Live Activities switched off for
 //! keeper in Settings, an iOS older than 16.2, or — the one nobody has
@@ -116,7 +116,7 @@ pub fn observe(state: &VoiceStateVm) {
     }
 }
 
-/// Keeper is back in front (`RunEvent::Resumed`): a start refused while it
+/// Keeper is back in front (`lifecycle::came_back`): a start refused while it
 /// was not — the renew, or an arm from the port's own resume — is made now.
 pub fn resumed() {
     let mut island = island();

@@ -76,7 +76,7 @@
 //! [`RESUME_FAILURES_TOLERATED`] refusals in a row the port stops wanting,
 //! records `refused` with a sentence saying listening starts again when
 //! keeper is opened, and tells the turn `Failed` — which releases
-//! `Turn::armed`, so `voice_ipc::voice_rearm()` on `RunEvent::Resumed`
+//! `Turn::armed`, so `voice_ipc::voice_rearm()` on `lifecycle::came_back`
 //! (the phone's did-become-active) arms the phrase again from the persisted
 //! intent the moment keeper is in front, by AD-190's rule. Will-resign
 //! needs no hook: the capture is meant to outlive the foreground, which is
