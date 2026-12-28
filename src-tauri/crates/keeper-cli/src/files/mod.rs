@@ -49,6 +49,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{ArgMatches, FromArgMatches as _};
+use keeper_files::local::{DriveRelease, Pinned, RoundReport};
 use keeper_files::module::{failure_answer as files_failure, put_answer, FilesBinding, Opener};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::catalogue::MODULE;
@@ -1113,6 +1114,24 @@ fn through(
         .ok_or_else(|| refused(shut::refused()))
 }
 
+/// What a round did, in numbers. Its lists name files of every pin and drive by their paths alone,
+/// and none of them was asked for here.
+fn round_told(round: &RoundReport) -> Value {
+    let pins = |of: fn(&Pinned) -> usize| round.pins.iter().map(of).sum::<usize>();
+    let releases = |of: fn(&DriveRelease) -> usize| {
+        let all = round.edge.iter().chain(&round.scheduled);
+        all.map(of).sum::<usize>()
+    };
+    json!({
+        "pins": round.pins.len(),
+        "arrived": pins(|pin| pin.arrived.len()),
+        "failed": pins(|pin| pin.failed.len()),
+        "left_out": pins(|pin| pin.left_out.len()),
+        "released": releases(|drive| drive.released.len()),
+        "refused": pins(|pin| pin.refused.len()) + releases(|drive| drive.refused.len()),
+    })
+}
+
 /// A verb not on the catalogue yet, on its own opened domain, as 116.4's
 /// and 119.1's verbs ran it.
 fn run(args: &Args, command: &Command) -> Value {
@@ -1162,18 +1181,21 @@ fn run(args: &Args, command: &Command) -> Value {
             | Command::Releases { .. } => None,
             _ => Some(files.on_round().map_err(|e| files_failure(&e))),
         };
-        let mut answer = through(args, &source, command, || answer(&files, command))?;
+        let mut answer = through(args, &source, command, || {
+            let mut answer = answer(&files, command)?;
+            if let Some(flush_error) = flush_error {
+                answer["flush_error"] = flush_error;
+            }
+            match round {
+                Some(Ok(round)) => answer["round"] = round_told(&round),
+                Some(Err(round_error)) => answer["round_error"] = round_error,
+                None => {}
+            }
+            Ok(answer)
+        })?;
         answer["ok"] = json!(true);
         answer["at"] = at;
         answer["flushed"] = json!(flushed);
-        if let Some(flush_error) = flush_error {
-            answer["flush_error"] = flush_error;
-        }
-        match round {
-            Some(Ok(round)) => answer["round"] = json!(round),
-            Some(Err(round_error)) => answer["round_error"] = round_error,
-            None => {}
-        }
         Ok::<Value, Value>(answer)
     })()
     .unwrap_or_else(|answer| answer);
