@@ -111,7 +111,7 @@ describe("a copy on the stone of Sync", () => {
     expect(asks).toHaveTextContent("Delete “The version that was on mac2” of “week 1.md”?");
     // Which of the two stays is said, and Cancel has the keys.
     expect(asks).toHaveTextContent("“week 1.md” stays.");
-    expect(document.activeElement).toHaveTextContent("Cancel");
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("Cancel"));
     // The second click of two was for what stood there before.
     fireEvent.click(yes());
     await settle();
@@ -166,6 +166,7 @@ describe("a copy on the stone of Sync", () => {
     fireEvent.click(yes());
     expect(await within(asks).findByRole("alert")).toHaveTextContent(STAYS_OTHER);
     expect(yes()).toHaveTextContent("Ask once more");
+    yes().focus();
     fireEvent.click(yes());
     await waitFor(() => expect(asks).toHaveTextContent("“week 1.md” stays."));
     expect(within(asks).queryByRole("alert")).toBeNull();
