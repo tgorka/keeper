@@ -125,6 +125,7 @@ import { menuPoint, type RiverMenuEntry, wantsNativeContextMenu } from "./contex
 import { useDriveIcons } from "./drive-icons";
 import { type DriveLook, DriveLookContext } from "./drive-marks";
 import { useFilePress } from "./file-press";
+import { heard, wholeOf } from "./heard";
 import { LaterInboxDrop } from "./inbox-drop-later";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
@@ -2068,17 +2069,14 @@ export default function RiverView({
 
   // A big folder is read for seconds: what was pressed says at once that it heard (`river.css`).
   const { going } = river;
+  const hears = (of: string) => {
+    const id = CSS.escape(of);
+    const all = mapRef.current?.querySelectorAll(`[data-row="${id}"], [data-stone-button="${id}"]`);
+    return heard(...[...(all ?? [])].map(wholeOf));
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `hears` reads the map as it stands then.
   useEffect(() => {
-    if (going === null || going === frame?.focus) return;
-    const id = CSS.escape(going);
-    const heard = mapRef.current?.querySelectorAll(
-      `[data-row="${id}"], [data-stone-button="${id}"]`,
-    );
-    const marked = [...(heard ?? [])].map((one) => one.closest(".journey-face-row, li") ?? one);
-    for (const one of marked) one.setAttribute("data-going", "");
-    return () => {
-      for (const one of marked) one.removeAttribute("data-going");
-    };
+    if (going !== null && going !== frame?.focus) return hears(going);
   }, [going, frame]);
   // The landscape of the wait stays under the map's own until that one has come in.
   const [arrived, setArrived] = useState(frame !== null);
@@ -3894,6 +3892,7 @@ export default function RiverView({
       pick,
       pickFound,
       openViewer,
+      hears,
       setRefusal,
     });
   };

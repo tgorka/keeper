@@ -1169,8 +1169,19 @@ describe("acting on a row (E05-REQ-17)", () => {
       "keeper://d/neuradrive/path/clients/marina/contracts/marina-contract.md",
     );
     expect(openWindow).not.toHaveBeenCalled();
-    openLink.mockResolvedValue(false);
+    // It is looked for in the drives, which may take seconds: its row says that the press was heard.
+    const going = () => row(contract).closest("[data-going]");
+    await waitFor(() => expect(going()).toBeNull());
+    let found = (_: boolean) => {};
+    openLink.mockReturnValue(
+      new Promise((resolve) => {
+        found = resolve;
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Open marina-contract.md" }));
+    expect(going()).not.toBeNull();
+    await act(async () => found(false));
+    expect(going()).toBeNull();
     expect(
       await screen.findByText("keeper could not open marina-contract.md here."),
     ).toBeInTheDocument();

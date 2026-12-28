@@ -357,6 +357,30 @@ describe("the dialog that comes late", () => {
     await waitFor(() => expect(rename).toHaveFocus());
   });
 
+  it("shows on what was pressed that it was heard, until it is there or taken back", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(ACTION_DIALOG);
+    const going = () => [...document.querySelectorAll("[data-going]")];
+    const press = screen.getByRole("button", { name: "New file in Notes" });
+    fireEvent.pointerDown(press);
+    fireEvent.click(press);
+    expect(going()).toEqual([press]);
+    pressEscape();
+    expect(going()).toEqual([]);
+
+    // Pressed in a menu, which goes with the press: the name of the stone they are on says it.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    const entry = within(screen.getByRole("menu")).getByText(/^New folder in Notes/);
+    fireEvent.pointerDown(entry);
+    fireEvent.click(entry.closest("button") as Element);
+    expect(going()).toEqual([river().querySelector("h3")]);
+    await late.come();
+    expect(dialog()).not.toBeNull();
+    expect(going()).toEqual([]);
+  });
+
   it("does not come over what the person went on to", async () => {
     rig();
     await opened();

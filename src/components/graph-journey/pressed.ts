@@ -12,6 +12,7 @@
 import { type ComponentType, useEffect, useRef, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
 import { ASK_HANDOFF_NAME } from "./ask-gate";
+import { heard, pressedNow } from "./heard";
 import { isTyping } from "./layout";
 import type { Opened } from "./places/contract";
 import type { JourneyShell, NodeOpenProps } from "./shell-port";
@@ -194,7 +195,9 @@ async function ask(part: PressedPart<unknown>, refuse: Refuse, awaited = () => t
  * as it is until then, and when it does not come they are told and stay there.
  */
 export async function came(part: PressedPart<unknown>, refuse: Refuse): Promise<boolean> {
-  return part.get() !== null || ask(part, refuse);
+  if (part.get() !== null) return true;
+  const answered = heard(pressedNow());
+  return ask(part, refuse).finally(answered);
 }
 
 export interface Waiting {
@@ -234,7 +237,9 @@ export function usePressed<T>(
   const { until } = waiting;
   useEffect(() => {
     if (part === null || !waits) return;
+    const answered = heard(pressedNow());
     const wait = new AbortController();
+    wait.signal.addEventListener("abort", answered);
     const options = { capture: true, signal: wait.signal };
     const awaited = () => !wait.signal.aborted;
     void ask(part, (sentence) => latest.current.refuse(sentence), awaited).then((here) => {
