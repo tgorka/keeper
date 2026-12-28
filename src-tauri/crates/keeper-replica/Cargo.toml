@@ -11,6 +11,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+keeper-paths = { path = "../keeper-paths" }
 keeper-ports = { path = "../keeper-ports" }
 syncular-client = { workspace = true }
 serde = { workspace = true }
