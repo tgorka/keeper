@@ -214,11 +214,31 @@ export async function todaysJournal(): Promise<void> {
     if (ref !== null) await openNote(ref);
     return;
   }
+  // So may the map, as a file of the drive: nobody is asked to leave what they asked for. Only Rust knows which note
+  // it is, and makes it where it is not there, so it is looked up first where such a file is open, and nowhere else.
+  let ref: NoteRefVm | null = null;
+  if (await hasFileOfVault()) {
+    ref = await journalToday().catch((raw: unknown) => {
+      logFailure("notes.journal")(raw);
+      return null;
+    });
+    if (!still()) return;
+    if (ref !== null && (await leadToOpenNote({ ...ref, noteId: ref.id }))) return;
+    if (!still()) return;
+  }
   const make = async (): Promise<NamedFile | null> => {
-    const ref = await journalToday();
-    return ref && named({ ...ref, noteId: ref.id });
+    const made = ref ?? (await journalToday());
+    return made && named({ ...made, noteId: made.id });
   };
   landOnRiverNodeNow("", { open: true, bare: said("notes.journal", make) });
+}
+
+/** Whether the map has a file open that may be a note of the active vault, opened as a file of its drive. */
+async function hasFileOfVault(): Promise<boolean> {
+  const { openLeaf } = leafDraftsStore.getState();
+  const { activeVaultId } = notesVaultsStore.getState();
+  if (openLeaf === null || openLeaf.note !== undefined || activeVaultId === null) return false;
+  return (await driveOfVault(activeVaultId))?.domain === openLeaf.place.drive.domain;
 }
 
 const said =

@@ -372,9 +372,12 @@ function Frame(props: OpenFileProps) {
 
   /** Written beside what it was opened as, with the entry it is by now. */
   const learn = useCallback((part: Partial<OpenLeaf>) => {
-    const { file, leaf } = latest.current;
-    const entryId = leafDraftsStore.getState().openLeaf?.entryId ?? leaf.entryId;
-    file.learn({ ...leaf, entryId, ...part });
+    const now = latest.current;
+    const entryId = leafDraftsStore.getState().openLeaf?.entryId ?? now.leaf.entryId;
+    const leaf = { ...now.leaf, entryId, ...part };
+    // Two things may be learnt before the next is drawn.
+    latest.current = { ...now, leaf };
+    now.file.learn(leaf);
   }, []);
   // A save may make it again as another entry, which is the one that Back leads to.
   const entryNow = useStore(leafDraftsStore, ({ openLeaf }) =>

@@ -50,7 +50,7 @@ beforeAll(() => Promise.all([FEATURE_STONE, OPEN_FILE].map((part) => part.load()
 beforeEach(() => {
   resetRequestedPlaceForTest();
   resetAgentShowForTest();
-  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES });
+  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
   homeStore.getState().applyHome(homeVm());
   filesTargetStore.setState({ target: null });
   primaryViewStore.setState({ view: RIVER_VIEW });

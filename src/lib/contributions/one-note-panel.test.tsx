@@ -78,7 +78,9 @@ beforeEach(() => {
   restoreRects = withRangeRects();
   goNode.mockReset().mockResolvedValue(null);
   resetRequestedPlaceForTest();
-  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
+  capabilitiesStore
+    .getState()
+    .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true });
   homeStore.getState().applyHome(homeVm());
   primaryViewStore.setState({ view: "notes" });
   offMap = renderHook(() => useRequestedNode(goNode, false)).unmount;

@@ -54,7 +54,9 @@ beforeEach(() => {
   resetNotesVaultsStoreForTest();
   notesVaultsStore.getState().setVaults([VAULT as never]);
   notesVaultsStore.getState().setActiveVaultId("v1");
-  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
+  capabilitiesStore
+    .getState()
+    .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true });
   homeStore.getState().applyHome(homeVm());
   primaryViewStore.setState({ view: RIVER_VIEW });
   for (const [side, size] of [

@@ -254,7 +254,7 @@ it.each([
   await text(leafEntryId("f-notes-1"));
   fireEvent.click(forward());
   await isThere();
-  expect(box()).toHaveTextContent(name);
+  expect(viewer()?.querySelector(drawn)?.getAttribute("src")).toContain("e-plan");
 });
 
 it("is opened again by Forward as the entry that a save made of it", async () => {

@@ -315,6 +315,33 @@ describe("today's journal and a recent note", () => {
   });
 });
 
+describe("today's journal while a file is open", () => {
+  const entry = { domain: "alpha", entryId: "e-1", path: FILE.path };
+  beforeEach(() => riverGroundStore.getState().setMounted(true));
+
+  it("is led to with no question where it is that file", async () => {
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf(entry, DRIVE));
+    await act(() => todaysJournal());
+    expect(goNode).toHaveBeenCalledExactlyOnceWith("", undefined, true, LISTED);
+  });
+
+  it("is made once where it is another file of the drive, and opened when that has let them go", async () => {
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf({ ...entry, entryId: "e-2" }, DRIVE));
+    await act(() => todaysJournal());
+    expect(goNode).toHaveBeenCalledExactlyOnceWith("", undefined, true, expect.any(Function));
+    expect(await make()).toMatchObject({ file: LISTED });
+    expect(ipc.journal).toHaveBeenCalledOnce();
+  });
+
+  it("is not made before they have left a file of another drive", async () => {
+    const drive = { ...DRIVE, domain: "beta" };
+    leafDraftsStore.getState().setOpenLeaf(bareLeaf({ ...entry, domain: "beta" }, drive));
+    await act(() => todaysJournal());
+    expect(ipc.journal).not.toHaveBeenCalled();
+    expect(goNode).toHaveBeenCalledExactlyOnceWith("", undefined, true, expect.any(Function));
+  });
+});
+
 describe("a note that the frame has open", () => {
   it("is led to there from Notes, though a panel has it too", async () => {
     vaults();

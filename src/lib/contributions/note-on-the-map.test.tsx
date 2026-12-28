@@ -220,6 +220,8 @@ async function onTheMap() {
   });
   render(<Keeper />);
   await screen.findByRole("list", { name: "All drives entries" });
+  // As the ground of keeper's own window says once the map stands.
+  riverGroundStore.getState().setMounted(true);
 }
 /** The note stands in the frame with the cursor in it. */
 async function noteIsThere(text = "") {
@@ -396,14 +398,19 @@ describe("a note in the frame", () => {
     const river = () => editor().dom.closest(".journey-file-river");
     expect(river()).toHaveClass("dark");
     // The line that is written stays over the stone's foot, where the text goes out.
-    await waitFor(() => expect(editor().state.facet(EditorView.scrollMargins)).toHaveLength(1));
+    editor().contentDOM.style.paddingBottom = "30px";
+    const rooms = () =>
+      editor()
+        .state.facet(EditorView.scrollMargins)
+        .filter((margins) => margins(editor())?.bottom === 30);
+    await waitFor(() => expect(rooms()).toHaveLength(1));
     fireEvent.click(inBar("Full screen"));
     await waitFor(() => expect(box()?.dataset.room).toBe("full"));
     expect(river()).toBeNull();
     act(() => editor().contentDOM.blur());
     act(() => editor().focus());
     await settle();
-    expect(editor().state.facet(EditorView.scrollMargins)).toHaveLength(1);
+    expect(rooms()).toHaveLength(1);
   });
 
   it("keeps its editor, its words and its cursor as the drive and the map get its file", async () => {
@@ -715,7 +722,6 @@ it("two quick presses make one note, and it is there", async () => {
 
 it("is led to from under an answer, with the cursor in it", async () => {
   await onTheMap();
-  riverGroundStore.getState().setMounted(true);
   await newNote();
   await noteIsThere();
   write("Mine.");

@@ -27,6 +27,15 @@ import { resetWorkspacePrefsForTest } from "./workspace-prefs";
 
 const FILE_LINK = "keeper://d/alpha/n/f-2026-0";
 
+// Node 25+ defines a global `localStorage` without `--localstorage-file` that shadows jsdom's.
+const jsdomWindow = (globalThis as { jsdom?: { window: Window } }).jsdom?.window;
+if (typeof window.localStorage?.getItem !== "function" && jsdomWindow?.localStorage) {
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: jsdomWindow.localStorage,
+  });
+}
+
 const THREAD_BERTHS: ThreadRowVm = companionThread("t-berths", {
   title: "Draw the berth map again",
   updatedAtMs: 2_000,
@@ -242,7 +251,7 @@ describe("OpenFileWorkspace (story 1.5; C1-REQ-16, C1-REQ-17, CV/AD-3, CV/AD-5, 
     const view = render(file(entry));
     fireEvent.click(await screen.findByRole("button", { name: /Draw the berth map again/ }));
     await screen.findByText("Ready on Draw the berth map again.");
-    const kept = () => Object.values(localStorage).join();
+    const kept = () => Object.values({ ...window.localStorage }).join();
     // INV-1: no address of a person's file.
     expect(kept()).toContain(entry);
     expect(kept()).not.toMatch(/Harbor|wiki/);
