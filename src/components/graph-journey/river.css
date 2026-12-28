@@ -849,6 +849,7 @@
  * Original shows neither.
  */
 .journey-light,
+.journey-light > *,
 .journey-lanterns,
 .journey-water {
   position: absolute;
@@ -872,12 +873,13 @@
   opacity: 1;
 }
 
+/* What it is drawn with (`drawShade`). */
 .journey-light-soft {
-  fill: var(--river-shade);
+  color: var(--river-shade);
 }
 
 .journey-light-dusk {
-  fill: var(--river-dusk);
+  background: var(--river-dusk);
 }
 
 .journey-water {
