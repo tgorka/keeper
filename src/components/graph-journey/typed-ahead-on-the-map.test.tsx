@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { type ComponentType, useLayoutEffect } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { chooseRoomSize } from "@/lib/room/rooms";
-import { awaitField } from "@/lib/typed-ahead";
+import { awaitField, BUSY_MS, OPENS_MS, OVERTAKEN_MS, STEP_MS } from "@/lib/typed-ahead";
 import { button, list, onAWideMap, press, standsOn } from "@/test/places-list-rig";
 import { goToView, inTheShell, leaveRoom, roomBox } from "@/test/river-in-the-shell-rig";
 import { crumbs, gate, river, settle } from "@/test/river-map-rig";
@@ -29,6 +29,15 @@ const late = (event: Event, ago: number, on: Element = document.activeElement ??
 };
 const key = (which: string) =>
   new KeyboardEvent("keydown", { key: which, bubbles: true, cancelable: true });
+
+/** Longer than a late letter waits, by the page's free time as it counts that itself: a machine under load is not free. */
+const itsTime = async () => {
+  for (let left = OVERTAKEN_MS + OPENS_MS; left > 0; ) {
+    const asked = performance.now();
+    await settle(STEP_MS);
+    if (performance.now() - asked <= BUSY_MS) left -= STEP_MS;
+  }
+};
 
 const nowhere = () => act(() => (document.activeElement as HTMLElement | null)?.blur());
 
@@ -85,7 +94,7 @@ describe("a letter that overtook the press on the search", () => {
       attributeOldValue: true,
     });
     await waitFor(() => expect(lights).toHaveLength(2));
-    await settle(400);
+    await itsTime();
     seen.disconnect();
     expect(lights).toHaveLength(2);
     expect(new Set([...lights, light()]).size).toBe(3);
@@ -116,8 +125,20 @@ describe("a letter that overtook the press on the search", () => {
     late(new MouseEvent("pointerdown", { bubbles: true }), 1_900, document.body);
     goToView("files");
     await waitFor(() => expect(roomBox()?.dataset.size).toBe("full"));
-    await settle(600);
+    await itsTime();
     expect(light()).toBe(before);
+  });
+
+  it("does nothing any more where the map is gone, for a view in its place", async () => {
+    const { port } = await inTheShell();
+    await inNotes();
+    nowhere();
+    late(key("p"), 900);
+    late(new MouseEvent("pointerdown", { bubbles: true }), 1_900, document.body);
+    goToView("keeperbook");
+    expect(document.querySelector(".journey-view")).toBeNull();
+    await itsTime();
+    expect(port.changes).toEqual([]);
   });
 
   it("does nothing in a dialog's place, and touches none of a dialog's keys", async () => {
@@ -137,7 +158,7 @@ describe("a letter that overtook the press on the search", () => {
       late(event, 900, yes);
       expect(event.defaultPrevented).toBe(false);
     }
-    await settle(500);
+    await itsTime();
     dialog.remove();
     expect(port.changes).toEqual([]);
   });

@@ -2,11 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   awaitField,
+  BUSY_MS,
   LATE_MS,
   LONGEST_MS,
   OPENS_MS,
   OVERTAKEN_MS,
   onceSure,
+  STEP_MS,
   typedAhead,
 } from "./typed-ahead";
 
@@ -27,10 +29,12 @@ let field: HTMLInputElement;
 let elsewhere: HTMLButtonElement;
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
   const timers = performance.now.bind(performance);
   stood = 0;
+  slept = 0;
   vi.spyOn(performance, "now").mockImplementation(() => timers() + stood);
+  vi.spyOn(Date, "now").mockImplementation(() => 1_800_000_000_000 + timers() + stood + slept);
   field = document.createElement("input");
   elsewhere = document.createElement("button");
   document.body.append(field, elsewhere);
@@ -48,10 +52,15 @@ afterEach(() => {
 });
 
 let stood = 0;
-/** The page stands still for `ms`. What waited for a time that passed meanwhile runs right after it, before anything the webview hands on. */
+/** The page stands still for `ms`, and the step it waits in ends then, late: right after the task, before anything the webview hands on. */
 const busy = (ms: number) => {
-  stood += ms;
+  stood += ms - STEP_MS;
   vi.advanceTimersToNextTimer();
+};
+let slept = 0;
+/** The machine sleeps for `ms`, or its clock is set: the page's own does not hear of it. */
+const asleep = (ms: number) => {
+  slept += ms;
 };
 
 let clock = 0;
@@ -346,58 +355,109 @@ describe("a letter of the map's that comes late", () => {
 
   it("waits for its press by the time the page is free, and so for what that opens", () => {
     type("p", 900);
-    // One long task after the other: together they are longer than what a letter waits at most.
-    for (let task = 0; task < 12; task += 1) busy(400);
-    vi.advanceTimersByTime(OVERTAKEN_MS - 50);
+    // One long task after the other, each with a step.
+    for (let task = 0; task < 12; task += 1) busy(300);
+    vi.advanceTimersByTime(OVERTAKEN_MS - STEP_MS);
     expect(did).toEqual([]);
-    press(elsewhere, 8_000);
-    for (let task = 0; task < 17; task += 1) busy(250);
-    vi.advanceTimersByTime(OPENS_MS - 50);
+    press(elsewhere, 6_000);
+    for (let task = 0; task < 17; task += 1) busy(200);
+    vi.advanceTimersByTime(OPENS_MS - STEP_MS);
     field.focus();
     written();
     expect(field.value).toBe("p");
     expect(did).toEqual([]);
   });
 
-  it.each([
+  describe.each([
     ["the press", OVERTAKEN_MS, () => {}],
     ["what the press opens", OPENS_MS, () => press(elsewhere, 2_000)],
-  ])("does what it does when %s does not come, however the page goes on", (_, free, come) => {
-    const wait = () => {
+  ])("waiting for %s", (_, free, come) => {
+    beforeEach(() => {
       type("p", 900);
       come();
-    };
-    // A page that only stutters is as good as free.
-    wait();
-    for (let step = 0; step < free / 25 - 1; step += 1) busy(LATE_MS - 30);
-    expect(did).toEqual([]);
-    busy(LATE_MS - 30);
-    expect(did).toEqual(["p"]);
+    });
 
-    // One that is never free, and one that is hidden: its timers run once a second.
-    did.length = 0;
-    wait();
-    for (let second = 1; second < LONGEST_MS / 1_000; second += 1) busy(1_000);
+    it("has a page that only stutters for a free one", () => {
+      for (let step = 1; step < free / STEP_MS; step += 1) busy(BUSY_MS);
+      expect(did).toEqual([]);
+      busy(BUSY_MS);
+      expect(did).toEqual(["p"]);
+    });
+
+    it("counts no step in which the page was busy a little longer", () => {
+      for (let step = 0; step < (free / STEP_MS) * 2; step += 1) busy(BUSY_MS + 1);
+      expect(did).toEqual([]);
+    });
+
+    it("adds up the free time before a long task and after it", () => {
+      vi.advanceTimersByTime(free - STEP_MS);
+      busy(2_000);
+      expect(did).toEqual([]);
+      vi.advanceTimersByTime(STEP_MS - 1);
+      expect(did).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(did).toEqual(["p"]);
+    });
+
+    it("ends by the clock where the page is never free, or its timers run once a second", () => {
+      for (let second = 0; second < LONGEST_MS / 1_000; second += 1) busy(1_000);
+      expect(did).toEqual([]);
+      busy(1_000);
+      expect(did).toEqual(["p"]);
+    });
+
+    it.each<[string, () => void]>([
+      ["the machine slept meanwhile", () => asleep(3_600_000)],
+      ["the clock was set back", () => asleep(-3_600_000)],
+      ["the page's timers run once a minute", () => busy(60_000)],
+      ["nobody sees the page", () => vi.spyOn(document, "hidden", "get").mockReturnValue(true)],
+    ])("forgets it where %s", (_, happens) => {
+      happens();
+      vi.advanceTimersByTime(free);
+      expect(did).toEqual([]);
+      vi.restoreAllMocks();
+      // The next one is the map's again.
+      type("i");
+      expect(did).toEqual(["i"]);
+    });
+  });
+
+  it("is forgotten also where another key comes before its time is up", () => {
+    type("p", 900);
+    asleep(3_600_000);
+    type("Escape");
+    expect(did).toEqual(["Escape"]);
+  });
+
+  it("waits no longer in all, though its press comes in between, and another letter", () => {
+    type("p", 900);
+    for (let task = 0; task < 4; task += 1) busy(1_000);
+    type("i", 900);
+    press(elsewhere, 6_000);
+    for (let task = 0; task < 4; task += 1) busy(1_000);
     expect(did).toEqual([]);
     busy(1_000);
-    expect(did).toEqual(["p"]);
-
-    // The machine slept.
+    expect(did).toEqual(["p", "i"]);
     did.length = 0;
-    wait();
-    busy(3_600_000);
-    expect(did).toEqual(["p"]);
+    type("p", 900);
+    for (let task = 0; task < 7; task += 1) busy(1_000);
+    type("i", 900);
+    busy(1_000);
+    expect(did).toEqual([]);
+    busy(1_000);
+    expect(did).toEqual(["p", "i"]);
+  });
 
-    // The clock was set back.
-    did.length = 0;
-    wait();
-    busy(-60_000);
-    vi.advanceTimersByTime(free);
-    expect(did).toEqual(["p"]);
+  it.each([LATE_MS + 1, 63, 78, 100])("is one that comes after %i ms", async (ago) => {
+    type("p", ago);
+    expect(did).toEqual([]);
+    await pressInto(field, 0, ago + 100);
+    written();
+    expect(field.value).toBe("p");
   });
 
   it("does not wait in time, nor by another clock", () => {
-    type("p", LATE_MS - 20);
+    type("p", LATE_MS - 1);
     type("p", 1_000_000);
     expect(did).toEqual(["p", "p"]);
   });
