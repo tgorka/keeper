@@ -379,6 +379,27 @@ fn a_mark_on_a_folder_or_a_collection_covers_what_lies_in_it() {
     ));
 }
 
+/// That a text is the person's own writing (`keeper:written`) is one thing, and that nobody else is
+/// to read it another: a note that loses the first, or never had it, is as closed as before.
+#[test]
+fn a_private_note_is_closed_whether_or_not_it_is_marked_as_the_persons_own_writing() {
+    for written in [json!({}), json!(false), json!(true)] {
+        let world = World::five();
+        for name in ["props", "text", "node", "unread", "open"] {
+            let properties = match written.is_object() {
+                true => written.clone(),
+                false => json!({"keeper:written": written}),
+            };
+            world.node(name, "Resource", json!({"properties": properties}));
+        }
+        for table in ["files_entries", "kg_nodes", "kg_edges", "kg_file_refs"] {
+            quiet(&format!("{table}, written {written}"), &world.all(table));
+        }
+        assert!(world.sees("open"), "written {written}");
+        assert!(world.ids("kg_nodes").contains(&id("nopen")));
+    }
+}
+
 #[test]
 fn a_node_that_was_merged_and_a_node_of_the_same_file_share_the_mark() {
     let world = World::new();

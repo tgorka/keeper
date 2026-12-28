@@ -115,6 +115,9 @@ pub const UNDER_ANOTHER_NAME_SENTENCE: &str =
 pub const KEPT_BESIDE_SENTENCE: &str = "This is what you saved. It could not take the place of the file, so it goes to the drive beside it, under this name.";
 /// Any other failure of one path; the rest of the folder goes on.
 pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
+/// Of a put that may not replace its file yet: nobody has said whether a node calls that the
+/// person's own writing.
+pub const AWAITS_THE_MARK_SENTENCE: &str = "This file waits until keeper knows whether the drive's version is marked as your own writing. It stays here, and keeper asks again.";
 /// A file that was sent, and of which the server has not told the end.
 pub const UNHEARD_SENTENCE: &str =
     "keeper sent this file, and the server has not said yet what became of it. keeper asks again.";
@@ -3990,6 +3993,14 @@ impl Files {
             Err(FilesError::Changed { waiting: true, .. } | FilesError::Exists(_)) => {
                 return Ok(after_a_save(report));
             }
+            // It cannot take the file's place at all, and the person can do something about it.
+            Err(FilesError::Marked(why)) => {
+                report.problems.push(WriteBackProblemVm {
+                    sentence: why,
+                    ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                });
+                return Ok(Went::Not);
+            }
             Err(error) => {
                 tracing::warn!(%error, "files: a put failed");
                 report
@@ -4048,6 +4059,10 @@ impl Files {
                 &sample,
                 &generation,
             )?;
+            // What this device has there is known again.
+            if self.local.own_save(&seen_entry)?.is_some() {
+                self.local.set_own_save(&seen_entry, None)?;
+            }
         }
         Ok(went)
     }
@@ -4060,22 +4075,33 @@ impl Files {
         (drive, rel): (&str, &str),
         holds: Option<&str>,
     ) -> Result<bool, FilesError> {
-        let PendingOp::Replace { entry_id, .. } = op else {
+        let PendingOp::Replace {
+            entry_id,
+            expected_revision,
+            ..
+        } = op
+        else {
             return Ok(false);
         };
-        let (Some(seen), Some(folder), Some(holds)) = (
-            self.local.seen(entry_id)?,
+        let had = match self.local.seen(entry_id)? {
+            Some(seen) => Some(seen.content_id),
+            // A save before this one was let go of unsent, and nothing says any more that the
+            // drive has it. The editor led the file on from there, or from what the drive has.
+            None => match self.local.own_save(entry_id)? {
+                Some(content_id) => Some(content_id),
+                None => (self.entry(entry_id)?)
+                    .filter(|entry| entry.revision == *expected_revision)
+                    .and_then(|entry| entry.content_id),
+            },
+        };
+        let (Some(had), Some(folder), Some(holds)) = (
+            had,
             self.local.drive(drive)?.and_then(|row| row.folder),
             holds,
         ) else {
             return Ok(false);
         };
-        Ok(crate::editor::is_the_editors(
-            &folder,
-            rel,
-            &seen.content_id,
-            holds,
-        ))
+        Ok(crate::editor::is_the_editors(&folder, rel, &had, holds))
     }
 
     /// Whether a conflict copy of the entry `of` waits here and nobody knows yet
