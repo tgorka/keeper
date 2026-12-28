@@ -206,7 +206,7 @@ it("is saved by its entry, and nothing is said to a node it has not got", async 
 it.each([
   ["a picture", "Harbor.png", "image/png", "img"],
   ["a film", "Harbor.mp4", "video/mp4", "video"],
-  ["a PDF", "Harbor.pdf", "application/pdf", "embed, iframe, object, canvas"],
+  ["a PDF", "Harbor.pdf", "application/pdf", "embed"],
 ])("shows %s by its name and its media type", async (_, name, media_type, drawn) => {
   vi.mocked(filesReadonlyGet).mockResolvedValue({
     name,
@@ -217,7 +217,9 @@ it.each([
   });
   await onTheMap();
   ask();
-  await waitFor(() => expect(viewer()?.querySelector(drawn)).not.toBeNull());
+  // Of no viewer at all it would be `undefined`, which is not `null` either.
+  await waitFor(() => expect(viewer()?.querySelector(drawn) ?? null).not.toBeNull());
+  expect(viewer()?.querySelector(drawn)?.getAttribute("src")).toContain("e-plan");
   expect(calls("graph.view_node")).toEqual([]);
   expect(vi.mocked(filesReadonlyText)).not.toHaveBeenCalled();
 });

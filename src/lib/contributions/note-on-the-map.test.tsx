@@ -189,7 +189,7 @@ async function onTheMap() {
 }
 /** The note stands in the frame with the cursor in it. */
 async function noteIsThere(text = "") {
-  await waitFor(() => expect(box()?.querySelector(".cm-content")).not.toBeNull());
+  await waitFor(() => expect(box()?.querySelector(".cm-content") ?? null).not.toBeNull());
   await waitFor(() => expect(editor().hasFocus).toBe(true));
   expect(holds()).toBe(text);
   await settle();
