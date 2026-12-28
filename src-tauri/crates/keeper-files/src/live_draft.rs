@@ -134,6 +134,28 @@ impl LiveDraft {
         crate::membership_is_stale(self.membership, current_departures)
     }
 
+    /// The text after the first steps, as many in a row as `arrived` says of (their commit, author
+    /// and last letter), and the steps after those. `None`: not even the first.
+    pub(crate) fn over_the_first(
+        &self,
+        arrived: impl Fn(&String, u64, u32) -> bool,
+    ) -> Option<(String, Vec<DraftStep>)> {
+        let mut ground = None;
+        let mut known = 0;
+        for step in &self.sent {
+            if !arrived(&step.commit, step.client, step.clock) {
+                break;
+            }
+            let before = ground.as_ref().unwrap_or(&self.synced_text);
+            let Ok(text) = apply_splices_to_str(before, &step.splices) else {
+                break;
+            };
+            ground = Some(text);
+            known += 1;
+        }
+        Some((ground?, self.sent[known..].to_vec()))
+    }
+
     /// The edits that were on their way, each with the text after it.
     pub(crate) fn sent(&self) -> Vec<Sent> {
         let mut sent: Vec<Sent> = Vec::new();

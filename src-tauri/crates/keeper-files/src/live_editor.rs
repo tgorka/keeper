@@ -1506,6 +1506,15 @@ pub(crate) fn less_what_arrived(
     replica: &dyn Replica,
     draft: &LiveDraft,
 ) -> Option<Option<LiveDraft>> {
+    less_what_arrived_of(replica, draft, || draft.letters())
+}
+
+/// [`less_what_arrived`] for whoever has the document of `draft` in hand, and with it its `letters`.
+fn less_what_arrived_of(
+    replica: &dyn Replica,
+    draft: &LiveDraft,
+    letters: impl FnOnce() -> Option<Letters>,
+) -> Option<Option<LiveDraft>> {
     // What is on its way, before the row: an edit comes back with it.
     let mut waiting = replica
         .row_writes(LIVE_TABLE, &draft.entry_id, None)
@@ -1521,21 +1530,17 @@ pub(crate) fn less_what_arrived(
     };
     // All of it: the server's document has every letter, and has taken out what it took out.
     let served = LiveCrdtDoc::from_crdt_bytes(&row.crdt).ok()?.letters()?;
-    if served.has(&draft.letters()?) {
+    if served.has(&letters()?) {
         return Some(None);
     }
-    let sent = draft.sent();
-    let known = sent
-        .iter()
-        .take_while(|sent| {
-            // Taken, and with its place there: a letter has one only behind all before it.
-            arrived(&sent.commit) && (sent.clock == 0 || served.has_letter(sent.client, sent.clock))
-        })
-        .count();
-    let last = sent[..known].last()?;
+    // Each step is made over the text of the one before, so those that are left stay as they are.
+    let (ground, left) = draft.over_the_first(|commit, client, clock| {
+        // Taken, and with its place there: a letter has one only behind all before it.
+        arrived(commit) && (clock == 0 || served.has_letter(client, clock))
+    })?;
     Some(Some(LiveDraft {
-        synced_text: last.text.clone(),
-        sent: LiveDraft::steps_of(&last.text, &sent[known..]),
+        synced_text: ground,
+        sent: left,
         commits: draft
             .commits
             .iter()
@@ -3075,13 +3080,7 @@ impl LiveSession {
         };
         // It goes on one ground alone: the server's document has every letter of this one.
         if self.everything_arrived() {
-            self.owed_since = None;
-            self.draft_failed = false;
-            if let Some(place) = self.draft_place.take() {
-                place.remove();
-            }
-            self.draft_kept = None;
-            return true;
+            return self.owes_nothing();
         }
         let since = *self.owed_since.get_or_insert_with(Instant::now);
         // When an unverified draft sits on disk (`draft_place.is_some()` and `draft_kept.is_none()`),
@@ -3154,6 +3153,10 @@ impl LiveSession {
             membership_unverified: false,
             ambiguous_owner: false,
         };
+        let Some(draft) = self.less_what_came_unseen(draft) else {
+            self.draft_place = Some(place);
+            return self.owes_nothing();
+        };
         match drafts.save(&mut place, &draft) {
             Ok(SavedDraft::Verified) => {
                 self.draft_kept = Some((self.doc_version, Instant::now()));
@@ -3185,6 +3188,32 @@ impl LiveSession {
                 self.draft_was_not_kept()
             }
         }
+    }
+
+    /// The server's document has every letter: no draft is kept, and there is nothing to say.
+    fn owes_nothing(&mut self) -> bool {
+        self.owed_since = None;
+        self.draft_failed = false;
+        if let Some(place) = self.draft_place.take() {
+            place.remove();
+        }
+        self.draft_kept = None;
+        true
+    }
+
+    /// `draft` without the edits whose row came to this disk after the page's last look. The line
+    /// may be gone and the app killed before the next look, and an edit that the draft calls on its
+    /// way is brought once more into a file that others have opened anew. `None`: nothing is left.
+    /// Where the disk does not answer, the draft stays as it is: twice is bad, and lost is worse.
+    fn less_what_came_unseen(&self, draft: LiveDraft) -> Option<LiveDraft> {
+        let replica = self.source.replica.as_ref();
+        // The whole document is read only for a row that is another one than this page has seen.
+        match replica.served_version(LIVE_TABLE, &self.entry_id) {
+            Err(_) => return Some(draft),
+            Ok(version) if version.is_some() && version == self.row_version => return Some(draft),
+            Ok(_) => {}
+        }
+        less_what_arrived_of(replica, &draft, || self.doc.letters()).unwrap_or(Some(draft))
     }
 
     /// The person is told: until everything arrived, their last words are on the screen alone.

@@ -625,6 +625,13 @@ pub trait Replica: Send + Sync {
             ..ServedRow::default()
         }))
     }
+    /// The version of the row that [`Replica::served_row`] answers, without the
+    /// row: as long as it is the one from before, the server sent nothing new
+    /// of it. `None`: there is no such row, or the replica knows no versions.
+    /// Answers from the file.
+    fn served_version(&self, table: &str, row_id: &str) -> Result<Option<i64>, ReplicaError> {
+        Ok(self.served_row(table, row_id)?.and_then(|row| row.version))
+    }
     /// The standing refusals of commits written here that wrote a row of
     /// `table`, newest first, with what each wrote. Answers from the file.
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError>;
