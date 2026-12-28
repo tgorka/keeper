@@ -92,6 +92,8 @@ type Asked =
       readonly before?: string;
       /** What is known of the save before this one. */
       readonly earlier: string | null;
+      /** Snapshot of the panel's components taken when this question was put; frozen while the form stands open. */
+      readonly components: unknown;
     }
   /** One that was sent, and nobody knows whether it arrived. */
   | {
@@ -196,6 +198,8 @@ export function SaveForm({
     else sayLate(text);
   };
 
+  const snapshot = () => a2uiApp().store.getState().surfaces[surfaceId]?.components ?? null;
+
   /** Asks where it goes; where no drive takes it there is no question. */
   const question = async (earlier: string | null) => {
     show({ kind: "looking", what: LOOKING });
@@ -205,7 +209,10 @@ export function SaveForm({
       if (why === null) {
         const question = await askedPlace(places);
         const { place } = question;
-        show({ kind: "ask", places, question, earlier }, place === null ? "" : placeKey(place));
+        show(
+          { kind: "ask", places, question, earlier, components: snapshot() },
+          place === null ? "" : placeKey(place),
+        );
         return;
       }
       none = why;
@@ -330,7 +337,7 @@ export function SaveForm({
     asked.kind === "ask" ? (asked.places.find((one) => placeKey(one) === chosen) ?? null) : null;
   const group = states.drives?.find((one) => place && placeKey(one.place) === chosen);
   const known = group?.folder ?? looked[chosen] ?? null;
-  const named = useNamedNodes(surfaceId, place);
+  const named = useNamedNodes(asked.kind === "ask" ? asked.components : null, place);
   const toLook = place !== null && states.drives !== null && !group && !(chosen in looked);
   // A drive this device did not save to yet may hold a folder of this panel all the same.
   // biome-ignore lint/correctness/useExhaustiveDependencies: once for each drive that is chosen
@@ -375,7 +382,14 @@ export function SaveForm({
       if (!alive.current) sayLate(questionSentence(question, to.label));
       // With no drive left, the ones there were stay to be chosen: a press asks again.
       const asks = places.length > 0 ? places : shown;
-      show({ kind: "ask", places: asks, question, before: to.label, earlier });
+      show({
+        kind: "ask",
+        places: asks,
+        question,
+        before: to.label,
+        earlier,
+        components: snapshot(),
+      });
       return null;
     }
     const parsed = JSON.parse(text) as { panel_id: string; components?: unknown };

@@ -575,4 +575,93 @@ describe("a saved panel in the graph, through the window", () => {
     expect(graph.nodes.filter((one) => one.entry === folderEntry)).toHaveLength(1);
     expect(folderNode.active).toBe(false);
   });
+
+  it("snapshots named nodes when the save question is put after Save another and Let it be, and freezes them while open", async () => {
+    graph.add({ id: TIDES, title: "Tide tables" });
+    const withLink = (ids: readonly string[]) => {
+      const drawn = BIRDS_COMPONENTS.map((one) =>
+        one.id === "root"
+          ? { ...one, children: [...(one.children as string[]), "named_nodes"] }
+          : one,
+      );
+      store.agent.upsert(BIRDS_ID, {
+        ...{ title: BIRDS_TITLE, state: birds(2, 1, 8), catalogId: KEEPER_GRAPH_CATALOG_ID },
+        components: [
+          ...drawn,
+          {
+            id: "named_nodes",
+            component: "NodeList",
+            nodes: ids.map((id) => `keeper://d/harbor/node/${id}`),
+          },
+        ],
+      });
+    };
+    withLink([REEDS]);
+    await strip();
+
+    // 1) Create an unanswered OpenSave so the next Save state opens <SaveOpen>.
+    drive.nextPut("silent");
+    await press("Save state");
+    const firstAsk = await form();
+    await within(firstAsk).findByText("Reed beds");
+    fireEvent.change(within(firstAsk).getByLabelText("State name"), { target: { value: "First" } });
+    await press("Save state", firstAsk);
+    await screen.findByText(/Did “First” reach Harbor\?/);
+    drive.setSilent(false);
+    // Panel changes to [TIDES] while <SaveOpen> stands open, before clicking Save another.
+    act(() => withLink([TIDES]));
+    await press("Save another");
+    const afterAnother = await form();
+    expect(await within(afterAnother).findByText("Tide tables")).toBeInTheDocument();
+    expect(within(afterAnother).queryByText("Reed beds")).toBeNull();
+    // Hostile redraw adding REEDS while the form stands open stays hidden and untied.
+    act(() => withLink([TIDES, REEDS]));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(within(afterAnother).queryByText("Reed beds")).toBeNull();
+    fireEvent.change(within(afterAnother).getByLabelText("State name"), {
+      target: { value: "Second" },
+    });
+    await press("Save state", afterAnother);
+    await waitFor(() => expect(nodeOf("Second")).toBeDefined());
+    const secondId = nodeOf("Second")?.id;
+    await waitFor(() =>
+      expect(graph.links.filter(([from]) => from === secondId)).toEqual([[secondId, TIDES]]),
+    );
+
+    // 2) Keep on this device from <SaveOpen>, reopen to see "Let it be", switch panel to [REEDS], then click Let it be.
+    drive.emptyQueue();
+    drive.nextPut("silent");
+    withLink([TIDES]);
+    await press("Save state");
+    const openAgain = await form();
+    await within(openAgain).findByText("Tide tables");
+    fireEvent.change(within(openAgain).getByLabelText("State name"), {
+      target: { value: "Third" },
+    });
+    await press("Save state", openAgain);
+    await screen.findByText(/Did “Third” reach Harbor\?/);
+    drive.setSilent(false);
+    await press("Keep on this device");
+    await waitFor(() => expect(screen.queryByText(/Did “Third”/)).toBeNull());
+    await press("Save state");
+    await screen.findByText(/Did “Third” reach Harbor\?/);
+    act(() => withLink([REEDS]));
+    await press("Let it be");
+    const afterLetBe = await form();
+    expect(await within(afterLetBe).findByText("Reed beds")).toBeInTheDocument();
+    expect(within(afterLetBe).queryByText("Tide tables")).toBeNull();
+    // Freeze still holds after Let it be.
+    act(() => withLink([REEDS, TIDES]));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(within(afterLetBe).queryByText("Tide tables")).toBeNull();
+    fireEvent.change(within(afterLetBe).getByLabelText("State name"), {
+      target: { value: "Fourth" },
+    });
+    await press("Save state", afterLetBe);
+    await waitFor(() => expect(nodeOf("Fourth")).toBeDefined());
+    const fourthId = nodeOf("Fourth")?.id;
+    await waitFor(() =>
+      expect(graph.links.filter(([from]) => from === fourthId)).toEqual([[fourthId, REEDS]]),
+    );
+  });
 });

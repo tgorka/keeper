@@ -9,7 +9,6 @@ import { nodeLink } from "@/lib/links/keeper-link";
 import { nodesNamed } from "@/lib/stores/a2ui/panel-page";
 import { plainLine } from "@/lib/stores/a2ui/saved-names";
 import { type DrivePlace, placeKey } from "@/lib/stores/a2ui/saved-places";
-import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { readWireReach } from "@/lib/stores/wire-reach";
 
 export interface NamedNode {
@@ -20,14 +19,11 @@ export interface NamedNode {
 const NONE: readonly NamedNode[] = [];
 
 /**
- * The nodes of the drive's own domain that the panel named when the form opened and this device can show; none while
- * they are looked for. Captured once on open so an agent redrawing while the form stands never adds nodes under the
- * person.
+ * The nodes of the drive's own domain that `components` named when the save question was put and this device can show;
+ * none while they are looked for. `components` is snapshotted once per question so an agent redrawing while the form
+ * stands open never adds nodes under the person.
  */
-export function useNamedNodes(surfaceId: string, place: DrivePlace | null): readonly NamedNode[] {
-  const [components] = useState(
-    () => a2uiApp().store.getState().surfaces[surfaceId]?.components ?? null,
-  );
+export function useNamedNodes(components: unknown, place: DrivePlace | null): readonly NamedNode[] {
   const ids = place === null || !place.hasGraph ? [] : nodesNamed(components, place.domain);
   const asked = place === null || !place.hasGraph ? "" : `${placeKey(place)} ${ids.join(" ")}`;
   const [found, setFound] = useState<{ asked: string; nodes: readonly NamedNode[] }>({
