@@ -255,6 +255,22 @@ pub fn marks(link: &DomainLink) -> Arc<dyn keeper_ports::written::WrittenMarks> 
     ))
 }
 
+/// What a drive's files are asked of this computer, by keeper's window and by
+/// `keeperd` alike: whether a program has a file open, without which no file
+/// deleted elsewhere leaves the folder and none is released, and the local
+/// time a scheduled release goes by (119.1).
+#[must_use]
+pub fn probes() -> keeper_files::local::Probes {
+    keeper_files::local::Probes {
+        #[cfg(target_os = "macos")]
+        open: Arc::new(crate::macos_open_probe::probe_open_file_state),
+        #[cfg(target_os = "macos")]
+        open_pass: Some(Arc::new(crate::macos_open_probe::snapshot_open_probe)),
+        utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
+        ..keeper_files::local::Probes::default()
+    }
+}
+
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
     if keeper_private::deadline_over() {
         return Err("search_too_long".to_owned());
@@ -287,11 +303,7 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         &Layout::under(&link.state_dir),
     )
     .map_err(|error| error.to_string())?
-    // A scheduled release slot is this device's local time (119.1).
-    .with_probes(keeper_files::local::Probes {
-        utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
-        ..keeper_files::local::Probes::default()
-    })
+    .with_probes(probes())
     .with_marks(marks(&link));
     Ok((link, files))
 }

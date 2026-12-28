@@ -1,7 +1,8 @@
 //! macOS open-file probe for drive release (story 119.1, decision 2 (R2), D-42).
 //!
-//! Lives in the `keeper` shell crate and wires into `keeper-files` through
-//! `keeper_files::local::Probes` so business-logic crates (`keeper-folder`,
+//! Lives in the composition root, which keeper's window and `keeperd` share,
+//! and wires into `keeper-files` through `keeper_files::local::Probes`
+//! ([`crate::ports::probes`]) so business-logic crates (`keeper-folder`,
 //! `keeper-files`, `keeper-core`, `keeper-cli`) stay 100% `unsafe`-free.
 //!
 //! Every C call is isolated in its own narrow, function-level

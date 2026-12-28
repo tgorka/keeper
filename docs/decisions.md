@@ -2342,7 +2342,7 @@ provisional until the coordinator allocates it at landing.
   reader that joins a path asks the manifest (`keeper-cli files ls`, the Files pane).
 - **Release on macOS (decision 2):** the owner chose (R2) on 2026-11-30: *Release* and the sweep
   probe open vnode file descriptors via macOS `libproc` (`proc_listpids`, `proc_pidinfo`,
-  `proc_pidfdinfo`) in the `keeper` shell crate (`crates/keeper/src/macos_open_probe.rs`, wired
+  `proc_pidfdinfo`) in the composition root (`crates/keeper-daemon/src/macos_open_probe.rs`, wired
   behind `keeper_files::local::Probes`; `keeper-folder` stays `unsafe`-free and returns `Unknown`
   outside Linux). Sweeps capture one `(vst_dev, vst_ino)` snapshot per `release()` pass via
   `Probes::open_pass`, comparing device IDs in `u32` so Darwin sign-extended `MetadataExt::dev()`

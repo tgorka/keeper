@@ -122,7 +122,7 @@ pub fn snapshot_open_probe() -> std::sync::Arc<dyn Fn(&Path) -> OpenFileState + 
 ///
 /// Not a stub: `Unknown` **refuses** (AD-125), keeping non-Linux callers
 /// fail-closed unless a shell crate supplies a platform probe (such as the
-/// macOS `libproc` probe in `keeper::macos_open_probe`). See the Linux arm and
+/// macOS `libproc` probe in `keeper_daemon::macos_open_probe`). See the Linux arm and
 /// `keeper_sync::platform::SyncPlatform::open_file_state`.
 #[cfg(not(target_os = "linux"))]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {

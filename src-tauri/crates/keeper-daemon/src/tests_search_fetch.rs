@@ -1022,3 +1022,62 @@ async fn many_notes_come_while_questions_are_answered() {
     assert_eq!(w.grants().len(), 569);
     core.stop_search();
 }
+
+/// A file deleted elsewhere leaves the folder by `keeperd`'s own round, and one that a program
+/// has open leaves it in the round after that program let go of it (119.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_deleted_elsewhere_leaves_the_folder_once_nobody_has_it_open() {
+    const TEXTS: [(&str, &str, &str); 2] = [
+        ("free", "d.md", "Wolna latarnia."),
+        ("held", "e.md", "Trzymana latarnia."),
+    ];
+    let w = World::new(&TEXTS, |_| {}).await;
+    let dir = private_dir();
+    let at = |name: &str| dir.path().join(name);
+    let round = |first: bool| {
+        let files = crate::ports::open_files(&w.hq, "tgdrive").expect("opens");
+        let folder = dir.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            if first {
+                files.set_folder("tg", &folder).expect("a folder");
+                for (id, _, _) in TEXTS {
+                    let entry = keeper_files::Target::Entry(id.to_owned());
+                    files.materialize(&entry, &mut |_| {}).expect("fetched");
+                }
+            }
+            files.on_round().expect("a round");
+        })
+    };
+    round(true).await.expect("the first round");
+    assert!(at("d.md").exists() && at("e.md").exists(), "both are here");
+
+    let mut reader = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec 3<\"$1\"; echo open; read -r _", "_"])
+        .arg(at("e.md"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("a program");
+    let mut said = String::new();
+    let mut heard = std::io::BufReader::new(reader.stdout.take().expect("its words"));
+    std::io::BufRead::read_line(&mut heard, &mut said).expect("it has the file open");
+    // On Linux a process that hides what it has open leaves the answer unknown,
+    // and the files where they are: `docs/linux.md`.
+    let probe = crate::ports::probes();
+    let can_tell = (probe.open)(&at("d.md")) != keeper_files::local::OpenFileState::Unknown;
+    assert!(can_tell || cfg!(target_os = "linux"), "a Mac can tell");
+
+    for (id, name, text) in TEXTS {
+        let mut row = entry(id, "root1", name, Some(text));
+        (row["lifecycle"], row["revision"]) = (json!("deleted"), json!("2"));
+        w.write(row);
+    }
+    round(false).await.expect("a round");
+    assert_eq!(at("d.md").exists(), !can_tell, "nobody has it open");
+    assert!(at("e.md").exists(), "a program reads it");
+
+    drop(reader.stdin.take());
+    reader.wait().expect("it ends");
+    round(false).await.expect("a round");
+    assert_eq!(at("e.md").exists(), !can_tell, "nobody has it open now");
+}
