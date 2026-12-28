@@ -10,7 +10,7 @@ use keeper_a2ui_api::op::{
 };
 use keeper_a2ui_api::origin::SurfaceOriginInput;
 use keeper_a2ui_api::saved::KeptWhy;
-use keeper_a2ui_api::{reason, A2uiBatchVm, A2uiPanelOrigin, LIMITS};
+use keeper_a2ui_api::{reason, A2uiBatchVm, A2uiPanelOrigin, Arrival, Receipt, Remote, LIMITS};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -364,6 +364,16 @@ fn what_a_file_says_is_never_what_t3_says() {
         )
         .expect("patched");
     assert_eq!(saved_says(&store, "orders"), Some(forged.clone()));
+    // Nor does a drawing that brings no state: the file's values stand there still.
+    let drawing = SurfaceUpsertInput {
+        owner_token: Some(token.clone()),
+        title: Some("Drawn over it".to_owned()),
+        ..upsert("orders")
+    };
+    store
+        .surface_upsert_told(Caller::Agent, drawing, &[], by_t3(THREAD))
+        .expect("drawn");
+    assert_eq!(saved_says(&store, "orders"), Some(forged.clone()));
 
     draw(&store, "orders", Some(&token), None, None);
     assert_eq!(shown(&store, "orders"), Some(from_t3()), "its own again");
@@ -378,6 +388,88 @@ fn what_a_file_says_is_never_what_t3_says() {
     let again = kept(&store)[0].0.clone();
     restore(&store, None, Some(&again), Some("orders"));
     assert_eq!(saved_says(&store, "orders"), Some(forged));
+}
+
+/// A panel put back as it stood is told of as it was then, whatever was told of the
+/// one that stands there now. Another device puts its own document in the place of
+/// ours, of which nobody told here; our agent draws again, and the person puts back
+/// first theirs and then ours.
+#[test]
+fn a_state_put_back_says_what_it_said() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let said = || says("Sedge", None);
+    let token = draw(&store, "orders", None, by_t3(THREAD), said()).expect("a token");
+    let (epoch, definition): (i64, String) = db(dir.path())
+        .query_row("SELECT epoch, definition FROM surface", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("a row");
+    let receipt = store.arrive(Arrival {
+        surface_id: "orders".to_owned(),
+        remote: Remote::Surface {
+            epoch: u64::try_from(epoch).expect("n") + (1 << 20),
+            definition_rev: 1,
+            title: Some("Elsewhere".to_owned()),
+            definition: Some(definition),
+        },
+    });
+    assert_eq!(receipt, Receipt::Applied);
+    assert_eq!(shown(&store, "orders"), None);
+    reads_its_log(&store, "orders", &token);
+    draw(&store, "orders", Some(&token), by_t3("another"), said());
+    let states = kept(&store);
+    let of = |why: KeptWhy| {
+        let found = states.iter().find(|one| one.1 == why);
+        found.expect("kept").0.clone()
+    };
+    let (theirs, ours) = (of(KeptWhy::Replaced), of(KeptWhy::ReplacedElsewhere));
+
+    restore(&store, None, Some(&theirs), Some("orders"));
+    assert_eq!(saved_says(&store, "orders"), None, "nobody told of it");
+    let undo = kept(&store)[0].0.clone();
+    restore(&store, None, Some(&ours), Some("orders"));
+    assert_eq!(shown(&store, "orders"), Some(from_t3()), "as told then");
+    // The undo of the first: what the agent drew last, in its other conversation.
+    restore(&store, None, Some(&undo), Some("orders"));
+    let mut another = from_t3();
+    another["t3_thread"] = json!("another");
+    assert_eq!(shown(&store, "orders"), Some(another));
+}
+
+/// A state a keeper of version 8 kept has no word of who drew it. Put back, it is
+/// not known, though the panel in whose place it goes was told of since; and the
+/// panel's own comes back with the next drawing.
+#[test]
+fn a_state_kept_by_version_8_is_of_nobody_known() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", None, by_t3(THREAD), None).expect("a token");
+    store
+        .surface_delete(Caller::Person, surface("orders", None))
+        .expect("dismissed");
+    drop(store);
+    crate::sqlite::back_to(8, dir.path());
+
+    let store = open(dir.path(), &clock);
+    let old = kept(&store)[0].0.clone();
+    let again = || {
+        draw(
+            &store,
+            "orders",
+            Some(&token),
+            by_t3(THREAD),
+            says("Sedge", None),
+        )
+    };
+    again();
+    assert_eq!(shown(&store, "orders"), Some(from_t3()));
+    restore(&store, None, Some(&old), Some("orders"));
+    assert_eq!(saved_says(&store, "orders"), None);
+    reads_its_log(&store, "orders", &token);
+    again();
+    assert_eq!(shown(&store, "orders"), Some(from_t3()));
 }
 
 /// A panel that gives way, and one that no longer passes the check at start.

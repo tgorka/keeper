@@ -167,7 +167,9 @@ pub(crate) fn for_its_agent(origins: &PanelOrigins) -> Option<A2uiPanelOrigin> {
 /// What is known of the panel in `row` once a saved state is put in its place
 /// that says `word` of who drew it. `kept` is what the store itself knows of that
 /// state, where it kept it: nobody else writes there, so a panel put back as it
-/// stood is what it was, and what a file says is what the file says. A copy that
+/// stood is told of as it was then. That goes before what was told of the panel
+/// since; and where nobody had told of it, it is not known, for what was told since
+/// was told of another content. What a file says is what the file says. A copy that
 /// was drawn from a saved state is one whatever is put in it: it has no agent.
 pub(crate) fn put_here(
     row: &SurfaceRow,
@@ -177,8 +179,11 @@ pub(crate) fn put_here(
     let own = row.origins.own.clone();
     match kept {
         Some(kept) if !row.restored => PanelOrigins {
-            own: own.or(kept.own),
-            saved: kept.saved,
+            saved: kept.saved.or_else(|| {
+                let untold = kept.own.is_none() && own.is_some();
+                untold.then_some(SavedWord(None))
+            }),
+            own: kept.own.or(own),
         },
         _ => PanelOrigins {
             own,
