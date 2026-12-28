@@ -254,7 +254,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   part of it, and somebody may be writing there. What stood open on the covered map keeps its boxes, and two slots would speak over each other; both
   hid the view for good, and are held by tests. What a mount of the map used to set back is set back by hand: which of the two the
   companion's flag leads to, the unfolded search, the links that stood open on the stone. A dialog left on the covered map asks before
-  anything opens: `Places` and the search lead out to it. Refused: mounting the map only for the list (nothing would read for the line, and the list
+  anything opens: `Places`, the search and the flags' keys lead out to it. It hears no key itself while nobody can see it, by the one helper
+  every dialog there uses (`lib/dialog-keys.ts`). Refused: mounting the map only for the list (nothing would read for the line, and the list
   would come late), and a `Room` around the conversation (two bars). `Alt K` and `Alt 1` to `Alt 5` mean there what they mean in any view.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and

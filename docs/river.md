@@ -94,7 +94,8 @@ tablet `Options` lists the places of the map. A drive that is not on this device
 
 **The conversation with an agent in the whole window** has no menu beside it either: `Places` and the line stand in its own bar, before
 `Shrink to map`, which keeps its corner. The list opens over the river, T3 Code's page gives way to it and is as it was when it closes; nothing is
-loaded again ([companion.md](companion.md)). Where a dialog was left open on the map, `Places` and the search lead out to it, for it asks first.
+loaded again ([companion.md](companion.md)). Where a dialog was left open on the map, `Places`, the search and
+the keys of the flags lead out to it, for it asks first; until then it hears no key and keeps what you typed in it.
 
 **One key is keeper's search**, `Alt K`, on a Mac `⌘K`: on the map, in an open file, in a view on the stone or in full screen, in a text
 field, beside the map. The bar has the cursor and what stands there makes way; `Escape` leads back, with the cursor where it was. It finds
