@@ -1011,7 +1011,7 @@ export function changeSaid(proposal: WireProposalVm): ChangeSaid {
     ],
     head: lines[0]?.says ?? [
       isLeftOut
-        ? "A change that is too large to show here"
+        ? "A change the list has no room to show now"
         : "A change that keeper cannot read now",
     ],
     more: Math.max(0, lines.length - 1),

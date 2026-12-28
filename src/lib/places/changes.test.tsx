@@ -404,7 +404,7 @@ describe("one change, whole on the stone", () => {
     true,
   ])("can be rejected, and only that, where the list has no room for it (approvable: %s)", async (approvable) => {
     await show(change("p1", { operations: [], approvable, leftOut: true }));
-    expect(rows()).toEqual(["A change that is too large to show here"]);
+    expect(rows()).toEqual(["A change the list has no room to show now"]);
     expect((await open("p1")).getByText(TOO_LARGE)).toBeInTheDocument();
     expect(button("Approve")).toBeDisabled();
     await calmly("Reject");

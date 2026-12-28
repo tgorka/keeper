@@ -29,6 +29,7 @@ import {
   spoken,
   TAKEN_TEXT,
   TOLD_TO_AGENTS,
+  TOO_LARGE,
   TOUCHES_RULES,
   TOUCHES_VOCABULARY,
   TWO_TEXTS,
@@ -640,8 +641,9 @@ describe("what the first review found", () => {
     expect(sentences(back)[1]).toBe("keeper cannot say here where this file lies");
   });
 
-  it("4: says of one there is no room for that it is too large", () => {
+  it("4: says of one there is no room for that it is so, and what makes room", () => {
     const said = changeSaid(change([], { leftOut: true, approvable: false }));
-    expect(text(said.head)).toBe("A change that is too large to show here");
+    expect(text(said.head)).toBe("A change the list has no room to show now");
+    expect(TOO_LARGE).toContain("Decide others first");
   });
 });
