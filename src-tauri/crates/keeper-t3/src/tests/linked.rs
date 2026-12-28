@@ -617,20 +617,31 @@ async fn a_slow_list_renewal_outlasting_check_keeps_new_record_and_settles_owed(
         LIST_SESSION
     );
 
-    // Next renewal succeeds after 1 s while `list_access` waits only 150 ms.
+    // The next renewal stands still until it is let go, and `list_access` waits
+    // 2 s for it (half of `check`, less than the command line's own 5 s). Before
+    // that keeper looks whether the session stands, within a quarter of `check`;
+    // on macOS each connection runs `lsof`. If that look is cut off, no renewal
+    // is begun, and what is owed is rightly settled at once.
     let list =
         json!([{ "sessionId": LIST_SESSION }, { "sessionId": "list-session-2" }]).to_string();
     scene.cli_says("list", &list, 0);
     scene.cli_says("revoke", "", 0);
     lock(&said).session = "list-session-3".to_owned();
-    std::fs::write(scene.bin.join("pairing.sleep"), "1").expect("a pause");
+    let hold = scene.bin.join("pairing.hold");
+    std::fs::write(&hold, "").expect("a hold");
     scene.clock.advance(3 * day);
-    let timed = provider_timed(&scene, |timing| timing.check = Duration::from_millis(300));
+    let timed = provider_timed(&scene, |timing| timing.check = Duration::from_secs(4));
     let before = scene.argv().len();
     assert_eq!(
         timed.list_access().await,
         Ok(ListAccess::Holds { expires_at_ms }),
         "the still-valid session holds while the slow renewal runs on"
+    );
+    let begun = |line: &Vec<String>| line.get(1).is_some_and(|word| word == "pairing");
+    assert!(
+        scene.argv()[before..].iter().any(begun),
+        "the renewal was begun: {:?}",
+        &scene.argv()[before..]
     );
     assert_eq!(
         kept(&scene).expect("kept")["sessionId"],
@@ -642,9 +653,11 @@ async fn a_slow_list_renewal_outlasting_check_keeps_new_record_and_settles_owed(
         "settle_again did not run beside the in-flight renewal"
     );
 
-    // Wait for the spawned renewal to store the new session and revoke both old ones.
+    std::fs::remove_file(&hold).expect("let go");
+    // Wait for the spawned renewal to store the new session and revoke both old ones:
+    // it ends as soon as it is done, and a busy machine is slow to start programs.
     let mut done = false;
-    for _ in 0..200 {
+    for _ in 0..1200 {
         let record = kept(&scene).expect("kept");
         let argv = scene.argv();
         let owed_empty = record["owed"].as_array().is_some_and(Vec::is_empty);
