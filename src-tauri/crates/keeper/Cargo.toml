@@ -407,8 +407,9 @@ dispatch2 = { workspace = true }
 # Android encrypted secret file (`src/secret_file/`): XChaCha20-Poly1305 AEAD
 # keyed by the Android Keystore plugin.
 # Unix-wide safe filesystem flags (`O_NOFOLLOW | O_DIRECTORY` in `kept_texts.rs` and `authors.rs`).
+# `time`: the clock that goes on while a phone sleeps (`voice_ipc.rs`).
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["time"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The start of `reqwest`'s certificate verifier, which asks Android over JNI
