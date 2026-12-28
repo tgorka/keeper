@@ -84,7 +84,9 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   id-only `room.place(ids)`), kept strictly in memory (`windowPlaceStore`, never `localStorage`/`sessionStorage`, never logged), cleared on
   lock (`clearWindowPlace`), and checked on unlock (`planWindowPlaceRestore`, falling back to the map's start when a room or node is gone).
 - **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
-  healthy), `"not-yet"` (shell registry not yet answered), and `"not-here"` (absent, hidden by the home, capability-gated, or failed). In
+  healthy), `"not-yet"` (the shell registry has not answered, or has no River so far), and `"not-here"` (hidden by the home,
+  capability-gated, failed, or there before and gone). Rust answers first from before the drives are bound, without a River, and the River
+  joins a moment later on every computer, also on one without an account or a drive: that it is missing says nothing yet. In
   `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>`; the side menu then stands by itself (Story 4.3, below). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
   & about › Debug mode), **Update** (Settings › Updates & about), and — on desktop only — **Quit** (through `@tauri-apps/plugin-process`
   `exit(0)` and Rust's save checks) beside **Retry**; `FeedsBoundary` isolates failing feature feeds so neither the map nor a standing room
@@ -239,15 +241,17 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   registry's word: a chunk that hangs has no `Places`. A map without a drive has no stone for the list, so the list stands on it as it does
   where the map failed. `Alt Shift B`, Options and Settings are one state, said once; where the menu stands anyway the chord says that. The
   menu goes with its element: what only its Companion entry did, following the companion, is the window's now, and the focus it had goes
-  back to where it came from. The fold and its groups are another cookie and untouched. Told once on each device. Its code goes with
-  Story 4.4, on a word of the owner's own.
+  back to where it came from. The fold and its groups are another cookie and untouched. Told once on each device, until the
+  menu comes back by any way. Its code goes with Story 4.4, on a word of the owner's own.
 - **The conversation in the whole window stands over the same ground, without a rail (Story 4.3: E04-REQ-05).** The owner had chosen the rail on
   2026-12-25 and chose "bez paska" on 2026-12-28. Its own bar has `Places` and the line, by the elements of a room's bar (`BarEnd`). The map
   used to be unmounted under it; now it lies covered, so the list opens over it as over any room in full screen and something reads what the line
   says. It is not one of `ROOMS`: it has a bar of its own, no size to choose on a stone (that is D-122's), and it is no step of Back, for between
   stone and window only its rectangle changes. It keeps its element when the map comes, fails or is hidden: T3 Code's view is laid over a
   part of it, and somebody may be writing there. What stood open on the covered map keeps its boxes, and two slots would speak over each other; both
-  hid the view for good, and are held by tests. Refused: mounting the map only for the list (nothing would read for the line, and the list
+  hid the view for good, and are held by tests. What a mount of the map used to set back is set back by hand: which of the two the
+  companion's flag leads to, the unfolded search, the links that stood open on the stone. A dialog left on the covered map asks before
+  anything opens: `Places` and the search lead out to it. Refused: mounting the map only for the list (nothing would read for the line, and the list
   would come late), and a `Room` around the conversation (two bars). `Alt K` and `Alt 1` to `Alt 5` mean there what they mean in any view.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
