@@ -63,13 +63,7 @@ fn counts(domain: DomainQueues) -> WaitingChanges {
             .load()
             .ok()
             .and_then(|puts| u32::try_from(puts.iter().filter(|put| !put.landed).count()).ok()),
-        // The existing leave-domain reader treats a failed stat as absence.
-        // Preserve I/O failures here, separately from a never-created queue.
-        graph: domain
-            .graph
-            .try_exists()
-            .ok()
-            .and_then(|_| databases::unresolved_graph_intents(&domain.graph).ok()),
+        graph: databases::unresolved_graph_intents_untouched(&domain.graph).ok(),
         jobs: jobs.load().ok().and_then(|kept| {
             u32::try_from(
                 kept.commands

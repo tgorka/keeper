@@ -1981,7 +1981,12 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
             "waits":[{"files":1,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":2}]
         })
     );
-    assert_eq!(beside(), before, "asking changes no file");
+    let after = beside();
+    let names = |files: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>| {
+        files.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(names(&after), names(&before), "asking makes no file");
+    assert!(after == before, "asking changes no file");
     fs::write(&puts, "unreadable").unwrap();
     let partial = check().await.unwrap();
     assert_eq!(partial["status"], "blocked");
