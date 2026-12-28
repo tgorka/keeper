@@ -516,6 +516,7 @@ mod tests {
             newer_catalog: None,
             slot: None,
             restored: None,
+            unheard: None,
             turn: None,
             origin: Some(A2uiPanelOrigin {
                 told_by: crate::A2uiToldBy::T3,
