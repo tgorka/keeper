@@ -39,12 +39,14 @@
  * summary exactly as before, because finalize already succeeded and this card
  * must keep saying so.
  */
+import { MicOff } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { RecordingMetaFieldSet } from "@/components/recording/recording-meta-fields";
 import { RecordingNoteStub } from "@/components/recording/recording-note-stub";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { logFailure } from "@/lib/failure";
 import type { RecordingSessionMetaVm, RecordingSummaryVm } from "@/lib/ipc/client";
 import {
@@ -53,10 +55,10 @@ import {
   recordingSessionMeta,
   revealPath,
 } from "@/lib/ipc/client";
-import { formatSize } from "@/lib/recording-format";
+import { formatSize, lasted } from "@/lib/recording-format";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
-import type { RecordingMetaFields } from "@/lib/stores/recording-meta";
+import { metaText, type RecordingMetaFields } from "@/lib/stores/recording-meta";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
@@ -108,6 +110,9 @@ export const SUMMARY_RETITLE_UNKNOWN_ERROR = "keeper could not save these detail
 export const SUMMARY_DETAILS_UNAVAILABLE =
   "keeper can't read this recording's details, so only its name can be changed.";
 
+/** Test id for the line that says how long the microphone was silent. */
+export const SUMMARY_SILENT_TESTID = "recording-summary-silent";
+
 /** Test id for the mono session-folder line (the Reveal-in-Finder target). */
 export const SUMMARY_FOLDER_TESTID = "recording-summary-folder";
 
@@ -151,6 +156,9 @@ export interface RecordingSummaryCardProps {
   /** The manifest-authoritative total on-disk bytes across all tracks, or `null`
    * when the summary is unavailable (see `screenSegmentCount`). */
   totalBytes: number | null;
+  /** For how many seconds the microphone sent no sound, where it did: nothing else of a
+   * finished recording would say so. */
+  microphoneSilentSeconds?: number | null;
   /** The recovery card's Dismiss handler — latches the one-time notice. Called
    * with the folder the session is at NOW: a rename moves it, and only the
    * post-move path still has a manifest to key the latch off (Story 40.4). Omit
@@ -256,6 +264,7 @@ export function RecordingSummaryCard({
   sessionFolder,
   title = null,
   screenSegmentCount,
+  microphoneSilentSeconds,
   totalBytes,
   onDismiss,
   onRetitled,
@@ -318,6 +327,8 @@ export function RecordingSummaryCard({
   // of a prop that is `null` while the owner re-fetches the new path.
   const effectiveCount = override === null ? screenSegmentCount : override.screenSegmentCount;
   const effectiveBytes = override === null ? totalBytes : override.totalBytes;
+  const silent =
+    (override === null ? microphoneSilentSeconds : override.microphoneSilentSeconds) ?? 0;
   const named = effectiveTitle !== null && effectiveTitle !== "";
 
   // The title arrives one IPC round trip after the completion card mounts, and
@@ -417,6 +428,15 @@ export function RecordingSummaryCard({
   // untitled session is exactly that case), and nothing to send twice while a
   // save is in flight.
   const saveDisabled = saving || (!titleChanged && !detailsChanged);
+  const kept = useKeptField({
+    of: JSON.stringify(["recording", sessionFolder]),
+    name: `Details of ${named ? `“${effectiveTitle}”` : "a recording"}`,
+    text: editing ? metaText({ ...details, title: draft }) : null,
+    base: metaText({
+      ...(stored === null ? EMPTY_DETAILS : detailsOf(stored)),
+      title: effectiveTitle ?? "",
+    }),
+  });
 
   /**
    * Commit the edit; print a refusal in the fault slot and keep the editor open
@@ -461,6 +481,7 @@ export function RecordingSummaryCard({
         setMoved({ from: sessionFolder, summary });
         onRetitled?.(summary);
       }
+      kept.settle();
       setEditing(false);
     } catch (raw) {
       logFailure("recording.retitle")(raw);
@@ -487,7 +508,7 @@ export function RecordingSummaryCard({
             active-recording banner keeps its ticking elapsed out of one. */}
         <div className="flex flex-col gap-1">
           {editing ? (
-            <div className="flex flex-col gap-3">
+            <div {...kept.field} className="flex flex-col gap-3">
               <div className="flex items-center gap-1">
                 <Input
                   ref={fieldRef}
@@ -608,6 +629,16 @@ export function RecordingSummaryCard({
             by contract — see the editor note above. */}
         <div role="status" className="flex flex-col gap-3">
           <p className="figures text-sm">{summaryLine(variant, effectiveCount, effectiveBytes)}</p>
+          {silent > 0 && (
+            <p
+              data-testid={SUMMARY_SILENT_TESTID}
+              className="flex items-start gap-1.5 text-held text-xs"
+            >
+              <MicOff aria-hidden="true" className="mt-px size-3.5 shrink-0" />
+              {/* No more than is known: behind a noise gate, a person who listens is silent too. */}
+              {`The microphone sent no sound for ${lasted(silent)}.`}
+            </p>
+          )}
           <p
             className="break-all font-mono text-muted-foreground text-xs"
             data-testid={SUMMARY_FOLDER_TESTID}
@@ -644,6 +675,7 @@ export function RecordingSummaryCard({
               size="sm"
               variant="ghost"
               onClick={() => {
+                kept.settle();
                 // The folder the session is at NOW: a dismissal keyed on the
                 // path a rename invalidated loads no manifest and latches
                 // nothing, so the card returns on the next scan.

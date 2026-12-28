@@ -90,6 +90,9 @@ const RoomEnd = lazy(async (): Promise<{ default: ComponentType<{ onPlaces(): vo
   }
 });
 
+/** The person's accounts for Options: of the app window alone, and not of what it loads first. */
+const accountsInOptions = async () => (await import("./accounts-in-options")).AccountsInOptions;
+
 /** A view that has not answered for this long whether it may go is left by the next press, with what can be kept kept. */
 export const VIEW_THINKS_MS = 3_000;
 
@@ -540,7 +543,12 @@ function Standing({
           inert={covered}
           data-covered={covered ? "" : undefined}
         >
-          <DesktopJourneyView room={onRiver} rooms={rooms} onFailed={onMapFailed} />
+          <DesktopJourneyView
+            room={onRiver}
+            rooms={rooms}
+            onFailed={onMapFailed}
+            accounts={accountsInOptions}
+          />
         </div>
       )}
       {view !== null && (

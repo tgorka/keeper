@@ -38,6 +38,7 @@ import {
 } from "@/components/ui/sheet";
 import { useBridgeLogin } from "@/hooks/use-bridge-login";
 import { BRIDGE_LOGIN_PHASE_LABEL } from "@/lib/bridges";
+import { SECRET } from "@/lib/field-marks";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
 import type { BridgeLoginVm, LoginFieldVm } from "@/lib/ipc/client";
 import { bridgeBotRoom } from "@/lib/ipc/client";
@@ -338,6 +339,7 @@ function FieldInput({
       {isCodeField(field.fieldType) ? (
         <InputGroup>
           <InputGroupInput
+            {...SECRET}
             id={`bridge-login-field-${field.id}`}
             inputMode="numeric"
             autoComplete="one-time-code"
@@ -347,6 +349,7 @@ function FieldInput({
         </InputGroup>
       ) : (
         <Input
+          {...SECRET}
           id={`bridge-login-field-${field.id}`}
           type={isSecretField(field.fieldType) ? "password" : "text"}
           value={value}

@@ -22,9 +22,11 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     // Global DND toggle (Story 10.2): default off, capture the set call.
     dndGetGlobal: vi.fn(() => Promise.resolve(false)),
     dndSetGlobal: vi.fn(() => Promise.resolve()),
+    incognitoGetAccount: vi.fn(() => Promise.resolve(null)),
   };
 });
 
+import { AccountDialogs } from "@/components/account/account-dialogs";
 import { SHARE_QR_ALT, SHARE_SHEET_TITLE } from "@/components/account/account-share-sheet";
 import {
   CHANGE_KEEPER_ACCOUNT_TITLE,
@@ -33,15 +35,15 @@ import {
   KEEPER_ACCOUNT_TITLE,
   KeeperAccountDialog,
 } from "@/components/account/keeper-account-dialog";
+import { AccountFooter } from "@/components/layout/account-footer";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import {
-  AccountFooter,
   ADD_KEEPER_ACCOUNT_LABEL,
   ADD_MATRIX_ACCOUNT_LABEL,
   CHANGE_KEEPER_ACCOUNT_LABEL,
   SHARE_KEEPER_ACCOUNT_LABEL,
-} from "@/components/layout/account-footer";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { dndGetGlobal, dndSetGlobal } from "@/lib/ipc/client";
+} from "@/lib/account-acts";
+import { dndGetGlobal, dndSetGlobal, incognitoGetAccount } from "@/lib/ipc/client";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
@@ -75,8 +77,9 @@ function renderFooter(collapsed = false) {
   return render(
     <TooltipProvider>
       <AccountFooter collapsed={collapsed} />
-      {/* Mounted at the app root in the app; here beside the footer that opens it. */}
+      {/* Mounted at the app root and by the shell in the app; here beside the footer that opens them. */}
       <KeeperAccountDialog />
+      <AccountDialogs />
     </TooltipProvider>,
   );
 }
@@ -374,6 +377,14 @@ describe("AccountFooter", () => {
     return await screen.findByRole("alertdialog");
   }
 
+  it("says that what was typed and not sent goes with the archive", async () => {
+    accountsStore.getState().hydrateAll([alice]);
+    renderFooter();
+    const dialog = await openSignOutDialog(alice.userId);
+    fireEvent.click(within(dialog).getByRole("button", { name: /delete this Account's archive/ }));
+    expect(dialog).toHaveTextContent("What you typed and have not sent goes with it.");
+  });
+
   it("the default dialog states the unsynced-content caveat", async () => {
     accountsStore.getState().hydrateAll([alice]);
     renderFooter();
@@ -383,6 +394,12 @@ describe("AccountFooter", () => {
         /never synced and decrypted before you sign out is not recoverable/i,
       ),
     ).toBeInTheDocument();
+    // What goes: `registry.rs`, `delete_account_drops_its_drafts` and `…_its_outbox_rows`. What stays: `kept-accounts.test.tsx`.
+    expect(dialog).toHaveTextContent(
+      "Drafts in its chats and messages that have not gone out yet are deleted from this device. " +
+        "Other text you typed and have not sent, such as an answer in a thread or an edited message, stays on it, " +
+        "and only this account sees it when you sign in again.",
+    );
   });
 
   it("arming the destructive path reveals the identity field and gates confirm on exact trimmed identity", async () => {
@@ -517,6 +534,18 @@ describe("AccountFooter", () => {
     expect(
       await screen.findByRole("menuitemcheckbox", { name: `Filter inbox to ${alice.userId}` }),
     ).toBeInTheDocument();
+  });
+
+  it("says of an account's own incognito that it could not be read, and nothing where it was", async () => {
+    vi.mocked(incognitoGetAccount).mockRejectedValueOnce(new Error("no answer"));
+    accountsStore.getState().hydrateAll([alice, bob]);
+    renderFooter();
+    await openRowMenu(alice.userId);
+    expect(await screen.findByRole("menuitem", { name: "Incognito, not read" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await openRowMenu(bob.userId);
+    expect(await screen.findByRole("menuitem", { name: "Incognito" })).toBeVisible();
   });
 
   // ── Global Do-Not-Disturb toggle (Story 10.2) ──────────────────────────────

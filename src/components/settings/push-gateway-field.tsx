@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import { type PushGatewayVm, pushGatewayGet, pushGatewaySet } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
@@ -99,6 +100,7 @@ export function PushGatewayField({ open }: { open: boolean }) {
         }}
       >
         <Input
+          {...savedWhen(draft.trim() === (held?.url ?? ""))}
           id={inputId}
           inputMode="url"
           value={draft}

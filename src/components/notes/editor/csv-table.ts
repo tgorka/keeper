@@ -43,6 +43,7 @@
  */
 
 import { logFailure } from "@/lib/failure";
+import { SAVED_ON_LEAVING } from "@/lib/field-marks";
 import { type NoteCsvVm, notesCsvRead, notesCsvSetCell } from "@/lib/ipc/client";
 import { withoutTextSubstitution } from "@/lib/text-entry";
 
@@ -240,6 +241,7 @@ function beginEdit(
   input.className = "cm-csv-input";
   input.setAttribute("aria-label", CSV_CELL_LABEL);
   withoutTextSubstitution(input);
+  Object.assign(input.dataset, { typed: SAVED_ON_LEAVING["data-typed"] });
   input.value = before;
   cell.replaceChildren(input);
   input.focus();

@@ -192,9 +192,10 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   are, and whatever of theirs listens on the window asks for that. The first Back and Escape are the list's, from anywhere. A native view on the stone gives way to
   the list by `data-over-view`. It is no visit, so Back never leads to it. While it is open
   it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
-- **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks one of four over what the feeds
-  read; a short drop of a link is none, by the rule of the notices, a recording that failed has a notice, and a file in two versions is none
-  either: it may lie there for weeks, and the owner took the line for something that broke that day (2026-12-28). The shell gives the element to
+- **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks the first of what there is (its
+  order: Story 4.2 below) over what the feeds read; a short drop of a link is none, by the rule of the notices, a recording that failed has a
+  notice, and a file in two versions is none either: it may lie there for weeks, and the owner took the line for something that broke that day
+  (2026-12-28). The shell gives the element to
   the map's bar (`JourneyShell.Line`) and to a room's in full screen, both loaded once the map has drawn. Only the map's reads: it shows
   itself as `THE_LINE`, by which the recordings feed asks whether one runs and the sync signal goes on, also under full screen.
   `Stop` cannot be taken back, so it hears no press that was meant for what stood there before, by the same measure as a draft's `Send`
@@ -218,6 +219,30 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   while the bar is unfolded, and the view is asked to go only by Enter, by the way down to the answer or by a press on it: before, a pause
   in the writing was enough, and its question came in the middle of a word. Refused: the same key for the palette over a room, for it had
   two meanings a step apart.
+- **What only the menu held has a home (Story 4.2: E04-REQ-03, E04-REQ-02).** The menu mounted the dialogs its foot opened, so without it
+  those ways would have led nowhere and said nothing. `AccountDialogs` stands beside the shell's other dialogs and is mounted once;
+  `account-dialogs.ts` says which question stands and about which account, by its id. One question at a time: accounts that come and go change
+  neither it nor whose it is, and it goes with its account. What can be done is data (`account-acts.ts`), which the menu's rows and
+  the group `Accounts` of Options draw. **No act signs out, forgets or deletes: it asks, and a person answers.** No surface of an agent's reaches
+  the acts, the questions or their commands (`a2ui-walls.test.ts`). The group is the shell's (`JourneyShell.accounts`), drawn
+  among the map's items by the entry `part` of its menu. It is no part of what the app loads first: it is loaded once the map has drawn, or by
+  the press, and the menu does not stand before it is here (`awaited`), so that nothing comes in under the pointer. One that did not load says so
+  in its place, and the next menu asks again. Its rows are the accounts there were at the press, so that none takes another's place
+  under the pointer. It hears no second press of two after a row came or went, asked by when that click was made (`presses.ts`), and a key that is held
+  presses once.
+  The filter of Chats stands at the head of the list, by the menu's own groups over the same stores; a filter by account has a chip like the
+  others, for only the menu's row said it was on. The line learned the keeper account and Chats, in the words of the menu's foot; the map's bar has 212 px for them in a window of
+  1440, so there it shows a word of each (`Need.short`) and is called by the sentence.
+  **Incognito is never out of sight, and never said while it is off:** `besideNeed` puts it beside whatever else has the line. Its switch in
+  Options and in Settings, the line and the palette have one source and one way to turn it (`stores/incognito.ts`): it changes once Rust says so
+  and is read again after every change, for a settings file may go on deciding it. An account's own setting that could not be read is `not read`
+  and none of its choices. Refused: showing it as on at the press, and going back by memory where it was refused, for that may never have been
+  kept either (`keeping.ts`). **The line's order:** a recording, one that stands by itself, the sign-in the keeper account needs, a sync in trouble, Chats offline, the
+  account blocked, its settings of yesterday, incognito. First what the person can mend, then what passes, last what stands for weeks and nobody
+  at this computer can change. Drives and Chats offline together are one trouble and say the one word `Offline`. What the line has no room for
+  still stands somewhere: the foot of the menu says all of it, Sync has its row and flag, and Messages says `Offline` in the place of its quiet
+  reading. Refused: Chats offline before a sync in trouble, as something that goes by itself. A chat session the server ended reads as offline
+  too, until keeper starts again. The menu is as it was.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

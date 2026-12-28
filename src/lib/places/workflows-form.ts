@@ -3,6 +3,8 @@
  * identifier validation, and persistent drafts (story 5.4, C5-REQ-12).
  */
 import type { PlaceChoice, PlaceField } from "@/components/graph-journey/places/contract";
+import { writesWhenAsked } from "@/lib/draft-writes";
+import { KEPT } from "@/lib/field-marks";
 
 /** Maximum inline input size in UTF-8 bytes (16 KiB, `keeper-hq/docs/jobs.md`). */
 export const WORKFLOW_INPUT_MAX_BYTES = 16_384;
@@ -155,6 +157,7 @@ export function buildSchemaControls(
       label,
       value: raw,
       placeholder: prop.description ?? (prop.type === "string" ? "" : "0"),
+      typed: KEPT,
       change: (next) => onChange(key, next),
     });
   }
@@ -241,6 +244,10 @@ export const EMPTY_START_DRAFT: WorkflowStartDraft = {
   schemaValues: {},
 };
 
+/** The drafts the browser's store did not take: they are in this page alone. */
+const unwritten = new Set<string>();
+writesWhenAsked(() => unwritten.size === 0);
+
 function storageGet(key: string): string | null {
   try {
     if (typeof window !== "undefined" && window.localStorage) {
@@ -254,9 +261,11 @@ function storageGet(key: string): string | null {
 
 function storageSet(key: string, value: string): void {
   memoryDrafts.set(key, value);
+  unwritten.add(key);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.setItem(key, value);
+      unwritten.delete(key);
     }
   } catch {
     // Best-effort persistence.
@@ -265,6 +274,7 @@ function storageSet(key: string, value: string): void {
 
 function storageRemove(key: string): void {
   memoryDrafts.delete(key);
+  unwritten.delete(key);
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.removeItem(key);

@@ -39,8 +39,10 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useBridgeCatalog } from "@/hooks/use-bridge-catalog";
+import { GivenUp } from "@/hooks/use-kept-field";
 import { useReturnFocus } from "@/hooks/use-return-focus";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { goToView } from "@/lib/go-to-view";
 import type { BridgeNetworkVm, IpcError, ResolveSupportVm } from "@/lib/ipc/client";
 import { bridgeResolveSupport, resolveBridgeIdentifier } from "@/lib/ipc/client";
@@ -54,9 +56,11 @@ export function NewChatDialog() {
   const { onCloseAutoFocus } = useReturnFocus(isOpen);
   // Closed by the chat that was made, the focus is that chat's.
   const dismissed = useRef(false);
+  const isGivenUp = useRef(false);
   const close = () => {
     const { busy, close } = newChatStore.getState();
     if (busy) return;
+    isGivenUp.current = true;
     dismissed.current = true;
     close();
   };
@@ -70,7 +74,7 @@ export function NewChatDialog() {
           dismissed.current = false;
         }}
       >
-        {isOpen && <NewChatBody />}
+        <GivenUp value={isGivenUp}>{isOpen && <NewChatBody />}</GivenUp>
       </DialogContent>
     </Dialog>
   );
@@ -287,6 +291,7 @@ function NewChatForm({ onNotInvited }: { onNotInvited: (made: MadeGroup) => void
                   {support?.identifierHint ?? "Identifier"}
                 </Label>
                 <Input
+                  {...NOTHING_TO_KEEP}
                   id="new-chat-identifier"
                   aria-label="Identifier"
                   value={identifier}
