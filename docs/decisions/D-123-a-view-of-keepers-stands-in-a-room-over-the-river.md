@@ -143,8 +143,11 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   asked for something else or left the view meanwhile (`stillHere`); an agent's show then waits with its sign, also for a person who
   begins to write before the file is there, and a newer show stops one that is still on its way. A file that is open already is left as
   it is, and one that is open in its place is asked whether it may go. So is the file an agent showed when the person goes back from it:
-  before the view changes, where the question can be seen, and the way back stays until the file lets them go. Files has the entry as before without a healthy
-  desktop River, for an entry with no active node, where the map does not know the node yet (`onMissing`), for whoever is in Files
+  before the view changes, where the question can be seen, and the way back stays until the file lets them go. **A file with no active node, or with
+  one the map does not know yet (`onMissing`), opens as the entry it is** (step 2, `followEntry` in `river-view.tsx`): over its folder's
+  stone, which the listing names (`collection`), or where the map has not that one either over the stone they stand on. Nothing that acts
+  on a node is offered until the graph has made one; then the open file takes it as it stands ([D-115](D-115-an-open-file-has-one-frame-and-two-rooms.md)).
+  Files has the entry as before without a healthy desktop River, for a folder without a node, for a drive that is not on the map, for whoever is in Files
   already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
 - **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on
   this computer drafted and what the person did not send, and opens one in the stone's lazy body: `DraftedCard` of Approvals for

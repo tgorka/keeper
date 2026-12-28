@@ -93,9 +93,12 @@ and cancelling an unsaved edit in a room or open file leaves nothing waiting beh
 **A file opens where it is pressed.** A conflict, something a connection found, an item of the inbox or a page of the calendar opens
 over the stone its row is on, and Back closes it to that row. A link in a note or a chat, and a file an agent shows you, open over the
 folder they lie in: the map goes there, and Back leads out by the folder to where you were. A folder is simply gone to. If you go on or
-begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. A file the map does
-not know yet opens in Files, and what you press inside Files stays there; pressing a file in Files that is open on the stone leads back
-to it, so that it is never open twice.
+begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. What you press inside
+Files stays there; pressing a file in Files that is open on the stone leads back to it, so that it is never open twice.
+
+**A file the map does not know yet opens the same way**, over its folder's stone, or where the map has no such folder over the stone you
+stand on. You read it, write in it and save it as any other. Renaming, deleting, a variant, a window of its own and asking about it need
+its place on the map: they come by themselves as soon as the map has the file, and your text, your cursor and where you were in it stay.
 
 **What waits to be sent has a stone, `Drafts`.** It is there while a program on this computer left a draft or you wrote
 something and did not send it. Its flag and its list say how many, for which room and whose, and never a word of a draft.
@@ -566,7 +569,8 @@ and look at it on the stone at 1200 x 780 of map. A view lays itself out by its 
   `useKeptDraft` keeps needs no guard.
 - `within(step)` for a step back inside the view: Escape and Back take it first. An Escape you used yourself needs `preventDefault()` alone.
 - `need(px)` when the view has to be wider than its entry says, and `hold()` while the size must not change, as under a pen.
-- `leadToOpen({ domain, node })` before you open a file: `true` says that it is open under the room and that the person is led there.
+- `leadToOpen({ domain, node, entryId })` before you open a file, with what you know of it: `true` says that it is open under the room and
+  that the person is led there.
 - `bar` and `place` are typed and do nothing yet.
 
 The bar says the view's name, so the `h1` in the pane's own `<header>` is not drawn there. What you add to the map that leads somewhere
@@ -610,6 +614,12 @@ one: its host asks before it reloads the file or takes it to another window, and
 something is kept nowhere else. A listener on the window has to leave alone what is the map's: with the focus nowhere a key or
 a paste is the file's only while the pointer is in it, and never while it stands hidden under an answer
 (`src/components/keeperbook/page/use-whose.ts`).
+
+**A file has one name while it is open** (`LeafKey`, `src/lib/leaf-key.ts`): its node, or its entry in a drive where the map had no node for it
+when it was opened (`bareLeaf`). In such a leaf that name stands where a node's id would, and `LeafViewer` is given the entry beside it (`entry`). When
+the graph moves, `follow-entry.ts` looks for the node, and the frame writes it beside the name (`OpenFileState.learn`), never in its place
+and not under a pen. So ask `knownLeaf(leaf)` before you do something with an open file's node: `null` is a file without one. Compare two
+open files with `isSameLeaf`, and never by `node.id`.
 
 Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
 shell (`JourneyShell.keeperbook`, the loaders of `src/components/keeperbook/river/river-parts.ts`), each a chunk of its own; a

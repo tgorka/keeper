@@ -193,6 +193,25 @@ it("is saved by its entry, and nothing is said to a node it has not got", async 
   expect(calls("graph.edit")).toEqual([]);
 });
 
+it.each([
+  ["a picture", "Harbor.png", "image/png", "img"],
+  ["a film", "Harbor.mp4", "video/mp4", "video"],
+  ["a PDF", "Harbor.pdf", "application/pdf", "embed, iframe, object, canvas"],
+])("shows %s by its name and its media type", async (_, name, media_type, drawn) => {
+  vi.mocked(filesReadonlyGet).mockResolvedValue({
+    name,
+    media_type,
+    size_bytes: 12,
+    fetched: false,
+    drive_id: null,
+  });
+  await onTheMap();
+  ask();
+  await waitFor(() => expect(viewer()?.querySelector(drawn)).not.toBeNull());
+  expect(calls("graph.view_node")).toEqual([]);
+  expect(vi.mocked(filesReadonlyText)).not.toHaveBeenCalled();
+});
+
 it("offers nothing that acts on a node, and no such button that is off", async () => {
   await onTheMap();
   ask();
