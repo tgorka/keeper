@@ -233,7 +233,10 @@ describe("the keeper account and Chats", () => {
     expect(said()).toBe("Recording paused");
     publish(quiet);
     expect(said()).toBe(GRANT);
+    // What passes comes before what nobody at this computer can change.
     account("blocked", BLOCKED);
+    expect(said()).toBe(OFFLINE_PILL_TEXT);
+    chatsAre("online");
     expect(said()).toBe(BLOCKED);
     // The map's bar has room for a word of it, and says all of it to who hears it and where the pointer rests.
     const shown = line().querySelector(".needs-go") as HTMLElement;
@@ -241,8 +244,6 @@ describe("the keeper account and Chats", () => {
     expect(shown).toHaveAccessibleName(`Account blocked. ${BLOCKED}`);
     expect(shown.title).toContain(BLOCKED);
     account("ready", "Up to date.");
-    expect(said()).toBe(OFFLINE_PILL_TEXT);
-    chatsAre("online");
     expect(said()).toBe("");
     account("offline", "Offline. These settings are of yesterday.");
     expect(said()).toBe("Offline. These settings are of yesterday.");

@@ -192,8 +192,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   are, and whatever of theirs listens on the window asks for that. The first Back and Escape are the list's, from anywhere. A native view on the stone gives way to
   the list by `data-over-view`. It is no visit, so Back never leads to it. While it is open
   it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
-- **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks one of four over what the feeds
-  read; a short drop of a link is none, by the rule of the notices, and a recording that failed has a notice. The shell gives the element to
+- **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks the first of what there is (its
+  order: Story 4.2 below) over what the feeds read; a short drop of a link is none, by the rule of the notices, and a recording that failed has a notice. The shell gives the element to
   the map's bar (`JourneyShell.Line`) and to a room's in full screen, both loaded once the map has drawn. Only the map's reads: it shows
   itself as `THE_LINE`, by which the recordings feed asks whether one runs and the sync signal goes on, also under full screen.
   `Stop` cannot be taken back, so it hears no press that was meant for what stood there before, by the same measure as a draft's `Send`
@@ -219,8 +219,12 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   others, for only the menu's row said it was on. The line learned the keeper account and Chats, in the words of the menu's foot; the map's bar has 212 px for them in a window of
   1440, so there it shows a word of each (`Need.short`) and is called by the sentence.
   **Incognito is never out of sight:** `besideNeed` puts it beside whatever else has the line, and turning it off is shown only once that was
-  kept. No connection comes before a sync in trouble, for it goes by itself; a file in two versions may wait for days, and Sync's row and flag
-  go on saying it. The menu is as it was and says all of it too.
+  kept. **The line's order:** a recording, one that stands by itself, the sign-in the keeper account needs, a sync in trouble, Chats offline, the
+  account blocked, its settings of yesterday, incognito. First what the person can mend, then what passes, last what stands for weeks and nobody
+  at this computer can change. Drives and Chats offline together are one trouble and say the one word `Offline`. What the line has no room for
+  still stands somewhere: the foot of the menu says all of it, Sync has its row and flag, and Messages says `Offline` in the place of its quiet
+  reading. Refused: Chats offline before a sync in trouble, as something that goes by itself. A chat session the server ended reads as offline
+  too, until keeper starts again. The menu is as it was.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

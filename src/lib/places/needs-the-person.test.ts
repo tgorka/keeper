@@ -96,7 +96,7 @@ describe("what needs the person", () => {
     );
   });
 
-  it("is the keeper account and Chats below a recording, the gravest first, and each comes in its turn", () => {
+  describe("of several, in the order of what can be done about them", () => {
     const grant = {
       state: "needsSignIn",
       sentence: "Sign in again to keep your settings in sync.",
@@ -109,35 +109,55 @@ describe("what needs the person", () => {
       state: "offline",
       sentence: "Offline. These settings are of yesterday.",
     } as const;
-    const all = {
-      recordings: RUNS as PlaceVm | undefined,
-      sync: offline({ garden: 1 }),
-      incognito: true,
-      chatsOffline: "Offline — showing your local archive." as string | null,
-    };
-    expect(needOf({ ...all, account: grant })?.what).toBe("recording");
-    all.recordings = undefined;
-    expect(needOf({ ...all, account: grant })).toEqual({
-      what: "sign-in",
-      text: grant.sentence,
-      short: "Sign in",
+    const chatsOffline = "Offline — showing your local archive.";
+    const refused = read(
+      overviewFixture(domainFixture("garden", { error: "The drive did not open.", drives: [] })),
+    );
+
+    it("is the sign-in, then the sync, then the chats, then a blocked account, then old settings", () => {
+      const all = { sync: refused, incognito: true, chatsOffline: chatsOffline as string | null };
+      expect(needOf({ ...all, recordings: RUNS, account: grant })?.what).toBe("recording");
+      expect(needOf({ ...all, account: grant })).toEqual({
+        what: "sign-in",
+        text: grant.sentence,
+        short: "Sign in",
+      });
+      expect(needOf({ ...all, account: blocked })?.what).toBe("sync");
+      expect(needOf({ ...all, account: blocked, sync: fine })).toEqual({
+        what: "offline",
+        text: chatsOffline,
+        short: "Offline",
+      });
+      const online = { ...all, sync: fine, chatsOffline: null };
+      expect(needOf({ ...online, account: blocked })).toMatchObject({
+        what: "blocked",
+        text: blocked.sentence,
+      });
+      expect(needOf({ ...online, account: stale })).toMatchObject({
+        what: "account-offline",
+        text: stale.sentence,
+      });
+      expect(needOf({ ...online, account: null })?.what).toBe("incognito");
     });
-    expect(needOf({ ...all, account: blocked })).toMatchObject({
-      what: "blocked",
-      text: blocked.sentence,
+
+    it("says one word where the drives and the chats are offline together, and no less than that", () => {
+      const offlineBoth = { incognito: false, chatsOffline };
+      expect(needOf({ ...offlineBoth, sync: offline({ garden: 1 }) })?.what).toBe("offline");
+      expect(needOf({ sync: offline({ garden: 1 }), incognito: false })?.text).toBe(
+        "Sync: offline",
+      );
+      // Another drive has a trouble of its own, or all of them could not even be read.
+      const more = read(
+        overviewFixture(
+          domainFixture("garden", { link: "offline", drives: [driveFixture("main")] }),
+          domainFixture("harbour", { error: "The drive did not open.", drives: [] }),
+        ),
+        { offline: { garden: 1 } },
+      );
+      expect(needOf({ ...offlineBoth, sync: more })?.what).toBe("sync");
+      const failed = { ...offline({ garden: 1 }), failed: "No answer." };
+      expect(needOf({ ...offlineBoth, sync: failed })?.text).toBe("Sync: not checked");
     });
-    expect(needOf({ ...all, account: stale })).toMatchObject({
-      what: "offline",
-      text: all.chatsOffline,
-    });
-    all.chatsOffline = null;
-    // Yesterday's settings are said, but not before a drive in trouble.
-    expect(needOf({ ...all, account: stale })?.what).toBe("sync");
-    expect(needOf({ ...all, account: stale, sync: fine })).toMatchObject({
-      what: "account-offline",
-      text: stale.sentence,
-    });
-    expect(needOf({ ...all, account: null, sync: fine })?.what).toBe("incognito");
   });
 
   it("leaves incognito in sight beside whatever else has the line, and says it once", () => {

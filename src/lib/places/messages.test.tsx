@@ -14,6 +14,7 @@ import type {
   InboxBatch,
   InboxRoomVm,
 } from "@/lib/ipc/client";
+import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -100,6 +101,25 @@ function here(parts: Partial<MessagesState>): PlaceVm {
 }
 
 describe("what Messages says", () => {
+  it("is offline where it would be quiet, and never in the place of what is to be read or answered", () => {
+    const offline = { offline: true };
+    const says = (
+      rooms: InboxRoomVm[],
+      more: Partial<Chats> = {},
+      rows: AgentSessionRowVm[] = [],
+    ) => here({ chats: chats(rooms, { ...offline, ...more }), agents: agents(rows) }).reading;
+    expect(says([room("ana")])).toEqual({ tone: "quiet", text: "Offline", icon: "clock" });
+    expect(says([], { read: "reading" }).text).toBe("Offline");
+    expect(says([room("ana", { isUnread: true })]).text).toBe("1 unread");
+    expect(says([room("ana")], {}, [session("s", { attention: "needsYou" })]).text).toBe(
+      "Nixi needs you",
+    );
+    expect(says([room("ana")], {}, [session("s", { attention: "working" })]).text).toBe(
+      "Nixi is working",
+    );
+    expect(says([room("ana")], { read: "failed" }).text).toBe("Not checked");
+  });
+
   it("is not there with no chat account and no agent conversation", () => {
     const none = { chats: null, alerts: null, go: deeds() };
     expect(messagesVm({ ...none, agents: agents([]) })).toBeNull();
@@ -380,6 +400,19 @@ describe("the Messages feed", () => {
     expect(place()).toBeDefined();
     unmount();
     expect(place()).toBeUndefined();
+  });
+
+  it("is offline while no account's chats can be reached, and as before once they are", async () => {
+    signIn();
+    render(<Window />);
+    await waitFor(() => expect(ipc.agentsSessionsSubscribe).toHaveBeenCalled());
+    inbox([room("ada")]);
+    conversations([]);
+    act(() => accountStatusStore.getState().setStatus(ACCOUNT, "offline"));
+    expect(place()?.reading).toMatchObject({ tone: "quiet", text: "Offline" });
+    act(() => accountStatusStore.getState().setStatus(ACCOUNT, "online"));
+    expect(place()?.reading.text).toBe("All read");
+    act(() => accountStatusStore.getState().reset());
   });
 
   it("names the Space that narrows Chats, and what Notifications says", async () => {

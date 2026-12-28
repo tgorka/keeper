@@ -1,18 +1,18 @@
 /**
  * The one thing that needs the person now (all-in-river E04-REQ-02): what the line at the right of a bar
- * says, wherever they are. The gravest first: a recording that runs, one that stands by itself, the keeper
- * account that has to be signed in to or was blocked, no connection to Chats, a sync in trouble, incognito.
- * On an ordinary day there is none.
+ * says, wherever they are. On an ordinary day there is none.
  *
- * No connection comes before a sync in trouble: it goes by itself, and the row and the flag of Sync go on
- * saying theirs. A file in two versions may wait for days, and would keep the words from the person.
+ * First what the person can mend: a recording that runs, one that stands by itself, the keeper account that
+ * has to be signed in to, a sync in trouble. Then what passes: the chats offline. Last what stands for weeks
+ * and nobody at this computer can change: the keeper account blocked, its settings of yesterday. Then
+ * incognito, which stands beside every other as well. Drives and chats that are offline together are one
+ * trouble, and one word.
  *
  * {@link needOf} is the whole of the choice, over what the feeds read already. A clock is never part of
  * the words: whoever hears the screen is told of a change once, and not of every second.
  */
 import type { PlaceAct, PlaceClock, PlaceVm } from "@/components/graph-journey/places/contract";
-import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
-import { type SyncRead, syncReading } from "./sync-state";
+import { listedDrives, STATE_LOOK, type SyncRead, syncReading } from "./sync-state";
 
 /** The keeper account has to be signed in to again, was blocked, or its settings are of yesterday. */
 type AccountNeed = "sign-in" | "blocked" | "account-offline";
@@ -54,13 +54,14 @@ export function needOf({
     text: account.sentence,
     short: ACCOUNT_SHORT[account.state],
   };
-  // Yesterday's settings do for a day: that is said where there is nothing graver.
-  const stale = accountNeed?.what === "account-offline";
+  const chats: Need | null =
+    chatsOffline === null ? null : { what: "offline", text: chatsOffline, short: "Offline" };
+  const drives = steadied(sync);
   return (
     recordingNeed(recordings) ??
-    (stale ? null : accountNeed) ??
-    (chatsOffline === null ? null : { what: "offline", text: chatsOffline, short: "Offline" }) ??
-    syncNeed(sync) ??
+    (accountNeed?.what === "sign-in" ? accountNeed : null) ??
+    (chats !== null && isOnlyOffline(drives) ? chats : syncNeed(drives)) ??
+    chats ??
     accountNeed ??
     (incognito ? INCOGNITO : null)
   );
@@ -105,19 +106,28 @@ function recordingNeed(place: Needing["recordings"]): Need | null {
 }
 
 function syncNeed(read: SyncRead): Need | null {
-  const { tone, text } = syncReading({ ...read, vm: read.vm && steady(read.vm, read.offline) });
+  const { tone, text } = syncReading(read);
   if (tone !== "warn") return null;
   // A drive's own name keeps its letters.
   const said = /^(Offline|Not checked)$/.test(text) ? text.toLowerCase() : text;
   return { what: "sync", text: `Sync: ${said}` };
 }
 
+/** Whether every drive in trouble is out of reach and nothing more. */
+function isOnlyOffline(read: SyncRead): boolean {
+  const troubled = listedDrives(read).filter(({ state }) => STATE_LOOK[state.kind].tone === "warn");
+  return troubled.length > 0 && troubled.every(({ state }) => state.kind === "offline");
+}
+
 /** A link that drops for a moment is no trouble, as it is no notice: only what is offline for long is offline here. */
-const steady = (vm: DrivesSyncVm, offline: SyncRead["offline"]): DrivesSyncVm => ({
-  ...vm,
-  domains: vm.domains.map((domain) =>
-    domain.link === "offline" && offline[domain.domain] === undefined
-      ? { ...domain, link: "connecting" }
-      : domain,
-  ),
+const steadied = (read: SyncRead): SyncRead => ({
+  ...read,
+  vm: read.vm && {
+    ...read.vm,
+    domains: read.vm.domains.map((domain) =>
+      domain.link === "offline" && read.offline[domain.domain] === undefined
+        ? { ...domain, link: "connecting" }
+        : domain,
+    ),
+  },
 });

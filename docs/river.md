@@ -90,12 +90,14 @@ commands of the palette, and `Enter` runs the marked one; on a phone and a table
 the results or a press on one leads off it, after its question if it has one, and Back leads to it again. Under a dialog, in Keeperbook and
 the companion's own view, and without a River, the key opens the palette; T3 Code's own client keeps the keys it takes.
 
-**What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
+**What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, and first what you can mend: a
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
-there); one that was paused by itself; your keeper account, when you have to sign in again or it was blocked; no connection to your chats; a
+there); one that was paused by itself; your keeper account, when you have to sign in again; a
 drive that is offline for long, was not read, or has files in
-two versions or not sent; settings that are of yesterday, for your account cannot be reached; incognito for every chat. A press leads there:
-to the account in Settings, or to Chats, which are tried again. Of your account and your chats the map's bar says it in a word (`Sign in`, `Account blocked`, `Offline`); the sentence is in a view's own bar, in
+two versions or not sent; no connection to your chats; your keeper account, when it was blocked; settings that are of yesterday, for your
+account cannot be reached; incognito for every chat. When your drives and your chats are offline together it says the one word `Offline`; and
+`Messages` says that too, in `Places` and on its flag, where it would have nothing else to say. A press leads there:
+to the account in Settings, or to Chats, which are tried again. Of your account and your chats the map's bar says it in a word (`Sign in`, `Offline`, `Account blocked`); the sentence is in a view's own bar, in
 `Options` and where the pointer rests. **Incognito stays in sight whatever else there is to say**: it stands beside
 the other thing, in words, and beside a recording on a map narrower than 1400 px by its mask. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it, and incognito a second one. A view in full screen has it in
