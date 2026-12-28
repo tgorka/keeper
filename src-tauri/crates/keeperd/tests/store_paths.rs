@@ -465,7 +465,7 @@ fn computed(found: &mut Patterns) {
         "hq/servers/*/*/*.files/cache/sha256/.evicting/.lock", "hq/servers/*/*.projection/current",
         "hq/servers/*/*/*.projection/current", "protection/pair.kseal",
         "protection/envelope", "protection/envelope.previous", "protection/envelope.new",
-        "protection/migration.reserve",
+        "protection/migration.reserve", "a2ui/a2ui.db.v*",
     ] {
         found.insert(path.to_owned());
     }

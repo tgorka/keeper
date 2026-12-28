@@ -79,6 +79,7 @@ import type { Extension } from "@codemirror/state";
 import type * as CodeMirrorView from "@codemirror/view";
 import type { EditorView } from "@codemirror/view";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import type { FormatAction } from "../notes/editor/format-commands";
 import type { LiveEditorBridge, LivePeerCursor } from "./live/types";
@@ -433,7 +434,7 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
         footRoom(view),
         holdsPlace(view),
         // No capital or correction in a config file (Story 101.3).
-        view.EditorView.contentAttributes.of(NO_TEXT_SUBSTITUTION_ATTRIBUTES),
+        view.EditorView.contentAttributes.of({ ...NO_TEXT_SUBSTITUTION_ATTRIBUTES, ...KEPT }),
         // A gutter, unlike the note editor. A note is prose and a line number
         // beside a paragraph is noise; a config file is something people are
         // told about by line ("the error is on line 47"), and 45.4's parse-error

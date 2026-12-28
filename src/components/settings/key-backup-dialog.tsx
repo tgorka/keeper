@@ -35,6 +35,7 @@ import {
 import { InputGroup, InputGroupTextarea } from "@/components/ui/input-group";
 import { Label } from "@/components/ui/label";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { SECRET } from "@/lib/field-marks";
 import type { IpcError, IpcErrorCode } from "@/lib/ipc/client";
 import {
   backupEnable,
@@ -308,6 +309,7 @@ function RestoreBody() {
       </Label>
       <InputGroup>
         <InputGroupTextarea
+          {...SECRET}
           id="recovery-key-input"
           className="font-mono text-xs"
           rows={3}

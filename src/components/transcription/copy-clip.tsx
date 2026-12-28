@@ -20,6 +20,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { MediaClipVm } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { timestamp } from "./transcript-lines";
@@ -123,6 +124,7 @@ function ClipForm({
         <div className="min-w-0 flex-1 basis-28 space-y-1">
           <Label htmlFor={`${id}-from`}>From</Label>
           <Input
+            {...NOTHING_TO_KEEP}
             id={`${id}-from`}
             className="font-mono"
             placeholder="start"
@@ -133,6 +135,7 @@ function ClipForm({
         <div className="min-w-0 flex-1 basis-28 space-y-1">
           <Label htmlFor={`${id}-to`}>To</Label>
           <Input
+            {...NOTHING_TO_KEEP}
             id={`${id}-to`}
             className="font-mono"
             placeholder="end"

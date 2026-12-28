@@ -187,6 +187,44 @@ async fn a_removed_phone_shows_no_map() {
     assert_eq!(map.reason, "unknown_domain");
 }
 
+/// The server did not know this phone for a moment. Its map is gone meanwhile, and back with the
+/// next good answer, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_known_again_shows_its_map_again() {
+    let dir = tempfile::tempdir().expect("dir");
+    let discovers = Discovers::open();
+    discovers.remove();
+    let hq = holding_tgdrive_routed(dir.path(), seed_a_drive, Arc::clone(&discovers) as _).await;
+    until("the server's word is known", || async { hq.removed() }).await;
+    let core = core();
+    let shell = Arc::new(Shell::default());
+    *shell.hq.lock().unwrap() = Some(Arc::clone(&hq));
+    shell.ready.store(true, Ordering::Release);
+    let (_quit, watching) = tokio::sync::watch::channel(false);
+    let following = tokio::spawn(Arc::clone(&core).follow_phone(
+        dir.path().to_path_buf(),
+        Arc::clone(&shell) as Arc<dyn Phone>,
+        watching,
+    ));
+    assert!(core.bound(Duration::from_secs(10)).await);
+    let map = || async {
+        let local = core.local();
+        let answer = local.call("graph.river", json!({"target": at()})).await;
+        answer.expect_err("no graph came yet").reason
+    };
+    assert_eq!(map().await, "unknown_domain");
+
+    discovers.know_again();
+    // It is asked ever less often, so on a busy machine the next time may be some seconds off.
+    let begun = Instant::now();
+    while map().await != "graph_unavailable" {
+        assert!(begun.elapsed() < Duration::from_secs(60), "no map again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!hq.removed());
+    following.abort();
+}
+
 /// The start before the replicas are open, a pairing and a sign-out: each binds anew, and each
 /// moves the generation a page follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

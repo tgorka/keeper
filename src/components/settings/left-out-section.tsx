@@ -26,6 +26,7 @@ import {
   type LeftOutPort,
   useLeftOut,
 } from "@/hooks/use-left-out";
+import { savedWhen } from "@/lib/field-marks";
 import { searchLeaveOut, searchLeftOut } from "@/lib/ipc/client";
 import type { SearchLeaves } from "@/lib/ipc/gen/SearchLeaves";
 import type { SearchLeftOutVm } from "@/lib/ipc/gen/SearchLeftOutVm";
@@ -188,6 +189,7 @@ function DriveList({ drive, left }: { drive: SearchLeftOutVm; left: LeftOut }) {
           No meaning is read of a file larger than
         </Label>
         <Input
+          {...savedWhen(size === null)}
           id={`${id}-size`}
           type="number"
           min={1}

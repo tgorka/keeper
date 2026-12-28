@@ -26,6 +26,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import {
   type FilesEntryVm,
   type FilesListingVm,
@@ -200,6 +201,7 @@ function RecordingChoices({
         Search recordings
       </label>
       <Input
+        {...NOTHING_TO_KEEP}
         id={`${id}-search`}
         placeholder="Search recordings"
         value={query}

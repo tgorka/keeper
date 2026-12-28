@@ -740,7 +740,8 @@ async fn a_drive_is_opening_until_its_domain_is_linked() {
     over(DaemonHq::started(linked, dir.path()));
     assert!(!drives.opening(&ours), "it was opened");
 
-    // A server that does not know this device any more names it nothing.
+    // A server that does not know this device now is asked again: nobody is told to
+    // choose another drive meanwhile.
     let dir = tempfile::tempdir().unwrap();
     let refuses = crate::test_support::Discovers::open();
     refuses.remove();
@@ -753,7 +754,7 @@ async fn a_drive_is_opening_until_its_domain_is_linked() {
     })
     .await
     .expect("the server refused it");
-    assert!(!drives.opening(&ours));
+    assert!(drives.opening(&ours));
 }
 
 /// The drives as history and Settings meet them: named by their reference,

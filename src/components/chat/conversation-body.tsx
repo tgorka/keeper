@@ -89,6 +89,8 @@ import {
   unsubscribeTyping,
 } from "@/lib/ipc/client";
 import { subscribeThread } from "@/lib/ipc/messenger/threads";
+import { threadText, wasSent } from "@/lib/kept-between";
+import { keptTextsStore } from "@/lib/kept-texts";
 import { useRoom } from "@/lib/room/room";
 import { useAccountStatus } from "@/lib/stores/account-status";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -426,6 +428,9 @@ export function ConversationBody({
   // What it held before an edit took the field: that is what the thread keeps then.
   const beforeEdit = useRef("");
   const threadName = useRef<string | null>(null);
+  /** Whether whoever began to write here still works here. */
+  const began = useRef(keptTextsStore.getState().editors);
+  const isTheirs = useCallback(() => keptTextsStore.getState().editors === began.current, []);
   const onDraftChange = useCallback((text: string) => {
     unsent.current = text;
   }, []);
@@ -562,7 +567,8 @@ export function ConversationBody({
         void unsubscribeTimeline(accountId, subscriptionId);
       }
       const { thread: name } = timeline.getState();
-      if (name !== null && underWay.current === 0) {
+      // What somebody else typed here stays theirs: their composer has it kept.
+      if (name !== null && underWay.current === 0 && isTheirs()) {
         // An edit's text is that message's, not something to send.
         const editing = composer.getState().pending?.mode === "edit";
         const text = editing ? beforeEdit.current : unsent.current;
@@ -570,7 +576,7 @@ export function ConversationBody({
       }
       timeline.getState().clear();
     };
-  }, [accountId, roomId, threadView, threadKey, timeline, composer, tray, stores]);
+  }, [accountId, roomId, threadView, threadKey, timeline, composer, tray, stores, isTheirs]);
 
   // What an Undo held in this room puts back lands here, and only in the room it
   // was held in (R447): after the switch above cleared the composer and tray, so a
@@ -946,9 +952,14 @@ export function ConversationBody({
       underWay.current += 1;
       try {
         await send();
+        // From a thread that was closed meanwhile: what it left behind is over.
+        if (accountId !== null && roomId !== null && timeline.getState().view === null) {
+          wasSent(threadText(accountId, roomId, threadName.current));
+        }
       } catch (raw) {
         const name = threadName.current;
         if (
+          isTheirs() &&
           accountId !== null &&
           roomId !== null &&
           name !== null &&
@@ -962,7 +973,7 @@ export function ConversationBody({
         underWay.current -= 1;
       }
     },
-    [accountId, roomId, timeline],
+    [accountId, roomId, timeline, isTheirs],
   );
 
   const sendInContext = useCallback(

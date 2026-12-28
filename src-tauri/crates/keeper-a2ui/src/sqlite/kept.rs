@@ -52,14 +52,18 @@ const NO_CLOCK_MS: u64 = 1_735_689_600_000;
 /// set when the clock is right again ([`look`]).
 const LATER: u64 = i64::MAX.unsigned_abs();
 
-fn number(conn: &Connection, key: &str) -> Result<Option<u64>, PortError> {
+pub(super) fn number(conn: &Connection, key: &str) -> Result<Option<u64>, PortError> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()
         .map(|value| value.map(from_sql))
         .map_err(storage)
 }
 
-fn put_number(conn: &Connection, key: &str, value: Option<u64>) -> Result<(), PortError> {
+pub(super) fn put_number(
+    conn: &Connection,
+    key: &str,
+    value: Option<u64>,
+) -> Result<(), PortError> {
     match value {
         Some(value) => conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) \
@@ -229,6 +233,18 @@ fn look(tx: &Transaction<'_>, now: u64) -> Result<Seen, PortError> {
         .map_err(storage)?;
     }
     Ok(seen)
+}
+
+/// The time passed for this store, as `counted_from_ms` counts it and no date, by a
+/// clock that is believed; `now` is what it shows.
+pub(super) fn time(tx: &Transaction<'_>, now: u64) -> Result<u64, PortError> {
+    Ok(look(tx, now)?.time)
+}
+
+/// The same if the clock is right at `now`, which nobody has looked at yet: no state is
+/// older than it says.
+pub(super) fn time_at_most(conn: &Connection, now: u64) -> Result<u64, PortError> {
+    Ok(Seen::of(conn, now)?.told(now))
 }
 
 /// Whether [`super::LocalSqliteBackend::wipe`] has something to do at `now`.

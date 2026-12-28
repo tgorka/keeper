@@ -14,6 +14,7 @@
 import { useEffect } from "react";
 import { logFailure } from "@/lib/failure";
 import { sessionRestore } from "@/lib/ipc/client";
+import { accountsRestored } from "@/lib/kept-accounts";
 import { accountsStore } from "@/lib/stores/accounts";
 
 export function useSessionRestore(): void {
@@ -27,6 +28,7 @@ export function useSessionRestore(): void {
         if (accounts.length > 0) {
           accountsStore.getState().hydrateAll(accounts);
         }
+        accountsRestored(accounts);
       })
       // A failed restore is fail-safe: fall through to the login screen.
       .catch(logFailure("session.restore"))

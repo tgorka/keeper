@@ -71,6 +71,7 @@ import { useWindowedRows } from "@/components/ui/window-list";
 import { useMeetingsOf } from "@/hooks/use-recording-meetings";
 import { countLabel, SESSIONS } from "@/lib/count-label";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { IpcError, RecordingFilterVm, RecordingHitVm } from "@/lib/ipc/client";
 import {
   listenRecordingsReconciled,
@@ -477,6 +478,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
             menus; everything selected becomes a removable chip below. */}
         <InputGroup>
           <InputGroupInput
+            {...NOTHING_TO_KEEP}
             placeholder="Search recordings"
             value={query}
             onChange={(e) => filterRecordings({ query: e.target.value })}
@@ -484,6 +486,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
           />
           <InputGroupAddon align="inline-end">
             <input
+              {...NOTHING_TO_KEEP}
               type="date"
               aria-label="Start date"
               className="bg-transparent text-muted-foreground text-xs outline-none"
@@ -491,6 +494,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
               onChange={(e) => filterRecordings({ startDate: e.target.value || null })}
             />
             <input
+              {...NOTHING_TO_KEEP}
               type="date"
               aria-label="End date"
               className="bg-transparent text-muted-foreground text-xs outline-none"
@@ -502,6 +506,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
 
         <div className="flex flex-wrap items-center gap-2">
           <input
+            {...NOTHING_TO_KEEP}
             {...NO_TEXT_SUBSTITUTION}
             type="text"
             placeholder="Participant"

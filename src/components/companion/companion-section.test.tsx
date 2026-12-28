@@ -431,7 +431,7 @@ describe("what is saved where", () => {
     };
     await section("zone");
     const list = screen.getByRole("list", { name: "Saved conversations" });
-    expect(list).toHaveTextContent(/All projects: waiting\. keeper is still opening its drive/);
+    expect(list).toHaveTextContent(/All projects: waiting\. keeper cannot open its drive now/);
     expect(list).not.toHaveTextContent(/not on this device|not saved/);
   });
 

@@ -17,6 +17,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Map, Value};
 
+mod copies;
 mod kept;
 
 /// The directory under the data directory, and the file in it.
@@ -237,7 +238,8 @@ impl std::fmt::Debug for LocalSqliteBackend {
 
 impl LocalSqliteBackend {
     /// Open (creating) `<data_dir>/a2ui/a2ui.db` and bring its schema up to
-    /// date; a new database gets its peer id here, once.
+    /// date, a copy of an older one left beside it first ([`copies`]); a new
+    /// database gets its peer id here, once.
     ///
     /// # Errors
     /// [`PortError::Storage`]: the file cannot be opened or migrated, or it
@@ -264,6 +266,10 @@ impl LocalSqliteBackend {
              PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
         )
         .map_err(storage)?;
+        let applied = version(&conn)?;
+        if (1..MIGRATIONS.len()).contains(&applied) {
+            copies::leave(&conn, &dir, applied)?;
+        }
         migrate(&mut conn)?;
         // A crash may have come between a removal and the cut after it.
         let log_owed = AtomicBool::new(!cut_the_log(&conn));
@@ -278,6 +284,10 @@ impl LocalSqliteBackend {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, Connection>, PortError> {
@@ -328,6 +338,7 @@ impl LocalSqliteBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let removed = kept::remove(&tx, kept_id, owner)?;
+        copies::are_unwanted(&tx)?;
         if let Some(guard) = guard {
             guard()?;
         }
@@ -347,6 +358,7 @@ impl LocalSqliteBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let removed = kept::remove_of(&tx, panel_id, owner)?;
+        copies::are_unwanted(&tx)?;
         if let Some(guard) = guard {
             guard()?;
         }
@@ -572,14 +584,19 @@ fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError>
     Ok(())
 }
 
+/// How many of [`MIGRATIONS`] a file has.
+fn version(conn: &Connection) -> Result<usize, PortError> {
+    let applied: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(storage)?;
+    usize::try_from(applied).map_err(storage)
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), PortError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let applied: i64 = tx
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(storage)?;
-    let applied = usize::try_from(applied).map_err(storage)?;
+    let applied = version(&tx)?;
     if applied > MIGRATIONS.len() {
         return Err(PortError::Storage(format!(
             "a2ui.db schema version {applied} is newer than this keeper's {}",
@@ -602,6 +619,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
         )
         .map_err(storage)?;
     }
+    copies::begin_anew(&tx, applied)?;
     let version = i64::try_from(MIGRATIONS.len()).map_err(storage)?;
     tx.pragma_update(None, "user_version", version)
         .map_err(storage)?;
@@ -949,9 +967,11 @@ fn apply(
         Change::TakeKept { kept_id, owner } => kept::take(tx, kept_id, owner)?,
         Change::RemoveKept { kept_id, owner } => {
             let _ = kept::remove(tx, kept_id, owner)?;
+            copies::are_unwanted(tx)?;
         }
         Change::RemoveKeptOf { panel_id, owner } => {
             let _ = kept::remove_of(tx, panel_id, owner)?;
+            copies::are_unwanted(tx)?;
         }
         Change::RemoveLeft { surface_id, owner } => {
             kept::ensure_left_removable(tx, surface_id, owner)?;
@@ -959,6 +979,7 @@ fn apply(
             tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
                 .map_err(storage)?;
             kept::left_is_removed(tx)?;
+            copies::are_unwanted(tx)?;
         }
         Change::ExpireKept { now_ms } => kept::expire(tx, *now_ms)?,
         Change::PutTyped {
@@ -1082,11 +1103,16 @@ impl StateBackend for LocalSqliteBackend {
     /// one that moved to another page before that. Only a rewrite of the whole
     /// file followed by a clean WAL truncation has none of it.
     fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        // One that cannot be removed holds the rest of it up no longer than its answer.
+        let unwanted = copies::let_go_of_unwanted(&conn, self.dir());
+        if let Err(error) = copies::grow_old(&mut conn, self.dir(), now_ms) {
+            tracing::warn!(%error, "a2ui: the copies of a2ui.db were not looked at");
+        }
         let due = kept::wipe_due(&conn, now_ms)?;
         let log_owed = self.log_owed.load(Ordering::SeqCst);
         if !due && !log_owed {
-            return Ok(());
+            return unwanted;
         }
         if !cut_the_log(&conn) {
             self.log_owed.store(true, Ordering::SeqCst);
@@ -1111,7 +1137,7 @@ impl StateBackend for LocalSqliteBackend {
         } else {
             self.log_owed.store(false, Ordering::SeqCst);
         }
-        Ok(())
+        unwanted
     }
 
     fn floors(&self) -> Result<Floors, PortError> {
