@@ -445,6 +445,56 @@ fn a_folder_named_through_a_link_waits_for_no_save_of_its_own() {
     fs::remove_file(link).unwrap();
 }
 
+/// The server goes on refusing the map's save, and nothing else: a choice for the held file is
+/// done all the same, and both the save and the rest of the drive are as they were.
+#[test]
+fn a_choice_waits_for_no_save_the_server_goes_on_refusing() {
+    for saved in [Saved::Map, Saved::MapThenFolder] {
+        for choice in [HeldChoice::Mine, HeldChoice::Theirs] {
+            let what = format!("{saved:?}, {choice:?}");
+            let mut here = Here::pinned(false);
+            let id = here.opened_once();
+            let map = cid(FROM_THE_MAP);
+            let breaks = move |params: &serde_json::Value| params.to_string().contains(&map);
+            here.world.server.break_validator(breaks);
+            here.save_from_the_map(&id, FROM_THE_MAP);
+            here.passes(2);
+            if saved == Saved::MapThenFolder {
+                fs::write(here.path("a.md"), IN_THE_FOLDER).unwrap();
+                here.go_on();
+                assert_eq!(here.on_the_drive(&id), Some(cid(IN_THE_FOLDER)), "{what}");
+            }
+            let lay = here.read("a.md").unwrap();
+            here.tear("a.md", Torn::Half);
+            here.passes(3);
+            assert_eq!(here.to_check(), ["a.md"], "{what}");
+            here.choose(None, choice);
+            here.go_on();
+            let files = here.of_a();
+            assert_eq!(here.to_check(), Vec::<String>::new(), "{what}: {files:?}");
+            assert_eq!(here.lines(), Vec::new(), "{what}: {files:?}");
+            let half = &lay[..lay.len() / 2];
+            assert_eq!(live_with(&here.world, half), 1, "{what}: {files:?}");
+            let left = here.read("a.md");
+            let now = if choice == HeldChoice::Mine {
+                half
+            } else {
+                &lay[..]
+            };
+            assert_eq!(left.as_deref(), Some(now), "{what}");
+            // Its own is not over: it waits, once, until the server takes it.
+            assert!(here.put_of(FROM_THE_MAP).is_some(), "{what}");
+            assert_eq!(here.queue_len(), 1, "{what}");
+            here.world.server.mend_validator();
+            here.go_on();
+            let files = here.of_a();
+            assert_eq!(live_with(&here.world, FROM_THE_MAP), 1, "{what}: {files:?}");
+            assert_eq!(live_with(&here.world, half), 1, "{what}: {files:?}");
+            assert_eq!(here.queue_len(), 0, "{what}: {files:?}");
+        }
+    }
+}
+
 /// What this thread has read so far, of any file.
 #[cfg(target_os = "linux")]
 fn read_so_far() -> u64 {

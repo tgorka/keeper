@@ -1157,8 +1157,13 @@ impl Files {
                 // The drive's by now, or somebody's.
                 return Ok(true);
             }
-            let is_it = |put: &Pending| put.conflict_of.as_ref() == Some(&entry.id);
-            if self.queue.load()?.iter().any(is_it) {
+            // Its own copy is on its way, or another one of the file; but not for good behind one
+            // that the server does not take.
+            let is_its_own = |put: &Pending| {
+                put.conflict_of.as_ref() == Some(&entry.id)
+                    && put.content_id == hold.file.content_id
+            };
+            if self.queue.load()?.iter().any(is_its_own) || self.has_copy_under_way(&entry.id)? {
                 return Ok(false);
             }
             // Nothing at all, and what this drive or the file's own history has, needs no copy.
