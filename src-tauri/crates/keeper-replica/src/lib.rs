@@ -1997,8 +1997,9 @@ impl Owner {
         self.take_frames();
         // A live change that was not taken in, or the server's word that there is more: until the
         // round that brings it has ended, this replica lacks something. That one says anew whether
-        // it still does, and it ends whole only where nothing needs another.
-        if self.client.sync_needed() {
+        // it still does, and it ends whole only where nothing needs another. No round brings the
+        // rows this client is too old for, so it asks for none when it hears that live.
+        if self.client.sync_needed() || self.client.schema_floor().is_some() {
             self.behind.store(true, Ordering::SeqCst);
         }
         let asked = self
@@ -5114,6 +5115,50 @@ pub(crate) mod tests {
                 assert!(!owner.client.sync_needed(), "{what}: and needs no other");
                 owner.drive();
             }
+        }
+        owner.stop();
+    }
+
+    /// The server answers a client that is too old for its rows, so the link counts as connected, and
+    /// brings it nothing more: from the moment it hears so, live or in a round, it lacks something.
+    #[test]
+    fn a_replica_too_old_for_the_servers_rows_is_behind_although_the_server_answers() {
+        use syncular_client::ssp2::decode::WIRE_VERSION;
+        use syncular_client::ssp2::encode_message;
+        use syncular_client::ssp2::model::{Frame, Message, MsgKind};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, begun) = rounds_server(false, Duration::ZERO);
+        let (wake, _woken) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut owner = Owner::open(&linked(dir.path(), port), gate, wake).expect("opens");
+        // What the opening asked for is answered, and no round is due.
+        owner.round();
+        owner.drive();
+        let last = owner.schedule.last_round;
+        owner.drive();
+        assert_eq!(owner.schedule.last_round, last, "no round of its own");
+        assert!(!owner.behind.load(Ordering::SeqCst), "a whole round");
+        let too_old = encode_message(&Message {
+            wire_version: WIRE_VERSION,
+            msg_kind: MsgKind::Response,
+            frames: vec![Frame::RespHeader {
+                required_schema_version: Some(9999),
+                latest_schema_version: Some(9999),
+                log_epoch: "epoch-1".to_owned(),
+                reset_required: false,
+            }],
+        });
+        assert!(owner.handle_inbound_frame(Inbound::Binary(too_old)));
+        let rounds = begun.load(Ordering::SeqCst);
+        for heard in ["live", "in a round"] {
+            let last = owner.schedule.last_round;
+            owner.drive();
+            assert_eq!(owner.schedule.last_round, last, "{heard}: none is due");
+            assert!(owner.behind.load(Ordering::SeqCst), "{heard}");
+            assert_eq!(owner.schedule.link(true), LinkState::Connected, "{heard}");
+            assert!(!owner.client.sync_needed(), "{heard}: no round would help");
+            assert_eq!(begun.load(Ordering::SeqCst), rounds, "{heard}");
+            owner.round();
         }
         owner.stop();
     }
