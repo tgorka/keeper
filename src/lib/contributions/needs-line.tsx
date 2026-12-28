@@ -263,11 +263,15 @@ function Said({
           </span>
         </>
       )}
-      {/* Told once as it comes, and so is that it goes: the words of the line are another thing's meanwhile. */}
-      <span className="needs-beside" aria-live="polite">
-        {beside !== null && (
+      {/* Told once as it comes, also where the map is too narrow to show it: the words above are another thing's meanwhile. */}
+      <span className="sr-only" aria-live="polite">
+        {beside?.text}
+      </span>
+      {beside !== null && (
+        <>
           <button
             type="button"
+            className="needs-beside"
             aria-label={`Also ${beside.text.toLowerCase()}`}
             title={WAY[beside.what]}
             onFocus={onFocus}
@@ -276,12 +280,10 @@ function Said({
             <VenetianMask aria-hidden />
             <span className="needs-words">{beside.text}</span>
           </button>
-        )}
-      </span>
-      {beside !== null && (
-        <span className="needs-mark" aria-hidden>
-          <VenetianMask />
-        </span>
+          <span className="needs-mark" aria-hidden>
+            <VenetianMask />
+          </span>
+        </>
       )}
     </>
   );

@@ -25,7 +25,7 @@
   --needs-live: var(--place-live);
 }
 
-:is(.needs-line, .needs-beside) > button {
+.needs-line > button {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -42,11 +42,11 @@
   cursor: pointer;
 }
 
-:is(.needs-line, .needs-beside) > button:hover {
+.needs-line > button:hover {
   border-color: color-mix(in srgb, var(--needs-ink) 62%, transparent);
 }
 
-:is(.needs-line, .needs-beside) > button:focus-visible {
+.needs-line > button:focus-visible {
   outline: 2px solid var(--needs-ring);
   outline-offset: 2px;
 }
@@ -76,8 +76,7 @@
   color: var(--needs-warn);
 }
 
-.needs-stop,
-.needs-beside {
+.needs-line > :is(.needs-stop, .needs-beside) {
   flex: none;
 }
 
@@ -96,7 +95,7 @@
   pointer-events: none;
 }
 
-.journey-topline > .needs-line button {
+.journey-topline > .needs-line > button {
   pointer-events: auto;
 }
 
@@ -107,8 +106,8 @@
 }
 
 /* Where there is no room for the words, and while the search is unfolded, it is a mark on Options, whose menu begins with it then. */
-.journey-topline > .needs-line[data-folded] button,
-.journey-topline[data-search="open"] > .needs-line button {
+.journey-topline > .needs-line[data-folded] > button,
+.journey-topline[data-search="open"] > .needs-line > button {
   display: none;
 }
 
