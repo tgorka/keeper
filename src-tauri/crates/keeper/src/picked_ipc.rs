@@ -29,17 +29,18 @@ static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
 static WORKING: AtomicBool = AtomicBool::new(false);
 
 /// [`WORKING`], until this is dropped.
-#[cfg(not(desktop))]
+#[cfg(any(test, not(desktop)))]
 struct Working;
 
-#[cfg(not(desktop))]
+#[cfg(any(test, not(desktop)))]
 impl Working {
     fn begin() -> Option<Self> {
-        (!WORKING.swap(true, Ordering::AcqRel)).then_some(Self)
+        // Made only when it is ours: one that is dropped ends the work.
+        (!WORKING.swap(true, Ordering::AcqRel)).then(|| Self)
     }
 }
 
-#[cfg(not(desktop))]
+#[cfg(any(test, not(desktop)))]
 impl Drop for Working {
     fn drop(&mut self) {
         WORKING.store(false, Ordering::Release);
@@ -268,6 +269,18 @@ async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_works_at_a_time_and_who_is_turned_away_ends_nothing() {
+        let first = Working::begin().expect("nobody works");
+        for _ in 0..2 {
+            assert!(Working::begin().is_none());
+            assert!(WORKING.load(Ordering::Acquire));
+        }
+        drop(first);
+        assert!(!WORKING.load(Ordering::Acquire));
+        assert!(Working::begin().is_some());
+    }
 
     #[test]
     fn a_handle_names_its_file_once() {

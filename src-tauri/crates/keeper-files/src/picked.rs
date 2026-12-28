@@ -370,7 +370,8 @@ impl Picked {
 
     /// Delete of `left` what the person confirmed: the copies `ids`, asked about as such with a second
     /// copy (`known`) or as one without. What is so no more stays, and so does all a put waits for;
-    /// one without a second copy goes only alone. Answers what is left and what is to be said.
+    /// one without a second copy goes only alone, and of several each needs its server's yes now.
+    /// Answers what is left and what is to be said.
     #[must_use]
     pub fn delete_asked(
         &self,
@@ -386,15 +387,26 @@ impl Picked {
         let mut asked: Vec<&Files> = domains.iter().filter(|files| files.linked()).collect();
         let mut said: Vec<String> = Vec::new();
         let mut stay = Vec::new();
+        let before = left.len();
         for mut copy in left {
             if !ids.contains(&copy.id()) {
                 stay.push(copy);
                 continue;
             }
             if !copy.stands() {
+                said.push(format!(
+                    "“{}” is not what it was, so it was left alone.",
+                    copy.name()
+                ));
                 continue;
             }
-            match self.deleted(&mut copy, known, domains, &mut asked, states) {
+            match self.deleted(
+                &mut copy,
+                (known, ids.len() > 1),
+                domains,
+                &mut asked,
+                states,
+            ) {
                 Ok(None) => continue,
                 Ok(Some(why)) => said.push(why),
                 Err(error) => {
@@ -407,30 +419,39 @@ impl Picked {
         let more = said.len().saturating_sub(REASONS);
         said.truncate(REASONS);
         if more > 0 {
-            said.push(format!("{more} more stay as well."));
+            let stay = if more == 1 { "stays" } else { "stay" };
+            said.push(format!("{more} more {stay} as well."));
+        }
+        if stay.len() == before && said.is_empty() {
+            said.push("Nothing was deleted.".to_owned());
         }
         (stay, (!said.is_empty()).then(|| said.join(" ")))
     }
 
-    /// `None` once it is off the disk, else why it stays.
+    /// `None` once it is off the disk, else why it stays; `many` when it was asked about with others.
     fn deleted(
         &self,
         copy: &mut Left,
-        known: bool,
+        (known, many): (bool, bool),
         domains: &[Files],
         asked: &mut Vec<&Files>,
         states: &[PathBuf],
     ) -> Result<Option<String>, FilesError> {
         if known {
             let mut same = copy.same_in(domains)?;
-            // A server that answers is believed; one that does not leaves what was last heard, as the
-            // question said.
+            // A server that answers is believed. One that does not leaves what was last heard, which is
+            // enough for the one copy a person read about, and for several together never.
             if !held(asked, &mut same)? {
                 copy.second = same.first().map(Same::place);
+                let name = copy.name();
                 if copy.second.is_none() {
-                    let name = copy.name();
                     return Ok(Some(format!(
                         "keeper finds no second copy of “{name}” now, so it stays."
+                    )));
+                }
+                if many {
+                    return Ok(Some(format!(
+                        "Your drives could not be asked about “{name}”, so it stays."
                     )));
                 }
             }
@@ -825,16 +846,19 @@ pub struct PickedAskVm {
 }
 
 fn ask_of(copy: &Left) -> PickedAskVm {
-    let name = copy.name();
+    // Two copies may have one name: the size tells them apart as well as anything on screen does.
+    let (name, size) = (copy.name(), size_text(copy.size));
     PickedAskVm {
-        label: format!("Delete the copy of {name}"),
-        question: format!("Delete the copy of “{name}”?"),
+        label: format!("Delete the copy of {name}, {size}"),
+        question: format!("Delete the copy of “{name}” ({size})?"),
         says: match (&copy.second, copy.folder) {
             (Some(place), _) => format!(
-                "The same content is in {place}, as this device last heard. Only the copy goes."
+                "The same content is in {place}, as this device last heard; keeper could not make sure \
+                 of it. Only this copy goes, and that cannot be undone."
             ),
-            (None, false) => "keeper finds no second copy of it in your drives. It may be in a chat \
-                              you sent it to; if not, this can be the last one. This cannot be undone."
+            (None, false) => "keeper finds no second copy of it in the drives it can read now. It may \
+                              be in a chat you sent it to; if not, this can be the last one. This \
+                              cannot be undone."
                 .to_owned(),
             (None, true) => "It is a folder, which keeper cannot compare with your drives, so this \
                              can be the last one. This cannot be undone."
@@ -876,11 +900,12 @@ pub fn left_vm(left: &[Left], said: Option<String>, looking: bool) -> PickedLeft
         label: format!("Delete the {} with a second copy", twice.len()),
         question: format!("Delete {} copies ({})?", twice.len(), size(&twice)),
         says: format!(
-            "The same content of each is in one of your drives, as this device last heard.{}",
+            "keeper asks your drives about each once more, and only what they have goes. The rest \
+             stays.{}",
             if others == 0 {
                 String::new()
             } else {
-                format!(" {others} without one, or still needed, will stay.")
+                format!(" {others} without a second copy, or still needed, are not among them.")
             }
         ),
         ids: twice.iter().map(|copy| copy.id()).collect(),
@@ -1088,6 +1113,58 @@ mod tests {
         // A folder of the caches is nobody's document.
         let caches = phone.dir.path().join("Caches/web");
         assert_eq!(phone.picked.take(&caches), caches);
+    }
+
+    #[test]
+    fn the_longest_fifty_are_named_and_three_reasons_said() {
+        let phone = phone();
+        for at in 0..53_usize {
+            phone.put(&format!("Caches/{at:02}.jpg"), &vec![0; at + 1]);
+        }
+        let left = phone.picked.settle(phone.picked.left(), &[], &[]);
+        let vm = left_vm(&left, None, false);
+        assert_eq!((vm.files.len(), left.len()), (50, 53));
+        assert_eq!(vm.more.as_deref(), Some("And 3 more, none of them longer."));
+        // Five asked for as if they had a second copy: none goes, and not every reason is said.
+        let ids: Vec<String> = left[..5].iter().map(Left::id).collect();
+        let (left, said) = phone.picked.delete_asked(left, &ids, true, &[], &[]);
+        let said = said.expect("why");
+        assert_eq!(said.matches("finds no second copy").count(), 3);
+        assert!(said.ends_with("2 more stay as well.") && left.len() == 53);
+        // What nobody ever named deletes nothing, and does not say that it did.
+        let (left, said) = phone
+            .picked
+            .delete_asked(left, &["nobody".to_owned()], false, &[], &[]);
+        assert_eq!(
+            (left.len(), said.as_deref()),
+            (53, Some("Nothing was deleted."))
+        );
+    }
+
+    /// One of the system's own is taken out of the chooser's reach before it goes.
+    #[test]
+    fn a_folder_in_the_inbox_goes_and_a_newer_one_of_its_name_does_not() {
+        let phone = phone();
+        let inbox = phone.dir.path().join("tmp/dev.example-Inbox");
+        let pick = |bytes: &[u8]| {
+            fs::create_dir_all(inbox.join("Talk.key")).expect("folder");
+            phone.put("tmp/dev.example-Inbox/Talk.key/index", bytes);
+        };
+        pick(b"old");
+        let old = phone.picked.settle(phone.picked.left(), &[], &[]);
+        fs::rename(inbox.join("Talk.key"), phone.dir.path().join("away")).expect("rename");
+        pick(b"new");
+        phone.picked.remove(&old[0]).expect("remove");
+        assert_eq!(
+            fs::read(inbox.join("Talk.key/index")).expect("read"),
+            b"new"
+        );
+
+        let new = phone.picked.settle(phone.picked.left(), &[], &[]);
+        let ids = [new[0].id()];
+        let (left, said) = phone.picked.delete_asked(new, &ids, false, &[], &[]);
+        assert_eq!((left.len(), said), (0, None));
+        assert!(!inbox.join("Talk.key").exists() && phone.names().is_empty());
     }
 
     #[test]

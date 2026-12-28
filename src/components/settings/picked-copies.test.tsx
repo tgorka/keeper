@@ -58,12 +58,12 @@ async function asks(name: string) {
 
 it("deletes one copy once the person has read whether there is a second", async () => {
   ipc.left.mockResolvedValue(LEFT);
-  ipc.remove.mockResolvedValue({ ...LEFT, sentence: "3 copies are here." });
+  const files = LEFT.files.filter((file) => file.id !== "3");
+  ipc.remove.mockResolvedValue({ ...LEFT, files, sentence: "3 copies are here." });
   render(<PickedCopies open />);
   await screen.findByText("4 copies are here.");
   expect(ipc.left.mock.calls).toEqual([[true]]);
   expect(screen.getByText(/^And 7 more/)).toBeInTheDocument();
-  button("Delete the copy of c.pdf").focus();
   let dialog = await asks("Delete the copy of c.pdf");
   expect(dialog.getByText("keeper knows no second copy of it.")).toBeInTheDocument();
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
@@ -75,6 +75,8 @@ it("deletes one copy once the person has read whether there is a second", async 
   fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
   expect(await screen.findByText("3 copies are here.")).toBeInTheDocument();
   expect(screen.getByRole("status")).toHaveTextContent("Deleted.");
+  // Its button is gone with it: the focus stays in the list.
+  await waitFor(() => expect(screen.getByText("Show them")).toHaveFocus());
   expect(ipc.remove.mock.calls).toEqual([[["c.pdf"], false]]);
 });
 
@@ -125,6 +127,26 @@ it("offers nothing while keeper looks, and asks again until it is done", async (
     expect(ipc.left.mock.calls).toEqual([[true], [false]]);
     await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
     expect(ipc.left).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("asks again too when keeper looks after a delete, and keeps what was said", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    ipc.left.mockResolvedValue(LEFT);
+    const files = LEFT.files.map((file) => ({ ...file, ask: null }));
+    const said = "keeper looks through your drives just now, so it deleted nothing.";
+    ipc.remove.mockResolvedValue({ ...LEFT, files, all: null, looking: true, said });
+    render(<PickedCopies open />);
+    await screen.findByText("4 copies are here.");
+    const dialog = await asks("Delete the copy of a.pdf");
+    fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(said);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(2_500)));
+    expect(button("Delete the copy of a.pdf")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(said);
   } finally {
     vi.useRealTimers();
   }

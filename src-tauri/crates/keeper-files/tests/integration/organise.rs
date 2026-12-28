@@ -646,12 +646,18 @@ fn a_person_deletes_a_copy_and_what_was_true_when_asked_is_looked_at_again() {
     assert_eq!(left.len(), 4);
     let each = asks(&left);
     assert!(each["a.jpg"].known && each["a.jpg"].says.contains("“Docs/kept.txt” of"));
-    assert!(!each["c.jpg"].known && each["c.jpg"].says.contains("knows no second copy"));
+    assert!(!each["c.jpg"].known && each["c.jpg"].says.contains("finds no second copy"));
     let all = left_vm(&left, None, false)
         .all
         .expect("two have a second copy");
     assert_eq!(all.ids.len(), 2);
-    assert!(all.says.contains("2 without one"), "{}", all.says);
+    assert!(all.says.contains("2 without a second copy"), "{}", all.says);
+    // Several together need the server's yes, and nobody can be asked: the person's word is not enough.
+    let (left, said) = picked.delete_asked(left, &all.ids, true, domains, &[]);
+    assert!(said
+        .expect("why")
+        .contains("could not be asked about “a.jpg”"));
+    assert!(left.len() == 4 && caches("a.jpg").exists() && caches("b.jpg").exists());
 
     // Two without a second copy never go together, whoever asks.
     let both = [each["c.jpg"].ids.clone(), each["d.jpg"].ids.clone()].concat();
@@ -672,7 +678,9 @@ fn a_person_deletes_a_copy_and_what_was_true_when_asked_is_looked_at_again() {
         .expect("delete");
     dev.replica.pull();
     let (left, said) = picked.delete_asked(left, &all.ids, true, domains, &[]);
-    assert!(said.expect("why").contains("“b.jpg” is not there any more"));
+    assert!(said
+        .expect("why")
+        .contains("finds no second copy of “b.jpg” now"));
     assert!(!caches("a.jpg").exists() && caches("b.jpg").exists());
     assert_eq!(left.len(), 2);
 
@@ -680,7 +688,7 @@ fn a_person_deletes_a_copy_and_what_was_true_when_asked_is_looked_at_again() {
     fs::remove_file(caches("d.jpg")).expect("remove");
     fs::write(caches("d.jpg"), b"a newer pick").expect("write");
     let (left, said) = picked.delete_asked(left, &each["d.jpg"].ids, false, domains, &[]);
-    assert_eq!((said, left.len()), (None, 1));
+    assert!(said.expect("why").contains("is not what it was") && left.len() == 1);
     assert_eq!(fs::read(caches("d.jpg")).expect("read"), b"a newer pick");
 }
 
@@ -714,6 +722,24 @@ fn a_second_copy_that_the_server_denies_is_none() {
     // While keeper looks nothing can be deleted at all.
     let looking = left_vm(&left, None, true);
     assert!(looking.looking && looking.files.iter().all(|copy| copy.ask.is_none()));
+}
+
+/// The one copy a person read about goes on what was last heard.
+#[test]
+fn a_single_copy_goes_though_nobody_can_be_asked() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    let domains = std::slice::from_ref(&dev.files);
+    write(dev.picks.path(), "kept.txt", b"1234");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    write(dev.picks.path(), "Caches/a.jpg", b"1234");
+    dev.replica.set_online(false);
+    let left = picked.settle(picked.left(), domains, &[]);
+    let ask = asks(&left)["a.jpg"].clone();
+    assert!(ask.known && ask.says.contains("could not make sure"));
+    let (left, said) = picked.delete_asked(left, &ask.ids, true, domains, &[]);
+    assert_eq!((said, left.len()), (None, 0));
 }
 
 /// A folder is sent file by file: each that waits needs it.
