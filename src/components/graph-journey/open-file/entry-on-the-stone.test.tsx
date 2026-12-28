@@ -268,10 +268,23 @@ it("stays as it is when it is asked for again, also from under an answer", async
   fireEvent.focus(search);
   fireEvent.change(search, { target: { value: "Winter" } });
   await waitFor(() => expect(box()).toHaveAttribute("inert"));
-  await settle(400);
+  // On its way still, the answer does not come over what they asked for meanwhile.
   const under = ask();
   await waitFor(() => expect(under).toHaveBeenCalledOnce());
   await waitFor(() => expect(box()).not.toHaveAttribute("inert"));
+  await settle(1000);
+  expect(box()).not.toHaveAttribute("inert");
+
+  fireEvent.focus(search);
+  fireEvent.change(search, { target: { value: "Harbor" } });
+  await waitFor(() => expect(document.querySelector("[data-search-answer]")).not.toBeNull());
+  fireEvent.blur(search);
+  await waitFor(() => expect(box()).toHaveAttribute("inert"));
+  await settle();
+  const over = ask();
+  await waitFor(() => expect(over).toHaveBeenCalledOnce());
+  await waitFor(() => expect(box()).not.toHaveAttribute("inert"));
+  expect(document.querySelector("[data-search-answer]")).not.toBeNull();
   expect(question()).toBeNull();
   expect(editor()).toBe(was);
   expect(box()).toHaveTextContent("Mine.");

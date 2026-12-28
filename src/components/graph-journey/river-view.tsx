@@ -2871,16 +2871,16 @@ export default function RiverView({
     return new Promise((done) => {
       const go = () => {
         if (asked !== walk.ticket() || !may()) return done(null);
-        // What stands over the map, as a room's chat, would lie over the file.
+        // What stands over the map, as a room's chat, would lie over the file, and so would the bar and an
+        // answer that comes only now.
         setOpened(null);
+        search.fold();
+        if (!standingRef.current && agentShowRef.current.searching) search.end();
         openedNow.current(undefined, undefined, "inside", null, { bare });
         done({ ...drive, node: bare.place.id, title: bare.node.title });
       };
-      if (isOpen) {
-        // The bar lies over it for as long as it is unfolded.
-        search.fold();
-        go();
-      } else leaveFor(asked, may, go, () => done(null));
+      if (isOpen) go();
+      else leaveFor(asked, may, go, () => done(null));
     });
   };
   const goNodeLink = async (
