@@ -2,8 +2,14 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
-import type { GraphRiverInput } from "@/lib/core/gen/operations";
-import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
+import type { GraphFindInput, GraphRiverInput, ViewNode } from "@/lib/core/gen/operations";
+import {
+  findNodes,
+  RIVER_DOMAIN,
+  RIVER_IDS,
+  riverFrame,
+  riverViewNode,
+} from "../../../dev/river-fixture";
 import { driveKey } from "./atlas";
 import { useRiver } from "./use-river";
 
@@ -16,12 +22,17 @@ function river() {
   resetCoreClientForTest({
     async call(operation: string, input: unknown) {
       if (operation === "app.domains") return { domains: [RIVER_DOMAIN] };
-      if (operation !== "graph.river") throw { code: "NOT_FOUND", message: "no" };
+      if (operation === "graph.find") return findNodes(input as GraphFindInput);
+      if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+      if (operation !== "graph.river") {
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      }
       asked.push(input as GraphRiverInput);
       await state.held;
       return riverFrame(input as GraphRiverInput);
     },
     watch: () => ({ started: Promise.resolve(), stop() {} }),
+    describe: () => Promise.reject(new Error("not in this test")),
   } as unknown as CoreClient);
   return state;
 }
@@ -29,7 +40,7 @@ function river() {
 it("reads the stone shown again after a decision, and lets one on its way land fresh", async () => {
   const state = river();
   const { result } = renderHook(() => useRiver());
-  await waitFor(() => expect(result.current.frame).not.toBeNull());
+  await waitFor(() => expect(result.current).toMatchObject({ status: "ready", error: null }));
   const fresh = () => result.current.isFrameDriveFresh(driveKey(RIVER_DOMAIN));
   await waitFor(() => expect(fresh()).toBe(true));
 
