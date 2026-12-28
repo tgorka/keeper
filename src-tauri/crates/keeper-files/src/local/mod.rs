@@ -461,15 +461,15 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 static FAIL_SYNC_DIRS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Test-only guard injecting a deterministic `sync_dir` failure for `dir` until dropped.
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 pub(crate) struct FailDirSyncGuard(PathBuf);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 impl FailDirSyncGuard {
     pub(crate) fn on(dir: &Path) -> Self {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -481,7 +481,7 @@ impl FailDirSyncGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 impl Drop for FailDirSyncGuard {
     fn drop(&mut self) {
         FAIL_SYNC_DIRS
@@ -493,7 +493,7 @@ impl Drop for FailDirSyncGuard {
 
 /// Durably fsync directory `dir` so renames/unlinks inside it survive power loss.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), FilesError> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "module"))]
     {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if FAIL_SYNC_DIRS

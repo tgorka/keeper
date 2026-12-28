@@ -504,7 +504,10 @@ fn a_picked_copy_waiting_for_a_left_drive_stays_until_it_is_back() {
     let states = [dev.state.path().to_path_buf()];
     let left = picked.settle(picked.left(), std::slice::from_ref(&other.files), &states);
     assert_eq!(left.len(), 1);
-    assert!(left[0].waits, "laid-by put keeps the picked copy waiting");
+    assert!(
+        left[0].needed && !left[0].waits,
+        "laid-by put keeps the picked copy needed even while the drive is not open"
+    );
     assert_eq!(fs::read(&copy).expect("copy still on disk"), b"same");
     let _ = fs::remove_file(dev.state.path().join("laid-by").join(".DS_Store"));
 

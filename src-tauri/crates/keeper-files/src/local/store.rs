@@ -576,7 +576,7 @@ impl LocalStore {
     /// Record that the full directory purge for departure generation `expected` finished.
     /// Clears the marker and deletes this domain's local ownership rows only if `purge_pending`
     /// still names `expected`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "module"))]
     pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
         self.finish_purge_rows(expected).map(|_| ())
     }
