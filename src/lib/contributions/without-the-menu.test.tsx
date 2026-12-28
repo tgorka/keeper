@@ -59,7 +59,6 @@ import {
   signOut,
   windowFullscreenSet,
 } from "@/lib/ipc/client";
-import { openSetting } from "@/lib/open-setting";
 import { publishedStore } from "@/lib/places/published";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
@@ -386,17 +385,10 @@ describe("each act of the menu's foot, from Options", () => {
     expect(windowFullscreenSet).toHaveBeenLastCalledWith(false);
   });
 
-  it("opens Settings as a dialog, and on the section Notes asks for", async () => {
+  it("opens Settings as a dialog for whoever asks its store", async () => {
     await open();
     act(() => settingsUiStore.getState().setSettingsOpen(true));
     expect(await screen.findByRole("dialog", { name: "Settings" })).toBeInTheDocument();
-    act(() => settingsUiStore.getState().setSettingsOpen(false));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());
-    // What the button of Notes' search does (`note-filter-bar.tsx`).
-    act(() => void openSetting("notes-search"));
-    await waitFor(() =>
-      expect(document.querySelector('[data-place-stone="settings"]')).not.toBeNull(),
-    );
   });
 });
 

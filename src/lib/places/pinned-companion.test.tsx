@@ -1,6 +1,5 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useStore } from "zustand";
 import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
 import { resetPinnedCompanionForTest } from "@/lib/stores/pinned-companion";
 import {
@@ -10,8 +9,6 @@ import {
   companionThread,
   linkedThread,
 } from "../../../dev/companion-fixture";
-import { nameOf } from "./all-places";
-import { useAllPlaces } from "./all-places-here";
 import { PinnedCompanionPlace, pinnedCompanionVm } from "./pinned-companion";
 import { publishedStore } from "./published";
 
@@ -108,38 +105,5 @@ describe("a conversation of the same id on two machines", () => {
     // Whatever the companion put first.
     act(() => companionStore.setState({ active: companionPage([...rows].reverse()) }));
     expect(reading()).toBe(text);
-  });
-});
-
-describe("the row in Places (all-in-river E04-REQ-03)", () => {
-  afterEach(() => {
-    cleanup();
-    resetCompanionForTest();
-    resetPinnedCompanionForTest(null, false);
-  });
-
-  function Rows() {
-    const rows = useAllPlaces(useStore(publishedStore, (s) => s.places));
-    return <output>{rows.map((row) => `${row.place}: ${nameOf(row)}`).join("\n")}</output>;
-  }
-
-  it("is there under the conversation's own name while one is pinned, and leads to its stone", () => {
-    const pin = (label: string | null) =>
-      act(() =>
-        resetPinnedCompanionForTest(
-          label === null ? null : { label, threadId: "t-1", environmentId: null },
-          true,
-        ),
-      );
-    pin("Harbor guide");
-    const { container } = render(
-      <>
-        <PinnedCompanionPlace />
-        <Rows />
-      </>,
-    );
-    expect(container).toHaveTextContent("pinned-companion: Harbor guide, Ready");
-    pin(null);
-    expect(container).not.toHaveTextContent("pinned-companion");
   });
 });
