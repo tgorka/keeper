@@ -209,27 +209,47 @@ it("has its drive once the device is paired, with no new start", async () => {
   await waitFor(() => expect(result.current).toMatchObject({ status: "ready", error: null }));
 });
 
-it("keeps the map on screen when the drives are the same, and reads another where they are not", async () => {
+it("leaves a map that shows a drive alone, whatever drives there are now", async () => {
   const state = river();
+  let reads = 0;
+  state.domains = async () => {
+    reads += 1;
+    return [RIVER_DOMAIN];
+  };
   const { result } = renderHook(() => useRiver());
   await waitFor(() => expect(result.current.status).toBe("ready"));
   const { frame } = result.current;
-  const before = state.asked.length;
-  await act(async () => domainsMoved());
-  expect(result.current).toMatchObject({ status: "ready" });
+  const before = { asked: state.asked.length, reads };
+  for (const now of [[RIVER_DOMAIN], [OTHER], []]) {
+    state.domains = async () => {
+      reads += 1;
+      return now;
+    };
+    await act(async () => domainsMoved());
+  }
+  expect(result.current).toMatchObject({ status: "ready", domains: [RIVER_DOMAIN], error: null });
   expect(result.current.frame).toBe(frame);
-  expect(state.asked).toHaveLength(before);
+  expect({ asked: state.asked.length, reads }).toEqual(before);
+});
 
-  state.domains = async () => [OTHER];
-  await act(async () => domainsMoved());
-  await waitFor(() => expect(result.current.domains).toEqual([OTHER]));
-  await waitFor(() =>
-    expect(state.asked[state.asked.length - 1]?.target.domain).toBe("neuradrive"),
-  );
-
+it("goes by the last answer when the drives were asked for twice", async () => {
+  const state = river();
   state.domains = async () => [];
-  await act(async () => domainsMoved());
-  await waitFor(() => expect(result.current).toMatchObject({ status: "no-domain", frame: null }));
+  const { result } = renderHook(() => useRiver());
+  await waitFor(() => expect(result.current.status).toBe("no-domain"));
+
+  // The first answer comes after the second, and is from before it.
+  const answers: ((domains: (typeof RIVER_DOMAIN)[]) => void)[] = [];
+  state.domains = () => new Promise((resolve) => answers.push(resolve));
+  act(() => {
+    domainsMoved();
+    domainsMoved();
+  });
+  expect(answers).toHaveLength(2);
+  await act(async () => answers[1]?.([RIVER_DOMAIN]));
+  await waitFor(() => expect(result.current.status).toBe("ready"));
+  await act(async () => answers[0]?.([]));
+  expect(result.current).toMatchObject({ status: "ready", domains: [RIVER_DOMAIN] });
 });
 
 it("opens the focus it was asked for once its drive comes", async () => {

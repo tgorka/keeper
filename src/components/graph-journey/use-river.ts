@@ -164,9 +164,6 @@ const LONGEST_WAIT_MS = 300_000;
 /** How often a map of which nothing is here is asked for by itself, each time after twice the wait. */
 export const BARE_TRIES = 5;
 
-/** Which drives these are, in whatever order. */
-const drivesKey = (drives: readonly DomainVm[]): string => drives.map(driveKey).sort().join("\n");
-
 /** How many recent watch events a tick keeps. */
 export const TICKS_KEPT = 32;
 
@@ -427,11 +424,15 @@ export function useRiver(start?: RiverFocus, queries = true, asks = false): Rive
   // The drives, then the wanted focus's frame, else the root's. A failed `app.domains` is asked again
   // by Retry.
   const live = useRef(true);
+  /** How often they were asked for: only the last answer counts. */
+  const asked = useRef(0);
   const loadDomains = useCallback(() => {
+    asked.current += 1;
+    const mine = asked.current;
     setState((s) => ({ ...s, status: "loading", error: null }));
     client.call("app.domains", {}).then(
       (answer) => {
-        if (!live.current) return;
+        if (!live.current || mine !== asked.current) return;
         driveGen.current.clear();
         freshFrameDrives.current.clear();
         const atlas = new Atlas(client, answer.domains, queries);
@@ -453,14 +454,14 @@ export function useRiver(start?: RiverFocus, queries = true, asks = false): Rive
           wanted.current = null;
           request = { ...FIRST_REQUEST, focus: atlas.idOf(domain, focus.node) };
         } else if (answer.domains.length === 0) {
-          setState((s) => ({ ...s, status: "no-domain", domains: [], atlas: null, frame: null }));
+          setState((s) => ({ ...s, status: "no-domain", domains: [], atlas: null }));
           return;
         }
         setState((s) => ({ ...s, domains: answer.domains, atlas, absent: null }));
         void load(atlas, request, false);
       },
       (error: unknown) => {
-        if (!live.current) return;
+        if (!live.current || mine !== asked.current) return;
         setState((s) => ({ ...s, status: "failed", error: sentence(error) }));
       },
     );
@@ -475,26 +476,23 @@ export function useRiver(start?: RiverFocus, queries = true, asks = false): Rive
     };
   }, [loadDomains]);
 
-  // This device's domains changed, as when it was just paired: other drives are read, and a map of the same
-  // stays as it is. A change that came while they were being read is looked at after that.
+  // A map that shows no drive reads them again when this device's domains change, as when it was just paired. A
+  // change that comes while they are being read is looked at after that. A map that shows a drive stays as it is.
   const moved = useRef(false);
-  const lookAgain = useCallback(() => {
-    moved.current = false;
-    client.call("app.domains", {}).then(({ domains }) => {
-      const now = latest.current;
-      if (!live.current) return;
-      if (now.status === "loading") moved.current = true;
-      else if (drivesKey(domains) !== drivesKey(now.domains)) loadDomains();
-    }, logFailure("journey.domainsMoved"));
-  }, [client, loadDomains]);
+  const none = state.atlas === null;
   const reading = state.status === "loading";
   useEffect(() => {
-    if (!reading && moved.current) lookAgain();
+    const again = () => {
+      moved.current = false;
+      loadDomains();
+    };
+    if (!none) moved.current = false;
+    else if (!reading && moved.current) again();
     return onDomainsMoved(() => {
-      if (latest.current.status === "loading") moved.current = true;
-      else lookAgain();
+      if (none && !reading) again();
+      else moved.current = none;
     });
-  }, [reading, lookAgain]);
+  }, [none, reading, loadDomains]);
 
   // One watch per drive (and per Retry, which reopens it: a watch refused while the graph was not
   // here stays closed otherwise): an event re-reads the current frame in place; an end reopens it

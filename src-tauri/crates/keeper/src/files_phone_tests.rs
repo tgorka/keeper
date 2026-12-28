@@ -549,6 +549,40 @@ fn a_round_goes_on_until_nothing_changes_any_more() {
     assert_eq!(chain("done"), (1, 0));
 }
 
+/// Review of ecaf3bd91: a round that sent what waited and failed after it has changed the queue, and
+/// is followed by one more. The next one fails as well, changes nothing, and ends it.
+#[test]
+fn a_round_that_sent_something_and_then_failed_goes_on() {
+    let world = World::new();
+    world.folder("10-notes");
+    let (replica, files, state) = fresh_files(&world, "phone.1");
+    let data_dir = TempDir::new().expect("data_dir");
+    let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
+    let drive_id = files.reference(DRIVE).drive_id();
+    let folder =
+        assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id).expect("folder");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(100);
+    std::fs::create_dir_all(folder.join("10-notes")).expect("the vault");
+    replica.set_online(false);
+    world.store.set_reachable(false);
+    std::fs::write(folder.join("10-notes/new.md"), "line A\n").expect("saved");
+    while phone_round(&files, &mut wb).goes_on {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert_eq!(files.pending().expect("the queue").len(), 1, "it waits");
+
+    replica.set_online(true);
+    world.store.set_reachable(true);
+    keeper_testkit::break_table(&Layout::under(state.path()).local_db, "seen");
+    let ran = phone_round(&files, &mut wb);
+    assert_ne!(ran.failed, NOTHING);
+    assert_eq!(files.pending().expect("the queue").len(), 0, "it was sent");
+    assert!(ran.goes_on);
+    let ran = phone_round(&files, &mut wb);
+    assert_ne!(ran.failed, NOTHING);
+    assert!(!ran.goes_on);
+}
+
 /// A device that was just paired is linked before its drives' rows are there.
 #[test]
 fn the_drives_of_a_paired_device_arrive_after_its_link() {

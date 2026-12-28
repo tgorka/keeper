@@ -256,13 +256,15 @@ pub(crate) async fn follow(
     let mut wakes = Wakes::new(pace);
     let mut running = None;
     let mut theirs = belongs(&hq);
-    // Whether something changed since the last look at what has arrived, and when that was.
-    let mut stirred = true;
+    // The last change that was seen, whether one came since the last look at what has arrived, and
+    // when that was.
+    let mut seen: Option<u64> = None;
+    let mut stirred = false;
     let mut looked: Option<Instant> = None;
     loop {
-        // What came while something below was waited for counts as well.
-        stirred |= changes.has_changed().unwrap_or(false);
-        changes.borrow_and_update();
+        // One read, by its number: what came while something below was waited for counts as well.
+        let change = *changes.borrow_and_update();
+        stirred |= seen.replace(change) != Some(change);
         let now = belongs(&hq);
         if now != theirs {
             theirs = now;
@@ -291,7 +293,6 @@ pub(crate) async fn follow(
                 if changed.is_err() {
                     return;
                 }
-                stirred = true;
             }
             Some(why) = wanted.recv() => wakes.wanted = Some(why),
             () = until(look) => {

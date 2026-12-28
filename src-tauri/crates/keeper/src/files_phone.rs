@@ -175,11 +175,11 @@ pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> Ran {
         Err(error) => ran.fail(error.to_string()),
     }
     let mut own: HashSet<(String, String)> = HashSet::new();
+    let mut more = false;
     match files.write_back(wb) {
         Ok(report) => {
             let settles = wb.next_settle_ms(crate::files_ipc::now_epoch_ms());
-            ran.goes_on =
-                wb.wait(Duration::ZERO) || settles.is_some() || waited != files.pending().ok();
+            more = wb.wait(Duration::ZERO) || settles.is_some();
             for drive in report.drives {
                 let waiting = drive.problems.iter().filter(|line| line.problem.waits());
                 let saves = waiting
@@ -196,6 +196,8 @@ pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> Ran {
         }
         Err(error) => ran.fail(error.to_string()),
     }
+    // Asked of a round that failed, too: it may have sent something before.
+    ran.goes_on = more || waited != files.pending().ok();
     for (at, sentence) in modified {
         if !own.contains(&at) {
             ran.fail(sentence);
