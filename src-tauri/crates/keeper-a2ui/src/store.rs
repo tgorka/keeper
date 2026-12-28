@@ -206,7 +206,7 @@ impl Live {
     }
 
     /// Whether that is what a saved state says.
-    fn from_saved(&self) -> Option<bool> {
+    fn shows_saved(&self) -> Option<bool> {
         self.row.origins.saved.is_some().then_some(true)
     }
 }
@@ -924,7 +924,7 @@ fn full_batch(
         unheard: live.unheard().then_some(true),
         turn,
         origin: live.origin(),
-        from_saved: live.from_saved(),
+        from_saved: live.shows_saved(),
     }
 }
 
@@ -1893,7 +1893,7 @@ impl Store {
                 unheard: live.unheard().then_some(true),
                 turn: batch_turn,
                 origin: live.origin(),
-                from_saved: live.from_saved(),
+                from_saved: live.shows_saved(),
             }
         };
         let output = SurfaceUpsertOutput {
@@ -2983,7 +2983,7 @@ impl Store {
                 unheard: live.unheard().then_some(true),
                 turn: batch_turn,
                 origin: live.origin(),
-                from_saved: live.from_saved(),
+                from_saved: live.shows_saved(),
             }
         } else {
             full_batch(&live, state, self.catalogs, batch_turn)
