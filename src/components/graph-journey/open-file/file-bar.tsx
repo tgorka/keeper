@@ -206,7 +206,33 @@ export function FileBar(props: FileBarProps) {
       window.removeEventListener("pointercancel", again, true);
     };
   }, [still]);
-  const { bar, more } = fitControls(allControls, space, ways === WAYS);
+  // The text comes later than the bar, and with it its views and who else is in it. The frame's own
+  // controls stand behind all that, beside More: there nothing pushes them from under a finger. And what
+  // was in the bar when it was pressed stays until the press is over.
+  const pressing = useRef(false);
+  const stood = useRef<ReadonlySet<string>>(new Set());
+  const fitted = fitControls(allControls, space, ways === WAYS);
+  const isFrames = ({ id }: FileControl) => frameControls.some((one) => one.id === id);
+  const stays = ({ id }: FileControl) => pressing.current && stood.current.has(id);
+  const bar = fitted.bar.filter((one) => !isFrames(one));
+  const frames = frameControls.filter((one) => fitted.bar.includes(one) || stays(one));
+  const more = fitted.more.filter((one) => !stays(one));
+  if (!pressing.current) stood.current = new Set(frames.map(({ id }) => id));
+  const onPointerDown = () => {
+    if (pressing.current) return;
+    pressing.current = true;
+    const over = () => {
+      window.removeEventListener("pointerup", over, true);
+      window.removeEventListener("pointercancel", over, true);
+      // The click comes after it.
+      setTimeout(() => {
+        pressing.current = false;
+        again();
+      });
+    };
+    window.addEventListener("pointerup", over, true);
+    window.addEventListener("pointercancel", over, true);
+  };
   /** The viewer hears its own keys; with the focus up here they are heard for it. */
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
@@ -252,6 +278,7 @@ export function FileBar(props: FileBarProps) {
       data-room={room}
       inert={said.modal === true}
       onKeyDown={onKeyDown}
+      onPointerDownCapture={onPointerDown}
     >
       <div className="journey-file-line">
         <button type="button" className="journey-file-back" onClick={onBack}>
@@ -325,6 +352,9 @@ export function FileBar(props: FileBarProps) {
             </span>
           </Who>
         )}
+        {frames.map((control) => (
+          <BarControl key={control.id} control={control} />
+        ))}
         <button
           ref={moreRef}
           type="button"
