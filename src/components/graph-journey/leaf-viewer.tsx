@@ -40,8 +40,10 @@ import {
   lazy,
   type MouseEvent,
   Suspense,
+  type SyntheticEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -78,6 +80,7 @@ import {
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
+import { followPresses, heldSince } from "@/lib/presses";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -1563,9 +1566,33 @@ export function LeafViewer({
 
   /** What had the focus before the question took it. */
   const askedFrom = useRef<Element | null>(null);
-  useEffect(() => {
-    if (pendingNav !== null) askedFrom.current = document.activeElement;
+  /** When it came, and whether a key went down on it since: what is held since before was no answer. */
+  const askedAtMs = useRef(0);
+  const answered = useRef(false);
+  useEffect(followPresses, []);
+  useLayoutEffect(() => {
+    if (pendingNav === null) return;
+    askedFrom.current = document.activeElement;
+    askedAtMs.current = Date.now();
+    answered.current = false;
   }, [pendingNav]);
+  /** Enter held on what led here goes with the focus to the first button, and would press it. */
+  const onlyAnswers = (event: SyntheticEvent) => {
+    const { nativeEvent: made } = event;
+    if (made instanceof globalThis.KeyboardEvent) {
+      if (made.key !== "Enter" && made.key !== " ") return;
+      if (!made.repeat) {
+        answered.current = true;
+        return;
+      }
+    } else {
+      // A pointer that went down elsewhere presses no button here, and a click without any press is a screen reader's.
+      const byPointer = (made as globalThis.MouseEvent).detail > 0;
+      if (byPointer || answered.current || !heldSince(askedAtMs.current)) return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  };
   const asks = stand?.asks ?? 1;
   useEffect(() => {
     if (pendingNav !== null && asks > 0)
@@ -2389,6 +2416,8 @@ export function LeafViewer({
           role="alertdialog"
           aria-label="Unsaved changes"
           inert={modalLocked}
+          onKeyDownCapture={onlyAnswers}
+          onClickCapture={onlyAnswers}
         >
           <p>You have unsaved changes in “{name}”.</p>
           <button
