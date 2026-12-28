@@ -761,4 +761,19 @@ describe("what follows a saved panel (D-125)", () => {
     expect(folderNode.active).toBe(false);
     expect(cookie()).toBe("");
   });
+
+  it("treats deleting an already-archived or gone node as done, while a refusal on an active node returns false", async () => {
+    const { graph, place, save } = begin();
+    const { state } = await save("First sweep");
+    const id = graph.nodeAt(state.path)?.id ?? "";
+    // Real refusal while node is still active: returns false.
+    graph.setMood("refuse");
+    expect(await nodeChanged(graph.client, place, id, "gone")).toBe(false);
+    // Already archived: archive_node refuses, told() sees archived -> returns true.
+    graph.setMood("well");
+    expect(await nodeChanged(graph.client, place, id, "gone")).toBe(true);
+    expect(await nodeChanged(graph.client, place, id, "gone")).toBe(true);
+    // Already gone (NOT_FOUND): archive_node refuses, told() sees null -> returns true.
+    expect(await nodeChanged(graph.client, place, "node-does-not-exist", "gone")).toBe(true);
+  });
 });

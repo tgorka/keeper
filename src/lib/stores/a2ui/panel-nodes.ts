@@ -615,13 +615,11 @@ async function applyNodeChange(
       : { kind: "set_title", node_id: id, title: to.title };
   if ((await graph.edit(edit)) !== null) return true;
   if (!owner.still()) return false;
-  // Real Rust refuses set_title when the node already holds that title: not a failure.
-  if (to !== "gone") {
-    const seen = await graph.told(id);
-    if (!owner.still()) return false;
-    if (seen !== null && seen.title === to.title.trim()) return true;
-  }
-  return false;
+  // Real Rust refuses set_title when the node already holds that title, and archive_node when already archived/gone.
+  const seen = await graph.told(id);
+  if (!owner.still()) return false;
+  if (to === "gone") return seen === null || seen.lifecycle !== "active";
+  return seen !== null && seen.title === to.title.trim();
 }
 
 /**

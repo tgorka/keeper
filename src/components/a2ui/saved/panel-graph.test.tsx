@@ -664,4 +664,27 @@ describe("a saved panel in the graph, through the window", () => {
       expect(graph.links.filter(([from]) => from === fourthId)).toEqual([[fourthId, REEDS]]),
     );
   });
+
+  it("says nothing of the graph when deleting a state whose node is already archived, and still warns on a real refusal", async () => {
+    await strip();
+    await save("Dawn");
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    const node = nodeOf("Dawn");
+    if (!node) throw new Error("missing node");
+    // Archived on the map before the list refreshes (row.node is stale/null).
+    node.active = false;
+    await more("Dawn");
+    await press("Delete");
+    const notice = await screen.findByText(/“Dawn” is deleted from Harbor\./);
+    expect(notice).not.toHaveTextContent("The graph still shows it.");
+
+    // Real refusal on an active node still warns the person.
+    await save("Dusk");
+    await waitFor(() => expect(nodeOf("Dusk")?.active).toBe(true));
+    graph.setMood("refuse");
+    await more("Dusk");
+    await press("Delete");
+    const refused = await screen.findByText(/“Dusk” is deleted from Harbor\./);
+    expect(refused).toHaveTextContent("The graph still shows it.");
+  });
 });
