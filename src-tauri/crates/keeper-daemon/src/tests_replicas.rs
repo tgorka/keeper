@@ -1166,3 +1166,37 @@ fn principal_cache_avoids_polling_and_preserves_signed_in_on_mid_run_lock() {
     crate::state::bump_preview_consent_generation();
     assert_eq!(reader(), Ok(AccountPrincipalState::SignedOut));
 }
+
+/// Story 0.6: if the keyring locks in the narrow window between preflight
+/// answering `Ready` and `Hq::start()` reading the pairing, `DaemonHq::start()`
+/// publishes `KeyringClosed`, loops back into quiet `retried()`, and opens
+/// `Paired` once the keyring answers again instead of exiting the start task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_lock_between_preflight_and_start_loops_back_to_retry_and_recovers() {
+    use keeper_hq_client::vm::HqPhase;
+
+    let _warnings = capture();
+    // Read 0 (preflight): Ready; Read 1 (Hq::start()): Keychain error (re-locked);
+    // Read 2 (retried()): Ready; Read 3 (Hq::start()): Paired.
+    let secrets = Scripted::new(vec![paired(), silent(), paired()]);
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets) as Arc<dyn Secrets>);
+    hq.start(|| {});
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            hq.hq().status().borrow().phase == HqPhase::Paired
+        })
+        .await,
+        "must loop back into quiet retry after narrow re-lock and recover to Paired"
+    );
+    assert!(
+        secrets.reads() >= 4,
+        "expected preflight + failed start + retry + recovered start, got {}",
+        secrets.reads()
+    );
+    assert_eq!(
+        secrets.prompts(),
+        1,
+        "only the initial preflight may prompt; recovery retries stay quiet"
+    );
+    hq.shutdown().await;
+}

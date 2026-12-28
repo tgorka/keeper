@@ -4709,6 +4709,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "command-fds",
+ "dbus",
  "dbus-secret-service",
  "dirs 6.0.0",
  "fs4",

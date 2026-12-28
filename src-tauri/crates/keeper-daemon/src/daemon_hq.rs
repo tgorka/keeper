@@ -943,40 +943,75 @@ impl DaemonHq {
         let this = self.clone();
         let task = tokio::spawn(async move {
             let first = this.checked(true).await;
-            if let Some((Preflight::Silent(why), server)) = first {
-                this.hq.mark_keyring_closed(server, why);
-                this.ready.store(true, Ordering::Release);
-                ended();
-                if !this.retried().await {
+            let mut announced_ready = false;
+            let mut need_retry = match first {
+                Some((Preflight::Silent(why), server)) => {
+                    this.hq.mark_keyring_closed(server, why);
+                    this.ready.store(true, Ordering::Release);
+                    ended();
+                    announced_ready = true;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    // Stopped, or the check did not finish.
+                    if !*this.stopping.borrow() {
+                        this.hq.mark_holder_failed();
+                    }
+                    this.ready.store(true, Ordering::Release);
+                    ended();
                     return;
                 }
-                tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
-            } else if first.is_none() {
-                // Stopped, or the check did not finish.
-                if !*this.stopping.borrow() {
-                    this.hq.mark_holder_failed();
+            };
+            loop {
+                if need_retry {
+                    if !this.retried().await {
+                        return;
+                    }
+                    tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
                 }
-                this.ready.store(true, Ordering::Release);
-                ended();
-                return;
-            }
-            // Under the gate: a shutdown that came first is honoured, and one
-            // that comes now waits for this start, then closes what it opened.
-            let gate = this.gate.lock().await;
-            if *gate {
-                return;
-            }
-            match this.hq.start().await {
-                Ok(()) => {
-                    tracing::info!(target: "keeper::daemon", "keeper's background service opened this device's domains");
+                // Under the gate: a shutdown that came first is honoured, and one
+                // that comes now waits for this start, then closes what it opened.
+                let gate = this.gate.lock().await;
+                if *gate {
+                    return;
                 }
-                Err(error) => {
-                    tracing::warn!(target: "keeper::daemon", %error, "keeper's background service could not start its agents server");
+                let started = this.hq.start().await;
+                drop(gate);
+                match started {
+                    Ok(()) => {
+                        tracing::info!(target: "keeper::daemon", "keeper's background service opened this device's domains");
+                        this.ready.store(true, Ordering::Release);
+                        ended();
+                        return;
+                    }
+                    Err(keeper_hq_client::HqError::Core(CoreError::Platform(
+                        PlatformError::Keychain(why),
+                    ))) => {
+                        // The keyring re-locked or restarted between preflight
+                        // and `Hq::start()`: keep `KeyringClosed`, make sure
+                        // startup does not block, and loop back into quiet
+                        // retries until the keyring answers again.
+                        let server = keeper_core::registry::get_agents_server_url(&this.data_dir)
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| ServerUrl::parse(&raw).ok().flatten());
+                        this.hq.mark_keyring_closed(server, why);
+                        if !announced_ready {
+                            this.ready.store(true, Ordering::Release);
+                            ended();
+                            announced_ready = true;
+                        }
+                        need_retry = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "keeper::daemon", %error, "keeper's background service could not start its agents server");
+                        this.ready.store(true, Ordering::Release);
+                        ended();
+                        return;
+                    }
                 }
             }
-            drop(gate);
-            this.ready.store(true, Ordering::Release);
-            ended();
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }

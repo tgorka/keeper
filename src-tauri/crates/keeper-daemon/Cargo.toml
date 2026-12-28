@@ -137,6 +137,7 @@ ts-rs = { workspace = true }
 # keeperd's keychain port and keeper's window's (story E05 S1, D-2 as the
 # security review amended it): one rule over the Secret Service and keyutils.
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus = { workspace = true }
 dbus-secret-service = { workspace = true }
 # The one keychain rule of keeper's window and keeperd (`src/linux_secrets.rs`,
 # E05 S1 security review): the Secret Service, and keyutils beside it.
