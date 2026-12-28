@@ -12259,8 +12259,13 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       }),
     ].filter((row) => !removedRecordings.has(row.sessionId));
     // By where they lie, as the archive does: only the drives' talk is in a drive.
-    const { folders } = (payload.filter ?? {}) as { folders?: { stay: boolean; of: string[] } };
+    const { folders, query = "" } = (payload.filter ?? {}) as {
+      folders?: { stay: boolean; of: string[] };
+      query?: string;
+    };
     const kept = rows.filter((row) => {
+      const said = `${row.title ?? ""} ${row.relativePath}`.toLowerCase();
+      if (!said.includes(query.toLowerCase())) return false;
       const drive = talk.includes(row) ? RECORDING_MOCK_PROFILES[1].id : "";
       return !folders || folders.of.includes(`${drive}/${row.relativePath}`) === folders.stay;
     });

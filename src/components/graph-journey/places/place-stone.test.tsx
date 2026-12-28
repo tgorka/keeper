@@ -1387,6 +1387,16 @@ describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-0
     expect(cancel).toHaveBeenCalledTimes(3);
   });
 
+  it("gives the focus back to the act that opened a sub-view, as to a row", () => {
+    const find: PlaceAct = { id: "find", label: "Find", run: () => null };
+    const list = place("recordings", { acts: [find] });
+    const { redraw } = stone(
+      place("recordings", { acts: [], rows: [], crumb: "Find", cancel: () => {} }),
+    );
+    redraw({ ...list, face: { ...list.face, returnTo: { row: "find", top: 0, seq: 1 } } });
+    expect(screen.getByRole("button", { name: "Find" })).toHaveFocus();
+  });
+
   it("restores focus, scroller scrollTop, and body scrollTop via returnTo when leaving a crumb sub-view", () => {
     const cancel = vi.fn();
     const rows: PlaceRow[] = [

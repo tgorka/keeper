@@ -1172,7 +1172,10 @@ function Stone({
       if (scroller != null) scroller.scrollTop = top;
       if (body.current !== null) body.current.scrollTop = bodyTop;
       const by = CSS.escape(targetRow);
-      const rowEl = stone.current?.querySelector<HTMLElement>(`[data-place-row="${by}"]`);
+      // An act opens such a view too: then the focus is that act's again.
+      const rowEl = stone.current?.querySelector<HTMLElement>(
+        `[data-place-row="${by}"], [data-act="${by}"]`,
+      );
       if (rowEl != null) {
         rowEl.focus({ preventScroll: true });
       } else {

@@ -20,6 +20,7 @@ import {
   IDLE_POLL_MS,
   lengthOf,
   levelOf,
+  loadRecordingsStoneBody,
   RecordingsPlace,
   type RecordingsState,
   recordingsVm,
@@ -29,6 +30,7 @@ import {
 } from "./recordings";
 import { type NewRecordingState, newRecording, RecordingsCreate } from "./recordings-create";
 import { LIST_STANDS_MS } from "./recordings-saved";
+import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
 
 const NOW = Date.UTC(2026, 11, 22, 14, 0);
 const ROOT = "/home/ada/tgdrive/40-media/recordings";
@@ -144,7 +146,9 @@ const deeds = () => ({
   finish: vi.fn(async () => null),
   dismiss: vi.fn(async () => null),
   reveal: vi.fn(async () => null),
-  openAll: vi.fn(() => null),
+  find: vi.fn(() => null),
+  back: vi.fn(),
+  leave: vi.fn(),
   only: vi.fn(),
 });
 
@@ -225,7 +229,7 @@ describe("what Recordings says", () => {
 
     const some = here({ saved: { rows: [hit("a"), hit("b")], total: 12 }, archive: true });
     expect(some.reading).toEqual({ tone: "quiet", text: "12 saved" });
-    expect(acts(some)).toEqual(["new*", "all"]);
+    expect(acts(some)).toEqual(["new*", "find"]);
     expect(some.face.note).toBe("The 2 newest of 12.");
     // The stone's own switch counts what is listed: it is told that this is not all.
     expect(some.face.total).toBe(12);
@@ -388,8 +392,28 @@ describe("what Recordings says", () => {
 
   it("offers nothing new while no fill says what could be", () => {
     const place = here({ create: null, saved: { rows: [hit("a")], total: 1 }, archive: true });
-    expect(acts(place)).toEqual(["all"]);
+    expect(acts(place)).toEqual(["find"]);
     expect(place.face.lead).toBeNull();
+  });
+
+  it("puts the archive with its search in place of the list, and one that runs beside it (E03-REQ-06)", () => {
+    const does = deeds();
+    const saved = { rows: [hit("a")], total: 9_000 };
+    const found = here({ saved, archive: true, finds: true, do: does });
+    expect(found.face).toMatchObject({ crumb: "Find", acts: [], rows: [], links: [] });
+    expect(found.face.body).toBe(loadRecordingsStoneBody);
+    expect(found.reading.text).toBe("9,000 saved");
+    found.face.cancel?.();
+    expect(does.back).toHaveBeenCalledOnce();
+    // It stays in sight, and is finished from there.
+    const live = here({ saved, archive: true, finds: true, status: LIVE });
+    expect(live.face.crumb).toBe("Find");
+    expect(acts(live)).toEqual(["pause", "finish*"]);
+    expect(live.face.note).toBe("A recording runs.");
+    // What a new one asks has the stone, and where keeper has no archive there is nothing to find in.
+    const ask = { title: "", profileId: null, sourceId: null, systemAudio: false };
+    expect(here({ saved, archive: true, finds: true, ask }).face.crumb).toBeUndefined();
+    expect(here({ saved, finds: true }).face.crumb).toBeUndefined();
   });
 
   it("says no drive's name before it is known which it is", () => {
@@ -1115,6 +1139,60 @@ describe("the Recordings feed", () => {
     await pass(IDLE_POLL_MS);
     expect(place()?.reading.tone).toBe("live");
     stop();
+  });
+
+  describe("the archive with its search (E03-REQ-06)", () => {
+    beforeEach(() => {
+      archive = [hit("walk")];
+      capabilitiesStore.setState({
+        capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, recording: true },
+        hydrated: true,
+      });
+    });
+    /** Its own stone stands in the river, which this test does not draw. */
+    const onItsStone = () => {
+      const stone = document.createElement("div");
+      stone.dataset.placeStone = ID;
+      document.body.append(stone);
+      return () => stone.remove();
+    };
+
+    it("opens on the stone, and stays while one that began elsewhere runs", async () => {
+      const gone = onItsStone();
+      render(<Fills />);
+      await pass(0);
+      await press("find");
+      expect(place()?.face.crumb).toBe("Find");
+      session = LIVE;
+      await pass(IDLE_POLL_MS);
+      expect(place()?.face.crumb).toBe("Find");
+      expect(place()?.face.acts.map(({ id }) => id)).toEqual(["pause", "finish"]);
+      gone();
+    });
+
+    it("goes back to the act it was opened by, and is forgotten with the stone", async () => {
+      const gone = onItsStone();
+      render(<Fills />);
+      await pass(0);
+      await press("find");
+      act(() => place()?.face.cancel?.());
+      expect(place()?.face.crumb).toBeUndefined();
+      expect(place()?.face.returnTo).toMatchObject({ row: "find" });
+      await press("find");
+      act(() => place()?.face.onLeave?.());
+      expect(place()?.face).toMatchObject({ returnTo: null });
+      expect(place()?.face.crumb).toBeUndefined();
+      gone();
+    });
+
+    it("leads from a folder's strip to its own stone, for a strip has no room for it", async () => {
+      render(<Fills />);
+      await pass(0);
+      await press("find");
+      expect(place()?.face.crumb).toBeUndefined();
+      expect(requestedPlaceStore.getState().placeId).toBe(ID);
+      resetRequestedPlaceForTest();
+    });
   });
 
   it("closes the question when one is started elsewhere, and it stays closed after that one", async () => {

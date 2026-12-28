@@ -32,6 +32,7 @@ import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useTelemetryReadiness } from "@/hooks/use-telemetry";
 import { useWebviewGuard } from "@/hooks/use-webview-guard";
 import { logFailure } from "@/lib/failure";
+import { forgetWhatGoesWithTheLock } from "@/lib/goes-with-the-lock";
 import {
   encryptionPosture,
   firstRunSetupDone,
@@ -166,6 +167,8 @@ function App() {
 
 function UnlockedApp() {
   useCloseReport();
+  // It goes as the window locks, and with it what is held in memory alone.
+  useEffect(() => forgetWhatGoesWithTheLock, []);
   useEffect(() => {
     // App is a different document: any former study recorder and its transport are gone.
     // Retry stale disclosure only here, never before the study's synchronous network fence.

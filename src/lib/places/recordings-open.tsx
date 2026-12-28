@@ -485,9 +485,12 @@ const isKept = (one: SavedRecording): one is Kept =>
 
 export function RecordingsOpen({ opened }: Partial<NodeSlotProps>) {
   // As it was when it was opened: the list is read again under it, and may have let go of it.
-  const [recording] = useState(() =>
-    recordingsHere.getState().listed.find(({ sessionId }) => sessionId === opened?.id),
-  );
+  const [recording] = useState(() => {
+    const { found, listed } = recordingsHere.getState();
+    return [...(found === null ? [] : [found]), ...listed].find(
+      ({ sessionId }) => sessionId === opened?.id,
+    );
+  });
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-auto p-3 text-sm">
       {recording === undefined ? (
