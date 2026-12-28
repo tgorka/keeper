@@ -1540,6 +1540,14 @@ impl FilesReplica {
         *self.slow.lock().unwrap_or_else(PoisonError::into_inner) = Some(work);
     }
 
+    /// Whether the server is still at work on a request it has not answered
+    /// ([`FilesReplica::slow_next`]).
+    #[must_use]
+    pub fn is_at_work(&self) -> bool {
+        let at_work = self.at_work.lock().unwrap_or_else(PoisonError::into_inner);
+        !at_work.is_empty()
+    }
+
     /// While `late`, a round brings everything but the drives' entries, as
     /// one does whose drive follows in the next: a receipt may be here before
     /// the row it speaks of.

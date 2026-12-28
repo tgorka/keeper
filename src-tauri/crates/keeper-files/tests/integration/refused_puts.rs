@@ -15,6 +15,7 @@ use keeper_files::local::Probes;
 use keeper_files::queue::{Pending, PendingBody, PendingOp};
 use keeper_files::writeback::{WriteBack, WriteBackProblem, WriteBackReport, FAILED_SENTENCE};
 use keeper_files::{Dropped, Files, Layout, PutOutcome, Target};
+use keeper_files_api::caller::Caller;
 use keeper_files_api::rows::{Entry, Lifecycle};
 use keeper_folder::platform::OpenFileState;
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -287,9 +288,18 @@ impl Device {
         self.write(name, bytes);
         self.replica.slow_next(Duration::ZERO);
         let _ = self.pass();
-        std::thread::sleep(Duration::from_millis(50));
+        self.server_is_done();
         let queued = self.queued(bytes);
         assert!(queued["body"].is_null(), "stored and sent: {queued}");
+    }
+
+    /// Wait until the server has done what it was not heard to do.
+    fn server_is_done(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.replica.is_at_work() {
+            assert!(Instant::now() < end, "the server is still at work");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// `name` saved with `bytes` while nobody is reached.
@@ -678,26 +688,60 @@ fn an_unknown_answer_is_settled_under_its_own_request_alone() {
     let world = World::new();
     let dev = device(&world);
     let id = dev.holding(&world, &[("a.txt", b"a1")]).remove(0);
+    // The server is at work on the first sending until the test ends that.
+    let sent = Arc::new(Mutex::new(None::<Value>));
+    let (first, slow) = (Arc::clone(&sent), sha(b"a2"));
+    dev.door(Box::new(move |_, params| {
+        if !params.to_string().contains(&slow) {
+            return None;
+        }
+        let mut first = first.lock().expect("first");
+        if first.is_none() {
+            *first = Some(params.clone());
+            return Some(ReplicaError::Unheard {
+                code: "transport.timeout".to_owned(),
+                message: "timed out".to_owned(),
+                retryable: true,
+            });
+        }
+        Some(ReplicaError::Remote {
+            code: "operation.forbidden".to_owned(),
+            message: "outcome_unresolved".to_owned(),
+            retryable: false,
+        })
+    }));
     dev.write("a.txt", b"a2");
-    dev.replica.slow_next(Duration::from_millis(900));
-    let started = Instant::now();
     let _ = dev.pass();
     dev.saved_offline(&world, "a.txt", b"a3");
     let _ = dev.asked_for(b"a2");
     let request = dev.queued(b"a2")["request_id"].clone();
     let mut asked = Vec::new();
-    while started.elapsed() < Duration::from_millis(700) {
+    for _ in 0..5 {
         let _ = dev.pass();
         asked.extend(dev.asked_for(b"a2"));
         dev.advance(11 * MINUTE);
     }
-    assert!(!asked.is_empty());
+    assert_eq!(asked.len(), 5, "with every pass");
     assert!(asked
         .iter()
         .all(|one| Some(one.as_str()) == request.as_str()));
     assert_eq!(dev.queue().len(), 2, "neither is over");
     assert!(world.holds(&id, b"a1"), "nothing went past it");
-    std::thread::sleep(Duration::from_millis(500));
+    let ana = Caller::Person {
+        actor_id: "ana".to_owned(),
+        role: Role::Editor,
+        domain_person: false,
+    };
+    let params = sent
+        .lock()
+        .expect("sent")
+        .take()
+        .expect("the first sending");
+    world
+        .server
+        .command(&ana, "ana.1", "files.put", params)
+        .expect("accepted in the end");
+    dev.door(nobody());
     for _ in 0..2 {
         let _ = dev.pass();
     }
@@ -720,7 +764,7 @@ fn a_new_request_that_was_not_heard_of_is_never_given_up() {
     dev.advance(MINUTE);
     dev.replica.slow_next(Duration::ZERO);
     let _ = dev.pass();
-    std::thread::sleep(Duration::from_millis(50));
+    dev.server_is_done();
     assert!(world.holds(&id, b"a2"), "accepted, and not heard of");
     dev.saved_offline(&world, "a.txt", b"a3");
     let _ = dev.pass();
