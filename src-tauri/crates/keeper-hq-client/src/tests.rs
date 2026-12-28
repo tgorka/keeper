@@ -771,7 +771,12 @@ async fn a_copy_that_does_not_open_stays_when_its_drive_is_left() {
     std::fs::write(&path, &whole).expect("mended");
     *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
     until_asked_again("it opens", || linked(&hq, "alpha")).await;
-    assert!(!hq.domains().borrow().is_left_unopened("alpha"));
+    assert!(!lock(&hq.inner).domains.is_left_unopened("alpha"));
+    // It is published a moment after the drive has linked.
+    until("no longer left", || {
+        !hq.domains().borrow().is_left_unopened("alpha")
+    })
+    .await;
     assert!(hq
         .sources()
         .iter()
