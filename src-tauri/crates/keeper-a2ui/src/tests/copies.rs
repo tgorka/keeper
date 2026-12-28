@@ -90,7 +90,7 @@ fn a_step_leaves_a_copy_that_is_the_way_back() {
     assert_eq!(schema(&copy), 7);
     assert!(schema(&db) > 7);
     assert!(!file(dir.path(), "a2ui.db.v7.part").exists());
-    draw(&store, "orders-2", "Drawn after the step");
+    draw(&store, "orders_2", "Drawn after the step");
     drop(store);
 
     // The way back: no keeper runs, and the copy takes the file's place.
@@ -259,7 +259,7 @@ fn a_copy_goes_with_what_the_person_removes() {
         let theirs = file(dir.path(), "a2ui.db.v99");
         std::fs::write(&theirs, b"set aside").expect("a file");
         let store = open(dir.path(), &clock);
-        draw(&store, "orders-2", "What an agent draws removes nothing");
+        draw(&store, "orders_2", "What an agent draws removes nothing");
         assert!(copy.exists());
 
         // It cannot be removed at first.
