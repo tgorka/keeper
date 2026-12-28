@@ -35,7 +35,13 @@ pub struct Told {
 /// left out before still is.
 pub fn rules(drive: &Drive, db: &Connection, last: Option<&SearchDoc>) -> Result<Told, Trouble> {
     let found = match said(drive.source.replica.as_ref()) {
-        Said::Nothing => drive.default.as_deref().map_or(Said::Nothing, said),
+        Said::Nothing => match drive.default.as_deref() {
+            Some(default) => said(default),
+            None if drive.is_default_away => {
+                Said::Unsure("the general domain cannot be read here".to_owned())
+            }
+            None => Said::Nothing,
+        },
         own => own,
     };
     let kept = store::get(db, LAST)?;

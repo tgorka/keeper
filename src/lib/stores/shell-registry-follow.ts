@@ -6,7 +6,8 @@
  * module's River view). The shell tells the main page through `shell_registry_follow`; each tick
  * reads `shell_registry` again. Reads are single-flight with one trailing read, so a burst is at most
  * two reads and an older answer never lands after a newer one. When the view on screen left the
- * registry, the shell falls back to its default view (the Inbox).
+ * registry, the shell falls back to its default view (the Inbox). One that no registry lists did not
+ * leave it: the conversation (`COMPANION_VIEW`) is the shell's own, and somebody may be writing there.
  */
 import { domainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
@@ -21,13 +22,13 @@ export const DEFAULT_VIEW = "inbox";
 let reading = false;
 let trailing = false;
 
-/** Mirror `vm`, and leave a view that is not in it for the default one. */
+/** Mirror `vm`, and leave a view that it had before and has no more for the default one; the first one leaves any it does not have. */
 function apply(vm: ShellRegistryVm): void {
-  shellRegistryStore.getState().applyRegistry(vm);
-  const view = primaryViewStore.getState().view;
-  if (!vm.views.some((entry) => entry.id === view)) {
-    primaryViewStore.getState().setView(DEFAULT_VIEW);
-  }
+  const { registry: before, applyRegistry } = shellRegistryStore.getState();
+  applyRegistry(vm);
+  const { view, setView } = primaryViewStore.getState();
+  const has = ({ views }: ShellRegistryVm) => views.some(({ id }) => id === view);
+  if (!has(vm) && (before === null || has(before))) setView(DEFAULT_VIEW);
 }
 
 /**

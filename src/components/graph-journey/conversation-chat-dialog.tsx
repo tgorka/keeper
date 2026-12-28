@@ -3,8 +3,10 @@
  * C2-REQ-17): loads `CompanionChat` lazily through `shell.conversation.chat()`, with the focus and
  * Escape rules of its sibling dialogs.
  */
+
 import { Loader2, MessageSquare, X } from "lucide-react";
 import { type ComponentType, useEffect, useId, useRef, useState } from "react";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { sentenceOf } from "./core-sentence";
 import type { JourneyActionDialogProps, JourneyActionRequest } from "./journey-action-dialog";
@@ -42,6 +44,7 @@ function Opened({
   onClose(): void;
 }) {
   const id = useId();
+  const dialog = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const [Chat, setChat] = useState<ComponentType<ConversationChatProps> | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -57,16 +60,7 @@ function Opened({
     };
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
+  useEffect(() => dialogEscape(dialog, onClose), [onClose]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` retries loading the lazy chunk.
   useEffect(() => {
@@ -89,6 +83,7 @@ function Opened({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

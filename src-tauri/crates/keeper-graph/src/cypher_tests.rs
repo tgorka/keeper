@@ -2256,6 +2256,7 @@ async fn a_query_starts_from_what_the_real_index_finds() {
         server: SERVER.to_owned(),
         source: w.source(),
         default: None,
+        is_default_away: false,
         file: w._dir.path().join("graph.search"),
         texts: Arc::new(NoTexts),
         embedder: Some(Arc::new(Model)),

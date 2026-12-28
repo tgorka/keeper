@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use keeper_accounts_api::DomainKind;
 use keeper_ports::{Replica, Source};
 use keeper_settings::left_out::{
-    change, is_here, read, rules, saving, NoteRules, SearchLeftOutChange, SearchLeftOutVm,
+    change, has_own, is_here, read, rules, saving, NoteRules, SearchLeftOutChange, SearchLeftOutVm,
 };
 use keeper_settings::publish::Target;
 
@@ -24,6 +24,10 @@ use crate::{lock, sessions, Hq};
 /// Why a drive's list is not changed here yet.
 pub(super) const NOT_HERE: &str =
     "This drive's settings are not on this device yet. They come with its next sync.";
+
+/// Why a drive's list is not changed while the organisation's cannot be read here.
+const DEFAULT_AWAY: &str = "The organisation's list is not on this device now, and this drive \
+     goes by it. It can be changed once it is here.";
 
 /// How long a change waits for the server's word on it, and how often it looks.
 pub(super) const ANSWER: Duration = Duration::from_secs(3);
@@ -116,7 +120,7 @@ impl Hq {
     pub fn search_rules(&self, domain: &str) -> Option<NoteRules> {
         let held = self.domains_held(Some(domain)).pop()?;
         let general = self.general_beside(&held);
-        held.is_here()
+        (held.is_here() && !self.is_default_away(&held))
             .then(|| rules(&held.source, general.as_deref()))
             .flatten()
     }
@@ -131,7 +135,9 @@ impl Hq {
         node: Option<&str>,
     ) -> Option<SearchLeftOutVm> {
         let held = self.domains_held(Some(domain)).pop()?;
-        let refused = if held.is_here() || held.removed {
+        let refused = if self.is_default_away(&held) {
+            None
+        } else if held.is_here() || held.removed {
             let general = self.general_beside(&held);
             let _one = lock(&self.publishing);
             if !self.waiting_write_allowed(
@@ -171,7 +177,16 @@ impl Hq {
         if vm.fixed.is_none() && !held.is_here() {
             vm.fixed = Some(NOT_HERE.to_owned());
         }
+        if vm.fixed.is_none() && self.is_default_away(held) {
+            vm.fixed = Some(DEFAULT_AWAY.to_owned());
+        }
         Some(vm)
+    }
+
+    /// Whether the drive goes by the organisation's list, which this device does
+    /// not hold open now: what it leaves out is not known then, and is not none.
+    fn is_default_away(&self, held: &Held) -> bool {
+        self.organisation_beside(&held.source.database).is_err() && !held.with(has_own)
     }
 
     pub(super) fn general_beside(&self, held: &Held) -> Option<Arc<dyn Replica>> {

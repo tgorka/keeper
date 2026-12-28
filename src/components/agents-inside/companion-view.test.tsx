@@ -201,6 +201,25 @@ describe("the keyboard", () => {
     expect(entry).toHaveFocus();
   });
 
+  it("goes into the client by F6 also while that is on its way, and not behind what covers it", async () => {
+    const cover = document.body.appendChild(document.createElement("div"));
+    cover.getBoundingClientRect = () => SLOT().getBoundingClientRect();
+    await draw();
+    await waitFor(() => expect(inside.vm().state).toBe("ready"));
+    await act(() => new Promise((done) => setTimeout(done, 40)));
+    act(() => row(/^Field guide/).focus());
+    // Behind what covers it there is nothing to go to: the rail is next.
+    key("F6");
+    expect(list()).not.toContainElement(document.activeElement as HTMLElement);
+    act(() => row(/^Field guide/).focus());
+    cover.remove();
+    expect(shown()).toBe(false);
+    key("F6");
+    expect(row(/^Field guide/)).toHaveFocus();
+    await waitFor(() => expect(inside.focused()).toBe(true));
+    expect(shown()).toBe(true);
+  });
+
   it("has keeper's own keys for new, search, needs you, the list and the window", async () => {
     await draw();
     await ready();
