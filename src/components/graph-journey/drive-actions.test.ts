@@ -1456,9 +1456,9 @@ describe("path-based inbox imports and addresses (Story 4.1)", () => {
       "",
       { targetNodeId: "notes" },
     );
-    expect(added.inInbox).toBe(true);
-    expect(added.nodeId).toBe("n-made-0");
-    expect(added.title).toContain("docs.google.com");
+    expect(added?.inInbox).toBe(true);
+    expect(added?.nodeId).toBe("n-made-0");
+    expect(added?.title).toContain("docs.google.com");
     expect(drive.edits()).toEqual([
       {
         kind: "add_entry",
@@ -1473,7 +1473,7 @@ describe("path-based inbox imports and addresses (Story 4.1)", () => {
         target: {
           kind: "new",
           node_kind: "Resource",
-          title: added.title,
+          title: added?.title,
           address: "https://docs.google.com/document/d/1abc/edit",
         },
       },

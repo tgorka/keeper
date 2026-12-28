@@ -21,6 +21,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -102,8 +103,17 @@ export function useActs(): Acts {
   const last = useRef<string | null>(null);
   const [running, setRunning] = useState(NONE);
   const [refusal, setRefusal] = useState<Acts["refusal"]>(null);
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
   const refuse = useCallback((text: string) => {
-    setRefusal((last) => ({ text, at: (last?.at ?? 0) + 1 }));
+    // The stone was left meanwhile: it is said all the same.
+    if (!here.current) toast.message(text);
+    else setRefusal((last) => ({ text, at: (last?.at ?? 0) + 1 }));
   }, []);
   const press = useCallback(
     (key: string, act: PlaceAct) => {

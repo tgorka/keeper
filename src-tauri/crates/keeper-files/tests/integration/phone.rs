@@ -550,7 +550,7 @@ fn s1195_ac10_an_offline_phone_lists_the_three_notes_with_their_node_marks_and_t
     let notes = world.server.mkdir("owner", &world.root, "notes");
     let id_alpha = world.file(&notes, "alpha.md", b"# Alpha");
     let id_beta = world.file(&notes, "beta.md", b"# Beta");
-    let _id_gamma = world.file(&notes, "gamma.md", b"# Gamma");
+    let id_gamma = world.file(&notes, "gamma.md", b"# Gamma");
 
     let node_alpha = world.server.bind_node(&id_alpha, "Resource", "Alpha Note");
     world.server.tag_node(&node_alpha, "shared");
@@ -605,6 +605,12 @@ fn s1195_ac10_an_offline_phone_lists_the_three_notes_with_their_node_marks_and_t
     let gamma = by_name("gamma.md");
     assert_eq!(gamma.node, None);
     assert!(gamma.tags.is_empty());
+
+    // The same, asked of one entry by itself: a file that was just made has none yet.
+    let node_of = |id: &str| phone.files.node_of_entry(id).expect("offline node");
+    assert_eq!(node_of(&id_alpha), alpha.node);
+    assert_eq!(node_of(&id_gamma), None);
+    assert_eq!(node_of("01JF0000000000000000000000"), None);
 }
 
 /// The phone's app container is renamed under keeper (98.1's App Group move,

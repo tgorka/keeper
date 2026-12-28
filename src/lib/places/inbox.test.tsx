@@ -496,6 +496,46 @@ describe("the feed", () => {
     expect(inNotes).toEqual([]);
   });
 
+  it.each([
+    ["before", "files.get"],
+    ["while", "files.move"],
+  ])("moves nothing when it is cancelled %s the move goes out, or says that it went", async (when, held) => {
+    const answer = core.call.getMockImplementation();
+    let go: () => void = () => {};
+    const wait = new Promise<void>((done) => {
+      go = done;
+    });
+    core.call.mockImplementation(async (op, input) => {
+      if (op === held) await wait;
+      return answer?.(op, input);
+    });
+    core.call.mockClear();
+    render(<InboxPlace at={[MINE]} />);
+    await pass();
+    await press(rowOf("Idea"), "elsewhere");
+    act(() => place()?.face.fields?.[0].change("not"));
+    await pass(250);
+    act(() => place()?.face.choices?.[0].choose("n-notes"));
+    let said: unknown;
+    await act(async () => {
+      const filing = Promise.resolve(place()?.face.acts[0].run());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(core.call.mock.calls.some(([op]) => op === held)).toBe(true);
+      place()?.face.cancel?.();
+      go();
+      said = await filing;
+    });
+    await pass();
+    if (when === "before") {
+      expect(said).toBeNull();
+      expect(core.call.mock.calls.some(([op]) => op === "files.move")).toBe(false);
+      expect(inNotes).toEqual([]);
+      return;
+    }
+    expect(said).toBe("“Idea” had already gone to n-notes when you cancelled. Undo takes it back.");
+    expect(rowOf("Idea").acts?.[0].label).toBe("Undo");
+  });
+
   it("lists an item whose file left without the map, and lets the map follow", async () => {
     onMap = ["Idea", "n-gone"];
     core.call.mockClear();
