@@ -107,6 +107,35 @@ export function writeFileConversation(fileLink: string, threadId: string): void 
   writeAll(all);
 }
 
+/** The file has another name since, as the node the map got for it: its conversation goes on under that one. */
+export function carryFileConversation(from: string, to: string): void {
+  const all = readAll();
+  const its = all[from];
+  if (its === undefined || from === to || to.trim() === "") return;
+  delete all[from];
+  const there = all[to];
+  if (there === undefined || there.atMs < its.atMs) all[to] = its;
+  writeAll(all);
+}
+
+/** Of files the map had no node for: their names are none of links (`src/lib/leaf-key.ts`). */
+const WITHOUT_NODE = /^(entry|note) /;
+
+/**
+ * The conversation kept by `keptAs()`, or by a name the file had `before` it had that one: closed before the map got
+ * its node, nobody carried it over. Those names have to be looked up, so only while any is kept so.
+ */
+export async function findFileConversation(
+  keptAs: () => string,
+  before: (() => Promise<readonly string[]>) | undefined,
+): Promise<string | null> {
+  const own = readFileConversation(keptAs());
+  if (own !== null || before === undefined) return own;
+  if (!Object.keys(readAll()).some((name) => WITHOUT_NODE.test(name))) return null;
+  for (const name of await before()) carryFileConversation(name, keptAs());
+  return readFileConversation(keptAs());
+}
+
 export function clearFileConversation(fileLink: string): void {
   if (fileLink.trim() === "") return;
   const all = readAll();

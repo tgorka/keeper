@@ -1073,7 +1073,14 @@ fn answer_with(
             if let Some(ttl_ms) = ttl_ms {
                 files.set_release_ttl(drive, *ttl_ms).map_err(cmd_err)?;
             }
-            Ok(json!({ "drive": drive, "card": view.drive_card(drive).map_err(cmd_err)? }))
+            let mut card = json!(view.drive_card(drive).map_err(cmd_err)?);
+            // How much of the drive is here counts files that a program is told nothing of.
+            if let Some(card) = card.as_object_mut() {
+                for counted in ["materialized", "materializedBytes", "pinned"] {
+                    card.remove(counted);
+                }
+            }
+            Ok(json!({ "drive": drive, "card": card }))
         }
         Command::Check {
             drive,
@@ -1135,7 +1142,8 @@ fn releases_answer(
     json!({ "releases": releases, "scanned_through": page.scanned_through })
 }
 
-/// Open the door over `args`' domain for a verb not on the catalogue yet.
+/// The door over `args`' domain for a verb not on the catalogue yet, with the files as this verb
+/// holds them: what it just put is read where it lies.
 fn open_door(
     args: &Args,
     url: &str,
@@ -1176,6 +1184,37 @@ fn command_place(command: &Command) -> (Value, bool) {
     }
 }
 
+/// `answer` of a verb not on the catalogue yet, as a caller on the socket would
+/// have it: refused where `command` is about something marked private, and without
+/// what says something of that.
+fn through(
+    args: &Args,
+    source: &Source,
+    door: &keeper_private::Door,
+    command: &Command,
+    answer: impl FnOnce() -> Result<Value, Value>,
+) -> Result<Value, Value> {
+    let url = args.url.trim_end_matches('/');
+    let refused = |error: OpError| failure(&error.reason, &error.detail);
+    let unknown = |error: ReplicaError| failure("replica", &error.to_string());
+    let (place, changes) = command_place(command);
+    if door.names(url, source, &place, changes).map_err(unknown)? {
+        return Err(refused(shut::refused()));
+    }
+    // Why it did not go may name a file as well as an answer does.
+    let (answer, is_done) = match answer() {
+        Ok(answer) => (answer, true),
+        Err(why) => (why, false),
+    };
+    let told = door.without(url, source, answer).map_err(unknown)?;
+    let told = told.ok_or_else(|| refused(shut::refused()))?;
+    if is_done {
+        Ok(told)
+    } else {
+        Err(told)
+    }
+}
+
 /// Execute one hand-written `files` verb through the door over an already-opened
 /// domain handle, sanitizing maintenance and command errors so restricted views
 /// never observe raw storage/row messages or hidden identifiers.
@@ -1188,12 +1227,7 @@ pub(crate) fn run_opened(
     command: &Command,
 ) -> Result<Value, Value> {
     let door = open_door(args, url, source, transfer);
-    let refused = |error: OpError| failure(&error.reason, &error.detail);
     let unknown = |error: ReplicaError| failure("replica", &error.to_string());
-    let (place, changes) = command_place(command);
-    if door.names(url, source, &place, changes).map_err(unknown)? {
-        return Err(refused(shut::refused()));
-    }
     let view = files.view_behind(&door);
     let visible_put_ids: std::collections::HashSet<String> = view
         .pending()
@@ -1201,24 +1235,23 @@ pub(crate) fn run_opened(
         .into_iter()
         .map(|put| put.request_id)
         .collect();
-    let (flushed, flush_error) = match files.flush() {
+    let mut saves = serde_json::Map::new();
+    let mut flushed = Vec::new();
+    match files.flush() {
         Ok(reports) => {
-            let mut visible = Vec::new();
             for report in &reports {
                 if !visible_put_ids.contains(&report.request_id) {
                     continue;
                 }
-                if let Some(filtered) = door
-                    .without(url, source, put_answer(report))
-                    .map_err(unknown)?
-                {
-                    visible.push(filtered);
-                }
+                let told = door.without(url, source, put_answer(report));
+                flushed.extend(told.map_err(unknown)?);
             }
-            (visible, None)
         }
-        Err(e) => (Vec::new(), Some(restricted_maintenance_failure(&e))),
-    };
+        Err(e) => {
+            saves.insert("flush_error".to_owned(), restricted_maintenance_failure(&e));
+        }
+    }
+    saves.insert("flushed".to_owned(), json!(flushed));
     let at = json!(files.at());
     // The success edge (119.1): the round `settle` waited for completed.
     // Pinned files arrive, and what is due is released under each
@@ -1228,49 +1261,34 @@ pub(crate) fn run_opened(
         | Command::ReleaseMode { .. }
         | Command::Release
         | Command::Releases { .. } => None,
-        _ => match files.on_round() {
-            Ok(report) => {
-                let filtered = view
-                    .filter_round_report(report)
-                    .map_err(|e| restricted_maintenance_failure(&e))?;
-                door.without(url, source, json!(filtered))
-                    .map_err(unknown)?
-                    .map(Ok)
-            }
-            Err(e) => Some(Err(restricted_maintenance_failure(&e))),
-        },
+        _ => files.on_round().err(),
     };
-    let raw_answer = match answer_with(
-        files,
-        &view,
-        command,
-        restricted_command_failure,
-        restricted_maintenance_failure,
-    ) {
-        Ok(val) => val,
-        Err(err_val) => {
-            let filtered = door
-                .without(url, source, err_val)
-                .map_err(unknown)?
-                .unwrap_or_else(|| refused(shut::refused()));
-            return Err(filtered);
+    // What the round did is about files nobody asked for here, and a number tells of them, too.
+    if let Some(e) = round {
+        saves.insert("round_error".to_owned(), restricted_maintenance_failure(&e));
+    }
+    // What became of the saves that waited is said once, so with a refusal as well.
+    let said = |mut answer: Value| {
+        if let Some(answer) = answer.as_object_mut() {
+            answer.extend(saves);
         }
+        answer
     };
-    let mut answer = door
-        .without(url, source, raw_answer)
-        .map_err(unknown)?
-        .ok_or_else(|| refused(shut::refused()))?;
+    let answered = through(args, source, &door, command, || {
+        answer_with(
+            files,
+            &view,
+            command,
+            restricted_command_failure,
+            restricted_maintenance_failure,
+        )
+    });
+    let mut answer = match answered {
+        Ok(answer) => said(answer),
+        Err(why) => return Err(said(why)),
+    };
     answer["ok"] = json!(true);
     answer["at"] = at;
-    answer["flushed"] = json!(flushed);
-    if let Some(flush_error) = flush_error {
-        answer["flush_error"] = flush_error;
-    }
-    match round {
-        Some(Ok(round)) => answer["round"] = round,
-        Some(Err(round_error)) => answer["round_error"] = round_error,
-        None => {}
-    }
     Ok(answer)
 }
 
@@ -1904,6 +1922,9 @@ async fn dispatch(
         &door,
     )
     .map_err(|error| failure("start_refused", &error.to_string()))?;
+    if let Some(ms) = deadline_ms {
+        door.ends_at(Instant::now() + Duration::from_millis(ms));
+    }
     let shut = Arc::new(Shut {
         door,
         server: args.url.clone(),

@@ -480,6 +480,553 @@ fn draft_binding(name: &str, property: &str, path: &Value) -> Result<(), A2uiErr
     })
 }
 
+/// Encode decoded RFC 6901 segments back into their canonical pointer form.
+fn encode_pointer(segs: &[String]) -> String {
+    let mut out = String::new();
+    for seg in segs {
+        out.push('/');
+        out.push_str(&seg.replace('~', "~0").replace('/', "~1"));
+    }
+    out
+}
+
+/// Whether `component` is marked as a secret input whose bound `/draft/...`
+/// text must never be persisted to `a2ui.db`, `kept_typed`, or `*.panel.json`.
+///
+/// Canonical predicate shared with the frontend:
+/// - explicit `secret: true` boolean property, OR
+/// - `inputType`, `type`, or `variant` equal (case-insensitively) to
+///   `"password"`, `"secret"`, or `"obscured"`, OR
+/// - component name containing `"password"` or `"secret"` (case-insensitively).
+pub(crate) fn is_secret_component(component: &Map<String, Value>) -> bool {
+    if component.get("secret").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["inputType", "type", "variant"] {
+        if let Some(val) = component.get(key).and_then(Value::as_str) {
+            if val.eq_ignore_ascii_case("password")
+                || val.eq_ignore_ascii_case("secret")
+                || val.eq_ignore_ascii_case("obscured")
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(name) = component.get("component").and_then(Value::as_str) {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("password") || lower.contains("secret") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect every canonical `/draft` or `/draft/...` `@path` pointer reachable
+/// inside `value`.
+fn collect_secret_paths(value: &Value, paths: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(pointer) = map.get("@path").and_then(Value::as_str) {
+                if pointer == "/draft" || pointer.starts_with(DRAFT_PREFIX) {
+                    if let Ok(decoded) = segments(pointer) {
+                        if !decoded.is_empty() && decoded[0] == "draft" {
+                            paths.insert(encode_pointer(&decoded));
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_secret_paths(child, paths);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_secret_paths(item, paths);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every canonical `/draft` or `/draft/...` pointer bound by a secret-marked
+/// component in `components`.
+pub(crate) fn secret_draft_paths(components: &[Map<String, Value>]) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for component in components {
+        if !is_secret_component(component) {
+            continue;
+        }
+        for value in component.values() {
+            collect_secret_paths(value, &mut paths);
+        }
+    }
+    paths
+}
+
+/// Whether `component`'s action definition for `event_name` references any
+/// `/draft` or `/draft/...` pointer in its event context.
+pub(crate) fn component_action_references_draft(
+    component: &Map<String, Value>,
+    event_name: &str,
+) -> bool {
+    let Some(event) = component
+        .get("action")
+        .and_then(Value::as_object)
+        .and_then(|action| action.get("event"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if event.get("name").and_then(Value::as_str) != Some(event_name) {
+        return false;
+    }
+    let Some(context) = event.get("context") else {
+        return false;
+    };
+    let mut paths = BTreeSet::new();
+    collect_secret_paths(context, &mut paths);
+    !paths.is_empty()
+}
+
+/// Parse a canonical RFC 6901 array index (`"0"` or ASCII digits without a
+/// leading zero).
+fn parse_array_index(segment: &str) -> Option<usize> {
+    if segment == "0" {
+        return Some(0);
+    }
+    let bytes = segment.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    segment.parse::<usize>().ok()
+}
+
+/// Remove the nested key or array index addressed by `rest` from `value`,
+/// returning `true` when a secret descendant was removed and left an empty
+/// container behind.
+fn remove_nested_path(value: &mut Value, rest: &[String]) -> bool {
+    let Some((head, tail)) = rest.split_first() else {
+        return true;
+    };
+    match value {
+        Value::Object(map) => {
+            if tail.is_empty() {
+                let removed = map.remove(head).is_some();
+                return removed && map.is_empty();
+            }
+            let prune = match map.get_mut(head) {
+                Some(child) => remove_nested_path(child, tail),
+                None => false,
+            };
+            if prune {
+                map.remove(head);
+                map.is_empty()
+            } else {
+                false
+            }
+        }
+        Value::Array(items) => {
+            let Some(index) = parse_array_index(head) else {
+                return false;
+            };
+            let Some(item) = items.get_mut(index) else {
+                return false;
+            };
+            if tail.is_empty() || remove_nested_path(item, tail) {
+                *item = Value::Null;
+                while items.last().is_some_and(Value::is_null) {
+                    items.pop();
+                }
+                items.is_empty()
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn contains_array_null(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.is_null() || contains_array_null(item)),
+        Value::Object(map) => map.values().any(contains_array_null),
+        _ => false,
+    }
+}
+
+fn entry_serialized_len(key: &str, value: &Value) -> Option<usize> {
+    let key_len = serde_json::to_vec(key).ok()?.len();
+    let val_len = serde_json::to_vec(value).ok()?.len();
+    key_len.checked_add(1)?.checked_add(val_len)
+}
+
+fn entries_serialized_len(entries: &[(String, Value)]) -> Option<usize> {
+    let mut total = 0usize;
+    for (idx, (key, val)) in entries.iter().enumerate() {
+        if idx > 0 {
+            total = total.checked_add(1)?;
+        }
+        total = total.checked_add(entry_serialized_len(key, val)?)?;
+    }
+    Some(total)
+}
+
+/// Find the smallest valid pointer-map representation of `(segs, value)`,
+/// promoting sparse `null`-padded arrays (and enclosing objects) to direct
+/// child pointers whenever doing so strictly shrinks the serialized bytes.
+fn minimal_pointer_entries(segs: &[String], value: &Value) -> Option<Vec<(String, Value)>> {
+    let direct_key = encode_pointer(segs);
+    let mut best = if draft_pointer(&direct_key).is_ok() {
+        let cost = entry_serialized_len(&direct_key, value)?;
+        Some((cost, vec![(direct_key, value.clone())]))
+    } else {
+        None
+    };
+
+    let expanded = match value {
+        Value::Array(items)
+            if items
+                .iter()
+                .any(|item| item.is_null() || contains_array_null(item)) =>
+        {
+            let mut out = Vec::new();
+            let mut ok = true;
+            for (idx, item) in items.iter().enumerate() {
+                if item.is_null() {
+                    continue;
+                }
+                let mut child_segs = segs.to_vec();
+                child_segs.push(idx.to_string());
+                match minimal_pointer_entries(&child_segs, item) {
+                    Some(parts) => out.extend(parts),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            (ok && !out.is_empty()).then_some(out)
+        }
+        Value::Object(map) if map.values().any(contains_array_null) => {
+            let mut out = Vec::new();
+            let mut ok = true;
+            for (child_key, child) in map {
+                let mut child_segs = segs.to_vec();
+                child_segs.push(child_key.clone());
+                match minimal_pointer_entries(&child_segs, child) {
+                    Some(parts) => out.extend(parts),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            (ok && !out.is_empty()).then_some(out)
+        }
+        _ => None,
+    };
+
+    if let Some(candidate) = expanded {
+        if let Some(cost) = entries_serialized_len(&candidate) {
+            if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
+                best = Some((cost, candidate));
+            }
+        }
+    }
+    best.map(|(_, entries)| entries)
+}
+
+/// Count every `Value::Null` slot nested inside any `Value::Array` under `value`.
+pub(crate) fn count_array_nulls(value: &Value) -> u64 {
+    match value {
+        Value::Array(items) => items.iter().fold(0_u64, |acc, item| {
+            let here = u64::from(item.is_null());
+            acc.saturating_add(here)
+                .saturating_add(count_array_nulls(item))
+        }),
+        Value::Object(map) => map
+            .values()
+            .fold(0_u64, |acc, val| acc.saturating_add(count_array_nulls(val))),
+        _ => 0,
+    }
+}
+
+/// Effective byte weight of a stored or post-strip typed map: replacing any
+/// JSON array element (length >= 1) with `null` (4 bytes) increases raw JSON
+/// length by at most 3 bytes per array `null`, so `effective_typed_bytes` never
+/// exceeds the original caller-submitted byte count.
+pub(crate) fn effective_typed_bytes(raw_bytes: u64, typed: &Map<String, Value>) -> u64 {
+    let array_nulls = typed
+        .values()
+        .fold(0_u64, |acc, val| acc.saturating_add(count_array_nulls(val)));
+    raw_bytes.saturating_sub(array_nulls.saturating_mul(3))
+}
+
+/// Compact sparse `null`-padded array entries into smaller child pointer
+/// entries when `null` placeholder substitution pushed `typed` past
+/// `a2uiTypedMaxBytes`, while guaranteeing compaction never violates
+/// `effective_typed_bytes <= a2uiTypedMaxBytes`.
+fn compact_stripped_typed(typed: &mut Map<String, Value>) {
+    let Ok(initial_bytes) = serde_json::to_vec(typed) else {
+        return;
+    };
+    let mut cur_raw = u64::try_from(initial_bytes.len()).unwrap_or(u64::MAX);
+    let mut cur_nulls = typed
+        .values()
+        .fold(0_u64, |acc, val| acc.saturating_add(count_array_nulls(val)));
+    let keys: Vec<String> = typed.keys().cloned().collect();
+    for key in keys {
+        let Some(val) = typed.get(&key) else {
+            continue;
+        };
+        if !contains_array_null(val) {
+            continue;
+        }
+        let Ok(segs) = segments(&key) else {
+            continue;
+        };
+        let Some(current_len) = entry_serialized_len(&key, val) else {
+            continue;
+        };
+        let Some(replacement) = minimal_pointer_entries(&segs, val) else {
+            continue;
+        };
+        if replacement.len() == 1 && replacement[0].0 == key {
+            continue;
+        }
+        let Some(new_len) = entries_serialized_len(&replacement) else {
+            continue;
+        };
+        if new_len >= current_len {
+            continue;
+        }
+        let old_nulls = count_array_nulls(val);
+        let new_nulls = replacement.iter().fold(0_u64, |acc, (_, v)| {
+            acc.saturating_add(count_array_nulls(v))
+        });
+        let delta_raw = u64::try_from(current_len - new_len).unwrap_or(u64::MAX);
+        let next_raw = cur_raw.saturating_sub(delta_raw);
+        let next_nulls = cur_nulls
+            .saturating_sub(old_nulls)
+            .saturating_add(new_nulls);
+        if next_raw.saturating_sub(next_nulls.saturating_mul(3)) > LIMITS.typed_max_bytes {
+            continue;
+        }
+        let mut unique = BTreeSet::new();
+        let safe = replacement.iter().all(|(new_key, _)| {
+            unique.insert(new_key.as_str())
+                && (new_key == &key || !typed.contains_key(new_key))
+                && draft_pointer(new_key).is_ok()
+        });
+        if !safe {
+            continue;
+        }
+        typed.remove(&key);
+        for (new_key, new_val) in replacement {
+            typed.insert(new_key, new_val);
+        }
+        cur_raw = next_raw;
+        cur_nulls = next_nulls;
+    }
+}
+
+/// Strip every entry (exact path, root `/draft`, descendant path, or nested
+/// object/array descendant under an ancestor pointer) matching `secret_paths`
+/// from `typed`. Interior secret array slots cleanly remain `null` (trailing
+/// `null`s are popped), and sparse `null`-padded arrays are compacted into
+/// child pointers whenever doing so shrinks raw bytes without violating
+/// `effective_typed_bytes <= a2uiTypedMaxBytes`.
+pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &BTreeSet<String>) {
+    if secret_paths.is_empty() || typed.is_empty() {
+        return;
+    }
+    let secrets: Vec<Vec<String>> = secret_paths
+        .iter()
+        .filter_map(|p| segments(p).ok())
+        .filter(|s| !s.is_empty() && s[0] == "draft")
+        .collect();
+    if secrets.is_empty() {
+        return;
+    }
+    let mut nested_array_touched = false;
+    typed.retain(|key, value| {
+        let Ok(key_segs) = segments(key) else {
+            return false;
+        };
+        for sec in &secrets {
+            if key_segs.len() >= sec.len() && key_segs[..sec.len()] == sec[..] {
+                return false;
+            }
+            if key_segs.len() < sec.len() && sec[..key_segs.len()] == key_segs[..] {
+                if remove_nested_path(value, &sec[key_segs.len()..]) {
+                    return false;
+                }
+                if contains_array_null(value) {
+                    nested_array_touched = true;
+                }
+            }
+        }
+        true
+    });
+    if nested_array_touched {
+        let is_oversized = |map: &Map<String, Value>| {
+            serde_json::to_vec(map).ok().is_some_and(|b| {
+                u64::try_from(b.len()).unwrap_or(u64::MAX) > LIMITS.typed_max_bytes
+            })
+        };
+        if is_oversized(typed) {
+            compact_stripped_typed(typed);
+        }
+    }
+}
+
+/// A pointer key in a panel's unsent typed map: `/draft/` and at least one
+/// valid RFC 6901 segment, no forbidden segment, within `a2uiStringMaxBytes`.
+pub(crate) fn draft_pointer(pointer: &str) -> Result<Vec<String>, A2uiError> {
+    if !pointer.starts_with(DRAFT_PREFIX) {
+        return Err(refuse(
+            reason::TYPED,
+            "a typed value key is a pointer under /draft/",
+        ));
+    }
+    string_length(pointer)?;
+    let decoded = segments(pointer)
+        .map_err(|_| refuse(reason::TYPED, "a typed value key is not a valid pointer"))?;
+    if decoded.len() < 2 || decoded[0] != "draft" {
+        return Err(refuse(
+            reason::TYPED,
+            "a typed value key is a pointer under /draft/",
+        ));
+    }
+    if decoded.iter().any(|segment| forbidden(segment)) {
+        return Err(refuse(
+            reason::FORBIDDEN_SEGMENT,
+            "a pointer with a forbidden segment",
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Lossless, non-null validation for values inside a panel's unsent typed map.
+fn typed_value(value: &Value, top_level: bool) -> Result<(), A2uiError> {
+    match value {
+        Value::Null if top_level => Err(refuse(reason::TYPED, "a typed value cannot be null")),
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+        Value::Number(n) => {
+            if n.is_i64() || (!n.is_u64() && n.as_f64().is_some_and(f64::is_finite)) {
+                Ok(())
+            } else {
+                Err(refuse(
+                    reason::TYPED,
+                    "a typed value holds a number that cannot be kept unchanged",
+                ))
+            }
+        }
+        Value::Array(items) => items.iter().try_for_each(|item| typed_value(item, false)),
+        Value::Object(map) => {
+            for val in map.values() {
+                if val.is_null() {
+                    return Err(refuse(
+                        reason::TYPED,
+                        "a typed object member cannot be null",
+                    ));
+                }
+                typed_value(val, false)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn typed_map_structure(typed: &Map<String, Value>) -> Result<u64, A2uiError> {
+    json_depth(typed, 0)?;
+    scan_map(typed, false)?;
+    for (key, value) in typed {
+        draft_pointer(key)?;
+        typed_value(value, true)?;
+    }
+    let bytes = serde_json::to_vec(typed).map_err(|e| A2uiError::internal(e.to_string()))?;
+    Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+}
+
+/// Validate a caller-submitted unsent typed map (BEFORE secret stripping)
+/// against `/draft/` pointers, forbidden segments, string length, nesting
+/// depth, lossless non-null values, and strict `raw_bytes <= a2uiTypedMaxBytes`.
+/// Never quotes typed text in error messages (AD-18).
+pub(crate) fn typed_map(typed: &Map<String, Value>) -> Result<(), A2uiError> {
+    let raw_bytes = typed_map_structure(typed)?;
+    if raw_bytes > LIMITS.typed_max_bytes {
+        return Err(refuse(
+            reason::TYPED_BYTES,
+            "unsent typed text is larger than a2uiTypedMaxBytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Hard raw-byte cap for a stored or post-strip typed map: `(5 * a2uiTypedMaxBytes) / 2`
+/// (163,840 bytes).
+///
+/// Proof: in any compact JSON typed map originally `<= 65,536` bytes, each stripped 1-byte array
+/// element (`0` -> `null`) expands by +3 bytes while occupying at least 2 bytes originally
+/// (`raw >= 5*N + 8` and `effective = raw - 3*N >= 2*N + 8 <= 65,536`, so `N <= 32,764` and
+/// `raw <= 163,828 < 163,840`).
+pub(crate) const STORED_TYPED_RAW_MAX_BYTES: u64 = (LIMITS.typed_max_bytes * 5) / 2;
+
+/// Validate a stored or post-strip unsent typed map: enforces all structural,
+/// depth, pointer, and lossless checks, `effective_typed_bytes <= a2uiTypedMaxBytes`
+/// (accounting for interior `null` placeholders left by secret-slot stripping in
+/// arrays), and the exact mathematical raw cap [`STORED_TYPED_RAW_MAX_BYTES`].
+pub(crate) fn typed_map_stored(typed: &Map<String, Value>) -> Result<(), A2uiError> {
+    let raw_bytes = typed_map_structure(typed)?;
+    if raw_bytes > STORED_TYPED_RAW_MAX_BYTES
+        || effective_typed_bytes(raw_bytes, typed) > LIMITS.typed_max_bytes
+    {
+        return Err(refuse(
+            reason::TYPED_BYTES,
+            "unsent typed text is larger than a2uiTypedMaxBytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether replacing `old` with `new` removes, shortens, or replaces any
+/// previously persisted value so the old bytes must be physically erased from
+/// SQLite pages and the WAL (Story 1.4, AD-18).
+fn value_removed_or_replaced(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Null, Value::Null) => false,
+        (Value::Bool(a), Value::Bool(b)) => a != b,
+        (Value::Number(a), Value::Number(b)) => a != b,
+        (Value::String(a), Value::String(b)) => !b.starts_with(a.as_str()),
+        (Value::Array(a), Value::Array(b)) => {
+            b.len() < a.len()
+                || a.iter()
+                    .zip(b.iter())
+                    .any(|(old_item, new_item)| value_removed_or_replaced(old_item, new_item))
+        }
+        (Value::Object(a), Value::Object(b)) => a.iter().any(|(key, old_val)| {
+            b.get(key)
+                .is_none_or(|new_val| value_removed_or_replaced(old_val, new_val))
+        }),
+        _ => true,
+    }
+}
+
+/// Whether updating a stored typed map from `old` to `new` removes, shortens,
+/// or replaces any previously persisted field or value.
+pub(crate) fn typed_removed_or_replaced(
+    old: &Map<String, Value>,
+    new: &Map<String, Value>,
+) -> bool {
+    old.iter().any(|(key, old_val)| {
+        new.get(key)
+            .is_none_or(|new_val| value_removed_or_replaced(old_val, new_val))
+    })
+}
+
 impl Validator {
     fn new(catalog: Catalog, references: BTreeSet<String>) -> Self {
         Self {

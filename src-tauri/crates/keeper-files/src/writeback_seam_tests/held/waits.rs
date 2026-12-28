@@ -699,3 +699,22 @@ fn a_save_that_waited_for_the_look_is_sent_at_once() {
     assert_eq!(here.queue_len(), 1);
     assert!(!here.wb.wait(Duration::ZERO), "it waits for the network");
 }
+
+/// The card of a drive whose files are looked at after a stop says so itself: a save that waits
+/// for the look is not said to wait for the network.
+#[test]
+fn a_save_of_a_drive_that_is_looked_at_does_not_wait_for_the_network() {
+    let mut here = Here::pinned(false);
+    let id = here.opened_once();
+    here.offline(true);
+    here.save_from_the_map(&id, FROM_THE_MAP);
+    let told = |here: &Here| here.dev.files.told_places().unwrap();
+    assert_eq!(told(&here).len(), 1);
+    here.stop();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(here.wb.is_looking());
+    assert_eq!((here.queue_len(), told(&here)), (1, Vec::new()));
+    here.offline(false);
+    here.passes(3);
+    assert_eq!((here.queue_len(), here.times_sent(FROM_THE_MAP)), (0, 1));
+}

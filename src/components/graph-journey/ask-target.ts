@@ -8,6 +8,7 @@
  * two held servers share the same domain (even if one is hidden from the map).
  */
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
+import { knownLeaf } from "@/lib/leaf-key";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
 import {
   ALL_DRIVES,
@@ -325,18 +326,21 @@ export function resolveInspectorTarget(
 export const resolveOpenFileTarget = (
   leaf: OpenLeaf | null,
   drives: readonly DomainVm[] | null | undefined,
-): AskNodeResolution =>
-  leaf === null
+): AskNodeResolution => {
+  // One the map has no node for is no target.
+  const known = leaf && knownLeaf(leaf);
+  return known === null
     ? NONE
     : validateAskTarget(
         {
-          server: leaf.place.drive.server,
-          domain: leaf.place.drive.domain,
-          nodeId: leaf.place.id,
-          title: leaf.node.title,
+          server: known.place.drive.server,
+          domain: known.place.drive.domain,
+          nodeId: known.place.id,
+          title: known.node.title,
         },
         drives,
       );
+};
 
 /** Resolve a typed `PlaceNodeRef` directly (e.g. a chosen Person face). */
 export const resolveNodeRef = (

@@ -3241,6 +3241,37 @@ fn test_args(state: &Path, server_url: &str, database: &str, token_path: PathBuf
     }
 }
 
+/// Why a verb did not go is judged as its answer is: it is not told where it names a file that is left
+/// out, and it is told as it is where it names another.
+#[test]
+fn an_error_that_names_a_file_left_out_is_not_told() {
+    let server = FilesServer::new(DOMAIN);
+    let replica = FilesReplica::new(Arc::clone(&server), "a", "a.c", Role::Owner);
+    let root = server.create_drive("a", "main");
+    server.create_file(
+        "a",
+        &root,
+        "diary.md",
+        &format!("sha256:{}", "0".repeat(64)),
+        4,
+    );
+    let drive = keeper_files_api::ids::drive_key(DOMAIN, "main");
+    let drive = keeper_ports::Unit::of(keeper_files::DRIVE_VARIABLE, &drive);
+    replica.subscribe(drive).expect("the drive's rows");
+    replica.pull();
+    let state = TempDir::new().expect("state");
+    let args = test_args(state.path(), "https://hq.example", DOMAIN, PathBuf::new());
+    let door = keeper_private::Door::unread();
+    let told = |why: &str| {
+        let why = json!({"ok": false, "code": "storage", "error": why});
+        let source = replica.source(DOMAIN);
+        through(&args, &source, &door, &Command::Release, || Err(why)).expect_err("it failed")
+    };
+    assert_eq!(told("storage: main/diary.md is busy")["code"], "private");
+    let other = told("storage: main/picture.png is busy");
+    assert_eq!(other["code"], "storage", "{other}");
+}
+
 #[test]
 fn a_domain_the_person_left_is_refused_locally_and_its_cache_goes() {
     let store = StandIn::start(DOMAIN);
@@ -4292,8 +4323,8 @@ fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
         (p.request_id, p.entry_id, p.content_id, v.request_id)
     };
 
-    // 1. ReleaseMode must filter `card` stats (`materialized`, `materializedBytes`, `pinned`)
-    // AND filter `flushed` so private/unread/turned-private items never leak.
+    // 1. ReleaseMode must leave the counts out of the card AND filter `flushed` so
+    // private/unread/turned-private items never leak.
     let rm = super::run(
         &args,
         &Command::ReleaseMode {
@@ -4304,21 +4335,12 @@ fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
         },
     );
     assert_eq!(rm["ok"], json!(true), "{rm}");
-    assert_eq!(
-        rm["card"]["materialized"],
-        json!(1),
-        "only visible materialized file (z-vis-0.md) may be counted: {rm}"
-    );
-    assert_eq!(
-        rm["card"]["materializedBytes"],
-        json!(vis0_bytes.len()),
-        "only visible materialized bytes may be summed: {rm}"
-    );
-    assert_eq!(
-        rm["card"]["pinned"],
-        json!(2),
-        "only visible pins (z-vis-0.md and z-vis-1.md) may be counted: {rm}"
-    );
+    for counted in ["materialized", "materializedBytes", "pinned"] {
+        assert!(
+            rm["card"].get(counted).is_none(),
+            "{counted} counts files that a program is told nothing of: {rm}"
+        );
+    }
     let rm_flushed = rm["flushed"].to_string();
     assert!(
         !rm_flushed.contains(&priv_req_id)
@@ -4357,25 +4379,9 @@ fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
         "Check flushed must not leak dropped locally-private queued put: {chk}"
     );
 
-    let round_text = chk["round"].to_string();
-    for forbidden in [
-        "p-000.md",
-        "p-001.md",
-        "p-unread.md",
-        "z-turned-priv.md",
-        "01J00000000000000000000P00",
-        "01J00000000000000000000P01",
-        "01J0000000000000000000000U",
-        "01J00000000000000000000T00",
-    ] {
-        assert!(
-            !round_text.contains(forbidden),
-            "Check round leaked {forbidden}: {chk}"
-        );
-    }
     assert!(
-        round_text.contains("z-vis-1.md"),
-        "visible pin failure z-vis-1.md should remain in Check round: {chk}"
+        chk.get("round").is_none(),
+        "what a round did is told to nobody: {chk}"
     );
 }
 

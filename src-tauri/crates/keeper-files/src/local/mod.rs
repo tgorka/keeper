@@ -3355,37 +3355,6 @@ impl Files {
         Ok((mat_count, mat_bytes, pin_count))
     }
 
-    /// Filter a [`RoundReport`] to only entries, paths, and refusals visible
-    /// through this view.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] when local folder bindings cannot be read.
-    pub fn filter_round_report(&self, report: RoundReport) -> Result<RoundReport, FilesError> {
-        if !self.lesser {
-            return Ok(report);
-        }
-        let mut pins = Vec::with_capacity(report.pins.len());
-        for pinned in report.pins {
-            if let Some(filtered) = self.filter_pinned(pinned)? {
-                pins.push(filtered);
-            }
-        }
-        let mut edge = Vec::with_capacity(report.edge.len());
-        for rel in report.edge {
-            edge.push(self.filter_drive_release(rel)?);
-        }
-        let mut scheduled = Vec::with_capacity(report.scheduled.len());
-        for rel in report.scheduled {
-            scheduled.push(self.filter_drive_release(rel)?);
-        }
-        Ok(RoundReport {
-            pins,
-            edge,
-            scheduled,
-        })
-    }
-
     /// Filter a [`Pinned`] report to only items visible through this view;
     /// returns `Ok(None)` when the pinned entry itself is hidden.
     ///

@@ -6,6 +6,7 @@
  */
 import { type ReactNode, type RefObject, useEffect, useMemo, useRef } from "react";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { isNote, onNoteGone } from "@/lib/notes/gone";
 import type { Atlas } from "../atlas";
 import type { RiverMenuEntry, RiverMenuState } from "../context-menu";
 import { came, pressedPart } from "../pressed";
@@ -83,6 +84,10 @@ function Keeping(ways: WaysBackProps) {
   };
   const place = useHistoryPlace(port, atlas?.drives, go);
   useEffect(() => setHistory(place === null ? [] : [place]), [place, setHistory]);
+
+  // A note that is gone, as an empty new one is once it is closed, is nowhere behind or ahead.
+  const { forget } = walk;
+  useEffect(() => onNoteGone((gone) => forget(({ file }) => isNote(file?.note, gone))), [forget]);
 
   const { came: how } = walk;
   const writer = useMemo(() => visitWriter(port?.history, how), [port, how]);

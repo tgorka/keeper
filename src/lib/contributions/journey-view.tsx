@@ -24,6 +24,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { PlacesListProps } from "@/components/graph-journey/places/places-list";
 import type { RiverViewProps } from "@/components/graph-journey/river-view";
 import { logFailure } from "@/lib/failure";
 
@@ -36,6 +37,8 @@ export interface JourneyRecovery {
   onUpdate(): void;
   /** Quit keeper through the shell's save checks (desktop only; omitted on mobile). */
   onQuit?: () => void;
+  /** The list of all places (all-in-river E04-REQ-01), which needs no map: its rows lead to the views. */
+  placesList?(): Promise<ComponentType<PlacesListProps>>;
 }
 
 export interface JourneyViewProps extends RiverViewProps {
@@ -93,6 +96,58 @@ interface BoundaryProps {
 const FAILURE_BUTTON_CLASS =
   "rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring";
 
+const NO_PLACES: PlacesListProps["places"] = new Map();
+
+/** `Places` where the map is not: the same list, under the button that opens it. */
+function PlacesInstead({ load }: { load: NonNullable<JourneyRecovery["placesList"]> }) {
+  const [open, setOpen] = useState(false);
+  const [List, setList] = useState<ComponentType<PlacesListProps> | null>(null);
+  const [failed, setFailed] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const press = () => {
+    setOpen(!open);
+    if (open || List !== null) return;
+    setFailed(false);
+    load().then(
+      (came) => setList(() => came),
+      (raw: unknown) => {
+        logFailure("journey.placesInstead")(raw);
+        setOpen(false);
+        setFailed(true);
+      },
+    );
+  };
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        className={FAILURE_BUTTON_CLASS}
+        aria-expanded={open}
+        onClick={press}
+      >
+        Places
+      </button>
+      {failed && (
+        <p role="alert" className="basis-full text-center">
+          The list could not open. Try again.
+        </p>
+      )}
+      {open && List !== null && (
+        <div className="mt-2 flex basis-full justify-center">
+          <List
+            places={NO_PLACES}
+            onClose={() => {
+              setOpen(false);
+              button.current?.focus();
+            }}
+          />
+        </div>
+      )}
+    </>
+  );
+}
+
 class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }> {
   override state = { failed: false };
 
@@ -141,6 +196,8 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
                     Quit
                   </button>
                 )}
+                {/* The last of them: what it opens stands under all. */}
+                {recovery.placesList !== undefined && <PlacesInstead load={recovery.placesList} />}
               </>
             )}
           </div>

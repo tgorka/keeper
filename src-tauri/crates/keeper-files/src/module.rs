@@ -318,7 +318,7 @@ pub struct FilesModule {
     /// block reads behind active uploads; enabled only for standalone one-shot
     /// `keeper-cli` invocations that close the replica immediately on return.
     flush_on_read: bool,
-    /// Whether write-verb maintenance (`flushed`, `flush_error`, `round`,
+    /// Whether write-verb maintenance (`flushed`, `flush_error`,
     /// `round_error`) is filtered and sanitized through [`Self::door`] even for
     /// local callers (standalone `keeper-cli`, where local dispatch stands in
     /// for a restricted CLI invocation).
@@ -377,7 +377,7 @@ impl FilesModule {
     }
 
     /// Filter and sanitize write-verb maintenance output (`flushed`,
-    /// `flush_error`, `round`, `round_error`) through [`Self::door`] even for
+    /// `flush_error`, `round_error`) through [`Self::door`] even for
     /// local callers (used by standalone `keeper-cli`).
     #[must_use]
     pub fn restrict_maintenance(mut self) -> Self {
@@ -708,6 +708,11 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Replica(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => {
             ErrorCode::Unavailable
         }
+        FilesError::Replica(ReplicaError::Remote { code, .. })
+            if code == keeper_private::UNREAD =>
+        {
+            ErrorCode::Unavailable
+        }
         FilesError::Refused { .. }
         | FilesError::Local(_)
         | FilesError::Declined(_)
@@ -723,7 +728,15 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Reentrant(_)
         | FilesError::Replica(_) => ErrorCode::Internal,
     };
-    let op = OpError::new(code, code_of(error), error.to_string());
+    let detail = match error {
+        FilesError::Replica(ReplicaError::Rejected { code, message })
+            if code == keeper_private::CODE =>
+        {
+            message.clone()
+        }
+        _ => error.to_string(),
+    };
+    let op = OpError::new(code, code_of(error), detail);
     match detail_of(error) {
         Some(detail) => op.with_data(json!({ "detail": detail })),
         None => op,
@@ -1204,8 +1217,8 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
 }
 
 /// `verb`'s answer beside what every files answer carries: first the queue
-/// is committed (`flushed`, or `flush_error`), then the round runs (`round`,
-/// or `round_error`), as 116.4's verbs did.
+/// is committed (`flushed`, or `flush_error`), then the round runs
+/// (`round_error`, where it failed), as 116.4's verbs did.
 ///
 /// # Errors
 /// `verb`'s own error; the queue's and the round's are part of the answer.
@@ -1238,18 +1251,18 @@ pub fn call(
     if let Some(flush_error) = flush_error {
         answer["flush_error"] = flush_error;
     }
-    match round {
-        Ok(round) => answer["round"] = json!(round),
-        Err(error) => answer["round_error"] = failure_answer(&error),
+    // What it did is about files nobody asked for here, and a number tells of them, too.
+    if let Err(error) = round {
+        answer["round_error"] = failure_answer(&error);
     }
     Ok(answer)
 }
 
 /// Restricted counterpart of [`call`] for wire callers and restricted CLI
 /// compositions: runs maintenance (`flush`, `on_round_after_flush`) and `verb`
-/// on the full `maintenance` handle while filtering `flushed` and `round`
-/// through `view` and sanitizing any `flush_error`, `round_error`, or
-/// unverified command error.
+/// on the full `maintenance` handle while filtering `flushed` through `view`
+/// and sanitizing any `flush_error`, `round_error`, or unverified command
+/// error.
 fn call_restricted(
     maintenance: &Files,
     view: &Files,
@@ -1277,21 +1290,16 @@ fn call_restricted(
         Err(e) => (Vec::new(), Some(restricted_maintenance_failure(&e))),
     };
     let at = json!(view.at());
-    let round = match maintenance.on_round_after_flush() {
-        Ok(report) => view
-            .filter_round_report(report)
-            .map_err(|error| restricted_maintenance_failure(&error)),
-        Err(error) => Err(restricted_maintenance_failure(&error)),
-    };
+    let round = maintenance.on_round_after_flush();
     let mut answer = verb(maintenance).map_err(sanitize_restricted_op_error)?;
     answer["at"] = at;
     answer["flushed"] = json!(flushed);
     if let Some(flush_error) = flush_error {
         answer["flush_error"] = flush_error;
     }
-    match round {
-        Ok(round) => answer["round"] = json!(round),
-        Err(error) => answer["round_error"] = error,
+    // What it did is about files nobody asked for here, and a number tells of them, too.
+    if let Err(error) = round {
+        answer["round_error"] = restricted_maintenance_failure(&error);
     }
     Ok(answer)
 }
@@ -6997,5 +7005,16 @@ mod tests {
                 && !text.contains(pending_req_id),
             "restricted module flush_error leaked hidden filename or id: {reply}"
         );
+    }
+
+    #[test]
+    fn op_error_uses_uniform_sentence_for_private_rejection() {
+        let err = op_error(&FilesError::Replica(ReplicaError::Rejected {
+            code: keeper_private::CODE.to_owned(),
+            message: keeper_private::SENTENCE.to_owned(),
+        }));
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
+        assert_eq!(err.detail, keeper_private::SENTENCE);
     }
 }

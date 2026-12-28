@@ -97,7 +97,7 @@
       }
     },
     {
-      "why": "what was typed and who drew it are of this format, and are not drawn",
+      "why": "what was typed is drawn back with the panel; who drew it is of this format",
       "with": {
         "origin": {
           "told_by": "agent"
@@ -624,6 +624,86 @@
       "seal": true,
       "answer": {
         "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "typed that is not an object",
+      "with": {
+        "typed": "Ana"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "typed that is null",
+      "with": {
+        "typed": null
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a typed key outside /draft/",
+      "with": {
+        "typed": {
+          "/state/name": "Ana"
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_typed",
+        "changed": false
+      }
+    },
+    {
+      "why": "a typed key that would reach a prototype",
+      "with": {
+        "typed": {
+          "/draft/__proto__": "x"
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_forbidden_segment",
+        "changed": false
+      }
+    },
+    {
+      "why": "a typed value that is null",
+      "with": {
+        "typed": {
+          "/draft/name": null
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_typed",
+        "changed": false
+      }
+    },
+    {
+      "why": "a typed integer past i64 max that cannot be restored unchanged",
+      "with": {
+        "typed": {
+          "/draft/big": 9223372036854775809
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
         "changed": false
       }
     }

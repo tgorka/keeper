@@ -855,6 +855,10 @@ fn everything_else_goes_on(fate: Fate) {
             let mut lines = report.problems.iter().filter(|line| line.path == name);
             let waits = lines.any(|line| line.problem == WriteBackProblem::AfterASave);
             assert!(waits, "{fate:?}: {name} {when}: {report:?}");
+            // What the first of the two waits for is not said beside it.
+            let mut lines = report.problems.iter().filter(|line| line.path == name);
+            let network = lines.any(|line| line.problem == WriteBackProblem::WaitingForNetwork);
+            assert!(!network, "{fate:?}: {name} {when}: {report:?}");
         }
         assert!(report.settling.is_empty(), "{fate:?} {when}: {report:?}");
     };
@@ -1373,7 +1377,9 @@ fn a_source_is_shown_where_it_lies_and_only_as_it_was() {
     let dev = device(&world, false);
     dev.opened(&id);
     dev.stands(&world, Stands::Away);
-    let source = dev.state.path().join("a film.bin");
+    // Where it really lies: the folder may be reached through a link, as a phone's is.
+    let state = dev.state.path().canonicalize().expect("a folder");
+    let source = state.join("a film.bin");
     let film = vec![7_u8; 300_000];
     fs::write(&source, &film).expect("a film");
     dev.files

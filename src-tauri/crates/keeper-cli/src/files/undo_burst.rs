@@ -9,6 +9,9 @@
 //! - **It shows first and then asks**, a person at a terminal, who answers
 //!   `yes`. Without a terminal, or under `--json`, it only shows. No flag
 //!   answers for them.
+//! - **Only that person is told names.** Whoever runs it otherwise may be a
+//!   program that hands on what it reads, and nobody has judged here which of
+//!   these files are marked private. It gets the numbers and the reasons.
 //! - **Nothing else goes out.** Preview and steps run on a private state beside
 //!   the person's, empty at first and removed at the end (after a kill, by the
 //!   next run). So no put, edit or commit that waits on this device is sent by
@@ -863,6 +866,23 @@ impl Plan {
             .partition(|left| coming.contains(left.entity.as_str()))
     }
 
+    /// Take every name out of it, for whoever is no person at a terminal.
+    fn without_names(&mut self) {
+        for item in self.steps.iter_mut().flat_map(|step| &mut step.items) {
+            item.path.clear();
+        }
+        for left in &mut self.left {
+            left.path.clear();
+            if left.why.starts_with(NAME_TAKEN) {
+                left.why = NAME_TAKEN.to_owned();
+            }
+        }
+        self.kept
+            .values_mut()
+            .flatten()
+            .for_each(|path| path.clear());
+    }
+
     /// Whether there is nothing here but what the server does not allow.
     fn forbidden(&self) -> bool {
         self.steps.is_empty() && !self.left.is_empty() && self.left.iter().all(|one| one.forbidden)
@@ -1686,6 +1706,9 @@ fn counted(count: usize, one: &str, many: &str) -> String {
 
 /// `paths` by their folder: some names of each, and how many more.
 fn grouped(out: &mut String, paths: &[&str]) {
+    if paths.iter().all(|path| path.is_empty()) {
+        return;
+    }
     let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for path in paths {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -1723,6 +1746,16 @@ fn grouped(out: &mut String, paths: &[&str]) {
 /// The files left alone, each with its reason; what stays away only for its
 /// folder does is counted at that folder.
 fn left_lines(out: &mut String, left: &[Left], again: &str) {
+    if left.iter().all(|one| one.path.is_empty()) {
+        let mut whys: BTreeMap<&str, usize> = BTreeMap::new();
+        for one in left {
+            *whys.entry(&one.why).or_default() += 1;
+        }
+        for (why, count) in whys {
+            let _ = writeln!(out, "    {count}: {}", plain_text(why));
+        }
+        return;
+    }
     let paths: HashSet<&str> = left.iter().map(|one| one.path.as_str()).collect();
     let topmost = |one: &Left| -> Option<String> {
         let mut top = None;
@@ -1936,13 +1969,18 @@ fn question(drive: &str, plan: &Plan) -> String {
     )
 }
 
+/// `text`, or nothing where the names were taken out.
+fn told(text: &str) -> Option<&str> {
+    Some(text).filter(|text| !text.is_empty())
+}
+
 fn listed(plan: &Plan) -> Value {
     let comes: Vec<Value> = plan
         .coming()
         .map(|(step, item)| {
             json!({
-                "path": item.path,
-                "entry_id": item.entity,
+                "path": told(&item.path),
+                "entry_id": told(&item.path).map(|_| &item.entity),
                 "kind": if item.is_dir { "dir" } else { "file" },
                 "was": item.did.iter().map(|did| did.word()).collect::<Vec<_>>(),
                 "event_id": step.event,
@@ -1957,7 +1995,10 @@ fn listed(plan: &Plan) -> Value {
     let kept: Map<String, Value> = plan
         .kept
         .iter()
-        .map(|(kept, paths)| (kept.word().to_owned(), json!(paths)))
+        .map(|(kept, paths)| {
+            let paths: Vec<_> = paths.iter().map(|path| told(path)).collect();
+            (kept.word().to_owned(), json!(paths))
+        })
         .collect();
     json!({
         "device": plan.device,
@@ -1974,7 +2015,7 @@ fn listed(plan: &Plan) -> Value {
 }
 
 fn left_json(left: &Left) -> Value {
-    json!({ "path": left.path, "why": left.why })
+    json!({ "path": told(&left.path), "why": left.why })
 }
 
 /// The whole list, one line for each file.
@@ -2965,8 +3006,20 @@ fn asked(undo: &UndoArgs) -> Result<(Option<String>, Span), Value> {
     Ok((Some(device), span))
 }
 
+/// Whether a person sits at a terminal and reads what this says.
+fn is_person(printer: &Printer) -> bool {
+    !printer.is_json() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 fn opened(args: &Args, undo: &UndoArgs, printer: &Printer) -> Result<Ending, Value> {
     let (device, span) = asked(undo)?;
+    if undo.list_to.is_some() && !is_person(printer) {
+        return Err(failure(
+            "usage",
+            "--list-to writes the files' names, which only a person at a terminal is told: run it \
+             at one, without --json",
+        ));
+    }
     let token = super::token(args)?;
     let holder = format!("keeper-cli files undo-burst, pid {}", std::process::id());
     let _lock = crate::modes::hold(&args.state, &holder).map_err(|refusal| busy(&refusal))?;
@@ -3111,7 +3164,11 @@ fn with_source(
     caught_up(source, &burst, wait)?;
     let mut rows = Rows::new(source);
     let unsent = Unsent::read(&files, args).map_err(failed)?;
-    let plan = planned(&unsent, source, &mut rows, burst, device, span).map_err(failed)?;
+    let mut plan = planned(&unsent, source, &mut rows, burst, device, span).map_err(failed)?;
+    let person = is_person(printer);
+    if !person {
+        plan.without_names();
+    }
     if let Some(file) = &undo.list_to {
         write_list(&files, file, &whole_list(&undo.drive, &plan))?;
     }
@@ -3135,14 +3192,12 @@ fn with_source(
             code: settled,
         });
     }
-    let person =
-        !printer.is_json() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !person {
         return Ok(Ending {
             answer,
             words: format!(
                 "{shown}\nNothing was changed: there is no terminal to ask at. Run it at one to \
-                 undo this."
+                 see which files these are and to undo this."
             ),
             code: EXIT_DEFERRED,
         });

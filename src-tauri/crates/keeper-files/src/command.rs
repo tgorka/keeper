@@ -221,6 +221,11 @@ impl Files {
     pub(crate) fn read(&self, operation: &str, params: Value) -> Result<Value, FilesError> {
         let rows = match self.source.replica.remote_query(operation, params) {
             Ok(rows) => rows,
+            // The server is there: this device has not read enough yet to tell.
+            Err(error) if matches!(&error, ReplicaError::Remote { code, .. } if code == keeper_private::UNREAD) =>
+            {
+                return Err(error.into());
+            }
             Err(error) if unreachable(&error) => {
                 return Err(FilesError::Offline(format!("{operation}: {error}")));
             }

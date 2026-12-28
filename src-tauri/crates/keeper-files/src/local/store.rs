@@ -677,6 +677,7 @@ impl LocalStore {
             "volume",
             "pin_floor",
             "split_move",
+            "own_save",
             "blind",
             "asides",
             "zones",
@@ -998,6 +999,7 @@ impl LocalStore {
             format!("stop_dirat:{}:{}:", self.server, self.domain),
             format!("held_id:{}:{}:", self.server, self.domain),
             format!("last_copy:{}:{}:", self.server, self.domain),
+            format!("own_save:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -1249,6 +1251,51 @@ impl LocalStore {
 
     fn split_target_key(&self, source_id: &str) -> String {
         format!("split_move:{}:{}:{source_id}", self.server, self.domain)
+    }
+
+    /// The content of the save of `entry_id` that a newer one took the place of before it was sent,
+    /// where keeper's own editor alone had led the file to it from what the drive has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub(crate) fn own_save(&self, entry_id: &str) -> Result<Option<String>, FilesError> {
+        self.conn()?
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.own_save_key(entry_id)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Note [`LocalStore::own_save`] of `entry_id`, or that there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub(crate) fn set_own_save(
+        &self,
+        entry_id: &str,
+        content_id: Option<&str>,
+    ) -> Result<(), FilesError> {
+        let key = self.own_save_key(entry_id);
+        self.with_write(false, |conn| {
+            match content_id {
+                Some(content_id) => conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![key, content_id],
+                ),
+                None => conn.execute("DELETE FROM meta WHERE key = ?1", params![key]),
+            }
+            .map(|_| ())
+            .map_err(db_err)
+        })
+    }
+
+    fn own_save_key(&self, entry_id: &str) -> String {
+        format!("own_save:{}:{}:{entry_id}", self.server, self.domain)
     }
 
     /// The change time (ns) a folder write-back cannot list (`dev`, `ino`)

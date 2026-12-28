@@ -1,17 +1,22 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { accountsStore } from "@/lib/stores/accounts";
 import { companionStore } from "@/lib/stores/companion";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { platformStore } from "@/lib/stores/platform";
+import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import { homeVm } from "@/test/home-vm";
-import { LateCompanionPlace, LateMessagesPlace, LateWindowsPlace } from "./feeds";
+import { draftsFake } from "../../../dev/messenger/drafts";
+import { LateCompanionPlace, LateDraftsPlace, LateMessagesPlace, LateWindowsPlace } from "./feeds";
 import { drawnStore, publishedStore, showPlaces } from "./published";
 
 const seen = vi.hoisted(() => ({
   loaded: 0,
   windows: 0,
   messages: 0,
+  drafts: 0,
+  pending: vi.fn(async (): Promise<unknown[]> => []),
   look: vi.fn(async () => {}),
 }));
 vi.mock("./companion", () => {
@@ -26,6 +31,14 @@ vi.mock("./messages", () => {
   seen.messages += 1;
   return { MessagesPlace: () => null };
 });
+vi.mock("./drafts", () => {
+  seen.drafts += 1;
+  return { DraftsPlace: () => null };
+});
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  listPendingDrafts: seen.pending,
+}));
 vi.mock("@/lib/stores/companion", async (original) => ({
   ...(await original<typeof import("@/lib/stores/companion")>()),
   lookAtCompanion: seen.look,
@@ -106,6 +119,47 @@ describe("Messages on the map", () => {
     } finally {
       accountsStore.setState({ accounts });
       homeStore.setState(home);
+    }
+  });
+});
+
+describe("Drafts on the map", () => {
+  it("are asked for once the map has drawn, and are nowhere while none waits or Approvals is hidden", async () => {
+    const home = homeStore.getState();
+    // No program left a draft.
+    const { operations } = draftsFake([]);
+    resetCoreClientForTest({
+      call: (operation: string, input: unknown) => operations[operation](input),
+    } as unknown as CoreClient);
+    const drew = async () => {
+      act(() => showPlaces([]));
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    };
+    try {
+      render(<LateDraftsPlace />);
+      await act(async () => {});
+      expect(seen.pending).not.toHaveBeenCalled();
+      await drew();
+      expect(seen.pending).toHaveBeenCalled();
+      // Never "Loading": most people have none, and would see the place come and go.
+      expect(place("drafts")).toBeUndefined();
+      expect(seen.drafts).toBe(0);
+      cleanup();
+
+      seen.pending.mockResolvedValue([{ accountId: "a", roomId: "!r:h", body: "x" }]);
+      homeStore.setState({ home: homeVm({ hiddenViews: ["approval"] }), settled: true });
+      render(<LateDraftsPlace />);
+      await drew();
+      expect(place("drafts")).toBeUndefined();
+      expect(seen.drafts).toBe(0);
+
+      act(() => homeStore.setState({ home: homeVm({ hiddenViews: [] }), settled: true }));
+      await vi.waitFor(() => expect(seen.drafts).toBe(1));
+    } finally {
+      homeStore.setState(home);
+      cleanup();
+      resetDraftedForTest();
+      resetCoreClientForTest();
     }
   });
 });

@@ -2240,6 +2240,8 @@ impl Hq {
                 let ownership = crate::pairing_ownership_of(Some(&server), Some(&record), false);
                 inner.pairing = Some(record);
                 inner.authorization = authorization;
+                // The restart below finds this person here already and sees no change.
+                inner.owner_epoch = inner.owner_epoch.saturating_add(1);
                 inner.restart_needed = true;
                 inner.sign_in.outcome = None;
                 inner.sign_in.tried = None;

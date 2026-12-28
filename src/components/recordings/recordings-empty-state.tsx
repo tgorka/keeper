@@ -43,15 +43,18 @@ export function RecordingsEmptyState({
   onAction,
 }: {
   kind: RecordingsEmptyKind;
-  onAction: () => void;
+  /** Absent where this device has nowhere to lead to. */
+  onAction?: () => void;
 }) {
   const { message, action } = COPY[kind];
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
       <p className="max-w-[36ch] text-center text-muted-foreground text-sm">{message}</p>
-      <Button type="button" variant="outline" size="sm" onClick={onAction}>
-        {action}
-      </Button>
+      {onAction !== undefined && (
+        <Button type="button" variant="outline" size="sm" onClick={onAction}>
+          {action}
+        </Button>
+      )}
     </div>
   );
 }

@@ -499,7 +499,7 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
       ]);
       if (!current()) return;
       const { saved, doubtful } = joined(index, drives, profiles, only);
-      listed = only === undefined ? saved : { ...saved, only };
+      listed = { ...saved, indexed: index.total, ...(only === undefined ? {} : { only }) };
       say();
       // A recording that is new here is asked about at once, the others now and then.
       const of = saved.rows.map(({ entry }) => entry ?? "").join();

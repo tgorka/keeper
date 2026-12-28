@@ -280,3 +280,75 @@ fn undo_stops_before_taking_marks_or_reversing_when_drive_is_unwalked() {
         "no reverse command may be sent while drive is unwalked"
     );
 }
+
+/// Whoever is no person at a terminal gets the numbers and the reasons, and no name.
+#[test]
+fn a_plan_without_names_has_none_in_any_form() {
+    let item = Item {
+        entity: "f".to_owned(),
+        path: "diary/monday.md".to_owned(),
+        is_dir: false,
+        did: vec![Did::Deleted],
+        ops: Vec::new(),
+        above: vec!["d".to_owned()],
+        made: true,
+    };
+    let left = |entity: &str, why: String| Left {
+        entity: entity.to_owned(),
+        path: format!("diary/{entity}.md"),
+        why,
+        forbidden: false,
+    };
+    let mut plan = Plan {
+        device: "ann.7f20".to_owned(),
+        people: BTreeSet::new(),
+        span: Span::Seqs { from: 1, to: 2 },
+        ends: Some(((1, 0), (2, 0))),
+        steps: vec![Step {
+            event: "e".to_owned(),
+            seq: 1,
+            reverse: true,
+            items: vec![item],
+        }],
+        left: vec![
+            left("tuesday", name_taken("diary-tuesday.md")),
+            left("friday", FOLDER_GONE.to_owned()),
+        ],
+        kept: BTreeMap::from([(Kept::Moved, vec!["diary/sunday.md".to_owned()])]),
+        back: 0,
+        marks: 0,
+        through: 2,
+        elsewhere: None,
+        untold: false,
+    };
+    let undo = UndoArgs {
+        drive: "main".to_owned(),
+        device: None,
+        list: false,
+        at_least: 1,
+        from: None,
+        to: None,
+        from_seq: None,
+        to_seq: None,
+        list_to: None,
+    };
+    let said = |plan: &Plan| {
+        let whole = whole_list("main", plan);
+        [preview(&undo, plan), whole, listed(plan).to_string()]
+    };
+    for said in said(&plan) {
+        assert!(said.contains("diary"), "{said}");
+    }
+    plan.without_names();
+    for said in said(&plan) {
+        assert!(!said.contains("day") && !said.contains("diary"), "{said}");
+    }
+    let [shown, _, json] = said(&plan);
+    assert!(shown.contains("Comes back: 1 file or folder."), "{shown}");
+    assert!(shown.contains(&format!("1: {NAME_TAKEN}")), "{shown}");
+    assert!(shown.contains(&format!("1: {FOLDER_GONE}")), "{shown}");
+    let json: Value = serde_json::from_str(&json).expect("an answer");
+    assert_eq!(json["comes_back"][0]["path"], Value::Null);
+    assert_eq!(json["comes_back"][0]["entry_id"], Value::Null);
+    assert_eq!(json["left_alone"].as_array().map(Vec::len), Some(2));
+}

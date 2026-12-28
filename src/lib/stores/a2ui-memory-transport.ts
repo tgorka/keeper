@@ -5,7 +5,12 @@
  * without Rust.
  */
 import { logFailure } from "@/lib/failure";
-import { A2UI_UNKNOWN_SURFACE_REASON } from "@/lib/ipc/a2ui-call-error";
+import {
+  A2UI_LOCKED_REASON,
+  A2UI_TYPED_OWNER_CHANGED_REASON,
+  A2UI_TYPED_OWNER_UNKNOWN_REASON,
+  A2UI_UNKNOWN_SURFACE_REASON,
+} from "@/lib/ipc/a2ui-call-error";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import { newActionId } from "@/lib/stores/a2ui-mirror";
@@ -17,11 +22,13 @@ import {
   type A2uiActionEmitInput,
   type A2uiActionEmitOutput,
   type A2uiCalls,
+  type A2uiSubscribeBatchMeta,
   type A2uiTransport,
 } from "@/lib/stores/a2ui-transport";
 
 interface MemorySurface {
   revision: number;
+  epoch: number;
   catalogId: string;
   title?: string;
   /** The declared slot it asks for, as Rust's definition records it (RJ/AD-7). */
@@ -81,6 +88,21 @@ export interface MemoryA2uiTransport {
   deliver(batch: A2uiBatchVm): void;
   /** In `startAsync` mode, the next subscription's start fails with `reason`. */
   failNextStart(reason: string): void;
+  /** Switch the simulated authoritative account owner, advancing the monotonic turn token. */
+  setOwner(ownerKey: string): void;
+  /**
+   * Nobody was known yet (`TypedOwner::unknown`): reads are empty and `typed_keep` is refused, and the
+   * turns given out stay good for the owner {@link setOwner} says first.
+   */
+  setOwnerUnknownYet(): void;
+  /** Simulate a locked daemon (`UNAVAILABLE`, reason `"locked"`) for `typed_*` calls. */
+  setLocked(locked: boolean): void;
+  /** Inspect stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
+  peekTyped(surfaceId: string, ownerKey?: string): Record<string, unknown> | null;
+  /** The typed texts of `ownerKey` that went to the kept states of `surfaceId`, the oldest first. */
+  peekKeptTyped(surfaceId: string, ownerKey: string): Record<string, unknown>[];
+  /** Seed stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
+  seedTyped(surfaceId: string, typed: Record<string, unknown>, ownerKey?: string): void;
 }
 
 /**
@@ -94,6 +116,71 @@ function notFound(): Error {
     reason: A2UI_UNKNOWN_SURFACE_REASON,
     retryable: false,
   });
+}
+
+function lockedError(): Error {
+  return Object.assign(new Error("UNAVAILABLE"), {
+    code: "UNAVAILABLE",
+    reason: A2UI_LOCKED_REASON,
+    retryable: true,
+  });
+}
+
+function ownerUnknownError(): Error {
+  return Object.assign(new Error("UNAVAILABLE"), {
+    code: "UNAVAILABLE",
+    reason: A2UI_TYPED_OWNER_UNKNOWN_REASON,
+    retryable: true,
+  });
+}
+
+function ownerChangedError(): Error {
+  return Object.assign(new Error("CONFLICT"), {
+    code: "CONFLICT",
+    reason: A2UI_TYPED_OWNER_CHANGED_REASON,
+    retryable: false,
+  });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function valueContainsDraftPath(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i += 1) {
+        stack.push(item[i]);
+      }
+    } else if (isPlainObject(item)) {
+      const ptr = item["@path"];
+      if (typeof ptr === "string" && (ptr === "/draft" || ptr.startsWith("/draft/"))) {
+        return true;
+      }
+      for (const child of Object.values(item)) {
+        stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+function componentActionReferencesDraft(
+  components: readonly Record<string, unknown>[],
+  sourceComponentId: string,
+  eventName: string,
+): boolean {
+  const component = components.find((item) => item.id === sourceComponentId);
+  if (component === undefined || !isPlainObject(component.action)) {
+    return false;
+  }
+  const event = component.action.event;
+  if (!isPlainObject(event) || event.name !== eventName) {
+    return false;
+  }
+  return valueContainsDraftPath(event.context);
 }
 
 interface Held {
@@ -113,7 +200,7 @@ export function createMemoryA2uiTransport(
   } = {},
 ): MemoryA2uiTransport {
   const surfaces = new Map<string, MemorySurface>();
-  const subscribers = new Set<(batch: A2uiBatchVm) => void>();
+  const subscribers = new Set<(batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => void>();
   const calls: MemoryA2uiCall[] = [];
   const actions: MemoryA2uiAction[] = [];
   const answered = new Map<string, A2uiActionEmitOutput>();
@@ -121,10 +208,46 @@ export function createMemoryA2uiTransport(
   let holdActions = options.holdActions ?? false;
   let dropNext = false;
   let failStart: string | null = null;
+  let currentOwner = "local";
+  let nextTurn = 1;
+  let nextEpoch = 1;
+  let locked = false;
+  let ownerUnknown = false;
+  /** Turns given out before anybody was known, by panel, until something is kept with them. */
+  const early = new Map<string, "unread" | "read">();
+  const keptTyped: { surfaceId: string; owner: string; typed: Record<string, unknown> }[] = [];
+  const typedByOwner = new Map<string, Map<string, Record<string, unknown>>>();
+  const issuedTurns = new Map<string, number>();
+
+  const turnKey = (surfaceId: string, epoch: number): string =>
+    `${currentOwner}\0${surfaceId}\0${epoch}`;
+
+  const currentTurn = (surfaceId: string, epoch: number): number | undefined => {
+    if (locked) {
+      return undefined;
+    }
+    const key = turnKey(surfaceId, epoch);
+    let turn = issuedTurns.get(key);
+    if (turn === undefined) {
+      turn = nextTurn;
+      nextTurn += 1;
+      issuedTurns.set(key, turn);
+    }
+    return turn;
+  };
+
+  const ownerTyped = (ownerKey: string): Map<string, Record<string, unknown>> => {
+    let map = typedByOwner.get(ownerKey);
+    if (map === undefined) {
+      map = new Map();
+      typedByOwner.set(ownerKey, map);
+    }
+    return map;
+  };
 
   const deliver = (batch: A2uiBatchVm) => {
     for (const subscriber of [...subscribers]) {
-      subscriber(batch);
+      subscriber(batch, { opening: false });
     }
   };
 
@@ -136,17 +259,21 @@ export function createMemoryA2uiTransport(
     deliver(batch);
   };
 
-  const fullBatch = (surfaceId: string, surface: MemorySurface): A2uiBatchVm => ({
-    surfaceId,
-    revision: surface.revision,
-    ...(surface.title === undefined ? {} : { title: surface.title }),
-    ...(surface.slot === undefined ? {} : { slot: surface.slot }),
-    messages: [
-      { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
-      { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
-      { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
-    ],
-  });
+  const fullBatch = (surfaceId: string, surface: MemorySurface): A2uiBatchVm => {
+    const turn = currentTurn(surfaceId, surface.epoch);
+    return {
+      surfaceId,
+      revision: surface.revision,
+      ...(surface.title === undefined ? {} : { title: surface.title }),
+      ...(surface.slot === undefined ? {} : { slot: surface.slot }),
+      ...(turn === undefined ? {} : { turn }),
+      messages: [
+        { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
+        { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
+        { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
+      ],
+    };
+  };
 
   const statePointer = (path: string): string[] => {
     const segments = parsePointer(path);
@@ -161,6 +288,7 @@ export function createMemoryA2uiTransport(
       const existing = surfaces.get(surfaceId);
       const surface: MemorySurface = {
         revision: (existing?.revision ?? 0) + 1,
+        epoch: existing?.epoch ?? nextEpoch++,
         catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
         title: definition.title ?? existing?.title,
         slot: definition.slot,
@@ -179,11 +307,13 @@ export function createMemoryA2uiTransport(
         { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
         { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
       );
+      const turn = currentTurn(surfaceId, surface.epoch);
       produce({
         surfaceId,
         revision: surface.revision,
         ...(definition.title === undefined ? {} : { title: definition.title }),
         ...(definition.slot === undefined ? {} : { slot: definition.slot }),
+        ...(turn === undefined ? {} : { turn }),
         messages,
       });
     },
@@ -196,9 +326,11 @@ export function createMemoryA2uiTransport(
         surface.state = setAt(surface.state, statePointer(path), value);
       }
       surface.revision += 1;
+      const turn = currentTurn(surfaceId, surface.epoch);
       produce({
         surfaceId,
         revision: surface.revision,
+        ...(turn === undefined ? {} : { turn }),
         messages: patches.map(({ path, value }) => ({
           version: "1.0",
           updateDataModel: { surfaceId, path, value },
@@ -211,6 +343,12 @@ export function createMemoryA2uiTransport(
         return;
       }
       surfaces.delete(surfaceId);
+      // As the store does it, what was typed goes into the kept state of the panel that goes.
+      for (const [owner, map] of typedByOwner) {
+        const typed = map.get(surfaceId);
+        if (typed !== undefined) keptTyped.push({ surfaceId, owner, typed });
+        map.delete(surfaceId);
+      }
       produce({
         surfaceId,
         revision: surface.revision + 1,
@@ -236,12 +374,30 @@ export function createMemoryA2uiTransport(
       return { surface_id: input.surface_id, revision: surface.revision, value: value ?? null };
     },
     "a2ui.action_emit": (input) => {
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
+        return Promise.reject(notFound());
+      }
+      if (input.turn !== undefined && input.turn !== null) {
+        if (locked) {
+          return Promise.reject(lockedError());
+        }
+        const expectedTurn = issuedTurns.get(turnKey(input.surface_id, surface.epoch));
+        if (
+          typeof input.turn !== "number" ||
+          expectedTurn === undefined ||
+          input.turn !== expectedTurn
+        ) {
+          return Promise.reject(ownerChangedError());
+        }
+      } else if (
+        componentActionReferencesDraft(surface.components, input.source_component_id, input.event)
+      ) {
+        return Promise.reject(ownerChangedError());
+      }
       const replay = answered.get(input.action_id);
       if (replay !== undefined) {
         return Promise.resolve(replay);
-      }
-      if (!surfaces.has(input.surface_id)) {
-        return Promise.reject(notFound());
       }
       const at_ms = Date.now();
       const answer = { action_id: input.action_id, at_ms };
@@ -270,6 +426,71 @@ export function createMemoryA2uiTransport(
       });
       return { surface_id: input.surface_id };
     },
+    "a2ui.typed_keep": async (input) => {
+      if (locked) {
+        throw lockedError();
+      }
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
+        throw notFound();
+      }
+      const expectedTurn = issuedTurns.get(turnKey(input.surface_id, surface.epoch));
+      if (
+        typeof input.turn !== "number" ||
+        expectedTurn === undefined ||
+        input.turn !== expectedTurn
+      ) {
+        throw ownerChangedError();
+      }
+      // Keeping goes over the whole of what is there, so the first known owner has to read it first.
+      if (ownerUnknown || early.get(input.surface_id) === "unread") {
+        throw ownerUnknownError();
+      }
+      const map = ownerTyped(currentOwner);
+      // What the first save with such a turn does not hold of theirs goes to the panel's kept states.
+      const former = map.get(input.surface_id);
+      if (
+        early.delete(input.surface_id) &&
+        former !== undefined &&
+        Object.entries(former).some(
+          ([path, value]) => JSON.stringify(input.typed[path]) !== JSON.stringify(value),
+        )
+      ) {
+        keptTyped.push({ surfaceId: input.surface_id, owner: currentOwner, typed: former });
+      }
+      if (Object.keys(input.typed).length === 0) {
+        map.delete(input.surface_id);
+      } else {
+        map.set(
+          input.surface_id,
+          JSON.parse(JSON.stringify(input.typed)) as Record<string, unknown>,
+        );
+      }
+      return { surface_id: input.surface_id, turn: expectedTurn };
+    },
+    "a2ui.typed_get": async (input) => {
+      if (locked) {
+        throw lockedError();
+      }
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
+        throw notFound();
+      }
+      const turn = currentTurn(input.surface_id, surface.epoch);
+      if (turn === undefined) {
+        throw lockedError();
+      }
+      const heldTyped = ownerTyped(currentOwner).get(input.surface_id);
+      if (!ownerUnknown && early.has(input.surface_id)) early.set(input.surface_id, "read");
+      return {
+        surface_id: input.surface_id,
+        typed:
+          heldTyped === undefined
+            ? {}
+            : (JSON.parse(JSON.stringify(heldTyped)) as Record<string, unknown>),
+        turn,
+      };
+    },
   };
 
   const transport: A2uiTransport = {
@@ -277,11 +498,12 @@ export function createMemoryA2uiTransport(
       calls.push({ operation, input });
       return handlers[operation](input);
     },
-    subscribe(onBatch, onOpened, onFailed) {
+    subscribe(onBatch, onOpened, onFailed, onOpeningComplete) {
       if (options.startAsync !== true) {
         for (const [surfaceId, surface] of surfaces) {
-          onBatch(fullBatch(surfaceId, surface));
+          onBatch(fullBatch(surfaceId, surface), { opening: true, openingId: 1 });
         }
+        onOpeningComplete?.(1);
         onOpened?.();
         subscribers.add(onBatch);
         return () => {
@@ -289,9 +511,9 @@ export function createMemoryA2uiTransport(
         };
       }
       let live = true;
-      const gated = (batch: A2uiBatchVm) => {
+      const gated = (batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => {
         if (live) {
-          onBatch(batch);
+          onBatch(batch, meta);
         }
       };
       const failure = failStart;
@@ -305,9 +527,10 @@ export function createMemoryA2uiTransport(
             return;
           }
           for (const [surfaceId, surface] of surfaces) {
-            gated(fullBatch(surfaceId, surface));
+            gated(fullBatch(surfaceId, surface), { opening: true, openingId: 1 });
           }
           if (live) {
+            onOpeningComplete?.(1);
             onOpened?.();
           }
           subscribers.add(gated);
@@ -355,6 +578,52 @@ export function createMemoryA2uiTransport(
     deliver,
     failNextStart(reason) {
       failStart = reason;
+    },
+    setOwnerUnknownYet() {
+      ownerUnknown = true;
+      currentOwner = "\u0000unknown";
+      issuedTurns.clear();
+    },
+    setOwner(ownerKey) {
+      if (ownerUnknown) {
+        // As the store does it: the turns given out are the first known owner's from now on.
+        const given = [...surfaces].map(
+          ([id, { epoch }]) => [id, epoch, issuedTurns.get(turnKey(id, epoch))] as const,
+        );
+        ownerUnknown = false;
+        currentOwner = ownerKey;
+        issuedTurns.clear();
+        for (const [id, epoch, turn] of given) {
+          if (turn !== undefined) {
+            issuedTurns.set(turnKey(id, epoch), turn);
+            early.set(id, "unread");
+          }
+        }
+        return;
+      }
+      if (ownerKey !== currentOwner) {
+        currentOwner = ownerKey;
+        issuedTurns.clear();
+      }
+    },
+    setLocked(next) {
+      locked = next;
+    },
+    peekTyped(surfaceId, ownerKey = currentOwner) {
+      const heldTyped = typedByOwner.get(ownerKey)?.get(surfaceId);
+      return heldTyped === undefined
+        ? null
+        : (JSON.parse(JSON.stringify(heldTyped)) as Record<string, unknown>);
+    },
+    peekKeptTyped: (surfaceId, ownerKey) =>
+      keptTyped
+        .filter((kept) => kept.surfaceId === surfaceId && kept.owner === ownerKey)
+        .map((kept) => kept.typed),
+    seedTyped(surfaceId, typed, ownerKey = currentOwner) {
+      ownerTyped(ownerKey).set(
+        surfaceId,
+        JSON.parse(JSON.stringify(typed)) as Record<string, unknown>,
+      );
     },
   };
 }

@@ -116,6 +116,9 @@ pub const UNDER_ANOTHER_NAME_SENTENCE: &str =
 pub const KEPT_BESIDE_SENTENCE: &str = "This is what you saved. It could not take the place of the file, so it goes to the drive beside it, under this name.";
 /// Any other failure of one path; the rest of the folder goes on.
 pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
+/// Of a put that may not replace its file yet: nobody has said whether a node calls that the
+/// person's own writing.
+pub const AWAITS_THE_MARK_SENTENCE: &str = "This file waits until keeper knows whether the drive's version is marked as your own writing. It stays here, and keeper asks again.";
 /// A file that was sent, and of which the server has not told the end.
 pub const UNHEARD_SENTENCE: &str =
     "keeper sent this file, and the server has not said yet what became of it. keeper asks again.";
@@ -2189,7 +2192,12 @@ impl Files {
                     }
                     // Of two versions one waits because the other fails: that it waits is
                     // no news of how long, nor of what the person can do.
-                    Some(line) if line.problem == WriteBackProblem::AfterASave && !is_told => {
+                    // Nor is what the first of them waits for.
+                    Some(line)
+                        if line.problem == WriteBackProblem::AfterASave
+                            && problem != WriteBackProblem::WaitingForNetwork
+                            && !is_told =>
+                    {
                         told.sentence = format!("{sentence} {UNDER_ANOTHER_NAME_SENTENCE}");
                         lines.push(told);
                     }
@@ -4412,6 +4420,16 @@ impl Files {
             Err(FilesError::Changed { waiting: true, .. } | FilesError::Exists(_)) => {
                 return Ok(after_a_save(report));
             }
+            // It cannot take the file's place at all, and the person can do something about it.
+            Err(FilesError::Marked(why)) => {
+                let is_nobodys = why == crate::editor::NOBODY;
+                let kept = || crate::editor::NOBODY_AND_KEPT.to_owned();
+                report.problems.push(WriteBackProblemVm {
+                    sentence: if is_nobodys { kept() } else { why },
+                    ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                });
+                return Ok(Went::Not);
+            }
             Err(error) => {
                 tracing::warn!(%error, "files: a put failed");
                 report
@@ -4470,6 +4488,10 @@ impl Files {
                 &sample,
                 &generation,
             )?;
+            // What this device has there is known again.
+            if self.local.own_save(&seen_entry)?.is_some() {
+                self.local.set_own_save(&seen_entry, None)?;
+            }
         }
         Ok(went)
     }
@@ -4482,17 +4504,42 @@ impl Files {
         (drive, rel): (&str, &str),
         holds: Option<&str>,
     ) -> Result<(bool, bool), FilesError> {
-        let PendingOp::Replace { entry_id, .. } = op else {
+        let PendingOp::Replace {
+            entry_id,
+            expected_revision,
+            ..
+        } = op
+        else {
             return Ok((false, false));
         };
         let folder = self.local.drive(drive)?.and_then(|row| row.folder);
         let (Some(folder), Some(holds)) = (folder, holds) else {
             return Ok((false, false));
         };
-        let had = self.entry(entry_id)?.and_then(|entry| entry.content_id);
+        let had = self.led_from(entry_id, expected_revision)?;
         let written =
             had.is_some_and(|had| crate::editor::is_the_editors(&folder, rel, &had, holds));
         Ok((written, crate::editor::is_typed(&folder, rel, holds)))
+    }
+
+    /// The text from which the editor has to have led file `id` on for its words to be its
+    /// person's own, where the next put goes over revision `base` of it: what this device had
+    /// there, unless that is a save nobody accepted yet; then a save that was let go of unsent
+    /// and was the person's own itself; then what the drive has, while that is still `base`.
+    fn led_from(&self, id: &str, base: &str) -> Result<Option<String>, FilesError> {
+        if let Some(seen) = self.local.seen(id)? {
+            let is_unsent = self.local.row(id)?.is_some_and(|row| {
+                row.local_origin && row.synced_at_ms.is_none() && row.content_id == seen.content_id
+            });
+            if !is_unsent {
+                return Ok(Some(seen.content_id));
+            }
+        }
+        if let Some(own) = self.local.own_save(id)? {
+            return Ok(Some(own));
+        }
+        let entry = self.entry(id)?.filter(|entry| entry.revision == base);
+        Ok(entry.and_then(|entry| entry.content_id))
     }
 
     /// Whether a conflict copy of the entry `of` waits here and nobody knows yet

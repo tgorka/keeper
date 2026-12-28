@@ -14,6 +14,7 @@
  */
 import { useEffect } from "react";
 import { renderedWindowRooms } from "@/lib/rendered-window";
+import { viewIsUnderMap } from "@/lib/room/river-state";
 import { accountsStore } from "@/lib/stores/accounts";
 import { archiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { composerStore } from "@/lib/stores/composer";
@@ -31,6 +32,7 @@ export function useQuickSwitcher(): void {
       if (event.key !== "Tab" || !event.ctrlKey || event.metaKey || event.altKey) {
         return;
       }
+      if (viewIsUnderMap()) return;
       const rooms = renderedWindowRooms(
         primaryViewStore.getState().view,
         {

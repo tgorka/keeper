@@ -33,23 +33,27 @@ use keeper_files_api::rows::{Kind, Lifecycle, Outcome};
 use keeper_folder::conflict::{resolve, ChangeKind, Resolution};
 use keeper_folder::stability::FileSample;
 use keeper_ports::transfer::Progress;
-use keeper_ports::ReplicaError;
+use keeper_ports::{LinkState, ReplicaError};
 use serde_json::json;
 
 use crate::command::{
     is_for_good, refusal, unreachable, word_of, Delivered, ReceiptRow, UNANSWERED,
 };
-use crate::editor::Unmarked;
+use crate::editor::{Unmarked, NOBODY, NOBODY_AND_KEPT};
 use crate::queue::{Again, Pending, PendingBody, PendingOp};
 use crate::writeback::{
-    in_temp, ChangeSent, WriteBackProblem, FAILED_SENTENCE, KEPT_BESIDE_SENTENCE, TEMP_SENTENCE,
-    UNHEARD_SENTENCE,
+    in_temp, ChangeSent, WriteBackProblem, AWAITS_THE_MARK_SENTENCE, FAILED_SENTENCE,
+    KEPT_BESIDE_SENTENCE, TEMP_SENTENCE, UNHEARD_SENTENCE, WAITING_SENTENCE,
 };
 use crate::{Files, FilesError, Target};
 
 /// How many conflict copies one put may need before it gives up (each is
 /// a fresh name; a second conflict on one means another device raced it).
 const COPY_ATTEMPTS: u32 = 8;
+
+/// What is noted of a put that waits because nobody has said yet whether its
+/// file is marked as the person's own writing.
+const MARK_UNSEEN: &str = "mark_unseen";
 
 /// RAII guard for [`crate::LayoutLocks::bg_flush`]: resets the flag on drop
 /// even if the background flush errors or is cancelled before running, and
@@ -1231,7 +1235,10 @@ impl Files {
     /// `put` waits on, for `error`. The log hears of it once and not with every
     /// pass, and the card once it lasts ([`Files::told_places`]).
     fn note_trouble(&self, put: &Pending, error: &FilesError) {
-        let word = word_of(error);
+        self.note_word(put, word_of(error));
+    }
+
+    fn note_word(&self, put: &Pending, word: String) {
         let mut trouble = self.trouble();
         let noted = trouble
             .entry(put.request_id.clone())
@@ -1240,6 +1247,10 @@ impl Files {
                 since_ms: self.now(),
                 word: word.clone(),
             });
+        // The wait for the mark is none of its failures, and does not count as one.
+        if noted.word == MARK_UNSEEN && word != MARK_UNSEEN {
+            (noted.times, noted.since_ms) = (0, self.now());
+        }
         noted.times = noted.times.saturating_add(1);
         if is_news(noted.times, noted.word != word) {
             tracing::warn!(code = %word, times = noted.times, "files: a waiting put did not get through; it stays, and is asked again");
@@ -1303,6 +1314,9 @@ impl Files {
                     row.revision.clone_from(expected_revision);
                     self.local.upsert(&row)?;
                 }
+                // The next save goes on from this one: whose words these were is not forgotten.
+                let own = put.written.then_some(put.content_id.as_str());
+                self.local.set_own_save(id, own)?;
                 self.local.forget_seen(id)?;
             }
             _ => {}
@@ -2015,6 +2029,7 @@ impl Files {
                     Ok(Unmarked::Done) => {}
                     Ok(Unmarked::Waiting) => {
                         let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                        self.note_word(&pending, MARK_UNSEEN.to_owned());
                         report.held = true;
                         return Ok(report);
                     }
@@ -3022,22 +3037,30 @@ impl Files {
         Ok(true)
     }
 
-    /// The drive and drive-relative path of each waiting put the person is to
-    /// hear of, and in which words: a refused copy, any that keeps failing or
-    /// whose end nobody tells, and what they saved while it is on its way as a
-    /// copy. Where it writes, through its folder as the manifest last held it,
-    /// live or not.
+    /// The drive and drive-relative path of each waiting put, and in which words
+    /// the person hears of it: a refused copy, any that keeps failing or
+    /// whose end nobody tells, what they saved while it is on its way as a
+    /// copy, and any other with what it waits for. Where it writes, through its
+    /// folder as the manifest last held it, live or not.
     pub(crate) fn told_places(&self) -> Result<Vec<Told>, FilesError> {
         let mut places = Vec::new();
         let now = self.now();
+        let is_linked = || self.source.replica.state().link == LinkState::Connected;
+        let looked_at = self.local.unwalked()?;
         for pending in self.queue.load()? {
             let refused = pending.refused.is_some()
                 || pending.again.as_ref().is_some_and(|again| again.lasts(now));
-            let noted = self
-                .trouble()
-                .get(&pending.request_id)
-                .filter(|noted| crate::queue::lasts(noted.times, noted.since_ms, now))
-                .map(|noted| noted.word.clone());
+            let (noted, lasts) = match self.trouble().get(&pending.request_id) {
+                Some(noted) => (
+                    Some(noted.word.clone()),
+                    crate::queue::lasts(noted.times, noted.since_ms, now),
+                ),
+                None => (None, false),
+            };
+            let awaits_the_mark = noted.as_deref() == Some(MARK_UNSEEN);
+            // It failed, and may get through at the next asking: not the network, and no news yet.
+            let is_passing = noted.is_some() && !awaits_the_mark && !lasts;
+            let noted = noted.filter(|_| lasts && !awaits_the_mark);
             let is_kept_beside = pending.conflict_of.is_some() && pending.is_typed();
             let (problem, sentence) = match noted {
                 Some(word) if !refused && word == UNANSWERED => {
@@ -3046,7 +3069,20 @@ impl Files {
                 None if !refused && is_kept_beside => {
                     (WriteBackProblem::WaitingForNetwork, KEPT_BESIDE_SENTENCE)
                 }
-                None if !refused => continue,
+                // Its bytes are with the server, or it is asked again before anybody need know.
+                None if !refused && (pending.landed || pending.again.is_some() || is_passing) => {
+                    continue
+                }
+                // Its drive is looked at after a stop, and the card says so itself.
+                None if !refused && looked_at.contains(&pending.drive) => continue,
+                None if !refused && awaits_the_mark && is_linked() => (
+                    WriteBackProblem::WaitingForNetwork,
+                    AWAITS_THE_MARK_SENTENCE,
+                ),
+                None if !refused => (WriteBackProblem::WaitingForNetwork, WAITING_SENTENCE),
+                None if pending.refused.as_deref() == Some(NOBODY) => {
+                    (WriteBackProblem::Failed, NOBODY_AND_KEPT)
+                }
                 _ => (WriteBackProblem::Failed, FAILED_SENTENCE),
             };
             let (parent_id, name) = pending.place();

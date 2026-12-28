@@ -1314,6 +1314,13 @@ deferred by the owner (R-HQ-58, DW-E106-15: the cold-start item read, a decision
 an already-shown action, the session target kept through the replacement), to be revisited
 with the tablet for a device run.
 
+**On a locked Android screen** a notification of an agent is private and brings keeper's generic
+words for the outside: *keeper*, *Open keeper to see what arrived.*, no name, no request, no action
+(`PushBridge.kt`; `PushNotifierTest` on a device). Whether they stand there instead of the whole is
+the system's setting, and no app can change it for itself: a private notification is shown whole
+unless *Sensitive notifications* is turned **off**, or on a Samsung *Hide content* is turned **on**.
+What the setting is called depends on the device.
+
 **Proved on Linux:** the table, the fit over the whole request, an invisible character of
 every class refusing *Approve once*, the ids grammar, the fold of a second delivery, the
 actions and the tap (`keeper-core/src/hq/push.rs` tests); the push

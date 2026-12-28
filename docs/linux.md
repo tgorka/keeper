@@ -331,7 +331,7 @@ and home do not exist in there.
 ## What is different on Linux
 
 - **Shortcuts use Alt where the Mac uses ⌘** (owner ruling, 2026-12-14):
-  `Alt+K` palette, `Alt+1`…`Alt+8` views, `Alt+Shift+F` search, `Alt+?` the
+  `Alt+K` search (the palette without a River), `Alt+1`…`Alt+8` views, `Alt+Shift+F` search, `Alt+?` the
   cheat sheet. A Mac chord with ⌘⌥ becomes `Ctrl+Alt+…` (`Ctrl+Alt+N` new
   note), because ⌥ *is* Alt and `Alt+N` is already New Chat. Super is never
   bound (Hyprland owns it); AltGr never fires a shortcut, so Polish letters
@@ -339,8 +339,8 @@ and home do not exist in there.
   Ctrl+arrows, Ctrl+S in the editors, Ctrl-click to add to a selection). The
   modifier is decided once: Rust's `PlatformVm.desktop.chord`, read by
   `src/lib/chord.ts`; every label comes from Rust (`chord_label`).
-- **No menu bar.** Every menu item is in the palette (`Alt+K`) and the cheat
-  sheet (`Alt+?`).
+- **No menu bar.** Every menu item is in the search behind `>` (`Alt+K`), in
+  the palette (Options › Commands) and the cheat sheet (`Alt+?`).
 - **Window.** Under a tiling compositor (Hyprland, sway, niri, river) keeper
   draws no title bar; elsewhere the window keeps its normal decorations. The
   minimum width stays 960 px — the layout's floor — so on a 1920-wide screen a

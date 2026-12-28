@@ -2,7 +2,9 @@
  * Parser table, Tab completion table, and anti-search guard tests (epic-commands, C3-REQ-02..05).
  */
 import { describe, expect, it, vi } from "vitest";
+import type { PlatformDisclosureVm } from "@/lib/ipc/gen/PlatformDisclosureVm";
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
+import { platformStore } from "@/lib/stores/platform";
 import { openNixi } from "./nixi";
 import {
   commandCompletions,
@@ -91,6 +93,14 @@ describe("isCommandInput: never lets commands or unknown commands reach graph.se
     ["MATCH (n) WHERE n.code = 'a::b' RETURN n", false],
   ])("classifies %j as command=%s", (input, expected) => {
     expect(isCommandInput(input, COMMANDS)).toBe(expected);
+  });
+
+  it("takes > for a command where keeper has some, and on a phone for text", () => {
+    expect(isCommandInput("> sync", COMMANDS)).toBe(true);
+    const { disclosure } = platformStore.getState();
+    platformStore.setState({ disclosure: {} as PlatformDisclosureVm });
+    expect(isCommandInput("> sync", COMMANDS)).toBe(false);
+    platformStore.setState({ disclosure });
   });
 });
 

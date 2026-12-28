@@ -57,6 +57,7 @@ import type { Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
+  AccountPreviewVm,
   AccountRestoreVm,
   AccountSetupVm,
   AccountShareVm,
@@ -86,7 +87,6 @@ import type {
   AgentToolStepVm,
   AgentTurnFoldVm,
   AgentViewPrefsVm,
-  ApprovalDraftVm,
   AutoUpdateRestartVm,
   AutoUpdateVm,
   BotModelVm,
@@ -133,6 +133,7 @@ import type {
   NoteFieldsReq,
   NoteIntentVm,
   NoteNodeVm,
+  NoteRefVm,
   OldAgentRoomsVm,
   OrgAccountVm,
   PaginationStatusBatch,
@@ -229,6 +230,7 @@ import {
 } from "./media-block-fixture";
 import { messagesCall, messengerHandlers } from "./messenger";
 import { roomsAtFake, roomUrisFake } from "./messenger/addresses";
+import { ownDrafts } from "./messenger/drafts";
 import {
   MOCK_ACTIONS,
   MOCK_INSIDE,
@@ -1520,12 +1522,6 @@ const ANSWERS: Record<string, unknown> = {
         companionInside: MOCK_LINUX && MOCK_INSIDE !== null,
         graphView: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
-  /**
-   * No agent drafts wait for approval. Without it the Approvals view's
-   * `list_pending_drafts` fell through to `undefined` and the pane crashed on
-   * "drafts is not iterable" — a harness gap, not an app bug.
-   */
-  list_pending_drafts: [] satisfies ApprovalDraftVm[],
   // ---------------------------------------------------------------------------
   // The two answers that decide WHICH screen boots (`src/App.tsx`
   // `renderContent`). Without them every `bun run dev` stopped at the first-run
@@ -1631,8 +1627,6 @@ const ANSWERS: Record<string, unknown> = {
   notes_service_file_names_get: ["index.md", "agents.md", "claude.md", "log.md"],
   notes_embedding_model_get: null,
   notes_note_marks: { rev: "mock", ranges: [] },
-  // `true` means Rust removed an untouched new note; the mock never creates one.
-  notes_close: false,
   notes_tag_tree: { nodes: TAGS },
   notes_templates: [],
   notes_capture_impact: [],
@@ -3760,6 +3754,77 @@ const telemetryStatus = () => {
     consentPinned: telemetryPinned,
   };
 };
+
+// What the account holds beside what is here, in the words of `keeper_settings::preview_screen`.
+const ACCOUNT_PREVIEW_OFF: AccountPreviewVm = {
+  on: false,
+  note: "Turning this on lets this device read what your account holds and show it beside what is here. Your account then lists this device, also after you turn it off. No setting changes, on this device or in your account.",
+  problem: null,
+  waits: null,
+  changes: [],
+  same: [],
+  apart: null,
+  drives: [],
+};
+const ACCOUNT_PREVIEW_ON: AccountPreviewVm = {
+  ...ACCOUNT_PREVIEW_OFF,
+  on: true,
+  changes: [
+    {
+      id: "EveryDevice/notify.dnd_global/1",
+      name: "Do not disturb",
+      now: "On",
+      account: "Off",
+      change: "Would change to Off.",
+      lost: true,
+    },
+    {
+      id: "ThisDevice/recording.destination_dir/1",
+      name: "Folder for recordings",
+      now: "/Users/ana/Movies/Recordings/A very long folder name that has to wrap somewhere",
+      account: "/Volumes/Archive/recordings",
+      change: "They differ. You would be asked which one to keep.",
+      lost: false,
+    },
+    {
+      id: "EveryDevice/telemetry.diagnostics/1",
+      name: "Share errors to improve keeper",
+      now: "Off",
+      account: "On",
+      change: "Stays as it is. Only you can allow this, and only on this device.",
+      lost: false,
+    },
+  ],
+  same: [
+    {
+      id: "EveryDevice/notify.previews_enabled/1",
+      name: "Show message previews",
+      now: "On (the default)",
+      account: "On",
+      change: "Stays as it is.",
+      lost: false,
+    },
+    {
+      id: "EveryDevice/voice.wake_phrase/1",
+      name: "Wake phrase",
+      now: "hey keeper",
+      account: "Not set",
+      change: "It is on this device only.",
+      lost: false,
+    },
+  ],
+  apart:
+    "Model providers, Matrix accounts and what your drives are used for are not compared here.",
+  drives: [
+    {
+      drive: "notes",
+      now: "Transcribes",
+      account: "Only this device",
+      change: "Stays as it is.",
+    },
+  ],
+};
+let accountPreviewVm = ACCOUNT_PREVIEW_OFF;
 
 // ---------------------------------------------------------------------------
 // The optional account (Epic 82).
@@ -8863,6 +8928,37 @@ function mockFilesToCheck(): HeldVm | null {
         choiceToken: mockChoiceToken(lines),
       };
 }
+
+/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions, 2 could not be sent. */
+const TROUBLE = {
+  queue: {
+    count: 38,
+    bytes: 91_000_000,
+    sentence: "38 files wait to be sent (91 MB).",
+    items: Array.from({ length: 38 }, (_, at) => ({
+      requestId: `01JTROUBLE${at}`,
+      drive: MOCK_OWN_NAME,
+      name: at < 30 ? `scan-${at + 1}.pdf` : `film-${at - 29}.mov`,
+      size: "2.4 MB",
+      refused: at >= 30,
+      sentence:
+        at < 30
+          ? "Waiting to be sent."
+          : "The server refused it (too large). It stays here and goes again with the next sync.",
+    })),
+  },
+  problems: ["Raw/shot 1.tiff", "Raw/shot 2.tiff"].map((path) => ({
+    path,
+    escaped: null,
+    problem: "failed" as const,
+    sentence: "This file could not be sent. keeper tries again.",
+  })),
+  conflicts: Array.from(
+    { length: 6 },
+    (_, at) => `Plans/week ${at + 1}.sync-conflict-20261221-1015${10 + at}-mac2.md`,
+  ),
+};
+
 function mockDrivesSync(): DrivesSyncVm {
   if (drivesSyncParam === "empty") {
     return {
@@ -8891,7 +8987,7 @@ function mockDrivesSync(): DrivesSyncVm {
         link: "connected",
         linkSentence: "Connected.",
         outbox: 0,
-        queue: emptyQueue,
+        queue: drivesSyncParam === "trouble" ? TROUBLE.queue : emptyQueue,
         noDrive: null,
         error: null,
         drives: [
@@ -8917,7 +9013,7 @@ function mockDrivesSync(): DrivesSyncVm {
                 drive: MOCK_OWN_NAME,
                 warning: null,
                 error: null,
-                problems: [],
+                problems: drivesSyncParam === "trouble" ? TROUBLE.problems : [],
                 settling: ["Notes/today.md"],
                 uploading: {
                   path: "Video/holiday-2026.mov",
@@ -8926,7 +9022,12 @@ function mockDrivesSync(): DrivesSyncVm {
                   sentence: "Uploading.",
                 },
                 // On the map (`?river=drives`) a file of it has two versions, to be followed there.
-                conflicts: riverParam === "drives" ? [MOCK_SURVEY_COPY] : [],
+                conflicts:
+                  drivesSyncParam === "trouble"
+                    ? TROUBLE.conflicts
+                    : riverParam === "drives"
+                      ? [MOCK_SURVEY_COPY]
+                      : [],
               },
             },
           },
@@ -9202,6 +9303,38 @@ function mockLocal(entry: MockReadOnlyEntry): ReadOnlyListingVm["entries"][numbe
     arriving: false,
   };
 }
+/** `plan.pdf`, whose node the river does not know: one page with three lines. */
+function planPdf(): ArrayBuffer {
+  const words = ["Plan", "Harbor walk at nine, ferry back at five.", "Bring the tide table."];
+  const lines = words.map((line, i) => `/F1 ${i === 0 ? 28 : 14} Tf (${line}) Tj 0 -36 Td`);
+  const drawn = `BT 72 720 Td ${lines.join(" ")} ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${drawn.length} >>\nstream\n${drawn}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let file = "%PDF-1.4\n";
+  const at = objects.map((object, i) => {
+    const start = file.length;
+    file += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return `${String(start).padStart(10, "0")} 00000 n \n`;
+  });
+  const table = file.length;
+  file += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${at.join("")}`;
+  file += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`;
+  return new TextEncoder().encode(file).buffer;
+}
+
+/** The notes this window had made: `New Note` and `Today's Journal`. */
+const MADE_NOTES = new Map<string, { path: string; title: string; text: string }>();
+function madeNote(id: string, path: string, title: string, text: string) {
+  const note = MADE_NOTES.get(id) ?? { path, title, text };
+  MADE_NOTES.set(id, note);
+  return { id, path: note.path, title: note.title };
+}
+
 function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
   return (MOCK_READ_ONLY_TREE[path] ?? []).map((entry) => ({
     ...entry,
@@ -11860,14 +11993,18 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     channel.onmessage?.(failureState);
     return id;
   },
+  // The person's own drafts: none, or four with `?drafts=some`. Never `undefined`: the
+  // Approvals view reads a list.
+  list_pending_drafts: () => ownDrafts.list(),
+  get_draft: (payload) => ownDrafts.get(payload as Parameters<typeof ownDrafts.get>[0]),
   // `?failure=draft`: saving a composer draft fails, deleting one works (R410).
-  set_draft: () => {
+  set_draft: (payload) => {
     if (failureParam.includes("draft")) {
       throw { code: "internal", message: "database is locked", accountId: null, retriable: true };
     }
-    return null;
+    return ownDrafts.set(payload as Parameters<typeof ownDrafts.set>[0]);
   },
-  delete_draft: () => null,
+  delete_draft: (payload) => ownDrafts.remove(payload as Parameters<typeof ownDrafts.remove>[0]),
   failure_unsubscribe: (payload) => {
     failureWatchers.delete(String(payload.subscriptionId));
     return null;
@@ -12273,8 +12410,13 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       }),
     ].filter((row) => !removedRecordings.has(row.sessionId));
     // By where they lie, as the archive does: only the drives' talk is in a drive.
-    const { folders } = (payload.filter ?? {}) as { folders?: { stay: boolean; of: string[] } };
+    const { folders, query = "" } = (payload.filter ?? {}) as {
+      folders?: { stay: boolean; of: string[] };
+      query?: string;
+    };
     const kept = rows.filter((row) => {
+      const said = `${row.title ?? ""} ${row.relativePath}`.toLowerCase();
+      if (!said.includes(query.toLowerCase())) return false;
       const drive = talk.includes(row) ? RECORDING_MOCK_PROFILES[1].id : "";
       return !folders || folders.of.includes(`${drive}/${row.relativePath}`) === folders.stay;
     });
@@ -13022,17 +13164,38 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   // The open note's body channel. Without it every note opens empty, and the
   // editor — its widgets, its Properties disclosure — cannot be looked at here.
+  notes_create: (payload): NoteCreateVm => {
+    const id = `made-${MADE_NOTES.size + 1}`;
+    const note = madeNote(id, `untitled-${MADE_NOTES.size + 1}.md`, "Untitled", "");
+    return { note: { ...note, vaultId: String(payload.vaultId) }, notices: [] };
+  },
+  // Twice in a day is one note, as Rust has it.
+  notes_journal_today: (payload): NoteRefVm => {
+    const day = new Date().toISOString().slice(0, 10);
+    const note = madeNote(`journal-${day}`, `journal/${day}.md`, day, `# ${day}\n\n## Today\n\n`);
+    return { ...note, vaultId: String(payload.vaultId) };
+  },
+  // `true`: nobody wrote in a new note, and it went as its editor closed.
+  notes_close: (payload): boolean => {
+    const id = String(payload.subscriptionId ?? "").replace("sub-mock-note-", "");
+    const made = MADE_NOTES.get(id);
+    const release = payload.release as { text: string | null; discard: boolean } | null;
+    if (made === undefined || release === null) return false;
+    if (release.text !== null) made.text = release.text;
+    return release.discard && made.text === "" && MADE_NOTES.delete(id);
+  },
   notes_open: (payload) => {
     const id = String(payload.noteId);
+    const made = MADE_NOTES.get(id);
     const row = NOTES.find(([each]) => each === id);
-    const text = row === undefined ? "" : String(row[2]);
+    const text = made?.text ?? (row === undefined ? "" : String(row[2]));
     const tags = row === undefined ? [] : [...row[3]];
     const tagBlock =
       tags.length > 0 ? `---\ntags:\n${tags.map((tag) => `  - ${tag}\n`).join("")}---\n` : "";
     (payload.channel as MockChannel<unknown>).onmessage?.({
       kind: "reset",
       rev: "rev-mock",
-      path: `${row?.[1] ?? "Untitled"}.md`,
+      path: made?.path ?? `${row?.[1] ?? "Untitled"}.md`,
       frontmatter: MEDIA_BLOCK_FRONTMATTER[id] ?? tagBlock,
       text,
       cursor: null,
@@ -13067,9 +13230,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   notes_save: (payload) => {
     const id = String(payload.subscriptionId ?? "").replace("sub-mock-note-", "");
     const row = NOTES.find(([each]) => each === id);
+    const made = MADE_NOTES.get(id);
+    if (made !== undefined) made.text = String(payload.text ?? made.text);
     return {
       rev: `rev-mock-${Date.now()}`,
-      path: `${row?.[1] ?? "Untitled"}.md`,
+      path: made?.path ?? `${row?.[1] ?? "Untitled"}.md`,
       frontmatter:
         typeof payload.frontmatter === "string"
           ? payload.frontmatter
@@ -13232,7 +13397,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return null;
   },
   files_readonly_bytes: ({ domain, entryId }) =>
-    keeperbookHas(entryId) ? keeperbookBytes(String(domain), String(entryId)) : bytesOfRecording(),
+    keeperbookHas(entryId)
+      ? keeperbookBytes(String(domain), String(entryId))
+      : entryId === "ro-plan"
+        ? planPdf()
+        : bytesOfRecording(),
   // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
   files_drive_of: () =>
     versionsParam === null ? null : { domain: RIVER_DOMAIN.domain, drive: "notes" },
@@ -13555,6 +13724,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       }
     }
     return setAccount(NO_ACCOUNT_VM);
+  },
+  account_preview: () => accountPreviewVm,
+  account_preview_set: (payload) => {
+    accountPreviewVm = payload.on === true ? ACCOUNT_PREVIEW_ON : ACCOUNT_PREVIEW_OFF;
+    return accountPreviewVm;
   },
   provider_credential_source_get: (payload) =>
     credentialSources.get(`providers/${String(payload.providerId)}`) ?? "keychain",
