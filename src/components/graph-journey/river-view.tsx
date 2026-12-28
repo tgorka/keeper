@@ -34,7 +34,7 @@ import "./river-controls.css";
 import "./river-search.css";
 import "./places/places.css";
 import "./places/keep-search.css";
-import { MoreHorizontal, Sun } from "lucide-react";
+import { ChevronDown, MoreHorizontal, Sun } from "lucide-react";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -204,6 +204,7 @@ import {
   OPEN_MADE,
   openerOf,
   PROMOTE_DIALOG,
+  placesListOf,
   RELATION_NOTE,
   REPLACE_FLAG,
   RIVER_MENU,
@@ -520,6 +521,8 @@ function JourneyMap(
       onFace(face: FileFace | null): void;
       /** A view of keeper's stands on the stone. */
       room: RoomOnRiver | null;
+      /** What stands on the rock in the river, over the stone that is there: that one stays as it was. */
+      list: ((rock: Rect) => ReactNode) | null;
       /** Hides multi-stone rocks temporarily while an underlying file prompt stands over the river stone. */
       hideMultiRocks?: boolean;
       /** Reports whether free water beside the room's stone holds the map's Ask bar and conversation. */
@@ -968,6 +971,7 @@ function JourneyMap(
     browsing ||
     found !== null ||
     place !== null ||
+    props.list !== null ||
     // A feature that lives in an empty folder is said and used on it all the same.
     props.stripped ||
     finder.searching ||
@@ -1341,6 +1345,7 @@ function JourneyMap(
         }}
         data-sunk={props.sunk ? "" : undefined}
         data-filed={writing && filed ? "" : undefined}
+        data-listing={props.list && ""}
         data-found={found === null && place === null ? undefined : ""}
         onTransitionEnd={measure}
       >
@@ -1495,6 +1500,7 @@ function JourneyMap(
             </>
           }
         />
+        {riverBounds && props.list?.(riverBounds)}
         {showBankTrack &&
           bankMetrics !== null &&
           (() => {
@@ -1827,6 +1833,15 @@ export default function RiverView({
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
   });
+  /** The list of all places (E04-REQ-01), over whatever stands in the river. */
+  const [listing, setListing] = useState(false);
+  const listPart = useMemo(() => placesListOf(shell), [shell]);
+  const PlacesList = usePressed(listPart, listing, {
+    close: () => setListing(false),
+    refuse: (sentence) => setRefusal(sentence),
+    until: "press",
+  });
+  const overStone = listing && PlacesList !== null;
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
   const [journeyRows, setJourneyRows] = useState<SelectionRow[]>([]);
   const updateJourneyRows = useCallback((rows: SelectionRow[]) => {
@@ -2266,9 +2281,15 @@ export default function RiverView({
   standingRef.current = standing;
   const roomRef = useRef(room);
   roomRef.current = room;
-  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses, () => {
-    askedHere.current = !standingRef.current;
-  });
+  useRoomGivesWay(
+    room,
+    search.unfolded || overStone,
+    search.asking ?? answering,
+    search.presses,
+    () => {
+      askedHere.current = !standingRef.current;
+    },
+  );
   const [fileWay, setFileWay] = useState(0);
   useEffect(() => {
     if (room === null) setFileWay(0);
@@ -5040,6 +5061,19 @@ export default function RiverView({
                   onJump={jump}
                   onCrumbContextMenu={openCrumbContextMenu}
                 />
+                {listPart !== null && (
+                  <button
+                    type="button"
+                    className="journey-places"
+                    aria-expanded={listing}
+                    // Pressed with a mouse it leaves the cursor where it was, for the way back.
+                    onMouseDown={(event) => search.unfolded || event.preventDefault()}
+                    onClick={() => setListing(!listing)}
+                  >
+                    Places
+                    <ChevronDown className="size-4" aria-hidden />
+                  </button>
+                )}
                 <SearchBar
                   ref={searchRef}
                   search={search}
@@ -5286,7 +5320,25 @@ export default function RiverView({
                   filed={filed}
                   onFace={file.setFace}
                   room={room}
-                  hideMultiRocks={fileWay > 0}
+                  hideMultiRocks={fileWay > 0 || overStone}
+                  list={
+                    overStone
+                      ? (rock) => (
+                          <PlacesList
+                            places={places.byId}
+                            map={{
+                              rock,
+                              Glyph: PlaceGlyph,
+                              room,
+                              standing: onPlace,
+                              turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
+                              onRiver: walk.toUnder,
+                            }}
+                            onClose={() => setListing(false)}
+                          />
+                        )
+                      : null
+                  }
                   onAskBeside={setAskBeside}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
@@ -5519,7 +5571,11 @@ export default function RiverView({
             leaf={openLeaf}
             // The stones sink while the bar asks, and it unfolds over them.
             shown={
-              filed && room === null && !search.unfolded && (frame !== null || status !== "loading")
+              filed &&
+              room === null &&
+              !search.unfolded &&
+              !overStone &&
+              (frame !== null || status !== "loading")
             }
             shell={shell}
             map={mapRef}

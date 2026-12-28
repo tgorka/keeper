@@ -821,7 +821,8 @@ function menuFor({
           onSelect: () => river.toggleDrive(drive),
         };
       }),
-      ...(places.doc === null
+      // Where the bar has `Places` they are in its list, and nowhere twice.
+      ...(places.doc === null || shell?.placesList !== undefined
         ? []
         : [
             { kind: "separator" as const, id: "sep-map-places" },

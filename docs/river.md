@@ -70,6 +70,15 @@ views, and an agent's `window.show` (whose **Back** restores the room that was o
 or mutating state when a room refuses to leave, and a room hidden by this device's home closes back to the River. On a map too small
 for the stone a view has full screen from the start.
 
+**Everything is in one list.** `Places` beside the path opens it on the stone: the views of keeper in the order of the menu, then
+every other place on the map, each once and with what it has to say. A press leads to the stone of a thing that has one, else to its
+view; `Open the room` beside such a row, or **Shift Enter**, opens the view of a thing that has both. The arrows, `Home`, `End` and the first
+letters move in it, and the row you used last has the focus the next time. `Escape` or `Back to river` closes it and you are where you
+were: the stone under it stays as you left it, with what you wrote there. From a view it stands over that view, which makes way and
+comes back with its cursor; a row leads to another view in its place, after the same question about unsaved work as ever. The list is
+no step of Back. If the map cannot be opened, `Places` is in what stands instead of it. In a node's own window, on a phone and on a
+tablet `Options` lists the places of the map.
+
 **Settings stays on the River.** Opening the Settings stone lists the categories available on this device after any
 unapplied-setting warnings and their folder links, keeping the map's light, motion and pinned flags at the top level.
 Choosing a category with short sections (`Account & device`, `Notifications & dock`, `Agents & voice`, `Notes`,
@@ -277,7 +286,7 @@ together on the right bank.
   can pin as much as you like (up to 200 beside those with a flag). Five flags fit: while there is room a pin gets one,
   after that it stands in Pins without, and a line above the map says so and offers `Give it a flag`. Only that asks
   which flag gives its place, and what gave it stays pinned.
-- **Pins** (also in Options) lists all of them. One press opens each as its own press does: a file over the map, and closing it
+- **Pins** (also in `Places`) lists all of them. One press opens each as its own press does: a file over the map, and closing it
   leads back to its row; a folder on the map; a feature's stone; a kept search's answer; a web page in the browser. `Show on
   the map` leads to a file's place instead. What is gone, or in a drive that is not on this device, says which and can only be
   unpinned.
@@ -789,6 +798,10 @@ The map draws it: flag, stone, strip on its folder, neighbours with named edges.
 | What may be done from the flag? | `reading.act`: safe and undoable. Whatever asks a question belongs on the stone |
 | What is it really connected to? | `face.links` for its neighbours, `ties` for what stands in the river now. Never "it is pinned". A tie with `says` is said on that stone too, as a way to it |
 | What does it say when it could not be read? | that, in words: never zero, never "up to date" |
+
+A place is a row in the list of all places with its `title`, `icon` and `reading`, by itself (`src/lib/places/all-places.ts`). A
+feature that has a view of keeper's too is one row under the view's name once it is in `STONE_OF` there: the row, the search and the
+palette's `Open …` then lead to its stone, all by `src/lib/places/go-there.ts`.
 
 Rules the tests hold: `src/lib/places` imports only types from the map (keeper's first chunk holds no module of it); a
 feed measures only while `showingStore` has its id; nothing polls while the window is hidden; and no approval is given from

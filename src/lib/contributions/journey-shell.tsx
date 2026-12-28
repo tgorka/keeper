@@ -134,9 +134,13 @@ const baseJourneyRecovery: JourneyRecovery = {
   },
 };
 
+const placesList = async () =>
+  (await import("@/components/graph-journey/places/places-list")).PlacesList;
+
 /** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
 const desktopJourneyRecovery: JourneyRecovery = {
   ...baseJourneyRecovery,
+  placesList,
   onQuit: () => {
     void import("@tauri-apps/plugin-process")
       .then(({ exit }) => exit(0))
@@ -249,6 +253,7 @@ export const desktopJourneyShell: JourneyShell = {
   openAddress: openUrl,
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
+  placesList,
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
     // An archived node is not on the map.
@@ -303,6 +308,7 @@ export const phoneJourneyShell: JourneyShell = {
       <MapCorner {...props} />
     </Suspense>
   ),
+  placesList: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -343,6 +349,7 @@ export const detachedJourneyShell: JourneyShell = {
   pickFolder: undefined,
   openLink: undefined,
   nodeOfEntry: undefined,
+  placesList: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   playsMedia: undefined,

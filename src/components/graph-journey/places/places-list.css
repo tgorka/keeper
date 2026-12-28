@@ -1,0 +1,213 @@
+/* The list of all places (`places-list.tsx`; pictures 3 and 4). It stands on the rock of whatever is in the river: that stone stays
+ * mounted under it, as it was left, with nothing of it seen or reached but the rock itself. */
+.journey-plane[data-listing] [data-place="river"]
+  > :not(.journey-expanded-boulder, .journey-expanded-flag, .place-stone-cloth) {
+  visibility: hidden;
+}
+
+.places-list {
+  --places-ink: var(--journey-ink, var(--foreground));
+  --places-soft: color-mix(in srgb, var(--places-ink) 82%, var(--river-jade, transparent));
+  --places-line: color-mix(in srgb, var(--places-ink) 24%, transparent);
+  --places-ring: var(--river-lantern-pane, var(--ring));
+  --places-warn: var(--river-lantern, var(--held));
+}
+
+/* Over the rock's face, and over that of a view which makes way. */
+.journey-stone.places-list {
+  z-index: 3;
+  pointer-events: none;
+}
+
+.places-face {
+  pointer-events: auto;
+}
+
+.places-list-plain {
+  display: flex;
+  flex-direction: column;
+  width: min(36rem, 100%);
+  max-height: 60vh;
+}
+
+.places-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px 10px;
+}
+
+.places-title {
+  color: var(--places-ink);
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+}
+
+.places-list button {
+  color: var(--places-ink);
+  cursor: pointer;
+}
+
+.places-back,
+.places-room {
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--places-ink) 52%, transparent);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.places-rows {
+  flex: 1 1 auto;
+  min-height: 0;
+  /* Room for the ring of the row that has the focus. */
+  padding: 3px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  /* The row that has the focus is clear of the fade. */
+  scroll-padding-block: 36px;
+}
+
+/* As far as into a row's words: one that ends between two rows says it as well. */
+.places-rows:is([data-above], [data-below]) {
+  mask-image: linear-gradient(
+    180deg,
+    transparent,
+    black var(--places-above, 0px),
+    black calc(100% - var(--places-below, 0px)),
+    transparent
+  );
+}
+
+.places-rows[data-above] {
+  --places-above: 30px;
+}
+
+.places-rows[data-below] {
+  --places-below: 30px;
+}
+
+/* Always in sight, as the rail of the map's own lists is: the last row in view says nothing of those under it. */
+.places-rows::-webkit-scrollbar {
+  width: 4px;
+}
+
+.places-rows::-webkit-scrollbar-thumb {
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--places-ink) 62%, transparent);
+}
+
+.places-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-top: 1px solid var(--places-line);
+}
+
+.places-go {
+  display: flex;
+  flex: 1 1 0%;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 34px;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 15px;
+  text-align: start;
+}
+
+.places-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.places-name {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.places-said {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-inline-start: auto;
+  overflow: hidden;
+  color: var(--places-soft);
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.places-words {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.places-said[data-tone="warn"] {
+  color: var(--places-warn);
+}
+
+.places-said > .places-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.places-arrow {
+  margin-inline-start: 4px;
+}
+
+.places-said ~ .places-arrow {
+  margin-inline-start: 6px;
+}
+
+.places-name + .places-arrow {
+  margin-inline-start: auto;
+}
+
+/* The second act of a thing that has a stone and a view: in sight where the person is, and always with a finger. */
+.places-room {
+  margin-inline: 6px 4px;
+  padding-block: 3px;
+  font-size: 13px;
+}
+
+@media (hover: hover) {
+  .places-row:not(:hover, :focus-within) > .places-room {
+    display: none;
+  }
+}
+
+.places-go:hover,
+.places-go[aria-current] {
+  background: color-mix(in srgb, var(--places-ink) 9%, transparent);
+}
+
+.places-back:hover,
+.places-room:hover {
+  background: color-mix(in srgb, var(--places-ink) 12%, transparent);
+}
+
+.places-list button:focus-visible {
+  outline: 2px solid var(--places-ring);
+  outline-offset: 0;
+}
+
+.places-go:focus-visible {
+  background: color-mix(in srgb, var(--places-ink) 12%, transparent);
+}
+
+@media (forced-colors: active) {
+  .places-go[aria-current] {
+    outline: 1px solid Highlight;
+  }
+}

@@ -33,6 +33,7 @@ export type { ReadPinnedCompanion };
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 import type { Opened, PlacesPort } from "./places/contract";
+import type { PlacesListProps } from "./places/places-list";
 
 /** OS file/folder drag-and-drop event over the desktop window (physical pixel position). */
 export type WindowFileDropEvent =
@@ -259,6 +260,11 @@ export interface JourneyShell {
    * (epic-journey-places). Absent on the web: no flag stands there, Back and Forward still do.
    */
   places?: PlacesPort;
+  /**
+   * The list of everything keeper has on this device (all-in-river E04-REQ-01), loaded by the press on `Places`. Absent on the
+   * web, in a node's own window and on a phone and a tablet: no such button stands there, and Options lists the map's places.
+   */
+  placesList?(): Promise<ComponentType<PlacesListProps>>;
   /**
    * Show the drive's file a `keeper://` link names where keeper shows files, for one that is no node
    * of the map (epic-journey-search, E05-REQ-07): a window opens nodes alone. Answers whether it did.

@@ -160,6 +160,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   `New Recording` (`src/lib/open-recording.ts`) lands on the Recordings stone and starts exactly what it would have started in the
   view, by the choices of the moment it was pressed. It starts nothing where the person stays or does not arrive, and goes to the Recording view
   where that place does not stand, so none runs out of sight. Screens, apps and cameras are chosen in the Recording room alone.
+- **Every place and room is in one list (all-in-river Epic 4, Story 4.1: E04-REQ-01).** `Places` beside the path opens it, loaded by the
+  press (`places-list.tsx`, given by the shell). What is in it is the menu's own rule: `allPlaces` takes the answer of `presentViews`, puts
+  a view and its stone in one row by one table (`STONE_OF`), and adds the places that are no view. Approvals and Bridges say what the
+  menu says of them, everything else its stone's reading. A row leads to the stone where there is one, else to the view, and the
+  palette's `Open …` do the same (`go-there.ts`). The list covers the stone and never takes its place: unmounted, a draft open on it would
+  be closed. Over a view it uses the room's `makeWay`, as the search does. It is no visit, so Back never leads to it. While it is open
+  it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

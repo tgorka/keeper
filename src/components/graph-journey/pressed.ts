@@ -165,6 +165,10 @@ export const openerOf = (
     return shell.nodeOpen(opened.module);
   });
 
+/** The list of all places, as keeper's shell brings it; `null` where it brings none. */
+export const placesListOf = (shell: JourneyShell | undefined) =>
+  shell?.placesList === undefined ? null : pressedPart("the places", shell.placesList);
+
 const logPart = logFailure("journey.pressedPart");
 
 type Refuse = (sentence: string | null) => void;

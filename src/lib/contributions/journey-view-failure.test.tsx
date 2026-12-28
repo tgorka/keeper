@@ -5,7 +5,7 @@
  * also offers Settings, Logs (Updates & about › Debug mode), Update, and (on desktop only) Quit
  * beside Retry (E01-REQ-11).
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -138,6 +138,31 @@ describe("the River view's boundary (INV-14, E02-REQ-22, E01-REQ-11)", () => {
     expect(await screen.findByText("the map")).toBeInTheDocument();
   });
 
+  it("has the list of all places in what stands instead of the map, and its rows lead to the views", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    chunk.throwRender = true;
+    primaryViewStore.setState({ view: "journey" as never });
+    render(<DesktopJourneyView />);
+    const button = await screen.findByRole("button", { name: "Places" });
+    button.focus();
+    fireEvent.click(button);
+    const list = await screen.findByRole("list", { name: "Places" });
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    const names = within(list)
+      .getAllByRole("button")
+      .map((row) => row.getAttribute("aria-label"));
+    expect(names).toEqual(expect.arrayContaining(["Chats", "Files", "Sync", "Settings"]));
+    // There is no way to a map that failed: `Retry` stands beside.
+    expect(names).not.toContain("River");
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(screen.queryByRole("list", { name: "Places" })).toBeNull();
+    expect(button).toHaveFocus();
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole("button", { name: "Sync" }));
+    expect(primaryViewStore.getState().view).toBe("sync");
+    expect(screen.queryByRole("list", { name: "Places" })).toBeNull();
+  });
+
   it("omits Quit on mobile while keeping Settings, Logs (about/debug-mode), and Update", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     platformStore.setState({
@@ -157,6 +182,7 @@ describe("the River view's boundary (INV-14, E02-REQ-22, E01-REQ-11)", () => {
     expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Quit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Places" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Logs" }));
     expect(primaryViewStore.getState().view).toBe("settings");

@@ -53,6 +53,7 @@ import {
   unpinRoom,
 } from "@/lib/ipc/client";
 import { openRecording } from "@/lib/open-recording";
+import { openThing } from "@/lib/places/go-there";
 import { stopRecording } from "@/lib/recording-control";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { exportStore } from "@/lib/stores/export";
@@ -82,13 +83,14 @@ export type PaletteActionHandler = (context: PaletteActionContext | null) => voi
  * (`palette_actions`); a missing handler is a programmer error surfaced at dispatch.
  */
 export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
-  // --- Navigation (view switches) ---
+  // --- Navigation --- `openThing` leads where the thing's row in the list of all places does
+  // (all-in-river E04-REQ-01): to its stone where the map has one, else to its view.
   "open-river": () => primaryViewStore.getState().setView(RIVER_VIEW),
   "open-home": () => primaryViewStore.getState().setView("home"),
-  "open-inbox": () => primaryViewStore.getState().setView("inbox"),
+  "open-inbox": () => void openThing("inbox"),
   "open-archive": () => primaryViewStore.getState().setView("archive"),
   "open-agents": () => primaryViewStore.getState().setView("agents"),
-  "open-approval": () => primaryViewStore.getState().setView("approval"),
+  "open-approval": () => void openThing("approval"),
   "open-bridges": () => primaryViewStore.getState().setView("bridges"),
   // Story 16.3: switch to the Recording view. The action is registry-gated on the
   // `recording` capability in Rust, so it only reaches this dispatch when recording
@@ -99,13 +101,13 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // so the menu bar and the palette could start a recording and not open the
   // place recordings land. Registry-gated on the same `recording` capability,
   // in Rust, for the same reason.
-  "open-recordings": () => primaryViewStore.getState().setView("recordings"),
-  "open-sync": () => primaryViewStore.getState().setView("sync"),
+  "open-recordings": () => void openThing("recordings"),
+  "open-sync": () => void openThing("sync"),
   "open-files": () => primaryViewStore.getState().setView("files"),
   "open-notes": () => primaryViewStore.getState().setView("notes"),
   "open-keeperbook": () => primaryViewStore.getState().setView("keeperbook"),
   "open-graph": () => primaryViewStore.getState().setView("graph"),
-  "open-settings": () => primaryViewStore.getState().setView("settings"),
+  "open-settings": () => void openThing("settings"),
 
   // --- Recording verbs (Story 20.4, FR-48) --- registry-gated on the
   // `recording` capability in Rust (dropped, not disabled, when off), and

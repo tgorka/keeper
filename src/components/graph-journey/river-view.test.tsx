@@ -2375,9 +2375,9 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     });
     await opened(fake, { ...shell, places: port });
 
-    // Open the drawn conversation stone via Options -> Conversation.
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    // Open the drawn conversation stone via Places -> Conversation.
+    fireEvent.click(document.querySelector(".journey-places") as HTMLElement);
+    fireEvent.click(await screen.findByRole("button", { name: /^Conversation/ }));
     const drawnFace = await screen.findByTestId("mock-drawn-face");
 
     const pressAltA = (el: HTMLElement) => {
@@ -3262,8 +3262,8 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     };
 
     await opened(fakeClient(), { ...shell, places: livePort });
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    fireEvent.click(document.querySelector(".journey-places") as HTMLElement);
+    fireEvent.click(await screen.findByRole("button", { name: /^Conversation/ }));
     await screen.findByTestId("vanish-drawn-face");
 
     // Open B's relation note in [A, B, C] ("Conversation mentions Winter light").
