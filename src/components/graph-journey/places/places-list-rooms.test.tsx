@@ -259,16 +259,21 @@ describe("what gives way to the list", () => {
 });
 
 describe("over a stone with a native view", () => {
-  it("hides that view while it stands there, and gives it back", async () => {
+  it.each([
+    ["while it stands there", false],
+    ["from the press on, while it is on its way", true],
+  ])("hides that view %s, and gives it back", async (_, waits) => {
     const boxes = new Map<Element, DOMRect>();
     const measured = Element.prototype.getBoundingClientRect;
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
       this: Element,
     ) {
-      if (this.matches("[data-places-list]")) return new DOMRect(300, 120, 700, 660);
+      if (this.matches("[data-places-list], .places-waits")) return new DOMRect(300, 120, 700, 660);
       return boxes.get(this) ?? measured.call(this);
     });
-    const { view } = await inTheShell();
+    const { view } = await inTheShell(
+      waits ? { more: { placesList: () => new Promise(() => {}) } } : {},
+    );
     view.container.id = "root";
     const slot = document.createElement("section");
     boxes.set(slot, new DOMRect(350, 230, 640, 503));
@@ -278,10 +283,15 @@ describe("over a stone with a native view", () => {
     follower.wants(true);
     const shown = () => said[said.length - 1]?.shown;
     await waitFor(() => expect(shown()).toBe(true));
-    await openList();
+    if (waits) fireEvent.click(button());
+    else await openList();
     await waitFor(() => expect(shown()).toBe(false));
+    // The stone it may stand on is out of reach as well.
+    const stone = document.querySelector('[data-place="river"]');
+    expect(stone).toHaveAttribute("inert");
     press("Escape");
     await waitFor(() => expect(shown()).toBe(true));
+    expect(stone).not.toHaveAttribute("inert");
     follower.stop();
   });
 });

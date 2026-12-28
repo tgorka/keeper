@@ -35,6 +35,7 @@ import { type ListedPlace, nameOf } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
 import { goThere } from "@/lib/places/go-there";
 import { showAlso } from "@/lib/places/published";
+import { askedFrom } from "@/lib/places/under-list";
 import type { RoomOnRiver } from "@/lib/room/ground";
 import { typedAhead } from "@/lib/typed-ahead";
 import type { FaceList } from "../stone-face";
@@ -102,31 +103,11 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   const [wanted, want] = useState<string | undefined>(
     () => (rows.find(({ key }) => key === lastUsed) ?? rows[0])?.key,
   );
-  // What had the focus when it was asked for, before it goes from under the list.
-  const [opener] = useState(() => {
+  // Where the map failed nothing was covered, and what had the focus has it still.
+  const [before] = useState(() => {
     const { activeElement, body } = document;
     return activeElement instanceof HTMLElement && activeElement !== body ? activeElement : null;
   });
-
-  // What stands in the river stays as it was, mounted and out of reach, also a stone that comes only now.
-  useLayoutEffect(() => {
-    const plane = root.current?.closest(".journey-plane");
-    if (plane == null) return;
-    const under = new Set<Element>();
-    const cover = () => {
-      for (const stone of plane.querySelectorAll('[data-place="river"]:not([inert])')) {
-        stone.setAttribute("inert", "");
-        under.add(stone);
-      }
-    };
-    cover();
-    const drawn = new MutationObserver(cover);
-    drawn.observe(plane, { childList: true, subtree: true });
-    return () => {
-      drawn.disconnect();
-      for (const stone of under) stone.removeAttribute("inert");
-    };
-  }, []);
 
   // Each row says how its feature is: what the map shows of it now is this list. That wakes every feed there is, which is work: the list
   // is on the screen first.
@@ -218,6 +199,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   /** Closes it, and the focus is where it was: what is asked next, asks before the person's own eyes. */
   const leave = () => {
     const at = document.activeElement;
+    const opener = map === undefined ? before : askedFrom();
     flushSync(onClose);
     // Somebody who went on to write beside it stays there.
     if (isField(at) && at.isConnected) return;

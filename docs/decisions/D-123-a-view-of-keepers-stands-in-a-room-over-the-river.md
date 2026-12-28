@@ -206,7 +206,7 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   have overtaken; and from a press that leads to a field not there yet (`awaitField`) no key is the map's. The field gets the letters as it has
   the focus. Refused: giving the focus in the press's own event, which it has already, for the page had not heard of that press.
 - **What makes way is gone at once.** The list is loaded once the map is idle and drawn before the feeds wake, and until it is there the stone
-  says `Opening Places…`. What hides by `visibility` lets nothing in it animate, or a control that animates all of itself stays behind.
+  says `Opening Places…`, and what stands in the river is out of reach from the press on. What hides by `visibility` lets nothing in it animate, or a control that animates all of itself stays behind.
 - **One meaning for the search key (Story 4.1: E04-REQ-06).** `Alt K` / `⌘K` unfolds the River's search wherever keeper has the focus and
   a healthy River stands under it (`openRiverSearch`); else, and under a dialog, it opens the palette as before. Full screen, of a room or
   of a file, makes way too: `makesWay` uncovers the map and hides the room, in both sizes. Escape gives the focus back to the element

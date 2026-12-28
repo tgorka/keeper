@@ -64,6 +64,7 @@ import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { coverRiver } from "@/lib/places/under-list";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
@@ -302,6 +303,7 @@ export const desktopJourneyShell: JourneyShell = {
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   placesList,
+  coverRiver,
   Line,
   say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {

@@ -60,3 +60,13 @@ it("keeps what is typed after a press for the list, until it takes them", async 
   await later(400);
   expect(key()).toBe(false);
 });
+
+it("gives the map what puts the river out of reach from the press on that list on", () => {
+  const view = document.createElement("div");
+  view.innerHTML = '<div class="journey-plane"><ul><li data-place="river"></li></ul></div>';
+  const stone = view.querySelector("li");
+  const uncover = desktopJourneyShell.coverRiver?.(view);
+  expect(stone).toHaveAttribute("inert");
+  uncover?.();
+  expect(stone).not.toHaveAttribute("inert");
+});

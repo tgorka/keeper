@@ -1836,6 +1836,12 @@ export default function RiverView({
     refuse: (sentence) => sentence && (shell?.say ?? setRefusal)(sentence),
     until: "press",
   });
+  // From the press on, also while the list is still on its way.
+  const coverRiver = shell?.coverRiver;
+  useLayoutEffect(
+    () => (listing ? coverRiver?.(viewRef.current) : undefined),
+    [listing, coverRiver],
+  );
   /** Closes it and gives the focus back, once it stands. */
   const leaveList = useRef(() => setListing(false));
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
@@ -5383,7 +5389,12 @@ export default function RiverView({
                     listing
                       ? (rock) =>
                           PlacesList === null ? (
-                            <p className="places-waits" role="status" style={rock}>
+                            <p
+                              className="places-waits"
+                              role="status"
+                              data-over-view=""
+                              style={rock}
+                            >
                               Opening Places…
                             </p>
                           ) : (

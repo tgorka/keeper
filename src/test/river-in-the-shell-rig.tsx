@@ -13,6 +13,7 @@ import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut"
 import { Ground } from "@/lib/contributions/ground";
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { publishedStore } from "@/lib/places/published";
+import { coverRiver } from "@/lib/places/under-list";
 import { useRoom } from "@/lib/room/room";
 import { isRoomView } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -86,7 +87,7 @@ export async function inTheShell({
   realPanes = panes;
   gate.rig(drives);
   const port = placesPort(places, docFixture(0));
-  giveShell({ ...shellWith(port), placesList: async () => PlacesList, ...more });
+  giveShell({ ...shellWith(port), placesList: async () => PlacesList, coverRiver, ...more });
   publishedStore.setState({ places });
   capabilitiesStore.setState({
     capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true, ...can },
