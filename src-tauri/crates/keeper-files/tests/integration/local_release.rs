@@ -1264,6 +1264,11 @@ fn review_r2_a_rejoined_domain_serves_files_again() {
     let r = refusal(dev.files.get(&at("Docs/a.md"), &mut |_| {}));
     assert_eq!(r.sentence(), LEFT_SENTENCE);
 
+    // An opening alone is no rejoin: the server lists the domain again.
+    let layout = Layout::under(dev.state.path());
+    let r = refusal(Files::new(SERVER_URL, dev.replica.source(DOMAIN), None, &layout).map(drop));
+    assert_eq!(r.sentence(), LEFT_SENTENCE);
+    keeper_files::local::clear_left(&layout, SERVER_URL, DOMAIN).expect("joined again");
     let again = Files::new(
         SERVER_URL,
         dev.replica.source(DOMAIN),

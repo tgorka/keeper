@@ -592,6 +592,23 @@ fn leave_domain(args: &Args) -> Result<(), Value> {
     Ok(())
 }
 
+/// Take the mark of a departure off if the server lists the domain to this credential again, for a
+/// verb that goes on without the server otherwise: it is asked only where there is a mark.
+pub(crate) fn rejoin(args: &Args, token: &str) -> Result<(), Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    if keeper_files::local::has_left(&layout, server, &args.database)
+        && matches!(
+            membership(server, &args.database, token),
+            Membership::Listed(_)
+        )
+    {
+        keeper_files::local::clear_left(&layout, server, &args.database)
+            .map_err(|e| failure("storage", &e.to_string()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn admit(
     args: &Args,
     token: &str,
