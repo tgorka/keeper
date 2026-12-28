@@ -516,6 +516,9 @@ mod tests {
         assert_eq!(
             base_ids,
             [
+                // The two of saved panels, which no capability gates (D-125).
+                keeper_a2ui::SAVE_STATE_ACTION,
+                keeper_a2ui::SAVED_STATES_ACTION,
                 "open-home",
                 "open-agents",
                 "open-sync",
@@ -534,6 +537,8 @@ mod tests {
         assert_eq!(
             full_ids,
             [
+                keeper_a2ui::SAVE_STATE_ACTION,
+                keeper_a2ui::SAVED_STATES_ACTION,
                 "open-home",
                 "open-agents",
                 "open-sync",

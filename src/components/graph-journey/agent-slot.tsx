@@ -8,22 +8,25 @@
  * - At most one surface at a time: by default the last of the mirror's surfaces naming the slot to
  *   arrive in the mirror (after a restart the opening arrives in surface-id order), or the one the
  *   person picks when several do.
- * - keeper's chrome (A2UI/AD-13): the surface's title, the "Agent surface" badge, a collapse toggle
- *   and Dismiss (the person's dismissal, `dismissA2uiSurface`). Folding the panel folds the slot.
+ * - keeper's chrome (A2UI/AD-13): the surface's title, the "Agent surface" badge and a collapse toggle,
+ *   and under them the bar every host of a panel has (`A2uiSurfaceHost`): Save state, Saved states and
+ *   Dismiss (the person's dismissal, `dismissA2uiSurface`). Folding the panel folds the slot.
+ * - A saved state restored beside from here has no slot of its own, and the river shows no panel strip:
+ *   it is shown in this slot, one more in its picker (`heldBeside`).
  * - The surface is drawn through `A2uiLazySurface`, the renderer's one lazy door, under a
  *   {@link NodeRefContext} whose resolver the journey builds (`nodeRefResolver` of
  *   `src/components/a2ui/node-ref-resolver.ts`, on the journey's server, with its focus). Any
  *   failure is one `null`, rendered "Not available" alike (E03-REQ-04, INV-12).
  */
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useStore } from "zustand";
-import { A2UI_DISMISS_LABEL, A2UI_SOURCE_BADGE } from "@/components/a2ui/a2ui-panel";
+import { A2UI_SOURCE_BADGE } from "@/components/a2ui/a2ui-panel";
 import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
 import { NodeRefContext, type NodeRefResolver } from "@/components/a2ui/node-ref-context";
+import { A2UI_DISMISS_LABEL, A2uiSurfaceHost } from "@/components/a2ui/surface-host";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { a2uiApp, dismissA2uiSurface } from "@/lib/stores/a2ui-app";
+import { a2uiApp, heldBeside } from "@/lib/stores/a2ui-app";
 import type { A2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { A2UI_PANEL_KIND } from "@/lib/stores/a2ui-transport";
 import { panelKindOf, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -37,33 +40,43 @@ function nameOf(entry: A2uiSurfaceEntry): string {
 }
 
 /**
- * The surfaces naming `slot`, in the order they arrived in the mirror (after a restart, the
- * opening's order: surface id), so the last is the last to arrive.
+ * The surfaces naming `slot` and those the person restored beside one of them here, in the order they
+ * arrived in the mirror (after a restart, the opening's order: surface id), so the last is the last to
+ * arrive.
  */
-function surfacesIn(surfaces: Readonly<Record<string, A2uiSurfaceEntry>>, slot: string) {
-  return Object.values(surfaces).filter((entry) => entry.slot === slot);
+function surfacesIn(
+  surfaces: Readonly<Record<string, A2uiSurfaceEntry>>,
+  slot: string,
+  beside: Readonly<Record<string, string>>,
+) {
+  return Object.values(surfaces).filter(
+    (entry) => entry.slot === slot || beside[entry.surfaceId] === slot,
+  );
 }
 
 function SlotSurfaces({ slot, resolver }: { slot: string; resolver: NodeRefResolver }) {
   const mirror = a2uiApp();
   const all = useStore(mirror.store, (state) => state.surfaces);
-  const surfaces = useMemo(() => surfacesIn(all, slot), [all, slot]);
+  const beside = useStore(heldBeside, (state) => state.slots);
+  const surfaces = useMemo(() => surfacesIn(all, slot, beside), [all, slot, beside]);
   const [chosen, setChosen] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
-  const [dismissing, setDismissing] = useState<string | null>(null);
   const bodyId = useId();
   const pickerId = useId();
+  // One restored from here is what the person asked to see.
+  const restored =
+    Object.keys(beside)
+      .filter((id) => beside[id] === slot)
+      .pop() ?? null;
+  useEffect(() => {
+    if (restored !== null) setChosen(restored);
+  }, [restored]);
   const shown =
     surfaces.find((entry) => entry.surfaceId === chosen) ?? surfaces[surfaces.length - 1] ?? null;
   if (shown === null) {
     return null;
   }
   const name = nameOf(shown);
-  const onDismiss = () => {
-    if (dismissing !== null) return;
-    setDismissing(shown.surfaceId);
-    void dismissA2uiSurface(shown.surfaceId).finally(() => setDismissing(null));
-  };
   return (
     <section className="journey-agent-surface" data-agent-surface={shown.surfaceId}>
       <header className="journey-agent-header">
@@ -87,18 +100,6 @@ function SlotSurfaces({ slot, resolver }: { slot: string; resolver: NodeRefResol
         <Badge variant="outline" className="shrink-0">
           {A2UI_SOURCE_BADGE}
         </Badge>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="ml-auto shrink-0"
-          aria-label={`${A2UI_DISMISS_LABEL} ${name}`}
-          aria-busy={dismissing === shown.surfaceId}
-          disabled={dismissing === shown.surfaceId}
-          onClick={onDismiss}
-        >
-          {A2UI_DISMISS_LABEL}
-        </Button>
       </header>
       {surfaces.length > 1 && (
         <div className="journey-agent-picker">
@@ -121,7 +122,16 @@ function SlotSurfaces({ slot, resolver }: { slot: string; resolver: NodeRefResol
       <div id={bodyId} className="journey-agent-body" hidden={collapsed}>
         {!collapsed && (
           <NodeRefContext.Provider value={resolver}>
-            <A2uiLazySurface mirror={mirror} surfaceId={shown.surfaceId} />
+            <A2uiSurfaceHost
+              // Another surface is another panel: no open pane and no Dismiss carries over.
+              key={shown.surfaceId}
+              surfaceId={shown.surfaceId}
+              name={name}
+              layout="slot"
+              dismissName={`${A2UI_DISMISS_LABEL} ${name}`}
+            >
+              <A2uiLazySurface mirror={mirror} surfaceId={shown.surfaceId} />
+            </A2uiSurfaceHost>
           </NodeRefContext.Provider>
         )}
       </div>

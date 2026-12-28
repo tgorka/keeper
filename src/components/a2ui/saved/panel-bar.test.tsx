@@ -1,0 +1,551 @@
+/**
+ * keeper's bar at an agent's panel (D-125), end to end in the window: the real strip, slot, mirror and
+ * renderer over the in-memory store and drive. What Rust does with a state is `keeper-a2ui`'s tests'.
+ */
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const shell = vi.hoisted(() => ({
+  drive: null as null | import("@/lib/stores/a2ui/memory-drive").MemoryDrive["shell"],
+  reported: [] as string[],
+}));
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  filesReadonlyRoots: async () => shell.drive?.filesReadonlyRoots() ?? [],
+  filesReadonlyGet: async (domain: string, id: string) => shell.drive?.filesReadonlyGet(domain, id),
+  filesReadonlyText: async (domain: string, id: string) =>
+    shell.drive?.filesReadonlyText(domain, id),
+}));
+vi.mock("@/lib/crash-report", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/crash-report")>()),
+  reportFrontendError: (source: string, error: unknown) => {
+    shell.reported.push(`${source} ${error instanceof Error ? error.message : String(error)}`);
+  },
+}));
+
+import { AgentSlot } from "@/components/graph-journey/agent-slot";
+import { PanelStrip } from "@/components/layout/panel-strip";
+import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
+import { Toaster } from "@/components/ui/sonner";
+import { resetCoreClientForTest } from "@/lib/core";
+import {
+  createMemoryDrive,
+  type MemoryDomain,
+  type MemoryDrive,
+} from "@/lib/stores/a2ui/memory-drive";
+import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
+import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
+import {
+  createMemoryA2uiTransport,
+  type MemoryA2uiTransport,
+} from "@/lib/stores/a2ui-memory-transport";
+import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
+import {
+  BIRDS_COMPONENTS,
+  BIRDS_ID,
+  BIRDS_TITLE,
+  birds,
+  HARBOR,
+  MARSH,
+} from "../../../../dev/a2ui-saved-fixture";
+import { saveStateCommand } from "./commands";
+import { UNHEARD_SENTENCE } from "./panel-bar";
+
+const NOTE = "Two egrets flew back over the reeds.";
+
+let store: MemoryA2uiTransport;
+let drive: MemoryDrive;
+
+const draw = (state = birds(2, 1, 8), slot?: string) =>
+  store.agent.upsert(BIRDS_ID, {
+    title: BIRDS_TITLE,
+    components: BIRDS_COMPONENTS,
+    state,
+    ...(slot && { slot }),
+  });
+
+function drives(...domains: MemoryDomain[]) {
+  drive = createMemoryDrive(domains);
+  shell.drive = drive.shell;
+  resetCoreClientForTest(drive.client);
+}
+
+/** The strip with the agent's panel in it, its drawing up. */
+async function strip() {
+  draw();
+  resetA2uiAppForTest(store.transport);
+  startA2uiSurfaces();
+  panelsStore.getState().presentPanel({ kind: "a2ui", surfaceId: BIRDS_ID });
+  render(
+    <>
+      <PanelStrip />
+      <Toaster />
+    </>,
+  );
+  await screen.findByText("North hide");
+  await screen.findByRole("button", { name: /^Saved states \d/ });
+}
+
+async function slotted() {
+  draw(undefined, JOURNEY_FINDER_AGENT_SLOT);
+  resetA2uiAppForTest(store.transport);
+  startA2uiSurfaces();
+  render(
+    <>
+      <AgentSlot slot={JOURNEY_FINDER_AGENT_SLOT} resolver={{ resolve: async () => null }} />
+      <Toaster />
+    </>,
+  );
+  await screen.findByText("North hide");
+  await screen.findByRole("button", { name: /^Saved states \d/ });
+}
+
+const press = async (name: string | RegExp, within_: HTMLElement = document.body) => {
+  const button = await within(within_).findByRole("button", { name });
+  await act(async () => fireEvent.click(button));
+};
+const listed = () => [...document.querySelectorAll<HTMLElement>("[data-saved-row]")];
+const row = async (name: string) =>
+  waitFor(() => {
+    const found = listed().find((one) => one.textContent?.startsWith(name));
+    if (found === undefined) throw new Error(`no row ${name}`);
+    return found;
+  });
+const openRow = async (name: string) => {
+  const found = await row(name);
+  await act(async () => fireEvent.click(found));
+};
+const form = async () =>
+  screen.findByRole("form", { name: "Where should keeper save this state?" });
+const called = (operation: string) =>
+  store.calls.filter((call) => call.operation === operation).map((call) => call.input);
+const state = (id = BIRDS_ID) => store.agent.peek(id)?.state;
+const saveNamed = async (name: string) => {
+  await press("Save state");
+  const asked = await form();
+  fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: name } });
+  await press("Save state", asked);
+};
+
+beforeEach(() => {
+  resetPanelsStoreForTest();
+  forgetFoldersForTest();
+  writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
+  shell.reported.length = 0;
+  store = createMemoryA2uiTransport();
+  drives(HARBOR, MARSH);
+});
+
+afterEach(() => {
+  resetA2uiAppForTest();
+  resetCoreClientForTest();
+});
+
+describe("saving where no drive takes a panel", () => {
+  it.each([
+    [
+      "an older server",
+      { ...HARBOR, saidOutside: undefined },
+      "current",
+      /server has to be updated/,
+    ],
+    ["no connection", HARBOR, "offline", /cannot be reached right now/],
+  ] as const)("with %s keeps the state here, says why and writes nothing", async (_, domain, as, why) => {
+    drives(domain);
+    drive.setState(as);
+    await strip();
+    await press("Save state");
+    const said = await screen.findByText(why);
+    expect(said).toHaveTextContent("Kept on this device for 30 days.");
+    expect(await row("Saved by you")).toHaveFocus();
+    expect(called("a2ui.state_keep")).toEqual([{ surface_id: BIRDS_ID }]);
+    expect(called("a2ui.state_export")).toEqual([]);
+    const asked = drive.calls.map(({ operation }) => operation);
+    expect(asked.filter((one) => /put|mkdir/.test(one))).toEqual([]);
+    expect(state()).toEqual(birds(2, 1, 8));
+  });
+
+  it("puts what is typed by with it", async () => {
+    drives();
+    drive.setState("notConnected");
+    await strip();
+    fireEvent.change(screen.getByLabelText("Field note"), { target: { value: NOTE } });
+    await press("Save state");
+    expect(await row("Saved by you")).toHaveTextContent("With what you typed");
+    expect(store.peekTyped(BIRDS_ID)).toEqual({ "/draft/note": NOTE });
+  });
+});
+
+describe("the question before a save to a drive", () => {
+  it("proposes the own drive, says who reads it, and saves nothing before the press", async () => {
+    await strip();
+    fireEvent.change(screen.getByLabelText("Field note"), { target: { value: NOTE } });
+    await press("Save state");
+    const asked = await form();
+    const place = within(asked).getByLabelText<HTMLSelectElement>("Place");
+    expect(place).toHaveFocus();
+    expect(place.selectedOptions[0]).toHaveTextContent("Harbor");
+    expect(place).toHaveAccessibleDescription(/Only you, and agents with access to Harbor/);
+    expect(within(asked).getByLabelText("Include what I typed")).not.toBeChecked();
+    expect(within(asked).getByLabelText("Keep from agents")).not.toBeChecked();
+    // The drawing stands there and nothing in it can be used meanwhile.
+    expect(document.querySelector("[data-a2ui-drawing]")).toHaveAttribute("inert");
+    expect(Object.keys(drive.files("harbor"))).toEqual([]);
+
+    fireEvent.change(within(asked).getByLabelText("State name"), {
+      target: { value: "At sunrise" },
+    });
+    await press("Save state", asked);
+    expect(await screen.findByText("“At sunrise” is saved on Harbor.")).toBeInTheDocument();
+    expect(await row("At sunrise")).toHaveFocus();
+    const [[path, text] = ["", ""]] = Object.entries(drive.files("harbor"));
+    expect(path).toMatch(/^files\/panels\/Dawn-bird-count\/\d{4}-.*-At-sunrise\.panel\.json$/);
+    expect(JSON.parse(text)).toMatchObject({ state: birds(2, 1, 8), title: BIRDS_TITLE });
+    expect(text).not.toContain(NOTE);
+    expect(JSON.parse(text)).not.toHaveProperty("tags");
+    expect(screen.getByRole("button", { name: /^Saved states 1/ })).toBeInTheDocument();
+  });
+
+  it("puts what was typed into the file, and the mark that keeps agents out, only where ticked", async () => {
+    await strip();
+    fireEvent.change(screen.getByLabelText("Field note"), { target: { value: NOTE } });
+    await press("Save state");
+    const asked = await form();
+    fireEvent.click(within(asked).getByLabelText("Include what I typed"));
+    fireEvent.click(within(asked).getByLabelText("Keep from agents"));
+    await press("Save state", asked);
+    await screen.findByText(/is saved on Harbor/);
+    const [text = ""] = Object.values(drive.files("harbor"));
+    expect(JSON.parse(text)).toMatchObject({ tags: ["private"], typed: { "/draft/note": NOTE } });
+    // Off again at the next one.
+    await press("Save state");
+    const again = await form();
+    expect(within(again).getByLabelText("Include what I typed")).not.toBeChecked();
+    expect(within(again).getByLabelText("Keep from agents")).not.toBeChecked();
+  });
+
+  it("offers nothing typed where nothing is", async () => {
+    await strip();
+    await press("Save state");
+    expect(within(await form()).queryByLabelText("Include what I typed")).toBeNull();
+  });
+
+  it("asks once where it goes, and again when its readers change", async () => {
+    drives(MARSH);
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    const place = within(asked).getByLabelText<HTMLSelectElement>("Place");
+    // A drive others read is never proposed.
+    expect(place.value).toBe("");
+    expect(within(asked).getByRole("button", { name: "Save state" })).toBeDisabled();
+    const marsh = within(asked).getByRole<HTMLOptionElement>("option", { name: "Marsh watch" });
+    fireEvent.change(place, { target: { value: marsh.value } });
+    expect(place).toHaveAccessibleDescription(/People: you, Teal, Sedge, Rail and 2 more/);
+    await press("Save state", asked);
+    await screen.findByText(/is saved on Marsh watch/);
+
+    await press("Save state");
+    const kept = await form();
+    expect(within(kept).getByLabelText<HTMLSelectElement>("Place").value).toBe(marsh.value);
+    expect(within(kept).getByText("files/panels/Dawn-bird-count")).toBeInTheDocument();
+    await press("Cancel", kept);
+    expect(screen.getByRole("button", { name: "Save state" })).toBeEnabled();
+
+    drive.setDomains([{ ...MARSH, readers: [...(MARSH.readers ?? []), "Bittern"] }]);
+    await press("Save state");
+    const changed = await form();
+    expect(
+      within(changed).getByText(/Who reads the drive you saved to last has changed/),
+    ).toBeInTheDocument();
+    expect(within(changed).getByLabelText<HTMLSelectElement>("Place").value).toBe("");
+  });
+
+  it("keeps the form where the drive fails, and makes one file of two tries", async () => {
+    await strip();
+    drive.loseNextAnswer();
+    await saveNamed("At sunrise");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The drive cannot be reached right now.");
+    expect(within(await form()).getByLabelText("State name")).toHaveValue("At sunrise");
+    await press("Save state", await form());
+    await screen.findByText(/is saved on Harbor/);
+    expect(Object.keys(drive.files("harbor"))).toHaveLength(1);
+  });
+
+  it("offers this device where the drive fails", async () => {
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    drive.setOffline(true);
+    await press("Save state", asked);
+    await press("Keep on this device");
+    expect(await row("Saved by you")).toBeInTheDocument();
+    expect(drive.files("harbor")).toEqual({});
+  });
+});
+
+describe("the list and a state opened to read", () => {
+  const begin = async () => {
+    await strip();
+    await saveNamed("At sunrise");
+    await row("At sunrise");
+    act(() => store.agent.patch(BIRDS_ID, [{ path: "/state/birds/0/count", value: "7" }]));
+  };
+
+  it("moves by the arrow keys, opens with the focus on the way back, and unwinds by Escape", async () => {
+    await begin();
+    await act(async () => {
+      await store.transport.call("a2ui.state_keep", { surface_id: BIRDS_ID });
+    });
+    await press(/^Saved states/);
+    await press(/^Saved states/);
+    const [file, kept] = [await row("At sunrise"), await row("Saved by you")];
+    await waitFor(() => expect(file).toHaveFocus());
+    expect([file.tabIndex, kept.tabIndex]).toEqual([0, -1]);
+    fireEvent.keyDown(file, { key: "ArrowDown" });
+    expect(kept).toHaveFocus();
+    fireEvent.keyDown(kept, { key: "Home" });
+    expect(file).toHaveFocus();
+    fireEvent.keyDown(file, { key: "End" });
+    await openRow("Saved by you");
+    const back = await screen.findByRole("button", { name: "Saved states" });
+    expect(back).toHaveFocus();
+    expect(back).toHaveAccessibleDescription(/Saved by you.*Read only.*Kept on this device/s);
+    fireEvent.keyDown(back, { key: "Escape" });
+    await waitFor(() => expect(kept).toHaveFocus());
+    fireEvent.keyDown(kept, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /^Saved states 2/ })).toHaveFocus(),
+    );
+    expect(document.querySelector("[data-saved-row]")).toBeNull();
+  });
+
+  it("shows the drawing without a control and what differs, and leaves the panel as it is", async () => {
+    await begin();
+    const before = store.agent.peek(BIRDS_ID);
+    await openRow("At sunrise");
+    const read = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-saved-state]");
+      if (found === null) throw new Error("not open");
+      return found;
+    });
+    const looked = await within(read).findByRole("region", { name: "How it looked" });
+    expect(await within(looked).findByText("Send note")).toBeInTheDocument();
+    expect(within(looked).getByText("Not filled in")).toBeInTheDocument();
+    expect(looked.querySelector("button, input, a, select, textarea, [role=button]")).toBeNull();
+    expect(within(read).getByRole("heading", { name: "1 value differs from now" })).toBeVisible();
+    const cells = within(read).getByRole("rowheader", { name: "Little egret › count" });
+    expect(cells.closest("tr")).toHaveTextContent("Little egret › count27");
+    const live = document.querySelector("[data-a2ui-drawing]");
+    expect(live).toHaveAttribute("inert");
+    expect(within(live as HTMLElement).getByText("North hide")).toBeInTheDocument();
+    expect(store.agent.peek(BIRDS_ID)).toEqual(before);
+    expect(called("a2ui.surface_restore")).toEqual([]);
+  });
+
+  it("opens a newer, a changed and a damaged one to read and says why", async () => {
+    await begin();
+    const [path = "", text = ""] = Object.entries(drive.files("harbor"))[0] ?? [];
+    const beside = (name: string, as: string) =>
+      drive.write("harbor", path.replace("At-sunrise", name), as);
+    beside("Newer", text.replace('"format": 1', '"format": 2'));
+    beside("Changed", text.replace('"count": "2"', '"count": "3"'));
+    beside("Damaged", "{");
+    await press(/^Saved states/);
+    await press(/^Saved states/);
+
+    await openRow("Newer");
+    expect(
+      await screen.findByText("Saved by a newer keeper. Update keeper to restore it."),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Restore/ })).toBeNull();
+    expect(screen.getAllByText("Little egret › count").length).toBeGreaterThan(0);
+    await press("Saved states");
+    await openRow("Damaged");
+    expect(await screen.findByText(/is damaged, so it cannot be restored/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Restore/ })).toBeNull();
+    await press("Saved states");
+    await openRow("Changed");
+    expect(await screen.findByText("This file was changed after it was saved.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Restore beside" })).toBeEnabled();
+  });
+
+  it("says that a part could not be read, never that there is none", async () => {
+    await strip();
+    drive.write("harbor", "files/panels/Dawn-bird-count/2026-06-18-0712-A.panel.json", "{}");
+    drive.setOffline(true);
+    await press(/^Saved states/);
+    expect(await screen.findByText(/Couldn’t load the saved states on Harbor/)).toBeVisible();
+    expect(screen.queryByText(/No saved states yet/)).toBeNull();
+    expect(screen.getByRole("button", { name: /^Saved states$/ })).toBeInTheDocument();
+    drive.setOffline(false);
+    await press("Retry");
+    await waitFor(() => expect(screen.queryByText(/Couldn’t load/)).toBeNull());
+  });
+});
+
+describe("restoring", () => {
+  const begin = async () => {
+    await strip();
+    await saveNamed("At sunrise");
+    await row("At sunrise");
+    act(() => store.agent.patch(BIRDS_ID, [{ path: "/state/birds/0/count", value: "7" }]));
+    await openRow("At sunrise");
+    await screen.findByRole("button", { name: "Restore beside" });
+  };
+
+  it("beside draws a new panel nobody listens to, and leaves this one untouched", async () => {
+    await begin();
+    const before = store.agent.peek(BIRDS_ID);
+    const [beside, here] = screen.getAllByRole("button", { name: /^Restore/ });
+    expect([beside?.textContent, here?.textContent]).toEqual(["Restore beside", "Restore here"]);
+    await press("Restore beside");
+    expect(await screen.findByText(UNHEARD_SENTENCE)).toBeVisible();
+    expect(await screen.findByText("“At sunrise” is restored beside.")).toBeInTheDocument();
+    expect(store.agent.peek(BIRDS_ID)).toEqual(before);
+    const copy =
+      Object.keys(a2uiApp().store.getState().surfaces).find((id) => id !== BIRDS_ID) ?? "";
+    expect(state(copy)).toEqual(birds(2, 1, 8));
+
+    const drawing = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>(`[data-a2ui-drawing="${copy}"]`);
+      if (!found || within(found).queryByLabelText("Field note") === null) throw new Error("yet");
+      return found;
+    });
+    // Its fields can be used and its button rests.
+    fireEvent.change(within(drawing).getByLabelText("Field note"), { target: { value: "x" } });
+    expect(within(drawing).getByLabelText("Field note")).toHaveValue("x");
+    expect(within(drawing).getByRole("button", { name: "Send note" })).toBeDisabled();
+    const request = { event: "send_note", sourceComponentId: "send", context: {} };
+    expect(a2uiApp().emitAction(copy, request)).toBe(false);
+    expect(called("a2ui.action_emit")).toEqual([]);
+  });
+
+  it("here puts the present state by first, with what was typed, and Undo brings it back", async () => {
+    await begin();
+    act(() => a2uiApp().rememberDraft(BIRDS_ID, { note: NOTE }));
+    await press("Restore here");
+    expect(
+      await screen.findByText(/is restored\. Your previous state is under Kept on this device\./),
+    ).toBeVisible();
+    expect(state()).toEqual(birds(2, 1, 8));
+    // Typed text went to Rust before the restore was asked for.
+    const order = store.calls.map(({ operation }) => operation);
+    expect(order.lastIndexOf("a2ui.typed_keep")).toBeLessThan(
+      order.indexOf("a2ui.surface_restore"),
+    );
+    expect(store.saved.kept().map(({ why }) => why)).toEqual(["restored_over"]);
+
+    await press("Undo restore");
+    expect(await screen.findByText("Your previous state is back.")).toBeVisible();
+    expect(state()).toEqual(birds(7, 1, 8));
+    await waitFor(() => expect(screen.getByLabelText("Field note")).toHaveValue(NOTE));
+  });
+
+  it("here is refused, and nothing replaced, where what was typed cannot be put by", async () => {
+    await begin();
+    act(() => a2uiApp().rememberDraft(BIRDS_ID, { note: NOTE }));
+    store.setLocked(true);
+    await press("Restore here");
+    expect(
+      await screen.findByText("Couldn’t keep what you typed. Nothing was replaced."),
+    ).toBeVisible();
+    expect(called("a2ui.surface_restore")).toEqual([]);
+    expect(state()).toEqual(birds(7, 1, 8));
+    store.setLocked(false);
+  });
+});
+
+describe("after a dismissal", () => {
+  it("in the strip says where the state is, and Undo brings the panel back in its place", async () => {
+    await strip();
+    await press("Dismiss surface");
+    expect(await screen.findByText("Kept on this device for 30 days")).toBeInTheDocument();
+    expect(state()).toBeUndefined();
+    await press("Undo");
+    await screen.findByText("North hide");
+    expect(called("a2ui.surface_restore")).toEqual([
+      { kept_id: expect.any(String), here: BIRDS_ID },
+    ]);
+    expect(state()).toEqual(birds(2, 1, 8));
+    expect(screen.queryByText(UNHEARD_SENTENCE)).toBeNull();
+  });
+
+  it("says it in a slot as well", async () => {
+    await slotted();
+    await press(`Dismiss ${BIRDS_TITLE}`);
+    expect(await screen.findByText("Kept on this device for 30 days")).toBeInTheDocument();
+    await press("Undo");
+    await screen.findByText("North hide");
+    expect(document.querySelector("[data-agent-surface]")).not.toBeNull();
+  });
+});
+
+describe("in a journey slot", () => {
+  it("has the same bar, and shows a copy restored beside in the slot, not in the strip", async () => {
+    await slotted();
+    await saveNamed("At sunrise");
+    await openRow("At sunrise");
+    // No room for both: the drawing is there still, and not seen.
+    expect(document.querySelector("[data-a2ui-drawing]")).toHaveClass("hidden");
+    await press("Restore beside");
+    expect(await screen.findByText(UNHEARD_SENTENCE)).toBeVisible();
+    const picker = screen.getByLabelText<HTMLSelectElement>("Agent surface to show");
+    expect(picker.options).toHaveLength(2);
+    expect(picker.value).toMatch(/^restored_/);
+    const { panels } = panelsStore.getState();
+    expect(panels.filter(({ target }) => target?.kind === "a2ui")).toEqual([]);
+    fireEvent.change(picker, { target: { value: BIRDS_ID } });
+    await waitFor(() => expect(screen.queryByText(UNHEARD_SENTENCE)).toBeNull());
+  });
+});
+
+describe("a panel from another device", () => {
+  it("says that no agent listens, and its buttons rest", async () => {
+    await strip();
+    expect(screen.queryByText(UNHEARD_SENTENCE)).toBeNull();
+    expect(screen.getByRole("button", { name: "Send note" })).toBeEnabled();
+    act(() => store.agent.adopt(BIRDS_ID));
+    expect(await screen.findByText(UNHEARD_SENTENCE)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Send note" })).toBeDisabled();
+  });
+});
+
+describe("what stays out of sight", () => {
+  it("puts no title, name, value or typed text into a log or this window's memory", async () => {
+    await strip();
+    fireEvent.change(screen.getByLabelText("Field note"), { target: { value: NOTE } });
+    drive.loseNextAnswer();
+    await saveNamed("At sunrise");
+    await screen.findByRole("alert");
+    await press("Save state", await form());
+    await screen.findByText(/is saved on Harbor/);
+    drive.setOffline(true);
+    forgetFoldersForTest();
+    await press(/^Saved states/);
+    expect(shell.reported.length).toBeGreaterThan(0);
+    // The strip's own cookie names the surface by its id, as it always did; nothing names its title.
+    const kept = [
+      ...shell.reported,
+      decodeURIComponent(readCookies()),
+      JSON.stringify(window.localStorage ?? {}),
+    ];
+    for (const one of kept) expect(one).not.toMatch(/dawn.bird.count(?!")|sunrise|egret|reeds/i);
+  });
+});
+
+describe("the command", () => {
+  it("does what the bar's Save state does", async () => {
+    await strip();
+    act(() => saveStateCommand());
+    expect(await form()).toBeInTheDocument();
+  });
+
+  it("says that no agent surface is open where none is", async () => {
+    render(<Toaster />);
+    act(() => saveStateCommand());
+    expect(await screen.findByText("No agent surface is open.")).toBeInTheDocument();
+  });
+});

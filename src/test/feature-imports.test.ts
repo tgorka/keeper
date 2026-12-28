@@ -57,7 +57,9 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the resolver a host of keeper:graph/v1 surfaces provides: keeper's facts for a node link",
   "a2ui/node-ref-resolver":
     "keeper's resolver of node links under the wire's reach, which every host of graph surfaces builds",
-  "a2ui/a2ui-panel": "an agent surface's chrome words (badge, Dismiss), shared by every host",
+  "a2ui/a2ui-panel": "an agent surface's chrome words (its badge), shared by every host",
+  "a2ui/surface-host":
+    "keeper's bar at an agent's panel and the frame it stands in, the same in every host (D-125)",
   "agents/agent-answer":
     "the one renderer for agent-authored Markdown: no HTML, no image, no clickable link",
   "chat/composer": "the one composer: agents reuse the whole of it on purpose",
@@ -282,7 +284,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(56);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(57);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

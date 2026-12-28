@@ -3,8 +3,8 @@
  *
  * The a2ui module's contribution, bound through `src/lib/contributions/panels.tsx`. The chrome is
  * keeper's and sits outside the surface (REQ-06): the panel's own row names it (the surface's title,
- * else its id), marks it "Agent surface", and carries Dismiss, then the strip's fold and close. The
- * content below is the renderer, reached only through `A2uiLazySurface`'s `React.lazy`, so nothing
+ * else its id), marks it "Agent surface", and carries the strip's fold and close; the bar under it
+ * (`A2uiSurfaceHost`) has Save state, Saved states and Dismiss. The content below is the renderer, reached only through `A2uiLazySurface`'s `React.lazy`, so nothing
  * here pulls `@a2ui/*` or `lit` into keeper's first chunks (REQ-09, `check:a2ui-chunks`).
  *
  * A `keeper:graph/v1` surface here (no slot, or one no view of keeper's hosts) draws its references
@@ -14,27 +14,26 @@
  * Close (×) only closes the panel; the mirror keeps the surface. Dismiss is the person's dismissal
  * through `a2ui.surface_delete`, and only it deletes the surface (REQ-07, REQ-08).
  */
-import { type ReactNode, useMemo, useRef, useState } from "react";
+import { type ReactNode, useMemo } from "react";
 import { useStore } from "zustand";
 import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
 import { NodeRefContext } from "@/components/a2ui/node-ref-context";
 import { nodeRefResolver } from "@/components/a2ui/node-ref-resolver";
+import { A2uiSurfaceHost } from "@/components/a2ui/surface-host";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { PaneHeader } from "@/components/layout/pane-header";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type { PanelTargetVm } from "@/lib/ipc/client";
 import { PANEL_RESOLVING_SENTENCE, type PanelKindBinding, PanelReason } from "@/lib/panel-kinds";
-import { a2uiApp, dismissA2uiSurface } from "@/lib/stores/a2ui-app";
+import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { cn } from "@/lib/utils";
 
 /** The source badge every agent surface's row carries. */
 export const A2UI_SOURCE_BADGE = "Agent surface";
 
-/** Dismiss's visible word and its accessible name, which starts with it (WCAG 2.5.3). */
-export const A2UI_DISMISS_LABEL = "Dismiss";
+/** Dismiss's accessible name, which starts with its visible word (WCAG 2.5.3). */
 export const A2UI_DISMISS_NAME = "Dismiss surface";
 
 /** What a restored panel says when the surfaces subscription failed: no opening will come. */
@@ -87,20 +86,6 @@ function A2uiPanelBody({
       }),
     [reachGeneration],
   );
-  const [dismissing, setDismissing] = useState(false);
-  // A second press before the first re-render must not send a second delete.
-  const pending = useRef(false);
-  const onDismiss = () => {
-    if (pending.current) {
-      return;
-    }
-    pending.current = true;
-    setDismissing(true);
-    void dismissA2uiSurface(surfaceId).finally(() => {
-      pending.current = false;
-      setDismissing(false);
-    });
-  };
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PaneHeader
@@ -115,31 +100,24 @@ function A2uiPanelBody({
             </Badge>
           </span>
         }
-        actions={
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="shrink-0"
-            aria-label={A2UI_DISMISS_NAME}
-            aria-busy={dismissing}
-            disabled={dismissing}
-            onClick={onDismiss}
-          >
-            {A2UI_DISMISS_LABEL}
-          </Button>
-        }
+        actions={null}
         frame={frame}
       />
-      <div className="min-h-0 flex-1 overflow-auto p-3">
-        {waiting !== null ? (
-          <PanelReason reason={waiting} />
-        ) : (
-          <NodeRefContext.Provider value={resolver}>
+      {/* Around the bar as well: a saved state opened there names its nodes as the panel does. */}
+      <NodeRefContext.Provider value={resolver}>
+        <A2uiSurfaceHost
+          surfaceId={surfaceId}
+          name={name}
+          layout="panel"
+          dismissName={A2UI_DISMISS_NAME}
+        >
+          {waiting !== null ? (
+            <PanelReason reason={waiting} />
+          ) : (
             <A2uiLazySurface mirror={mirror} surfaceId={surfaceId} />
-          </NodeRefContext.Provider>
-        )}
-      </div>
+          )}
+        </A2uiSurfaceHost>
+      </NodeRefContext.Provider>
     </div>
   );
 }
