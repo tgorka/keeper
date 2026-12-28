@@ -3838,7 +3838,7 @@ impl Files {
         } = item;
         if let Some(entry) = &entry {
             let holds = content_of(&abs, &sample);
-            if !self.set_aside(entry, (&abs, holds.as_deref()))? {
+            if !self.copy_what_waits(entry, (&abs, holds.as_deref()))? {
                 report.settling.push(rel);
                 return Ok(false);
             }

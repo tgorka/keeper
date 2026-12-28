@@ -469,7 +469,7 @@ impl Files {
     /// takes no name that a waiting one has ([`FilesError::Exists`]): that one would
     /// be dropped for it, and no list of the drive has shown it. What can never be
     /// sent any more is passed, and what the drive's folder has was judged by
-    /// write-back ([`Files::set_aside`]).
+    /// write-back ([`Files::copy_what_waits`]).
     fn passes_nothing(
         &self,
         (drive, op): (&str, &PendingOp),
@@ -2241,7 +2241,7 @@ impl Files {
     ///
     /// Where the server had it all the same and nobody heard, the copy holds what
     /// the file held once: a copy too many, and no word too few.
-    pub(crate) fn set_aside(
+    pub(crate) fn copy_what_waits(
         &self,
         entry: &Entry,
         (abs, content_id): (&Path, Option<&str>),
