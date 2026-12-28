@@ -35,6 +35,20 @@ it("still knows the press when a slow step of it hands on to the next one", () =
   expect(pressedNow()).toBeNull();
 });
 
+it("shows on the whole row that a button in it was pressed", () => {
+  const row = document.createElement("div");
+  row.className = "journey-face-row";
+  button.replaceWith(row);
+  row.append(button);
+  press();
+  const looked = heard(pressedNow());
+  expect(row.hasAttribute("data-going")).toBe(true);
+  vi.advanceTimersByTime(5_000);
+  looked();
+  expect(pressedNow()).toBe(row);
+  row.remove();
+});
+
 it("ends with the answer, also with one that did not come", async () => {
   press();
   const failed = underWay(Promise.reject(new Error("away")));

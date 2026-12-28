@@ -22,7 +22,7 @@ export function heard(...pressed: readonly (Element | null)[]): () => void {
     done = true;
     for (const one of marked) if (one !== null) count(one, -1);
     // The next step of the same press begins now, however long this one took.
-    if (last !== null && marked.has(last)) at = performance.now();
+    if ([...marked].some((one) => one?.contains(last))) at = performance.now();
   };
 }
 
@@ -50,9 +50,13 @@ if (typeof window !== "undefined") {
   window.addEventListener("keydown", note, true);
 }
 
-/** What was pressed just now; the name of the stone they are on where a menu took the press with it. */
+/**
+ * What was pressed just now: of a row with all of its line, also where a small button in it was pressed. The name of
+ * the stone they are on where a menu took the press with it.
+ */
 export function pressedNow(): Element | null {
   if (last === null || performance.now() - at > RECENT_MS) return null;
-  if (last.isConnected) return last.matches("[data-row]") ? wholeOf(last) : last;
+  if (last.isConnected)
+    return last.matches("[data-row]") ? wholeOf(last) : (last.closest(".journey-face-row") ?? last);
   return document.querySelector(".journey-map [data-place='river'] h3");
 }
