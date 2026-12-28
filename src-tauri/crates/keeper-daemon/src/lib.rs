@@ -636,6 +636,8 @@ mod tests_account_settings;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_addresses;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_after_stop;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_arrivals_here;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_calendar;
