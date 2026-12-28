@@ -190,8 +190,8 @@ impl NotPublished {
                  are in."
                     .to_owned()
             }
-            Self::DeviceRemoved => "Not published. This device was removed from the server and no \
-                                    longer syncs."
+            Self::DeviceRemoved => "Not published. The server does not recognise this device, so \
+                                    nothing syncs."
                 .to_owned(),
             Self::SeveralPersonal => "Not published. This device opens more than one personal \
                                       drive, so keeper cannot tell which is yours."

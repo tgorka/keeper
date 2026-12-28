@@ -128,6 +128,7 @@ import { menuPoint, type RiverMenuEntry, wantsNativeContextMenu } from "./contex
 import { useDriveIcons } from "./drive-icons";
 import { type DriveLook, DriveLookContext } from "./drive-marks";
 import { useFilePress } from "./file-press";
+import { heard, wholeOf } from "./heard";
 import { LaterInboxDrop } from "./inbox-drop-later";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
@@ -241,6 +242,7 @@ import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
 import { FaceList } from "./stone-face";
+import { meet, talkBounds } from "./talk/talk-bounds";
 import type { TalkHostProps, TalkState } from "./talk/talk-host";
 import { LaterTalk } from "./talk/talk-later";
 import type { TopicAsk, TopicState } from "./topics";
@@ -656,9 +658,11 @@ function JourneyMap(
   const connected = browsing && !filed && subject?.connections;
   const counts = useRowLinks(browsing && !filed && !connected ? atlas : null, finder.results);
   const links = counts?.button;
-  /** The open conversation stands where the preview and the neighbours do. */
-  const talking = writing !== null && props.talkOpen;
-  const { flags: flagBoxes, room } = useMemo(
+  /** On a map too small for the writing stone the open conversation lies over the right bank. */
+  const lies = writing === null && props.talkOpen && !talkHidden;
+  /** It stands where the preview and the neighbours do. */
+  const talking = lies || (writing !== null && props.talkOpen);
+  const { flags: flagsLaid, room } = useMemo(
     () =>
       writing
         ? { flags: writing.flags, room: null }
@@ -671,6 +675,11 @@ function JourneyMap(
           }),
     [size, filled, rightSlots, sources, bottomReserve, writing],
   );
+  const flagBoxes = useMemo(() => {
+    if (!lies) return flagsLaid;
+    const talk = talkBounds(null, size, bottomReserve);
+    return flagsLaid.map((box) => (box !== null && meet(box, talk) ? null : box));
+  }, [lies, flagsLaid, size, bottomReserve]);
   const slotCount = browsing ? 1 : Math.min(rightSlots, room?.right.slots ?? rightSlots);
   useLayoutEffect(() => onBankShown(slotCount), [onBankShown, slotCount]);
   const wheelAccum = useRef(0);
@@ -1496,6 +1505,7 @@ function JourneyMap(
         />
         {riverBounds && props.list?.(riverBounds)}
         {showBankTrack &&
+          !talking &&
           bankMetrics !== null &&
           (() => {
             const jumpTrack = (track: Element, y: number) =>
@@ -2091,17 +2101,14 @@ export default function RiverView({
 
   // A big folder is read for seconds: what was pressed says at once that it heard (`river.css`).
   const { going } = river;
+  const hears = (of: string) => {
+    const id = CSS.escape(of);
+    const all = mapRef.current?.querySelectorAll(`[data-row="${id}"], [data-stone-button="${id}"]`);
+    return heard(...[...(all ?? [])].map(wholeOf));
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `hears` reads the map as it stands then.
   useEffect(() => {
-    if (going === null || going === frame?.focus) return;
-    const id = CSS.escape(going);
-    const heard = mapRef.current?.querySelectorAll(
-      `[data-row="${id}"], [data-stone-button="${id}"]`,
-    );
-    const marked = [...(heard ?? [])].map((one) => one.closest(".journey-face-row, li") ?? one);
-    for (const one of marked) one.setAttribute("data-going", "");
-    return () => {
-      for (const one of marked) one.removeAttribute("data-going");
-    };
+    if (going !== null && going !== frame?.focus) return hears(going);
   }, [going, frame]);
   // The landscape of the wait stays under the map's own until that one has come in.
   const [arrived, setArrived] = useState(frame !== null);
@@ -4000,6 +4007,7 @@ export default function RiverView({
       pick,
       pickFound,
       openViewer,
+      hears,
       setRefusal,
     });
   };

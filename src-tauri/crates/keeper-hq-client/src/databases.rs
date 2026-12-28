@@ -8,8 +8,8 @@
 //! Which databases sync is the server's answer to `GET /databases`. What it
 //! last said is kept beside the replicas ([`Authorization`], no secret in
 //! it), so a restart opens every held replica local-only and links only what
-//! that answer — or the next — authorised; a device the server removed stays
-//! removed until it is paired again.
+//! that answer — or the next — authorised; a device the server did not know
+//! links nothing until an answer knows it again.
 //!
 //! Which server this device last synced with is kept too
 //! ([`remember_server`], its base URL and nothing else): with the address
@@ -809,7 +809,8 @@ pub struct WaitingStale {
     pub blind_windows: Vec<BlindWindow>,
 }
 
-/// What the server last said about this device: whether it was removed,
+/// What the server last said about this device: whether it did not know it
+/// (`removed`: it was taken off the server, or something else answered there),
 /// which databases its token opens, and the repositories the cut-over ones
 /// replaced. Nothing secret.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1009,7 +1009,7 @@ async fn drives_not_open_yet_stop_nothing() {
     // Asked for by the person, it says what it waits for and stops nothing either.
     let refused = drive.save(drive.companion(), &t1.id).await;
     assert!(
-        matches!(&refused, Err(Fault::Refused(why)) if why.contains("still opening")),
+        matches!(&refused, Err(Fault::Refused(why)) if why.contains("cannot open the drive")),
         "{refused:?}"
     );
     assert_eq!(read().await.history, HistoryState::Starting);

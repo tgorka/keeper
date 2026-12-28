@@ -6,6 +6,7 @@
 import { FileText, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
@@ -61,11 +62,37 @@ export function CreateRoomForm({
 
   const [actors, setActors] = useState<RoomActor[]>([]);
   const [selfActorId, setSelfActorId] = useState<string>("");
-  const [title, setTitle] = useState(() => initialTitle ?? fileName ?? "");
+  const [untitled] = useState(() => initialTitle ?? fileName ?? "");
+  const [title, setTitle] = useState(untitled);
   const [selectedInvites, setSelectedInvites] = useState<string[]>([]);
   const [openingMessage, setOpeningMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const where = `New room in ${target?.domain ?? "keeper"}`;
+  const kept = ["new room", target?.server, target?.domain, entryId];
+  const keptTitle = useKeptField(
+    {
+      of: JSON.stringify([...kept, "title"]),
+      goesAlong: true,
+      name: `${where}: title`,
+      text: title,
+      base: untitled,
+    },
+    setTitle,
+  );
+  const keptMessage = useKeptField(
+    {
+      of: JSON.stringify([...kept, "message"]),
+      goesAlong: true,
+      name: `${where}: opening message`,
+      text: openingMessage,
+    },
+    setOpeningMessage,
+  );
+  const settle = () => {
+    keptTitle.settle();
+    keptMessage.settle();
+  };
 
   const targetKey = target ? `${target.server}\u0000${target.domain}` : "";
   // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey tracks server+domain.
@@ -112,6 +139,7 @@ export function CreateRoomForm({
         opening_message: opening,
         opening_mentions: [],
       });
+      settle();
       onCreated(target, created.roomId, trimmedTitle);
     } catch (raw: unknown) {
       const msg = isCoreError(raw)
@@ -190,6 +218,7 @@ export function CreateRoomForm({
       <label className="flex flex-col gap-1">
         <span className="font-medium text-xs">Room title</span>
         <input
+          {...keptTitle.field}
           type="text"
           aria-label="Room title"
           value={title}
@@ -300,6 +329,7 @@ export function CreateRoomForm({
       <label className="flex flex-col gap-1">
         <span className="font-medium text-xs">Opening message (optional, works offline)</span>
         <textarea
+          {...keptMessage.field}
           aria-label="Opening message"
           rows={3}
           value={openingMessage}
@@ -320,7 +350,15 @@ export function CreateRoomForm({
           {submitting ? "Creating…" : "Create room"}
         </Button>
         {onCancel && (
-          <Button type="button" variant="ghost" onClick={onCancel} disabled={submitting}>
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={() => {
+              settle();
+              onCancel();
+            }}
+            disabled={submitting}
+          >
             Cancel
           </Button>
         )}

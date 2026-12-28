@@ -28,6 +28,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { useReturnFocus } from "@/hooks/use-return-focus";
 import { logFailure } from "@/lib/failure";
 import { type AccountShareVm, accountShare } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -54,9 +55,10 @@ export function AccountShareSheet({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const { onCloseAutoFocus } = useReturnFocus(open);
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex flex-col gap-4">
+      <SheetContent className="flex flex-col gap-4" onCloseAutoFocus={onCloseAutoFocus}>
         <SheetHeader>
           <SheetTitle>{SHARE_SHEET_TITLE}</SheetTitle>
           <SheetDescription>{SHARE_SHEET_NOTE}</SheetDescription>

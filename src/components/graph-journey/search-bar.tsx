@@ -34,7 +34,7 @@ import { CLAUSE, isCommandInput } from "./commands/detect";
 import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
-import { KINDS } from "./find-rules";
+import { KINDS } from "./find-words";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import { FACE_FILTER, SEARCH_ANSWER, usePressed } from "./pressed";
 import type { SearchQuestion } from "./search-question";
@@ -48,6 +48,7 @@ import {
   useCypherHelp,
 } from "./use-search";
 import "./search-bar.css";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 
 /** Where a query is written, whichever panel holds it. */
 const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";
@@ -156,6 +157,7 @@ function PlainQuery({ query, onChange, onRun, onLeave }: CypherPanelProps) {
   return (
     <div className="journey-cypher">
       <textarea
+        {...NOTHING_TO_KEEP}
         className="journey-cypher-field"
         aria-label="Cypher query"
         rows={3}

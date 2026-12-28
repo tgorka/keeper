@@ -4,6 +4,7 @@
  */
 import { X } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 
 /**
@@ -105,6 +106,7 @@ export function AddChip({
   const [value, setValue] = useState("");
   return (
     <input
+      {...NOTHING_TO_KEEP}
       className="journey-input journey-chip-input"
       aria-label={label}
       placeholder={placeholder}

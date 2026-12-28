@@ -38,6 +38,8 @@ vi.mock("sonner", () => ({
 
 import { ApprovalPane } from "@/components/approval/approval-pane";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import { rescueAllKeptDrafts } from "@/lib/kept-drafts";
+import { keptTextsStore, resetKeptTextsForTest, untold } from "@/lib/kept-texts";
 import { draftsStore } from "@/lib/stores/drafts";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import { draftsFake } from "../../../dev/messenger/drafts";
@@ -69,6 +71,8 @@ beforeEach(() => {
   saveDraft.mockResolvedValue(undefined);
   mirrorDraft.mockResolvedValue(undefined);
   draftsStore.getState().clear();
+  // What an earlier test left in its editor waits with the unsaved texts.
+  resetKeptTextsForTest();
   // No program left a draft.
   const { operations } = draftsFake([]);
   resetCoreClientForTest({
@@ -607,6 +611,25 @@ describe("ApprovalPane phone touch idioms", () => {
     opts.action.onClick();
     await waitFor(() => expect(saveDraft).toHaveBeenCalledWith("a1", "!r1:x", "held text"));
     await waitFor(() => expect(mirrorDraft).toHaveBeenCalledWith("a1", "!r1:x", "held text"));
+  });
+
+  it("discards what is typed in the row with it, also where keeper asked for it before", async () => {
+    mockRowWidth(320);
+    listPendingDrafts.mockResolvedValue([draft({ displayName: "Room One", body: "held text" })]);
+    render(<ApprovalPane />);
+    const row = await screen.findByRole("button", { name: /Draft in Room One/ });
+    fireEvent.click(row);
+    fireEvent.input(await screen.findByLabelText("Edit draft for Room One"), {
+      target: { value: "typed over it" },
+    });
+    rescueAllKeptDrafts();
+    expect(untold().flatMap(({ texts }) => texts)).toHaveLength(1);
+    fireEvent.pointerDown(row, { pointerId: 1, clientX: 300, clientY: 30 });
+    fireEvent.pointerMove(row, { pointerId: 1, clientX: 100, clientY: 30 });
+    fireEvent.pointerUp(row, { pointerId: 1, clientX: 100, clientY: 30 });
+    expect(clearDraft).toHaveBeenCalled();
+    expect(untold().flatMap(({ texts }) => texts)).toEqual([]);
+    expect(keptTextsStore.getState().offers).toEqual([]);
   });
 
   it("snaps back with no discard on a small swipe", async () => {

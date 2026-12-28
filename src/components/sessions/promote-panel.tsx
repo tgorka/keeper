@@ -5,6 +5,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { GivenUp, useKeptField } from "@/hooks/use-kept-field";
 import { logFailure } from "@/lib/failure";
 import type {
   ArtifactOfferVm,
@@ -87,14 +88,18 @@ function Reason({ children }: { children: string }) {
 /** Browses folders beneath the Rust-offered destination; Rust composes the target. */
 function VaultDestination({
   rootId,
+  source,
   destination,
   busy,
   onPromote,
   onCancel,
 }: {
   rootId: string;
+  /** What is promoted, as nothing else is called: its session, and which file or card of it. */
+  source: string;
   destination: DestinationVm;
   busy: boolean;
+  /** Its name is over as soon as the note is there ({@link GivenUp}). */
   onPromote: (folder: string, name: string) => void;
   onCancel: () => void;
 }) {
@@ -104,7 +109,17 @@ function VaultDestination({
   const folder = trail[trail.length - 1];
   const [listing, setListing] = useState<FilesListingVm | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [name, setName] = useState(destination.name);
+  const [offered] = useState(destination.name);
+  const [name, setName] = useState(offered);
+  const kept = useKeptField(
+    {
+      of: JSON.stringify(["promoted note", rootId, source, destination.folder, offered]),
+      name: `File name of a promoted note, instead of ${offered}`,
+      text: name,
+      base: offered,
+    },
+    setName,
+  );
   useEffect(() => {
     box.current?.focus();
   }, []);
@@ -173,7 +188,13 @@ function VaultDestination({
           className="space-y-2"
         >
           <Label htmlFor={id}>Note filename</Label>
-          <Input id={id} value={name} onChange={(event) => setName(event.target.value)} required />
+          <Input
+            {...kept.field}
+            id={id}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            required
+          />
           <Button type="submit" size="sm" disabled={busy || name.trim() === ""}>
             Promote to this folder
           </Button>
@@ -181,7 +202,15 @@ function VaultDestination({
       ) : (
         listing?.write.reason && <p role="status">{listing.write.reason}</p>
       )}
-      <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => {
+          kept.settle();
+          onCancel();
+        }}
+      >
         Cancel folder choice
       </Button>
     </fieldset>
@@ -213,8 +242,15 @@ function PromotionRow({
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const field = useRef<HTMLInputElement>(null);
-  const [target, setTarget] = useState(row === null ? (item as UnlistedVm).suggested : row.target);
+  const [offered] = useState(row === null ? (item as UnlistedVm).suggested : row.target);
+  const [target, setTarget] = useState(offered);
   const [editing, setEditing] = useState(false);
+  const kept = useKeptField({
+    of: JSON.stringify(["promoted file", rootId, sessionId, item.source]),
+    name: `Where ${item.source} is promoted to`,
+    text: editing ? target : null,
+    base: offered,
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -314,6 +350,7 @@ function PromotionRow({
         >
           <Label htmlFor={id}>Artifact target</Label>
           <Input
+            {...kept.field}
             ref={field}
             id={id}
             value={target}
@@ -424,6 +461,7 @@ function KnowledgeCard({
   const candidate = useNoteRead(rootId, sessionId, path, false, readCandidate);
   const copy = useNoteRead(rootId, sessionId, path, true, readCopy);
   const [picking, setPicking] = useState(false);
+  const isGivenUp = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const body = candidate.read;
@@ -445,6 +483,7 @@ function KnowledgeCard({
     setError(null);
     try {
       await track(sessionsPromoteTo(rootId, sessionId, path, folder, name, body.revision));
+      isGivenUp.current = true;
       setPicking(false);
       copy.close();
       focusAfterPromotion.current = true;
@@ -567,22 +606,28 @@ function KnowledgeCard({
               variant="outline"
               disabled={busy || !note.consented}
               aria-expanded={picking}
-              onClick={() => setPicking(!picking)}
+              onClick={() => {
+                isGivenUp.current = picking;
+                setPicking(!picking);
+              }}
             >
               Promote to notes…
             </Button>
           )}
           {picking && note.consented && !destination.fixed && (
-            <VaultDestination
-              rootId={rootId}
-              destination={destination}
-              busy={busy}
-              onPromote={(folder, name) => void promote(folder, name)}
-              onCancel={() => {
-                setPicking(false);
-                trigger.current?.focus();
-              }}
-            />
+            <GivenUp value={isGivenUp}>
+              <VaultDestination
+                rootId={rootId}
+                source={JSON.stringify([sessionId, path])}
+                destination={destination}
+                busy={busy}
+                onPromote={(folder, name) => void promote(folder, name)}
+                onCancel={() => {
+                  setPicking(false);
+                  trigger.current?.focus();
+                }}
+              />
+            </GivenUp>
           )}
         </div>
       )}
@@ -688,12 +733,14 @@ function ArtifactOffer({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isGivenUp = useRef(false);
   const destination = offer.destination;
   async function promote(folder: string, name: string) {
     setBusy(true);
     setError(null);
     try {
       await track(sessionsPromoteTo(rootId, sessionId, offer.path, folder, name, null));
+      isGivenUp.current = true;
       onToggle(false);
       focusAction(offer.path);
       await onChanged();
@@ -727,22 +774,28 @@ function ArtifactOffer({
             size="sm"
             aria-expanded={open}
             data-promote-action={offer.path}
-            onClick={() => onToggle(!open)}
+            onClick={() => {
+              isGivenUp.current = open;
+              onToggle(!open);
+            }}
           >
             Promote artifact to notes…
           </Button>
         ))}
       {open && destination && !destination.fixed && (
-        <VaultDestination
-          rootId={rootId}
-          destination={destination}
-          busy={busy}
-          onCancel={() => {
-            onToggle(false);
-            focusAction(offer.path);
-          }}
-          onPromote={(folder, name) => void promote(folder, name)}
-        />
+        <GivenUp value={isGivenUp}>
+          <VaultDestination
+            rootId={rootId}
+            source={JSON.stringify([sessionId, offer.path])}
+            destination={destination}
+            busy={busy}
+            onCancel={() => {
+              onToggle(false);
+              focusAction(offer.path);
+            }}
+            onPromote={(folder, name) => void promote(folder, name)}
+          />
+        </GivenUp>
       )}
       {error && (
         <p role="alert" className="text-destructive text-sm">

@@ -41,8 +41,9 @@ import {
   listPendingDrafts,
   mirrorDraft,
 } from "@/lib/ipc/client";
+import { ofAccounts } from "@/lib/kept-accounts";
 import { keepDraft } from "@/lib/kept-drafts";
-import type { HeldWords } from "@/lib/kept-texts";
+import { HeldWords } from "@/lib/kept-texts";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { draftsStore, usePendingDraftKeys } from "@/lib/stores/drafts";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
@@ -78,12 +79,16 @@ export const wordsKey = ({ accountId, roomId }: ApprovalDraftVm) =>
   JSON.stringify(["message", accountId, roomId]);
 export const wordsName = (draft: ApprovalDraftVm) => `Message for ${roomNameOf(draft) ?? "a room"}`;
 
+/** The value that has the words of a draft from now on: they are of its account, and go with it. */
+export const ownWords = (draft: ApprovalDraftVm): HeldWords =>
+  new HeldWords("message", wordsKey(draft), () => wordsName(draft), ofAccounts([draft.accountId]));
+
 /** Keep `text`, begun over `base`, beside the draft of its room: among the texts nobody saved. */
 export function keepBeside(
   draft: ApprovalDraftVm,
   text: string,
   base: string,
-  held?: HeldWords,
+  held = ownWords(draft),
   version?: number,
 ): void {
   const [key, name] = [wordsKey(draft), wordsName(draft)];

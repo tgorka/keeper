@@ -98,6 +98,12 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
             domains.push(match read {
                 Ok(domain) => domain,
                 Err(error) => {
+                    // The domain's own line says it already, with what waits: the view shows it once.
+                    let error = if hq.removed() {
+                        link.sentence.clone()
+                    } else {
+                        error
+                    };
                     tracing::info!(domain = %name, %error, "files: a domain's sync is not read");
                     sync_view::unreadable_domain(&name, &display_name, writes, link, error)
                 }

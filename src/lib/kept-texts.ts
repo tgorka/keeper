@@ -23,11 +23,15 @@ import type { FailedDraftVm } from "@/lib/ipc/gen/FailedDraftVm";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
 import type { TextEndVm } from "@/lib/ipc/gen/TextEndVm";
+import { followEnds, isEnded } from "@/lib/kept-accounts";
 import { hasKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
 import { type KeptLeafDraft, leafDraftKey, leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { PassageComment } from "@/lib/viewers/comment-types";
 
 export type Turn = number;
+
+/** What was typed into a form or a message and never saved or sent: it is of no file that could be opened again. */
+export const TYPED = "typed";
 
 /** The turn of words nobody can vouch for: this page had none yet, and somebody may have come since. */
 export const UNKNOWN: Turn = 0;
@@ -157,6 +161,8 @@ class OneText {
 
   /** These are the words now. `held`: they stand in an editor, and do not only wait. */
   protected keep(words: Words, held: boolean) {
+    // Its account signed out with all that was theirs: what an editor still has of it is over as well.
+    if (isEnded(words.nodeId)) return;
     const before = this.#kept;
     const text = { ...words, id: before?.id ?? crypto.randomUUID(), at: Date.now() };
     const isNew = before === null || this.untouched;
@@ -214,6 +220,13 @@ class OneText {
   /** Transfer an owned text between two instances inside this module. */
   protected static transfer(from: OneText, to: OneText) {
     from.handTo(to);
+  }
+
+  /** End what is of an account that is over ({@link isEnded}), whoever typed it and whatever has it. */
+  static endOfAccounts() {
+    for (const holder of [...holders.values()]) {
+      if (holder.#kept !== null && isEnded(holder.#kept.nodeId)) holder.end();
+    }
   }
 
   /** Whoever has the text of this id has it no more: the person put it elsewhere, or gave it up. */
@@ -527,6 +540,10 @@ const isOld = ({ id, version }: KeptTextVm) => (texts.get(id)?.text.version ?? 0
 
 /** Show what waits: of `offers`, and of what this page has still to tell. */
 function offer(offers: readonly KeptTextVm[]) {
+  // Let go of by another window only now, or kept here since before a crash: it is over all the same.
+  const over = offers.filter(({ id, nodeId }) => !refused.has(id) && isEnded(nodeId));
+  for (const { id, version } of over) refused.set(id, { turn: turnNow(), end: { id, version } });
+  if (over.length > 0) told("files");
   const isOver = ({ id, version }: KeptTextVm) => {
     const over = refused.get(id) ?? ended.get(id);
     return over !== undefined && over.end.version >= version;
@@ -610,6 +627,11 @@ export function letGo({ id, version }: KeptTextVm) {
   withdraw(id);
   told("files");
 }
+
+followEnds(() => {
+  OneText.endOfAccounts();
+  offer(keptTextsStore.getState().offers);
+});
 
 /** Test-only. */
 export function resetKeptTextsForTest() {

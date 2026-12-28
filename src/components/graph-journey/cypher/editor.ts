@@ -9,6 +9,7 @@ import type { Completion as Option } from "@codemirror/autocomplete";
 import type { StateEffect } from "@codemirror/state";
 import type { DecorationSet, EditorView } from "@codemirror/view";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import { completeAt, type Offer } from "./complete";
 import type { CypherTitle, CypherVocabulary } from "./contract";
@@ -382,6 +383,7 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
         keymap.of([...auto.closeBracketsKeymap, ...historyKeymap, ...defaultKeymap]),
         EditorView.contentAttributes.compute([], () => ({
           ...NO_TEXT_SUBSTITUTION_ATTRIBUTES,
+          ...NOTHING_TO_KEEP,
           "aria-label": options.label,
           "aria-describedby": options.describedBy,
         })),
