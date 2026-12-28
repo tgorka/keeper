@@ -3,12 +3,12 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { CompareAnswer, FileVersion } from "@/lib/core/gen/operations";
-import { filesReadonlyList, notesVaults, notesWidget } from "@/lib/ipc/client";
+import { filesReadonlyList } from "@/lib/ipc/client";
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { versionThere } from "@/test/drives-sync-fixture";
 import { SyncOpen } from "./sync-open";
-import { PAIR_NOT_READ, PAIR_UNREACHABLE, PAIR_WENT, PRIVACY_NOT_KNOWN } from "./two-versions-open";
-import { NOT_HERE_NOT_READ, PRIVATE_NOT_READ, pairId } from "./version-pair";
+import { PAIR_NOT_READ, PAIR_UNREACHABLE, PAIR_WENT } from "./two-versions-open";
+import { NOT_HERE_NOT_READ, pairId } from "./version-pair";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
@@ -16,9 +16,6 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   connectionsUnsubscribe: vi.fn(async () => undefined),
   frontendErrorReport: vi.fn(async () => undefined),
   filesReadonlyList: vi.fn(),
-  notesVaults: vi.fn(async () => []),
-  filesDriveOf: vi.fn(async () => ({ domain: "alpha", drive: "main" })),
-  notesWidget: vi.fn(async () => []),
 }));
 
 const PAIR = {
@@ -93,13 +90,14 @@ const compared = () => calls.some(([operation]) => operation === "files.compare"
 beforeEach(() => void lie(KEPT, COPY));
 afterEach(() => {
   cleanup();
-  vi.mocked(notesVaults).mockResolvedValue([]);
   calls.length = 0;
   resetCoreClientForTest();
 });
 
 describe("a file and its copy", () => {
-  it("are compared by the newest content of each, and said to be whose", async () => {
+  it("are compared by the newest content of each, and said to be whose, also of a private note", async () => {
+    // What is private reaches no model: the person at their own screen reads it.
+    lie({ ...KEPT, tags: ["private"] }, COPY);
     answers((entry) => ({ newest: entry === "e1" ? "7" : "3", versions: [] }));
     opens();
     expect(
@@ -127,7 +125,6 @@ describe("a file and its copy", () => {
 
   it.each<[string, ReadOnlyEntryVm[], string]>([
     ["one of them went since its row was read", [KEPT], PAIR_WENT],
-    ["one is private by its node", [{ ...KEPT, tags: ["private"] }, COPY], PRIVATE_NOT_READ],
     [
       "one is not on this device",
       [KEPT, { ...COPY, local: { ...COPY.local, state: { kind: "virtual" } } }],
@@ -138,20 +135,6 @@ describe("a file and its copy", () => {
     lie(...entries);
     opens();
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(said));
-    expect(compared()).toBe(false);
-  });
-
-  it("are not read where the note says itself that it is private, nor before that is known", async () => {
-    const vault = { id: "v1", profileId: "p1", subfolder: "plans", indexed: true };
-    vi.mocked(notesVaults).mockResolvedValue([vault] as never);
-    vi.mocked(notesWidget).mockResolvedValue([{ path: "week 1.md" }] as never);
-    answers(() => ({ newest: "1", versions: [] }));
-    opens();
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(PRIVATE_NOT_READ));
-    cleanup();
-    vi.mocked(notesVaults).mockResolvedValue([{ ...vault, indexed: false }] as never);
-    opens();
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(PRIVACY_NOT_KNOWN));
     expect(compared()).toBe(false);
   });
 

@@ -134,10 +134,10 @@ its place on the map: they come by themselves as soon as the map has the file, a
 **A file in two versions stands with both.** When two devices changed the same file, the one version kept its name and the other was set
 aside beside it. On the stone of Sync the file is a row, and under it is each copy with what is known of it: *The version from this device*,
 *from* another one by its name, or *Another version* where the drive does not say whose. The newest three files stand there; the account of
-their drive has them all. A press opens a version over the stone. `Compare` shows both texts line by line, who changed each and when; the
-text of a file marked `private` is not read for that, nor of one that is not on this device. `Delete…` is the map's own question, for one
-copy at a time: it says which of the others stays, and the last version there is stays always. What has changed or gone since its row was
-read is neither opened nor deleted: the stone says so and has read it again.
+their drive has them all. A press opens a version over the stone. `Compare` shows both texts line by line, who changed each and when; a
+version that is not on this device is not fetched for that. `Delete…` is the map's own question, for one copy at a time: it says which of
+the others stays, and the last version there is stays always. What has changed or gone since its row was read is neither opened nor
+deleted: the stone says so and has read it again.
 
 **New notes and today's journal open here too.** `New Note`, `Today's Journal` and a recent note, from the menu, the palette, a shortcut or
 the tray, open over the stone you stand on with the cursor in the text, also without a connection. A note that the map has already opens over

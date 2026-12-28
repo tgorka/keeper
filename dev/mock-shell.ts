@@ -292,7 +292,6 @@ import {
   twiceDelete,
   twiceEntries,
   twiceLocal,
-  twiceTags,
   twiceText,
 } from "./two-versions-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
@@ -9327,7 +9326,7 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
                 titleGenerated: false,
               }
             : null,
-    tags: entry.id === "ro-plan" ? ["planning", "2026"] : twiceTags(entry.path),
+    tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
   }));
 }
 function mockReadOnlyRoot(): ReadOnlyRootVm {

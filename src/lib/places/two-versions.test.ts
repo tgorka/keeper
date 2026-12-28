@@ -36,7 +36,7 @@ import {
   versionsWith,
   WENT,
 } from "./two-versions";
-import { NOT_HERE_NOT_READ, PRIVATE_NOT_READ, pairOf } from "./version-pair";
+import { NOT_HERE_NOT_READ, pairOf } from "./version-pair";
 
 const device = (clientId: string, name: string, thisDevice = false): HqDeviceVm => ({
   clientId,
@@ -314,16 +314,14 @@ describe("what can be done with a copy", () => {
     expect(await fileOf(read).check()).toEqual({ refusal: WENT });
   });
 
-  it("compares no text that is private or not on this device", () => {
+  it("compares no version that is not on this device, and a private one as any other", () => {
     const off = (kept: Partial<ReadOnlyEntryVm>, copy: Partial<ReadOnlyEntryVm> = {}) =>
       act(
         rowsOf(readOf([HERE], [versionThere(PLAN, kept), versionThere(HERE, copy)]))[1],
         "compare",
       )?.off;
     expect(off({})).toBeNull();
-    expect(off({ tags: ["private/ledger"] })).toBe(PRIVATE_NOT_READ);
-    expect(off({}, { tags: ["private"] })).toBe(PRIVATE_NOT_READ);
-    expect(off({ tags: ["privateer"] })).toBeNull();
+    expect(off({ tags: ["private"] }, { tags: ["private"] })).toBeNull();
     const away = { ...there(HERE).entry.local, state: { kind: "virtual" as const } };
     expect(off({}, { local: away })).toBe(NOT_HERE_NOT_READ);
     expect(off({ local: away })).toBe(NOT_HERE_NOT_READ);

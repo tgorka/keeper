@@ -2,7 +2,7 @@
  * Files in two versions for the browser rig (`?drivesSync=trouble`): `&twice=1` has one of them and `&twice=8` eight, else there are
  * six. They lie in `Plans` of the first drive and none has a node. Their copies come from this device, from another one, from one the
  * directory does not know and from the notes' editor; the third file has two of them, and of the sixth only its copy is left. The
- * fourth is private and the copy of the fifth is not on this device, so neither is compared.
+ * copy of the fifth is not on this device, so it is not compared.
  */
 import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
 
@@ -58,7 +58,6 @@ export const twiceText = (entry: string): string | null =>
 /** When a version of the file was saved, for its history. */
 export const twiceAt = (entry: string): number =>
   held.find(({ id }) => id === entry)?.mtimeMs ?? FIRST;
-export const twiceTags = (path: string): string[] => (/week 4\b/.test(path) ? ["private"] : []);
 export const twiceLocal = (path: string): ReadOnlyListingVm["entries"][number]["local"] => ({
   state: { kind: /week 5\.sync/.test(path) ? "virtual" : "materialized" },
   pinned: "none",
