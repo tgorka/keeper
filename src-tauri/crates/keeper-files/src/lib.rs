@@ -329,6 +329,8 @@ pub(crate) struct LayoutLocks {
     /// written anew or gone.
     #[cfg(feature = "module")]
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
+    /// Whether the last pass or round could not work the queue off for this device's own trouble.
+    pub(crate) queue_fails: std::sync::atomic::AtomicBool,
     /// The waiting puts that failed since this process began, by request.
     pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
 }
@@ -424,6 +426,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 live: Mutex::new(HashMap::new()),
                 #[cfg(feature = "module")]
                 bringing: Mutex::new(HashMap::new()),
+                queue_fails: std::sync::atomic::AtomicBool::new(false),
                 trouble: Mutex::new(HashMap::new()),
             })
         })

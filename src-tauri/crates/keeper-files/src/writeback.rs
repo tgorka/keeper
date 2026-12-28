@@ -305,7 +305,8 @@ pub struct WriteBack {
     stirred: bool,
     /// A drive's files are still looked at after a stop, for which the server is needed.
     looking: bool,
-    /// Whether the server was there when it was asked last.
+    /// Whether the server was there when it was asked last, and nothing else was in the way of
+    /// the look after a stop.
     there: bool,
     /// A pass only looks at the files after a stop, and carries nothing either way.
     only_looks: bool,
@@ -416,14 +417,22 @@ impl WriteBack {
         }
     }
 
-    /// Whether the last pass left files to be looked at after a stop, and none goes on
-    /// before the server is there.
+    /// Whether the last pass left files to be looked at after a stop.
+    #[must_use]
+    pub fn is_looking(&self) -> bool {
+        self.looking
+    }
+
+    /// Whether the last pass left files to be looked at after a stop, and the look goes on
+    /// once the server is there and [`Files::may_look_on`] says so.
     #[must_use]
     pub fn awaits_the_server(&self) -> bool {
         self.looking && !self.there
     }
 
-    /// Note whether the server is there; whether a pass is due because it has just come.
+    /// Note whether the server is there, and while files are looked at
+    /// ([`Self::is_looking`]) [`Files::may_look_on`] too; whether a pass is due because that
+    /// has just come.
     pub fn note_the_server(&mut self, there: bool) -> bool {
         let came = there && self.awaits_the_server();
         self.there = there;
@@ -1955,7 +1964,9 @@ impl Files {
             false => self.flush_for_sync(self.transfer.is_some()).map(|_| ()),
         };
         // Whatever holds up the queue: what a stop left waits for the look, and for nothing else.
-        wb.stirred = self.look_after_a_stop()?;
+        let in_the_way = !self.may_look_on()?;
+        let looked = self.look_after_a_stop()?;
+        wb.stirred = looked == Some(true);
         flushed?;
         let held = match wb.only_looks {
             true => Vec::new(),
@@ -2073,6 +2084,10 @@ impl Files {
         // What is missing elsewhere may have been moved into one that is still looked at.
         whole &= looked_at.is_empty();
         wb.looking = !looked_at.is_empty();
+        // Then the next pass is due once nothing is, also if that came about during this one.
+        if wb.looking && (in_the_way || looked.is_none() || !self.may_look_on()?) {
+            wb.there = false;
+        }
         if wb.only_looks {
             return Ok(WriteBackReport::default());
         }

@@ -95,6 +95,21 @@ impl Here {
         assert!(matches!(put.body, Some(PendingBody::Source(_))), "{put:?}");
     }
 
+    /// A put of a keeper from before puts said whose they are.
+    fn put_in_the_queue_as_before(&self) {
+        let file = TempDir::new().unwrap().path().join("gone");
+        let put = serde_json::json!([{
+            "request_id": "01J00000000000000000000001", "drive": DRIVE,
+            "op": PendingOp::Create {
+                entry_id: "01J00000000000000000000002".to_owned(),
+                parent_id: self.world.root.clone(),
+                name: "of before.md".to_owned(),
+            },
+            "content_id": cid(b"x"), "size": 1, "mtime_ms": null, "body": file,
+        }]);
+        fs::write(self.queue_file(), put.to_string()).unwrap();
+    }
+
     /// The live files of the drive, by name.
     fn on_the_server(&self) -> Vec<(String, String)> {
         let mut found: Vec<_> = (self.world.server.entries().into_iter())
@@ -366,6 +381,92 @@ fn an_earlier_refused_save_is_kept_where_the_stop_took_the_one_over_it() {
         );
         assert_eq!(here.read("a.md").as_deref(), Some(last), "{what}");
     }
+}
+
+/// A drive that is held because the queue cannot be worked off says so on its card.
+#[test]
+fn a_drive_held_by_a_broken_queue_says_so() {
+    let mut here = Here::pinned(false);
+    here.file("a.md", WHOLE);
+    here.passes(2);
+    let lock = here.dev._state.path().join("files-queue.json.lock");
+    let _ = fs::remove_file(&lock);
+    fs::create_dir(&lock).unwrap();
+    here.stop();
+    here.dev._replica.pull();
+    here.put_in_the_queue_as_before();
+    assert!(here.dev.files.write_back(&mut here.wb).is_err());
+    let looking = |here: &Here| here.dev.files.held_files(DRIVE).unwrap()?.looking;
+    assert!(looking(&here).unwrap().contains("files-queue.json"));
+    fs::remove_dir(&lock).unwrap();
+    here.passes(3);
+    assert_eq!(looking(&here), None);
+}
+
+/// The loop's question before a pass, with the server there: whether one is due because the
+/// look after a stop can go on.
+fn is_due(here: &mut Here) -> bool {
+    let there = !here.wb.is_looking() || here.dev.files.may_look_on().unwrap();
+    here.wb.note_the_server(there)
+}
+
+/// The server is there, and this device's list of the drive is still the one from before
+/// the stop: the look ends once it is not, and the next pass is due then, also after the
+/// first one, and where the list comes in the middle of it.
+#[test]
+fn a_look_waits_for_an_up_to_date_list() {
+    for during in [false, true] {
+        let mut here = Here::pinned(false);
+        here.file("a.md", WHOLE);
+        here.passes(2);
+        let server = Arc::clone(&here.world.server);
+        let behind = FilesReplica::new(server, "ana", "ana.1", Role::Editor);
+        for unit in crate::units(DOMAIN, "ana", "ana.1") {
+            behind.subscribe(unit).unwrap();
+        }
+        here.dev._replica = Arc::clone(&behind);
+        here.stop();
+        here.dev.files.subscribe_drives().unwrap();
+        let catch_up = move |files: &Files| {
+            behind.pull();
+            files.subscribe_drives().unwrap();
+            behind.pull();
+        };
+        assert!(!is_due(&mut here), "nothing was looked at yet");
+        if during {
+            here.dev.files.seam.found = Some(once(catch_up.clone()));
+        }
+        here.dev.files.write_back(&mut here.wb).unwrap();
+        assert!(here.wb.is_looking() && here.wb.awaits_the_server());
+        if !during {
+            assert!(!is_due(&mut here) && here.wb.awaits_the_server());
+            catch_up(&here.dev.files);
+        }
+        assert!(is_due(&mut here), "during {during}");
+        here.passes(2);
+        assert!(!here.wb.is_looking(), "during {during}");
+        assert_eq!((here.sent(), here.lines()), (Vec::new(), Vec::new()));
+    }
+}
+
+/// A round is at the look, and a pass leaves it to it: the next one is due once the round is
+/// done, and not before.
+#[test]
+fn a_look_a_round_is_at_goes_on_after_it() {
+    let mut here = Here::pinned(false);
+    here.file("a.md", WHOLE);
+    here.passes(2);
+    here.stop();
+    here.dev._replica.pull();
+    let locks = Arc::clone(&here.dev.files.locks);
+    let round = locks.look.lock().unwrap();
+    assert!(!is_due(&mut here), "nothing was looked at yet");
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(here.wb.is_looking() && !is_due(&mut here));
+    drop(round);
+    assert!(is_due(&mut here));
+    here.passes(2);
+    assert!(!here.wb.is_looking());
 }
 
 /// A new file the server did not decide about, saved again while nobody was reached, and

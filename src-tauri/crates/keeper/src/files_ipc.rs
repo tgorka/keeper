@@ -629,6 +629,11 @@ fn write_back_domain(
     let now_ms = now_epoch_ms();
     let link = hq.domain_link(domain);
     let there = link.is_some_and(|link| link.source.replica.state().link == LinkState::Connected);
+    // The look after a stop needs more: an up-to-date list of the drive.
+    let there = there
+        && (!wb.is_looking()
+            || crate::files_readonly_ipc::open(hq, domain, true)
+                .is_ok_and(|files| files.may_look_on().unwrap_or(false)));
     // *Sync now* asked for a pass (`files_sync_ipc` or `wake_write_back`); the ask is spent here.
     let due = wb.note_the_server(there)
         || signal.take_wake(domain)

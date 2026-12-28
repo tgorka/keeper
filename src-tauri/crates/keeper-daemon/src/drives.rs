@@ -342,6 +342,11 @@ impl Drives {
         let link = hq.domain_link(domain);
         let there =
             link.is_some_and(|link| link.source.replica.state().link == LinkState::Connected);
+        // The look after a stop needs more: an up-to-date list of the drive.
+        let there = there
+            && (!wb.is_looking()
+                || crate::ports::open_files(hq, domain)
+                    .is_ok_and(|files| files.may_look_on().unwrap_or(false)));
         let due = wb.note_the_server(there)
             || self.take_wake(domain)
             || wb.wait(Duration::ZERO)

@@ -21,7 +21,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+use std::sync::{PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use keeper_files_api::local::LocalRefusal;
@@ -500,12 +501,12 @@ pub(crate) fn canonical_regular_file(
 impl Files {
     /// Look at what a stop of the system left of the files this device had, before anything
     /// else of a pass. Whether something is left that the next one has time for.
-    pub(crate) fn look_after_a_stop(&self) -> Result<bool, FilesError> {
+    pub(crate) fn look_after_a_stop(&self) -> Result<Option<bool>, FilesError> {
         // A round may be fetching what is missing, for long: no edit waits for that.
         let Ok(_look) = self.locks.look.try_lock() else {
-            return Ok(false);
+            return Ok(None);
         };
-        self.look_at_drives(AT_ONCE)
+        self.look_at_drives(AT_ONCE).map(Some)
     }
 
     /// The same for a round, which then sends the copies a person chose and fetches what is
@@ -893,6 +894,24 @@ impl Files {
         let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
         let held = replica.window_state(&WindowBase::along(DRIVE_VARIABLE))?;
         Ok(held.units.contains(&key) && !held.pending.contains(&key))
+    }
+
+    /// Whether a look after a stop can go on now: this device's list of each drive that is
+    /// still looked at is up to date, and no round is at it.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Storage`] or [`FilesError::Replica`] on read failure.
+    pub fn may_look_on(&self) -> Result<bool, FilesError> {
+        if matches!(self.locks.look.try_lock(), Err(TryLockError::WouldBlock)) {
+            return Ok(false);
+        }
+        for drive in self.local.unwalked()? {
+            if !self.is_caught_up(&drive)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether a pass may walk `drive`'s folder: after a stop, each file a row speaks of was
@@ -2337,8 +2356,12 @@ impl Files {
         };
         let here =
             self.bound_folder(drive, &folder)?.is_ok() && !self.is_unproven(drive, &folder)?;
+        let queue_fails = self.locks.queue_fails.load(Ordering::Relaxed);
         let waits = match here {
             false => " It goes on when the disk that holds this folder is here.",
+            true if queue_fails => {
+                " It goes on when keeper can read and write its list of what waits to be sent (files-queue.json in its data folder)."
+            }
             true if !self.is_caught_up(drive)? => {
                 " For the last of them it waits until the server can be reached."
             }

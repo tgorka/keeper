@@ -937,13 +937,15 @@ impl Files {
         if let Err(error) = self.reconcile_mark_cleanups() {
             tracing::warn!(%error, "files: mark cleanup reconciliation error; continuing folder sync");
         }
-        let reports = if run_uploads {
-            self.flush_uploads_locked(false)?
-        } else {
-            Vec::new()
+        let flushed = match run_uploads {
+            true => self.flush_uploads_locked(false),
+            false => Ok(Vec::new()),
         };
-        self.forget_what_is_over()?;
-        Ok(reports)
+        let flushed = flushed.and_then(|reports| self.forget_what_is_over().map(|()| reports));
+        // Told on the card of a drive that waits for it.
+        let fails = &self.locks.queue_fails;
+        fails.store(flushed.is_err(), std::sync::atomic::Ordering::Relaxed);
+        flushed
     }
 
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
