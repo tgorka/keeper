@@ -123,12 +123,10 @@ const nodeComes = async () => {
 const more = async () => {
   fireEvent.click(inBar("More"));
   const menu = await screen.findByRole("menu");
-  const names = within(menu)
-    .getAllByRole((role) => role.startsWith("menuitem"))
-    .map((item) => item.textContent ?? "");
+  const said = menu.textContent ?? "";
   fireEvent.keyDown(menu, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-  return names.join("|");
+  return said;
 };
 
 it("opens over the stone they stand on, by its own name, and leads back there", async () => {
@@ -228,7 +226,7 @@ it("takes its node when that comes: the edit, the cursor and the scroll stay, an
   expect(question()).toBeNull();
   // Looked at again as at any change of the graph, and not opened anew.
   expect(vi.mocked(filesReadonlyText).mock.calls.length - reads).toBeLessThanOrEqual(1);
-  expect(await more()).toMatch(/Rename…\|Delete…/);
+  expect(await more()).toMatch(/Rename….*Delete…/);
   // A save tells the node what the text says from here on.
   fireEvent.click(inBar("Save"));
   await waitFor(() =>

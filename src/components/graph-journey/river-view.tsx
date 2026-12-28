@@ -2876,8 +2876,11 @@ export default function RiverView({
         openedNow.current(undefined, undefined, "inside", null, { bare });
         done({ ...drive, node: bare.place.id, title: bare.node.title });
       };
-      if (isOpen) go();
-      else leaveFor(asked, may, go, () => done(null));
+      if (isOpen) {
+        // The bar lies over it for as long as it is unfolded.
+        search.fold();
+        go();
+      } else leaveFor(asked, may, go, () => done(null));
     });
   };
   const goNodeLink = async (
