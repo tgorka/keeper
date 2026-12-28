@@ -349,7 +349,10 @@ function SignOutDialog({
                   type="button"
                   variant="secondary"
                   disabled={signingOut}
-                  onClick={() => setArmed(true)}
+                  onClick={() => {
+                    setArmed(true);
+                    setError(null);
+                  }}
                 >
                   …and delete this Account's archive
                 </Button>

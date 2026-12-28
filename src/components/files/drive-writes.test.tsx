@@ -26,6 +26,7 @@ import {
   UPLOAD_FILES_LABEL,
   UPLOAD_FOLDER_LABEL,
   UPLOAD_LABEL,
+  UPLOAD_STOP_LABEL,
 } from "@/components/files/drive-writes";
 import {
   READ_ONLY_BADGE,
@@ -165,6 +166,7 @@ const mock = vi.hoisted(() => ({
   list: vi.fn(),
   plan: vi.fn(),
   run: vi.fn(),
+  cancel: vi.fn(async (_id: string) => {}),
   rename: vi.fn(),
   deletePlan: vi.fn(),
   remove: vi.fn(),
@@ -208,6 +210,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
       id: string,
       onProgress: (p: UploadProgressVm) => void,
     ) => mock.run(d, r, f, s, c, id, onProgress),
+    filesUploadCancel: (id: string) => mock.cancel(id),
     filesRename: (d: string, r: string, p: string, n: string) => mock.rename(d, r, p, n),
     filesDeletePlan: (d: string, r: string, p: string) => mock.deletePlan(d, r, p),
     filesDelete: (d: string, r: string, p: string) => mock.remove(d, r, p),
@@ -368,6 +371,29 @@ describe("an open drive in Files", () => {
     expect(within(await back()).getByText(RUN.summary)).toBeTruthy();
     expect(mock.plan).toHaveBeenCalledTimes(1);
     expect(mock.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("says that a stop did not arrive, and lets it be pressed again", async () => {
+    mock.dialog.mockResolvedValue(PICKS);
+    mock.plan.mockResolvedValue({ ...PLAN, question: null, choices: [], collisions: 0 });
+    mock.run.mockReturnValue(new Promise(() => {}));
+    mock.cancel.mockRejectedValueOnce(new Error("no"));
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
+    const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    fireEvent.click(await within(panel).findByRole("button", { name: UPLOAD_LABEL }));
+    const stop = await within(panel).findByRole("button", { name: UPLOAD_STOP_LABEL });
+    fireEvent.click(stop);
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(/did not arrive/);
+    expect(stop).toBeEnabled();
+    fireEvent.click(stop);
+    await waitFor(() => expect(within(panel).queryByRole("alert")).toBeNull());
+    expect(stop).toBeDisabled();
+    expect(mock.cancel.mock.calls.map(([id]) => id)).toEqual([
+      mock.run.mock.calls[0][5],
+      mock.run.mock.calls[0][5],
+    ]);
   });
 
   it("takes an upload back while it is planned, and sends nothing of it", async () => {

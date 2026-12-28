@@ -11,8 +11,8 @@
 //! only absolute paths that cross in are the ones the person picked or
 //! dropped for an upload (AD-65).
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::organise::{
@@ -25,9 +25,12 @@ use tauri::ipc::Channel;
 use crate::hq_ipc::Relayed;
 
 /// The uploads asked to stop, by the run id the pane gave them.
-static CANCELLED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CANCELLED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
-fn cancelled() -> std::sync::MutexGuard<'static, HashSet<String>> {
+/// How many of them are kept, the newest.
+const STOPS_KEPT: usize = 32;
+
+fn cancelled() -> std::sync::MutexGuard<'static, VecDeque<String>> {
     CANCELLED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -119,13 +122,13 @@ pub async fn files_upload_run(
                 // A pane that went away stops listening; the upload goes on.
                 let _ = on_progress.send(Relayed::Here(step));
             },
-            &|| cancelled().contains(&run_id),
+            &|| cancelled().iter().any(|asked| *asked == run_id),
         )?;
         crate::picked_ipc::uploaded(files, &sources, &ran);
         Ok(ran)
     })
     .await;
-    cancelled().remove(&id);
+    cancelled().retain(|asked| *asked != id);
     ran.map(Relayed::Here)
 }
 
@@ -182,7 +185,12 @@ pub async fn files_upload_cancel(run_id: String) -> Result<(), IpcError> {
             .await
             .map(|_| ());
     }
-    cancelled().insert(run_id);
+    let mut asked = cancelled();
+    // One that came after its run's end finds nobody to take it away.
+    if asked.len() >= STOPS_KEPT {
+        asked.pop_front();
+    }
+    asked.push_back(run_id);
     Ok(())
 }
 

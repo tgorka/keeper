@@ -764,9 +764,34 @@ fn a_cancel_makes_no_folder_or_says_that_it_is_there() {
     assert_eq!((stopped.sent, stopped.skipped), (0, 2));
     assert_eq!(
         stopped.summary,
-        "2 skipped. The upload was cancelled. Its folders are in the drive already."
+        "2 skipped. The upload was cancelled. 1 folder was made before that."
     );
     assert!(dev.files.in_drive(DRIVE, "Docs/Trip").expect("asked"));
+    // The next one finds it there and makes none; what cannot be made is told all the same.
+    write(dev.picks.path(), "Work/c.txt", b"c");
+    write(dev.picks.path(), "Work.txt", b"w");
+    let clash = dev
+        .files
+        .upload_plan(OPEN, DRIVE, "Docs", &[source(&dev, "Work.txt")])
+        .expect("plan");
+    dev.files
+        .upload_run(clash, Collide::Skip, &mut |_| {}, &|| false)
+        .expect("run");
+    dev.files
+        .rename(OPEN, DRIVE, "Docs/Work.txt", "Work")
+        .expect("rename");
+    dev.replica.pull();
+    let both = [source(&dev, "Trip"), source(&dev, "Work")];
+    let plan = dev.files.upload_plan(OPEN, DRIVE, "Docs", &both);
+    let stopped = dev
+        .files
+        .upload_run(plan.expect("plan"), Collide::Skip, &mut |_| {}, &|| true)
+        .expect("run");
+    assert_eq!((stopped.skipped, stopped.refused), (2, 1));
+    assert_eq!(
+        stopped.summary,
+        "1 not sent, 2 skipped. The upload was cancelled."
+    );
 }
 
 #[test]

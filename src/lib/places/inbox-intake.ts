@@ -232,8 +232,12 @@ export function intakeFace(
           ? ask.progress.sentence
           : `${ask.progress.sentence} (${pct}%)`;
     return {
-      lead: ask.stopping ? `Stopping after this file. ${lead}` : lead,
-      note: ask.stopLost ? STOP_LOST : null,
+      // In the lead, which the stone and the strip both show, and gone with what there is to stop.
+      lead: ask.stopping
+        ? `Stopping after this file. ${lead}`
+        : ask.stopLost
+          ? `${STOP_LOST} ${lead}`
+          : lead,
       acts: [
         {
           id: "stop-upload",

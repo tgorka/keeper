@@ -1034,9 +1034,7 @@ where
         tokio::spawn(async move {
             let progress = sink.clone();
             let ran = tokio::task::spawn_blocking(move || {
-                if ticket.cancelled() {
-                    return Err("the upload was stopped".to_owned());
-                }
+                // One that was stopped already runs too: it sends nothing, and says so as a run does.
                 let mut step = |step: Value| {
                     progress.send(&UploadItem::Progress { step });
                 };

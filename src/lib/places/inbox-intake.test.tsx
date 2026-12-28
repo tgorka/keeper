@@ -563,8 +563,9 @@ describe("taking an upload into the inbox back", () => {
     });
     // On the question itself, so that it goes with what there is to stop.
     expect(said).toBeNull();
-    expect(face()?.note).toBe("The stop did not arrive, so it goes on. Press it again.");
-    expect(face()?.lead).toBe(PLAN.summary);
+    expect(face()?.lead).toBe(
+      `The stop did not arrive, so it goes on. Press it again. ${PLAN.summary}`,
+    );
     expect(face()?.acts[0].off).toBeNull();
   });
 
