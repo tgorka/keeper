@@ -4,6 +4,7 @@
  */
 import { coreClient } from "@/lib/core";
 import { A2UI_TYPED_OWNER_CHANGED_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
+import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import type { FileState } from "@/lib/stores/a2ui/saved-files";
 import { apart, nameSafe, readFileName } from "@/lib/stores/a2ui/saved-names";
 import { whoseNow } from "@/lib/stores/a2ui/saved-places";
@@ -46,6 +47,20 @@ export interface RowActs {
 
 /** A name within keeper's own sentence. */
 export const quoted = (name: string): string => `“${apart(name)}”`;
+
+/** How long the end of an act waits for the graph's word on its node; after that the edit goes on by itself. */
+const NODE_MS = 1_500;
+
+/** Changes the node of `row` with its file: whether the graph said no in that time. */
+async function nodeRefused(
+  row: FileState,
+  to: Parameters<typeof nodeChanged>[3],
+): Promise<boolean> {
+  if (row.node?.lifecycle !== "active") return false;
+  const changed = nodeChanged(coreClient(), row.place, row.node.id, to);
+  const late = new Promise<boolean>((resolve) => setTimeout(() => resolve(true), NODE_MS));
+  return !(await Promise.race([changed, late]));
+}
 
 const LATER = " Its last traces leave the disk a little later.";
 const NOT_YOURS = "keeper could not delete it under the present sign-in.";
@@ -97,6 +112,11 @@ export function rowActs({
     void reload().then(() => {
       if (key !== undefined) goTo(key, "lost");
     });
+  /** The panel's page and, for what is `back`, its node; then the list is read again. */
+  const pageToo = (row: FileState, back: readonly string[] = []) => {
+    const folder = row.path.slice(0, row.path.lastIndexOf("/"));
+    void panelFollows(coreClient(), row.place, folder, back).then(() => reload());
+  };
   const driveOf = ({ place }: FileState) => stateDrive(coreClient(), place);
 
   /** Where the row is not what it was, or may not be, the list is read and the notice says why; else the row does. */
@@ -121,6 +141,7 @@ export function rowActs({
     if (outcome.kind !== "not") hide(rowKey(row), false);
     follow(rowKey(row));
     if (outcome.kind === "done") {
+      pageToo(row, [row.id]);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });
       return;
     }
@@ -162,7 +183,10 @@ export function rowActs({
         // As the file has it: a long name is cut.
         const file = renamedFile(row.path.slice(row.path.lastIndexOf("/") + 1), name);
         const { name: next } = readFileName(file);
-        say({ text: `${quoted(row.name)} is now called ${quoted(next)}.` });
+        const refused = await nodeRefused(row, { title: next });
+        const old = refused ? " The graph still has its old name." : "";
+        say({ text: `${quoted(row.name)} is now called ${quoted(next)}.${old}` });
+        pageToo(row);
         renamed(row);
         goTo(rowKey(row));
         follow(rowKey(row));
@@ -185,8 +209,11 @@ export function rowActs({
         const outcome = await removeState(driveOf(row), row);
         if (outcome.kind !== "done") return undone("remove", row, outcome);
         const { event } = outcome;
+        const refused = await nodeRefused(row, "gone");
+        const still = refused ? " The graph still shows it." : "";
+        pageToo(row);
         say({
-          text: `${quoted(row.name)} is deleted from ${row.place.label}.`,
+          text: `${quoted(row.name)} is deleted from ${row.place.label}.${still}`,
           ...(event !== null && { undo: () => back(row, event), undoLabel: "Undo" }),
         });
         hide(rowKey(row), true);

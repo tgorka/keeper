@@ -16,6 +16,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { coreClient } from "@/lib/core";
+import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
+import { panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import {
   askAgain,
   folderOf,
@@ -61,6 +63,7 @@ import {
 } from "@/lib/stores/a2ui/saves-on-their-way";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { cn } from "@/lib/utils";
+import { graphSentence, NamedNodes, useNamedNodes } from "./named-nodes";
 import { mayArrive, notKnown, onItsWay, SaveOpen } from "./save-open";
 import { sayLate } from "./say";
 import { filesOf, type PanelStates, rowKey } from "./use-panel-states";
@@ -219,6 +222,16 @@ export function SaveForm({
     }
   };
 
+  /** The panel's page and its nodes, once the file is sent: nobody waits for them, and the row says that they follow. */
+  const follows = (end: Exclude<SaveEnd, { kind: "unknown" }>) => {
+    const entry = end.kind === "saved" ? end.state.id : end.entry;
+    if (entry !== null) oweNode(entry, end.about);
+    if (end.kind !== "saved") return;
+    const { path } = end.state;
+    const folder = path.slice(0, path.lastIndexOf("/"));
+    void panelFollows(coreClient(), end.place, folder, [end.state.id]).then(() => reload());
+  };
+
   /** Says what became of a file that was sent. */
   const tell = async (end: SaveEnd, why: string | null) => {
     if (end.kind === "unknown") {
@@ -226,6 +239,7 @@ export function SaveForm({
       else sayLate(notKnown(end.open));
       return;
     }
+    follows(end);
     await reload();
     const text = end.kind === "saved" ? isSaved(end) : onItsWay(end);
     if (alive.current) onSaved(end.kind === "saved" ? rowKey(end.state) : null, text);
@@ -238,6 +252,7 @@ export function SaveForm({
     if (end.kind === "unknown") return show({ ...end, kind: "open", kept, why: null });
     if (end.kind !== "saved") return tell(end, null);
     letSaveBe(surfaceId);
+    if (kept) follows(end);
     // Where this device was their last word, they are about another state now.
     return kept ? question(isSaved(end)) : tell(end, null);
   };
@@ -308,6 +323,7 @@ export function SaveForm({
     asked.kind === "ask" ? (asked.places.find((one) => placeKey(one) === chosen) ?? null) : null;
   const group = states.drives?.find((one) => place && placeKey(one.place) === chosen);
   const known = group?.folder ?? looked[chosen] ?? null;
+  const named = useNamedNodes(surfaceId, place);
   const toLook = place !== null && states.drives !== null && !group && !(chosen in looked);
   // A drive this device did not save to yet may hold a folder of this panel all the same.
   // biome-ignore lint/correctness/useExhaustiveDependencies: once for each drive that is chosen
@@ -362,6 +378,7 @@ export function SaveForm({
       name,
       at,
       text,
+      about: named.map((one) => one.id),
     });
     // It was sent: what fails from here on is no failure of the save.
     await rememberPlace(now.same).catch((error: unknown) => logSaved("a2ui.save_place", error));
@@ -488,7 +505,7 @@ export function SaveForm({
             id={`${id}-place`}
             className={SELECT_CLASS}
             value={chosen}
-            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin`}
+            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin ${id}-graph`}
             onChange={(event) => changed(setChosen)(event.target.value)}
           >
             {chosen === "" && (
@@ -512,7 +529,9 @@ export function SaveForm({
                   : "keeper chooses no drive for you here."}
             </p>
             {drawnBy !== null && <p id={`${id}-origin`}>{drawnBy}</p>}
+            {place !== null && <p id={`${id}-graph`}>{graphSentence(place)}</p>}
           </div>
+          <NamedNodes nodes={named} />
         </div>
         {place !== null && (
           <>

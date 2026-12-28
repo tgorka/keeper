@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
+import { isUntold } from "@/lib/stores/a2ui/nodes-owed";
 import {
   everyFolder,
   type FileState,
@@ -20,6 +21,44 @@ import {
   deviceStates,
   logSaved,
 } from "@/lib/stores/a2ui/saved-states";
+
+/** How soon a folder is not looked after again by itself. */
+const AGAIN_MS = 30_000;
+/** How many folders are looked after at once; the list is read again after them, and the next ones follow. */
+const AT_ONCE = 5;
+const lookedAfter = new Map<string, number>();
+
+/** Test-only: every folder may be looked after at once again. */
+export function forgetFollowUpsForTest(): void {
+  lookedAfter.clear();
+}
+
+/** The folders in which a node is missing that this device owes, or that is the person's own to have. */
+function foldersToFollow(drives: readonly DriveGroup[]): (readonly [DrivePlace, string])[] {
+  const now = performance.now();
+  const found = new Map<string, readonly [DrivePlace, string]>();
+  for (const { place, states } of drives) {
+    for (const state of states) {
+      if (!state.nodeFollows && !(place.own && isUntold(state))) continue;
+      const folder = state.path.slice(0, state.path.lastIndexOf("/"));
+      const key = `${placeKey(place)} ${folder}`;
+      const before = lookedAfter.get(key);
+      const rests = before !== undefined && now - before < AGAIN_MS;
+      if (!rests && found.size < AT_ONCE) found.set(key, [place, folder]);
+    }
+  }
+  for (const key of found.keys()) lookedAfter.set(key, now);
+  return [...found.values()];
+}
+
+/** Makes the nodes that are missing, as an earlier save or a start left them; whether there was one to make. */
+async function followUp(client: CoreClient, drives: readonly DriveGroup[]): Promise<boolean> {
+  const todo = foldersToFollow(drives);
+  if (todo.length === 0) return false;
+  const { panelFollows } = await import("@/lib/stores/a2ui/panel-nodes");
+  await Promise.all(todo.map(([place, folder]) => panelFollows(client, place, folder)));
+  return true;
+}
 
 export type SavedRow = DeviceState | FileState;
 
@@ -147,7 +186,12 @@ export function usePanelStates(
         logSaved("a2ui.saved_places", error);
         there = { drives: [], drivesFailed: true };
       }
-      if (mine === asked.current.drives) tell(there);
+      if (mine === asked.current.drives) {
+        tell(there);
+        void followUp(coreClient(), there.drives ?? [])
+          .then((done) => (done ? reload() : undefined))
+          .catch((error: unknown) => logSaved("a2ui.nodes", error));
+      }
       const read = { ...here, ...there };
       return { ...read, count: countOf(read) };
     };

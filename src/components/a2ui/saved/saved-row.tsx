@@ -80,6 +80,7 @@ export function SavedListRow({
   }, [part]);
   const panel = everyPanel ? panelOf(row) : null;
   const typed = row.from === "device" && row.typed;
+  const follows = row.from === "drive" && row.nodeFollows;
   const more = row.from === "device" || row.place.writable;
   const asks = row.from === "device" || !row.place.own;
   const show = (which: RowPart | null) => {
@@ -131,7 +132,7 @@ export function SavedListRow({
               </time>
             )}
           </span>
-          {(panel !== null || typed || !everyPanel) && (
+          {(panel !== null || typed || follows || !everyPanel) && (
             <span className="min-w-0 break-words text-meta text-muted-foreground">
               <span className="sr-only">, </span>
               {panel !== null && <bdi>“{panel}”</bdi>}
@@ -141,6 +142,8 @@ export function SavedListRow({
               )}
               {typed && (panel !== null || !everyPanel) && " · "}
               {typed && "With what you typed"}
+              {follows && !everyPanel && " · "}
+              {follows && "Its node in the graph follows"}
             </span>
           )}
         </button>

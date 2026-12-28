@@ -1,0 +1,233 @@
+/**
+ * What a save, a new name, a deletion and `Undo` do to the graph (D-125, story 2.3), through the window: the real strip,
+ * bar, form and list over the in-memory store, drive and graph.
+ */
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const shell = vi.hoisted(() => ({
+  drive: null as null | import("@/lib/stores/a2ui/memory-drive").MemoryDrive["shell"],
+}));
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  filesReadonlyRoots: async () => shell.drive?.filesReadonlyRoots() ?? [],
+  filesReadonlyGet: async (domain: string, id: string) => shell.drive?.filesReadonlyGet(domain, id),
+  filesReadonlyText: async (domain: string, id: string) =>
+    shell.drive?.filesReadonlyText(domain, id),
+}));
+vi.mock("@/lib/stores/wire-reach", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/stores/wire-reach")>()),
+  readWireReach: async () =>
+    ["harbor", "marshwatch"].map((domain) => ({
+      server: "https://hq.example.org",
+      domain,
+      listed: true,
+    })),
+}));
+
+import { KEEPER_GRAPH_CATALOG_ID } from "@/components/a2ui/graph-catalog-api";
+import { PanelStrip } from "@/components/layout/panel-strip";
+import { writeCookie } from "@/components/ui/cookie-writer";
+import { Toaster } from "@/components/ui/sonner";
+import { resetCoreClientForTest } from "@/lib/core";
+import { createMemoryDrive, type MemoryDrive } from "@/lib/stores/a2ui/memory-drive";
+import { createMemoryGraph, type MemoryGraph } from "@/lib/stores/a2ui/memory-graph";
+import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
+import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
+import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
+import { resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
+import {
+  createMemoryA2uiTransport,
+  type MemoryA2uiTransport,
+} from "@/lib/stores/a2ui-memory-transport";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
+import {
+  BIRDS_COMPONENTS,
+  BIRDS_ID,
+  BIRDS_TITLE,
+  birds,
+  HARBOR,
+  MARSH,
+} from "../../../../dev/a2ui-saved-fixture";
+import { forgetFollowUpsForTest } from "./use-panel-states";
+
+const REEDS = "01JQ0KF0000000000000000001";
+const TIDES = "01JQ0KF0000000000000000002";
+const FOLLOWS = "Its node in the graph follows";
+
+let store: MemoryA2uiTransport;
+let drive: MemoryDrive;
+let graph: MemoryGraph;
+
+/** A window over the one drive and the one graph of `domain`. */
+function world(domain = HARBOR) {
+  store = createMemoryA2uiTransport();
+  drive = createMemoryDrive([domain]);
+  graph = createMemoryGraph(drive, domain.name);
+  shell.drive = drive.shell;
+  resetCoreClientForTest(graph.client);
+  const link = (id: string, at = domain.name) => `keeper://d/${at}/node/${id}`;
+  const nodes = [link(REEDS), link(TIDES), link(REEDS, "elsewhere")];
+  // Everything drawn hangs on the root.
+  const drawn = BIRDS_COMPONENTS.map((one) =>
+    one.id === "root" ? { ...one, children: [...(one.children as string[]), "named_nodes"] } : one,
+  );
+  store.agent.upsert(BIRDS_ID, {
+    ...{ title: BIRDS_TITLE, state: birds(2, 1, 8), catalogId: KEEPER_GRAPH_CATALOG_ID },
+    components: [...drawn, { id: "named_nodes", component: "NodeList", nodes }],
+  });
+  graph.add({ id: REEDS, title: "Reed beds" });
+}
+async function strip() {
+  resetA2uiAppForTest(store.transport);
+  startA2uiSurfaces();
+  panelsStore.getState().presentPanel({ kind: "a2ui", surfaceId: BIRDS_ID });
+  const view = render(
+    <>
+      <PanelStrip />
+      <Toaster />
+    </>,
+  );
+  await screen.findByText("North hide");
+  return view;
+}
+const press = async (name: string | RegExp, within_: HTMLElement = document.body) => {
+  const button = await within(within_).findByRole("button", { name });
+  await act(async () => fireEvent.click(button));
+};
+const form = () => screen.findByRole("form", { name: "Where should keeper save this state?" });
+const row = (name: string) =>
+  waitFor(() => {
+    const all = [...document.querySelectorAll<HTMLElement>("[data-saved-row]")];
+    const found = all.find((one) => one.querySelector("bdi")?.textContent === name);
+    if (found === undefined) throw new Error(`no row ${name}`);
+    return found;
+  });
+const save = async (name: string) => {
+  await press("Save state");
+  const asked = await form();
+  if (drive.shell && graph.nodes.some(({ id }) => id === REEDS)) {
+    await within(asked).findByText("Reed beds");
+  }
+  fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: name } });
+  await press("Save state", asked);
+  await row(name);
+};
+const more = async (name: string) =>
+  press(/^More for/, (await row(name)).closest("li") as HTMLElement);
+const nodeOf = (title: string) => graph.nodes.find((node) => node.title === title);
+
+beforeEach(() => {
+  resetPanelsStoreForTest();
+  forgetFoldersForTest();
+  forgetSavesForTest();
+  forgetSaidForTest();
+  forgetFollowUpsForTest();
+  writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
+  writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+  world();
+});
+afterEach(() => {
+  resetA2uiAppForTest();
+  resetCoreClientForTest();
+});
+
+describe("a saved panel in the graph, through the window", () => {
+  it("says before the save what comes into the graph, and ties it to what was shown and no more", async () => {
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    expect(asked).toHaveTextContent(
+      "Beside it keeper writes a page of this panel, and adds both to the graph of Harbor.",
+    );
+    expect(await within(asked).findByText("Reed beds")).toBeInTheDocument();
+    // One this device cannot show, and one of another domain, are not offered.
+    expect(within(asked).getAllByRole("listitem")).toHaveLength(1);
+    // It is on this device a moment later: the panel names it, but nobody was shown it.
+    graph.add({ id: TIDES, title: "Tide tables" });
+    fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
+    await press("Save state", asked);
+    await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    expect(new Set(graph.links.map(([, to]) => to))).toEqual(new Set([REEDS]));
+    expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS);
+  });
+
+  it("says who sees it on a drive others read", async () => {
+    world(MARSH);
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    fireEvent.change(within(asked).getByLabelText("Place"), {
+      target: {
+        value: within(asked).getByRole<HTMLOptionElement>("option", { name: /marsh/i }).value,
+      },
+    });
+    expect(asked).toHaveTextContent(
+      "Beside it keeper writes a page of this panel. Everybody with access to Marsh watch sees both in its graph too.",
+    );
+  });
+
+  it("is saved where the graph says no; the row says that the node follows, and the next start makes it", async () => {
+    const view = await strip();
+    graph.setMood("refuse");
+    await save("Dawn");
+    expect(await row("Dawn")).toHaveTextContent(FOLLOWS);
+    expect(Object.keys(drive.states("harbor"))).toHaveLength(1);
+    expect(nodeOf("Dawn")).toBeUndefined();
+    // As after a restart: only the cookie is left of this window.
+    view.unmount();
+    forgetSaidForTest();
+    forgetFollowUpsForTest();
+    forgetSavesForTest();
+    graph.setMood("well");
+    await strip();
+    await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    await press(/^Saved states/);
+    await waitFor(async () => expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS));
+  });
+
+  it("gives the node its state's new name, and says so where the graph does not take it", async () => {
+    await strip();
+    await save("Dawn");
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    const node = nodeOf("Dawn");
+    const rename = async (from: string, to: string) => {
+      await more(from);
+      await press("Rename…");
+      fireEvent.change(screen.getByLabelText(/new name/i), { target: { value: to } });
+      await press("Rename");
+    };
+    await rename("Dawn", "Dusk");
+    await row("Dusk");
+    expect(nodeOf("Dusk")).toBe(node);
+    expect(graph.links).toHaveLength(2);
+    const [page = ""] = Object.entries(drive.files("harbor")).flatMap(([path, text]) =>
+      path.endsWith(".md") ? [text] : [],
+    );
+    await waitFor(() => expect(Object.values(drive.files("harbor")).join()).toContain("[Dusk]("));
+    expect(page).toContain("type: Panel");
+    graph.setMood("refuse");
+    await rename("Dusk", "Night");
+    expect(await screen.findByText(/“Dusk” is now called “Night”\./)).toHaveTextContent(
+      "The graph still has its old name.",
+    );
+  });
+
+  it("takes the node along with a deleted state, and Undo brings both back", async () => {
+    await strip();
+    await save("Dawn");
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    const node = nodeOf("Dawn");
+    await more("Dawn");
+    await press("Delete");
+    await screen.findByText(/^“Dawn” is deleted from Harbor\.$/);
+    expect(node?.active).toBe(false);
+    await press("Undo");
+    await row("Dawn");
+    await waitFor(() => expect(node?.active).toBe(true));
+    expect(graph.nodes.filter(({ title }) => title === "Dawn")).toHaveLength(1);
+    expect(graph.links).toHaveLength(2);
+  });
+});
