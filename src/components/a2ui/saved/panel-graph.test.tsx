@@ -320,4 +320,37 @@ describe("a saved panel in the graph, through the window", () => {
       expect(graph.links.filter(([from]) => from === noonId)).toEqual([[noonId, TIDES]]),
     );
   });
+
+  it("owes the node on Undo when the graph refuses, and unarchives it at the next start", async () => {
+    const view = await strip();
+    await save("Dawn");
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    graph.settle();
+    const node = nodeOf("Dawn");
+    // Reopen list so `files.ls` picks up the settled node before Delete.
+    await press(/^Saved states/);
+    await press(/^Saved states/);
+    await more("Dawn");
+    await press("Delete");
+    await screen.findByText(/^“Dawn” is deleted from Harbor\.$/);
+    expect(node?.active).toBe(false);
+    graph.settle();
+    // Graph refuses when Undo runs: file is back, row says node follows, node stays archived until next start.
+    graph.setMood("refuse");
+    await press("Undo");
+    await waitFor(async () => expect(await row("Dawn")).toHaveTextContent(FOLLOWS));
+    expect(node?.active).toBe(false);
+    // Restart with graph healthy: follow-up unarchives the same node and clears the row note.
+    view.unmount();
+    forgetSaidForTest();
+    forgetFollowUpsForTest();
+    forgetSavesForTest();
+    graph.setMood("well");
+    await strip();
+    await waitFor(() => expect(node?.active).toBe(true));
+    expect(graph.nodes.filter(({ title }) => title === "Dawn")).toHaveLength(1);
+    expect(graph.links).toHaveLength(2);
+    await press(/^Saved states/);
+    await waitFor(async () => expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS));
+  });
 });
