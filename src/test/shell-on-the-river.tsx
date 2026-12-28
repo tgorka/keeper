@@ -9,7 +9,6 @@ import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { PlacesList } from "@/components/graph-journey/places/places-list";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import { AppShell } from "@/components/layout/app-shell";
-import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import NeedsLine from "@/lib/contributions/needs-line";
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { publishedStore, showPlaces } from "@/lib/places/published";
@@ -74,7 +73,6 @@ export function drawShell({
     ...shellWith(says ? { ...port, showing: showPlaces } : port),
     placesList: async () => PlacesList,
     Line: NeedsLine,
-    Accounts: AccountsInOptions,
     sideMenu: {
       shown: () => sideMenuStore.getState().shown,
       toggle: toggleSideMenu,
