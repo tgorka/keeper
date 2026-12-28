@@ -204,8 +204,10 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
 - **A letter is for what was pressed before it (2026-12-28).** A webview hands keys and presses on in two lines, and a press waits in its own
   until the page has answered the last move of the pointer: on a busy page the first letter after a press on the search came before it, and `p`
   pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): one that comes late by
-  the page's clock waits a moment for the press it may have overtaken, any other key gives it its turn first, and then it does what it means,
-  with nothing pressed again. From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
+  the page's clock waits for the press it may have overtaken, any other key gives it its turn first, and then it does what it means,
+  with nothing pressed again. It waits until the page was free for a quarter of a second, and not by the clock (2026-12-28): a page that has
+  just started is busy for whole seconds, and the press came up to five of them after the letter. More than eight it never waits.
+  From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
   field gets the letters once the press has set its cursor. Refused: a listener for the whole window that stands before all others. It was
   built and took keys from a rendered HTML file, from dialogs and from Keeperbook. Refused too: giving the focus in the press's own event,
   which it has already, for the page had not heard of that press.

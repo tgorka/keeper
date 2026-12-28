@@ -1,6 +1,14 @@
 /** Letters that come before the field they were typed for (`typed-ahead.ts`). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { awaitField, LATE_MS, OPENS_MS, OVERTAKEN_MS, onceSure, typedAhead } from "./typed-ahead";
+import {
+  awaitField,
+  LATE_MS,
+  LONGEST_MS,
+  OPENS_MS,
+  OVERTAKEN_MS,
+  onceSure,
+  typedAhead,
+} from "./typed-ahead";
 
 /** What the map did, in its order. */
 const did: string[] = [];
@@ -19,7 +27,10 @@ let field: HTMLInputElement;
 let elsewhere: HTMLButtonElement;
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const timers = performance.now.bind(performance);
+  stood = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => timers() + stood);
   field = document.createElement("input");
   elsewhere = document.createElement("button");
   document.body.append(field, elsewhere);
@@ -35,6 +46,13 @@ afterEach(() => {
   document.body.replaceChildren();
   vi.useRealTimers();
 });
+
+let stood = 0;
+/** The page stands still for `ms`. What waited for a time that passed meanwhile runs right after it, before anything the webview hands on. */
+const busy = (ms: number) => {
+  stood += ms;
+  vi.advanceTimersToNextTimer();
+};
 
 let clock = 0;
 /** An event that the hand made `ago` ms before the page hears it. */
@@ -291,7 +309,7 @@ describe("a letter of the map's that comes late", () => {
     press(elsewhere, 1_800);
     vi.advanceTimersByTime(10);
     type("i", 700);
-    vi.advanceTimersByTime(OVERTAKEN_MS * 3);
+    vi.advanceTimersByTime(OPENS_MS - 20);
     expect(did).toEqual([]);
     field.focus();
     written();
@@ -324,6 +342,58 @@ describe("a letter of the map's that comes late", () => {
     document.body.append(dialog);
     vi.runAllTimers();
     expect(did).toEqual([]);
+  });
+
+  it("waits for its press by the time the page is free, and so for what that opens", () => {
+    type("p", 900);
+    // One long task after the other: together they are longer than what a letter waits at most.
+    for (let task = 0; task < 12; task += 1) busy(400);
+    vi.advanceTimersByTime(OVERTAKEN_MS - 50);
+    expect(did).toEqual([]);
+    press(elsewhere, 8_000);
+    for (let task = 0; task < 17; task += 1) busy(250);
+    vi.advanceTimersByTime(OPENS_MS - 50);
+    field.focus();
+    written();
+    expect(field.value).toBe("p");
+    expect(did).toEqual([]);
+  });
+
+  it.each([
+    ["the press", OVERTAKEN_MS, () => {}],
+    ["what the press opens", OPENS_MS, () => press(elsewhere, 2_000)],
+  ])("does what it does when %s does not come, however the page goes on", (_, free, come) => {
+    const wait = () => {
+      type("p", 900);
+      come();
+    };
+    // A page that only stutters is as good as free.
+    wait();
+    for (let step = 0; step < free / 25 - 1; step += 1) busy(LATE_MS - 30);
+    expect(did).toEqual([]);
+    busy(LATE_MS - 30);
+    expect(did).toEqual(["p"]);
+
+    // One that is never free, and one that is hidden: its timers run once a second.
+    did.length = 0;
+    wait();
+    for (let second = 1; second < LONGEST_MS / 1_000; second += 1) busy(1_000);
+    expect(did).toEqual([]);
+    busy(1_000);
+    expect(did).toEqual(["p"]);
+
+    // The machine slept.
+    did.length = 0;
+    wait();
+    busy(3_600_000);
+    expect(did).toEqual(["p"]);
+
+    // The clock was set back.
+    did.length = 0;
+    wait();
+    busy(-60_000);
+    vi.advanceTimersByTime(free);
+    expect(did).toEqual(["p"]);
   });
 
   it("does not wait in time, nor by another clock", () => {

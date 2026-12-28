@@ -84,7 +84,8 @@ describe("a letter that overtook the press on the search", () => {
       attributeFilter: ["data-light"],
       attributeOldValue: true,
     });
-    await settle(200);
+    await waitFor(() => expect(lights).toHaveLength(2));
+    await settle(400);
     seen.disconnect();
     expect(lights).toHaveLength(2);
     expect(new Set([...lights, light()]).size).toBe(3);

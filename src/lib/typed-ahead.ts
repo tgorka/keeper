@@ -20,10 +20,13 @@ import { underDialog } from "@/lib/chord";
 /** A key heard this long after it was pressed may have overtaken a press. */
 export const LATE_MS = 100;
 const BEHIND_MOST_MS = 10_000;
-/** So long a late letter waits for that press: by then the webview has handed it on. */
-export const OVERTAKEN_MS = 80;
+/** So long the page is free ({@link giveBackAfter}) before a late letter is the map's: by then the webview has handed that press on. */
+export const OVERTAKEN_MS = 250;
 /** And so long for what that press opens. */
 export const OPENS_MS = 400;
+/** But for each of them no longer than this by the clock, however busy the page is, or hidden. The longest seen was 5.3 s. */
+export const LONGEST_MS = 8_000;
+const STEP_MS = 25;
 /** Nobody waits longer for a field, whatever became of it. */
 const FIELD_MS = 15_000;
 
@@ -54,6 +57,8 @@ interface Waiting {
   promised: boolean;
   /** The press that the first letter overtook has come. */
   pressed: boolean;
+  /** When the wait for that press began, or for what it opens. */
+  since: number;
   /** It has the focus: it is written in as soon as the press has set its cursor. */
   field: HTMLElement | null;
   timer: ReturnType<typeof setTimeout> | undefined;
@@ -73,6 +78,7 @@ function begin(): Waiting {
       keys: [],
       promised: false,
       pressed: false,
+      since: performance.now(),
       field: null,
       timer: undefined,
     };
@@ -100,6 +106,22 @@ function giveBack(keys: readonly Kept[] = end()): void {
   // What came meanwhile and asks something has the keys now.
   if (underDialog()) return;
   for (const { does } of keys) if (does !== null) flushSync(does);
+}
+
+/**
+ * The keys that wait are the map's once the page was free for `ms`. By the clock alone they would be so as soon as one long task is over,
+ * and the press comes only behind it: the webview hands it on when the page has answered the pointer's last move, and that takes its turns.
+ * So the wait goes in steps, and one that the page is late for counts for nothing.
+ */
+function giveBackAfter(ms: number): void {
+  const { since } = begin();
+  const asked = performance.now();
+  until(STEP_MS, () => {
+    const now = performance.now();
+    const left = now - asked > LATE_MS ? ms : ms - STEP_MS;
+    if (left <= 0 || now - since > LONGEST_MS) giveBack();
+    else giveBackAfter(left);
+  });
 }
 
 const isCharacter = (key: string): boolean => [...key].length === 1;
@@ -163,7 +185,7 @@ function keep(event: KeyboardEvent, does: Kept["does"]): void {
   const { key, code } = event;
   const { keys, pressed } = begin();
   keys.push({ key, code, does, event });
-  if (!pressed) until(OVERTAKEN_MS, giveBack);
+  if (!pressed) giveBackAfter(OVERTAKEN_MS);
 }
 
 /** Heard only while something waits. */
@@ -226,7 +248,8 @@ function onPress(event: Event): void {
     if (behind < 0) end();
     else {
       waiting.pressed = true;
-      until(OPENS_MS, giveBack);
+      waiting.since = performance.now();
+      giveBackAfter(OPENS_MS);
     }
     giveBack(before);
   }
