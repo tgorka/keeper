@@ -33,6 +33,7 @@ import { type CypherApart, domainOf, type FinderHit, type SearchHit } from "./at
 import { Chip } from "./chips";
 import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
+import { underWay } from "./heard";
 import type { KeyAction, Landscape, PlacedStone, Rect } from "./layout";
 import { openNodeWindow } from "./new-window";
 import type { FileOpenMode } from "./open-file-mode";
@@ -833,13 +834,15 @@ export function openFoundHit(hit: SearchHit, host: FoundOpenHost): void {
     const opening = host.shell?.openLink?.(hit.file.link);
     if (opening === undefined) return;
     // It is looked for in the drives first, folder by folder.
-    void opening.finally(host.hears(hit.id)).then(
-      (opened) => host.setRefusal(opened ? null : refused),
-      (error: unknown) => {
-        logFoundOpen(error);
-        host.setRefusal(refused);
-      },
-    );
+    void underWay(opening)
+      .finally(host.hears(hit.id))
+      .then(
+        (opened) => host.setRefusal(opened ? null : refused),
+        (error: unknown) => {
+          logFoundOpen(error);
+          host.setRefusal(refused);
+        },
+      );
   }
 }
 
