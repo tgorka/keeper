@@ -4,6 +4,7 @@
  */
 import { coreClient } from "@/lib/core";
 import { A2UI_TYPED_OWNER_CHANGED_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
+import { type Owner, ownerNow } from "@/lib/keeperbook/session/principal";
 import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
 import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import type { FileState } from "@/lib/stores/a2ui/saved-files";
@@ -56,17 +57,23 @@ const NODE_MS = 1_500;
 async function nodeRefused(
   row: FileState,
   to: Parameters<typeof nodeChanged>[3],
+  owner: Owner,
 ): Promise<boolean> {
-  if (!row.place.hasGraph) return false;
+  if (!owner.still() || !row.place.hasGraph) return false;
   if (row.node !== null && row.node.lifecycle !== "active") return false;
   if (to !== "gone" && row.node?.title === to.title.trim()) return false;
   const folder = row.path.slice(0, row.path.lastIndexOf("/"));
-  const changed = nodeChanged(coreClient(), row.place, row.node?.id ?? null, to, {
-    folder,
-    entryId: row.id,
-  });
+  const changed = nodeChanged(
+    coreClient(),
+    row.place,
+    row.node?.id ?? null,
+    to,
+    { folder, entryId: row.id },
+    owner,
+  );
   const late = new Promise<boolean>((resolve) => setTimeout(() => resolve(true), NODE_MS));
-  return !(await Promise.race([changed, late]));
+  const ok = await Promise.race([changed, late]);
+  return owner.still() && !ok;
 }
 
 const LATER = " Its last traces leave the disk a little later.";
@@ -120,9 +127,12 @@ export function rowActs({
       if (key !== undefined) goTo(key, "lost");
     });
   /** The panel's page and, for what is `back`, its node; then the list is read again. */
-  const pageToo = (row: FileState, back: readonly string[] = []) => {
+  const pageToo = (row: FileState, owner: Owner, back: readonly string[] = []) => {
+    if (!owner.still()) return;
     const folder = row.path.slice(0, row.path.lastIndexOf("/"));
-    void panelFollows(coreClient(), row.place, folder, back).then(() => reload());
+    void panelFollows(coreClient(), row.place, folder, back, undefined, owner).then(() =>
+      owner.still() ? reload() : undefined,
+    );
   };
   const driveOf = ({ place }: FileState) => stateDrive(coreClient(), place);
 
@@ -143,13 +153,14 @@ export function rowActs({
 
   /** What `Undo` does; the notice runs it, in the gate as everything else. */
   const back = async (row: FileState, event: string): Promise<void> => {
+    const owner = ownerNow();
     const outcome = await bringBack(driveOf(row), row, event);
     // Where nobody can say whether it is back, the list shows what is read.
     if (outcome.kind !== "not") hide(rowKey(row), false);
     if (outcome.kind === "done") {
-      if (row.place.hasGraph) oweNode(row.id, []);
+      if (row.place.hasGraph) oweNode(row.id, [], owner.principal);
       follow(rowKey(row));
-      pageToo(row, row.place.hasGraph ? [row.id] : []);
+      pageToo(row, owner, row.place.hasGraph ? [row.id] : []);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });
       return;
     }
@@ -183,6 +194,7 @@ export function rowActs({
     busy: gate.busy,
     rename: (row, name) =>
       gate.alone(async () => {
+        const owner = ownerNow();
         if (nameSafe(name) === nameSafe(row.name)) {
           goTo(rowKey(row));
           return null;
@@ -192,10 +204,10 @@ export function rowActs({
         // As the file has it: a long name is cut.
         const file = renamedFile(row.path.slice(row.path.lastIndexOf("/") + 1), name);
         const { name: next } = readFileName(file);
-        const refused = await nodeRefused(row, { title: next });
+        const refused = await nodeRefused(row, { title: next }, owner);
         const old = refused ? " The graph still has its old name." : "";
         say({ text: `${quoted(row.name)} is now called ${quoted(next)}.${old}` });
-        pageToo(row);
+        pageToo(row, owner);
         renamed(row);
         goTo(rowKey(row));
         follow(rowKey(row));
@@ -203,6 +215,7 @@ export function rowActs({
       }),
     remove: (row, next, asked) =>
       gate.alone(async () => {
+        const owner = ownerNow();
         if (row.from === "device") {
           const told = keptSentence(quoted(row.name), await removeKept({ kept_id: row.id }));
           follow();
@@ -218,9 +231,9 @@ export function rowActs({
         const outcome = await removeState(driveOf(row), row);
         if (outcome.kind !== "done") return undone("remove", row, outcome);
         const { event } = outcome;
-        const refused = await nodeRefused(row, "gone");
+        const refused = await nodeRefused(row, "gone", owner);
         const still = refused ? " The graph still shows it." : "";
-        pageToo(row);
+        pageToo(row, owner);
         say({
           text: `${quoted(row.name)} is deleted from ${row.place.label}.${still}`,
           ...(event !== null && { undo: () => back(row, event), undoLabel: "Undo" }),

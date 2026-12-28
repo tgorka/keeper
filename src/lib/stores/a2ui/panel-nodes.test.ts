@@ -603,4 +603,120 @@ describe("what follows a saved panel (D-125)", () => {
     expect(renamed).toBe(true);
     expect(graph.nodeAt(path)?.title).toBe("Renamed");
   });
+
+  it("aborts queued panelFollows, in-flight writePage and nodeChanged when the person switches or signs out", async () => {
+    // 1) Queued panelFollows on a group drive after Ann -> Ben switch writes nothing and keeps Ann's owed entry.
+    const a = begin(false);
+    const annEntry = a.drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0600-Ann-state.panel.json`,
+      text(),
+    );
+    oweNode(annEntry, []);
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const origCall = a.graph.client.call.bind(a.graph.client);
+    let gated = true;
+    const heldClient = {
+      ...a.graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls" && gated) {
+          gated = false;
+          await firstGate;
+        }
+        return origCall(op as never, input as never);
+      },
+    } as typeof a.graph.client;
+    const firstFiles = pageFiles(
+      heldClient,
+      { server: MEMORY_SERVER, domain: "harbor" },
+      a.drive.shell,
+    );
+    const first = panelFollows(heldClient, a.place, FOLDER, [], firstFiles);
+    const second = panelFollows(a.graph.client, a.place, FOLDER, [annEntry], a.files);
+    // Ben signs in before the queued second follow starts.
+    setPrincipalForTest("ben");
+    releaseFirst();
+    const [firstEnd, secondEnd] = await Promise.all([first, second]);
+    expect(firstEnd).toEqual({ page: false, nodes: false });
+    expect(secondEnd).toEqual({ page: false, nodes: false });
+    expect(a.page()).toBeUndefined();
+    expect(a.graph.nodeAt(`${FOLDER}/2026-06-18-0600-Ann-state.panel.json`)).toBeUndefined();
+    setPrincipalForTest("ann");
+    expect(owedOf(annEntry)).toBeDefined();
+
+    // 2) In-flight writePage stops before files.put if Ann signs out while reading state files.
+    const b = begin();
+    const bEntry = b.drive.write(
+      "harbor",
+      `${FOLDER}/2026-06-18-0601-Mid-flight.panel.json`,
+      text(),
+    );
+    oweNode(bEntry, []);
+    const origText = b.files.text.bind(b.files);
+    let pagePuts = 0;
+    const origPut = b.files.put.bind(b.files);
+    const watchedFiles: typeof b.files = {
+      ...b.files,
+      text: async (id) => {
+        const body = await origText(id);
+        setPrincipalForTest(null);
+        return body;
+      },
+      put: async (...args) => {
+        pagePuts += 1;
+        return origPut(...args);
+      },
+    };
+    expect(await panelFollows(b.graph.client, b.place, FOLDER, [bEntry], watchedFiles)).toEqual({
+      page: false,
+      nodes: false,
+    });
+    expect(pagePuts).toBe(0);
+    expect(b.page()).toBeUndefined();
+    setPrincipalForTest("ann");
+    expect(owedOf(bEntry)).toBeDefined();
+
+    // 3) nodeChanged refuses while signed out and aborts if Ben signs in while waiting in the folder queue.
+    const c = begin();
+    const { state } = await c.save("Dawn");
+    const nodeId = c.graph.nodeAt(state.path)?.id ?? "";
+    setPrincipalForTest(null);
+    expect(await nodeChanged(c.graph.client, c.place, nodeId, { title: "Signed out" })).toBe(false);
+    expect(c.graph.nodeAt(state.path)?.title).toBe("Dawn");
+
+    setPrincipalForTest("ann");
+    let releaseQueue!: () => void;
+    const queueGate = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    let holdOnce = true;
+    const origC = c.graph.client.call.bind(c.graph.client);
+    const slowC = {
+      ...c.graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls" && holdOnce) {
+          holdOnce = false;
+          await queueGate;
+        }
+        return origC(op as never, input as never);
+      },
+    } as typeof c.graph.client;
+    const slowFiles = pageFiles(slowC, { server: MEMORY_SERVER, domain: "harbor" }, c.drive.shell);
+    const runningFollow = panelFollows(slowC, c.place, FOLDER, [], slowFiles);
+    const queuedRename = nodeChanged(
+      c.graph.client,
+      c.place,
+      nodeId,
+      { title: "Switched" },
+      { folder: FOLDER, entryId: state.id },
+    );
+    setPrincipalForTest("ben");
+    releaseQueue();
+    await runningFollow;
+    expect(await queuedRename).toBe(false);
+    expect(c.graph.nodeAt(state.path)?.title).toBe("Dawn");
+  });
 });

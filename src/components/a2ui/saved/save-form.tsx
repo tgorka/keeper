@@ -16,6 +16,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { coreClient } from "@/lib/core";
+import { type Owner, ownerNow } from "@/lib/keeperbook/session/principal";
 import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
 import { panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import { nodesNamed } from "@/lib/stores/a2ui/panel-page";
@@ -224,24 +225,26 @@ export function SaveForm({
   };
 
   /** The panel's page and its nodes, once the file is sent: nobody waits for them, and the row says that they follow. */
-  const follows = (end: Exclude<SaveEnd, { kind: "unknown" }>) => {
+  const follows = (end: Exclude<SaveEnd, { kind: "unknown" }>, owner: Owner) => {
     const entry = end.kind === "saved" ? end.state.id : end.entry;
-    if (entry !== null && end.place.hasGraph) oweNode(entry, end.about);
-    if (end.kind !== "saved") return;
+    if (entry !== null && end.place.hasGraph) oweNode(entry, end.about, owner.principal);
+    if (end.kind !== "saved" || !owner.still()) return;
     const { path } = end.state;
     const folder = path.slice(0, path.lastIndexOf("/"));
     const asked = end.place.hasGraph ? [end.state.id] : [];
-    void panelFollows(coreClient(), end.place, folder, asked).then(() => reload());
+    void panelFollows(coreClient(), end.place, folder, asked, undefined, owner).then(() =>
+      owner.still() ? reload() : undefined,
+    );
   };
 
   /** Says what became of a file that was sent. */
-  const tell = async (end: SaveEnd, why: string | null) => {
+  const tell = async (end: SaveEnd, why: string | null, owner: Owner = ownerNow()) => {
     if (end.kind === "unknown") {
       if (alive.current) show({ ...end, kind: "open", kept: false, why });
       else sayLate(notKnown(end.open));
       return;
     }
-    follows(end);
+    follows(end, owner);
     await reload();
     const text = end.kind === "saved" ? isSaved(end) : onItsWay(end);
     if (alive.current) onSaved(end.kind === "saved" ? rowKey(end.state) : null, text);
@@ -250,17 +253,19 @@ export function SaveForm({
 
   /** Looks for `open` as the form comes up, and sends nothing: the person pressed for a question. */
   const lookFor = async (open: OpenSave, kept: boolean) => {
+    const owner = ownerNow();
     const end = await askAgain(filesOf(coreClient(), open.place), open, false);
     if (end.kind === "unknown") return show({ ...end, kind: "open", kept, why: null });
-    if (end.kind !== "saved") return tell(end, null);
+    if (end.kind !== "saved") return tell(end, null, owner);
     letSaveBe(surfaceId);
-    if (kept) follows(end);
+    if (kept) follows(end, owner);
     // Where this device was their last word, they are about another state now.
-    return kept ? question(isSaved(end)) : tell(end, null);
+    return kept ? question(isSaved(end)) : tell(end, null, owner);
   };
 
   /** `Send again`: only where the file may still go to its drive; else it is looked for alone. */
   const sendAgain = async (open: OpenSave, kept: boolean) => {
+    const owner = ownerNow();
     const { label } = open.place;
     let why: string | null = null;
     try {
@@ -292,7 +297,7 @@ export function SaveForm({
       else sayLate(not);
       return;
     }
-    if (end.kind !== "unknown") return tell(end, null);
+    if (end.kind !== "unknown") return tell(end, null, owner);
     if (kept) keptInstead(surfaceId);
     if (alive.current) show({ ...end, kind: "open", kept, why });
     else sayLate(notKnown(open));
@@ -356,6 +361,7 @@ export function SaveForm({
   const onDrive = async (
     to: DrivePlace,
     { places: shown, earlier }: Extract<Asked, { kind: "ask" }>,
+    owner: Owner,
   ): Promise<SaveEnd | null> => {
     const at = new Date();
     const { text } = await exported(surfaceId, {
@@ -384,10 +390,10 @@ export function SaveForm({
       text,
       about: named.map((one) => one.id).filter((nodeId) => inFile.has(nodeId)),
     });
-    // Record owed node before remembering the place so closing immediately after save does not lose it.
+    // Record owed node under whoever initiated the save before remembering the place.
     if (now.same.hasGraph && save.kind !== "unknown") {
       const entry = save.kind === "saved" ? save.state.id : save.entry;
-      if (entry !== null) oweNode(entry, save.about);
+      if (entry !== null) oweNode(entry, save.about, owner.principal);
     }
     // It was sent: what fails from here on is no failure of the save.
     await rememberPlace(now.same).catch((error: unknown) => logSaved("a2ui.save_place", error));
@@ -401,10 +407,11 @@ export function SaveForm({
     try {
       if (chosen === DEVICE) await keep(null, asked.earlier);
       else if (place !== null) {
-        const save = onDrive(place, asked);
+        const owner = ownerNow();
+        const save = onDrive(place, asked, owner);
         followSave(surfaceId, save);
         const end = await save;
-        if (end !== null) await tell(end, null);
+        if (end !== null) await tell(end, null, owner);
       }
     } catch (error: unknown) {
       logSaved("a2ui.save", error);

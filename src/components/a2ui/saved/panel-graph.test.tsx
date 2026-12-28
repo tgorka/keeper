@@ -500,4 +500,45 @@ describe("a saved panel in the graph, through the window", () => {
     }
     expect(sawOwedAtRemember).toBe(true);
   });
+
+  it("keeps owed entries with whoever initiated a save and writes no page or node if another person signs in mid-flight", async () => {
+    world(MARSH);
+    await strip();
+    const orig = graph.client.call.bind(graph.client);
+    let switched = false;
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        const res = await orig(op as never, input as never);
+        if (op === "files.put" && !switched) {
+          switched = true;
+          act(() => setPrincipalForTest("ben"));
+        }
+        return res;
+      },
+    } as typeof graph.client);
+    await press("Save state");
+    const asked = await form();
+    fireEvent.change(within(asked).getByLabelText("Place"), {
+      target: {
+        value: within(asked).getByRole<HTMLOptionElement>("option", { name: /marsh/i }).value,
+      },
+    });
+    await within(asked).findByText("Reed beds");
+    fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
+    await press("Save state", asked);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const entry = Object.keys(drive.states("marshwatch"))[0];
+    expect(entry).toBeDefined();
+    const entryId = drive.idAt("marshwatch", entry ?? "") ?? "";
+    expect(Object.keys(drive.files("marshwatch")).some((path) => path.endsWith(".panel.md"))).toBe(
+      false,
+    );
+    expect(nodeOf("Dawn")).toBeUndefined();
+    const { owedOf } = await import("@/lib/stores/a2ui/nodes-owed");
+    // Ben sees nothing owed; Ann still owns the owed entry.
+    expect(owedOf(entryId)).toBeUndefined();
+    act(() => setPrincipalForTest("ann"));
+    expect(owedOf(entryId)).toBeDefined();
+  });
 });

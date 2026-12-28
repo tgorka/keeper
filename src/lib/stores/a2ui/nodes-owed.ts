@@ -28,8 +28,7 @@ const COOKIE_MAX = 3000;
 const YEAR = 60 * 60 * 24 * 365;
 
 /** A mark of who is at work, from which nobody is read back; `null` while nobody is known. */
-function me(): string | null {
-  const who = principalNow();
+function markOf(who: string | null): string | null {
   if (who === null) return null;
   let sum = 0x811c9dc5;
   for (const char of who) sum = Math.imul(sum ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0;
@@ -57,23 +56,30 @@ function keepOwed(owed: readonly Owed[]): void {
 const IN_A_COOKIE = /^[A-Za-z0-9-]+$/;
 
 /** The node of the state `entry`, just saved, is owed, with edges to `about`. No-op while nobody is known. */
-export function oweNode(entry: string, about: readonly string[]): void {
-  const by = me();
+export function oweNode(
+  entry: string,
+  about: readonly string[],
+  principal: string | null = principalNow(),
+): void {
+  const by = markOf(principal);
   if (by === null || !IN_A_COOKIE.test(entry)) return;
   const others = owedNow().filter((one) => !(one.entry === entry && one.by === by));
   const shown = about.filter((id) => IN_A_COOKIE.test(id));
   keepOwed([...others, { by, entry, about: shown }]);
 }
 
-/** What is owed of `entry` to whoever is at work now; `undefined` while nobody is known. */
-export const owedOf = (entry: string): Owed | undefined => {
-  const by = me();
+/** What is owed of `entry` to `principal` (default: whoever is at work now); `undefined` while nobody is known. */
+export const owedOf = (
+  entry: string,
+  principal: string | null = principalNow(),
+): Owed | undefined => {
+  const by = markOf(principal);
   return by === null ? undefined : owedNow().find((one) => one.entry === entry && one.by === by);
 };
 
-/** Its node stands whole for whoever is at work now; leaves other people's entries untouched. */
-export const paid = (entry: string): void => {
-  const by = me();
+/** Its node stands whole for `principal` (default: whoever is at work now); leaves other people's entries untouched. */
+export const paid = (entry: string, principal: string | null = principalNow()): void => {
+  const by = markOf(principal);
   if (by === null) return;
   const before = owedNow();
   const after = before.filter((one) => !(one.entry === entry && one.by === by));

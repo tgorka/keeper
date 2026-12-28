@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
-import { onPrincipal, principalNow, principalSettled } from "@/lib/keeperbook/session/principal";
+import { onPrincipal, ownerNow, principalSettled } from "@/lib/keeperbook/session/principal";
 import { isUntold } from "@/lib/stores/a2ui/nodes-owed";
 import {
   everyFolder,
@@ -58,13 +58,16 @@ function foldersToFollow(
 
 /** Makes the nodes that are missing, as an earlier save or a start left them; whether there was one to make. */
 async function followUp(client: CoreClient, drives: readonly DriveGroup[]): Promise<boolean> {
-  const who = principalSettled() ? principalNow() : null;
-  if (who === null) return false;
-  const todo = foldersToFollow(who, drives);
+  const owner = principalSettled() ? ownerNow() : null;
+  if (owner === null || owner.principal === null) return false;
+  const todo = foldersToFollow(owner.principal, drives);
   if (todo.length === 0) return false;
   const { panelFollows } = await import("@/lib/stores/a2ui/panel-nodes");
-  await Promise.all(todo.map(([place, folder]) => panelFollows(client, place, folder)));
-  return true;
+  if (!owner.still()) return false;
+  await Promise.all(
+    todo.map(([place, folder]) => panelFollows(client, place, folder, [], undefined, owner)),
+  );
+  return owner.still();
 }
 
 export type SavedRow = DeviceState | FileState;
@@ -216,7 +219,24 @@ export function usePanelStates(
     mounted.current = true;
     void reload();
     const stop = onPrincipal((who) => {
-      if (mounted.current && who !== null) void reload();
+      if (!mounted.current) return;
+      if (who !== null) {
+        void reload();
+        return;
+      }
+      setStates((was) =>
+        was.drives === null
+          ? was
+          : {
+              ...was,
+              drives: was.drives.map((group) => ({
+                ...group,
+                states: group.states.map((one) =>
+                  one.nodeFollows ? { ...one, nodeFollows: false } : one,
+                ),
+              })),
+            },
+      );
     });
     const mine = asked.current;
     return () => {
