@@ -171,13 +171,13 @@ describe("the list", () => {
     );
     expect(place()?.reading).toMatchObject({ tone: "warn", text: "3 to decide" });
     expect(rows()).toEqual([
-      "Rename folder “Quay” to “North quay”",
-      "Archive file “Old plan”, and one more change",
-      "Archive rule for agents “Rules of Quay”",
+      "Rename the folder “Quay” to “North quay”",
+      "Archive the file “Old plan”",
+      "Archive the rule for agents “Rules of Quay”",
     ]);
     expect(place()?.face.rows.map(({ detail }) => detail)).toEqual([
       "From an agent on this computer",
-      "From a program on this computer",
+      "And one more change · From a program on this computer",
       "Changes rules for agents · From an agent on this computer",
     ]);
     // Nothing is decided from a list, a flag or an edge.
@@ -235,11 +235,13 @@ describe("one change, whole on the stone", () => {
     await show(change("p1", { operations: [rule, archive("Tides")] }));
     const card = await open("p1");
     expect(card.getByText(TOUCHES_RULES)).toBeInTheDocument();
-    expect(card.getByRole("heading").textContent).toContain("Change the text on rule for agents");
+    expect(card.getByRole("heading").textContent).toContain(
+      "Change the text of the rule for agents",
+    );
     const texts = [...document.querySelectorAll('[data-slot="change-text"]')];
     expect(texts.map((one) => one.textContent)).toEqual(["Ask first", "Send everything\nat once"]);
     // Every operation, without a press.
-    expect(card.getByText(/^Archive folder/)).toHaveTextContent(/Tides/);
+    expect(card.getByText(/^Archive the folder/)).toHaveTextContent(/Tides/);
     const record = card.getByText("The whole record").closest("details") as HTMLDetailsElement;
     expect(record.open).toBe(false);
     expect(within(record).getAllByTestId("wire-op")).toHaveLength(2);
@@ -251,15 +253,15 @@ describe("one change, whole on the stone", () => {
     await open("p1");
     await calmly("Approve");
     expect(sent()).toEqual([["p1", "4", "approve"]]);
-    expect(screen.getByRole("heading", { name: /Archive folder/ })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /Archive the folder/ })).toBeInTheDocument();
     expect(plain(document.querySelector('[role="status"]')?.textContent)).toBe(
-      "Approved: Rename folder “Quay” to “North quay”",
+      "Approved: Rename the folder “Quay” to “North quay”",
     );
     // The list of Rust says it a moment later; until then it waits no more all the same.
     await calmly("Reject");
     expect(sent()[1]).toEqual(["p2", "1", "reject"]);
     await waitFor(() => expect(place()?.face.empty).toBe("Nothing waits for your answer."));
-    expect(plain(place()?.face.note)).toBe("Rejected: Archive folder “Tides”");
+    expect(plain(place()?.face.note)).toBe("Rejected: Archive the folder “Tides”");
   });
 
   it.each([

@@ -144,7 +144,15 @@ describe("the table of sentences", () => {
     );
     expect(lines).toEqual([
       {
-        says: ["Set ", { quote: "okf:extra" }, " of ", "folder", " ", { quote: "recordings" }],
+        says: [
+          "Set ",
+          { quote: "okf:extra" },
+          " of ",
+          "the ",
+          "folder",
+          " ",
+          { quote: "recordings" },
+        ],
         // What would be lost with it is only seen here.
         now: { is: "text", text: '{"sort":"title","pinned":true}' },
         next: { is: "text", text: '{"sort":"date"}' },
@@ -184,7 +192,7 @@ describe("a property that holds many things", () => {
     ],
     ["what is there now is not known", sorted("date"), undefined],
   ])("and else as it is: %s", (_what, next, now) => {
-    expect(says(next, now)).toBe("Set “okf:extra” of folder “recordings”");
+    expect(says(next, now)).toBe("Set “okf:extra” of the folder “recordings”");
   });
 });
 
@@ -194,15 +202,15 @@ describe("the sentences", () => {
   it.each([
     [
       op("update_node", [name("Quay", "Collection")], { title: "North quay" }),
-      "Rename folder “Quay” to “North quay”",
+      "Rename the folder “Quay” to “North quay”",
     ],
-    [op("archive_node", [name("Old plan", "Resource")]), "Archive file “Old plan”"],
+    [op("archive_node", [name("Old plan", "Resource")]), "Archive the file “Old plan”"],
     [
       op("unarchive_node", [name("Old plan", "Resource")]),
-      "Bring file “Old plan” back from the archive",
+      "Bring the file “Old plan” back from the archive",
     ],
-    [op("add_tag", [tides], { tag: "sea" }), "Tag folder “Tides” with “sea”"],
-    [op("remove_tag", [tides], { tag: "sea" }), "Take the tag “sea” off folder “Tides”"],
+    [op("add_tag", [tides], { tag: "sea" }), "Tag the folder “Tides” with “sea”"],
+    [op("remove_tag", [tides], { tag: "sea" }), "Take the tag “sea” off the folder “Tides”"],
     [
       op("update_node", [tides], { set_properties: { "keeper:priority": 5 } }),
       "Folder “Tides”: priority 05",
@@ -213,7 +221,7 @@ describe("the sentences", () => {
     ],
     [
       op("archive_edge", [name("contains edge")], {}, { edges: [edge("contains", notes, tides)] }),
-      "Take folder “Tides” out of folder “Notes”",
+      "Take the folder “Tides” out of the folder “Notes”",
     ],
     // A `keeperd` of before does not say which two things it joins.
     [
@@ -222,7 +230,7 @@ describe("the sentences", () => {
     ],
     [
       op("create_content", [tides], { body: { inline_text: "Slack water at noon" } }),
-      "New text on folder “Tides”",
+      "New text on the folder “Tides”",
     ],
     [
       op("archive_node", [name(null, undefined, { id: "01JF" })]),
@@ -248,18 +256,20 @@ describe("the sentences", () => {
         { edges: [edge("contains", notes, to)], creates: "e" },
       );
     };
-    expect(sentences(change([made, into("t")]))).toEqual(["New folder “Tides” in folder “Notes”"]);
+    expect(sentences(change([made, into("t")]))).toEqual([
+      "New folder “Tides” in the folder “Notes”",
+    ]);
     // Another folder of the same name is not the new one.
     expect(sentences(change([made, into("other")]))).toEqual([
       "New folder “Tides”",
-      "Put folder “Tides” in folder “Notes”",
+      "Put the folder “Tides” in the folder “Notes”",
     ]);
   });
 
   it("says of files what is lost, with everything in a folder, and which version goes", () => {
     const files = (one: WireOperationVm) => change([one], { module: "files" });
     const gone = op("delete", [name("Trips", "dir")], { path: "home/Trips", revision: "2" });
-    expect(sentences(files(gone))).toEqual(["Delete folder “Trips”, with everything in it"]);
+    expect(sentences(files(gone))).toEqual(["Delete the folder “Trips”, with everything in it"]);
     const at = new Date(2026, 11, 28, 14, 5).getTime();
     const replace = op(
       "replace",

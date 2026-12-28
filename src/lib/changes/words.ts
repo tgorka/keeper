@@ -135,11 +135,11 @@ const NOUNS: Readonly<Record<string, string>> = {
 const noun = (kind: string | undefined): Words =>
   kind === undefined ? ["thing"] : [NOUNS[kind] ?? q(kind)];
 
-/** `folder “Trips”`: what it is, where that is known, and its title. */
+/** `the folder “Trips”`: what it is, where that is known, and its title. */
 const thing = (name: WireNameVm | undefined): Words =>
   name?.kind === undefined || name.title === null
     ? named(name)
-    : [...noun(name.kind), " ", ...named(name)];
+    : ["the ", ...noun(name.kind), " ", ...named(name)];
 
 /** What joining two things says, by the edge's type: made, ended, brought back. */
 const TIES: Readonly<
@@ -181,11 +181,11 @@ const TIE_NOT_KNOWN: Words = ["a tie between two things that keeper cannot name 
 const edgeOf = (op: Op): WireEdgeVm | undefined => op.vm.edges?.[0];
 
 /** `Folder “Tides”: ` before what is said of a property. */
-const of = ([first, ...rest]: Words): Words => [
-  typeof first === "string" ? first.charAt(0).toUpperCase() + first.slice(1) : first,
-  ...rest,
-  ": ",
-];
+const of = (name: Words): Words => {
+  const [first, ...rest] = name[0] === "the " ? name.slice(1) : name;
+  const begins = typeof first === "string" ? first.charAt(0).toUpperCase() + first.slice(1) : first;
+  return [begins, ...rest, ": "];
+};
 
 /** The names of what differs between two values, however deep it lies: `keeper.view.sort`. */
 function differs(one: unknown, other: unknown, at = ""): string[] {
@@ -215,12 +215,15 @@ const within = (value: unknown, path: string): unknown =>
 interface PropertyWords {
   /** `had`: what is there now; `undefined` where that is not known, and then nothing may be claimed of what stays. */
   says(name: Words, value: unknown, had: unknown): Words | null;
+  /** Its sentence holds the whole value, so that is not shown a second time. */
+  whole?: true;
   /** Said when it is taken away. */
   gone(name: Words): Words;
 }
 /** The properties keeper has words for. Each says its whole value, or nothing, and then it stands as it is. */
 export const PROPERTIES: Readonly<Record<string, PropertyWords>> = {
   "keeper:priority": {
+    whole: true,
     says: (name, value) =>
       typeof value === "number"
         ? [...of(name), `priority ${String(value).padStart(2, "0")}`]
@@ -228,10 +231,12 @@ export const PROPERTIES: Readonly<Record<string, PropertyWords>> = {
     gone: (name) => [...of(name), "no priority"],
   },
   "keeper:status": {
+    whole: true,
     says: (name, value) => (typeof value === "string" ? [...of(name), "status ", q(value)] : null),
     gone: (name) => [...of(name), "no status"],
   },
   "keeper:tag": {
+    whole: true,
     says: (name, value) =>
       typeof value === "string" ? [...of(name), "list what is tagged ", q(value)] : null,
     gone: (name) => [...of(name), "no longer list what carries its tag"],
@@ -249,6 +254,7 @@ export const PROPERTIES: Readonly<Record<string, PropertyWords>> = {
     gone: (name) => ["Remove ", q("okf:extra"), " from ", ...name],
   },
   "keeper:module": {
+    whole: true,
     says: (name, value) =>
       typeof value === "string" ? [...of(name), "be the place of the module ", q(value)] : null,
     gone: (name) => [...of(name), "no longer be the place of a module"],
@@ -263,16 +269,14 @@ function propertyLines(op: Op, field: "set_properties" | "properties", name: Wor
   if (!isRecord(will)) return [asItIs(value, name)];
   const had = value.old === null ? null : read(value.old);
   return Object.entries(will).map(([key, next]): Line => {
-    const now: Side =
-      field === "properties"
-        ? { is: "nothing" }
-        : isRecord(had)
-          ? side(had[key])
-          : { is: "unknown" };
+    // Of what is made nothing is there now, and that needs no line.
+    const now: Side | undefined =
+      field === "properties" ? undefined : isRecord(had) ? side(had[key]) : { is: "unknown" };
     // `null` where it is known that nothing is there.
     const has = field === "properties" ? null : isRecord(had) ? (had[key] ?? null) : undefined;
     const said = owns(PROPERTIES, key) ? PROPERTIES[key].says(name, next, has) : null;
-    return { says: said ?? ["Set ", q(key), " of ", ...name], now, next: side(next) };
+    if (said === null) return { says: ["Set ", q(key), " of ", ...name], now, next: side(next) };
+    return PROPERTIES[key].whole ? { says: said, now } : { says: said, now, next: side(next) };
   });
 }
 
@@ -311,9 +315,9 @@ function bodyLine(op: Op, name: Words): Line {
   };
   const isNew = op.vm.kind === "create_content";
   return {
-    says: isNew ? ["New text on ", ...name] : ["Change the text on ", ...name],
+    says: isNew ? ["New text on ", ...name] : ["Change the text of ", ...name],
     now: isNew
-      ? { is: "nothing" }
+      ? undefined
       : value === undefined || value.old === null
         ? { is: "unknown" }
         : words(read(value.old)),
@@ -360,7 +364,6 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
           : [
               {
                 says: ["Describe ", ...name],
-                now: { is: "nothing" },
                 next: side(description),
               } satisfies Line,
             ]),
@@ -496,12 +499,11 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
   },
 };
 
-/** `today at 14:05`: the moment of a version, in the person's own time. */
-const moment = (ms: unknown): string | null =>
-  typeof ms === "number"
-    ? new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
-    : null;
+/** A day and a time of it, as the person writes them. */
+export const moment = (ms: number): string =>
+  new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 
+const momentOf = (ms: unknown): string | null => (typeof ms === "number" ? moment(ms) : null);
 const size = (bytes: unknown): string | null =>
   typeof bytes === "number" ? formatFileSize(bytes) : null;
 
@@ -534,7 +536,7 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
     },
     says: (op) => {
       const [name, folder] = [named(op.name()), named(op.name(1))];
-      const [bytes, written] = [size(op.will("size")), moment(op.will("mtime_ms"))];
+      const [bytes, written] = [size(op.will("size")), momentOf(op.will("mtime_ms"))];
       const about = [bytes, written && `written ${written}`].filter((one) => one !== null);
       const path = op.text("path");
       return [
@@ -564,7 +566,7 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
           const json = value?.[which];
           return json === undefined || json === null ? null : read(json);
         };
-        const said = [size(part("size")), moment(part("mtime_ms"))].filter((one) => one !== null);
+        const said = [size(part("size")), momentOf(part("mtime_ms"))].filter((one) => one !== null);
         return said.length === 0
           ? { is: "unknown" }
           : { is: "text", text: said.join(", written ") };
@@ -617,7 +619,7 @@ export const FILE_WORDS: Readonly<Record<string, KindWords>> = {
       const path = op.text("path");
       return [
         {
-          says: ["Bring back the deleted ", ...thing(op.name())],
+          says: ["Bring back ", ...thing(op.name()), ", which was deleted"],
           ...(path === undefined ? {} : { next: side(path) }),
         },
         ...rareLines(op, named(op.name())),

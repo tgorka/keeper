@@ -77,11 +77,12 @@ export const doorSays = (door: string): string =>
 function changeRow(proposal: WireProposalVm, go: ChangesGo): PlaceRow {
   const { head, more, first } = changeSaid(proposal);
   const weighs = WEIGHS.flatMap(([sentence, short]) => (first.includes(sentence) ? [short] : []));
-  const and = more === 0 ? "" : more === 1 ? ", and one more change" : `, and ${more} more changes`;
+  // In the line that is shown whole: a long sentence is cut, and that there is more must not go with it.
+  const and = more === 0 ? [] : [more === 1 ? "And one more change" : `And ${more} more changes`];
   return {
     id: proposal.proposalId,
-    title: `${spoken(head)}${and}`,
-    detail: [...weighs, doorSays(proposal.door)].join(" · "),
+    title: spoken(head),
+    detail: [...weighs, ...and, doorSays(proposal.door)].join(" · "),
     icon: weighs.length > 0 ? "warning" : "check",
     tone: "warn",
     drive: { domain: proposal.domain, server: proposal.server },

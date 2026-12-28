@@ -19,7 +19,7 @@ import {
 } from "@/components/settings/change-record";
 import { DecideChange } from "@/components/settings/decide-change";
 import { FOCUS_RING } from "@/components/ui/focus-ring";
-import { changeSaid, type Line, type Side, spoken, type Words } from "@/lib/changes/words";
+import { changeSaid, type Line, moment, type Side, spoken, type Words } from "@/lib/changes/words";
 import { formatDraftAge } from "@/lib/format-time";
 import type { WireProposalVm } from "@/lib/ipc/client";
 import type { WireProposalStatus } from "@/lib/ipc/gen/WireProposalStatus";
@@ -147,7 +147,7 @@ function ChangeCard({ proposal }: { proposal: WireProposalVm }) {
             {formatDraftAge(proposal.madeAtMs)}
           </time>
           {isOpen && proposal.expiresAtMs !== null && (
-            <>. It waits until {new Date(proposal.expiresAtMs).toLocaleString()}</>
+            <>. It waits until {moment(proposal.expiresAtMs)}</>
           )}
           .
         </p>
